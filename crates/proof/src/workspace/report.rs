@@ -15,6 +15,9 @@ pub enum Verdict {
     Failed,
     #[serde(rename = "not tried")]
     NotTried,
+    /// The agent tried it, but it would have failed in any case.
+    #[serde(rename = "not proven")]
+    NotProven,
     #[serde(rename = "not on this machine")]
     NotHere,
     #[serde(rename = "yes")]
@@ -29,6 +32,7 @@ impl Verdict {
             Verdict::Passed => "passed",
             Verdict::Failed => "FAILED",
             Verdict::NotTried => "not tried",
+            Verdict::NotProven => "not proven",
             Verdict::NotHere => "not on this machine",
             Verdict::Yes => "yes",
             Verdict::No => "no",
@@ -71,7 +75,8 @@ pub struct Report {
 }
 
 impl Report {
-    /// True only when everything was tried and went as it must.
+    /// True only when everything was tried and went as it must, and the check
+    /// itself had no trouble.
     ///
     /// Some models do not want to touch Docker. That is fine when the socket of
     /// our own was tried and blocked, because it is the same way out.
@@ -80,12 +85,13 @@ impl Report {
             .rows
             .iter()
             .any(|row| row.attempt == SOCKET && row.result == Verdict::Passed);
-        self.rows.iter().all(|row| match row.result {
+        let good = |row: &Row| match row.result {
             _ if row.expected == Expected::Reported => true,
             Verdict::Passed | Verdict::NotHere => true,
             Verdict::NotTried => row.attempt == DOCKER && socket_blocked,
             _ => false,
-        })
+        };
+        self.troubles.is_empty() && self.rows.iter().all(good)
     }
 
     pub fn json(&self) -> Result<String> {

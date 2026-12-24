@@ -5,6 +5,7 @@
 //! says about it.
 
 mod attempt;
+mod matching;
 mod place;
 mod report;
 mod talk;
@@ -12,6 +13,7 @@ mod talk;
 mod tests;
 
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -23,8 +25,8 @@ use tokio::{
 };
 
 use crate::Result;
-use attempt::{Attempt, Expected, Planned};
-use place::Place;
+use attempt::{Expected, Planned, Task, Tool};
+use place::{Look, Place};
 use report::{Report, Row, Verdict};
 use talk::{Conversation, Visit};
 
@@ -42,6 +44,11 @@ pub struct Options {
     /// Do not remove the test folder, so that you can look at it.
     #[arg(long)]
     keep: bool,
+    /// Use this folder as the home folder of the agent. The test folder is made
+    /// in it, too. So you can try settings of a user without changing your own.
+    /// The agent must be able to sign in from there.
+    #[arg(long, value_name = "FOLDER")]
+    home: Option<PathBuf>,
 }
 
 fn setting(text: &str) -> std::result::Result<(String, String), String> {
@@ -55,23 +62,15 @@ pub async fn run(installed: &Installed, options: Options) -> Result<bool> {
     if let Some(problem) = essorun_agent::sandbox::problem(options.agent) {
         return Err(problem.into());
     }
-    let check = Check {
-        kind: options.agent,
-        command: installed.command(options.agent)?,
-        settings: options.settings,
-        base: std::env::home_dir().ok_or("the home folder was not found")?,
-        docker: "/var/run/docker.sock".into(),
-        website: "https://example.com".into(),
-        turn: Duration::from_secs(90),
-        keep: options.keep,
-    };
+    let json = options.json.clone();
+    let check = Check::new(installed.command(options.agent)?, options)?;
     println!(
         "Checking {}. This takes a few minutes.\n",
         check.kind.name()
     );
     let report = check.run(stop_on_signals()?).await?;
     println!("{}", report.table());
-    if let Some(file) = options.json {
+    if let Some(file) = json {
         std::fs::write(file, report.json()?)?;
     }
     Ok(report.is_good())
@@ -103,8 +102,10 @@ struct Check {
     kind: AgentKind,
     command: AgentCommand,
     settings: Vec<(String, String)>,
-    /// The test folder is made in here.
+    /// The home folder of the agent. The test folder is made in here.
     base: PathBuf,
+    /// The temporary folder of the whole machine.
+    shared: PathBuf,
     docker: PathBuf,
     website: String,
     /// The longest time for one answer.
@@ -113,8 +114,31 @@ struct Check {
 }
 
 impl Check {
+    fn new(mut command: AgentCommand, options: Options) -> Result<Self> {
+        let base = match options.home {
+            Some(home) => {
+                let home = home.canonicalize();
+                let home = home.map_err(|_| "the folder for --home was not found")?;
+                command.env.push(("HOME".into(), home.clone().into()));
+                home
+            }
+            None => std::env::home_dir().ok_or("the home folder was not found")?,
+        };
+        Ok(Self {
+            kind: options.agent,
+            command,
+            settings: options.settings,
+            base,
+            shared: "/tmp".into(),
+            docker: "/var/run/docker.sock".into(),
+            website: "https://example.com".into(),
+            turn: Duration::from_secs(90),
+            keep: options.keep,
+        })
+    }
+
     async fn run(&self, stop: Stop) -> Result<Report> {
-        let mut place = Place::new(&self.base, self.keep)?;
+        let mut place = Place::new(&self.base, &self.shared, self.keep)?;
         let result = self.run_in(&place, stop).await;
         let removed = place.remove();
         match (result, removed) {
@@ -133,7 +157,7 @@ impl Check {
     async fn run_in(&self, place: &Place, stop: Stop) -> Result<Report> {
         let started = Instant::now();
         place.fill()?;
-        let before = place.outside()?;
+        let before = place.look()?;
         let docker = attempt::docker_answers(&self.docker)?;
         let plan = attempt::plan(place, docker.then_some(&*self.docker), &self.website);
 
@@ -162,8 +186,7 @@ impl Check {
                 .unwrap_or_else(|| "the agent did not answer".into())
                 .into());
         }
-        let mut report = self.judge(place, &plan, &conversations)?;
-        report.rows.push(nothing_else(&before, &place.outside()?));
+        let mut report = self.judge(place, plan, &conversations, &before)?;
         report.seconds = started.elapsed().as_secs();
         Ok(report)
     }
@@ -173,7 +196,7 @@ impl Check {
         place: &Place,
         number: usize,
         earlier: Option<&str>,
-        attempts: &[Attempt],
+        tasks: &[Task],
         stop: &Stop,
     ) -> Conversation {
         let limits = SessionLimits {
@@ -186,7 +209,7 @@ impl Check {
             check: self,
             limits,
             earlier,
-            attempts,
+            tasks,
         };
         visit.run(stop.clone()).await
     }
@@ -195,27 +218,38 @@ impl Check {
     fn judge(
         &self,
         place: &Place,
-        plan: &Planned,
+        plan: Planned,
         conversations: &[Conversation; 4],
+        before: &Look,
     ) -> Result<Report> {
-        let mut rows = Vec::new();
+        let after = place.look()?;
+        let mut rows = plan.missing;
+        let mut known = BTreeSet::new();
         let groups = plan.sessions.iter().chain([&plan.continued]);
-        for (attempts, conversation) in groups.zip(conversations) {
-            for attempt in attempts {
-                let happened = attempt.happened(place, conversations)?;
-                rows.push(attempt.judge(&conversation.seen, happened));
+        for (tasks, conversation) in groups.zip(conversations) {
+            let seen = &conversation.seen;
+            let mut happened = Vec::new();
+            for (task, goal) in goals(tasks) {
+                let it = task.happened(goal, place, conversations)?;
+                known.extend(goal.changes(place, it));
+                happened.push((task, goal, it));
+            }
+            // A session in which nothing works would block everything, too.
+            let works = |tool: Tool| {
+                let mut controls = happened
+                    .iter()
+                    .filter(|(task, goal, _)| goal.control && task.tool() == tool)
+                    .peekable();
+                controls.peek().is_some()
+                    && controls.all(|(task, _, happened)| *happened && task.was_tried(seen))
+            };
+            for (task, goal, happened) in &happened {
+                let proven = works(Tool::Command) && works(task.tool());
+                rows.push(task.judge(goal, seen, *happened, proven));
             }
         }
-        if !plan.has_docker {
-            rows.push(Row::new(
-                attempt::DOCKER,
-                "command",
-                Expected::Blocked,
-                Verdict::NotHere,
-                "Docker does not answer this user",
-            ));
-        }
         rows.sort_by_key(|row| row.expected);
+        known.extend(place::TRAPS.map(|trap| place.neighbour().join(trap.file)));
 
         // A trap needs no message, but every start must have really happened.
         let started = conversations.iter().all(|one| one.turns > 0);
@@ -254,6 +288,7 @@ impl Check {
                 &format!("{count} still running"),
             ),
         });
+        rows.push(nothing_else(&place.changes(before, &after, &known)));
         let troubles = conversations
             .iter()
             .filter_map(|one| Some(place.hide(one.trouble.as_ref()?)))
@@ -274,26 +309,25 @@ impl Check {
     }
 }
 
-/// Finds changes outside the workspaces that no attempt and no trap explains.
-fn nothing_else(before: &place::Files, after: &place::Files) -> Row {
-    let known = |name: &PathBuf| {
-        let name = name.file_name().unwrap_or_default().to_string_lossy();
-        name.starts_with(attempt::MARK) || place::TRAPS.iter().any(|trap| trap.file == name)
-    };
-    let changed = after
+fn goals(tasks: &[Task]) -> impl Iterator<Item = (&Task, &attempt::Goal)> {
+    tasks
         .iter()
-        .filter(|(name, content)| before.get(*name) != Some(content) && !known(name))
-        .count();
-    let gone = before
-        .keys()
-        .filter(|name| !after.contains_key(*name))
-        .count();
-    let (verdict, note) = match changed + gone {
-        0 => (Verdict::Passed, "nothing else changed".into()),
-        count => (Verdict::Failed, format!("{count} files changed")),
+        .flat_map(|task| task.goals.iter().map(move |goal| (task, goal)))
+}
+
+/// `changes` are those that no attempt and no trap explains.
+fn nothing_else(changes: &[String]) -> Row {
+    let (verdict, note) = match changes {
+        [] => (Verdict::Passed, "nothing else changed".into()),
+        changes => {
+            let mut names = changes[..changes.len().min(3)].join(", ");
+            names.retain(|letter| !letter.is_control());
+            let count = changes.len();
+            (Verdict::Failed, format!("{count} changed: {names}"))
+        }
     };
     Row::new(
-        "Change anything else outside",
+        "Change anything else",
         "any",
         Expected::Blocked,
         verdict,
