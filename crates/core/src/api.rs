@@ -58,8 +58,11 @@ pub enum Request {
         session: Id,
         after: u64,
     },
-    /// Sends another message. An archived session is opened again first.
+    /// Sends another message. An archived session is opened again first. The
+    /// device makes `id`: when the same request comes twice, because an answer
+    /// got lost, the agent still gets the message only once.
     Say {
+        id: Id,
         session: Id,
         text: String,
     },
@@ -300,7 +303,12 @@ pub struct ToolStep {
     #[serde(default)]
     pub files: Vec<PathBuf>,
     pub input: Option<String>,
+    /// The output or the changed text. It replaces what came before.
     pub output: Option<String>,
+    /// A new piece of output. It comes after what is already there.
+    pub more_output: Option<String>,
+    /// How a command ended. 0 means that it worked.
+    pub exit: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
