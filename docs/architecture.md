@@ -1,25 +1,21 @@
 # Architecture
 
 ```mermaid
-flowchart LR
-    phone["Android app"]
-    mac["Mac app or command-line tool"]
+flowchart TB
+    phone["Android app"] --> server
+    mac["Mac app or command-line tool"] --> server
+    server["Server on your VPS"]
+    server --> vpsDaemon
+    server --> macDaemon
     subgraph vps["Your VPS"]
-        server["Server"]
-        vpsDaemon["Daemon"]
-        vpsAgents["Agents"]
-        server --- vpsDaemon --> vpsAgents
+        vpsDaemon["Daemon"] --> vpsAgents["Agents"]
     end
     subgraph computer["Your Mac"]
-        macDaemon["Daemon"]
-        macAgents["Agents"]
-        macDaemon --> macAgents
+        macDaemon["Daemon"] --> macAgents["Agents"]
     end
-    phone --- server
-    mac --- server
-    mac --- macDaemon
-    server --- macDaemon
 ```
+
+On the Mac, the app and the command-line tool can also talk to the Mac's own daemon directly, without the server.
 
 Devices reach the server only through a private network. Everything that passes through the server is locked, so the server cannot read it. See [Security](security.md).
 
