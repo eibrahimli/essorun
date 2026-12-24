@@ -42,6 +42,7 @@ impl Place {
                 read_only: vec!["/project/.git".into()],
                 hidden: vec!["/keys".into()],
             },
+            rules: Some("Be kind.".into()),
         }
     }
 
@@ -172,6 +173,8 @@ async fn claude_code_gets_its_sandbox_settings_both_times() {
         let options = &state["meta"]["claudeCode"]["options"];
         assert_eq!(options["settingSources"], serde_json::json!([]));
         assert_eq!(options["strictMcpConfig"], true);
+        let rules = state["meta"]["systemPrompt"]["append"].as_str().unwrap();
+        assert!(rules.contains("CLAUDE.md") && rules.ends_with("Be kind."));
     }
 }
 
@@ -300,6 +303,8 @@ async fn codex_gets_limits_that_a_project_cannot_change() {
     assert_eq!(read("temp"), temp);
     assert_eq!(config["projects"][workspace]["trust_level"], "untrusted");
     assert_eq!(config["features"]["hooks"], false);
+    let rules = config["developer_instructions"].as_str().unwrap();
+    assert!(rules.contains("AGENTS.md") && rules.ends_with("Be kind."));
     let files = &config["permissions"]["essorun"]["filesystem"];
     assert_eq!(files["/keys"], "deny");
     assert_eq!(files["/project/.git"], "read");

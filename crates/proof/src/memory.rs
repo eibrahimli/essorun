@@ -15,7 +15,6 @@ use std::{
 
 use essorun_agent::{
     Agent, AgentCommand, AgentEvent, AgentKind, Installed, SessionLimits, StartOptions, TurnEnd,
-    process,
 };
 use serde::Serialize;
 use tokio::{
@@ -155,7 +154,7 @@ pub async fn run(installed: &Installed, options: Options) -> Result<bool> {
         println!("This is a debug build. A release build of Essorun itself needs less.");
     }
     let Some(kind) = options.agent else {
-        let own = Measurement::new(look(&[]));
+        let own = Measurement::new(look(&mut []));
         println!("\nEssorun without an agent: {}", cell(own.idle.own));
         println!("The goal for the daemon is less than 50 MB.");
         let known = own.unknown == 0;
@@ -282,7 +281,6 @@ async fn work(
         let begin = Instant::now();
         measurement.add(look(sessions));
         for session in sessions.iter_mut() {
-            session.agent.look();
             session.read_events()?;
         }
         pause = PAUSE.max(begin.elapsed() * PAUSE_FOR_LOOK);
@@ -299,6 +297,7 @@ async fn start(plan: Plan, limits: SessionLimits) -> essorun_agent::Result<Sessi
     let options = StartOptions {
         kind: plan.kind,
         limits,
+        rules: None,
     };
     let (mut agent, events) = Agent::start(&plan.command, options).await?;
     agent.open().await?;
@@ -336,14 +335,10 @@ impl Session {
 }
 
 /// Measures everything once.
-fn look(sessions: &[Session]) -> Memory {
+fn look(sessions: &mut [Session]) -> Memory {
     let families: Vec<(i32, Vec<i32>)> = sessions
-        .iter()
-        .map(|session| {
-            let root = session.agent.pid();
-            let family = process::family(root);
-            (root, family.iter().map(|process| process.pid).collect())
-        })
+        .iter_mut()
+        .map(|session| (session.agent.pid(), session.agent.programs()))
         .collect();
     Memory::add_up(std::process::id().cast_signed(), &families, reading::read)
 }
@@ -519,6 +514,8 @@ Share                     10.0 %            20.0 %
     #[cfg(target_os = "linux")]
     mod with_the_fake_agent {
         use std::future::pending;
+
+        use essorun_agent::process;
 
         use super::*;
 

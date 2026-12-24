@@ -156,24 +156,31 @@ impl Running {
             .unwrap_or_default()
     }
 
-    /// Remembers what runs now, so that it can be stopped later.
-    pub fn look(&mut self) {
-        for process in family(self.pid) {
+    /// Remembers what runs now, so that it can be stopped later, and says what it is.
+    pub fn look(&mut self) -> Vec<i32> {
+        if let Some(cage) = &self.cage {
+            return cage.members();
+        }
+        let all = list();
+        for process in family_in(&all, self.pid) {
             self.seen.insert(process.pid, process.started);
         }
+        self.alive_in(&all).map(|process| process.pid).collect()
     }
 
     fn alive(&self) -> Vec<Process> {
+        let all = list();
+        self.alive_in(&all).copied().collect()
+    }
+
+    fn alive_in<'a>(&'a self, all: &'a [Process]) -> impl Iterator<Item = &'a Process> {
         let caged = self.cage.as_ref().map(cage::Cage::members);
         let caged = caged.unwrap_or_default();
-        list()
-            .into_iter()
-            .filter(|process| {
-                process.group == self.pid
-                    || caged.contains(&process.pid)
-                    || self.seen.get(&process.pid) == Some(&process.started)
-            })
-            .collect()
+        all.iter().filter(move |process| {
+            process.group == self.pid
+                || caged.contains(&process.pid)
+                || self.seen.get(&process.pid) == Some(&process.started)
+        })
     }
 
     /// Stops the program and everything that it started. Its input must be

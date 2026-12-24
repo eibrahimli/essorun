@@ -36,6 +36,15 @@ impl AgentKind {
         }
     }
 
+    /// The file in which a project keeps its rules for this agent. Under our
+    /// limits the agents do not read it by themselves.
+    pub fn rules_file(self) -> &'static str {
+        match self {
+            AgentKind::Codex => "AGENTS.md",
+            AgentKind::ClaudeCode => "CLAUDE.md",
+        }
+    }
+
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.id() == id)
     }

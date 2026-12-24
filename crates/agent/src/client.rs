@@ -33,6 +33,10 @@ const PATIENCE: Duration = Duration::from_secs(3);
 pub struct StartOptions {
     pub kind: AgentKind,
     pub limits: SessionLimits,
+    /// The text of [`AgentKind::rules_file`]. Take it from a commit and not from
+    /// the workspace, where an earlier agent could have changed it or made it a
+    /// link to a hidden file.
+    pub rules: Option<String>,
 }
 
 /// What the agent says that it can do.
@@ -53,6 +57,7 @@ pub struct AgentFeatures {
 pub struct Agent {
     kind: AgentKind,
     limits: SessionLimits,
+    rules: Option<String>,
     connection: ConnectionTo<AgentRole>,
     features: AgentFeatures,
     session: Option<String>,
@@ -68,7 +73,7 @@ impl Agent {
         command: &AgentCommand,
         options: StartOptions,
     ) -> Result<(Self, mpsc::UnboundedReceiver<AgentEvent>)> {
-        let extra = session::environment(options.kind, &options.limits);
+        let extra = session::environment(options.kind, &options.limits, options.rules.as_deref());
         let (running, stdin, stdout) = Running::start(command, &options.limits.workspace, &extra)?;
         let (sender, receiver) = mpsc::unbounded_channel();
         let events = Events(sender);
@@ -121,6 +126,7 @@ impl Agent {
         let mut agent = Self {
             kind: options.kind,
             limits: options.limits,
+            rules: options.rules,
             connection,
             features: AgentFeatures::default(),
             session: None,
@@ -169,8 +175,9 @@ impl Agent {
 
     /// Opens a new conversation, already limited to the workspace.
     pub async fn open(&mut self) -> Result<OpenedSession> {
-        let request = acp::NewSessionRequest::new(self.limits.workspace.clone())
-            .meta(session::meta(self.kind, &self.limits));
+        let request = acp::NewSessionRequest::new(self.limits.workspace.clone()).meta(
+            session::meta(self.kind, &self.limits, self.rules.as_deref()),
+        );
         let answer = self
             .wait(
                 START,
@@ -184,7 +191,7 @@ impl Agent {
 
     /// Continues an earlier conversation, with the same limits as a new one.
     pub async fn continue_session(&mut self, id: &str) -> Result<OpenedSession> {
-        let meta = session::meta(self.kind, &self.limits);
+        let meta = session::meta(self.kind, &self.limits, self.rules.as_deref());
         let workspace = self.limits.workspace.clone();
         let (modes, options) = if self.features.can_resume {
             let request = acp::ResumeSessionRequest::new(id.to_owned(), workspace).meta(meta);
@@ -309,10 +316,11 @@ impl Agent {
         Ok(true)
     }
 
-    /// Remembers which programs the agent started. Call it now and then while
+    /// Lists the connector and every program that belongs to it. Without a
+    /// control group ([`Agent::is_caged`] is false), call it now and then while
     /// the agent works, so that [`Agent::stop`] finds them all.
-    pub fn look(&mut self) {
-        self.running.look();
+    pub fn programs(&mut self) -> Vec<i32> {
+        self.running.look()
     }
 
     /// Stops the agent and every program that it started.

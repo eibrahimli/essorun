@@ -35,6 +35,9 @@ pub struct OpenedSession {
     pub settings: Vec<Setting>,
 }
 
+/// Codex gets the rules in a variable, and Linux limits the size of those.
+const MOST_RULES: usize = 48 * 1024;
+
 /// The mode in which an agent works freely inside its workspace.
 pub(crate) fn mode(kind: AgentKind) -> &'static str {
     match kind {
@@ -45,13 +48,20 @@ pub(crate) fn mode(kind: AgentKind) -> &'static str {
 
 /// Settings that an agent reads when it starts. They come on top of the clean
 /// environment.
-pub(crate) fn environment(kind: AgentKind, limits: &SessionLimits) -> Vec<(OsString, OsString)> {
+pub(crate) fn environment(
+    kind: AgentKind,
+    limits: &SessionLimits,
+    rules: Option<&str>,
+) -> Vec<(OsString, OsString)> {
     let temp = limits.temp.clone().into_os_string();
     let mut environment = vec![("TMPDIR".into(), temp.clone())];
     match kind {
         AgentKind::Codex => {
             environment.push(("INITIAL_AGENT_MODE".into(), mode(kind).into()));
-            environment.push(("CODEX_CONFIG".into(), codex(limits).to_string().into()));
+            environment.push((
+                "CODEX_CONFIG".into(),
+                codex(limits, rules).to_string().into(),
+            ));
         }
         AgentKind::ClaudeCode => {
             environment.push(("CLAUDE_CODE_TMPDIR".into(), temp));
@@ -70,7 +80,10 @@ pub(crate) fn environment(kind: AgentKind, limits: &SessionLimits) -> Vec<(OsStr
 ///   profile of our own, such a command stays inside.
 /// - Everybody can use `/tmp`. The session gets a folder of its own instead.
 /// - Hooks run outside the sandbox.
-fn codex(limits: &SessionLimits) -> Value {
+///
+/// Codex does not read `AGENTS.md` in an "untrusted" project, so Essorun sends
+/// the text of it.
+fn codex(limits: &SessionLimits, rules: Option<&str>) -> Value {
     let mut files = Map::new();
     files.insert(text(&limits.temp), json!("write"));
     for folder in &limits.read_only {
@@ -84,7 +97,7 @@ fn codex(limits: &SessionLimits) -> Value {
         text(&limits.workspace),
         json!({ "trust_level": "untrusted" }),
     );
-    json!({
+    let mut config = json!({
         "default_permissions": "essorun",
         "permissions": { "essorun": { "extends": ":workspace", "filesystem": files } },
         "sandbox_workspace_write": {
@@ -93,15 +106,34 @@ fn codex(limits: &SessionLimits) -> Value {
         },
         "projects": projects,
         "features": { "hooks": false },
-    })
+    });
+    if let Some(rules) = rules {
+        config["developer_instructions"] = json!(introduce(AgentKind::Codex, rules));
+    }
+    config
+}
+
+fn introduce(kind: AgentKind, rules: &str) -> String {
+    let file = kind.rules_file();
+    let mut end = rules.len().min(MOST_RULES);
+    while !rules.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "The rules of this project, from its {file}:\n\n{}",
+        &rules[..end]
+    )
 }
 
 /// Extra settings that go with opening and with continuing a conversation.
-pub(crate) fn meta(kind: AgentKind, limits: &SessionLimits) -> Option<Meta> {
-    let meta = match kind {
+pub(crate) fn meta(kind: AgentKind, limits: &SessionLimits, rules: Option<&str>) -> Option<Meta> {
+    let mut meta = match kind {
         AgentKind::Codex => return None,
         AgentKind::ClaudeCode => claude_code(limits),
     };
+    if let Some(rules) = rules {
+        meta["systemPrompt"] = json!({ "append": introduce(kind, rules) });
+    }
     meta.as_object().cloned()
 }
 
@@ -111,7 +143,7 @@ pub(crate) fn meta(kind: AgentKind, limits: &SessionLimits) -> Option<Meta> {
 /// settings file is read at all.
 ///
 /// The price is that Claude Code does not find `CLAUDE.md` by itself any more.
-/// That is why it is told to read it.
+/// That is why Essorun sends the text of it.
 fn claude_code(limits: &SessionLimits) -> Value {
     let hidden = limits.hidden.iter().map(|folder| text(folder));
     let no_reading = limits
@@ -144,8 +176,6 @@ fn claude_code(limits: &SessionLimits) -> Value {
                 },
             },
         } },
-        "systemPrompt": { "append": "If the working folder has a file named CLAUDE.md \
-            or AGENTS.md, read it before you start, and follow the rules in it." },
     })
 }
 

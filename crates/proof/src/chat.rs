@@ -42,6 +42,7 @@ pub async fn run(installed: &Installed, options: Options) -> Result<bool> {
         Some(workspace) => workspace.canonicalize()?,
         None => std::env::current_dir()?,
     };
+    let rules = std::fs::read_to_string(workspace.join(options.agent.rules_file())).ok();
     let temp = workspace.join(".essorun-temp");
     std::fs::create_dir_all(&temp)?;
     let start = StartOptions {
@@ -52,6 +53,7 @@ pub async fn run(installed: &Installed, options: Options) -> Result<bool> {
             read_only: Vec::new(),
             hidden: Vec::new(),
         },
+        rules,
     };
     let command = installed.command(options.agent)?;
     let (mut agent, mut events) = Agent::start(&command, start).await?;
