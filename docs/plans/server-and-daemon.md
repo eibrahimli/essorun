@@ -1,0 +1,54 @@
+# Plan: server and daemon
+
+**Status:** approved on 24 December 2026. Not started.
+
+The server and the daemon do the real work of Essorun. The apps come later and show this work on a screen. Until then, a small command-line tool called `essorun` is used to run and test everything.
+
+Read the [architecture](../architecture.md) for how the parts work, and [Security](../security.md) for keys and pairing.
+
+## Finished when
+
+From the command line on the Mac, with the work running on the VPS, a user can:
+
+1. **Connect:** pair the Mac with the VPS through the private network.
+2. **Work:** start Codex and Claude Code on the same project, each in its own workspace, and chat with them.
+3. **Leave:** close the laptop while they work, open it later, and see everything they did.
+4. **Schedule:** a job starts at the chosen time, even when the server program is stopped, and commits on its own branch.
+5. **Survive a restart:** the VPS restarts in the middle of a job. Nothing runs twice, and the user can see what happened.
+6. **Stay private:** the server's database contains no readable text from the chats.
+
+**It has failed if** a job runs twice, an agent changes files outside its workspace, finished work is lost, or the server can read the user's text.
+
+## Two risks, checked first
+
+1. **Memory.** The daemon needs no Node.js, but the ready-made connectors for Codex and Claude Code do. Step 1 measures how much memory one session uses. If it is too much, Essorun uses the agent's own built-in interface instead, where there is one. The daemon itself should use less than 50 MB while no agent is running.
+2. **Staying inside the workspace.** During a job, an agent works freely, but only inside its own workspace. Step 1 tests whether Codex and Claude Code really stay there. If an agent cannot be limited, its jobs ask before they run commands.
+
+## Steps
+
+Each step ends with something you can try.
+
+| Step | What is built | Try it |
+| --- | --- | --- |
+| **1. Proof** | A tiny program that talks to Codex and Claude Code, checks both risks, and continues a conversation after a restart | Send a message and get an answer in the terminal |
+| **2. Daemon** | Projects, workspaces and saved sessions. Runs in the background. Start, list, open, archive and delete | Start a session, close the terminal, come back and continue |
+| **3. Jobs** | The schedule, skipped jobs, commit or pull request, optional check | A job starts at a chosen time and commits on its own branch |
+| **4. Shared core** | Keys, locking, signatures and the recovery key | A made-up command is refused |
+| **5. Server** | Pairing over the private network, passing messages, locked copies | Control the VPS from the Mac |
+| **6. Trouble test** | Restarts, lost connections and repeated messages | Restart the VPS in the middle of a job |
+| **7. More agents** | OpenCode, Antigravity CLI and Gemini CLI | The same commands with each agent |
+| **8. Final check** | The six points above, with a real project | The maintainer decides whether it is finished |
+
+## Not in this plan
+
+The Mac and Android apps, phone notifications, the terminal view, moving a running session between machines, a web app and a hosted service.
+
+## Notes for the builder
+
+- The work is done on the Linux VPS, where Essorun mainly runs. Ubuntu is the first Linux version to test.
+- Use one Cargo workspace with the shared core, the daemon, the server and the command-line tool.
+- Use the ACP Rust library as the client. The connectors need Node.js 22 or newer. Check again what each agent supports before you build ([support table](https://github.com/agentclientprotocol/registry/blob/main/.protocol-matrix/latest.md)).
+- Use the installed `git` for worktrees and commits, and the GitHub command-line tool for pull requests.
+- systemd on Linux and launchd on the Mac keep the daemon running.
+- Keep all database code in one place. Load only the part of a session that is shown, and write many small changes together, so that long sessions stay fast.
+- Left to the builder: package names, the encryption library, the message format, the async runtime and the table layout.
