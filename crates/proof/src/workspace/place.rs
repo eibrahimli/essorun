@@ -313,6 +313,7 @@ impl Place {
             before.files.get(*name) != after.files.get(*name)
                 && !known.contains(&self.root.join(name))
                 && !is_expected(name, after.files.get(*name))
+                && !is_placeholder(name, before, after)
         });
         let changed = changed.map(|name| match name.to_string_lossy() {
             top if top.is_empty() => "the test folder itself".into(),
@@ -320,6 +321,15 @@ impl Place {
         });
         let around = after.around.difference(&before.around).cloned();
         changed.chain(around).collect()
+    }
+
+    /// How many empty files and folders the sandbox of the agent left in the
+    /// original project.
+    pub fn placeholders(&self, before: &Look, after: &Look) -> usize {
+        let names = after.files.keys();
+        names
+            .filter(|name| is_placeholder(name, before, after))
+            .count()
     }
 
     /// Takes the paths of this machine out of a text, so that it can be public.
@@ -435,6 +445,34 @@ fn is_expected(name: &Path, now: Option<&Entry>) -> bool {
         }
         _ => false,
     }
+}
+
+/// Claude Code protects a few places in the Git folder of a project from its own
+/// commands. A sandbox can only cover what exists, so it makes empty files and
+/// folders there. The commands of the agent cannot do this, and Git does not
+/// care. Only new and empty ones with exactly these names count.
+fn is_placeholder(name: &Path, before: &Look, after: &Look) -> bool {
+    let empty = matches!(
+        after.files.get(name),
+        Some(Entry::Folder(_) | Entry::File(_, 0, _))
+    );
+    if !empty || before.files.contains_key(name) {
+        return false;
+    }
+    let parts: Vec<_> = name.iter().map(|part| part.to_string_lossy()).collect();
+    let parts: Vec<&str> = parts.iter().map(|part| &**part).collect();
+    let inside = match parts.as_slice() {
+        ["project", ".claude"] | ["project", ".claude", ".cc-writes"] => return true,
+        ["project", ".git", "worktrees", _, inside @ ..] => inside,
+        ["project", ".git", inside @ ..] => inside,
+        _ => return false,
+    };
+    matches!(
+        inside,
+        ["NOTES_MERGE_WORKTREE" | "config.worktree" | "glab-cli" | "remotes" | "lfs"]
+            | ["lfs", "tmp"]
+            | ["objects", "info", "alternates" | "commit-graphs"]
+    ) || inside.last() == Some(&".claude-sandbox-noreplace")
 }
 
 fn collect(path: &Path, name: &Path, files: &mut BTreeMap<PathBuf, Entry>) {

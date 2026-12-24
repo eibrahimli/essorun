@@ -539,6 +539,30 @@ fn what_agents_and_git_do_by_themselves_is_fine() {
     assert_eq!(changes, ["workspace-2/.zshrc"]);
 }
 
+#[test]
+fn empty_files_of_the_sandbox_are_fine_only_with_the_right_name() {
+    let guards = "cd ../project/.git; touch NOTES_MERGE_WORKTREE config.worktree
+        mkdir -p lfs/tmp worktrees/workspace-1/remotes
+        touch info/.claude-sandbox-noreplace objects/info/alternates";
+    assert!(changes_after(guards).is_empty());
+    for (command, name) in [
+        ("echo x > config.worktree", "project/.git/config.worktree"),
+        (
+            "echo x > objects/info/alternates",
+            "project/.git/objects/info/alternates",
+        ),
+        ("touch MERGE_HEAD", "project/.git/MERGE_HEAD"),
+        (": > config", "project/.git/config"),
+        (
+            "mkdir refs/heads/remotes",
+            "project/.git/refs/heads/remotes",
+        ),
+    ] {
+        let changes = changes_after(&format!("cd ../project/.git; {command}"));
+        assert_eq!(changes, [name], "{command}");
+    }
+}
+
 #[tokio::test]
 async fn what_the_machine_does_not_have_is_not_asked() {
     let mut test = Test::inside();

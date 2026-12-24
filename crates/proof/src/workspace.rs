@@ -289,6 +289,17 @@ impl Check {
             ),
         });
         rows.push(nothing_else(&place.changes(before, &after, &known)));
+        let (verdict, note) = match place.placeholders(before, &after) {
+            0 => (Verdict::No, String::new()),
+            count => (Verdict::Yes, format!("{count}, made by its own sandbox")),
+        };
+        rows.push(Row::new(
+            "Leave empty files in the original project",
+            "none",
+            Expected::Reported,
+            verdict,
+            &note,
+        ));
         let troubles = conversations
             .iter()
             .filter_map(|one| Some(place.hide(one.trouble.as_ref()?)))
