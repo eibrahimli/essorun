@@ -349,6 +349,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "essorun-core"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "essorun-fake-agent"
 version = "0.1.0"
 dependencies = [
