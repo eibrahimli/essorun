@@ -50,7 +50,8 @@ pub struct Options {
     #[arg(long = "set", value_name = "SETTING=VALUE")]
     settings: Vec<String>,
     /// How long the agents rest after the answer, before the idle measurement.
-    #[arg(long, value_name = "SECONDS", default_value_t = 10)]
+    /// Codex still gives memory back after ten seconds, so take a long time.
+    #[arg(long, value_name = "SECONDS", default_value_t = 60)]
     rest: u64,
     /// Also write the numbers to this file.
     #[arg(long, value_name = "FILE")]
@@ -419,7 +420,10 @@ fn table(name: &str, measurement: &Measurement, machine_kb: u64) -> String {
         let [idle, highest] = [idle, highest].map(|memory| mb(memory.total.swap_kb));
         rows.push(("Moved to disk", idle, highest));
     }
-    let mut text = format!("{name}, sessions: {}\n", measurement.sessions);
+    let mut text = format!(
+        "{name}, sessions: {}, looks: {}\n",
+        measurement.sessions, measurement.looks
+    );
     for (label, idle, highest) in rows {
         // Writing to a text cannot fail.
         let _ = writeln!(text, "{label:<14}{idle:>18}{highest:>18}");
@@ -472,7 +476,7 @@ mod tests {
         measurement.add(memory(group(1, 0, 45 * 1024)));
         measurement.sessions = 1;
         let expected = "\
-Codex, sessions: 1
+Codex, sessions: 1, looks: 2
                             Idle           Highest
 Essorun                   5.0 MB            5.0 MB
 Connector                50.0 MB           50.0 MB
