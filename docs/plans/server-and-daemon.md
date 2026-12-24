@@ -59,7 +59,7 @@ Each step has its own pull request, and each one builds on the one before it.
 
 | Step | Status |
 | --- | --- |
-| 1. Proof | Being built |
+| 1. Proof | Built and tested on Ubuntu ([results](../results/step-1-proof.md)). The check on the Mac is open |
 | 2. Daemon | Not started |
 | 3. Jobs | Not started |
 | 4. Shared core | Not started |
