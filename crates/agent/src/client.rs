@@ -74,7 +74,12 @@ impl Agent {
         options: StartOptions,
     ) -> Result<(Self, mpsc::UnboundedReceiver<AgentEvent>)> {
         let extra = session::environment(options.kind, &options.limits, options.rules.as_deref());
-        let (running, stdin, stdout) = Running::start(command, &options.limits.workspace, &extra)?;
+        let (running, stdin, stdout) = Running::start(
+            command,
+            &options.limits.workspace,
+            &options.limits.temp,
+            &extra,
+        )?;
         let (sender, receiver) = mpsc::unbounded_channel();
         let events = Events(sender);
         let (hang_up, hung_up) = oneshot::channel::<()>();

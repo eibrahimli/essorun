@@ -8,8 +8,9 @@
 //! - On Linux, when systemd runs us, every agent gets a control group (cgroup).
 //!   No program can leave it, so everything in it can be stopped for certain.
 //! - Everywhere else we remember every descendant that we have seen, by number
-//!   and start time. A program that starts another one and ends at once, between
-//!   two looks, can be missed this way.
+//!   and start time. For a program whose parent ended before we looked, we ask
+//!   for its folder for temporary files, which belongs to one agent only and is
+//!   passed on to every program. A program that hides this can be missed.
 
 use std::{collections::BTreeMap, process::Stdio, sync::Arc, time::Duration};
 
@@ -81,6 +82,8 @@ pub(crate) struct Running {
     child: Child,
     seen: BTreeMap<i32, u64>,
     cage: Option<cage::Cage>,
+    /// The folder for temporary files, in the way it stands in the environment.
+    mark: String,
     stderr: Arc<std::sync::Mutex<Tail>>,
     stopped: bool,
 }
@@ -90,6 +93,7 @@ impl Running {
     pub fn start(
         command: &AgentCommand,
         folder: &std::path::Path,
+        temp: &std::path::Path,
         extra_env: &[(std::ffi::OsString, std::ffi::OsString)],
     ) -> Result<(Self, ChildStdin, ChildStdout)> {
         let mut child = Command::new(&command.program)
@@ -99,6 +103,7 @@ impl Running {
             .envs(clean_environment())
             .envs(command.env.iter().cloned())
             .envs(extra_env.iter().cloned())
+            .env("TMPDIR", temp)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -132,6 +137,7 @@ impl Running {
             seen: BTreeMap::new(),
             // The program is still loading, so it has not started anything yet.
             cage: cage::Cage::around(pid),
+            mark: format!("TMPDIR={}", temp.display()),
             stderr: tail,
             stopped: false,
         };
@@ -188,6 +194,7 @@ impl Running {
     pub async fn stop(mut self, patience: Duration) -> StopReport {
         let mut report = StopReport::default();
         self.look();
+        self.look_for_orphans();
         if !self.wait_until_gone(patience).await {
             report.forced = true;
             self.signal(Signal::SIGTERM);
@@ -196,9 +203,24 @@ impl Running {
                 self.wait_until_gone(Duration::from_secs(5)).await;
             }
         }
+        // Something could have been started while we were stopping the others.
+        self.look_for_orphans();
+        if !self.alive().is_empty() {
+            self.signal(Signal::SIGKILL);
+            self.wait_until_gone(Duration::from_secs(1)).await;
+        }
         report.left_running = self.alive().iter().map(|process| process.pid).collect();
         self.stopped = report.left_running.is_empty();
         report
+    }
+
+    /// Finds programs that belong to us, although nothing leads to them any more.
+    fn look_for_orphans(&mut self) {
+        if self.cage.is_none() {
+            for process in system::with_mark(&self.mark) {
+                self.seen.insert(process.pid, process.started);
+            }
+        }
     }
 
     async fn wait_until_gone(&mut self, patience: Duration) -> bool {
@@ -238,6 +260,7 @@ impl Drop for Running {
     fn drop(&mut self) {
         if !self.stopped {
             self.look();
+            self.look_for_orphans();
             self.signal(Signal::SIGKILL);
         }
     }
@@ -361,6 +384,19 @@ mod system {
             .collect()
     }
 
+    /// The programs of this user that have `mark` in their environment. The
+    /// environment can hold secrets, so nothing of it is kept.
+    pub fn with_mark(mark: &str) -> Vec<Process> {
+        let marked = |process: &Process| {
+            let environment = std::fs::read(format!("/proc/{}/environ", process.pid));
+            environment.is_ok_and(|all| {
+                all.split(|byte| *byte == 0)
+                    .any(|one| one == mark.as_bytes())
+            })
+        };
+        list().into_iter().filter(marked).collect()
+    }
+
     fn read(pid: i32) -> Option<Process> {
         parse(
             pid,
@@ -399,6 +435,26 @@ mod system {
         };
         let text = String::from_utf8_lossy(&output.stdout);
         text.lines().filter_map(parse).collect()
+    }
+
+    /// The programs of this user that have `mark` in their environment. The Mac
+    /// does not show the environment of its own programs, such as `/bin/sh`.
+    pub fn with_mark(mark: &str) -> Vec<Process> {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-xEww", "-o", "pid=,command="])
+            .output();
+        let Ok(output) = output else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let marked: Vec<i32> = text
+            .lines()
+            .filter(|line| line.split(' ').any(|word| word == mark))
+            .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+            .collect();
+        let all = list().into_iter();
+        all.filter(|process| marked.contains(&process.pid))
+            .collect()
     }
 
     pub(super) fn parse(line: &str) -> Option<Process> {
@@ -466,6 +522,32 @@ mod tests {
         assert!(tail.text().ends_with("line 4999"));
         tail.push("ä".repeat(Tail::MOST));
         assert!(tail.text().len() <= Tail::MOST + 1);
+    }
+
+    /// The program starts another one in a group of its own and ends at once.
+    /// Nothing leads to the other one any more, and there is no control group.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_orphan_is_found_without_a_control_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let command = AgentCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "setsid sleep 300 & echo $! > \"$TMPDIR/pid\"".into(),
+            ],
+            env: Vec::new(),
+        };
+        let started = Running::start(&command, temp.path(), temp.path(), &[]);
+        let (mut running, _stdin, _stdout) = started.unwrap();
+        running.cage = None;
+        running.child.wait().await.unwrap();
+        let orphan = std::fs::read_to_string(temp.path().join("pid")).unwrap();
+        let orphan: i32 = orphan.trim().parse().unwrap();
+        let alive = || list().iter().any(|process| process.pid == orphan);
+        assert!(alive());
+        let report = running.stop(Duration::from_millis(100)).await;
+        assert!(report.left_running.is_empty() && !alive());
     }
 
     #[cfg(target_os = "linux")]

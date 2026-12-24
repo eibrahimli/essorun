@@ -222,7 +222,10 @@ impl Fake {
             .append(true)
             .open(self.options.state.join("messages.log"))
             .expect("the log can be opened");
-        writeln!(log, "{}", text.replace('\n', " | ")).expect("the log can be written");
+        // One single write, because several fake agents can share this file.
+        let line = text.replace('\n', " | ") + "\n";
+        log.write_all(line.as_bytes())
+            .expect("the log can be written");
         for line in text.lines() {
             match self.order(session, line) {
                 Next::Go => {}

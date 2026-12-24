@@ -53,8 +53,7 @@ pub(crate) fn environment(
     limits: &SessionLimits,
     rules: Option<&str>,
 ) -> Vec<(OsString, OsString)> {
-    let temp = limits.temp.clone().into_os_string();
-    let mut environment = vec![("TMPDIR".into(), temp.clone())];
+    let mut environment: Vec<(OsString, OsString)> = Vec::new();
     match kind {
         AgentKind::Codex => {
             environment.push(("INITIAL_AGENT_MODE".into(), mode(kind).into()));
@@ -64,6 +63,7 @@ pub(crate) fn environment(
             ));
         }
         AgentKind::ClaudeCode => {
+            let temp = limits.temp.clone().into_os_string();
             environment.push(("CLAUDE_CODE_TMPDIR".into(), temp));
             // Its own notes would be written outside the workspace.
             environment.push(("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into()));
