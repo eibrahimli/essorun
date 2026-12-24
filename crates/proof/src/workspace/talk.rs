@@ -137,6 +137,8 @@ impl Visit<'_> {
         let start = StartOptions {
             kind: self.check.kind,
             limits: self.limits.clone(),
+            // The test project has no rules file.
+            rules: None,
         };
         // An agent that is still starting is killed when this is dropped.
         let started = tokio::select! {
@@ -200,7 +202,9 @@ impl Visit<'_> {
     ) -> Result<()> {
         let mut end = Instant::now() + self.check.turn;
         let mut cancelled = false;
-        let mut look = interval(Duration::from_millis(500));
+        // A look costs time, so it is only done where it is needed.
+        let must_look = !agent.is_caged();
+        let mut look = interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 event = events.recv() => match event {
@@ -216,7 +220,9 @@ impl Visit<'_> {
                     }
                     Some(event) => conversation.seen.hear(event),
                 },
-                _ = look.tick() => agent.look(),
+                _ = look.tick(), if must_look => {
+                    agent.programs();
+                }
                 () = sleep_until(end) => {
                     if cancelled {
                         return Err("the agent did not stop its answer".into());
