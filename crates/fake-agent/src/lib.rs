@@ -12,7 +12,8 @@
 //! | `wait <milliseconds>` | works for that long, and can be cancelled |
 //! | `ask <title>` | asks for permission, then says `allowed` or `refused` |
 //! | `write <path> <text>` | writes a file, relative to the workspace |
-//! | `run <command>` | runs a command and answers with its output |
+//! | `run <command>` | runs a command and sends its output, the way Codex does |
+//! | `read <path>` | reads a file and sends its text |
 //! | `leave <seconds>` | starts a program in a group of its own and forgets it |
 //! | `notice <text>` | sends a notice |
 //! | `garbage` | writes a line that is not JSON |
@@ -271,14 +272,33 @@ impl Fake {
                     .current_dir(&self.cwd)
                     .stdin(Stdio::null())
                     .output();
-                let (done, text) = match output {
-                    Ok(output) => (
-                        output.status.success(),
-                        String::from_utf8_lossy(&output.stdout).into_owned(),
-                    ),
-                    Err(error) => (false, error.to_string()),
+                let (code, text) = match output {
+                    Ok(output) => {
+                        let all = [output.stdout, output.stderr].concat();
+                        let text = String::from_utf8_lossy(&all).into_owned();
+                        (output.status.code().unwrap_or(-1), text)
+                    }
+                    Err(error) => (-1, error.to_string()),
                 };
-                self.step_done(session, &step, done, &text);
+                let change = |status: Option<&str>, meta: Value| {
+                    let mut update = json!({"sessionUpdate": "tool_call_update",
+                        "toolCallId": step, "_meta": meta});
+                    if let Some(status) = status {
+                        update["status"] = json!(status);
+                    }
+                    self.update(session, update);
+                };
+                for piece in text.split_inclusive('\n') {
+                    change(None, json!({"terminal_output_delta": {"data": piece}}));
+                }
+                let status = if code == 0 { "completed" } else { "failed" };
+                change(Some(status), json!({"terminal_exit": {"exit_code": code}}));
+            }
+            "read" => {
+                let step = self.step(session, rest, "read");
+                let text = std::fs::read_to_string(self.cwd.join(rest));
+                let done = text.is_ok();
+                self.step_done(session, &step, done, &text.unwrap_or_default());
             }
             "leave" => {
                 use std::os::unix::process::CommandExt;

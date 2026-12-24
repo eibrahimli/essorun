@@ -54,8 +54,12 @@ pub struct ToolStep {
     pub state: Option<ToolState>,
     /// Files that the step reads or changes.
     pub files: Vec<PathBuf>,
-    /// The output or the changed text, when the agent sends it.
+    /// The output or the changed text. It replaces what came before.
     pub output: Option<String>,
+    /// A new piece of output. It comes after what is already there.
+    pub more_output: Option<String>,
+    /// How a command ended. 0 means that it worked.
+    pub exit: Option<i32>,
     /// The exact input of the tool as JSON, such as the full command.
     pub input: Option<String>,
 }
@@ -233,6 +237,8 @@ impl Events {
                 state: Some(tool_state(call.status)),
                 files: call.locations.into_iter().map(|at| at.path).collect(),
                 output: tool_output(call.content),
+                more_output: terminal_output(call.meta.as_ref()),
+                exit: terminal_exit(call.meta.as_ref()),
                 input: call.raw_input.map(|input| input.to_string()),
             }),
             acp::SessionUpdate::ToolCallUpdate(update) => AgentEvent::Tool(update_to_step(update)),
@@ -272,6 +278,8 @@ pub(crate) fn update_to_step(update: acp::ToolCallUpdate) -> ToolStep {
             .map(|at| at.path)
             .collect(),
         output: fields.content.and_then(tool_output),
+        more_output: terminal_output(update.meta.as_ref()),
+        exit: terminal_exit(update.meta.as_ref()),
         input: fields.raw_input.map(|input| input.to_string()),
     }
 }
@@ -340,6 +348,18 @@ fn tool_output(content: Vec<acp::ToolCallContent>) -> Option<String> {
         })
         .collect();
     (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+/// Both connectors send the output of a command piece by piece in this place,
+/// which is not a part of the protocol itself.
+fn terminal_output(meta: Option<&acp::Meta>) -> Option<String> {
+    let data = meta?.get("terminal_output_delta")?.get("data")?;
+    data.as_str().map(str::to_owned)
+}
+
+fn terminal_exit(meta: Option<&acp::Meta>) -> Option<i32> {
+    let code = meta?.get("terminal_exit")?.get("exit_code")?;
+    code.as_i64().and_then(|code| i32::try_from(code).ok())
 }
 
 fn content_text(content: acp::ContentBlock) -> String {

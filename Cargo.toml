@@ -36,6 +36,10 @@ tempfile = "3"
 [profile.dev]
 debug = "line-tables-only"
 
+# Libraries build faster without it, and nobody looks into them.
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 4

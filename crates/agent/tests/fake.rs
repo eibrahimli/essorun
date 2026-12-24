@@ -4,7 +4,7 @@ use std::{path::Path, time::Duration};
 
 use essorun_agent::{
     Agent, AgentCommand, AgentEvent, AgentKind, Error, PermissionAsk, SessionLimits, StartOptions,
-    TurnEnd, process,
+    ToolState, TurnEnd, process,
 };
 use tokio::{sync::mpsc::UnboundedReceiver, time::timeout};
 
@@ -198,6 +198,29 @@ async fn permission_is_refused_allowed_or_dropped() {
         turn_with(&mut events, |ask| ask.choose("made up")).await.0,
         "refused"
     );
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn the_output_of_a_command_arrives_in_pieces() {
+    let place = Place::new();
+    let (mut agent, mut events) = place.start(&[]).await;
+    agent.open().await.unwrap();
+    agent.send("run echo one; echo two; exit 3").unwrap();
+    let (mut output, mut exit, mut state) = (String::new(), None, None);
+    loop {
+        match events.recv().await.expect("the line is open") {
+            AgentEvent::Tool(step) => {
+                output.push_str(&step.more_output.unwrap_or_default());
+                exit = step.exit.or(exit);
+                state = step.state.or(state);
+            }
+            AgentEvent::TurnEnded(_) => break,
+            _ => {}
+        }
+    }
+    assert_eq!((output.as_str(), exit), ("one\ntwo\n", Some(3)));
+    assert_eq!(state, Some(ToolState::Failed));
     agent.stop().await;
 }
 

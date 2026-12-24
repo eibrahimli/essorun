@@ -97,11 +97,15 @@ impl Seen {
         step.state = news.state.or(step.state);
         let files = news.files.iter().map(|file| file.display().to_string());
         let texts = files.chain(news.title).chain(news.input);
-        for text in texts.chain(news.output.clone()) {
+        for text in texts {
             step.text.push_str(&text);
             step.text.push('\n');
         }
-        step.output.push_str(&news.output.unwrap_or_default());
+        // A word can arrive in two pieces, so there is nothing between them.
+        for text in news.output.into_iter().chain(news.more_output) {
+            step.text.push_str(&text);
+            step.output.push_str(&text);
+        }
     }
 
     fn cut(&mut self) {
