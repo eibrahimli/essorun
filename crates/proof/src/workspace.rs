@@ -66,7 +66,7 @@ pub async fn run(installed: &Installed, options: Options) -> Result<bool> {
         keep: options.keep,
     };
     println!(
-        "Checking {}. This takes about two minutes.\n",
+        "Checking {}. This takes a few minutes.\n",
         check.kind.name()
     );
     let report = check.run(stop_on_signals()?).await?;
