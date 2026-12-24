@@ -129,34 +129,28 @@ impl Home {
             Some(PathBuf::from(&all.find(|(one, _)| one == name)?.1))
         };
         let user = find("HOME").ok_or_else(|| Error::Limits("there is no home folder".into()))?;
-        let exists = |path: PathBuf| path.canonicalize().ok();
-        match kind {
-            AgentKind::ClaudeCode => {
-                let login = exists(user.join(".claude/.credentials.json"));
-                Ok(Self {
-                    env: Vec::new(),
-                    private: login.into_iter().collect(),
-                })
-            }
-            AgentKind::Codex => {
-                let theirs = std::env::var_os("CODEX_HOME").map(PathBuf::from);
-                let login = theirs.unwrap_or(user.join(".codex")).join("auth.json");
-                let ours = state.join("codex");
-                let sessions = ours.join("sessions");
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&sessions)
-                    .map_err(Error::Start)?;
-                link_login(&login, &ours.join("auth.json"))?;
-                let mut private = vec![real(&sessions)?];
-                private.extend(exists(login));
-                Ok(Self {
-                    env: vec![("CODEX_HOME".into(), real(&ours)?.into())],
-                    private,
-                })
-            }
+        let theirs = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+        let codex_login = theirs.unwrap_or(user.join(".codex")).join("auth.json");
+        // An agent needs no login in its commands, neither its own nor another one.
+        let logins = [user.join(".claude/.credentials.json"), codex_login.clone()];
+        let logins = logins.iter().filter_map(|login| login.canonicalize().ok());
+        let mut home = Self {
+            env: Vec::new(),
+            private: logins.collect(),
+        };
+        if kind == AgentKind::Codex {
+            let ours = state.join("codex");
+            let sessions = ours.join("sessions");
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&sessions)
+                .map_err(Error::Start)?;
+            link_login(&codex_login, &ours.join("auth.json"))?;
+            home.private.push(real(&sessions)?);
+            home.env = vec![("CODEX_HOME".into(), real(&ours)?.into())];
         }
+        Ok(home)
     }
 }
 
