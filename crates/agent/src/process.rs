@@ -2,8 +2,14 @@
 //! that belongs to it.
 //!
 //! Agents start commands, and commands start more programs. Some of them make
-//! a group of their own, so killing one group is not enough. We remember every
-//! descendant that we have seen, by number and start time, and stop those too.
+//! a group of their own, so killing one group is not enough. There are two ways
+//! to find the others:
+//!
+//! - On Linux, when systemd runs us, every agent gets a control group (cgroup).
+//!   No program can leave it, so everything in it can be stopped for certain.
+//! - Everywhere else we remember every descendant that we have seen, by number
+//!   and start time. A program that starts another one and ends at once, between
+//!   two looks, can be missed this way.
 
 use std::{collections::BTreeMap, process::Stdio, sync::Arc, time::Duration};
 
@@ -74,6 +80,7 @@ pub(crate) struct Running {
     pid: i32,
     child: Child,
     seen: BTreeMap<i32, u64>,
+    cage: Option<cage::Cage>,
     stderr: Arc<std::sync::Mutex<Tail>>,
     stopped: bool,
 }
@@ -123,6 +130,8 @@ impl Running {
             pid,
             child,
             seen: BTreeMap::new(),
+            // The program is still loading, so it has not started anything yet.
+            cage: cage::Cage::around(pid),
             stderr: tail,
             stopped: false,
         };
@@ -131,6 +140,11 @@ impl Running {
 
     pub fn pid(&self) -> i32 {
         self.pid
+    }
+
+    /// True when no program of the agent can hide from [`Self::stop`].
+    pub fn is_caged(&self) -> bool {
+        self.cage.is_some()
     }
 
     /// The last lines of the error output. They can hold private text, so they
@@ -144,25 +158,20 @@ impl Running {
 
     /// Remembers what runs now, so that it can be stopped later.
     pub fn look(&mut self) {
-        let all = list();
-        for process in family_in(&all, self.pid) {
+        for process in family(self.pid) {
             self.seen.insert(process.pid, process.started);
-        }
-        // Children of something that we saw before and that is already gone
-        // have a new parent. Their group still leads to them.
-        let known: Vec<i32> = self.seen.keys().copied().collect();
-        for process in &all {
-            if known.contains(&process.group) && known.contains(&process.pid) {
-                self.seen.insert(process.pid, process.started);
-            }
         }
     }
 
     fn alive(&self) -> Vec<Process> {
+        let caged = self.cage.as_ref().map(cage::Cage::members);
+        let caged = caged.unwrap_or_default();
         list()
             .into_iter()
             .filter(|process| {
-                process.group == self.pid || self.seen.get(&process.pid) == Some(&process.started)
+                process.group == self.pid
+                    || caged.contains(&process.pid)
+                    || self.seen.get(&process.pid) == Some(&process.started)
             })
             .collect()
     }
@@ -212,6 +221,9 @@ impl Running {
                 let _ = kill(Pid::from_raw(process.pid), signal);
             }
         }
+        if let (Signal::SIGKILL, Some(cage)) = (signal, &self.cage) {
+            cage.kill();
+        }
     }
 }
 
@@ -221,6 +233,75 @@ impl Drop for Running {
             self.look();
             self.signal(Signal::SIGKILL);
         }
+    }
+}
+
+/// A control group around one agent. Linux keeps every new program in the group
+/// of the program that started it.
+#[cfg(target_os = "linux")]
+mod cage {
+    use std::{fs, path::PathBuf};
+
+    #[derive(Debug)]
+    pub struct Cage(PathBuf);
+
+    impl Cage {
+        /// Works only in a part of the control groups that belongs to us, for
+        /// example in a systemd service of the user.
+        pub fn around(pid: i32) -> Option<Self> {
+            let own = fs::read_to_string("/proc/self/cgroup").ok()?;
+            let own = own.lines().find_map(|line| line.strip_prefix("0::/"))?;
+            let folder = PathBuf::from("/sys/fs/cgroup")
+                .join(own)
+                .join(format!("essorun-agent-{pid}"));
+            // One that is left from an earlier program with this number is empty.
+            let _ = fs::remove_dir(&folder);
+            fs::create_dir(&folder).ok()?;
+            let cage = Self(folder);
+            fs::write(cage.0.join("cgroup.procs"), pid.to_string()).ok()?;
+            Some(cage)
+        }
+
+        pub fn members(&self) -> Vec<i32> {
+            let text = fs::read_to_string(self.0.join("cgroup.procs")).unwrap_or_default();
+            text.lines().filter_map(|pid| pid.parse().ok()).collect()
+        }
+
+        pub fn kill(&self) {
+            let _ = fs::write(self.0.join("cgroup.kill"), "1");
+        }
+    }
+
+    impl Drop for Cage {
+        fn drop(&mut self) {
+            // After a kill it takes a moment until the group is empty.
+            for _ in 0..20 {
+                match fs::remove_dir(&self.0) {
+                    Err(error) if error.kind() == std::io::ErrorKind::ResourceBusy => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    _ => return,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod cage {
+    #[derive(Debug)]
+    pub struct Cage;
+
+    impl Cage {
+        pub fn around(_: i32) -> Option<Self> {
+            None
+        }
+
+        pub fn members(&self) -> Vec<i32> {
+            Vec::new()
+        }
+
+        pub fn kill(&self) {}
     }
 }
 

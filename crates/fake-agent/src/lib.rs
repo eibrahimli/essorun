@@ -16,6 +16,7 @@
 //! | `leave <seconds>` | starts a program in a group of its own and forgets it |
 //! | `notice <text>` | sends a notice |
 //! | `garbage` | writes a line that is not JSON |
+//! | `strange` | sends a message that no protocol knows |
 //! | `crash` | ends the program at once |
 //! | `fail <text>` | answers the message with an error |
 //!
@@ -296,6 +297,9 @@ impl Fake {
                 json!({"sessionUpdate": "notice", "severity": "info", "title": rest}),
             ),
             "garbage" => println!("this is not JSON"),
+            "strange" => write(&json!({
+                "jsonrpc": "2.0", "method": "_auth/status_update", "params": {"account": "me"}
+            })),
             "crash" => std::process::exit(7),
             "fail" => return Next::Fail(rest.into()),
             _ => self.say(session, &format!("you said: {line}")),

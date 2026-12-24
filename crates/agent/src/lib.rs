@@ -9,6 +9,7 @@ mod command;
 mod error;
 mod event;
 pub mod process;
+pub mod sandbox;
 mod session;
 
 pub use client::{Agent, AgentFeatures, StartOptions};

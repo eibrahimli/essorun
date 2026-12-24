@@ -1,6 +1,6 @@
 //! One running agent and the conversation with it.
 
-use std::{ffi::OsString, path::PathBuf, time::Duration};
+use std::time::Duration;
 
 use agent_client_protocol::{
     Agent as AgentRole, ByteStreams, Client, ErrorCode, on_receive_notification,
@@ -33,8 +33,6 @@ const PATIENCE: Duration = Duration::from_secs(3);
 pub struct StartOptions {
     pub kind: AgentKind,
     pub limits: SessionLimits,
-    /// A folder for temporary files, only for this agent.
-    pub temp: Option<PathBuf>,
 }
 
 /// What the agent says that it can do.
@@ -70,10 +68,7 @@ impl Agent {
         command: &AgentCommand,
         options: StartOptions,
     ) -> Result<(Self, mpsc::UnboundedReceiver<AgentEvent>)> {
-        let mut extra: Vec<(OsString, OsString)> = Vec::new();
-        if let Some(temp) = &options.temp {
-            extra.push(("TMPDIR".into(), temp.clone().into_os_string()));
-        }
+        let extra = session::environment(options.kind, &options.limits);
         let (running, stdin, stdout) = Running::start(command, &options.limits.workspace, &extra)?;
         let (sender, receiver) = mpsc::unbounded_channel();
         let events = Events(sender);
@@ -165,6 +160,11 @@ impl Agent {
     /// The process number of the connector, which also leads its group.
     pub fn pid(&self) -> i32 {
         self.running.pid()
+    }
+
+    /// True when no program of the agent can hide from [`Agent::stop`].
+    pub fn is_caged(&self) -> bool {
+        self.running.is_caged()
     }
 
     /// Opens a new conversation, already limited to the workspace.

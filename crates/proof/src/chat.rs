@@ -35,17 +35,23 @@ pub struct Options {
 }
 
 pub async fn run(installed: &Installed, options: Options) -> Result<bool> {
+    if let Some(problem) = essorun_agent::sandbox::problem(options.agent) {
+        eprintln!("Warning: {problem}");
+    }
     let workspace = match options.workspace {
         Some(workspace) => workspace.canonicalize()?,
         None => std::env::current_dir()?,
     };
+    let temp = workspace.join(".essorun-temp");
+    std::fs::create_dir_all(&temp)?;
     let start = StartOptions {
         kind: options.agent,
         limits: SessionLimits {
             workspace,
+            temp,
+            read_only: Vec::new(),
             hidden: Vec::new(),
         },
-        temp: None,
     };
     let command = installed.command(options.agent)?;
     let (mut agent, mut events) = Agent::start(&command, start).await?;

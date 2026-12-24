@@ -92,15 +92,8 @@ pub struct Choice {
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionKind {
     AllowOnce,
-    AllowAlways,
     RefuseOnce,
     RefuseAlways,
-}
-
-impl PermissionKind {
-    pub fn allows(self) -> bool {
-        matches!(self, Self::AllowOnce | Self::AllowAlways)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,13 +117,14 @@ impl PermissionAsk {
         request: acp::RequestPermissionRequest,
         responder: Responder<acp::RequestPermissionResponse>,
     ) -> Self {
+        // "Always allow" is left out: some agents then write a lasting rule into
+        // the user's own settings, which also counts outside Essorun.
         let choices = request
             .options
             .into_iter()
             .filter_map(|option| {
                 let kind = match option.kind {
                     acp::PermissionOptionKind::AllowOnce => PermissionKind::AllowOnce,
-                    acp::PermissionOptionKind::AllowAlways => PermissionKind::AllowAlways,
                     acp::PermissionOptionKind::RejectOnce => PermissionKind::RefuseOnce,
                     acp::PermissionOptionKind::RejectAlways => PermissionKind::RefuseAlways,
                     _ => return None,

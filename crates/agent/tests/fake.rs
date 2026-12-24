@@ -11,6 +11,7 @@ use tokio::{sync::mpsc::UnboundedReceiver, time::timeout};
 struct Place {
     state: tempfile::TempDir,
     workspace: tempfile::TempDir,
+    temp: tempfile::TempDir,
 }
 
 impl Place {
@@ -18,6 +19,7 @@ impl Place {
         Self {
             state: tempfile::tempdir().unwrap(),
             workspace: tempfile::tempdir().unwrap(),
+            temp: tempfile::tempdir().unwrap(),
         }
     }
 
@@ -36,9 +38,10 @@ impl Place {
             kind,
             limits: SessionLimits {
                 workspace: self.workspace.path().into(),
-                hidden: Vec::new(),
+                temp: self.temp.path().into(),
+                read_only: vec!["/project/.git".into()],
+                hidden: vec!["/keys".into()],
             },
-            temp: None,
         }
     }
 
@@ -87,7 +90,9 @@ async fn a_message_gets_its_answer_in_order() {
     let opened = agent.open().await.unwrap();
     let mode = opened.settings.iter().find(|one| one.id == "mode").unwrap();
     assert_eq!(mode.current, "workspace-write");
-    agent.send("say one\nsay two\ngarbage\nsay three").unwrap();
+    agent
+        .send("say one\nsay two\ngarbage\nstrange\nsay three")
+        .unwrap();
     assert_eq!(
         turn(&mut events).await,
         ("onetwothree".into(), TurnEnd::Done)
@@ -159,6 +164,14 @@ async fn claude_code_gets_its_sandbox_settings_both_times() {
             settings["permissions"]["blockWritesOutsideWorkingDirectories"],
             true
         );
+        assert_eq!(settings["sandbox"]["filesystem"]["denyRead"][0], "/keys");
+        let read_only = &settings["sandbox"]["filesystem"]["denyWrite"][0];
+        assert_eq!(read_only, "/project/.git");
+        assert_eq!(settings["permissions"]["deny"][0], "Read(//keys/**)");
+        assert_eq!(settings["disableAllHooks"], true);
+        let options = &state["meta"]["claudeCode"]["options"];
+        assert_eq!(options["settingSources"], serde_json::json!([]));
+        assert_eq!(options["strictMcpConfig"], true);
     }
 }
 
@@ -247,6 +260,52 @@ async fn nothing_is_left_running() {
     assert!(!alive(pid));
 }
 
+/// The program starts another one and ends at once, so nobody can see that
+/// they belong together. Only a control group finds it.
+#[tokio::test]
+async fn a_program_that_hides_is_found_in_a_control_group() {
+    let place = Place::new();
+    let (mut agent, mut events) = place.start(&[]).await;
+    if !agent.is_caged() {
+        eprintln!("not tested: there is no control group here");
+        return;
+    }
+    agent.open().await.unwrap();
+    agent
+        .send("run setsid sleep 300 > /dev/null 2>&1 & echo $! > pid")
+        .unwrap();
+    turn(&mut events).await;
+    let child = std::fs::read_to_string(place.workspace.path().join("pid")).unwrap();
+    let child: i32 = child.trim().parse().unwrap();
+    assert!(alive(child));
+    let report = agent.stop().await;
+    assert!(report.left_running.is_empty());
+    assert!(!alive(child));
+}
+
+#[tokio::test]
+async fn codex_gets_limits_that_a_project_cannot_change() {
+    let place = Place::new();
+    let (mut agent, mut events) = place.start(&[]).await;
+    agent.open().await.unwrap();
+    agent
+        .send("run printf %s \"$CODEX_CONFIG\" > config; printf %s \"$TMPDIR\" > temp")
+        .unwrap();
+    turn(&mut events).await;
+    agent.stop().await;
+    let read = |name| std::fs::read_to_string(place.workspace.path().join(name)).unwrap();
+    let config: serde_json::Value = serde_json::from_str(&read("config")).unwrap();
+    let workspace = place.workspace.path().to_str().unwrap();
+    let temp = place.temp.path().to_str().unwrap();
+    assert_eq!(read("temp"), temp);
+    assert_eq!(config["projects"][workspace]["trust_level"], "untrusted");
+    assert_eq!(config["features"]["hooks"], false);
+    let files = &config["permissions"]["essorun"]["filesystem"];
+    assert_eq!(files["/keys"], "deny");
+    assert_eq!(files["/project/.git"], "read");
+    assert_eq!(files[temp], "write");
+}
+
 #[tokio::test]
 async fn the_agent_gets_only_the_clean_environment() {
     let place = Place::new();
@@ -259,9 +318,23 @@ async fn the_agent_gets_only_the_clean_environment() {
     agent.stop().await;
     let names = std::fs::read_to_string(place.workspace.path().join("names.txt")).unwrap();
     let allowed = [
-        "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "TERM", "LANG", "TZ",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "PATH",
+        "TMPDIR",
+        "TERM",
+        "LANG",
+        "TZ",
+        // Our own limits for Codex.
+        "CODEX_CONFIG",
+        "INITIAL_AGENT_MODE",
         // The shell of the fake agent adds these itself.
-        "PWD", "OLDPWD", "SHLVL", "_",
+        "PWD",
+        "OLDPWD",
+        "SHLVL",
+        "_",
     ];
     for name in names.lines() {
         assert!(allowed.contains(&name), "{name} reached the agent");
