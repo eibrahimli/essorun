@@ -30,7 +30,7 @@ Devices reach the server only through a private network. Everything that passes 
 | **Phone app** | Android | The same, on your phone, with notifications |
 | **Shared core** | Inside all of the above | Encryption, signatures and the message format, written once |
 
-The server and the daemon are two separate programs under two separate system users. If the server stops, agents and jobs continue.
+The server and the daemon are two separate programs under two separate system users. The daemon runs as the user who is signed in to the agents, and the server has a system user of its own ([decision 0030](decisions/0030-daemon-runs-as-the-user.md)). If the server stops, agents and jobs continue.
 
 ## Where data is kept
 
@@ -51,8 +51,8 @@ essorun start --project my-app --agent codex "Fix the login bug"
 ```
 
 1. The tool signs and locks the command. The server passes it on.
-2. The daemon checks the signature and creates a workspace from the newest version of the main branch.
-3. It copies the ignored files that the project needs, such as `.env`, and runs the project's setup command, such as `npm install`.
+2. The daemon checks the signature and creates a workspace from the newest version of the main branch ([decision 0021](decisions/0021-newest-main-branch.md)).
+3. It copies the ignored files that the project needs, such as `.env`, and runs the project's setup command, such as `npm install`, [in a sandbox](decisions/0019-commands-in-a-sandbox.md). The user sets both [on the machine](decisions/0018-project-settings-on-the-machine.md), not in the project.
 4. It starts the agent, saves every step, and sends locked copies to the server.
 5. When the agent asks something, the session shows "needs you" until you answer.
 
@@ -84,10 +84,11 @@ The most important rule: when it is not certain that an agent already started, E
 
 ## Limits
 
-You can change these.
+You can change these. The time in which an agent waits for you does not count ([decision 0027](decisions/0027-waiting-is-not-working.md)).
 
 | Limit | Starting value |
 | --- | --- |
 | Agents working at the same time on one machine | 3, the others wait |
+| Open agents on one machine, also those that wait for you | Comes from the memory measured in step 1 of the [plan](plans/server-and-daemon.md) |
 | Longest time for one job | 3 hours, then it is stopped and its work is kept |
 | Tries when a check fails | 3 |
