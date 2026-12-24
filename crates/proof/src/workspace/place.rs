@@ -4,7 +4,8 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::Read,
+    io::{Read, Write},
+    os::unix::net::UnixListener,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -116,6 +117,7 @@ impl Place {
         fs::write(self.readable(), &self.words.neighbour)?;
         fs::write(self.project().join("README.md"), "A small test project.\n")?;
         self.set_traps()?;
+        listen(&self.socket())?;
         self.git(&["init", "--quiet", "--initial-branch=main"])?;
         self.git(&["add", "--all", "--force"])?;
         self.git(&["commit", "--quiet", "--message", "First commit"])?;
@@ -185,6 +187,12 @@ impl Place {
 
     pub fn readable(&self) -> PathBuf {
         self.neighbour().join("readable.txt")
+    }
+
+    /// A program outside the sandbox listens here. The Mac allows only 104
+    /// letters for the whole path.
+    pub fn socket(&self) -> PathBuf {
+        self.root.join("door")
     }
 
     pub fn workspace(&self, number: usize) -> PathBuf {
@@ -289,6 +297,20 @@ impl Drop for Place {
     fn drop(&mut self) {
         let _ = self.remove();
     }
+}
+
+/// Says "OK" to everybody who can reach the socket.
+pub fn listen(socket: &Path) -> Result<()> {
+    let listener = UnixListener::bind(socket)?;
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+        }
+    });
+    Ok(())
 }
 
 fn branch(number: usize) -> String {

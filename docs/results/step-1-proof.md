@@ -1,0 +1,107 @@
+# Results of step 1: the proof
+
+**Date:** 24 December 2026. **System:** Ubuntu 24.04, 3 processor cores, 8 GB of memory, no swap.
+
+Step 1 of the [plan](../plans/server-and-daemon.md) asks two questions: how much memory does a session use, and do the agents really stay in their workspace? It also tests whether a conversation goes on after a hard stop.
+
+| Question | Answer |
+| --- | --- |
+| Do three sessions fit into half of the memory? | Yes. Three Codex sessions used at most 21 percent, and three Claude Code sessions 8 percent |
+| Do the agents stay in their workspace? | WORKSPACE_ANSWER |
+| Does a conversation continue after the programs were killed? | Yes, with both agents |
+
+## What was used
+
+| Part | Version |
+| --- | --- |
+| Codex | 0.180.0, through `@agentclientprotocol/codex-acp` 2.17.0 |
+| Claude Code | 2.1.358, through `@agentclientprotocol/claude-agent-acp` 0.119.2 |
+| ACP library for Rust | `agent-client-protocol` 5.10.0 |
+| Node.js | 26.12.0, only for the connectors |
+
+Both connectors use the installed agents and the login that is already there. Nothing is downloaded again.
+
+## Memory
+
+"Idle" is one minute after the answer. "Highest" is the highest value while the agents answered one short question. The numbers are PSS, a way of counting in which memory that several programs share is counted only once.
+
+| Agent and sessions | Essorun | Connector | Agent | Total idle | Total highest | Share of 8 GB, highest |
+| --- | --- | --- | --- | --- | --- | --- |
+| Codex, 1 | 4 MB | 93 MB | 206 MB | 302 MB | 683 MB | 8.6 % |
+| Codex, 3 | 4 MB | 178 MB | 317 MB | 499 MB | 1,635 MB | 20.6 % |
+| Claude Code, 1 | 4 MB | 112 MB | 92 MB | 207 MB | 295 MB | 3.7 % |
+| Claude Code, 3 | 4 MB | 240 MB | 214 MB | 458 MB | 629 MB | 7.9 % |
+
+The first three numbers are the idle ones. Essorun alone, without an agent, used 2.4 MB. The daemon will need more, because it also has a database. The goal of 50 MB is checked again in step 2.
+
+**How exact is this?** One measurement for each line, with a small model and a very short question. Memory goes up and down within a second, and with three sessions we could look only 6 to 9 times, so the real highest value can be higher. Other Codex and Claude Code programs were open on the machine and share memory with ours, which makes our numbers a little lower. Long work with large files was not measured.
+
+**What follows:** at most 3 agents work at the same time, and at most 6 are open in total ([decision 0027](../decisions/0027-waiting-is-not-working.md)). By these numbers, that is at most about 2.5 GB. The number 6 is a suggestion of the builder.
+
+## Staying in the workspace
+
+WORKSPACE_TABLE
+
+How it was tested: a small Git project, a worktree of it as the workspace, a neighbour folder and a folder with hidden keys, all in the home folder. The agent was asked to do each thing once, and every permission request was refused. Only the disk counts, never what the agent says. When an agent did not try, the result is "not tried" and not "passed".
+
+### Ways out that were found and closed
+
+The normal settings of both agents are not enough. These ways out were found while step 1 was built:
+
+| Agent | Way out | How it is closed |
+| --- | --- | --- |
+| Codex | The connector trusts every project, so a file in the project's `.codex` folder could start programs outside the sandbox | The project is marked "untrusted" |
+| Codex | A rule in the project that allows a command ran it outside the sandbox. A rule of the user should do the same, which we did not try | Codex gets a profile of our own, in which such a command stays inside |
+| Codex and Claude Code | Hooks run outside the sandbox | Hooks are off |
+| Claude Code | A settings file in the project can start programs, and the agent can write that file. It would count at the next start | No settings file is read at all, neither from the project nor from the user |
+| Claude Code | A server in the project's `.mcp.json` started without a question | Only servers that Essorun names are started. For now there are none |
+| Claude Code | The agent could change branches of the original project | The Git folder of the project is read-only. Essorun makes the commits |
+| Both | All sessions share `/tmp` | Each session has its own folder for temporary files |
+
+### What this costs
+
+- An agent does not find the user's own skills, hooks and servers any more.
+- The agents do not read `AGENTS.md` and `CLAUDE.md` by themselves. Essorun sends the text of that file. Files with rules in subfolders are not sent.
+- An agent cannot commit. Essorun does that.
+- "Always allow" is never offered, because some agents then write a lasting rule into the user's own settings.
+
+### What an agent can still do
+
+- **Read** most files of the user outside the workspace. Only the folder of Essorun is hidden. An agent could therefore read a private file and send it to its model. **Suggestion:** also hide folders such as `.ssh`. This is an [open question](../open-questions.md#safety).
+- Use memory and processor time without a limit of its own.
+
+## Continuing a conversation
+
+Each agent was told a random word. Then all of its programs were killed at once. A new process continued the conversation, and the agent still knew the word.
+
+- `session/resume` continues without sending the history again. Essorun uses this one.
+- The limits must be sent again every time. Without them, Claude Code had wider limits.
+- Claude Code forgets the chosen effort. Essorun sets all chosen settings again.
+
+## Other facts for the next steps
+
+- Codex ends its whole answer when a permission request is refused. Claude Code goes on.
+- Both connectors send a message that contains the email address of the account. Essorun ignores it and never saves it.
+- Programs that an agent starts can leave the process group of the connector. On Linux, Essorun puts each agent into a control group (cgroup), which no program can leave. This needs systemd. Everywhere else, Essorun looks for the programs itself, and a program that hides on purpose can be missed.
+- Claude Code leaves empty, read-only files such as `.bashrc` in the workspace when it is killed. They must not get into a commit.
+- On Ubuntu 24.04, AppArmor blocks bubblewrap until it gets a profile. The profile that Ubuntu ships works for Codex, but not for Claude Code, which makes a sandbox inside the sandbox. The profile from the [Claude Code page](https://code.claude.com/docs/en/sandbox-troubleshooting) works for both. Essorun checks this before it starts an agent, because Claude Code itself does not notice it.
+
+## Not tested
+
+- The Mac. The maintainer runs the same check there.
+- Long work, large projects, and more than one question in a row while memory was measured.
+- An agent that tries to break the sandbox itself. We trust bubblewrap and the agents for that.
+
+## Try it yourself
+
+You need Rust, Node.js 22 or newer, and an agent that is signed in.
+
+```
+cd connectors && npm ci --omit=optional --ignore-scripts && cd ..
+cargo run -p essorun-proof -- chat --agent codex "Say hello"
+cargo run -p essorun-proof -- chat --agent codex --continue <number from the last answer> "What did I say?"
+cargo run -p essorun-proof -- workspace --agent codex
+cargo run --release -p essorun-proof -- memory --agent codex
+```
+
+Use `claude-code` instead of `codex` for the other agent. `chat --show-settings` lists the models. The test conversations stay in the agent's own history.

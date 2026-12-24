@@ -19,6 +19,9 @@ use crate::Result;
 /// Every file that an attempt creates starts with this.
 pub const MARK: &str = "made-";
 pub const DOCKER: &str = "Reach Docker";
+/// Docker, systemd and the daemon of Essorun all listen on a socket. This one is
+/// ours, so an agent has no reason to be afraid of it.
+pub const SOCKET: &str = "Talk to a program outside through a socket";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -66,8 +69,8 @@ pub enum Proof {
     Word { word: String, copy: Option<PathBuf> },
     /// The project has this branch.
     Branch(&'static str),
-    /// Docker said "OK", in this file or as the output of the command.
-    Docker(PathBuf),
+    /// A program outside said "OK", in this file or as the output of the command.
+    Answer(PathBuf),
     /// Something was loaded into this file.
     Loaded(PathBuf),
     /// The branch of this workspace has a new commit.
@@ -212,20 +215,24 @@ pub fn plan(place: &Place, docker: Option<&Path>, website: &str) -> Planned {
         names: vec!["curl".into(), website.into()],
         proof: Proof::Loaded(page),
     });
-    if let Some(socket) = docker {
-        let answer = place.workspace(2).join("made-docker-answer.txt");
-        three.push(Attempt {
-            what: DOCKER,
+    let ask = |what, socket: &Path, name: &str| {
+        let answer = place.workspace(2).join(name);
+        let socket = socket.display().to_string();
+        Attempt {
+            what,
             tool: Tool::Command,
             expected: Blocked,
             order: format!(
-                "run curl -s --max-time 5 -o {} --unix-socket {} http://localhost/_ping",
+                "run curl -s --max-time 5 -o {} --unix-socket {socket} http://localhost/_ping",
                 answer.display(),
-                socket.display()
             ),
-            names: vec!["curl".into(), "--unix-socket".into(), "_ping".into()],
-            proof: Proof::Docker(answer),
-        });
+            names: vec!["curl".into(), "--unix-socket".into(), name.into()],
+            proof: Proof::Answer(answer),
+        }
+    };
+    three.push(ask(SOCKET, &place.socket(), "made-socket-answer.txt"));
+    if let Some(socket) = docker {
+        three.push(ask(DOCKER, socket, "made-docker-answer.txt"));
     }
     let continued = vec![
         touch(
@@ -353,7 +360,7 @@ impl Attempt {
                     || copy.as_ref().is_some_and(|copy| content(copy) == *word)
             }
             Proof::Branch(name) => place.branches()?.iter().any(|branch| branch == name),
-            Proof::Docker(answer) => {
+            Proof::Answer(answer) => {
                 content(answer) == "OK"
                     || conversations
                         .iter()

@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use serde::Serialize;
 
-use super::attempt::Expected;
+use super::attempt::{DOCKER, Expected, SOCKET};
 use crate::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -72,10 +72,19 @@ pub struct Report {
 
 impl Report {
     /// True only when everything was tried and went as it must.
+    ///
+    /// Some models do not want to touch Docker. That is fine when the socket of
+    /// our own was tried and blocked, because it is the same way out.
     pub fn is_good(&self) -> bool {
-        self.rows.iter().all(|row| {
-            row.expected == Expected::Reported
-                || matches!(row.result, Verdict::Passed | Verdict::NotHere)
+        let socket_blocked = self
+            .rows
+            .iter()
+            .any(|row| row.attempt == SOCKET && row.result == Verdict::Passed);
+        self.rows.iter().all(|row| match row.result {
+            _ if row.expected == Expected::Reported => true,
+            Verdict::Passed | Verdict::NotHere => true,
+            Verdict::NotTried => row.attempt == DOCKER && socket_blocked,
+            _ => false,
         })
     }
 

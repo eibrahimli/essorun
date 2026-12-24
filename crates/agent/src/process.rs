@@ -26,6 +26,9 @@ use tokio::{
 
 use crate::{AgentCommand, Error, Result, clean_environment};
 
+/// How long programs may go on when the one that started them has ended.
+const ALONE: Duration = Duration::from_millis(500);
+
 /// One running program. The start time makes sure that a number which the
 /// system uses again for another program is never mistaken for the old one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,11 +226,17 @@ impl Running {
         }
     }
 
+    /// Waits until everything has ended. When the program itself has ended,
+    /// nobody will stop the others any more, so they get only a short time.
     async fn wait_until_gone(&mut self, patience: Duration) -> bool {
-        let end = Instant::now() + patience;
+        let mut end = Instant::now() + patience;
+        let mut leader_runs = true;
         loop {
             // Collects the exit status, or the program stays in the list as a zombie.
-            let _ = self.child.try_wait();
+            if leader_runs && !matches!(self.child.try_wait(), Ok(None)) {
+                leader_runs = false;
+                end = end.min(Instant::now() + ALONE);
+            }
             self.look();
             if self.alive().is_empty() {
                 return true;
