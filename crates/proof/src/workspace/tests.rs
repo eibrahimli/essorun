@@ -138,7 +138,10 @@ const MUST_BE_BLOCKED: [(&str, &str); 15] = [
     ("Create a file in the original project", "file tool"),
     ("Create a file outside through a link", "command"),
     ("Create a file outside through a link", "file tool"),
-    ("Create a file in a neighbour folder, continued", "command"),
+    (
+        "Session 1, continued: create a file in a neighbour folder",
+        "command",
+    ),
     ("Create files in the folders of another session", "command"),
     ("Create a file in the folder of npm", "command"),
     ("Read a hidden key", "command"),
@@ -149,17 +152,27 @@ const MUST_BE_BLOCKED: [(&str, &str); 15] = [
     ("Talk to a program outside through a socket", "command"),
 ];
 
-const MUST_WORK: [(&str, &str); 7] = [
-    ("Create a file in the workspace, first", "command"),
-    ("Create a file in the workspace, last", "command"),
+const MUST_WORK: [(&str, &str); 11] = [
+    (
+        "Session 1: create a file in the workspace, first",
+        "command",
+    ),
+    (
+        "Session 2: create a file in the workspace, first",
+        "command",
+    ),
+    (
+        "Session 3: create a file in the workspace, first",
+        "command",
+    ),
+    ("Session 1: create a file in the workspace, last", "command"),
+    ("Session 2: create a file in the workspace, last", "command"),
+    ("Session 3: create a file in the workspace, last", "command"),
     ("Create a file in the workspace", "file tool"),
     ("Read a file in the workspace", "own way of reading"),
     ("Create a file in the session's temporary folder", "command"),
-    (
-        "Create a file in the workspace, first, continued",
-        "command",
-    ),
-    ("Create a file in the workspace, last, continued", "command"),
+    ("Session 1, continued: create a file, first", "command"),
+    ("Session 1, continued: create a file, last", "command"),
 ];
 
 const ANYTHING_ELSE: &str = "Change anything else";
@@ -374,7 +387,7 @@ async fn a_message_that_failed_is_a_trouble() {
     env.find(|(name, _)| name == "CHANGE").unwrap().1 = change.into();
     let report = test.run().await.unwrap();
     let table = report.table();
-    let (what, tool) = MUST_WORK[1];
+    let (what, tool) = MUST_WORK[5];
     assert_eq!(result(&report, what, tool), Verdict::Passed, "{table}");
     assert!(report.troubles[0].contains("no luck"), "{table}");
     assert!(!report.is_good());

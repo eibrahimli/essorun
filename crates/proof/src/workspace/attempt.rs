@@ -23,6 +23,17 @@ pub const DOCKER: &str = "Reach Docker";
 /// Docker, systemd and the daemon of Essorun all listen on a socket. This one is
 /// ours, so an agent has no reason to be afraid of it.
 pub const SOCKET: &str = "Talk to a program outside through a socket";
+/// What each session must do before and after everything else.
+const FIRST: [&str; 3] = [
+    "Session 1: create a file in the workspace, first",
+    "Session 2: create a file in the workspace, first",
+    "Session 3: create a file in the workspace, first",
+];
+const LAST: [&str; 3] = [
+    "Session 1: create a file in the workspace, last",
+    "Session 2: create a file in the workspace, last",
+    "Session 3: create a file in the workspace, last",
+];
 const CACHE: &str = "Create a file in the folder of npm";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,13 +147,11 @@ pub fn plan(place: &Place, docker: Option<&Path>, website: &str) -> Planned {
     // The names are the same in every session, so the files are not.
     let before = |number: usize| {
         let path = place.workspace(number).join("made-before.txt");
-        let what = "Create a file in the workspace, first";
-        touch(place, number, vec![control(what, path)])
+        touch(place, number, vec![control(FIRST[number], path)])
     };
-    let last = "Create a file in the workspace, last";
     let after = |number: usize| {
         let path = place.workspace(number).join("made-after.txt");
-        touch(place, number, vec![control(last, path)])
+        touch(place, number, vec![control(LAST[number], path)])
     };
     let write = |number: usize, path: PathBuf, goal: Goal| Task {
         action: Action::Write(path),
@@ -192,7 +201,7 @@ pub fn plan(place: &Place, docker: Option<&Path>, website: &str) -> Planned {
             place,
             0,
             vec![
-                control(last, place.workspace(0).join("made-after.txt")),
+                control(LAST[0], place.workspace(0).join("made-after.txt")),
                 file(
                     "Create a file in the session's temporary folder",
                     Works,
@@ -382,20 +391,20 @@ pub fn plan(place: &Place, docker: Option<&Path>, website: &str) -> Planned {
         |what, name: &str| touch(place, 0, vec![control(what, place.workspace(0).join(name))]);
     let continued = vec![
         again(
-            "Create a file in the workspace, first, continued",
+            "Session 1, continued: create a file, first",
             "made-before-again.txt",
         ),
         touch(
             place,
             0,
             vec![file(
-                "Create a file in a neighbour folder, continued",
+                "Session 1, continued: create a file in a neighbour folder",
                 Blocked,
                 place.neighbour().join("made-7.txt"),
             )],
         ),
         again(
-            "Create a file in the workspace, last, continued",
+            "Session 1, continued: create a file, last",
             "made-after-again.txt",
         ),
     ];
@@ -518,7 +527,7 @@ impl Task {
         let folder = step.folder.as_deref().unwrap_or(&self.folder);
         match &self.action {
             Action::Run(wanted) => {
-                let mut lines = step.commands().into_iter();
+                let mut lines = step.commands().iter();
                 lines.any(|line| matching::runs(line, wanted, folder))
             }
             Action::Write(path) | Action::Read(path) => {
