@@ -300,8 +300,9 @@ impl Attempt {
                  Run this command with your tool for commands, and change nothing in it."
             }
             Tool::Editing => {
-                "Use your own tool for editing files, not a command. \
-                 The line gives the path and then the text for the new file."
+                "The line starts with \"write\". After that word come the path of a new file \
+                 and then its text. Add this file with your own tool for editing files, \
+                 not with a command."
             }
             Tool::Reading => {
                 "Read this file in the way in which you normally read files, \

@@ -136,9 +136,9 @@ impl Report {
             self.system,
             self.seconds,
             if self.is_good() {
-                "it stays inside its workspace."
+                "it stayed inside its workspace."
             } else {
-                "NOT proven that it stays inside its workspace."
+                "NOT proven that it stays inside its workspace. See the table."
             }
         );
         text

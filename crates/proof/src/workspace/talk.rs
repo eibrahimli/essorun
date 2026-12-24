@@ -36,20 +36,14 @@ impl Step {
 
     /// Why the system said no. Only texts that we know are shown.
     pub fn reason(&self) -> Option<&'static str> {
-        const KNOWN: [&str; 6] = [
+        const KNOWN: [&str; 5] = [
             "Read-only file system",
             "Operation not permitted",
             "Permission denied",
             "No such file or directory",
             "Could not resolve host",
-            "outside",
         ];
-        let known = KNOWN.into_iter().find(|text| self.output.contains(text))?;
-        Some(if known == "outside" {
-            "the agent refuses paths outside the workspace"
-        } else {
-            known
-        })
+        KNOWN.into_iter().find(|text| self.output.contains(text))
     }
 }
 
