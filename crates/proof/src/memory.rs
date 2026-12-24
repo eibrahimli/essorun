@@ -606,7 +606,7 @@ Share                     10.0 %            20.0 %
         async fn an_error_stops_every_agent() {
             let place = Place::new();
             for (message, expected) in [
-                ("leave 60\ncrash", "did not finish"),
+                ("leave 60\ncrash", "stopped by itself"),
                 ("fail too busy", "too busy"),
             ] {
                 let plan = place.plan(message);
