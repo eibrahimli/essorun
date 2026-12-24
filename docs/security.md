@@ -1,0 +1,94 @@
+# Security
+
+Everything you send to an agent, and everything it answers, is locked before it leaves your device or the machine that runs the agent. This is called end-to-end encryption. The server passes messages along but cannot read them.
+
+The choices behind this page are [0008](decisions/0008-private-server.md), [0012](decisions/0012-workspace-permissions.md), [0013](decisions/0013-end-to-end-encryption.md) and [0014](decisions/0014-notifications-without-private-text.md).
+
+## What must be true
+
+- The server stores and passes on only locked content.
+- A break-in on one machine does not open the sessions of other machines.
+- Losing a phone does not mean losing your history.
+- A notification never shows private text.
+- We use a well-known, reviewed encryption library and never invent our own encryption.
+
+## Keys
+
+| Key | Where it is | What it does |
+| --- | --- | --- |
+| Main key | On your devices, plus a locked backup on the server | Opens all your sessions |
+| Session key | One for each session: on the machine that runs it, and on the server, locked for your main key | Opens that one session |
+| Device key | One for each phone, computer app and daemon | Proves who sent a message |
+| Recovery key | Only with you, for example in a password manager | Opens the backup of your main key |
+
+A daemon never gets your main key. It gets only the public half: enough to lock new sessions for you, but not to open sessions from other machines.
+
+A daemon accepts a command only when one of your devices signed it. So the server, or someone who breaks into it, cannot start agents in your name.
+
+## Setting up
+
+1. Your VPS, phone and computer join the same private network.
+2. Your first device creates the main key and shows the recovery key as 24 words.
+3. Setup ends only after you confirm that you saved the words.
+4. To add a machine, run `essorun pair` on it and scan the QR code with a connected device.
+5. To add a phone or computer app, scan a QR code shown by a connected device.
+
+A QR code works once and expires after a few minutes. You can create a new recovery key at any time, and the old one then stops working. Until the apps exist, the command-line tool creates the main key and uses a one-time code instead of a QR code.
+
+When a device is not on the private network, Essorun says so instead of showing a general connection error.
+
+## Getting back in after losing a phone
+
+The new phone joins your private network first. Then there are three ways back:
+
+| Way | What you do | What returns |
+| --- | --- | --- |
+| Another device | Scan the QR code that it shows | All history |
+| Recovery key | Type the 24 words | All history |
+| Your VPS | Log in to the VPS, run `essorun pair` and scan the QR code | Sessions from that VPS only. Pair your other machines again |
+
+When all three are gone, old chats stay locked. Your code is still in your folders and in Git.
+
+Remove the lost phone with the desktop app or a command on the VPS. It can no longer send commands, and your other devices switch to a new main key, so it cannot read new messages. Old messages that it already downloaded may still be on it, protected by the phone's own screen lock.
+
+## Notifications
+
+| When | Message |
+| --- | --- |
+| The agent asks a question | Codex needs your answer |
+| The agent needs permission | Codex needs your permission |
+| A job is finished | Your job finished |
+| A job has failed | Your job failed |
+
+- Tap a notification to open the session. The app shows the real text.
+- There is no "Allow" button on a notification, because you cannot see what you would allow.
+- Every event also stays in the app, because phone notifications can get lost.
+- Notifications arrive even when the phone is not on the private network. Opening the session needs that network.
+- The locked text travels with the notification when it fits. That way the phone can show the real text in a later version, without changes to the server.
+
+## What the server can still see
+
+Your devices, which machines are online, when messages are sent and how large they are, the kind of event, and the agent's name. Project names, machine names, file names and all text are locked.
+
+## Protecting the server
+
+| Attack | Protection |
+| --- | --- |
+| A stranger looks for the server on the internet | It answers only inside your private network, and refuses to start on a public address |
+| A stranger tries to log in | There are no passwords and no sign-up page. Only devices that you added can connect |
+| Someone tries again and again | Attempts are slowed down, then blocked |
+| Someone breaks into the server program | It holds only locked text, cannot sign commands, and cannot reach your projects or the daemon's keys |
+| Someone overloads the server | Your devices may lose the connection for a while. Jobs still run |
+| An old version has a known weakness | Updates are signed, and you are told when one is ready |
+
+**The VPS itself:** someone who takes over the whole VPS can read the code and sessions on it. Encryption cannot prevent that. During setup, Essorun checks the VPS and warns about SSH login with a password, a firewall that is too open, missing security updates, and agents that run as the administrator.
+
+## How we check it
+
+1. While a session runs, the server's database and logs contain no readable question, answer, code or project name.
+2. The daemon refuses a command that the server made up.
+3. A new phone gets back in through each of the three ways, and the VPS way shows only the sessions of that VPS.
+4. A removed phone cannot read new messages or send commands.
+5. A notification contains no private text.
+6. The server does not answer from the public internet, and refuses to start on a public address.
+7. A device that was never added is refused, and repeated attempts are blocked.
