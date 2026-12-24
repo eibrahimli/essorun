@@ -1,11 +1,20 @@
 //! What an agent tells us, in our own words. The rest of Essorun never sees
 //! the types of the protocol library, so a change there stays in this crate.
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use agent_client_protocol::v1::{Responder, schema as acp};
+use nix::{
+    sys::signal::{Signal, killpg},
+    unistd::Pid,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+
+use crate::{AgentKind, session};
 
 /// One thing that happened in a conversation, in the order it happened.
 #[derive(Debug)]
@@ -84,6 +93,13 @@ pub struct Setting {
     pub current: String,
     /// Empty for a switch, whose values are `true` and `false`.
     pub choices: Vec<Choice>,
+}
+
+impl Setting {
+    /// The mode decides about the sandbox, so it is never offered to the user.
+    pub(crate) fn is_mode(&self) -> bool {
+        self.id == "mode" || self.category.as_deref() == Some("mode")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,13 +226,96 @@ impl Drop for PermissionAsk {
     }
 }
 
+/// Watches over the mode of an agent and over the message that it works on.
+///
+/// The mode decides about the sandbox. When an agent reports a wider mode than
+/// the one that we set, it is killed at once.
+pub(crate) struct Guard {
+    kind: AgentKind,
+    pid: i32,
+    state: Mutex<GuardState>,
+}
+
+#[derive(Default)]
+struct GuardState {
+    /// False until our mode is set. Before that, no message can be sent.
+    on: bool,
+    narrowed: bool,
+    busy: bool,
+}
+
+impl Guard {
+    pub fn new(kind: AgentKind, pid: i32) -> Self {
+        Self {
+            kind,
+            pid,
+            state: Mutex::default(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, GuardState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Our mode is set now.
+    pub fn start(&self) {
+        let mut state = self.state();
+        state.on = true;
+        state.narrowed = false;
+    }
+
+    pub fn was_narrowed(&self) -> bool {
+        self.state().narrowed
+    }
+
+    /// False when the agent is still busy with another message.
+    pub fn begin(&self) -> bool {
+        !std::mem::replace(&mut self.state().busy, true)
+    }
+
+    pub fn end(&self) {
+        self.state().busy = false;
+    }
+
+    pub fn check_settings(&self, settings: &[Setting]) -> bool {
+        let mode = settings.iter().find(|setting| setting.is_mode());
+        mode.is_none_or(|mode| self.check(&mode.current))
+    }
+
+    /// False when the agent has more freedom than we gave it. Then it is
+    /// already killed.
+    fn check(&self, mode: &str) -> bool {
+        let mut state = self.state();
+        if !state.on || mode == session::mode(self.kind) {
+            return true;
+        }
+        if session::narrower_modes(self.kind).contains(&mode) {
+            state.narrowed = true;
+            return true;
+        }
+        // The connector is the leader of its group and not collected yet, so
+        // the number cannot belong to another program.
+        let _ = killpg(Pid::from_raw(self.pid), Signal::SIGKILL);
+        false
+    }
+}
+
 /// Where the events of one agent go. A closed receiver is not an error.
 #[derive(Clone)]
-pub(crate) struct Events(pub mpsc::UnboundedSender<AgentEvent>);
+pub(crate) struct Events {
+    pub sender: mpsc::UnboundedSender<AgentEvent>,
+    pub guard: Arc<Guard>,
+}
 
 impl Events {
     pub fn send(&self, event: AgentEvent) {
-        let _ = self.0.send(event);
+        let _ = self.sender.send(event);
+    }
+
+    fn stopped_for_its_mode(&self) {
+        self.send(AgentEvent::Notice(
+            "The agent changed its own limits, so Essorun stopped it.".into(),
+        ));
     }
 
     pub fn update(&self, update: acp::SessionUpdate) {
@@ -252,7 +351,18 @@ impl Events {
                     .collect(),
             ),
             acp::SessionUpdate::ConfigOptionUpdate(update) => {
-                AgentEvent::Settings(settings(update.config_options))
+                let mut settings = settings(update.config_options);
+                if !self.guard.check_settings(&settings) {
+                    return self.stopped_for_its_mode();
+                }
+                settings.retain(|setting| !setting.is_mode());
+                AgentEvent::Settings(settings)
+            }
+            acp::SessionUpdate::CurrentModeUpdate(update) => {
+                if !self.guard.check(&update.current_mode_id.0) {
+                    self.stopped_for_its_mode();
+                }
+                return;
             }
             acp::SessionUpdate::Notice(notice) => AgentEvent::Notice(match notice.description {
                 Some(description) => format!("{}: {description}", notice.title),

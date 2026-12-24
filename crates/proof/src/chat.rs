@@ -34,6 +34,14 @@ pub struct Options {
     message: Option<String>,
 }
 
+struct Folders(PathBuf);
+
+impl Drop for Folders {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub async fn run(installed: &Installed, options: Options) -> Result<bool> {
     if let Some(problem) = essorun_agent::sandbox::problem(options.agent) {
         eprintln!("Warning: {problem}");
@@ -43,16 +51,21 @@ pub async fn run(installed: &Installed, options: Options) -> Result<bool> {
         None => std::env::current_dir()?,
     };
     let rules = std::fs::read_to_string(workspace.join(options.agent.rules_file())).ok();
-    let temp = workspace.join(".essorun-temp");
+    // Every start gets folders of its own, and they are removed at the end.
+    let home = std::env::home_dir().ok_or("the home folder is unknown")?;
+    let folders = Folders(home.join(format!(".essorun-chat-{}", std::process::id())));
+    let (temp, hidden) = (folders.0.join("temp"), folders.0.join("hidden"));
     std::fs::create_dir_all(&temp)?;
+    std::fs::create_dir(&hidden)?;
     let start = StartOptions {
         kind: options.agent,
         limits: SessionLimits {
             workspace,
             temp,
             read_only: Vec::new(),
-            hidden: Vec::new(),
+            hidden: vec![hidden],
         },
+        state: crate::state(&home)?,
         rules,
     };
     let command = installed.command(options.agent)?;
@@ -77,7 +90,7 @@ pub async fn run(installed: &Installed, options: Options) -> Result<bool> {
     }
     let mut end = TurnEnd::Done;
     if let Some(message) = &options.message {
-        agent.send(message)?;
+        agent.send(message).await?;
         end = loop {
             match events.recv().await {
                 Some(AgentEvent::Text(text)) => {

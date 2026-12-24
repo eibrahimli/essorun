@@ -18,6 +18,7 @@
 //! | `notice <text>` | sends a notice |
 //! | `garbage` | writes a line that is not JSON |
 //! | `strange` | sends a message that no protocol knows |
+//! | `mode <id>` | says that it changed its own mode |
 //! | `crash` | ends the program at once |
 //! | `fail <text>` | answers the message with an error |
 //!
@@ -323,6 +324,15 @@ impl Fake {
             "strange" => write(&json!({
                 "jsonrpc": "2.0", "method": "_auth/status_update", "params": {"account": "me"}
             })),
+            "mode" => {
+                let mut state = self.load(session);
+                state["mode"] = json!(rest);
+                self.save(session, &state);
+                self.update(
+                    session,
+                    json!({"sessionUpdate": "current_mode_update", "currentModeId": rest}),
+                );
+            }
             "crash" => std::process::exit(7),
             "fail" => return Next::Fail(rest.into()),
             _ => self.say(session, &format!("you said: {line}")),

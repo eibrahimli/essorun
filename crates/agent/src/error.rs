@@ -34,6 +34,15 @@ pub enum Error {
     #[error("the agent does not offer the {what} \"{id}\"")]
     NotOffered { what: &'static str, id: String },
 
+    #[error("the agent is still working on the last message")]
+    Busy,
+
+    #[error("the mode of an agent belongs to its limits and cannot be changed")]
+    ModeIsFixed,
+
+    #[error("the limits of the agent cannot be set: {0}")]
+    Limits(String),
+
     #[error("the agent answered with an error: {0}")]
     Agent(String),
 }

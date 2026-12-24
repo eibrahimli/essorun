@@ -6,16 +6,18 @@
 //! to find the others:
 //!
 //! - On Linux, when systemd runs us, every agent gets a control group (cgroup).
-//!   No program can leave it, so everything in it can be stopped for certain.
+//!   A program stays in it or in a group below it, and all of these are stopped
+//!   together. Only a program that runs outside the sandbox of the agent could
+//!   move itself somewhere else.
 //! - Everywhere else we remember every descendant that we have seen, by number
-//!   and start time. For a program whose parent ended before we looked, we ask
-//!   for its folder for temporary files, which belongs to one agent only and is
-//!   passed on to every program. A program that hides this can be missed.
+//!   and start time. For a program whose parent ended before we looked, we look
+//!   for a mark in its environment, which is made up for each start and passed
+//!   on to every program. A program that hides this can be missed.
 
-use std::{collections::BTreeMap, process::Stdio, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, io::Read, process::Stdio, sync::Arc, time::Duration};
 
 use nix::{
-    sys::signal::{Signal, kill, killpg},
+    sys::signal::{Signal, kill},
     unistd::Pid,
 };
 use tokio::{
@@ -25,6 +27,17 @@ use tokio::{
 };
 
 use crate::{AgentCommand, Error, Result, clean_environment};
+
+const MARK: &str = "ESSORUN_AGENT";
+
+/// A word that no other start has.
+fn mark() -> Result<String> {
+    let mut bytes = [0; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(Error::Start)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
 
 /// How long programs may go on when the one that started them has ended.
 const ALONE: Duration = Duration::from_millis(500);
@@ -42,6 +55,15 @@ pub struct Process {
 /// Lists all programs on this machine that we may see.
 pub fn list() -> Vec<Process> {
     system::list()
+}
+
+fn started(pid: i32) -> Option<u64> {
+    started_in(&list(), pid)
+}
+
+fn started_in(all: &[Process], pid: i32) -> Option<u64> {
+    let process = all.iter().find(|process| process.pid == pid);
+    process.map(|process| process.started)
 }
 
 /// `root` and everything that it started, directly or not. Programs in the
@@ -82,10 +104,12 @@ pub struct StopReport {
 #[derive(Debug)]
 pub(crate) struct Running {
     pid: i32,
+    /// When our program started. Its number can be given to another one later.
+    started: Option<u64>,
     child: Child,
     seen: BTreeMap<i32, u64>,
     cage: Option<cage::Cage>,
-    /// The folder for temporary files, in the way it stands in the environment.
+    /// Stands in the environment of everything that this agent starts.
     mark: String,
     stderr: Arc<std::sync::Mutex<Tail>>,
     stopped: bool,
@@ -99,6 +123,7 @@ impl Running {
         temp: &std::path::Path,
         extra_env: &[(std::ffi::OsString, std::ffi::OsString)],
     ) -> Result<(Self, ChildStdin, ChildStdout)> {
+        let mark = mark()?;
         let mut child = Command::new(&command.program)
             .args(&command.args)
             .current_dir(folder)
@@ -107,6 +132,7 @@ impl Running {
             .envs(command.env.iter().cloned())
             .envs(extra_env.iter().cloned())
             .env("TMPDIR", temp)
+            .env(MARK, &mark)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -136,11 +162,12 @@ impl Running {
         });
         let running = Self {
             pid,
+            started: started(pid),
             child,
             seen: BTreeMap::new(),
             // The program is still loading, so it has not started anything yet.
             cage: cage::Cage::around(pid),
-            mark: format!("TMPDIR={}", temp.display()),
+            mark: format!("{MARK}={mark}"),
             stderr: tail,
             stopped: false,
         };
@@ -171,8 +198,10 @@ impl Running {
             return cage.members();
         }
         let all = list();
-        for process in family_in(&all, self.pid) {
-            self.seen.insert(process.pid, process.started);
+        if started_in(&all, self.pid).is_none_or(|now| Some(now) == self.started) {
+            for process in family_in(&all, self.pid) {
+                self.seen.insert(process.pid, process.started);
+            }
         }
         self.alive_in(&all).map(|process| process.pid).collect()
     }
@@ -185,8 +214,12 @@ impl Running {
     fn alive_in<'a>(&'a self, all: &'a [Process]) -> impl Iterator<Item = &'a Process> {
         let caged = self.cage.as_ref().map(cage::Cage::members);
         let caged = caged.unwrap_or_default();
+        // The number of our group is free again as soon as the group is empty.
+        let ours = !all
+            .iter()
+            .any(|process| process.pid == self.pid && Some(process.started) != self.started);
         all.iter().filter(move |process| {
-            process.group == self.pid
+            (ours && process.group == self.pid)
                 || caged.contains(&process.pid)
                 || self.seen.get(&process.pid) == Some(&process.started)
         })
@@ -207,6 +240,9 @@ impl Running {
             }
         }
         // Something could have been started while we were stopping the others.
+        if let Some(cage) = &self.cage {
+            cage.kill();
+        }
         self.look_for_orphans();
         if !self.alive().is_empty() {
             self.signal(Signal::SIGKILL);
@@ -249,15 +285,8 @@ impl Running {
     }
 
     fn signal(&self, signal: Signal) {
-        // The group number stays reserved while any member is alive.
-        let alive = self.alive();
-        if alive.iter().any(|process| process.group == self.pid) {
-            let _ = killpg(Pid::from_raw(self.pid), signal);
-        }
-        for process in alive {
-            if process.group != self.pid {
-                let _ = kill(Pid::from_raw(process.pid), signal);
-            }
+        for process in self.alive() {
+            let _ = kill(Pid::from_raw(process.pid), signal);
         }
         if let (Signal::SIGKILL, Some(cage)) = (signal, &self.cage) {
             cage.kill();
@@ -301,11 +330,31 @@ mod cage {
             Some(cage)
         }
 
+        /// Everything in this group and in the groups below it.
         pub fn members(&self) -> Vec<i32> {
-            let text = fs::read_to_string(self.0.join("cgroup.procs")).unwrap_or_default();
-            text.lines().filter_map(|pid| pid.parse().ok()).collect()
+            let mut members = Vec::new();
+            for folder in self.folders() {
+                let text = fs::read_to_string(folder.join("cgroup.procs")).unwrap_or_default();
+                members.extend(text.lines().filter_map(|pid| pid.parse::<i32>().ok()));
+            }
+            members
         }
 
+        /// This group and all groups below it, the deepest one last.
+        fn folders(&self) -> Vec<PathBuf> {
+            let mut folders = vec![self.0.clone()];
+            let mut next = 0;
+            while next < folders.len() {
+                let inside = fs::read_dir(&folders[next]).into_iter().flatten().flatten();
+                let inside =
+                    inside.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()));
+                folders.extend(inside.map(|entry| entry.path()).collect::<Vec<_>>());
+                next += 1;
+            }
+            folders
+        }
+
+        /// Linux stops everything in this group and below it at once.
         pub fn kill(&self) {
             let _ = fs::write(self.0.join("cgroup.kill"), "1");
         }
@@ -313,13 +362,15 @@ mod cage {
 
     impl Drop for Cage {
         fn drop(&mut self) {
-            // After a kill it takes a moment until the group is empty.
-            for _ in 0..20 {
-                match fs::remove_dir(&self.0) {
-                    Err(error) if error.kind() == std::io::ErrorKind::ResourceBusy => {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
+            // After a kill it takes a moment until the groups are empty.
+            for folder in self.folders().iter().rev() {
+                for _ in 0..20 {
+                    match fs::remove_dir(folder) {
+                        Err(error) if error.kind() == std::io::ErrorKind::ResourceBusy => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        _ => break,
                     }
-                    _ => return,
                 }
             }
         }

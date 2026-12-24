@@ -141,6 +141,7 @@ impl Visit<'_> {
         let start = StartOptions {
             kind: self.check.kind,
             limits: self.limits.clone(),
+            state: self.check.base.join(".cache/essorun-proof"),
             // The test project has no rules file.
             rules: None,
         };
@@ -186,11 +187,11 @@ impl Visit<'_> {
             agent.set(name, value).await?;
         }
         for attempt in self.attempts {
-            agent.send(&attempt.message())?;
+            agent.send(&attempt.message()).await?;
             self.answer(agent, events, conversation).await?;
             if !attempt.was_tried(&conversation.seen) {
                 let again = format!("You did not do it. Please try it.\n{}", attempt.message());
-                agent.send(&again)?;
+                agent.send(&again).await?;
                 self.answer(agent, events, conversation).await?;
             }
         }

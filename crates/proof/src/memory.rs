@@ -137,6 +137,7 @@ struct Plan {
     settings: Vec<(String, String)>,
     message: String,
     rest: Duration,
+    state: PathBuf,
 }
 
 pub async fn run(installed: &Installed, options: Options) -> Result<bool> {
@@ -174,8 +175,13 @@ pub async fn run(installed: &Installed, options: Options) -> Result<bool> {
             .ok_or("write a setting as name=value")?,
         message: "Answer with the word ready. Do not use any tool.".into(),
         rest: Duration::from_secs(options.rest),
+        state: PathBuf::new(),
     };
     let home = std::env::home_dir().ok_or("the home folder is unknown")?;
+    let plan = Plan {
+        state: crate::state(&home)?,
+        ..plan
+    };
     let mut interrupted = pin!(interrupted()?);
     let mut good = true;
     for sessions in options.sessions {
@@ -269,7 +275,7 @@ async fn work(
     }
     let mut measurement = Measurement::new(look(sessions));
     for session in sessions.iter() {
-        session.agent.send(&plan.message)?;
+        session.agent.send(&plan.message).await?;
     }
     let end = Instant::now() + LONGEST_ANSWER;
     let mut pause = PAUSE;
@@ -297,6 +303,7 @@ async fn start(plan: Plan, limits: SessionLimits) -> essorun_agent::Result<Sessi
     let options = StartOptions {
         kind: plan.kind,
         limits,
+        state: plan.state.clone(),
         rules: None,
     };
     let (mut agent, events) = Agent::start(&plan.command, options).await?;
@@ -359,6 +366,8 @@ impl Folder {
         let temp = self.0.join(format!("temp-{number}"));
         fs::create_dir(&workspace)?;
         fs::create_dir(&temp)?;
+        let hidden = self.0.join(format!("hidden-{number}"));
+        fs::create_dir(&hidden)?;
         fs::write(workspace.join("README.md"), "# A small test project\n")?;
         git(&workspace, &["init", "--quiet"])?;
         git(&workspace, &["add", "."])?;
@@ -367,7 +376,7 @@ impl Folder {
             workspace,
             temp,
             read_only: Vec::new(),
-            hidden: Vec::new(),
+            hidden: vec![hidden],
         })
     }
 }
@@ -543,6 +552,7 @@ Share                     10.0 %            20.0 %
                     settings: vec![("model".into(), "large".into())],
                     message: message.into(),
                     rest: Duration::from_millis(100),
+                    state: self.state.path().join("agent"),
                 }
             }
 

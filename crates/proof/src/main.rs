@@ -33,6 +33,14 @@ enum What {
     Workspace(workspace::Options),
 }
 
+/// Where an agent keeps the conversations of this program. It stays, so that
+/// they can be continued.
+pub fn state(home: &std::path::Path) -> Result<PathBuf> {
+    let folder = home.join(".cache/essorun-proof");
+    std::fs::create_dir_all(&folder)?;
+    Ok(folder)
+}
+
 /// Reads the name of an agent on the command line.
 pub fn agent(name: &str) -> std::result::Result<AgentKind, String> {
     AgentKind::from_id(name).ok_or_else(|| {

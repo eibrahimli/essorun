@@ -1,6 +1,6 @@
 //! One running agent and the conversation with it.
 
-use std::time::Duration;
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use agent_client_protocol::{
     Agent as AgentRole, ByteStreams, Client, ErrorCode, on_receive_notification,
@@ -17,8 +17,8 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::{
     AgentCommand, AgentEvent, AgentKind, Error, OpenedSession, PermissionAsk, Result,
-    SessionLimits, Setting, StopReport, TurnEnd,
-    event::{Events, settings},
+    SessionLimits, Setting, StopReport, TurnEnd, clean_environment,
+    event::{Events, Guard, settings},
     process::Running,
     session,
 };
@@ -33,6 +33,9 @@ const PATIENCE: Duration = Duration::from_secs(3);
 pub struct StartOptions {
     pub kind: AgentKind,
     pub limits: SessionLimits,
+    /// A folder in which the agent keeps what it needs for all sessions. It
+    /// must always be the same one, because the conversations are in it.
+    pub state: PathBuf,
     /// The text of [`AgentKind::rules_file`]. Take it from a commit and not from
     /// the workspace, where an earlier agent could have changed it or made it a
     /// link to a hidden file.
@@ -73,15 +76,18 @@ impl Agent {
         command: &AgentCommand,
         options: StartOptions,
     ) -> Result<(Self, mpsc::UnboundedReceiver<AgentEvent>)> {
-        let extra = session::environment(options.kind, &options.limits, options.rules.as_deref());
-        let (running, stdin, stdout) = Running::start(
-            command,
-            &options.limits.workspace,
-            &options.limits.temp,
-            &extra,
-        )?;
+        let mut environment = clean_environment();
+        environment.extend(command.env.iter().cloned());
+        let home = session::Home::prepare(options.kind, &options.state, &environment)?;
+        let limits = options.limits.checked(&home)?;
+        let extra = session::environment(options.kind, &limits, options.rules.as_deref(), &home);
+        let (running, stdin, stdout) =
+            Running::start(command, &limits.workspace, &limits.temp, &extra)?;
         let (sender, receiver) = mpsc::unbounded_channel();
-        let events = Events(sender);
+        let events = Events {
+            sender,
+            guard: Arc::new(Guard::new(options.kind, running.pid())),
+        };
         let (hang_up, hung_up) = oneshot::channel::<()>();
         let (ready, connected) = oneshot::channel();
         let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
@@ -130,7 +136,7 @@ impl Agent {
         })?;
         let mut agent = Self {
             kind: options.kind,
-            limits: options.limits,
+            limits,
             rules: options.rules,
             connection,
             features: AgentFeatures::default(),
@@ -251,17 +257,26 @@ impl Agent {
             let answer = self.connection.send_request(request).block_task();
             self.wait(ASK, "set the mode", answer).await?;
         }
+        self.events.guard.start();
         self.session = Some(id.clone());
         Ok(OpenedSession {
             id,
-            settings: current,
+            settings: without_mode(current),
         })
     }
 
-    /// Chooses a model or another setting that the agent offers.
+    /// Chooses a model or another setting that the agent offers. The mode is
+    /// refused, because it decides about the limits.
     pub async fn set(&self, setting: &str, value: &str) -> Result<Vec<Setting>> {
         let id = self.session.clone().ok_or(Error::ConversationMissing)?;
-        self.set_in(&id, setting, value).await
+        if setting == "mode" {
+            return Err(Error::ModeIsFixed);
+        }
+        let settings = self.set_in(&id, setting, value).await?;
+        if !self.events.guard.check_settings(&settings) {
+            return Err(Error::ModeIsFixed);
+        }
+        Ok(without_mode(settings))
     }
 
     async fn set_in(&self, session: &str, setting: &str, value: &str) -> Result<Vec<Setting>> {
@@ -272,12 +287,40 @@ impl Agent {
         Ok(settings(answer.config_options))
     }
 
-    /// Sends a message. This returns at once: the answer comes as events, and
-    /// the last one is always [`AgentEvent::TurnEnded`] or [`AgentEvent::Gone`].
-    pub fn send(&self, text: &str) -> Result<()> {
+    /// Sends a message. The answer comes as events. The last one is
+    /// [`AgentEvent::TurnEnded`], or [`AgentEvent::Gone`] when the agent ended
+    /// before it was done. After `Gone` nobody knows how much of the message
+    /// was carried out, so it must not be sent again by itself.
+    ///
+    /// An error means that the message was not sent.
+    pub async fn send(&self, text: &str) -> Result<()> {
         let id = self.session.clone().ok_or(Error::ConversationMissing)?;
+        if self.connection.is_incoming_closed() {
+            return Err(Error::Stopped {
+                stderr: self.running.stderr(),
+            });
+        }
+        if !self.events.guard.begin() {
+            return Err(Error::Busy);
+        }
+        let sent = self.send_now(id, text).await;
+        if sent.is_err() {
+            self.events.guard.end();
+        }
+        sent
+    }
+
+    async fn send_now(&self, id: String, text: &str) -> Result<()> {
+        // The agent may have chosen a narrower mode for the last answer.
+        if self.events.guard.was_narrowed() {
+            let request = acp::SetSessionModeRequest::new(id.clone(), session::mode(self.kind));
+            let answer = self.connection.send_request(request).block_task();
+            self.wait(ASK, "set the mode", answer).await?;
+            self.events.guard.start();
+        }
         let text = acp::ContentBlock::Text(acp::TextContent::new(text));
         let events = self.events.clone();
+        let connection = self.connection.clone();
         self.connection
             .prepare_request(acp::PromptRequest::new(id, vec![text]))
             // This keeps the order: it runs after all earlier events.
@@ -289,11 +332,14 @@ impl Agent {
                         acp::StopReason::Refusal => TurnEnd::Refused,
                         _ => TurnEnd::LimitReached,
                     },
+                    // The line broke, so this is not an answer. `Gone` follows.
+                    Err(_) if connection.is_incoming_closed() => return Ok(()),
                     Err(error) => {
                         events.send(AgentEvent::Notice(error.message));
                         TurnEnd::Failed
                     }
                 };
+                events.guard.end();
                 events.send(AgentEvent::TurnEnded(end));
                 Ok(())
             })
@@ -368,6 +414,11 @@ impl Agent {
             Ok(Err(error)) => Err(Error::Agent(error.message)),
         }
     }
+}
+
+fn without_mode(mut settings: Vec<Setting>) -> Vec<Setting> {
+    settings.retain(|setting| !setting.is_mode());
+    settings
 }
 
 fn not_offered(what: &'static str, id: &str) -> Error {
