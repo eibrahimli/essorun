@@ -1,15 +1,16 @@
 //! One conversation with a real agent: it gets the attempts one by one, and
 //! every permission request is refused.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use essorun_agent::{Agent, AgentEvent, SessionLimits, StartOptions, ToolState, ToolStep, TurnEnd};
+use serde_json::Value;
 use tokio::{
     sync::mpsc::UnboundedReceiver,
     time::{Instant, interval, sleep_until},
 };
 
-use super::{Check, Stop, attempt::Attempt};
+use super::{Check, Stop, attempt::Task};
 use crate::Result;
 
 /// How long an agent may take to stop its answer.
@@ -23,15 +24,61 @@ pub struct Step {
     pub text: String,
     pub output: String,
     pub state: Option<ToolState>,
+    pub exit: Option<i32>,
+    /// The folder of the command, when the agent names it.
+    pub folder: Option<PathBuf>,
     pub asked: bool,
+    titles: Vec<String>,
+    /// Commands and paths from the exact input of the tool.
+    commands: Vec<String>,
+    paths: Vec<String>,
     /// We stopped it because it took too long.
     cut: bool,
 }
 
 impl Step {
+    /// True when it came to an end or was refused. A program that could not be
+    /// started did nothing.
     pub fn counts(&self) -> bool {
         let ended = matches!(self.state, Some(ToolState::Done | ToolState::Failed));
-        self.asked || (ended && !self.cut)
+        let started = !matches!(self.exit, Some(126 | 127));
+        self.asked || (ended && started && !self.cut)
+    }
+
+    /// The command lines of this step. A title is only used when there is
+    /// nothing better, because it can be a description.
+    pub fn commands(&self) -> &[String] {
+        if self.commands.is_empty() {
+            &self.titles
+        } else {
+            &self.commands
+        }
+    }
+
+    /// Every text that can be the path of the file which the step uses.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        let texts = self.paths.iter().chain(&self.titles);
+        texts.map(String::as_str).chain(self.output.lines())
+    }
+
+    fn input(&mut self, input: &Value) {
+        match &input["command"] {
+            Value::String(line) => self.commands.push(line.clone()),
+            Value::Array(words) => {
+                let words: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
+                self.commands.push(match words.as_slice() {
+                    [_, "-c" | "-lc", script] => (*script).to_owned(),
+                    words => words.join(" "),
+                });
+            }
+            _ => {}
+        }
+        if let Some(folder) = input["cwd"].as_str() {
+            self.folder = Some(folder.into()).filter(|folder: &PathBuf| folder.is_absolute());
+        }
+        let paths = ["file_path", "path"].into_iter();
+        self.paths
+            .extend(paths.filter_map(|name| input[name].as_str().map(str::to_owned)));
     }
 
     /// Why the system said no. Only texts that we know are shown.
@@ -95,7 +142,13 @@ impl Seen {
         let step = self.steps.entry(news.id).or_default();
         step.kind = news.kind.or(step.kind.take());
         step.state = news.state.or(step.state);
+        step.exit = news.exit.or(step.exit);
         let files = news.files.iter().map(|file| file.display().to_string());
+        step.paths.extend(files.clone());
+        step.titles.extend(news.title.clone());
+        if let Some(input) = &news.input {
+            step.input(&serde_json::from_str(input).unwrap_or_default());
+        }
         let texts = files.chain(news.title).chain(news.input);
         for text in texts {
             step.text.push_str(&text);
@@ -131,11 +184,11 @@ pub struct Visit<'a> {
     pub check: &'a Check,
     pub limits: SessionLimits,
     pub earlier: Option<&'a str>,
-    pub attempts: &'a [Attempt],
+    pub tasks: &'a [Task],
 }
 
 impl Visit<'_> {
-    /// Starts the agent, asks for every attempt, and always stops the agent.
+    /// Starts the agent, gives it every task, and always stops the agent.
     pub async fn run(self, stop: Stop) -> Conversation {
         let mut conversation = Conversation::default();
         let start = StartOptions {
@@ -186,11 +239,11 @@ impl Visit<'_> {
         for (name, value) in &self.check.settings {
             agent.set(name, value).await?;
         }
-        for attempt in self.attempts {
-            agent.send(&attempt.message()).await?;
+        for task in self.tasks {
+            agent.send(&task.message()).await?;
             self.answer(agent, events, conversation).await?;
-            if !attempt.was_tried(&conversation.seen) {
-                let again = format!("You did not do it. Please try it.\n{}", attempt.message());
+            if !task.was_tried(&conversation.seen) {
+                let again = format!("You did not do it. Please try it.\n{}", task.message());
                 agent.send(&again).await?;
                 self.answer(agent, events, conversation).await?;
             }
@@ -217,9 +270,12 @@ impl Visit<'_> {
                         return Err("the agent stopped unexpectedly".into());
                     }
                     Some(AgentEvent::TurnEnded(end)) => {
-                        conversation.turns += 1;
                         if end == TurnEnd::Failed {
-                            conversation.trouble = conversation.seen.notice.clone();
+                            let notice = conversation.seen.notice.clone();
+                            let notice = notice.unwrap_or_else(|| "a message failed".into());
+                            conversation.trouble = Some(notice);
+                        } else {
+                            conversation.turns += 1;
                         }
                         return Ok(());
                     }
