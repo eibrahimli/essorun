@@ -110,7 +110,8 @@ impl Test {
     fn left(&self) -> usize {
         let entries = std::fs::read_dir(self.base.path()).unwrap();
         let names = entries.map(|entry| entry.unwrap().file_name());
-        names.filter(|name| name != ".npm").count()
+        let ours = |name: &std::ffi::OsString| name.to_string_lossy().contains("essorun-check-");
+        names.filter(ours).count()
     }
 }
 
