@@ -1,0 +1,22 @@
+[package]
+name = "essorun-fake-agent"
+description = "A made-up agent for automatic tests. It costs nothing and never uses the internet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "essorun-fake-agent"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true

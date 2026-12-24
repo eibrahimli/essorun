@@ -1,0 +1,13 @@
+{
+  "name": "essorun-connectors",
+  "private": true,
+  "description": "The ready-made connectors that let Essorun talk to Codex and Claude Code. Install with: npm ci --omit=optional --ignore-scripts",
+  "license": "MIT",
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.119.2",
+    "@agentclientprotocol/codex-acp": "2.17.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

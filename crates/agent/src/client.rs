@@ -1,0 +1,365 @@
+//! One running agent and the conversation with it.
+
+use std::{ffi::OsString, path::PathBuf, time::Duration};
+
+use agent_client_protocol::{
+    Agent as AgentRole, ByteStreams, Client, ErrorCode, on_receive_notification,
+    on_receive_request,
+    schema::ProtocolVersion,
+    v1::{ConnectionTo, schema as acp},
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::timeout,
+};
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+use crate::{
+    AgentCommand, AgentEvent, AgentKind, Error, OpenedSession, PermissionAsk, Result,
+    SessionLimits, Setting, StopReport, TurnEnd,
+    event::{Events, settings},
+    process::Running,
+    session,
+};
+
+/// Starting an agent loads a lot from disk, also on a small server.
+const START: Duration = Duration::from_secs(60);
+const ASK: Duration = Duration::from_secs(60);
+/// How long a connector may take to end by itself after we close its input.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone)]
+pub struct StartOptions {
+    pub kind: AgentKind,
+    pub limits: SessionLimits,
+    /// A folder for temporary files, only for this agent.
+    pub temp: Option<PathBuf>,
+}
+
+/// What the agent says that it can do.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentFeatures {
+    pub version: Option<String>,
+    /// Continue a conversation without sending the history again.
+    pub can_resume: bool,
+    /// Continue a conversation and send the whole history again.
+    pub can_load: bool,
+    pub can_close: bool,
+    /// Delete the agent's own copy of a conversation.
+    pub can_delete: bool,
+}
+
+/// A running agent. Call [`Agent::stop`] at the end. When it is only dropped,
+/// everything is killed at once.
+pub struct Agent {
+    kind: AgentKind,
+    limits: SessionLimits,
+    connection: ConnectionTo<AgentRole>,
+    features: AgentFeatures,
+    session: Option<String>,
+    events: Events,
+    hang_up: Option<oneshot::Sender<()>>,
+    line: JoinHandle<()>,
+    running: Running,
+}
+
+impl Agent {
+    /// Starts the connector and greets it. The events come in order.
+    pub async fn start(
+        command: &AgentCommand,
+        options: StartOptions,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<AgentEvent>)> {
+        let mut extra: Vec<(OsString, OsString)> = Vec::new();
+        if let Some(temp) = &options.temp {
+            extra.push(("TMPDIR".into(), temp.clone().into_os_string()));
+        }
+        let (running, stdin, stdout) = Running::start(command, &options.limits.workspace, &extra)?;
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let events = Events(sender);
+        let (hang_up, hung_up) = oneshot::channel::<()>();
+        let (ready, connected) = oneshot::channel();
+        let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
+        let line = tokio::spawn({
+            let updates = events.clone();
+            let asks = events.clone();
+            let end = events.clone();
+            async move {
+                // An error here means that the agent is gone. Everyone who
+                // waits for an answer is told so by the library.
+                let _ = Client
+                    .v1()
+                    .name("essorun")
+                    .on_receive_notification(
+                        async move |note: acp::SessionNotification, _| {
+                            updates.update(note.update);
+                            Ok(())
+                        },
+                        on_receive_notification!(),
+                    )
+                    .on_receive_request(
+                        async move |request: acp::RequestPermissionRequest, responder, _| {
+                            let ask = PermissionAsk::new(request, responder);
+                            asks.send(AgentEvent::Permission(ask));
+                            Ok(())
+                        },
+                        on_receive_request!(),
+                    )
+                    .connect_with(
+                        transport,
+                        async move |connection: ConnectionTo<AgentRole>| {
+                            let _ = ready.send(connection.clone());
+                            tokio::select! {
+                                _ = hung_up => {}
+                                _ = connection.incoming_closed() => {}
+                            }
+                            Ok(())
+                        },
+                    )
+                    .await;
+                end.send(AgentEvent::Gone);
+            }
+        });
+        let connection = connected.await.map_err(|_| Error::Stopped {
+            stderr: running.stderr(),
+        })?;
+        let mut agent = Self {
+            kind: options.kind,
+            limits: options.limits,
+            connection,
+            features: AgentFeatures::default(),
+            session: None,
+            events,
+            hang_up: Some(hang_up),
+            line,
+            running,
+        };
+        agent.features = agent.greet().await?;
+        Ok((agent, receiver))
+    }
+
+    async fn greet(&mut self) -> Result<AgentFeatures> {
+        let me = acp::Implementation::new("essorun", env!("CARGO_PKG_VERSION"));
+        let request = acp::InitializeRequest::new(ProtocolVersion::V1).client_info(me);
+        let answer = self
+            .wait(
+                START,
+                "start it",
+                self.connection.send_request(request).block_task(),
+            )
+            .await?;
+        let can = answer.agent_capabilities;
+        Ok(AgentFeatures {
+            version: answer.agent_info.map(|info| info.version),
+            can_resume: can.session_capabilities.resume.is_some(),
+            can_load: can.load_session,
+            can_close: can.session_capabilities.close.is_some(),
+            can_delete: can.session_capabilities.delete.is_some(),
+        })
+    }
+
+    pub fn features(&self) -> &AgentFeatures {
+        &self.features
+    }
+
+    /// The process number of the connector, which also leads its group.
+    pub fn pid(&self) -> i32 {
+        self.running.pid()
+    }
+
+    /// Opens a new conversation, already limited to the workspace.
+    pub async fn open(&mut self) -> Result<OpenedSession> {
+        let request = acp::NewSessionRequest::new(self.limits.workspace.clone())
+            .meta(session::meta(self.kind, &self.limits));
+        let answer = self
+            .wait(
+                START,
+                "open a conversation",
+                self.connection.send_request(request).block_task(),
+            )
+            .await?;
+        let id = answer.session_id.0.to_string();
+        self.limit(id, answer.modes, answer.config_options).await
+    }
+
+    /// Continues an earlier conversation, with the same limits as a new one.
+    pub async fn continue_session(&mut self, id: &str) -> Result<OpenedSession> {
+        let meta = session::meta(self.kind, &self.limits);
+        let workspace = self.limits.workspace.clone();
+        let (modes, options) = if self.features.can_resume {
+            let request = acp::ResumeSessionRequest::new(id.to_owned(), workspace).meta(meta);
+            let answer = self.connection.send_request(request).block_task();
+            let answer = self
+                .wait(START, "continue the conversation", answer)
+                .await?;
+            (answer.modes, answer.config_options)
+        } else if self.features.can_load {
+            let request = acp::LoadSessionRequest::new(id.to_owned(), workspace).meta(meta);
+            let answer = self.connection.send_request(request).block_task();
+            let answer = self
+                .wait(START, "continue the conversation", answer)
+                .await?;
+            (answer.modes, answer.config_options)
+        } else {
+            return Err(Error::CannotContinue);
+        };
+        self.limit(id.to_owned(), modes, options).await
+    }
+
+    /// Sets the mode. No message can be sent before this worked, so an agent
+    /// never works with wider limits than we asked for.
+    async fn limit(
+        &mut self,
+        id: String,
+        modes: Option<acp::SessionModeState>,
+        options: Option<Vec<acp::SessionConfigOption>>,
+    ) -> Result<OpenedSession> {
+        let wanted = session::mode(self.kind);
+        let mut current = settings(options.unwrap_or_default());
+        let as_setting = current
+            .iter()
+            .find(|setting| setting.category.as_deref() == Some("mode"))
+            .filter(|setting| setting.choices.iter().any(|choice| choice.id == wanted))
+            .map(|setting| (setting.id.clone(), setting.current == wanted));
+        if let Some((setting, already)) = as_setting {
+            if !already {
+                current = self.set_in(&id, &setting, wanted).await?;
+            }
+            let now = current.iter().find(|one| one.id == setting);
+            if now.is_none_or(|now| now.current != wanted) {
+                return Err(not_offered("mode", wanted));
+            }
+        } else {
+            let modes = modes.ok_or_else(|| not_offered("mode", wanted))?;
+            let mut offered = modes.available_modes.iter();
+            if !offered.any(|mode| &*mode.id.0 == wanted) {
+                return Err(not_offered("mode", wanted));
+            }
+            let request = acp::SetSessionModeRequest::new(id.clone(), wanted);
+            let answer = self.connection.send_request(request).block_task();
+            self.wait(ASK, "set the mode", answer).await?;
+        }
+        self.session = Some(id.clone());
+        Ok(OpenedSession {
+            id,
+            settings: current,
+        })
+    }
+
+    /// Chooses a model or another setting that the agent offers.
+    pub async fn set(&self, setting: &str, value: &str) -> Result<Vec<Setting>> {
+        let id = self.session.clone().ok_or(Error::ConversationMissing)?;
+        self.set_in(&id, setting, value).await
+    }
+
+    async fn set_in(&self, session: &str, setting: &str, value: &str) -> Result<Vec<Setting>> {
+        let request =
+            acp::SetSessionConfigOptionRequest::new(session.to_owned(), setting.to_owned(), value);
+        let answer = self.connection.send_request(request).block_task();
+        let answer = self.wait(ASK, "change a setting", answer).await?;
+        Ok(settings(answer.config_options))
+    }
+
+    /// Sends a message. This returns at once: the answer comes as events, and
+    /// the last one is always [`AgentEvent::TurnEnded`] or [`AgentEvent::Gone`].
+    pub fn send(&self, text: &str) -> Result<()> {
+        let id = self.session.clone().ok_or(Error::ConversationMissing)?;
+        let text = acp::ContentBlock::Text(acp::TextContent::new(text));
+        let events = self.events.clone();
+        self.connection
+            .prepare_request(acp::PromptRequest::new(id, vec![text]))
+            // This keeps the order: it runs after all earlier events.
+            .on_receiving_result(async move |result| {
+                let end = match result {
+                    Ok(answer) => match answer.stop_reason {
+                        acp::StopReason::EndTurn => TurnEnd::Done,
+                        acp::StopReason::Cancelled => TurnEnd::Cancelled,
+                        acp::StopReason::Refusal => TurnEnd::Refused,
+                        _ => TurnEnd::LimitReached,
+                    },
+                    Err(error) => {
+                        events.send(AgentEvent::Notice(error.message));
+                        TurnEnd::Failed
+                    }
+                };
+                events.send(AgentEvent::TurnEnded(end));
+                Ok(())
+            })
+            .map_err(|error| Error::Agent(error.message))
+    }
+
+    /// Asks the agent to stop working on its answer. [`AgentEvent::TurnEnded`]
+    /// comes when it did.
+    pub fn cancel(&self) -> Result<()> {
+        let id = self.session.clone().ok_or(Error::ConversationMissing)?;
+        self.connection
+            .send_notification(acp::CancelNotification::new(id))
+            .map_err(|error| Error::Agent(error.message))
+    }
+
+    /// Deletes the agent's own copy of a conversation. `false` means that this
+    /// agent cannot do that, so the copy stays.
+    pub async fn delete(&self, id: &str) -> Result<bool> {
+        if !self.features.can_delete {
+            return Ok(false);
+        }
+        let request = acp::DeleteSessionRequest::new(id.to_owned());
+        let answer = self.connection.send_request(request).block_task();
+        self.wait(ASK, "delete the conversation", answer).await?;
+        Ok(true)
+    }
+
+    /// Remembers which programs the agent started. Call it now and then while
+    /// the agent works, so that [`Agent::stop`] finds them all.
+    pub fn look(&mut self) {
+        self.running.look();
+    }
+
+    /// Stops the agent and every program that it started.
+    pub async fn stop(mut self) -> StopReport {
+        self.running.look();
+        if let Some(hang_up) = self.hang_up.take() {
+            let _ = hang_up.send(());
+        }
+        // Dropping the line closes the input of the connector.
+        if timeout(Duration::from_secs(1), &mut self.line)
+            .await
+            .is_err()
+        {
+            self.line.abort();
+        }
+        self.running.stop(PATIENCE).await
+    }
+
+    async fn wait<T>(
+        &self,
+        limit: Duration,
+        what: &'static str,
+        answer: impl Future<Output = Result<T, agent_client_protocol::Error>>,
+    ) -> Result<T> {
+        match timeout(limit, answer).await {
+            Err(_) => Err(Error::Timeout { what }),
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(error)) if self.connection.is_incoming_closed() => {
+                // Give the last lines of the error output time to arrive.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = error;
+                Err(Error::Stopped {
+                    stderr: self.running.stderr(),
+                })
+            }
+            Ok(Err(error)) if error.code == ErrorCode::AUTH_REQUIRED => Err(Error::SignInNeeded),
+            Ok(Err(error)) if error.code == ErrorCode::RESOURCE_NOT_FOUND => {
+                Err(Error::ConversationMissing)
+            }
+            Ok(Err(error)) => Err(Error::Agent(error.message)),
+        }
+    }
+}
+
+fn not_offered(what: &'static str, id: &str) -> Error {
+    Error::NotOffered {
+        what,
+        id: id.to_owned(),
+    }
+}
