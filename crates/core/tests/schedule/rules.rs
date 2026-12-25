@@ -1,7 +1,7 @@
 //! Every rule of the decisions 0015, 0025 and 0026, with real dates and zones.
 
 use essorun_core::api::Moment;
-use essorun_core::schedule::{Clock, Day, Repeat, Schedule, Skipped, Step, Wrong};
+use essorun_core::schedule::{Clock, Day, Repeat, Schedule, Skipped, Step, Wrong, shown};
 
 const MINUTE: i64 = 60 * 1000;
 const HOUR: i64 = 60 * MINUTE;
@@ -581,4 +581,27 @@ fn a_clock_that_goes_back_starts_nothing_again() {
         let now = Moment(planned.0 - back);
         assert_eq!(schedule.step(next, now, false), Step::Wait);
     }
+}
+
+#[test]
+fn a_moment_is_shown_as_the_clock_on_the_wall() {
+    let show = |zone, moment| {
+        let shown = shown(zone, at(moment))?;
+        Some((shown.day, format!("{} {}", shown.date, shown.time)))
+    };
+    let expected = |day, text: &str| Some((day, text.to_owned()));
+    assert_eq!(
+        show("Europe/Berlin", "2026-12-24T06:15:59Z"),
+        expected(Day::Thu, "2026-12-24 07:15")
+    );
+    assert_eq!(
+        show("Asia/Tokyo", "2026-12-24T23:00:00Z"),
+        expected(Day::Fri, "2026-12-25 08:00")
+    );
+    assert_eq!(
+        show("America/New_York", "2026-07-01T03:59:00Z"),
+        expected(Day::Tue, "2026-06-30 23:59")
+    );
+    assert_eq!(show("Moon", "2026-12-24T06:15:00Z"), None);
+    assert_eq!(shown("UTC", Moment(i64::MAX)), None);
 }

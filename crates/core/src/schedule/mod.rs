@@ -222,6 +222,20 @@ impl Schedule {
     }
 }
 
+/// What the clock on the wall shows in a time zone, for lists and names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    /// Written as `2026-12-24`.
+    pub date: String,
+    pub day: Day,
+    pub time: Clock,
+}
+
+/// `None` when the zone is not known, or the moment is thousands of years away.
+pub fn shown(zone: &str, at: Moment) -> Option<Shown> {
+    Wall::find(zone)?.shown(at)
+}
+
 /// Counts real hours, without a loop.
 fn next_hours(every: u8, start: Moment, after: Moment) -> Option<Moment> {
     if after < start {
