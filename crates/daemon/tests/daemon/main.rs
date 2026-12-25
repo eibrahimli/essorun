@@ -11,6 +11,7 @@ mod long;
 mod machine;
 mod never_twice;
 mod private;
+mod review_jobs;
 mod sessions;
 mod stress;
 #[cfg(target_os = "linux")]
