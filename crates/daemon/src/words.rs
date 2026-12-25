@@ -134,12 +134,28 @@ pub fn dropped(messages: &[String]) -> String {
     format!("You dropped what still waited: {}.", names.join(", "))
 }
 
+/// Says what the user can do when nothing happens by itself any more. `run` is there
+/// when the session belongs to a run that waits for the user. Empty when nothing is
+/// left to do.
+pub fn what_now(waiting: &[String], run: Option<&Id>) -> String {
+    let waits = still_waiting(waiting);
+    match run {
+        None => waits,
+        Some(run) if waits.is_empty() => format!(
+            " The job waits for you. Run essorun continue {} to go on with it. A message alone \
+             does not do that.",
+            run.short()
+        ),
+        // It sends the messages first, and nothing else.
+        Some(_) => format!("{waits} The job goes on when you continue once more after that."),
+    }
+}
+
 /// Nobody knows how much of `message` was carried out. `why` is a sentence.
 pub fn interrupted(why: &str, message: &str, waiting: &[String], run: Option<&Id>) -> String {
-    let next = match (run, waiting) {
-        (Some(id), _) => format!(" {}", continue_run(id)),
-        (None, []) => " Send a new message to go on.".into(),
-        (None, waiting) => still_waiting(waiting),
+    let next = match what_now(waiting, run) {
+        next if next.is_empty() => " Send a new message to go on.".into(),
+        next => next,
     };
     format!(
         "{why} The agent may already have the message {} or a part of it, so it is not sent again \
@@ -148,8 +164,17 @@ pub fn interrupted(why: &str, message: &str, waiting: &[String], run: Option<&Id
     )
 }
 
-pub fn continue_run(id: &Id) -> String {
-    format!("Run essorun continue {id} to go on with the job. A new message only starts a chat.")
+/// The agent never got the task of the run.
+pub fn task_waits(run: &Id) -> String {
+    format!(
+        " The agent did not get the task yet. Continue to send it now: essorun continue {}",
+        run.short()
+    )
+}
+
+/// The user can let the last step of a run be done again.
+pub fn retry(run: &Id) -> String {
+    format!("Try it again with: essorun job retry {}", run.short())
 }
 
 /// Essorun was stopped, or found out later that it was.
@@ -158,8 +183,9 @@ pub const STOPPED: &str = "Essorun or this machine stopped in the middle of the 
 pub const YOU_STOPPED_IT: &str = "You stopped it.";
 pub const CHECKING: &str = "The agent is done. The check of the project runs now.";
 pub const COMMITTING: &str = "The agent is done. The work is committed now.";
-pub const AGAIN: &str = "The last step is tried again.";
-pub const NO_REMOTE: &str = "this project has no remote, so there is no place for a pull request";
+pub const AGAIN: &str = "You let the run try it again.";
+pub const NO_REMOTE: &str = "this project has no remote, so there is no place for a pull \
+    request. Git adds one with: git remote add origin <address>";
 pub const NO_HOST: &str = "a pull request needs a remote on GitHub, such as \
     git@github.com:owner/name.git";
 
@@ -346,6 +372,20 @@ mod tests {
         let text = interrupted("It stopped.", "one", &texts(&["two"]), None);
         assert!(
             text.contains("\"two\"") && !text.contains("Send a new"),
+            "{text}"
+        );
+
+        // Only "continue" goes on with a run.
+        let id = Id::random();
+        let text = interrupted("It stopped.", "one", &[], Some(&id));
+        let command = format!("essorun continue {}", id.short());
+        assert!(
+            text.contains(&command) && !text.contains("Send a new"),
+            "{text}"
+        );
+        let text = what_now(&texts(&["two"]), Some(&id));
+        assert!(
+            text.contains("\"two\"") && text.contains("once more"),
             "{text}"
         );
     }

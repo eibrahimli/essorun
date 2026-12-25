@@ -1,5 +1,15 @@
 //! Jobs on the command line, from adding one to removing it.
 
+use std::{
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+    process::Command,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use essorun_core::id::Id;
+use serde_json::{Value, json};
+
 use crate::machine::{Machine, Said, eventually};
 
 const NIGHTLY: [&str; 9] = [
@@ -178,4 +188,134 @@ fn every_kind_of_schedule_can_be_chosen() {
         let error = add(when, "say no").bad();
         assert!(error.contains(expected), "{when:?}: {error}");
     }
+}
+
+/// Asks the daemon for something that has no command.
+fn ask(machine: &Machine, request: &Value) -> Value {
+    let socket = machine.folder().join("private/daemon.sock");
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream.write_all(format!("{request}\n").as_bytes()).unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+/// A run waits for the user since yesterday, so the one of today is skipped. The
+/// list of jobs shows the one that needs somebody.
+#[test]
+fn the_list_of_jobs_says_that_a_run_needs_the_user() {
+    let machine = Machine::running();
+    let soon = SystemTime::now() + Duration::from_secs(4);
+    let soon = soon.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let job = json!({ "add-job": {
+        "id": Id::random(), "name": "nightly", "project": "my-app", "agent": "codex",
+        "message": "ask Delete everything", "result": "commit", "check": false,
+        "schedule": { "repeat": { "hours": { "every": 1, "start": soon } }, "zone": "Europe/Berlin" },
+    }});
+    let added = ask(&machine, &job);
+    assert!(added.get("job").is_some(), "{added}");
+    machine.essorun(&["job", "run", "nightly"]).good();
+    let runs = |word: &str| {
+        eventually(word, || {
+            let runs = machine.essorun(&["runs", "nightly"]).good();
+            runs.contains(word).then_some(runs)
+        })
+    };
+    runs("needs you");
+    let all = runs("skipped");
+    assert!(all.contains("needs you"), "{all}");
+    let jobs = machine.essorun(&["jobs"]).good();
+    assert!(jobs.contains("needs you"), "{jobs}");
+}
+
+/// Adds a job, starts it, and waits until its agent has the task. Then Git cannot
+/// make a commit any more. Returns the short name of the run.
+fn run_without_a_commit(machine: &Machine, job: &str, before: usize) -> String {
+    let new = [
+        "schedule",
+        "--project",
+        "my-app",
+        "--agent",
+        "codex",
+        "--name",
+        job,
+        "--daily",
+        "--time",
+        "07:15",
+        "write new x\nwait 1000",
+    ];
+    at_home(machine, &new).good();
+    let started = machine.essorun(&["job", "run", job]).good();
+    let run = started.trim_end().rsplit(' ').next().unwrap().to_owned();
+    eventually("the agent has its task", || {
+        (machine.messages().len() > before).then_some(())
+    });
+    commits_work(machine, false);
+    run
+}
+
+fn commits_work(machine: &Machine, work: bool) {
+    for setting in [
+        ["commit.gpgSign", if work { "false" } else { "true" }],
+        ["gpg.program", "/bin/false"],
+    ] {
+        let mut git = Command::new("git");
+        git.arg("config").args(setting);
+        let git = git.current_dir(machine.home().join("my-app")).status();
+        assert!(git.unwrap().success());
+    }
+}
+
+/// The history of a run says how its last step can be tried again. This must also
+/// work when its job is gone.
+#[test]
+fn the_last_step_can_be_tried_again_after_the_job_is_removed() {
+    let machine = Machine::running();
+    let run = run_without_a_commit(&machine, "nightly", 0);
+    let removed = machine.essorun(&["job", "remove", "nightly"]).good();
+    assert!(removed.contains("goes on to its end"), "{removed}");
+    let open = machine.settled(&run);
+    let retry = format!("essorun job retry {run}");
+    assert!(open.contains(&retry), "{open}");
+
+    commits_work(&machine, true);
+    let nothing = machine.essorun(&["job", "retry", "zzz"]).bad();
+    assert!(nothing.contains("no job and no run"), "{nothing}");
+    let command: Vec<&str> = retry.split(' ').skip(1).collect();
+    let retry = machine.essorun(&command).good();
+    assert!(retry.contains("tries it again"), "{retry}");
+    let open = machine.settled(&run);
+    assert!(
+        open.contains("The work is committed on the branch"),
+        "{open}"
+    );
+}
+
+/// When the letters fit several runs, nobody knows which one is meant.
+#[test]
+fn letters_that_fit_several_runs_do_nothing() {
+    let machine = Machine::running();
+    // Of 17 runs, two begin with the same letter. We need only runs that failed.
+    let mut runs: Vec<String> = Vec::new();
+    let same = loop {
+        let job = format!("job-{}", runs.len());
+        commits_work(&machine, true);
+        let run = run_without_a_commit(&machine, &job, runs.len());
+        machine.settled(&run);
+        let same = runs.iter().any(|other| other[..1] == run[..1]);
+        runs.push(run.clone());
+        if same {
+            break run[..1].to_owned();
+        }
+    };
+    commits_work(&machine, true);
+    let states = || {
+        let all = (0..runs.len()).map(|job| machine.essorun(&["runs", &format!("job-{job}")]));
+        all.map(Said::good).collect::<String>()
+    };
+    let before = states();
+    let several = machine.essorun(&["job", "retry", &same]).bad();
+    assert!(several.contains("Write more letters"), "{several}");
+    assert_eq!(states(), before);
+    assert!(!before.contains("finished"), "{before}");
 }

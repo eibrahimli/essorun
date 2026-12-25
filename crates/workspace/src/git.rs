@@ -33,7 +33,8 @@ tokio::task_local! {
     pub static TEMP: Option<PathBuf>;
 }
 
-/// Like `tokio::spawn`, and keeps [`TEMP`].
+/// Like `tokio::spawn`, but the programs that this work starts keep the folder of
+/// [`with_temp`](crate::with_temp).
 pub fn spawn<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {

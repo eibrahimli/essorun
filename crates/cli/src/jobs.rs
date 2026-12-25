@@ -111,12 +111,12 @@ impl Tool {
         Ok(found.map(|found| jobs.swap_remove(found)))
     }
 
-    pub async fn runs(&self, job: &str) -> Result<()> {
-        let info = self.find_job(job).await?;
+    /// All runs of a job, the newest one first.
+    async fn all_runs(&self, job: &Id) -> Result<Vec<RunInfo>> {
         let mut all: Vec<RunInfo> = Vec::new();
         loop {
             let request = Request::Runs {
-                job: info.job.id.clone(),
+                job: job.clone(),
                 before: all.last().map(|run| run.id.clone()),
                 most: PAGE,
             };
@@ -124,10 +124,15 @@ impl Tool {
                 return Err(strange());
             };
             if runs.is_empty() {
-                break;
+                return Ok(all);
             }
             all.extend(runs);
         }
+    }
+
+    pub async fn runs(&self, job: &str) -> Result<()> {
+        let info = self.find_job(job).await?;
+        let all = self.all_runs(&info.job.id).await?;
         if self.json {
             screen::json(&Reply::Runs(all));
             return Ok(());
@@ -205,55 +210,47 @@ impl Tool {
         Ok(())
     }
 
-    /// The failed last step of a run is done again.
-    async fn retry(&self, job: &str, run: Option<&str>) -> Result<()> {
-        let info = self.matching_job(job).await?;
-        let request = match (info, run) {
-            (Some(info), None) => self.latest_retry(&info).await?,
-            (info, run) => Request::RetryRunByPrefix {
-                prefix: run.unwrap_or(job).into(),
-                job: info.map(|info| info.job.id),
-            },
-        };
-        let reply = self.line.ask(&request).await?;
-        if self.json {
-            screen::json(&reply);
-            return Ok(());
-        }
-        let Reply::Run(run) = reply else {
-            return Err(strange());
-        };
-        let short = run.id.short();
-        screen::line(&format!(
-            "The run {short} is tried again. See it with: essorun open {short}"
-        ));
-        Ok(())
-    }
-
-    async fn latest_retry(&self, info: &JobInfo) -> Result<Request> {
-        let mut before = None;
-        loop {
-            let request = Request::Runs {
-                job: info.job.id.clone(),
-                before,
-                most: PAGE,
-            };
-            let Reply::Runs(runs) = self.line.ask(&request).await? else {
-                return Err(strange());
-            };
-            if let Some(run) = runs.iter().find(|run| run.state != RunState::Skipped) {
-                return Ok(Request::RetryRun {
-                    run: run.id.clone(),
-                });
+    /// The failed last step of a run is done again. `name` is a job, or a run whose
+    /// job may be gone.
+    async fn retry(&self, name: &str, run: Option<&str>) -> Result<()> {
+        let found = match (self.matching_job(name).await?, run) {
+            (Some(info), None) => {
+                let runs = self.all_runs(&info.job.id).await?.into_iter();
+                let mut runs = runs.filter(|run| run.state != RunState::Skipped);
+                runs.next().map(|run| run.id).into_iter().collect()
             }
-            before = runs.last().map(|run| run.id.clone());
-            if before.is_none() {
+            (Some(info), Some(start)) => {
+                let runs = self.all_runs(&info.job.id).await?.into_iter();
+                let ids = runs.map(|run| run.id);
+                ids.filter(|id| id.as_str().starts_with(start)).collect()
+            }
+            // A run and its session have the same id.
+            (None, run) => {
+                let sessions = self.beginning_with(run.unwrap_or(name)).await?;
+                let runs = sessions.into_iter().filter_map(|session| session.run);
+                runs.collect::<Vec<_>>()
+            }
+        };
+        let run = match &found[..] {
+            [run] => run.clone(),
+            [] => {
                 return Err(Trouble::text(format!(
-                    "there is no such run. Look at: essorun runs {}",
-                    quoted(&info.job.name)
+                    "there is no job and no run with the name \"{}\". Look at \"essorun jobs\" and \
+                     \"essorun runs <job>\"",
+                    run.unwrap_or(name)
                 )));
             }
-        }
+            many => {
+                return Err(Trouble::text(format!(
+                    "there are {} runs that begin with \"{}\". Write more letters",
+                    many.len(),
+                    run.unwrap_or(name)
+                )));
+            }
+        };
+        let short = run.short().to_owned();
+        let done = format!("The run {short} tries it again. See it with: essorun open {short}");
+        self.simply(Request::RetryRun { run }, &done).await
     }
 }
 
@@ -398,7 +395,9 @@ fn show_job(info: &JobInfo) {
         None if info.paused => "paused".into(),
         None => "its time is over".into(),
     };
-    let last = match info.active_run.as_ref().or_else(|| info.last_runs.first()) {
+    // The runs after one that is not over were skipped. The user has to know about
+    // the first one, because it may need them.
+    let last = match info.active_run.as_deref().or(info.last_runs.first()) {
         Some(run) => format!(
             "{}, {}",
             state_word(run.state),

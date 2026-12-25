@@ -230,9 +230,6 @@ impl Daemon {
             Request::RunJob { id, job } => self.run_job(id, job).await,
             Request::Runs { job, before, most } => self.runs(job, before, most).await,
             Request::RetryRun { run } => self.retry_run(run).await,
-            Request::RetryRunByPrefix { prefix, job } => {
-                self.retry_run_by_prefix(prefix, job).await
-            }
         }
     }
 

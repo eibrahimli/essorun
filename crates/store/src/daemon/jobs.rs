@@ -106,7 +106,7 @@ impl Job {
     fn info(self, db: &Connection) -> Result<JobInfo> {
         Ok(JobInfo {
             last_runs: runs::newest(db, &self.settings.id, None, LAST_RUNS)?,
-            active_run: runs::active(db, &self.settings.id)?,
+            active_run: runs::active(db, &self.settings.id)?.map(Box::new),
             job: self.settings,
             paused: self.paused,
             next: self.next,

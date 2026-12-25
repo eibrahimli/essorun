@@ -33,17 +33,17 @@ pub async fn remove_old_try(hub: Arc<Hub>, git: Git, details: Details) -> Result
     let project = project.map_err(|error| error.to_string())?;
     let (git, hub_too) = (git.lock_owned().await, hub.clone());
     let workspace = workspace_of(&details);
-    let temp = hub.folders.temp(&details.info.id);
-    let removed = tokio::spawn(essorun_workspace::with_temp(temp, async move {
+    let removed = essorun_workspace::spawn(async move {
         let _until_it_is_done = git;
         remove_half_made(&*hub_too.workspaces, &project, &workspace).await
-    }));
+    });
     let removed = hub.watched(&details.info.id, removed).await;
     let removed = removed.map_err(|error| error.to_string())?;
     removed.map_err(|error| error.to_string())
 }
 
-/// Makes the workspace and runs the setup command in it.
+/// Makes the workspace and runs the setup command in it. With `remote_only`, the
+/// work starts from what the remote has, because it is published later.
 pub async fn workspace(hub: Arc<Hub>, git: Git, details: Details, remote_only: bool) -> Prepared {
     let mut notices = Vec::new();
     let step = make(&hub, git, &details, &mut notices, remote_only);
@@ -73,9 +73,7 @@ async fn make(
     let project = project.map_err(|error| error.to_string())?;
     let git = git.lock_owned().await;
     let (hub_too, plan, copy) = (hub.clone(), workspace_of(details), settings.copy.clone());
-    let temp = hub.folders.temp(&info.id);
-    folders::make(&temp).map_err(|error| error.to_string())?;
-    let made = tokio::spawn(essorun_workspace::with_temp(temp, async move {
+    let made = essorun_workspace::spawn(async move {
         let _until_it_is_done = git;
         let workspaces = &hub_too.workspaces;
         let (workspace, source) = workspaces
@@ -86,7 +84,7 @@ async fn make(
             .await
             .unwrap_or_default();
         Ok::<_, Error>((workspace, source, project.main_branch, submodules))
-    }));
+    });
     let made = made.await.map_err(|error| error.to_string())?;
     let (workspace, source, main_branch, submodules) = made.map_err(|error| error.to_string())?;
     point("workspace-made");
@@ -138,8 +136,9 @@ fn where_from(source: &Source, main_branch: &str) -> Option<String> {
             "The newest version could not be fetched, so the session starts from the branch \
              \"{main_branch}\" on this machine. The reason: {reason}"
         )),
-        Source::CachedRemote(reason) => Some(format!(
-            "The newest version could not be fetched, so the run starts from the last version +             Git saved from the remote. {reason}"
+        Source::LastKnownRemote(reason) => Some(format!(
+            "The newest version could not be fetched, so the run starts from the last version of \
+             \"{main_branch}\" that Git has from the remote. The reason: {reason}"
         )),
     }
 }

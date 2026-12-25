@@ -53,7 +53,8 @@ pub enum Command {
         #[arg(long, value_name = "ID", value_parser = id)]
         repeat: Option<Id>,
     },
-    /// Send the messages that still wait, for example after a failure
+    /// Send the messages that still wait, for example after a failure, or let the run
+    /// of a job go on
     Continue { session: String },
     /// Answer a question of an agent. "essorun open" shows its number
     Answer {
@@ -224,11 +225,13 @@ pub enum JobCommand {
     Resume { job: String },
     /// Remove a job for good. The sessions and branches of its runs stay
     Remove { job: String },
-    /// Retry a failed check, commit, push or pull request
+    /// Repeat the last step of a failed run: the commit, the push or the pull
+    /// request. After a failed commit, the check of the project comes first
     Retry {
-        /// A job name or a run id
+        /// The name of the job, or the first letters of a run
         job: String,
-        /// Choose a run by its id. A job name alone uses its newest run
+        /// One of the runs of the job, by its first letters. The newest one is used
+        /// when you leave this out
         #[arg(long)]
         run: Option<String>,
     },

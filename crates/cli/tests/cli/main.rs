@@ -5,7 +5,6 @@ mod jobs;
 mod machine;
 mod programs;
 mod questions;
-mod review_jobs;
 mod service;
 mod sessions;
 mod terminal;

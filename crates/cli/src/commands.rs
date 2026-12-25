@@ -53,10 +53,7 @@ pub async fn run(arguments: Arguments) -> Result<()> {
         }
         Command::Continue { session } => {
             let session = tool.find(&session).await?.id;
-            let done = format!(
-                "Sent. See the answer with: essorun open {}",
-                session.short()
-            );
+            let done = format!("It goes on. See it with: essorun open {}", session.short());
             tool.simply(Request::Continue { session }, &done).await
         }
         Command::Answer {
@@ -141,13 +138,19 @@ impl Tool {
         }
     }
 
-    /// Finds a session by the first letters of its id.
-    async fn find(&self, start: &str) -> Result<SessionInfo> {
+    /// All sessions whose id begins with these letters.
+    pub async fn beginning_with(&self, start: &str) -> Result<Vec<SessionInfo>> {
         let mut found = Vec::new();
         for archived in [false, true] {
             let sessions = self.sessions(archived).await?.into_iter();
             found.extend(sessions.filter(|session| session.id.as_str().starts_with(start)));
         }
+        Ok(found)
+    }
+
+    /// Finds a session by the first letters of its id.
+    async fn find(&self, start: &str) -> Result<SessionInfo> {
+        let mut found = self.beginning_with(start).await?;
         match found.len() {
             1 => Ok(found.remove(0)),
             0 => Err(Trouble::text(format!(

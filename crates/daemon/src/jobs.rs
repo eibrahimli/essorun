@@ -26,6 +26,7 @@ use essorun_core::{
     schedule::Skipped,
 };
 use essorun_store::daemon::{Added, Changed, Decided, Planned, RunNow};
+use essorun_workspace::PullRequest;
 use tokio::time::sleep;
 
 use crate::{
@@ -220,8 +221,9 @@ impl Daemon {
         let project = project.map_err(|error| error.to_string())?;
         let remote = project.remote().await.map_err(|error| error.to_string())?;
         let remote = remote.ok_or(words::NO_REMOTE)?;
-        let place = remote.pull_request("").await.ok_or(words::NO_HOST)?;
-        place.check_login().await.map_err(|error| error.to_string())
+        let request = PullRequest::new(&remote, "").ok_or(words::NO_HOST)?;
+        let login = request.check_login().await;
+        login.map_err(|error| error.to_string())
     }
 
     pub(crate) async fn jobs(&self) -> Reply {
@@ -310,21 +312,6 @@ impl Daemon {
             }
             Ok(Some(_)) => Reply::Problem(Problem::NothingToRetry),
             Ok(None) => not_found("run", run.as_str()),
-            Err(error) => other(error),
-        }
-    }
-
-    pub(crate) async fn retry_run_by_prefix(&self, prefix: String, job: Option<Id>) -> Reply {
-        let start = prefix.clone();
-        let found = self
-            .hub
-            .database
-            .read(move |store| store.run_ids(&start, job.as_ref()))
-            .await;
-        match found.as_deref() {
-            Ok([run]) => self.retry_run(run.clone()).await,
-            Ok([]) => not_found("run", &prefix),
-            Ok(_) => other("several runs start with those letters. Use more of the run id"),
             Err(error) => other(error),
         }
     }

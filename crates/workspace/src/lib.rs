@@ -16,6 +16,7 @@ mod publish;
 mod pull_request;
 mod stage;
 
+pub use git::spawn;
 pub use pull_request::{PullRequest, harmless, quoted};
 
 use std::{

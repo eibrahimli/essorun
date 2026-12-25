@@ -130,6 +130,8 @@ impl Session {
             Over::Deleted(reply) => {
                 let why = "The agent was ended, because you wanted to delete the session.";
                 self.give_up(message, why, beginning).await?;
+                // This was the end of the run, also when the delete fails.
+                self.run = None;
                 return Err(Break::Delete(reply));
             }
             Over::Stopping if self.run.is_some() && (too_long || !was_cancelled) => {
@@ -182,54 +184,37 @@ impl Session {
     ) -> Result<bool, Break> {
         let waiting = self.ready_messages().await?;
         // Only after a good end is the next message still what the user wants.
-        let goes_on = end == TurnEnd::Done && !was_cancelled && !waiting.is_empty();
-        let because = |state, reason: &str| {
-            let next = if self.run.is_some() {
-                format!(" {}", words::continue_run(&self.id))
-            } else {
-                words::still_waiting(&waiting)
-            };
-            Change::because(state, format!("{reason}{next}"))
+        let is_good = end == TurnEnd::Done && !was_cancelled;
+        let goes_on = is_good && !waiting.is_empty();
+        let what = match end {
+            TurnEnd::Done => "The agent was done before you stopped it.",
+            TurnEnd::Cancelled if was_cancelled => "You stopped the agent.",
+            TurnEnd::Cancelled => "The agent stopped before it was done.",
+            TurnEnd::LimitReached => "The agent reached one of its own limits.",
+            TurnEnd::Refused => "The model refused to go on.",
+            TurnEnd::Failed => "The agent answered with an error.",
         };
-        let next = match end {
-            // Without this line, the two answers would run together.
-            TurnEnd::Done if goes_on => {
-                Change::because(SessionState::Working, words::is_next(&waiting[0]))
-            }
-            TurnEnd::Done if waiting.is_empty() => Change::to(SessionState::Ready),
-            TurnEnd::Done => because(
-                SessionState::Ready,
-                "The agent was done before you stopped it.",
-            ),
-            TurnEnd::Cancelled if was_cancelled => {
-                because(SessionState::Ready, "You stopped the agent.")
-            }
-            TurnEnd::Cancelled => {
-                because(SessionState::Ready, "The agent stopped before it was done.")
-            }
-            TurnEnd::LimitReached => because(
-                SessionState::Ready,
-                "The agent reached one of its own limits.",
-            ),
-            TurnEnd::Refused => because(SessionState::Ready, "The model refused to go on."),
-            TurnEnd::Failed => because(SessionState::Failed, "The agent answered with an error."),
+        let state = match end {
+            TurnEnd::Failed => SessionState::Failed,
+            _ => SessionState::Ready,
         };
+        let how = self.what_now().await?;
         let next = match &self.run {
-            Some(run) if end == TurnEnd::Done && !was_cancelled && waiting.is_empty() => {
-                Self::after_work(run)
-            }
-            Some(_) if !goes_on => {
+            // Without this line, the two answers would run together.
+            _ if goes_on => Change::because(SessionState::Working, words::is_next(&waiting[0])),
+            Some(run) if is_good => Self::after_work(run),
+            Some(_) => {
                 let why = match end {
                     TurnEnd::Done => words::YOU_STOPPED_IT,
                     TurnEnd::Cancelled if was_cancelled => words::YOU_STOPPED_IT,
-                    TurnEnd::Cancelled => "The agent stopped before it was done.",
-                    TurnEnd::LimitReached => "The agent reached one of its own limits.",
-                    TurnEnd::Refused => "The model refused to go on.",
-                    TurnEnd::Failed => "The agent answered with an error.",
+                    _ => what,
                 };
-                next.with_run(RunChange::because(RunState::Interrupted, why))
+                Change::because(state, format!("{what}{how}"))
+                    .with_run(RunChange::because(RunState::Interrupted, why))
             }
-            _ => next,
+            None if is_good && self.run_waits => Change::because(state, how.trim_start()),
+            None if end == TurnEnd::Done && how.is_empty() => Change::to(state),
+            None => Change::because(state, format!("{what}{how}")),
         };
         self.finish(message, MessageEnd::Done, next).await?;
         if !self.debts.is_empty() {
@@ -243,9 +228,9 @@ impl Session {
 
     /// Nobody knows how much of the message was carried out.
     async fn give_up(&mut self, message: Receipt, why: &str, beginning: &str) -> Result<(), Break> {
-        let waiting = self.ready_messages().await?;
-        let run = self.run.as_ref().map(|_| &self.id);
-        let reason = words::interrupted(why, beginning, &waiting, run);
+        let waits = self.run.is_some() || self.run_waits;
+        let waiting = self.waiting_from_user().await?;
+        let reason = words::interrupted(why, beginning, &waiting, waits.then_some(&self.id));
         let mut next = Change::because(SessionState::Interrupted, reason);
         if self.run.is_some() {
             next = next.with_run(RunChange::because(RunState::Interrupted, why));

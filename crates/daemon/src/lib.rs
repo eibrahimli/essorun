@@ -199,8 +199,8 @@ async fn run() -> Result<(), Error> {
     end_leftovers(&hub).await?;
     let now = hub.clock.now();
     let recovery = hub.database.change(move |store| {
-        store.recover(now, &|unknown, waiting| {
-            words::interrupted(words::STOPPED, unknown, waiting)
+        store.recover(now, &|unknown, waiting, run| {
+            words::interrupted(words::STOPPED, unknown, waiting, run)
         })
     });
     let recovery = recovery.await?;
