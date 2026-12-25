@@ -1,0 +1,359 @@
+//! Starts Git so that nothing in a workspace can start a program.
+//!
+//! Git never looks for its folder by itself: an agent could have replaced it.
+//! Commands that read files of a workspace run in the fence ([`crate::stage`]).
+//! All others get only the Git folder of the project, which agents cannot
+//! change, and run here.
+
+use std::{
+    ffi::{OsStr, OsString},
+    fs::File,
+    path::{Path, PathBuf},
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
+
+use nix::{
+    sys::signal::{Signal, killpg},
+    unistd::Pid,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    time::{sleep, timeout},
+};
+
+use crate::{Error, Result, program};
+
+/// For one Git command. Large projects need time.
+pub const LONGEST: Duration = Duration::from_secs(10 * 60);
+
+/// These settings are stronger than all settings of the user and the project.
+const SETTINGS: &[(&str, &str)] = &[
+    // Nothing starts by itself.
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("core.pager", "cat"),
+    ("core.askPass", ""),
+    ("credential.interactive", "false"),
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
+    ("commit.gpgSign", "false"),
+    ("submodule.recurse", "false"),
+    ("fetch.recurseSubmodules", "false"),
+    ("diff.ignoreSubmodules", "all"),
+    // Nothing extra is written into the Git folder of the user.
+    ("fetch.writeCommitGraph", "false"),
+    ("worktree.useRelativePaths", "false"),
+    ("core.splitIndex", "false"),
+    ("core.untrackedCache", "false"),
+    // Settings that would make our commands fail.
+    ("core.safecrlf", "false"),
+    ("i18n.commitEncoding", "UTF-8"),
+    ("pack.packSizeLimit", "0"),
+];
+
+/// The environment for every Git command.
+pub fn environment(git_folder: &Path) -> Vec<(OsString, OsString)> {
+    let mut all: Vec<(OsString, OsString)> = Vec::new();
+    let mut set = |name: &str, value: &OsStr| all.push((name.into(), value.into()));
+    set("GIT_DIR", git_folder.as_os_str());
+    for (name, value) in [
+        ("LC_ALL", "C"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ASKPASS", ""),
+        ("SSH_ASKPASS_REQUIRE", "never"),
+        ("GCM_INTERACTIVE", "never"),
+        ("GIT_EDITOR", "false"),
+        ("GIT_PAGER", "cat"),
+        ("GIT_ADVICE", "0"),
+    ] {
+        set(name, OsStr::new(value));
+    }
+    set("GIT_CONFIG_COUNT", OsStr::new(&SETTINGS.len().to_string()));
+    for (number, (name, value)) in SETTINGS.iter().enumerate() {
+        set(&format!("GIT_CONFIG_KEY_{number}"), OsStr::new(name));
+        set(&format!("GIT_CONFIG_VALUE_{number}"), OsStr::new(value));
+    }
+    all
+}
+
+pub fn path() -> Result<PathBuf> {
+    program("git").ok_or_else(|| Error::Git {
+        what: "start",
+        reason: "it is not installed".into(),
+    })
+}
+
+/// What a command reads.
+pub enum Input {
+    Nothing,
+    Text(Vec<u8>),
+    File(File),
+}
+
+pub struct Answer {
+    pub status: ExitStatus,
+    pub output: Vec<u8>,
+    pub errors: Vec<u8>,
+}
+
+/// Git for one Git folder.
+#[derive(Debug, Clone)]
+pub struct Git {
+    folder: PathBuf,
+}
+
+impl Git {
+    pub fn new(git_folder: &Path) -> Self {
+        Self {
+            folder: git_folder.to_owned(),
+        }
+    }
+
+    /// The Git folder is named, and there is no work tree. So the current folder
+    /// is one in which nothing can be found.
+    pub fn command<A: AsRef<OsStr>>(&self, args: &[A]) -> Result<Command> {
+        let mut command = plain_command()?;
+        command.envs(environment(&self.folder));
+        command.args(args).current_dir("/");
+        Ok(command)
+    }
+
+    /// `None` when Git says no.
+    pub async fn ask<A: AsRef<OsStr>>(&self, args: &[A]) -> Result<Option<Vec<u8>>> {
+        let answer = run(self.command(args)?, Input::Nothing).await?;
+        Ok(answer.status.success().then_some(answer.output))
+    }
+
+    /// `what` completes the sentence "Git could not ...".
+    pub async fn run<A: AsRef<OsStr>>(&self, what: &'static str, args: &[A]) -> Result<Vec<u8>> {
+        // Another Git command holds a lock for a very short time.
+        for pause in 1..=20 {
+            let answer = run(self.command(args)?, Input::Nothing).await?;
+            if answer.status.success() {
+                return Ok(answer.output);
+            }
+            if !is_busy(&answer.errors) || pause == 20 {
+                return Err(problem(what, &answer.errors));
+            }
+            sleep(Duration::from_millis(10 * pause)).await;
+        }
+        unreachable!("the last round returns")
+    }
+
+    pub async fn feed<A: AsRef<OsStr>>(
+        &self,
+        what: &'static str,
+        args: &[A],
+        input: Input,
+    ) -> Result<Vec<u8>> {
+        let answer = run(self.command(args)?, input).await?;
+        if !answer.status.success() {
+            return Err(problem(what, &answer.errors));
+        }
+        Ok(answer.output)
+    }
+
+    /// The number of the commit to which exactly this name leads.
+    pub async fn commit_of(&self, full_name: &str) -> Result<Option<String>> {
+        let there = ["show-ref", "--verify", "--quiet", full_name];
+        if self.ask(&there).await?.is_none() {
+            return Ok(None);
+        }
+        let commit = format!("{full_name}^{{commit}}");
+        let found = self
+            .ask(&["rev-parse", "--verify", "--quiet", &commit])
+            .await?;
+        Ok(found.map(|output| line(&output)))
+    }
+}
+
+/// Git as the user would start it, but without the variables that could lead it
+/// somewhere else.
+pub fn plain_command() -> Result<Command> {
+    let mut command = Command::new(path()?);
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(name);
+        }
+    }
+    command.env_remove("EMAIL");
+    Ok(command)
+}
+
+pub async fn run(command: Command, input: Input) -> Result<Answer> {
+    let answer = run_for(LONGEST, command, input).await?;
+    answer.ok_or_else(|| Error::Git {
+        what: "finish its work",
+        reason: "it took too long".into(),
+    })
+}
+
+/// `None` when the time was over. Then the command and everything in its group
+/// was stopped.
+pub async fn run_for(
+    longest: Duration,
+    mut command: Command,
+    input: Input,
+) -> Result<Option<Answer>> {
+    let (stdin, text) = match input {
+        Input::Nothing => (Stdio::null(), None),
+        Input::File(file) => (file.into(), None),
+        Input::Text(text) => (Stdio::piped(), Some(text)),
+    };
+    let mut child = command
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut group = Group(child.id().and_then(|pid| i32::try_from(pid).ok()));
+    if let (Some(mut stdin), Some(text)) = (child.stdin.take(), text) {
+        tokio::spawn(async move { stdin.write_all(&text).await });
+    }
+    let output = collect(child.stdout.take());
+    let errors = collect(child.stderr.take());
+    let Ok(status) = timeout(longest, child.wait()).await else {
+        // Git removes its locks and temporary files when it is asked to end.
+        group.signal(Signal::SIGTERM);
+        let _ = timeout(Duration::from_secs(3), child.wait()).await;
+        return Ok(None);
+    };
+    // The number belongs to nobody any more.
+    group.0 = None;
+    Ok(Some(Answer {
+        status: status?,
+        output: finish(output).await,
+        errors: finish(errors).await,
+    }))
+}
+
+type Collected = (
+    tokio::task::JoinHandle<()>,
+    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+);
+
+fn collect(from: Option<impl AsyncRead + Unpin + Send + 'static>) -> Collected {
+    let all = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let task = tokio::spawn({
+        let all = all.clone();
+        async move {
+            let Some(mut from) = from else { return };
+            let mut piece = [0; 8 * 1024];
+            while let Ok(length @ 1..) = from.read(&mut piece).await {
+                if let Ok(mut all) = all.lock() {
+                    all.extend_from_slice(&piece[..length]);
+                }
+            }
+        }
+    });
+    (task, all)
+}
+
+/// SSH can keep a connection open in the background and hold the pipe. So after
+/// the end of Git we wait only for what is already there.
+async fn finish((mut task, all): Collected) -> Vec<u8> {
+    if timeout(Duration::from_millis(500), &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+    }
+    all.lock()
+        .map(|mut all| std::mem::take(&mut *all))
+        .unwrap_or_default()
+}
+
+/// Stops a process group when nobody waits for it any more.
+struct Group(Option<i32>);
+
+impl Group {
+    fn signal(&self, signal: Signal) {
+        if let Some(group) = self.0 {
+            let _ = killpg(Pid::from_raw(group), signal);
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.signal(Signal::SIGKILL);
+    }
+}
+
+/// Another Git command works in the same project at this moment. Trying again
+/// helps.
+pub fn is_busy(errors: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(errors);
+    // A worktree that is being made or removed has no commit for a moment.
+    let half_ready = text.contains("bad object worktrees/");
+    half_ready
+        || (text.contains(".lock'") && text.contains("File exists"))
+        || text.contains("could not create directory of")
+        || (text.contains("cannot lock ref") && text.contains("but expected"))
+}
+
+pub fn problem(what: &'static str, errors: &[u8]) -> Error {
+    Error::Git {
+        what,
+        reason: readable(&String::from_utf8_lossy(errors)),
+    }
+}
+
+/// Error texts of Git for the user: short, without its prefixes, and without
+/// addresses, because an address can hold a password.
+pub fn readable(errors: &str) -> String {
+    const MOST: usize = 600;
+    let mut text = String::new();
+    for line in errors.lines().filter(|line| !line.starts_with("hint:")) {
+        let line = ["fatal: ", "error: "]
+            .iter()
+            .fold(line.trim(), |line, start| line.trim_start_matches(start));
+        if line.is_empty() || text.len() > MOST {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str(". ");
+        }
+        let words = line.split(' ').map(|word| match word.contains("://") {
+            true => "(address)",
+            false => word,
+        });
+        text.push_str(&words.collect::<Vec<_>>().join(" "));
+    }
+    if text.is_empty() {
+        text.push_str("it gave no reason");
+    }
+    match text.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text,
+    }
+}
+
+/// The output without the line break at its end.
+pub fn line(output: &[u8]) -> String {
+    let text = String::from_utf8_lossy(output);
+    text.strip_suffix('\n').unwrap_or(&text).to_owned()
+}
+
+/// The parts of an output in which a zero byte ends each part.
+pub fn parts(output: &[u8]) -> impl Iterator<Item = &[u8]> {
+    output
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_is_not_shown() {
+        let text = "fatal: unable to access 'https://me:secret@example.org/x/': no\nhint: try\n";
+        assert_eq!(readable(text), "unable to access (address) no");
+        assert_eq!(readable(""), "it gave no reason");
+        assert!(readable(&"\u{e4}".repeat(5000)).len() < 1300);
+    }
+}

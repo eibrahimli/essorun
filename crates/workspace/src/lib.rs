@@ -5,9 +5,19 @@
 //! it is trusted, not even its `.git` file, and code from it runs only in a
 //! [`fence`].
 
+mod copy;
 pub mod fence;
+mod git;
+mod newest;
+mod place;
+mod stage;
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{self, Permissions},
+    io,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
 
 /// What can go wrong. The texts are shown to the user.
 #[derive(Debug, thiserror::Error)]
@@ -68,41 +78,104 @@ pub struct Unmerged {
 
 impl Project {
     /// Looks at a folder. Finds the main branch when `main_branch` is `None`.
-    pub async fn open(_folder: &Path, _main_branch: Option<&str>) -> Result<Self> {
-        todo!("round 2")
+    pub async fn open(folder: &Path, main_branch: Option<&str>) -> Result<Self> {
+        place::open(folder, main_branch).await
     }
 
     /// Fetches the main branch and makes a worktree with a new branch from it.
     /// `copy` are ignored files of the user's folder, such as `.env`.
-    /// Leaves nothing behind when it fails.
+    /// Leaves nothing behind when it fails, or when nobody waits for it any more.
     pub async fn create(
         &self,
-        _folder: &Path,
-        _branch: &str,
-        _copy: &[PathBuf],
+        folder: &Path,
+        branch: &str,
+        copy: &[PathBuf],
     ) -> Result<(Workspace, Source)> {
-        todo!("round 2")
+        let (answer, waiting) = tokio::sync::oneshot::channel();
+        let (project, folder) = (self.clone(), folder.to_owned());
+        let (branch, copy) = (branch.to_owned(), copy.to_owned());
+        tokio::spawn(async move {
+            let done = place::create(&project, &folder, &branch, copy).await;
+            if let Err(Ok((workspace, _))) = answer.send(done) {
+                let _ = place::remove(&project, &workspace).await;
+            }
+        });
+        waiting.await.map_err(|_| stopped())?
     }
 
     /// The text of a file in a commit, or `None` when it is not there. It never
     /// reads the workspace.
-    pub async fn read(&self, _commit: &str, _file: &str) -> Result<Option<String>> {
-        todo!("round 2")
+    pub async fn read(&self, commit: &str, file: &str) -> Result<Option<String>> {
+        place::read(self, commit, file).await
     }
 
-    pub async fn unmerged(&self, _workspace: &Workspace) -> Result<Unmerged> {
-        todo!("round 2")
+    pub async fn unmerged(&self, workspace: &Workspace) -> Result<Unmerged> {
+        place::unmerged(self, workspace).await
     }
 
     /// Commits everything in the workspace on its branch, as the user of this
     /// machine. `None` when nothing changed. The files that were copied from the
-    /// user's folder are never committed.
-    pub async fn commit(&self, _workspace: &Workspace, _message: &str) -> Result<Option<String>> {
-        todo!("round 2")
+    /// user's folder are never committed. Git projects inside of the workspace
+    /// are left out too, and [`Self::unmerged`] still counts them.
+    pub async fn commit(&self, workspace: &Workspace, message: &str) -> Result<Option<String>> {
+        let (project, workspace) = (self.clone(), workspace.clone());
+        let message = message.to_owned();
+        to_the_end(async move { place::commit(&project, &workspace, &message).await }).await
     }
 
-    /// Removes the workspace and its branch for good.
-    pub async fn remove(&self, _workspace: &Workspace) -> Result<()> {
-        todo!("round 2")
+    /// Removes the workspace and its branch for good. Everything that ran in it
+    /// must have ended.
+    pub async fn remove(&self, workspace: &Workspace) -> Result<()> {
+        let (project, workspace) = (self.clone(), workspace.clone());
+        to_the_end(async move { place::remove(&project, &workspace).await }).await
     }
+}
+
+/// Goes on when nobody waits any more. A Git command that is killed in the
+/// middle would leave its lock behind.
+async fn to_the_end<T: Send + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    tokio::spawn(work).await.map_err(|_| stopped())?
+}
+
+fn stopped() -> Error {
+    Error::Io(io::Error::other("the work was stopped in the middle"))
+}
+
+/// Finds a program in the folders of `PATH`. Relative folders do not count: an
+/// agent could put a program there.
+fn program(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(name))
+        .find(|file| {
+            let data = file.metadata();
+            data.is_ok_and(|data| data.is_file() && data.permissions().mode() & 0o111 != 0)
+        })
+}
+
+/// Deletes a folder. Links are deleted and never followed.
+fn delete(folder: &Path) -> io::Result<()> {
+    for _ in 0..3 {
+        match fs::remove_dir_all(folder) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => open_up(folder)?,
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            done => return done,
+        }
+    }
+    fs::remove_dir_all(folder)
+}
+
+/// Some programs make read-only folders, and nothing in them can be deleted.
+fn open_up(folder: &Path) -> io::Result<()> {
+    let data = folder.symlink_metadata()?;
+    if data.is_dir() {
+        fs::set_permissions(folder, Permissions::from_mode(0o700))?;
+        for entry in fs::read_dir(folder)? {
+            open_up(&entry?.path())?;
+        }
+    }
+    Ok(())
 }

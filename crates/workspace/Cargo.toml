@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 nix.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 tempfile.workspace = true
