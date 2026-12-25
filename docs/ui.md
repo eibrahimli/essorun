@@ -67,11 +67,11 @@ A small mark made of three bands stands next to every session and run.
 | Needs you | All three, still | Yellow |
 | Failed | The top band is missing | Red |
 | Passed | All three | Green |
-| Finished, not checked | All three | None |
+| Finished, not checked | The top band is only an outline | None |
 | Skipped | Only outlines | None |
 | Nothing is running | All three, pale | None |
 
-A word or a heading says the same, so nobody has to rely on colour alone. The small rows of the last runs of a job show only marks, and the page of that job has the words.
+A word or a heading says the same, so nobody has to rely on colour alone. The small rows of the last runs of a job show only marks. Each result has its own shape there, and the page of the job has the words.
 
 ## The Mac app
 
