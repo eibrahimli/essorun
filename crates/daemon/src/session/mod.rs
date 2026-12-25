@@ -740,6 +740,10 @@ impl Session {
                 self.prepare(details).await?;
                 continue;
             }
+            // The user may have stopped a run in the middle of its commit. Git goes on
+            // then, and the agent must not change what it still reads.
+            let git_is_done = self.git.clone().lock_owned();
+            drop(self.patiently(git_is_done).await?);
             self.wait_for_place().await?;
             self.make_agent_ready(details).await?;
             point("before-sending");

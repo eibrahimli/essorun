@@ -10,20 +10,53 @@ use essorun_core::{
 use serde_json::json;
 
 use crate::{
-    jobs::{Jobs, job},
+    jobs::{DAY, Jobs, job},
     machine::eventually,
 };
 
-/// The check wants a file that the agent makes only after the first check, so
-/// every step is taken.
+/// The check wants a file that the agent makes only after the first check, so the
+/// agent works two times.
 const CHECK: &str = "test -e corrected || { echo 'write corrected yes'; exit 1; }";
 
-fn one_run(number: usize) -> JobSettings {
+/// What a run does after the work. Every step costs time, so a test takes only
+/// those that it is about.
+#[derive(Debug, Clone, Copy)]
+struct Steps {
+    check: bool,
+    result: JobResult,
+}
+
+const ONLY_WORK: Steps = Steps {
+    check: false,
+    result: JobResult::Commit,
+};
+const WITH_CHECK: Steps = Steps {
+    check: true,
+    result: JobResult::Commit,
+};
+const WITH_PULL_REQUEST: Steps = Steps {
+    check: false,
+    result: JobResult::PullRequest,
+};
+const EVERYTHING: Steps = Steps {
+    check: true,
+    result: JobResult::PullRequest,
+};
+
+fn one_run(number: usize, steps: Steps) -> JobSettings {
     let mut job = job(&format!("write new x\nsay run {number}"));
     job.name = format!("job {number}");
-    job.check = true;
-    job.result = JobResult::PullRequest;
+    (job.check, job.result) = (steps.check, steps.result);
     job
+}
+
+/// How a run ends when everything went well.
+fn good_end(job: &JobSettings) -> RunState {
+    if job.check {
+        RunState::Finished
+    } else {
+        RunState::FinishedNotChecked
+    }
 }
 
 /// No run did anything twice, and the finished ones did everything.
@@ -49,9 +82,11 @@ fn look(jobs: &Jobs, all: &[JobSettings]) {
             sent <= 1 && commits <= 1 && pulls <= 1,
             "{counts:?} {run:?}"
         );
-        if run.state == RunState::Finished {
-            assert_eq!(counts, (1, 1, 1), "{run:?}");
-            assert_eq!(jobs.files(run), ["corrected", "new"]);
+        if run.state == good_end(job) {
+            let pulls = usize::from(job.result == JobResult::PullRequest);
+            assert_eq!(counts, (1, 1, pulls), "{run:?}");
+            let files = ["corrected", "new"];
+            assert_eq!(jobs.files(run), files[usize::from(!job.check)..]);
         }
     }
 }
@@ -69,19 +104,21 @@ enum End {
     Fault,
 }
 
-fn killed_at(points: &[&str]) {
-    ends_at(End::Kill, points);
+fn killed_at(steps: Steps, points: &[&str]) {
+    ends_at(End::Kill, steps, points);
 }
 
-/// The daemon ends once, exactly there. The run comes to its end by itself.
-fn ends_at(how: End, points: &[&str]) {
-    for (number, point) in points.iter().enumerate() {
+/// The daemon ends once, exactly there, and the run comes to its end by itself.
+/// Each point has a job and a day of its own.
+fn ends_at(how: End, steps: Steps, points: &[&str]) {
+    let mut jobs = Jobs::new(Some(CHECK), json!({}));
+    let mut all = Vec::new();
+    for (day, point) in (0..).zip(points) {
         eprintln!("{how:?} at {point}");
-        let mut jobs = Jobs::new(Some(CHECK), json!({}));
-        let job = one_run(number);
+        let job = one_run(all.len(), steps);
         jobs.add(&job);
         jobs.machine.stop();
-        jobs.set_clock(15);
+        jobs.set_clock(day * DAY + 15);
         match how {
             End::Kill => {
                 jobs.machine.start_and_die_at(point);
@@ -102,67 +139,74 @@ fn ends_at(how: End, points: &[&str]) {
         // Nobody knows whether the agent got its task. When it did not, it does
         // not know the conversation, and the user has to decide.
         let unclear = matches!(*point, "sending-saved" | "sent") && end == RunState::Interrupted;
-        assert!(unclear || end == RunState::Finished, "{point}: {end:?}");
-        look(&jobs, &[job]);
+        assert!(unclear || end == good_end(&job), "{point}: {end:?}");
+        jobs.pause(&job, true);
+        all.push(job);
+        look(&jobs, &all);
         assert_eq!(
             jobs.read("refused.log"),
             "",
             "{point}: it did not look first"
         );
+        jobs.set_clock((day + 1) * DAY);
     }
 }
 
 #[test]
 fn killed_before_the_agent_gets_its_task() {
-    killed_at(&[
-        "time-came",
-        "run-saved",
-        "preparing",
-        "workspace-made",
-        "prepared",
-        "agent-started",
-        "conversation-opened",
-        "conversation-saved",
-        "before-sending",
-    ]);
+    killed_at(
+        ONLY_WORK,
+        &[
+            "time-came",
+            "run-saved",
+            "preparing",
+            "workspace-made",
+            "prepared",
+            "agent-started",
+            "conversation-opened",
+            "conversation-saved",
+            "before-sending",
+        ],
+    );
 }
 
 #[test]
 fn killed_while_the_agent_works() {
-    killed_at(&[
-        "sending-saved",
-        "sent",
-        "first-piece",
-        "turn-ended",
-        "done-saved",
-        // After the check failed.
-        "sending-saved:2",
-        "sent:2",
-    ]);
+    killed_at(
+        ONLY_WORK,
+        &[
+            "sending-saved",
+            "sent",
+            "first-piece",
+            "turn-ended",
+            "done-saved",
+        ],
+    );
+    // The same after the check failed.
+    killed_at(WITH_CHECK, &["sending-saved:2", "sent:2"]);
 }
 
 #[test]
 fn killed_while_it_is_checked_or_committed() {
-    killed_at(&[
-        "checking",
-        "check-ended",
-        "check-saved",
-        "checking:2",
-        "committing",
-        "committed",
-        "commit-saved",
-    ]);
+    killed_at(
+        WITH_CHECK,
+        &["checking", "check-ended", "check-saved", "checking:2"],
+    );
+    killed_at(ONLY_WORK, &["committing", "committed", "commit-saved"]);
 }
 
 #[test]
 fn killed_while_the_pull_request_is_made() {
-    killed_at(&[
-        "pushing",
-        "pushed",
-        "push-saved",
-        "pull-request-made",
-        "run-over",
-    ]);
+    killed_at(
+        WITH_PULL_REQUEST,
+        &[
+            "pushing",
+            "pushed",
+            "push-saved",
+            "pull-request-made",
+            "run-over",
+        ],
+    );
 }
 
 /// The question is gone with the agent, also when the user has just answered it. So
@@ -204,14 +248,8 @@ fn killed_while_the_run_waits_for_the_user() {
 fn a_fault_in_the_middle_of_a_run_does_nothing_twice() {
     ends_at(
         End::Fault,
-        &[
-            "run-saved",
-            "first-piece",
-            "check-ended",
-            "committed",
-            "pushed",
-            "pull-request-made",
-        ],
+        WITH_PULL_REQUEST,
+        &["run-saved", "first-piece", "committed", "pushed"],
     );
 }
 
@@ -226,8 +264,8 @@ fn killed_at_any_moment_while_several_jobs_run() {
     let mut jobs = Jobs::new(Some(CHECK), json!({}));
     let mut all = Vec::new();
     for round in 0..rounds {
-        for _ in 0..2 {
-            let job = one_run(all.len());
+        for steps in [EVERYTHING, WITH_PULL_REQUEST] {
+            let job = one_run(all.len(), steps);
             jobs.add(&job);
             jobs.run_now(&job);
             all.push(job);
@@ -248,7 +286,8 @@ fn killed_at_any_moment_while_several_jobs_run() {
         *ends.entry(format!("{end:?}")).or_insert(0) += 1;
     }
     eprintln!("{} runs: {ends:?}", all.len());
-    assert!(ends.contains_key("Finished"), "{ends:?}");
+    let is_good = |end: &String| end.starts_with("Finished");
+    assert!(ends.keys().any(is_good), "{ends:?}");
     look(&jobs, &all);
 
     // What was interrupted goes on when the user wants it, and still does

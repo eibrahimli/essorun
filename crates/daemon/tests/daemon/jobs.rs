@@ -18,7 +18,8 @@ use crate::machine::{Machine, eventually, git};
 
 /// 24 December 2026, 07:00 in Berlin.
 const MORNING: i64 = 1_798_092_000_000;
-const DAY: i64 = 24 * 60;
+/// In minutes, as the clock of the tests counts.
+pub const DAY: i64 = 24 * 60;
 /// Git turns this address into the folder of the second repository.
 const ADDRESS: &str = "https://github.com/ada/my-app.git";
 const PULL: &str = "https://github.com/ada/my-app/pull/1";
@@ -167,7 +168,7 @@ impl Jobs {
         path
     }
 
-    fn pause(&self, job: &JobSettings, paused: bool) -> JobInfo {
+    pub fn pause(&self, job: &JobSettings, paused: bool) -> JobInfo {
         let request = Request::PauseJob {
             job: job.id.clone(),
             paused,
@@ -705,6 +706,38 @@ fn a_run_goes_on_after_a_restart() {
     let messages = jobs.machine.messages();
     assert_eq!(messages.len(), 2, "{messages:#?}");
     assert!(messages[1].contains("Do not repeat what is done"));
+}
+
+/// Git goes on when the user stops the run in the middle of the commit. The agent
+/// must not change the files while Git still reads them.
+#[test]
+fn the_agent_waits_for_a_commit_that_was_stopped() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = job("write .gitattributes new filter=slow\nwrite new first");
+    jobs.git(&["config", "filter.slow.clean", "sleep 1; cat"]);
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Committing);
+    let session = run.session.clone().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let cancel = Request::Cancel {
+        session: session.clone(),
+    };
+    assert_eq!(jobs.machine.ask(cancel), Reply::Done);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    assert_eq!(reason(&run), "You stopped it.");
+    // The run is over, so this is a normal message.
+    jobs.machine.say(&session, "write new second");
+    jobs.machine.wait_for_word(&session, "new");
+    jobs.machine.wait_for(&session, SessionState::Ready);
+    let branch = run.branch.as_deref().unwrap();
+    assert_eq!(jobs.git(&["show", &format!("{branch}:new")]), "first");
+    // The commit is there already, and only once.
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(run.commit, Some(jobs.git(&["rev-parse", branch])));
+    let new = format!("main..{branch}");
+    assert_eq!(jobs.git(&["rev-list", "--count", &new]), "1");
 }
 
 /// Git would leave its locks in the project of the user when it is killed. So the
