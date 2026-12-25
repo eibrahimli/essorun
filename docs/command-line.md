@@ -67,6 +67,33 @@ essorun open 4f7a
 - Sometimes a message could not be sent, for example because the agent did not start. Then it waits, and the conversation says so. It goes to the agent before your next message. `continue` sends it at once, and `cancel` drops it.
 - `delete` refuses when the workspace has work that is not merged yet. `--anyway` removes it all the same. It also deletes the agent's own copy of the conversation. [Codex can keep old text](open-questions.md) in unused parts of its database files for a while.
 
+## Plan a job
+
+A job is a message that Essorun sends to an agent at the times that you choose. Each run gets a session, a workspace and a branch of its own.
+
+```
+essorun schedule --project my-app --agent codex --days mon-fri --time 07:15 --name nightly --check --pull-request "Run the tests and fix errors"
+essorun jobs
+essorun runs nightly
+```
+
+- **When:** `--daily --time 02:30`, `--days mon-fri --time 07:15`, `--once 2026-12-24 --time 07:15` or `--every 6h`. `--zone Europe/Berlin` chooses a time zone. Without it, the one of this machine counts.
+- **What happens with the work:** Essorun commits it on the branch of the run. With `--pull-request` it also pushes this branch and opens a pull request. For that you need [GitHub's program `gh`](https://cli.github.com), signed in on this machine.
+- **`--check`** runs the check command of the project when the agent is done. When it fails, the agent tries to repair its work. After three failed checks the run has failed, and its work is still committed.
+- The agent can ask you something, as in every session. Then the run waits for your answer.
+
+| You want to | Command |
+| --- | --- |
+| Start a run now | `essorun job run nightly` |
+| Start no new runs for a while | `essorun job pause nightly` |
+| Go on with it | `essorun job resume nightly` |
+| Repeat only the last step, for example when `gh` was not signed in | `essorun job retry nightly` |
+| Remove the job, and keep its sessions and branches | `essorun job remove nightly` |
+
+A run is skipped when the one before still works or waits for you, when it would start more than 10 minutes late, or when the disk is almost full. `essorun runs` says why.
+
+A run never starts twice. When the machine or the daemon stops in the middle, Essorun looks at what is already done before it goes on.
+
 ## What the states mean
 
 | State | Meaning |
