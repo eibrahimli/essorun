@@ -5,7 +5,7 @@
 | [Product](product.md) | What is Essorun, what must it do, and what do our words mean? |
 | [Architecture](architecture.md) | Which parts are there, how do they work together, and what happens when something fails? |
 | [Security](security.md) | Who can read what, how do you get back in after losing a phone, and how is the server protected? |
-| [UI](ui.md) | How will the apps look, and what is already chosen? |
+| [UI](ui.md) | How do the apps look and work, and which screens are drawn? |
 | [Decisions](decisions/README.md) | What did we choose, and why? |
 | [Plan: server and daemon](plans/server-and-daemon.md) | What is built first, in which steps, and when is it finished? |
 | [The command-line tool](command-line.md) | How do I set up and use Essorun until the apps exist? |

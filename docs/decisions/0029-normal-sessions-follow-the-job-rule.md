@@ -1,6 +1,6 @@
 # 0029: Normal sessions follow the same rule as jobs
 
-**Status:** accepted, 24 December 2026
+**Status:** replaced by [0051](0051-choose-the-permission-mode.md), 25 December 2026
 
 ## Decision
 

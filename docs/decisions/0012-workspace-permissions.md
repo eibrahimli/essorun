@@ -1,6 +1,6 @@
 # 0012: Free inside the workspace, ask outside
 
-**Status:** accepted, 24 December 2026
+**Status:** replaced by [0052](0052-permission-modes-for-jobs.md), 25 December 2026
 
 ## Decision
 
