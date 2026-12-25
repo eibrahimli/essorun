@@ -1061,7 +1061,7 @@ fn a_waiting_talk_never_gets_into_a_run() {
 
     // The daemon dies. The run goes on by itself, and the talk still waits.
     drop(message);
-    assert_eq!(place.open_again(at(32)).resume, [run.clone()]);
+    assert_eq!(place.open_again(at(32)).resume, std::slice::from_ref(&run));
     let message = place.send(&run);
     assert_ne!(message.text, "a talk");
     assert_eq!(place.store.take_message(&run, at(33)).unwrap(), None);
