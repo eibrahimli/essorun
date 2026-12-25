@@ -13,6 +13,7 @@ use essorun_core::{
         SessionState,
     },
     id::Id,
+    schedule::Repeat,
 };
 use serde_json::json;
 
@@ -329,6 +330,22 @@ fn the_same_job_on_another_machine_does_not_stop_a_run() {
     assert_eq!(run.state, RunState::FinishedNotChecked, "{:?}", run.reason);
 }
 
+/// No test noticed when the daemon did not look for this.
+#[test]
+fn a_branch_of_the_user_with_the_same_name_is_not_touched() {
+    let jobs = Jobs::new(None, json!({}));
+    let name = "essorun/nightly/2026-12-24-0715";
+    jobs.git(&["branch", name]);
+    let before = jobs.git(&["rev-parse", name]);
+    let job = job("write new x");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(run.branch, Some(format!("{name}-2")));
+    delete(&jobs, &run.session.unwrap());
+    assert_eq!(jobs.git(&["rev-parse", name]), before);
+}
+
 /// A project gets a check later, when it has a session already.
 ///
 /// FAULT: the advice cannot be followed. A project with sessions or jobs cannot be
@@ -530,10 +547,21 @@ fn killed_twice_in_a_row() {
     let mut jobs = Jobs::new(None, json!({}));
     let mut all = Vec::new();
     let mut day = 0;
+    // `FROM` leaves out the pairs before this one.
+    let from = std::env::var("FROM").ok();
+    let from: usize = from.and_then(|from| from.parse().ok()).unwrap_or(0);
     for (number, first) in points.iter().enumerate() {
-        for second in points {
+        for (place, second) in points.iter().enumerate() {
+            if number * points.len() + place < from {
+                continue;
+            }
             let mut job = pull_request(&format!("write new x\nsay run {}", all.len()));
             job.name = format!("job {}", all.len());
+            // The clocks change after some of these days. Here they never do.
+            job.schedule.zone = "Africa/Abidjan".into();
+            job.schedule.repeat = Repeat::Daily {
+                time: "06:15".parse().unwrap(),
+            };
             jobs.add(&job);
             jobs.machine.stop();
             jobs.set_clock(day * DAY + 15);
