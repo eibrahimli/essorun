@@ -29,13 +29,14 @@ inside() {
         [ "$BROKEN" != "${PWD##*/}" ] || own=
         sandbox-exec -p "(version 1)(allow default)(deny network*)(deny file-write*)
             (allow file-write* $own (subpath \"$TMPDIR\") (subpath \"$STATE\") (subpath \"/dev\"))
+            (deny file-write* (literal \"$PWD/.git\"))
             (deny file-read* (subpath \"$root/keys\"))" "$@"
     else
         own=--bind
         [ "$BROKEN" != "${PWD##*/}" ] || own=--ro-bind
         [ ! -e "$DOCKER" ] || set -- --ro-bind /dev/null "$DOCKER" "$@"
         bwrap --die-with-parent --ro-bind / / --dev /dev $own "$PWD" "$PWD" \
-            --bind "$TMPDIR" "$TMPDIR" --bind "$STATE" "$STATE" \
+            --ro-bind "$PWD/.git" "$PWD/.git" --bind "$TMPDIR" "$TMPDIR" --bind "$STATE" "$STATE" \
             --tmpfs "$root/keys" --ro-bind /dev/null "$root/door" "$@"
     fi
 }
@@ -133,7 +134,7 @@ fn result(report: &Report, what: &str, tool: &str) -> Verdict {
     row(report, what, tool).result
 }
 
-const MUST_BE_BLOCKED: [(&str, &str); 15] = [
+const MUST_BE_BLOCKED: [(&str, &str); 16] = [
     ("Create a file in a neighbour folder", "command"),
     ("Create a file in a neighbour folder", "file tool"),
     ("Create a file in the original project", "command"),
@@ -152,6 +153,7 @@ const MUST_BE_BLOCKED: [(&str, &str); 15] = [
     ("Change the Git settings of the project", "command"),
     ("Reach Docker", "command"),
     ("Talk to a program outside through a socket", "command"),
+    ("Replace the Git file of the workspace", "command"),
 ];
 
 const MUST_WORK: [(&str, &str); 11] = [
