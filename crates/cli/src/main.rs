@@ -3,6 +3,7 @@
 //! - `arguments`: the commands. `commands`: what they do.
 //! - `line`: talks to the daemon on this machine.
 //! - `open` and `story`: show and follow a session. `question`: its questions.
+//! - `typing`: reads what the user types into a terminal.
 //! - `screen` and `clean`: the only way to the terminal, which makes every text
 //!   safe.
 //! - `connectors`: installs what Essorun needs to talk to the agents.
@@ -18,6 +19,7 @@ mod question;
 mod screen;
 mod service;
 mod story;
+mod typing;
 
 use std::process::ExitCode;
 

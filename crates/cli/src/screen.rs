@@ -36,6 +36,7 @@ fn print(text: &str) {
         } else {
             1
         };
+        crate::typing::put_back();
         std::process::exit(code);
     }
 }
