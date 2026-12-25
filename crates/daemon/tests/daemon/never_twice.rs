@@ -519,7 +519,7 @@ fn killed_while_git_makes_the_workspace() {
         std::fs::read_to_string(&first).ok()?.trim().parse().ok()
     });
     let runs = || process::list().iter().any(|one| one.pid == hook);
-    std::thread::sleep(Duration::from_millis(300));
+    machine.wait_until_saved(hook);
     machine.kill();
     assert!(runs(), "the test proves something");
     machine.start();

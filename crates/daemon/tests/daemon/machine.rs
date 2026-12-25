@@ -278,6 +278,16 @@ impl Machine {
         self.daemon.as_ref().unwrap().id() as i32
     }
 
+    /// Waits until the daemon has written down this program of its own.
+    pub fn wait_until_saved(&self, pid: i32) {
+        let file = self.folder().join("private/daemon.db");
+        eventually("the program is written down", || {
+            let store = DaemonStore::open_to_read(&file).ok()?;
+            let saved = store.programs(&boot()).ok()?;
+            saved.iter().any(|one| one.pid == pid).then_some(())
+        });
+    }
+
     /// `kill -9`, as when the system has no memory left.
     pub fn kill(&mut self) {
         let mut daemon = self.daemon.take().unwrap();
