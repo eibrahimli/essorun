@@ -34,7 +34,7 @@ The server and the daemon are two separate programs under two separate system us
 
 ## Where data is kept
 
-The daemon keeps the main copy of its sessions on its own machine. The server keeps a locked copy, so you can still read a session when that machine is off. Both use SQLite.
+The daemon keeps the main copy of its sessions on its own machine, in a private folder that agents cannot read. The [page about the command-line tool](command-line.md#where-everything-is) shows where that is. The server keeps a locked copy, so you can still read a session when that machine is off. Both use SQLite.
 
 One project can have a folder on several machines. Each session gets its own workspace, which is a separate Git worktree:
 
@@ -74,6 +74,7 @@ Each step is saved before it starts. A job can also end as failed, skipped or in
 | --- | --- |
 | The server stops | Agents and jobs continue. Your devices see the news when it is back |
 | The daemon or its machine restarts | A job that may have reached the agent continues the same conversation. If that is impossible, it is marked "interrupted" and waits for you. A job that never reached the agent starts again if it is only a few minutes late, and is skipped otherwise |
+| The same happens in a normal session | A message that did not reach the agent yet is sent now. Every other message may have reached it, so it is never sent again by itself. The session is marked "interrupted", and its history and workspace stay |
 | The machine was off at the job's time | The job is skipped until its next time, and you are told. A job that runs only once stays visible, so you can run it now |
 | The check fails | The agent gets the error and tries again. After the last try the job is marked failed, and its work stays on its branch |
 | The connection drops | Every message has a number. Missing messages are sent again, and repeated ones are ignored |
