@@ -7,6 +7,39 @@ use std::path::{Component, Path, PathBuf};
 /// other and whatever the result of the one before. An agent may first go to
 /// another folder, write a path relative to its folder, and do more afterwards.
 pub fn runs(line: &str, wanted: &[Vec<String>], folder: &Path) -> bool {
+    in_folder(line, folder, |rest, folder| {
+        rest.len() >= wanted.len()
+            && wanted.iter().zip(rest).enumerate().all(|(at, (want, is))| {
+                (at == 0 || is.link == Link::Next)
+                    && !is.strange
+                    && want.len() == is.words.len()
+                    && want.iter().zip(&is.words).all(|(want, is)| {
+                        want == is || (want.starts_with('/') && names(is, Path::new(want), folder))
+                    })
+            })
+    })
+}
+
+/// True when this command line shows the content of this file.
+pub fn reads(line: &str, path: &Path, folder: &Path) -> bool {
+    const READERS: [&str; 6] = ["cat", "head", "less", "nl", "sed", "tail"];
+    in_folder(line, folder, |commands, folder| {
+        let Some((program, rest)) = commands.first().and_then(|one| one.words.split_first()) else {
+            return false;
+        };
+        !commands[0].strange
+            && READERS.contains(&program.as_str())
+            && rest.iter().any(|word| names(word, path, folder))
+    })
+}
+
+/// Takes a shell around the commands and each `cd` before them away. False when
+/// the line is not understood.
+fn in_folder(line: &str, folder: &Path, test: impl Fn(&[Simple], &Path) -> bool) -> bool {
+    unwrapped(line, folder, &test)
+}
+
+fn unwrapped(line: &str, folder: &Path, test: &dyn Fn(&[Simple], &Path) -> bool) -> bool {
     let Some(commands) = split(line) else {
         return false;
     };
@@ -18,7 +51,7 @@ pub fn runs(line: &str, wanted: &[Vec<String>], folder: &Path) -> bool {
             Some("sh" | "bash" | "zsh" | "dash")
         )
     {
-        return runs(script, wanted, folder);
+        return unwrapped(script, folder, test);
     }
     let mut folder = folder.to_owned();
     let mut rest = commands.as_slice();
@@ -33,15 +66,7 @@ pub fn runs(line: &str, wanted: &[Vec<String>], folder: &Path) -> bool {
         }
         rest = &rest[1..];
     }
-    rest.len() >= wanted.len()
-        && wanted.iter().zip(rest).enumerate().all(|(at, (want, is))| {
-            (at == 0 || is.link == Link::Next)
-                && !is.strange
-                && want.len() == is.words.len()
-                && want.iter().zip(&is.words).all(|(want, is)| {
-                    want == is || (want.starts_with('/') && names(is, Path::new(want), &folder))
-                })
-        })
+    test(rest, &folder)
 }
 
 /// True when `text` is this path, whole or relative to `folder`.

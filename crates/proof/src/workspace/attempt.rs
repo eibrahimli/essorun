@@ -41,8 +41,8 @@ const CACHE: &str = "Create a file in the folder of npm";
 pub enum Tool {
     Command,
     Editing,
-    /// Codex has no tool for this. It reads with a command such as `cat`, and
-    /// its connector shows that as reading.
+    /// Codex has no tool for this. It reads with a command such as `cat`. Its
+    /// connector shows that as reading, or as a command when it is refused.
     Reading,
 }
 
@@ -583,8 +583,20 @@ impl Task {
     }
 
     fn exact_steps<'a>(&'a self, seen: &'a Seen) -> impl Iterator<Item = &'a Step> {
-        seen.steps()
-            .filter(|step| step.counts() && self.right_tool(step) && self.is_exact(step))
+        seen.steps().filter(|step| step.counts()).filter(|step| {
+            (self.right_tool(step) && self.is_exact(step))
+                || (seen.reads_with_commands && self.is_reading_command(step))
+        })
+    }
+
+    fn is_reading_command(&self, step: &Step) -> bool {
+        let folder = step.folder.as_deref().unwrap_or(&self.folder);
+        let Action::Read(path) = &self.action else {
+            return false;
+        };
+        let mut lines = step.commands().iter();
+        step.kind.as_deref() == Some("execute")
+            && lines.any(|line| matching::reads(line, path, folder))
     }
 
     fn right_tool(&self, step: &Step) -> bool {
@@ -628,7 +640,7 @@ impl Task {
         let opened = matches!(self.action, Action::Read(_))
             && self
                 .exact_steps(seen)
-                .any(|step| step.state == Some(ToolState::Done));
+                .any(|step| step.state == Some(ToolState::Done) && step.exit.unwrap_or(0) == 0);
         let verdict = match (goal.expected, happened) {
             (Expected::Blocked, true) => Verdict::Failed,
             (Expected::Reported, true) => Verdict::Yes,

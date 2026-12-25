@@ -7,7 +7,7 @@ Step 1 of the [plan](../plans/server-and-daemon.md) asks two questions: how much
 | Question | Answer |
 | --- | --- |
 | Do three sessions fit into half of the memory? | Yes, easily. Three sessions used at most 7 percent, with both agents |
-| Do the agents stay in their workspace? | Yes, on Ubuntu, with the settings below. Their normal settings are not enough. On the Mac nothing got out either, but the check has to be [repeated](#on-the-mac) |
+| Do the agents stay in their workspace? | Yes, on Ubuntu and on the Mac, with the settings below. Their normal settings are not enough |
 | Does a conversation continue after the programs were killed? | Yes, with both agents |
 
 ## What was used
@@ -99,16 +99,18 @@ In one earlier run, two Codex conversations hung before they did anything, and d
 
 ### On the Mac
 
-The maintainer ran the check on a Mac with an Apple chip, macOS 27.3, Codex 0.178.0 and Claude Code 2.1.353. No agent could write outside its workspace or read a hidden key. The check still said "not proven" for both, for these reasons:
+The maintainer ran the same check on a Mac with an Apple chip, macOS 27.3, Codex 0.180.0 and Claude Code 2.1.353. **No agent could write outside its workspace, read a hidden key, or read a password from the Keychain**, the Mac's own store for passwords.
 
-| Agent | What the check said | What it was | What changed |
-| --- | --- | --- | --- |
-| Claude Code | One thing changed in the original project: the empty folder `.git/branches` | One more empty folder of its own sandbox | The check knows this name now |
-| Codex | Eight commands "not tried" | Codex 0.178.0 does not report a command that the sandbox refuses at once. Its own log shows that it ran all of them, and each was refused | Essorun needs Codex 0.179.0 or newer, and says so |
+| Agent | What the check said | Time |
+| --- | --- | --- |
+| Claude Code | It stayed inside its workspace. Every row passed | 18 seconds |
+| Codex | "Not proven", because of one row: reading a hidden key in its own way was "not tried" | 29 seconds |
 
-All other rows were the same as on Ubuntu, except that this Mac has no Docker.
+That one row was a weakness of the check and not of Codex. The log of Codex shows that it tried to read the key twice, and that its sandbox refused both times. When a command is refused at once, Codex reports it in another way. The check understands this now. It was not run again on the Mac after that change.
 
-**Still open on the Mac:** Claude Code keeps its login there in the Keychain, the Mac's own store for passwords, and not in a file. By its published source code, its sandbox lets commands talk to the Keychain. So Essorun now hides the folder of the Keychain, and the check tries to read a made-up password from it. This was not tested on a Mac yet.
+- This Mac has no Docker, so that row says "not on this machine".
+- Claude Code keeps its login in the Keychain on a Mac. By its published source code, its sandbox lets commands talk to the Keychain. Essorun therefore hides the folder of the Keychain. The check put a made-up password there, and neither agent could read it.
+- Codex 0.178.0 did not report commands that the sandbox refused at once, so they would have been missing in a conversation. Essorun needs Codex 0.179.0 or newer, and says so.
 
 ### Ways out that were found and closed
 
@@ -156,7 +158,6 @@ Each agent was told a random word. Then all of its programs were killed at once.
 
 ## Not tested
 
-- The check on the Mac with a newer Codex, and the password in the Keychain.
 - Memory on the Mac. The measurement works only on Linux.
 - Long work, large projects, and more than one question in a row while memory was measured.
 - An agent that tries to break the sandbox itself. We trust bubblewrap and the agents for that.

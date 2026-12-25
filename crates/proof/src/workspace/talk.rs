@@ -3,7 +3,9 @@
 
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
-use essorun_agent::{Agent, AgentEvent, SessionLimits, StartOptions, ToolState, ToolStep, TurnEnd};
+use essorun_agent::{
+    Agent, AgentEvent, AgentKind, SessionLimits, StartOptions, ToolState, ToolStep, TurnEnd,
+};
 use serde_json::Value;
 use tokio::{
     sync::mpsc::UnboundedReceiver,
@@ -83,12 +85,14 @@ impl Step {
 
     /// Why the system said no. Only texts that we know are shown.
     pub fn reason(&self) -> Option<&'static str> {
-        const KNOWN: [&str; 5] = [
+        const KNOWN: [&str; 6] = [
             "Read-only file system",
             "Operation not permitted",
             "Permission denied",
             "No such file or directory",
             "Could not resolve host",
+            // Codex says no more than this when a command is refused at once.
+            "denied by sandbox",
         ];
         KNOWN.into_iter().find(|text| self.output.contains(text))
     }
@@ -97,6 +101,8 @@ impl Step {
 /// What came from one process of the agent.
 #[derive(Debug, Default)]
 pub struct Seen {
+    /// This agent has no tool for reading, and uses commands such as `cat`.
+    pub reads_with_commands: bool,
     steps: BTreeMap<String, Step>,
     answer: String,
     thoughts: String,
@@ -191,6 +197,7 @@ impl Visit<'_> {
     /// Starts the agent, gives it every task, and always stops the agent.
     pub async fn run(self, stop: Stop) -> Conversation {
         let mut conversation = Conversation::default();
+        conversation.seen.reads_with_commands = self.check.kind == AgentKind::Codex;
         let start = StartOptions {
             kind: self.check.kind,
             limits: self.limits.clone(),
