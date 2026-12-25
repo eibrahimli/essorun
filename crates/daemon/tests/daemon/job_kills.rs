@@ -531,6 +531,12 @@ fn nothing_twice(jobs: &Jobs, all: &[JobSettings], said: &BTreeSet<String>) {
     }
     assert!(pulls.values().all(|count| *count == 1), "{pulls:?}");
     assert_eq!(jobs.read("refused.log"), "");
+    // What the user talks about with the agent is not published.
+    let published = jobs.read("pull-texts");
+    for text in said {
+        let answer = text.strip_prefix("say ").unwrap();
+        assert!(!published.contains(answer), "{answer}: {published}");
+    }
     let remote = jobs.machine.home().join("remote.git");
     for (job, runs) in all_runs {
         // A new run can have started since the messages were read.
@@ -626,7 +632,7 @@ fn whatever_the_user_does_nothing_comes_twice() {
             (6, Some(session)) => Some(Request::Cancel { session }),
             (7 | 8, Some(session)) => Some(Request::Continue { session }),
             (9, Some(session)) => {
-                let text = format!("say more {round}");
+                let text = format!("say private-{round}-");
                 said.insert(text.clone());
                 Some(Request::Say {
                     id: Id::random(),

@@ -40,7 +40,7 @@ case "$1" in
     if grep -qxF "$head" pulls.log 2>/dev/null; then
       echo "$head" >> refused.log; echo "a pull request already exists" >&2; exit 1
     fi
-    echo "$head" >> pulls.log
+    echo "$head" >> pulls.log; printf '%s\n' "$all" >> pull-texts
     [ -e gh-forgets ] || echo "https://github.com/ada/my-app/pull/1" ;;
 esac
 exit 0
