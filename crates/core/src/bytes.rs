@@ -65,6 +65,7 @@ impl Writer {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -122,6 +123,10 @@ impl<'a> Reader<'a> {
     pub fn part(&mut self) -> Result<&'a [u8], Refused> {
         let length = u32::from_be_bytes(self.array()?);
         self.slice(usize::try_from(length).map_err(|_| Refused::NotReadable)?)
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.0.len()
     }
 
     pub fn rest(self) -> &'a [u8] {

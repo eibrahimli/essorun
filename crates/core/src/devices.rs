@@ -1,41 +1,41 @@
-//! The private views of a signed membership chain.
+//! An installed chain and the private data a device knows.
 //!
-//! Keep the accepted head and the draft separately. After a crash, compare the
-//! signed names before adopting a draft. After opening a change, save the head
-//! and its view together before using new keys or sending a confirmation.
+//! The signed chain decides membership and the allowed main keys. The copy
+//! can fill in missing names and keys. It cannot change a name or erase a key.
+//!
+//! | Object | Fields and byte counts |
+//! | --- | --- |
+//! | Device or words letter | sealed box for the main key (epoch 8, key 32) |
+//! | Private copy | shared lock with the main key, bound to the origin and number |
+//! | Private content | names (count 4, then signer 32, length 2 and text), keys (count 4, then 40 per key) |
+//! | Local list | version (1), chain, private mark (1), then private content and ready mark (1) for a device |
+//! | Confirmation | version (1), signature (64), id (16), number (8), head name (32) |
 
-use std::collections::HashSet;
+use std::{collections::{HashMap, HashSet}, sync::Arc};
 
 use zeroize::Zeroizing;
 
 use crate::{
     CannotLock, Refused,
-    bytes::{ID, Reader, VERSION, Writer, random},
+    bytes::{ID, Reader, VERSION, Writer},
     id::Id,
-    keys::{DeviceId, DeviceKeys, KeyName, MainKey, MainPublic, Receiver, Signer, SigningKey},
-    letter,
-    lock::hash,
-    members::{
-        CheckedMembers, MOST_HISTORY, Member, Members, MembersName, Role, ServerView, read_let_in,
-        read_many,
-    },
+    keys::{DeviceId, DeviceKeys, KeyName, LockKey, MainKey, MainPublic, Receiver, Signer, SigningKey},
+    lock::{derive, lock_shared, open_shared},
+    members::{Archive, Chain, Change, CheckedMembers, Member, Members, MembersName, Roster, ServerView,
+        read_many, read_signer, write_many},
     name::Name,
     recovery::RecoveryKey,
     sign::{Label, Signature},
 };
 
-const LIST: Label = Label::new("essorun/device-list/1");
-const LIST_HASH: Label = Label::new("essorun/list-hash/1");
-const CONFIRMED: Label = Label::new("essorun/list-confirmed/1");
-pub(crate) const MOST_KNOWN: usize = 100;
+const COPY: Label = Label::new("essorun/list-copy/2");
+const MAIN: Label = Label::new("essorun/main-letter/2");
+const CONFIRMED: Label = Label::new("essorun/list-confirmed/2");
+const SHARED_HISTORY: usize = 2_000;
 pub(crate) const KNOWN: usize = ID + 64 + 2 + 4 * Name::MOST_LETTERS;
-pub(crate) const MOST_LIST: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    Machine = 1,
-    Device = 2,
-}
+pub enum Kind { Machine = 1, Device = 2 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Known {
@@ -44,999 +44,380 @@ pub struct Known {
     pub name: Name,
 }
 
-impl Known {
-    pub fn member(&self) -> Member {
-        Member {
-            id: self.id.clone(),
-            signer: self.device.signer,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Former {
-    pub id: Id,
-    pub signer: Signer,
-    pub name: Name,
-}
-
-#[derive(Debug, PartialEq, Eq)]
 pub struct DeviceList {
-    origin: Id,
-    number: u64,
-    before: MembersName,
-    salt: [u8; 16],
-    devices: Vec<Known>,
-    view: View,
-    head: Option<Members>,
-    history: Vec<MembersName>,
-    machine_ready: bool,
+    chain: Option<Chain>,
+    private: Option<Private>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum View {
-    Machine(MainPublic),
-    Device(Box<Private>),
-}
-
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Private {
-    main: MainKey,
-    older: Vec<MainKey>,
-    machines: Vec<Known>,
-    former: Vec<Former>,
-    retired: Vec<Signer>,
-    recovery: Signer,
-    words_by: Signer,
-    history_gap: bool,
+    names: HashMap<Signer, Name>,
+    keys: HashMap<KeyName, Arc<MainKey>>,
+    ready: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Agreement {
-    Same,
-    Behind,
-    /// Check the missing links. Report a fork if they do not follow your head.
-    Ahead,
-    Different,
-}
+pub enum Agreement { Same, Behind, Ahead, Different }
 
-/// What changed since the receiver last accepted a list.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub struct ListChanges {
     pub by: Signer,
-    pub added: Vec<Member>,
-    pub removed: Vec<Member>,
+    pub added: Vec<Known>,
+    pub removed: Vec<Known>,
     pub new_main: bool,
     pub new_words: bool,
-    pub history_gap: bool,
+    pub bad_part_by: Option<Signer>,
+}
+
+#[derive(Debug)]
+pub enum Edit<'a> {
+    Add(Kind, Known),
+    Remove { signers: &'a [Signer], words: Option<&'a RecoveryKey> },
+    Rotate,
+    Words(&'a RecoveryKey),
+    Refresh,
 }
 
 impl DeviceList {
-    pub fn first(this: Known, words: &RecoveryKey) -> Self {
-        Self {
-            origin: Id::random(),
-            number: 1,
-            before: MembersName::FIRST,
-            salt: *random(),
-            view: View::Device(Box::new(Private {
-                main: MainKey::after(0),
-                older: Vec::new(),
-                machines: Vec::new(),
-                former: Vec::new(),
-                retired: Vec::new(),
-                recovery: words.signer(),
-                words_by: this.device.signer,
-                history_gap: false,
-            })),
-            devices: vec![this],
-            head: None,
-            history: Vec::new(),
-            machine_ready: false,
-        }
+    pub fn members(&self) -> &Members { self.chain().head() }
+    pub fn number(&self) -> u64 { self.members().number() }
+    pub fn main(&self) -> MainPublic { self.members().main() }
+
+    fn chain(&self) -> &Chain { self.chain.as_ref().expect("an installed list has a chain") }
+
+    pub(crate) fn set_chain(&mut self, chain: Chain) { self.chain = Some(chain); }
+
+    pub(crate) fn kind(&self) -> Kind {
+        if self.private.is_some() { Kind::Device } else { Kind::Machine }
     }
 
-    pub fn number(&self) -> u64 {
-        self.number
-    }
-
-    pub fn main(&self) -> MainPublic {
-        match &self.view {
-            View::Machine(main) => *main,
-            View::Device(own) => own.main.public(),
-        }
+    pub fn for_machine(&self) -> Self {
+        Self { chain: self.chain.clone(), private: None }
     }
 
     pub fn main_key(&self) -> Result<&MainKey, CannotLock> {
-        Ok(&self.private()?.main)
+        let own = self.private.as_ref().ok_or(CannotLock::OtherKind)?;
+        if !own.ready { return Err(CannotLock::OtherKey); }
+        self.key_for(self.main().name()).ok_or(CannotLock::OtherKey)
     }
 
-    pub fn main_for(&self, name: KeyName) -> Option<&MainKey> {
-        let own = self.private().ok()?;
-        std::iter::once(&own.main)
-            .chain(&own.older)
-            .find(|key| key.public().name() == name)
-    }
+    pub fn main_for(&self, name: KeyName) -> Option<&MainKey> { self.key_for(name) }
 
-    pub fn devices(&self) -> &[Known] {
-        &self.devices
+    pub(crate) fn key_for(&self, name: KeyName) -> Option<&MainKey> {
+        self.private.as_ref()?.keys.get(&name).map(Arc::as_ref)
     }
 
     pub fn signers(&self) -> Vec<Signer> {
-        self.devices
-            .iter()
-            .map(|known| known.device.signer)
-            .collect()
+        self.members().devices().iter().map(|m| m.keys.signer).collect()
     }
 
-    pub fn machines(&self) -> &[Known] {
-        self.private().map_or(&[], |own| &own.machines)
+    pub fn added_by(&self, signer: Signer) -> impl Iterator<Item = &Member> {
+        self.members().roster.everybody().filter(move |m| m.added_by == signer && m.keys.signer != signer)
     }
 
-    pub fn former(&self) -> &[Former] {
-        self.private().map_or(&[], |own| &own.former)
-    }
+    pub fn name_of(&self, member: &Member) -> Name { self.known(member).name }
 
-    pub fn recovery(&self) -> Option<Signer> {
-        self.private().ok().map(|own| own.recovery)
-    }
-
-    pub fn history_gap(&self) -> bool {
-        self.private().is_ok_and(|own| own.history_gap)
+    fn known(&self, member: &Member) -> Known {
+        let name = self.private.as_ref().and_then(|own| own.names.get(&member.keys.signer))
+            .cloned().unwrap_or_else(|| Name::new(member.id.short()).expect("an id starts with a letter or digit"));
+        Known { id: member.id.clone(), device: member.keys, name }
     }
 
     pub fn present_signer(&self, machine: &Id) -> Option<Signer> {
-        self.machines()
-            .iter()
-            .find(|known| known.id == *machine)
-            .map(|known| known.device.signer)
+        self.members().machines().iter().find(|m| m.id == *machine).map(|m| m.keys.signer)
     }
 
-    /// The signers of this machine, oldest first.
     pub fn history_signers<'a>(&'a self, machine: &'a Id) -> impl Iterator<Item = Signer> + 'a {
-        self.former()
-            .iter()
-            .filter(|known| known.id == *machine)
-            .map(|known| known.signer)
-            .chain(self.present_signer(machine))
+        self.chain().archive.machines.iter().filter(move |(id, _)| id == machine)
+            .map(|(_, signer)| *signer).chain(self.present_signer(machine))
     }
 
-    pub fn members(&self) -> Result<&Members, CannotLock> {
-        self.head.as_ref().ok_or(CannotLock::OldList)
-    }
+    pub(crate) fn knows(&self, name: MembersName) -> bool { self.chain().knows(name) }
 
-    /// Resume commands after loading a machine's saved list. Get `trusted`
-    /// directly from a trusted device or a local pin protected from rollback.
-    /// If neither is available, pair again. A server reply is not a trusted pin.
-    pub fn resume_machine(&mut self, trusted: MembersName) -> Result<(), Refused> {
-        if self.kind() != Kind::Machine {
-            return Err(Refused::OtherKind);
-        }
-        if self.head.as_ref().is_none_or(|head| head.name() != trusted) {
-            return Err(Refused::OtherMembers);
-        }
-        self.machine_ready = true;
-        Ok(())
-    }
-
-    pub(crate) fn machine_ready(&self) -> bool {
-        self.machine_ready
-    }
-
-    pub(crate) fn pairing_agreed(&mut self) {
-        self.machine_ready = self.kind() == Kind::Machine;
-    }
-
-    pub(crate) fn knows(&self, name: MembersName) -> bool {
-        self.head.as_ref().is_some_and(|head| head.name() == name) || self.history.contains(&name)
-    }
-
-    pub(crate) fn kind(&self) -> Kind {
-        match self.view {
-            View::Machine(_) => Kind::Machine,
-            View::Device(_) => Kind::Device,
-        }
-    }
-
-    pub(crate) fn everybody(&self) -> impl Iterator<Item = &Known> {
-        self.devices.iter().chain(self.machines())
-    }
-
-    fn private(&self) -> Result<&Private, CannotLock> {
-        match &self.view {
-            View::Device(own) => Ok(own),
-            View::Machine(_) => Err(CannotLock::OtherKind),
-        }
-    }
-
-    fn private_mut(&mut self) -> Result<&mut Private, CannotLock> {
-        match &mut self.view {
-            View::Device(own) => Ok(own),
-            View::Machine(_) => Err(CannotLock::OtherKind),
-        }
-    }
-
-    pub fn with(
-        &self,
-        kind: Kind,
-        new: Known,
-        server: &CheckedMembers,
-    ) -> Result<Self, CannotLock> {
-        let mut next = self.next(server)?;
-        next.add(kind, new, false)?;
-        next.finish_edit()
-    }
-
-    /// Use only when the user confirms that this machine replaces a former one.
-    pub fn replace_machine(&self, new: Known, server: &CheckedMembers) -> Result<Self, CannotLock> {
-        let mut next = self.next(server)?;
-        next.add(Kind::Machine, new, true)?;
-        next.finish_edit()
-    }
-
-    fn add(&mut self, kind: Kind, new: Known, replace: bool) -> Result<(), CannotLock> {
-        let own = self.private()?;
-        if self.everybody().any(|known| clash(known, &new))
-            || own.retired.contains(&new.device.signer)
-        {
-            return Err(CannotLock::AlreadyKnown);
-        }
-        if own.former.iter().any(|former| former.id == new.id) {
-            if !replace || kind != Kind::Machine {
-                return Err(CannotLock::FormerMachine);
-            }
-        } else if replace {
-            return Err(CannotLock::NotInList);
-        }
-        let list = match kind {
-            Kind::Device => &mut self.devices,
-            Kind::Machine => &mut self.private_mut()?.machines,
+    pub(crate) fn start(previous: Option<&Self>, this: Known, by: &SigningKey, words: &RecoveryKey) -> Result<Change, CannotLock> {
+        if this.device.signer != by.signer() { return Err(CannotLock::OtherSigner); }
+        let (mut private, archive, epoch) = if let Some(old) = previous {
+            let private = old.private.clone().ok_or(CannotLock::OtherKind)?;
+            let mut archive = old.chain().archive.clone();
+            archive.keys.push(old.main());
+            archive.machines.extend(old.members().machines().iter().map(|m| (m.id.clone(), m.keys.signer)));
+            (private, archive, old.main().epoch)
+        } else {
+            (Private::default(), Archive::default(), 0)
         };
-        if list.len() == MOST_KNOWN {
-            return Err(CannotLock::TooLarge);
-        }
-        list.push(new);
-        Ok(())
+        let main = private.rotate(epoch);
+        let member = Member::new(&this, by.signer());
+        private.names.insert(this.device.signer, this.name);
+        let roster = Roster {
+            origin: Id::random(), before: MembersName::FIRST, number: 1, main,
+            words: words.public(), words_by: by.signer(), devices: vec![member],
+            machines: Vec::new(), archive,
+        };
+        Change::build(None, roster, Self { chain: None, private: Some(private) }, by)
     }
 
-    pub fn without(&self, gone: &Signer, server: &CheckedMembers) -> Result<Self, CannotLock> {
-        self.remove(gone, None, server)
+    /// Use the history on this device. The user authorizes the new chain on
+    /// the server's machine, even if a later head removed this device.
+    pub fn start_again(&self, this: Known, by: &SigningKey, words: &RecoveryKey) -> Result<Change, CannotLock> {
+        Self::start(Some(self), this, by, words)
     }
 
-    pub fn without_and_new_words(
-        &self,
-        gone: &Signer,
-        words: &RecoveryKey,
-        server: &CheckedMembers,
-    ) -> Result<Self, CannotLock> {
-        self.remove(gone, Some(words), server)
-    }
-
-    fn remove(
-        &self,
-        gone: &Signer,
-        words: Option<&RecoveryKey>,
-        server: &CheckedMembers,
-    ) -> Result<Self, CannotLock> {
-        let mut next = self.next(server)?;
-        let device = next.remove_known(gone)?;
-        if device || words.is_some() {
-            next.private_mut()?.rotate(server.head.main().epoch());
-        }
-        next.set_words(server, words)?;
-        next.finish_edit()
-    }
-
-    fn remove_known(&mut self, gone: &Signer) -> Result<bool, CannotLock> {
-        let count = self.devices.len();
-        self.devices.retain(|known| known.device.signer != *gone);
-        if self.devices.is_empty() {
-            return Err(CannotLock::LastDevice);
-        }
-        let removed_device = self.devices.len() != count;
-        let own = self.private_mut()?;
-        let previous = own.machines.len();
-        own.retire_machines(|known| known.device.signer == *gone);
-        if !removed_device && previous == own.machines.len() {
-            return Err(CannotLock::NotInList);
-        }
-        own.retired.push(*gone);
-        Ok(removed_device)
-    }
-
-    pub fn with_new_main(&self, server: &CheckedMembers) -> Result<Self, CannotLock> {
-        let mut next = self.next(server)?;
-        next.private_mut()?.rotate(server.head.main().epoch());
-        next.finish_edit()
-    }
-
-    pub fn with_new_words(
-        &self,
-        words: &RecoveryKey,
-        server: &CheckedMembers,
-    ) -> Result<Self, CannotLock> {
-        let mut next = self.with_new_main(server)?;
-        next.set_words(server, Some(words))?;
-        next.finish_edit()
-    }
-
-    fn set_words(
-        &mut self,
-        server: &CheckedMembers,
-        words: Option<&RecoveryKey>,
-    ) -> Result<(), CannotLock> {
-        let setter_stays = self
-            .devices
-            .iter()
-            .any(|known| known.device.signer == server.head.words_by);
-        let own = self.private_mut()?;
+    pub(crate) fn edit(&self, by: &SigningKey, edit: Edit<'_>) -> Result<Change, CannotLock> {
+        let mut private = self.private.clone().ok_or(CannotLock::OtherKind)?;
+        let head = self.members();
+        let signer = by.signer();
+        if head.device(signer).is_none() { return Err(CannotLock::OtherSigner); }
+        let mut roster = head.roster.clone();
+        roster.archive = Archive::default();
+        roster.before = head.name();
+        roster.number = roster.number.checked_add(1).ok_or(CannotLock::TooLarge)?;
+        let mut rotate = !private.ready;
+        let words = match edit {
+            Edit::Add(kind, known) => {
+                if roster.everybody().any(|m| m.id == known.id || m.keys.signer == known.device.signer
+                    || m.keys.receiver == known.device.receiver) {
+                    return Err(CannotLock::AlreadyKnown);
+                }
+                let member = Member::new(&known, signer);
+                match kind {
+                    Kind::Device => roster.devices.push(member),
+                    Kind::Machine => roster.machines.push(member),
+                }
+                private.names.insert(known.device.signer, known.name);
+                None
+            }
+            Edit::Remove { signers, words } => {
+                if signers.contains(&signer) { return Err(CannotLock::OtherSigner); }
+                if signers.is_empty() || signers.iter().any(|gone| roster.everybody().all(|m| m.keys.signer != *gone)) {
+                    return Err(CannotLock::NotInList);
+                }
+                if words.is_none() && signers.contains(&roster.words_by) { return Err(CannotLock::WordsNeeded); }
+                roster.devices.retain(|m| !signers.contains(&m.keys.signer));
+                roster.machines.retain(|m| !signers.contains(&m.keys.signer));
+                rotate |= roster.devices.len() != head.devices().len();
+                words
+            }
+            Edit::Rotate => { rotate = true; None }
+            Edit::Words(words) => Some(words),
+            Edit::Refresh => None,
+        };
         if let Some(words) = words {
-            if words.signer() == server.head.recovery() {
-                return Err(CannotLock::OtherWords);
-            }
-            own.recovery = words.signer();
-        } else if !setter_stays {
-            return Err(CannotLock::WordsNeeded);
+            let public = words.public();
+            if public == roster.words { return Err(CannotLock::OtherWords); }
+            roster.words = public;
+            roster.words_by = signer;
+            rotate = true;
         }
-        Ok(())
+        if rotate { roster.main = private.rotate(roster.main.epoch); }
+        Change::build(Some(self.chain().clone()), roster, Self { chain: self.chain.clone(), private: Some(private) }, by)
     }
 
-    /// Make a new list after a checked head whose letter is unavailable. The
-    /// missing list's additions need pairing again. Show any history gap.
-    pub fn go_on(
-        &self,
-        server: &CheckedMembers,
-        gone: Option<&Signer>,
-        words: Option<&RecoveryKey>,
-    ) -> Result<Self, CannotLock> {
-        let current = self.matches_base(server)?;
-        if current == server.name() {
-            return Err(CannotLock::NotNeeded);
-        }
-        let mut next = self.after(server)?;
-        next.devices
-            .retain(|known| server.head.devices().contains(&known.member()));
-        if next.devices.is_empty() {
-            return Err(CannotLock::LastDevice);
-        }
-        let own = next.private_mut()?;
-        own.retire_machines(|known| !server.head.machines().contains(&known.member()));
-        own.recovery = server.head.recovery();
-        own.words_by = server.head.words_by;
-        own.retired = server.head.retired.clone();
-        own.history_gap = true;
-        own.rotate(server.head.main().epoch());
-        if let Some(gone) = gone {
-            next.remove_known(gone)?;
-        }
-        let dropped = server
-            .head
-            .devices()
-            .iter()
-            .chain(server.head.machines())
-            .filter(|member| !next.everybody().any(|known| known.member() == **member))
-            .map(|member| member.signer)
-            .collect::<Vec<_>>();
-        let own = next.private_mut()?;
-        for signer in dropped {
-            if !own.retired.contains(&signer) {
-                own.retired.push(signer);
-            }
-        }
-        next.set_words(server, words)?;
-        next.finish_edit()
-    }
-
-    pub(crate) fn start_again(&self, this: Known, words: &RecoveryKey) -> Result<Self, CannotLock> {
-        let old = self.private()?;
-        if old.recovery != words.signer() {
-            return Err(CannotLock::OtherWords);
-        }
-        if self.everybody().any(|known| clash(known, &this))
-            || old.retired.contains(&this.device.signer)
-        {
-            return Err(CannotLock::AlreadyKnown);
-        }
-        let mut next = Self::first(this, words);
-        let own = next.private_mut()?;
-        own.main = MainKey::after(old.main.epoch());
-        own.older = old
-            .older
-            .iter()
-            .chain(std::iter::once(&old.main))
-            .map(MainKey::copy)
-            .collect();
-        own.former.clone_from(&old.former);
-        own.machines.clone_from(&old.machines);
-        own.retire_machines(|_| true);
-        own.retired.clone_from(&old.retired);
-        own.retired
-            .extend(self.everybody().map(|known| known.device.signer));
-        own.history_gap = old.history_gap;
-        next.finish_edit()
-    }
-
-    fn next(&self, server: &CheckedMembers) -> Result<Self, CannotLock> {
-        if self.matches_base(server)? != server.name() {
-            return Err(CannotLock::OldList);
-        }
-        self.after(server)
-    }
-
-    fn matches_base(&self, server: &CheckedMembers) -> Result<MembersName, CannotLock> {
-        let current = self.members()?.name();
-        if current != server.from {
-            return Err(CannotLock::OldList);
-        }
-        Ok(current)
-    }
-
-    fn after(&self, server: &CheckedMembers) -> Result<Self, CannotLock> {
-        let own = self.private()?;
-        let number = server.head.number() + 1;
-        if number > u64::MAX / 2 {
-            return Err(CannotLock::TooLarge);
-        }
-        let mut history = server.history.clone();
-        push_history(&mut history, server.name());
-        Ok(Self {
-            origin: self.origin.clone(),
-            number,
-            before: server.name(),
-            salt: *random(),
-            devices: self.devices.clone(),
-            head: None,
-            history,
-            machine_ready: false,
-            view: View::Device(Box::new(Private {
-                main: own.main.copy(),
-                older: own.older.iter().map(MainKey::copy).collect(),
-                machines: own.machines.clone(),
-                former: own.former.clone(),
-                retired: own.retired.clone(),
-                recovery: own.recovery,
-                words_by: own.words_by,
-                history_gap: own.history_gap,
-            })),
-        })
-    }
-
-    fn finish_edit(self) -> Result<Self, CannotLock> {
-        let own = self.private()?;
-        if own.older.len().max(own.former.len()).max(own.retired.len()) > MOST_HISTORY {
-            return Err(CannotLock::HistoryFull);
-        }
-        self.valid().then_some(self).ok_or(CannotLock::BadChange)
-    }
-}
-
-impl Private {
-    fn rotate(&mut self, epoch: u64) {
-        let old = std::mem::replace(&mut self.main, MainKey::after(epoch));
-        self.older.push(old);
-    }
-
-    fn retire_machines(&mut self, removed: impl Fn(&Known) -> bool) {
-        self.former.extend(
-            self.machines
-                .extract_if(.., |known| removed(known))
-                .map(|known| Former {
-                    id: known.id,
-                    signer: known.device.signer,
-                    name: known.name,
-                }),
-        );
-    }
-}
-
-impl DeviceList {
     pub fn check_members(&self, view: ServerView<'_>) -> Result<CheckedMembers, Refused> {
-        let mut head = self.head.clone().ok_or(Refused::OtherMembers)?;
-        let from = head.name();
-        let mut history = self.history.clone();
-        let mut links = view.links.iter().copied().chain(view.head).peekable();
-        while let Some(link) = links.next() {
-            if link == head.to_bytes() {
-                continue;
+        CheckedMembers::check(self.chain().clone(), view)
+    }
+
+    /// Save this result even if the private part failed. Its signed head is
+    /// still usable. Ask for the same parts again or make a fresh main key.
+    pub fn follow(&self, keys: &DeviceKeys, checked: &CheckedMembers, letter: Option<&[u8]>, copy: Option<&[u8]>) -> Result<(Self, Vec<ListChanges>), Refused> {
+        if checked.from != self.members().name() { return Err(Refused::OtherMembers); }
+        let head = checked.chain.head();
+        let own = keys.id();
+        if !head.roster.people(self.kind()).iter().any(|m| m.keys == own) { return Err(Refused::Removed); }
+        let mut next = Self { chain: Some(checked.chain.clone()), private: self.private.clone() };
+        let mut bad = None;
+        if let Some(private) = &mut next.private
+            && (head.name() != checked.from || letter.is_some() || copy.is_some()) {
+            private.ready = false;
+            let load = || {
+                let letter = letter.filter(|part| head.letter_fits(own.signer, part)).ok_or(Refused::BadChange)?;
+                let copy = copy.filter(|part| head.copy_fits(part)).ok_or(Refused::BadChange)?;
+                let main = open_main(&keys.lock, head.main(), letter)?;
+                Private::open_copy(&checked.chain, main, copy)
+            };
+            match load() {
+                Ok(incoming) => private.merge(incoming),
+                Err(_) => bad = Some(head.signer()),
             }
-            let next = Members::read(link)?;
-            if links.peek().is_none() && self.history.contains(&next.name()) {
-                return Err(Refused::Older);
+        }
+        let start = self.chain().links.len() - 1;
+        let reports = checked.chain.links[start..].windows(2).map(|pair| {
+            let (old, new) = (&pair[0], &pair[1]);
+            let differences = |before: &Members, after: &Members| {
+                [Kind::Device, Kind::Machine].into_iter().flat_map(|kind| {
+                    after.roster.people(kind).iter().filter(move |m| !before.roster.people(kind).contains(m))
+                }).map(|m| next.known(m)).collect()
+            };
+            ListChanges {
+                by: new.signer(), added: differences(old, new), removed: differences(new, old),
+                new_main: old.main() != new.main(), new_words: old.roster.words != new.roster.words,
+                bad_part_by: (new.name() == head.name()).then_some(bad).flatten(),
             }
-            next.follows(&head)?;
-            push_history(&mut history, head.name());
-            head = next;
+        }).collect::<Vec<_>>();
+        let mut reports = reports;
+        if reports.is_empty() && bad.is_some() {
+            reports.push(ListChanges { by: head.signer(), added: Vec::new(), removed: Vec::new(),
+                new_main: false, new_words: false, bad_part_by: bad });
         }
-        let recovered = view
-            .recovered
-            .map(|bytes| read_let_in(&head, bytes))
-            .transpose()?;
-        Ok(CheckedMembers {
-            from,
-            head,
-            history,
-            recovered,
-        })
+        Ok((next, reports))
     }
 
-    pub(crate) fn check_draft(
-        &mut self,
-        previous: Option<&Members>,
-        by: &SigningKey,
-    ) -> Result<(), CannotLock> {
-        if self.head.is_some() || self.before != previous.map_or(MembersName::FIRST, Members::name)
-        {
-            return Err(CannotLock::OldList);
+    pub(crate) fn lock_copy(&self, main: &MainKey, roster: &Roster) -> Result<Vec<u8>, CannotLock> {
+        let private = self.private.as_ref().ok_or(CannotLock::OtherKind)?;
+        let mut names: Vec<_> = roster.everybody().filter_map(|m| private.names.get_key_value(&m.keys.signer)).collect();
+        let archive = self.chain.as_ref().map_or(&roster.archive, |chain| &chain.archive);
+        names.extend(archive.machines.iter().rev().filter_map(|(_, signer)| private.names.get_key_value(signer)).take(SHARED_HISTORY));
+        // A removed machine can be in the source roster before the next link
+        // places it in the archive.
+        if let Some(chain) = &self.chain {
+            names.extend(chain.head().machines().iter().filter(|m| !roster.machines.contains(m))
+                .filter_map(|m| private.names.get_key_value(&m.keys.signer)));
         }
-        let by = by.signer();
-        if !self.signers().contains(&by) || previous.is_some_and(|old| !old.is_device(&by)) {
-            return Err(CannotLock::OtherSigner);
-        }
-        let own = self.private_mut()?;
-        own.words_by = match previous {
-            Some(old) if own.recovery == old.recovery() => old.words_by,
-            _ => by,
-        };
-        self.valid().then_some(()).ok_or(CannotLock::BadChange)
+        let main_name = roster.main.name();
+        let mut keys: Vec<_> = private.keys.iter().filter(|(name, _)| **name != main_name).collect();
+        keys.sort_unstable_by_key(|(name, _)| std::cmp::Reverse(name.epoch()));
+        keys.truncate(SHARED_HISTORY);
+        let plain = Private::write(names, keys);
+        lock_shared(&derive(main.lock().to_secret_bytes().as_slice(), COPY), &copy_place(roster), &plain)
     }
 
-    pub(crate) fn write_members(&self, device: [u8; 32], machine: [u8; 32]) -> Writer {
-        let own = self.private().expect("only a device can sign a list");
-        let writer = Writer::with_space(256 * 1024)
-            .id(&self.origin)
-            .add(&self.before.to_bytes())
-            .add(&self.number.to_be_bytes())
-            .add(&self.main().name().to_bytes())
-            .add(&own.recovery.to_bytes())
-            .add(&own.words_by.to_bytes());
-        let write = |writer: Writer, known: &Known| {
-            writer.id(&known.id).add(&known.device.signer.to_bytes())
-        };
-        let writer = write_list(writer, &self.devices, write);
-        let writer = write_list(writer, &own.machines, write);
-        write_list(writer, &own.retired, |writer, signer| {
-            writer.add(&signer.to_bytes())
-        })
-        .add(&device)
-        .add(&machine)
-    }
-
-    pub(crate) fn view_digest(&self, kind: Kind) -> Result<[u8; 32], CannotLock> {
-        Ok(hash(LIST_HASH, &self.view_content(kind)?))
-    }
-
-    pub(crate) fn bind_recovered(&mut self, head: Members) -> Result<(), Refused> {
-        if !self.fits(&head) {
-            return Err(Refused::BadList);
-        }
-        self.committed(head);
-        Ok(())
-    }
-
-    pub(crate) fn committed(&mut self, head: Members) {
-        self.head = Some(head);
-    }
-
-    pub(crate) fn lock(&self, signing: &SigningKey, to: &Known) -> Result<Vec<u8>, CannotLock> {
-        let kind = self.kind_for(to)?;
-        let content = self.view_content(kind)?;
-        letter::lock(LIST, signing, &to.device.receiver, &content)
-    }
-
-    /// Both the link and the letter must belong to this checked change.
-    pub fn open_next(
-        &self,
-        keys: &DeviceKeys,
-        server: &CheckedMembers,
-        locked: &[u8],
-    ) -> Result<(Self, ListChanges), Refused> {
-        let old = self.head.as_ref().ok_or(Refused::OtherMembers)?;
-        let head = &server.head;
-        if server.from != old.name() {
-            return Err(Refused::OtherMembers);
-        }
-        if head.name() == old.name() {
-            return Err(Refused::Older);
-        }
-        let signed_by = head.signer();
-        let invalid = || Refused::BadListFrom(Box::new(signed_by));
-        let own = keys.signing.signer();
-        let id = match (self.kind(), head.role(&own)) {
-            (Kind::Device, Some(Role::Device(id))) | (Kind::Machine, Some(Role::Machine(id))) => id,
-            _ => return Err(Refused::Removed),
-        };
-        if locked.len() > MOST_LIST || !head.letter_fits(id, locked) {
-            return Err(invalid());
-        }
-        let (by, content) =
-            letter::open(LIST, &keys.lock, &[signed_by], locked).map_err(|_| invalid())?;
-        let mut next = Self::read_content(&content).map_err(|_| invalid())?;
-        if next.kind() != self.kind()
-            || !next.fits(head)
-            || (next.kind() == Kind::Device && !next.devices.iter().any(|d| d.device == keys.id()))
-        {
-            return Err(invalid());
-        }
-        let mut history_gap = next.history_gap();
-        if let Ok(own) = self.private() {
-            let loses_key = std::iter::once(&own.main)
-                .chain(&own.older)
-                .any(|key| next.main_for(key.public().name()).is_none());
-            let mut known_signers = self
-                .former()
-                .iter()
-                .map(|former| (&former.id, former.signer))
-                .chain(
-                    self.machines()
-                        .iter()
-                        .map(|known| (&known.id, known.device.signer)),
-                );
-            let loses_signer = known_signers
-                .any(|(id, signer)| !next.history_signers(id).any(|next| next == signer));
-            if (loses_key || loses_signer) && !history_gap {
-                return Err(invalid());
-            }
-            history_gap |= loses_key || loses_signer;
-        }
-        next.history.clone_from(&server.history);
-        next.committed(head.clone());
-        next.machine_ready = self.machine_ready;
-        let previous = old.devices.iter().chain(&old.machines);
-        let current = head.devices.iter().chain(&head.machines);
-        let added = current
-            .clone()
-            .filter(|member| !previous.clone().any(|p| p == *member))
-            .cloned()
-            .collect();
-        let removed = previous
-            .filter(|member| !current.clone().any(|p| p == *member))
-            .cloned()
-            .collect();
-        let changes = ListChanges {
-            by,
-            added,
-            removed,
-            new_main: old.main() != head.main(),
-            new_words: old.recovery() != head.recovery(),
-            history_gap,
-        };
-        Ok((next, changes))
+    pub(crate) fn recover(chain: Chain, main: MainKey, copy: &[u8]) -> Result<Self, Refused> {
+        let private = Private::open_copy(&chain, main, copy)?;
+        Ok(Self { chain: Some(chain), private: Some(private) })
     }
 
     pub fn confirm(&self, own: &Id, signing: &SigningKey) -> Vec<u8> {
-        let name = self.head.as_ref().map_or(MembersName::FIRST, Members::name);
-        let content = Writer::with_space(ID + 40)
-            .id(own)
-            .add(&self.number.to_be_bytes())
-            .add(&name.to_bytes())
-            .finish_public();
-        Writer::with_space(65 + content.len())
-            .add(&[VERSION])
-            .add(&signing.sign(CONFIRMED, &content).to_bytes())
-            .add(&content)
-            .finish_public()
+        let content = Writer::with_space(ID + 40).id(own)
+            .add(&self.number().to_be_bytes()).add(&self.members().name().to_bytes()).finish_public();
+        Writer::with_space(65 + content.len()).add(&[VERSION])
+            .add(&signing.sign(CONFIRMED, &content).to_bytes()).add(&content).finish_public()
     }
 
     pub fn check_confirmation(&self, bytes: &[u8]) -> Result<(Id, Agreement), Refused> {
-        let head = self.head.as_ref().ok_or(Refused::OtherMembers)?;
         let mut reader = Reader::new(bytes);
         reader.version()?;
         let signature = Signature::from_bytes(reader.array()?);
         let content = reader.rest();
         let mut reader = Reader::new(content);
         let id = reader.id()?;
-        let number = read_number(&mut reader)?;
+        let number = u64::from_be_bytes(reader.array()?);
         let name = MembersName::read(&mut reader)?;
         reader.end()?;
-        let who = head
-            .devices
-            .iter()
-            .chain(&head.machines)
-            .find(|who| who.id == id)
-            .ok_or(Refused::UnknownDevice)?;
-        who.signer.check(CONFIRMED, content, &signature)?;
-        let agreement = if name == head.name() && number == head.number() {
-            Agreement::Same
-        } else if self.history.contains(&name) {
-            Agreement::Behind
-        } else if number > head.number() {
-            Agreement::Ahead
-        } else {
-            Agreement::Different
-        };
+        let who = self.members().roster.everybody().find(|m| m.id == id).ok_or(Refused::UnknownDevice)?;
+        who.keys.signer.check(CONFIRMED, content, &signature)?;
+        let agreement = if name == self.members().name() && number == self.number() { Agreement::Same }
+            else if name != self.members().name() && self.knows(name) { Agreement::Behind }
+            else if number > self.number() { Agreement::Ahead } else { Agreement::Different };
         Ok((id, agreement))
     }
 
-    /// Save locally. The machine's view holds no main key secret.
+    /// Save the chain and all local history together.
     pub fn to_secret_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let signed = self.head.as_ref().map_or(&[][..], Members::to_bytes);
-        let content = self.content();
-        let writer =
-            Writer::with_space(11 + signed.len() + content.len() + 32 * self.history.len())
-                .add(&[VERSION])
-                .part(signed)
-                .part(&content);
-        write_list(writer, &self.history, |writer, name| {
-            writer.add(&name.to_bytes())
-        })
-        .finish()
+        let out = self.chain().write(Writer::with_space(0).add(&[VERSION]), true);
+        match &self.private {
+            None => out.add(&[0]).finish(),
+            Some(own) => {
+                let mut names: Vec<_> = own.names.iter().collect();
+                names.sort_unstable_by_key(|(signer, _)| signer.to_bytes());
+                let mut keys: Vec<_> = own.keys.iter().collect();
+                keys.sort_unstable_by_key(|(name, _)| name.to_bytes());
+                let private = Private::write(names, keys);
+                out.add(&[1, u8::from(own.ready)]).add(&private).finish()
+            }
+        }
     }
 
     pub fn from_own_database(bytes: &[u8]) -> Result<Self, Refused> {
-        if bytes.len() > MOST_LIST {
-            return Err(Refused::NotReadable);
-        }
         let mut reader = Reader::new(bytes);
         reader.version()?;
-        let signed = reader.part()?;
-        let mut list = Self::read_content(reader.part()?)?;
-        list.history = read_many(&mut reader, MOST_HISTORY, MembersName::read)?;
-        reader.end()?;
-        if !signed.is_empty() {
-            let members = Members::from_own_database(signed)?;
-            if !list.fits(&members) {
-                return Err(Refused::BadList);
-            }
-            list.committed(members);
-        }
-        Ok(list)
-    }
-
-    pub(crate) fn view_for(&self, to: &Known) -> Result<Self, CannotLock> {
-        let kind = self.kind_for(to)?;
-        let mut list =
-            Self::read_content(&self.view_content(kind)?).map_err(|_| CannotLock::BadChange)?;
-        list.history.clone_from(&self.history);
-        list.head.clone_from(&self.head);
-        Ok(list)
-    }
-
-    fn kind_for(&self, to: &Known) -> Result<Kind, CannotLock> {
-        let matches = |known: &Known| known.id == to.id && known.device == to.device;
-        if self.devices.iter().any(matches) {
-            Ok(Kind::Device)
-        } else if self.machines().iter().any(matches) {
-            Ok(Kind::Machine)
-        } else {
-            Err(CannotLock::NotInList)
-        }
-    }
-
-    pub(crate) fn content(&self) -> Zeroizing<Vec<u8>> {
-        self.view_content(self.kind())
-            .expect("the list can write its own view")
-    }
-
-    fn view_content(&self, kind: Kind) -> Result<Zeroizing<Vec<u8>>, CannotLock> {
-        let space = 256
-            + (self.everybody().count() + self.former().len()) * KNOWN
-            + self.private().map_or(0, |own| {
-                own.older.len() * MainKey::LENGTH + own.retired.len() * 32
-            });
-        let writer = Writer::with_space(space)
-            .id(&self.origin)
-            .add(&self.before.to_bytes())
-            .add(&self.number.to_be_bytes())
-            .add(&self.salt)
-            .add(&[kind as u8]);
-        let writer = match kind {
-            Kind::Device => self.private()?.main.write(writer),
-            Kind::Machine => self.main().write(writer),
-        };
-        let writer = write_list(writer, &self.devices, write_known);
-        if kind == Kind::Machine {
-            return Ok(writer.finish());
-        }
-        let own = self.private()?;
-        let writer = write_list(writer, &own.machines, write_known);
-        let writer = write_list(writer, &own.former, |writer, former| {
-            writer
-                .id(&former.id)
-                .add(&former.signer.to_bytes())
-                .name(&former.name)
-        });
-        let writer = write_list(writer, &own.older, |writer, key| key.write(writer));
-        let writer = write_list(writer, &own.retired, |writer, signer| {
-            writer.add(&signer.to_bytes())
-        });
-        Ok(writer
-            .add(&own.recovery.to_bytes())
-            .add(&own.words_by.to_bytes())
-            .add(&[u8::from(own.history_gap)])
-            .finish())
-    }
-
-    pub(crate) fn read_content(bytes: &[u8]) -> Result<Self, Refused> {
-        if bytes.len() > MOST_LIST {
-            return Err(Refused::NotReadable);
-        }
-        let mut reader = Reader::new(bytes);
-        let list = Self::read(&mut reader)?;
-        reader.end()?;
-        Ok(list)
-    }
-
-    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Refused> {
-        let origin = reader.id()?;
-        let before = MembersName::read(reader)?;
-        let number = read_number(reader)?;
-        let salt = reader.array()?;
-        let kind = read_kind(reader)?;
-        let (devices, view) = match kind {
-            Kind::Machine => {
-                let main = MainPublic::read(reader)?;
-                (
-                    read_many(reader, MOST_KNOWN, read_known)?,
-                    View::Machine(main),
-                )
-            }
-            Kind::Device => {
-                let main = MainKey::read(reader)?;
-                let devices = read_many(reader, MOST_KNOWN, read_known)?;
-                let machines = read_many(reader, MOST_KNOWN, read_known)?;
-                let former = read_many(reader, MOST_HISTORY, read_former)?;
-                let older = read_many(reader, MOST_HISTORY, MainKey::read)?;
-                let retired = read_many(reader, MOST_HISTORY, read_signer)?;
-                let recovery = read_signer(reader)?;
-                let words_by = read_signer(reader)?;
-                let history_gap = match reader.array()? {
-                    [0] => false,
-                    [1] => true,
-                    _ => return Err(Refused::NotReadable),
+        let chain = Chain::read(&mut reader, None)?;
+        let private = match reader.array()? {
+            [0] => None,
+            [1] => {
+                let ready = match reader.array()? {
+                    [0] => false, [1] => true, _ => return Err(Refused::NotReadable),
                 };
-                (
-                    devices,
-                    View::Device(Box::new(Private {
-                        main,
-                        older,
-                        machines,
-                        former,
-                        retired,
-                        recovery,
-                        words_by,
-                        history_gap,
-                    })),
-                )
+                let mut private = Private::read(&mut reader)?;
+                if ready && !private.keys.contains_key(&chain.head().main().name()) {
+                    return Err(Refused::BadList);
+                }
+                private.ready = ready;
+                Some(private)
             }
+            _ => return Err(Refused::NotReadable),
         };
-        let list = Self {
-            origin,
-            before,
-            number,
-            salt,
-            devices,
-            view,
-            head: None,
-            history: Vec::new(),
-            machine_ready: false,
-        };
-        list.valid().then_some(list).ok_or(Refused::BadList)
-    }
-
-    fn fits(&self, head: &Members) -> bool {
-        self.origin == head.origin
-            && self.before == head.before
-            && self.number == head.number()
-            && self.main().name() == head.main()
-            && self
-                .devices
-                .iter()
-                .map(Known::member)
-                .eq(head.devices().iter().cloned())
-            && self.private().ok().is_none_or(|own| {
-                own.recovery == head.recovery()
-                    && own.words_by == head.words_by
-                    && own.retired == head.retired
-                    && own
-                        .machines
-                        .iter()
-                        .map(Known::member)
-                        .eq(head.machines().iter().cloned())
-            })
-            && self.view_digest(self.kind()) == Ok(head.view(self.kind()))
-    }
-
-    fn valid(&self) -> bool {
-        let count = self.everybody().count();
-        let ids: HashSet<_> = self.everybody().map(|known| &known.id).collect();
-        let signers: HashSet<_> = self.everybody().map(|known| known.device.signer).collect();
-        let receivers: HashSet<_> = self
-            .everybody()
-            .map(|known| known.device.receiver)
-            .collect();
-        self.number > 0
-            && self.main().epoch <= u64::MAX / 2
-            && !self.devices.is_empty()
-            && self.devices.len() <= MOST_KNOWN
-            && self.machines().len() <= MOST_KNOWN
-            && ids.len() == count
-            && signers.len() == count
-            && receivers.len() == count
-            && self.private().ok().is_none_or(|own| {
-                let retired: HashSet<_> = own.retired.iter().copied().collect();
-                own.older.len() <= MOST_HISTORY
-                    && own.retired.len() <= MOST_HISTORY
-                    && own.former.len() <= MOST_HISTORY
-                    && !signers.contains(&own.recovery)
-                    && retired.is_disjoint(&signers)
-                    && retired.len() == own.retired.len()
-                    && own
-                        .older
-                        .iter()
-                        .zip(own.older.iter().skip(1).chain(std::iter::once(&own.main)))
-                        .all(|(old, next)| old.epoch() < next.epoch())
-            })
+        reader.end()?;
+        Ok(Self { chain: Some(chain), private })
     }
 }
 
-fn push_history(history: &mut Vec<MembersName>, name: MembersName) {
-    if history.len() == MOST_HISTORY {
-        history.remove(0);
+impl Private {
+    fn rotate(&mut self, epoch: u64) -> MainPublic {
+        let key = MainKey::after(epoch);
+        let public = key.public();
+        self.keys.insert(public.name(), Arc::new(key));
+        self.ready = true;
+        public
     }
-    history.push(name);
+
+    fn merge(&mut self, more: Self) {
+        for (signer, name) in more.names { self.names.entry(signer).or_insert(name); }
+        for (name, key) in more.keys { self.keys.entry(name).or_insert(key); }
+        self.ready = more.ready;
+    }
+
+    fn write(names: Vec<(&Signer, &Name)>, keys: Vec<(&KeyName, &Arc<MainKey>)>) -> Zeroizing<Vec<u8>> {
+        let space = 8 + names.iter().map(|(_, name)| 34 + name.as_str().len()).sum::<usize>() + keys.len() * MainKey::LENGTH;
+        let out = write_many(Writer::with_space(space), &names, |out, (signer, name)| out.add(&signer.to_bytes()).name(name));
+        write_many(out, &keys, |out, (_, key)| key.write(out)).finish()
+    }
+
+    fn read(input: &mut Reader<'_>) -> Result<Self, Refused> {
+        let names = read_many(input, 35, |input| Ok((read_signer(input)?, input.name()?)))?;
+        let keys = read_many(input, MainKey::LENGTH, MainKey::read)?;
+        Ok(Self {
+            names: names.into_iter().collect(),
+            keys: keys.into_iter().map(|key| (key.public().name(), Arc::new(key))).collect(),
+            ready: false,
+        })
+    }
+
+    fn open_copy(chain: &Chain, main: MainKey, bytes: &[u8]) -> Result<Self, Refused> {
+        let head = chain.head();
+        let plain = open_shared(&derive(main.lock().to_secret_bytes().as_slice(), COPY), &copy_place(&head.roster), bytes)?;
+        let mut input = Reader::new(&plain);
+        let mut copy = Self::read(&mut input)?;
+        input.end()?;
+        let allowed_keys: HashSet<_> = chain.archive.keys.iter().map(MainPublic::name).collect();
+        copy.keys.retain(|name, _| allowed_keys.contains(name));
+        let allowed_names: HashSet<_> = head.roster.everybody().map(|m| m.keys.signer)
+            .chain(chain.archive.machines.iter().map(|(_, signer)| *signer)).collect();
+        copy.names.retain(|signer, _| allowed_names.contains(signer));
+        copy.keys.insert(head.main().name(), Arc::new(main));
+        copy.ready = true;
+        Ok(copy)
+    }
 }
 
-fn clash(one: &Known, other: &Known) -> bool {
-    one.id == other.id
-        || one.device.signer == other.device.signer
-        || one.device.receiver == other.device.receiver
+fn copy_place(roster: &Roster) -> Vec<u8> {
+    Writer::with_space(ID + 8).id(&roster.origin).add(&roster.number.to_be_bytes()).finish_public()
 }
 
-fn write_known(writer: Writer, known: &Known) -> Writer {
-    writer
-        .id(&known.id)
-        .add(&known.device.signer.to_bytes())
-        .add(&known.device.receiver.to_bytes())
-        .name(&known.name)
+pub(crate) fn seal_main(main: &MainKey, receiver: Receiver) -> Result<Vec<u8>, CannotLock> {
+    receiver.lock(MAIN, &main.write(Writer::with_space(MainKey::LENGTH)).finish())
 }
 
-fn read_known(reader: &mut Reader<'_>) -> Result<Known, Refused> {
-    Ok(Known {
-        id: reader.id()?,
-        device: DeviceId {
-            signer: read_signer(reader)?,
-            receiver: read_receiver(reader)?,
-        },
-        name: reader.name()?,
-    })
-}
-
-fn read_former(reader: &mut Reader<'_>) -> Result<Former, Refused> {
-    Ok(Former {
-        id: reader.id()?,
-        signer: read_signer(reader)?,
-        name: reader.name()?,
-    })
-}
-
-pub(crate) fn read_number(reader: &mut Reader<'_>) -> Result<u64, Refused> {
-    let number = u64::from_be_bytes(reader.array()?);
-    (number <= u64::MAX / 2)
-        .then_some(number)
-        .ok_or(Refused::BadList)
-}
-
-pub(crate) fn read_receiver(reader: &mut Reader<'_>) -> Result<Receiver, Refused> {
-    Receiver::from_bytes(reader.array()?).map_err(|_| Refused::NotReadable)
-}
-
-pub(crate) fn read_signer(reader: &mut Reader<'_>) -> Result<Signer, Refused> {
-    Signer::from_bytes(reader.array()?).map_err(|_| Refused::NotReadable)
+pub(crate) fn open_main(lock: &LockKey, expected: MainPublic, locked: &[u8]) -> Result<MainKey, Refused> {
+    let plain = lock.open(MAIN, locked)?;
+    let mut reader = Reader::new(&plain);
+    let main = MainKey::read(&mut reader)?;
+    reader.end()?;
+    (main.public() == expected).then_some(main).ok_or(Refused::OtherKey)
 }
 
 pub(crate) fn read_kind(reader: &mut Reader<'_>) -> Result<Kind, Refused> {
     match reader.array()? {
-        [1] => Ok(Kind::Machine),
-        [2] => Ok(Kind::Device),
-        _ => Err(Refused::NotReadable),
+        [1] => Ok(Kind::Machine), [2] => Ok(Kind::Device), _ => Err(Refused::NotReadable),
     }
-}
-
-pub(crate) fn write_list<T>(
-    writer: Writer,
-    list: &[T],
-    write: impl Fn(Writer, &T) -> Writer,
-) -> Writer {
-    let count = u16::try_from(list.len()).expect("the list length was checked");
-    list.iter().fold(writer.add(&count.to_be_bytes()), write)
 }

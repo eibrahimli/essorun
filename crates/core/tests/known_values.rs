@@ -3,12 +3,12 @@
 use essorun_core::{
     api::{Moment, Reply, Request},
     command::{Answer, Command, LockedAnswer, LockedCommand, SeenInMemory},
-    devices::{Agreement, DeviceList, Kind, Known},
+    devices::{Agreement, DeviceList, Edit, Kind, Known},
     entry::{Context, Kind as Content, SealedEntry},
-    envelope::SessionEnvelope,
+    envelope::{KeyFor, SessionEnvelope, SessionKeys},
     id::Id,
     keys::{DeviceId, DeviceKeys, LockKey, SessionKey, Signer, SigningKey},
-    members::{Change, Role, ServerState, ServerView},
+    members::{Change, Role, ServerState},
     name::Name,
     pairing::{Offer, PairingCode, Welcome},
     recovery::RecoveryKey,
@@ -172,9 +172,7 @@ mod standards {
     }
 }
 
-fn id(text: &str) -> Id {
-    Id::try_from(text.to_owned()).unwrap()
-}
+fn id(text: &str) -> Id { Id::try_from(text.to_owned()).unwrap() }
 
 fn device(number: u8) -> DeviceKeys {
     DeviceKeys {
@@ -183,355 +181,142 @@ fn device(number: u8) -> DeviceKeys {
     }
 }
 
-fn phone() -> DeviceKeys {
-    device(1)
+fn known(text: &str, number: u8, name: &str) -> Known {
+    Known { id: id(text), device: device(number).id(), name: Name::new(name).unwrap() }
 }
-fn daemon() -> DeviceKeys {
-    device(2)
-}
-fn mac() -> DeviceKeys {
-    device(3)
-}
-fn machine() -> Id {
-    id("vps0000000000001")
-}
-fn session() -> Id {
-    id("sess000000000001")
-}
-fn mac_id() -> Id {
-    id("mac0000000000001")
-}
-fn words() -> RecoveryKey {
-    RecoveryKey::from_secret_bytes(&[7; 32])
-}
+
+fn machine() -> Id { id("vps0000000000001") }
+fn session() -> Id { id("sess000000000001") }
+
+fn words() -> RecoveryKey { RecoveryKey::from_secret_bytes(&[7; 32]) }
+
 fn code() -> PairingCode {
     PairingCode::from_text("0m2g-a185-0m2g-a185-0m2g-a185-0mem").unwrap()
 }
 
 fn command() -> Command {
     Command {
-        id: id("cmd0000000000001"),
-        from: phone().id().signer,
-        to: machine(),
+        id: id("cmd0000000000001"), from: device(1).id().signer, to: machine(),
         sent: Moment(1_800_000_000_000),
-        request: Request::Say {
-            id: id("say0000000000001"),
-            session: session(),
-            text: "Fix the login bug".to_owned(),
-        },
+        request: Request::Say { id: id("say0000000000001"), session: session(), text: "Fix the login bug".into() },
     }
 }
 
-fn answer() -> Answer {
-    Answer {
-        command: command().id,
-        reply: Reply::Done,
-    }
+fn offer() -> Offer {
+    Offer { id: machine(), device: device(4).id(), kind: Kind::Machine, name: Name::new("Machine").unwrap() }
 }
 
-fn offer(kind: Kind) -> Offer {
-    let (id, keys, name) = match kind {
-        Kind::Device => (id("phne000000000001"), phone(), "Phone"),
-        Kind::Machine => (machine(), daemon(), "Machine"),
-    };
-    Offer {
-        id,
-        device: keys.id(),
-        kind,
-        name: Name::new(name).unwrap(),
-    }
+fn fixed(name: &str) -> &'static str {
+    include_str!("known_values.txt").lines().find_map(|line| {
+        let (key, value) = line.split_once(' ')?;
+        (key == name).then_some(value)
+    }).unwrap()
 }
 
-fn guest() -> Known {
-    Known {
-        id: id("gvest00000000001"),
-        device: device(7).id(),
-        name: Name::new("Guest").unwrap(),
-    }
-}
+fn saved(name: &str) -> Vec<u8> { bytes(fixed(name)) }
 
-fn text(name: &str) -> &'static str {
-    include_str!("known_values.txt")
-        .lines()
-        .find_map(|line| {
-            let (key, value) = line.split_once(' ')?;
-            (key == name).then_some(value)
-        })
-        .expect("the printed value is saved")
-}
-
-fn saved(name: &str) -> Vec<u8> {
-    bytes(text(name))
-}
-
-fn base() -> DeviceList {
-    DeviceList::from_own_database(&saved("BASE")).unwrap()
-}
-
-/// Regenerate after an intentional wire format change.
 #[test]
-#[ignore = "only prints"]
+#[ignore = "prints fixed examples"]
 fn print_new_examples() {
-    let print = |name: &str, data: &[u8]| println!("{name} {}", hex(data));
-    let by = mac();
-    let me = Known {
-        id: mac_id(),
-        device: by.id(),
-        name: Name::new("Mac").unwrap(),
+    fn emit(name: &str, bytes: &[u8]) { println!("{name} {}", hex(bytes)); }
+    let mac = device(1);
+    let daemon = device(2);
+    let new_daemon = device(4);
+    let first = Change::start(known("mac0000000000001", 1, "Mac"), &mac.signing, &words()).unwrap();
+    let mut server = ServerState::start(&first.to_bytes()).unwrap();
+    let mut list = first.accepted(server.head().name()).unwrap();
+    let install = |before: &DeviceList, edit, server: &mut ServerState| {
+        let change = Change::new(before, &mac.signing, edit).unwrap();
+        let head = server.apply(&change.to_bytes()).unwrap();
+        change.accepted(head).unwrap()
     };
-    let words = words();
-    let mut list = DeviceList::first(me, &words);
-    Change::start(&mut list, &by.signing, &words).unwrap();
-    let mut latest = None;
-    for kind in [Kind::Device, Kind::Machine] {
-        let state = list.check_members(ServerView::new(&[], None)).unwrap();
-        list = list.with(kind, offer(kind).known(), &state).unwrap();
-        latest = Some(Change::new(&mut list, &state, &by.signing, Some(&words)).unwrap());
-    }
-    let latest = latest.unwrap();
-    let server = ServerState::start(&latest.to_bytes()).unwrap();
-    let key = SessionKey::random(&list.main());
-    print("BASE", &list.to_secret_bytes());
-    print("CHECKPOINT", &latest.to_bytes());
-    print(
-        "COMMAND",
-        &command().lock(&phone().signing, &list).unwrap().to_bytes(),
-    );
-    print(
-        "ANSWER",
-        &answer()
-            .lock(&daemon().signing, &phone().lock.receiver())
-            .unwrap()
-            .to_bytes(),
-    );
-    let envelope = SessionEnvelope::lock(&key, &session(), &machine(), &daemon().signing).unwrap();
-    print("ENVELOPE", &envelope.to_bytes());
-    print("SESSION_KEY", &key.to_secret_bytes());
-    for (name, kind, number, text) in [
-        ("ENTRY", Content::Entry, 41, "hello"),
-        ("INFO", Content::Info, 7, "ready"),
-    ] {
-        let place = Context {
-            session: session(),
-            number,
-            kind,
-        };
-        print(
-            name,
-            &SealedEntry::lock(
-                &place,
-                text.as_bytes(),
-                &key,
-                &list.main(),
-                &daemon().signing,
-            )
-            .unwrap()
-            .to_bytes(),
-        );
-    }
-    let code = code();
-    for (name, kind) in [("MACHINE", Kind::Machine), ("DEVICE", Kind::Device)] {
-        let offer = offer(kind);
-        print(&format!("OFFER_{name}"), &offer.lock(&code).unwrap());
-        let locked = Welcome::lock(&by.id().signer, &list, &code, &offer).unwrap();
-        print(&format!("WELCOME_{name}"), &locked);
-        if kind == Kind::Machine {
-            let welcome = Welcome::open(&code, &offer, &daemon().lock, &locked)
-                .unwrap()
-                .user_agreed();
-            print(
-                "CONFIRMED",
-                &welcome.list.confirm(&machine(), &daemon().signing),
-            );
-            println!("WELCOME_WORDS {}", Welcome::words(&offer, &locked));
-        }
-    }
-    let checked = list.check_members(server.view(&[])).unwrap();
-    print(
-        "LET_IN",
-        &checked.with_words(&words, guest().member()).unwrap(),
-    );
-    let mut next = list.without(&phone().id().signer, &checked).unwrap();
-    let change = Change::new(&mut next, &checked, &by.signing, Some(&words)).unwrap();
-    print("CHANGE", &change.to_bytes());
-    print("NEXT_LIST", &next.to_secret_bytes());
-    print(
-        "SIGNATURE",
-        &phone()
-            .signing
-            .sign(Label::new("essorun/test/1"), b"hello")
-            .to_bytes(),
-    );
-    println!("MAIN_NAME {}", list.main().name());
-    println!("SESSION_NAME {}", key.name());
-    println!(
-        "MAIN_PUBLIC {}",
-        serde_json::to_string(&list.main()).unwrap()
-    );
-    println!("WORDS_SIGNER {}", words.signer());
-    println!("CODE {}", *code.to_secret_text());
-    println!("SLOT {}", code.slot().as_str());
-    println!("OFFER_WORDS {}", offer(Kind::Machine).words());
-    let DeviceId { signer, receiver } = phone().id();
+    list = install(&list, Edit::Add(Kind::Machine, known("vps0000000000001", 2, "Old machine")), &mut server);
+    let (key, first) = SessionEnvelope::new_key(&list.for_machine(), &session(), &machine(), &daemon.signing, KeyFor::New).unwrap();
+    let entry = |key, list: &DeviceList, signing, number, kind, text: &[u8]| {
+        SealedEntry::lock(&Context { session: session(), number, kind }, text, key, &list.main(), signing).unwrap().to_bytes()
+    };
+    emit("FIRST", &first.to_bytes());
+    emit("ENTRY", &entry(&key, &list, &daemon.signing, 0, Content::Entry, b"hello"));
+    list = install(&list, Edit::Remove { signers: &[daemon.id().signer], words: None }, &mut server);
+    list = install(&list, Edit::Rotate, &mut server);
+    list = install(&list, Edit::Add(Kind::Machine, known("vps0000000000001", 4, "Machine")), &mut server);
+    let (key, second) = SessionEnvelope::new_key(&list.for_machine(), &session(), &machine(), &new_daemon.signing,
+        KeyFor::Continue { last: &first, first_entry: 1 }).unwrap();
+    emit("SECOND", &second.to_bytes());
+    emit("LATER_ENTRY", &entry(&key, &list, &new_daemon.signing, 1, Content::Entry, b"again"));
+    emit("INFO", &entry(&key, &list, &new_daemon.signing, 7, Content::Info, b"ready"));
+    let offer = offer();
+    emit("OFFER", &offer.lock(&code()).unwrap());
+    let welcome = Welcome::lock(&mac.id().signer, &list, &code(), &offer).unwrap();
+    emit("WELCOME", &welcome);
+    println!("WELCOME_WORDS {}", Welcome::words(&offer, &welcome));
+    println!("OFFER_WORDS {}", offer.words());
+    let checked = list.check_members(server.view(list.number())).unwrap();
+    let grant = checked.with_words(&words(), &id("gvest00000000001"), device(7).id().signer).unwrap();
+    server.let_in(&grant).unwrap();
+    emit("LET_IN", &grant);
+    emit("SERVER", &server.to_bytes());
+    emit("LIST", &list.to_secret_bytes());
+    emit("COMMAND", &command().lock(&mac.signing, &list).unwrap().to_bytes());
+    let answer = Answer { command: command().id, reply: Reply::Done };
+    emit("ANSWER", &answer.lock(&new_daemon.signing, &list.for_machine(), mac.id().signer).unwrap().to_bytes());
+    emit("CONFIRMED", &list.for_machine().confirm(&machine(), &new_daemon.signing));
+    emit("SIGNATURE", &mac.signing.sign(Label::new("essorun/test/1"), b"hello").to_bytes());
+    let DeviceId { signer, receiver } = mac.id();
     println!("SIGNER {signer}");
     println!("RECEIVER {receiver}");
-}
-
-fn paired(kind: Kind, name: &str) -> DeviceList {
-    let keys = if kind == Kind::Machine {
-        daemon()
-    } else {
-        phone()
-    };
-    let offer = offer(kind);
-    let received = Offer::open(&code(), kind, &saved(&format!("OFFER_{name}"))).unwrap();
-    assert_eq!(received, offer);
-    let welcome = Welcome::open(
-        &code(),
-        &offer,
-        &keys.lock,
-        &saved(&format!("WELCOME_{name}")),
-    )
-    .unwrap()
-    .user_agreed();
-    assert_eq!(welcome.by, mac().id().signer);
-    welcome.list
+    println!("WORDS_SIGNER {}", words().signer());
+    println!("WORDS_RECEIVER {}", words().public().receiver);
+    println!("PAIRING_SLOT {}", code().slot());
 }
 
 #[test]
-fn a_command_from_version_1_opens() {
-    let list = paired(Kind::Machine, "MACHINE");
-    let locked = LockedCommand::from_bytes(&saved("COMMAND")).unwrap();
-    let seen = &mut SeenInMemory::default();
-    assert_eq!(
-        locked.open(&daemon(), &machine(), &list, command().sent, seen),
-        Ok(command())
-    );
-}
-
-#[test]
-fn an_answer_from_version_1_opens() {
-    let locked = LockedAnswer::from_bytes(&saved("ANSWER"));
-    assert_eq!(
-        locked.open(&phone().lock, &base(), &machine(), &answer().command),
-        Ok(answer())
-    );
-}
-
-#[test]
-fn a_session_from_version_1_opens() {
-    let read = SessionEnvelope::from_bytes(&saved("ENVELOPE")).unwrap();
-    assert_eq!(
-        (read.session.clone(), read.first_entry, read.before),
-        (session(), 0, None)
-    );
-    let signer = daemon().id().signer;
-    let key = read
-        .open(base().main_key().unwrap(), &machine(), &signer)
-        .unwrap();
-    assert_eq!(key.to_secret_bytes().as_slice(), saved("SESSION_KEY"));
-    let entry = SealedEntry::from_bytes(&saved("ENTRY")).unwrap();
-    assert_eq!(
-        entry.open_entry(&key, &signer, &session(), 41),
-        Ok(b"hello".to_vec())
-    );
-    let info = SealedEntry::from_bytes(&saved("INFO")).unwrap();
-    let mut seen = 6;
-    assert_eq!(
-        info.open_info(&key, &signer, &session(), &mut seen),
-        Ok(b"ready".to_vec())
-    );
-    assert_eq!(seen, 7);
-}
-
-#[test]
-fn a_pairing_from_version_1_opens() {
-    let base = base();
-    for (kind, name) in [(Kind::Device, "DEVICE"), (Kind::Machine, "MACHINE")] {
-        let read = paired(kind, name);
-        assert_eq!(read.members(), base.members());
-        assert_eq!(read.devices(), base.devices());
-        assert_eq!(read.main(), base.main());
-        assert_eq!(read.main_key().is_ok(), kind == Kind::Device);
+fn fixed_history_reads_both_keys_and_the_words() {
+    let list = DeviceList::from_own_database(&saved("LIST")).unwrap();
+    let server = ServerState::from_own_database(&saved("SERVER")).unwrap();
+    assert_eq!(list.to_secret_bytes().as_slice(), saved("LIST"));
+    assert_eq!(server.to_bytes(), saved("SERVER"));
+    assert_eq!(server.role(&device(7).id().signer), Some(Role::Recovered(&id("gvest00000000001"))));
+    assert_eq!(list.history_signers(&machine()).collect::<Vec<_>>(), [device(2).id().signer, device(4).id().signer]);
+    let first = SessionEnvelope::from_bytes(&saved("FIRST")).unwrap();
+    let second = SessionEnvelope::from_bytes(&saved("SECOND")).unwrap();
+    let envelopes = [first, second];
+    assert_eq!(envelopes[0].to_bytes(), saved("FIRST"));
+    assert_eq!(envelopes[1].to_bytes(), saved("SECOND"));
+    let restored = server.restore(&words()).unwrap();
+    for keys in [SessionKeys::new(&list, &machine(), &session(), &envelopes).unwrap(),
+        restored.session_keys(&machine(), &session(), &envelopes).unwrap()] {
+        assert!(keys.from_removed_machine());
+        for (number, name, text) in [(0, "ENTRY", b"hello"), (1, "LATER_ENTRY", b"again")] {
+            let entry = SealedEntry::from_bytes(&saved(name)).unwrap();
+            assert_eq!(keys.open_entry(&entry, number, &mut None), Ok(text.to_vec()));
+        }
+        let info = SealedEntry::from_bytes(&saved("INFO")).unwrap();
+        assert_eq!(keys.open_info(&info, 7, &mut None), Ok(b"ready".to_vec()));
     }
 }
 
 #[test]
-fn a_change_from_version_1_opens() {
-    let mut server = ServerState::start(&saved("CHECKPOINT")).unwrap();
-    let base = base();
-    let machine = paired(Kind::Machine, "MACHINE");
-    let change = server.apply(&saved("CHANGE")).unwrap();
-    let checked = base.check_members(server.view(&[])).unwrap();
-    let (read, diff) = base
-        .open_next(&mac(), &checked, change.list_for(&mac_id()).unwrap())
-        .unwrap();
-    assert_eq!(diff.by, mac().id().signer);
-    assert_eq!(diff.removed, [offer(Kind::Device).known().member()]);
-    assert_eq!(read.to_secret_bytes().as_slice(), saved("NEXT_LIST"));
-    let checked = machine.check_members(server.view(&[])).unwrap();
-    let (machine, _) = machine
-        .open_next(
-            &daemon(),
-            &checked,
-            change.list_for(&offer(Kind::Machine).id).unwrap(),
-        )
-        .unwrap();
-    assert_eq!(machine.main(), read.main());
-    let old = server.recovery().unwrap().restore(&words()).unwrap();
-    assert_eq!(old.main_for(base.main().name()), base.main_key().ok());
-}
-
-#[test]
-fn members_and_confirmations_look_the_same_forever() {
-    let base = base();
-    let mut server = ServerState::start(&saved("CHECKPOINT")).unwrap();
-    let checked = base.check_members(server.view(&[])).unwrap();
-    assert_eq!(
-        checked.with_words(&words(), guest().member()).unwrap(),
-        saved("LET_IN")
-    );
-    server.let_in(&saved("LET_IN")).unwrap();
-    assert_eq!(
-        server.role(&guest().device.signer),
-        Some(Role::Recovered(&guest().id))
-    );
-    let confirmed = paired(Kind::Machine, "MACHINE").confirm(&machine(), &daemon().signing);
-    assert_eq!(confirmed, saved("CONFIRMED"));
-    assert_eq!(
-        base.check_confirmation(&confirmed),
-        Ok((machine(), Agreement::Same))
-    );
-}
-
-#[test]
-fn names_of_keys_and_words_to_compare_stay_the_same() {
-    assert_eq!(base().main().name().to_string(), text("MAIN_NAME"));
-    let key = SessionKey::from_secret_bytes(&saved("SESSION_KEY")).unwrap();
-    assert_eq!(key.name().to_string(), text("SESSION_NAME"));
-    assert_eq!(words().signer().to_string(), text("WORDS_SIGNER"));
-    let offer = offer(Kind::Machine);
-    assert_eq!(offer.words(), text("OFFER_WORDS"));
-    assert_eq!(
-        Welcome::words(&offer, &saved("WELCOME_MACHINE")),
-        text("WELCOME_WORDS")
-    );
-    assert_eq!(code().slot().as_str(), text("SLOT"));
-    assert_eq!(code().to_secret_text().as_str(), text("CODE"));
-}
-
-#[test]
-fn keys_and_signatures_look_the_same_forever() {
-    let phone = phone();
-    let saved_keys = format!("01{}{}", "01".repeat(32), "65".repeat(32));
-    assert_eq!(hex(&phone.to_secret_bytes()), saved_keys);
-    let DeviceId { signer, receiver } = phone.id();
-    assert_eq!(signer.to_string(), text("SIGNER"));
-    assert_eq!(receiver.to_string(), text("RECEIVER"));
-    let signature = phone.signing.sign(Label::new("essorun/test/1"), b"hello");
+fn fixed_commands_answers_pairing_and_confirmations_open() {
+    let list = DeviceList::from_own_database(&saved("LIST")).unwrap();
+    let daemon = device(4);
+    let lock = LockedCommand::from_bytes(&saved("COMMAND")).unwrap();
+    assert_eq!(lock.open(&daemon, &machine(), &list.for_machine(), command().sent, &mut SeenInMemory::default()), Ok(command()));
+    let answer = LockedAnswer::from_bytes(&saved("ANSWER"));
+    assert_eq!(answer.open(&device(1).lock, &list, &machine(), &command().id).unwrap().reply, Reply::Done);
+    assert_eq!(list.check_confirmation(&saved("CONFIRMED")), Ok((machine(), Agreement::Same)));
+    let offer = Offer::open(&code(), Kind::Machine, &saved("OFFER")).unwrap();
+    assert_eq!(offer.words(), fixed("OFFER_WORDS"));
+    let offer = offer.user_agreed();
+    assert_eq!(Welcome::words(&offer, &saved("WELCOME")), fixed("WELCOME_WORDS"));
+    let welcome = Welcome::open(&code(), &offer, &daemon.lock, &saved("WELCOME")).unwrap().user_agreed();
+    assert_eq!(welcome.list, list.for_machine());
+    let signer = SigningKey::from_secret_bytes(&[1; 32]).signer();
+    assert_eq!(signer.to_string(), fixed("SIGNER"));
+    assert_eq!(device(1).id().receiver.to_string(), fixed("RECEIVER"));
+    assert_eq!(words().signer().to_string(), fixed("WORDS_SIGNER"));
+    assert_eq!(words().public().receiver.to_string(), fixed("WORDS_RECEIVER"));
+    assert_eq!(code().slot().as_str(), fixed("PAIRING_SLOT"));
+    let signature = device(1).signing.sign(Label::new("essorun/test/1"), b"hello");
     assert_eq!(signature.to_bytes().as_slice(), saved("SIGNATURE"));
-    assert_eq!(
-        serde_json::to_string(&base().main()).unwrap(),
-        text("MAIN_PUBLIC")
-    );
 }

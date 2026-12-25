@@ -281,7 +281,7 @@ impl MainKey {
         }
     }
 
-    /// Only for a second list with the same main key.
+    #[cfg(test)]
     pub(crate) fn copy(&self) -> Self {
         Self {
             epoch: self.epoch,

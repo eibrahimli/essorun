@@ -33,8 +33,6 @@
 use crate::{
     CannotLock, Refused,
     bytes::{ID, Reader, VERSION, Writer},
-    devices::DeviceList,
-    envelope::SessionEnvelope,
     id::Id,
     keys::{KeyName, MainPublic, SessionKey, Signer, SigningKey},
     lock::{check_locked_size, hash, lock_shared, open_shared},
@@ -78,6 +76,13 @@ pub struct SealedEntry {
     locked: Vec<u8>,
 }
 
+/// The latest verified state number and text digest. Save these together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeenInfo {
+    pub number: u64,
+    pub digest: [u8; 32],
+}
+
 impl SealedEntry {
     /// For the daemon. `main` is the public main key that it has now, and
     /// `signing` its own key. A session key for an older main key is refused,
@@ -110,23 +115,11 @@ impl SealedEntry {
         Ok(sealed)
     }
 
-    /// Open a historical entry with its signed key interval and the machine
-    /// signer of that interval. Pass every envelope returned for this session.
-    /// Save `seen` with the session and entry number after a successful read.
-    pub fn open_history(
-        &self,
-        list: &DeviceList,
-        envelopes: &[SessionEnvelope],
-        machine: &Id,
-        session: &Id,
-        number: u64,
+    pub(crate) fn open_seen(
+        &self, key: &SessionKey, daemon: &Signer, session: &Id, number: u64,
         seen: &mut Option<[u8; 32]>,
     ) -> Result<Vec<u8>, Refused> {
-        list.members().map_err(|_| Refused::OtherMembers)?;
-        let signers = list.history_signers(machine).collect::<Vec<_>>();
-        let envelope = SessionEnvelope::key_at(envelopes, session, machine, &signers, number)?;
-        let (key, signer) = envelope.history_key(list, machine)?;
-        let plain = self.open_entry(&key, &signer, session, number)?;
+        let plain = self.open_entry(key, daemon, session, number)?;
         let name = hash(ENTRY_TEXT, &plain);
         if seen.is_some_and(|earlier| earlier != name) {
             return Err(Refused::EntryConflict(number));
@@ -135,9 +128,24 @@ impl SealedEntry {
         Ok(plain)
     }
 
+    pub(crate) fn open_seen_info(
+        &self, key: &SessionKey, daemon: &Signer, session: &Id, number: u64,
+        seen: &mut Option<SeenInfo>,
+    ) -> Result<Vec<u8>, Refused> {
+        if self.number != number { return Err(Refused::OtherPlace); }
+        let mut high = seen.as_ref().map_or(0, |previous| previous.number);
+        let plain = self.open_info(key, daemon, session, &mut high)?;
+        let digest = hash(ENTRY_TEXT, &plain);
+        if seen.as_ref().is_some_and(|previous| previous.number == number && previous.digest != digest) {
+            return Err(Refused::EntryConflict(number));
+        }
+        *seen = Some(SeenInfo { number, digest });
+        Ok(plain)
+    }
+
     /// Opens entry `number` with the key chosen from the signed envelopes.
     /// Use the signer registered for that part of the session history.
-    pub fn open_entry(
+    fn open_entry(
         &self,
         key: &SessionKey,
         daemon: &Signer,
@@ -152,7 +160,7 @@ impl SealedEntry {
     }
 
     /// Opens the state and advances its saved number only on success.
-    pub fn open_info(
+    fn open_info(
         &self,
         key: &SessionKey,
         daemon: &Signer,
@@ -248,10 +256,10 @@ impl SealedEntry {
 mod tests {
     use super::*;
     use crate::{
-        devices::{DeviceList, Kind as Who},
+        devices::{Edit, Kind as Who},
         envelope::SessionEnvelope,
         keys::MainKey,
-        members::{Change, ServerView},
+        members::{Change, ServerState},
         recovery::RecoveryKey,
         testing::{known, with_a_changed_bit},
     };
@@ -299,7 +307,7 @@ mod tests {
         }
 
         fn envelope(&self) -> SessionEnvelope {
-            SessionEnvelope::lock(&self.key, &self.session, &self.machine, &self.daemon).unwrap()
+            SessionEnvelope::seal(&self.key, &self.session, &self.machine, &self.daemon, 0, None).unwrap()
         }
     }
 
@@ -414,11 +422,12 @@ mod tests {
     fn a_removed_device_can_neither_read_nor_write_what_comes_after() {
         let words = RecoveryKey::random();
         let ((keys, mac), (lost_phone, phone)) = (known("mac"), known("phone"));
-        let mut list = DeviceList::first(mac, &words);
-        Change::start(&mut list, &keys.signing, &words).unwrap();
-        let checked = list.check_members(ServerView::new(&[], None)).unwrap();
-        list = list.with(Who::Device, phone, &checked).unwrap();
-        Change::new(&mut list, &checked, &keys.signing, None).unwrap();
+        let first = Change::start(mac, &keys.signing, &words).unwrap();
+        let mut server = ServerState::start(&first.to_bytes()).unwrap();
+        let list = first.accepted(server.head().name()).unwrap();
+        let addition = Change::new(&list, &keys.signing, Edit::Add(Who::Device, phone)).unwrap();
+        let head = server.apply(&addition.to_bytes()).unwrap();
+        let list = addition.accepted(head).unwrap();
         let mut t = Try::new();
         t.main = list.main_key().unwrap().copy();
         t.key = SessionKey::random(&t.main.public());
@@ -427,12 +436,11 @@ mod tests {
         let old_envelope = t.envelope();
         let signer = t.daemon.signer();
         let lost_key = old_envelope.open(&t.main, &t.machine, &signer).unwrap();
-        let next = list
-            .without(
-                &lost_phone.signing.signer(),
-                &list.check_members(ServerView::new(&[], None)).unwrap(),
-            )
-            .unwrap();
+        let removal = Change::new(&list, &keys.signing, Edit::Remove {
+            signers: &[lost_phone.signing.signer()], words: None,
+        }).unwrap();
+        let head = server.apply(&removal.to_bytes()).unwrap();
+        let next = removal.accepted(head).unwrap();
         let lost_main = std::mem::replace(&mut t.main, next.main_key().unwrap().copy());
 
         // The daemon cannot go on with the old key by mistake.

@@ -1,95 +1,41 @@
-//! Check the normal command path with a local phone and machine.
+//! Check the command path with a local phone and machine.
 
 use essorun_core::{
-    CannotLock, Refused,
+    Refused,
     api::{Moment, Request},
     command::{Command, SeenInMemory},
-    devices::{DeviceList, Kind, Known},
+    devices::{Edit, Kind, Known},
     id::Id,
     keys::DeviceKeys,
     members::{Change, ServerState},
     name::Name,
-    pairing::{Offer, PairingCode, Welcome},
     recovery::RecoveryKey,
 };
 
 fn known(keys: &DeviceKeys, name: &str) -> Known {
-    Known {
-        id: Id::random(),
-        device: keys.id(),
-        name: Name::new(name).unwrap(),
-    }
+    Known { id: Id::random(), device: keys.id(), name: Name::new(name).unwrap() }
 }
 
 fn main() {
-    let (owner, phone, daemon) = (
-        DeviceKeys::random(),
-        DeviceKeys::random(),
-        DeviceKeys::random(),
-    );
+    let [owner, phone, daemon] = std::array::from_fn(|_| DeviceKeys::random());
     let machine = known(&daemon, "Machine");
-    let words = RecoveryKey::random();
-    let mut list = DeviceList::first(known(&owner, "Owner"), &words);
-    let first = Change::start(&mut list, &owner.signing, &words).unwrap();
-    let mut server = ServerState::start(&first.to_bytes()).unwrap();
-    for (kind, who) in [
-        (Kind::Device, known(&phone, "Phone")),
-        (Kind::Machine, machine.clone()),
-    ] {
-        let checked = list.check_members(server.view(&[])).unwrap();
-        let mut next = list.with(kind, who, &checked).unwrap();
-        let change = Change::new(&mut next, &checked, &owner.signing, None).unwrap();
-        server.apply(&change.to_bytes()).unwrap();
-        list = next;
+    let start = Change::start(known(&owner, "Owner"), &owner.signing, &RecoveryKey::random()).unwrap();
+    let mut server = ServerState::start(&start.to_bytes()).unwrap();
+    let mut list = start.accepted(server.head().name()).unwrap();
+    for (kind, who) in [(Kind::Device, known(&phone, "Phone")), (Kind::Machine, machine.clone())] {
+        let change = Change::new(&list, &owner.signing, Edit::Add(kind, who)).unwrap();
+        let name = server.apply(&change.to_bytes()).unwrap();
+        list = change.accepted(name).unwrap();
     }
-    let offer = Offer {
-        id: machine.id.clone(),
-        device: machine.device,
-        kind: Kind::Machine,
-        name: machine.name,
-    };
-    let code = PairingCode::random();
-    let locked = Welcome::lock(&owner.id().signer, &list, &code, &offer).unwrap();
-    let daemon_list = Welcome::open(&code, &offer, &daemon.lock, &locked)
-        .unwrap()
-        .user_agreed()
-        .list;
     let now = Moment::now();
-    let command = Command {
-        id: Id::random(),
-        from: phone.id().signer,
-        to: machine.id.clone(),
-        sent: now,
-        request: Request::Status,
-    };
+    let command = Command { id: Id::random(), from: phone.id().signer, to: machine.id.clone(), sent: now, request: Request::Status };
     let locked = command.lock(&phone.signing, &list).unwrap();
     let mut seen = SeenInMemory::default();
-    assert_eq!(
-        locked.open(&daemon, &machine.id, &daemon_list, now, &mut seen),
-        Ok(command.clone())
-    );
-    assert!(matches!(
-        locked.open(&daemon, &machine.id, &daemon_list, now, &mut seen),
-        Err(Refused::Repeated(_))
-    ));
-    assert_eq!(
-        command.lock(&DeviceKeys::random().signing, &list),
-        Err(CannotLock::OtherSigner)
-    );
-
-    let checked = list.check_members(server.view(&[])).unwrap();
-    let mut next = list.without(&phone.id().signer, &checked).unwrap();
-    let change = Change::new(&mut next, &checked, &owner.signing, None).unwrap();
+    let machine_list = list.for_machine();
+    assert_eq!(locked.open(&daemon, &machine.id, &machine_list, now, &mut seen), Ok(command));
+    let change = Change::new(&list, &owner.signing, Edit::Remove { signers: &[phone.id().signer], words: None }).unwrap();
     server.apply(&change.to_bytes()).unwrap();
-    let checked = daemon_list.check_members(server.view(&[])).unwrap();
-    let (daemon_list, _) = daemon_list
-        .open_next(&daemon, &checked, change.list_for(&machine.id).unwrap())
-        .unwrap();
-    assert_eq!(
-        locked.open(&daemon, &machine.id, &daemon_list, now, &mut seen),
-        Err(Refused::UnknownDevice)
-    );
-    println!(
-        "The command ran once. The removed phone can no longer send commands to this machine."
-    );
+    let checked = machine_list.check_members(server.view(machine_list.number())).unwrap();
+    let (machine_list, _) = machine_list.follow(&daemon, &checked, None, None).unwrap();
+    assert_eq!(locked.open(&daemon, &machine.id, &machine_list, now, &mut seen), Err(Refused::UnknownDevice));
 }

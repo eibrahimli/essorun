@@ -50,10 +50,10 @@ pub use refused::{CannotLock, Refused, Sender};
 #[cfg(test)]
 mod testing {
     use crate::{
-        devices::{DeviceList, Kind, Known},
+        devices::{DeviceList, Edit, Kind, Known},
         id::Id,
         keys::DeviceKeys,
-        members::{Change, ServerView},
+        members::{Change, ServerState},
         name::Name,
         recovery::RecoveryKey,
     };
@@ -84,26 +84,32 @@ mod testing {
         pub list: DeviceList,
     }
 
+    pub fn first(known: Known, keys: &DeviceKeys, words: &RecoveryKey) -> (DeviceList, ServerState) {
+        let first = Change::start(known, &keys.signing, words).unwrap();
+        let server = ServerState::start(&first.to_bytes()).unwrap();
+        let list = first.accepted(server.head().name()).unwrap();
+        (list, server)
+    }
+
+    pub fn install(change: Change, server: &mut ServerState) -> DeviceList {
+        let head = server.apply(&change.to_bytes()).unwrap();
+        change.accepted(head).unwrap()
+    }
+
     /// A Mac, a phone and a tablet, and one machine. All of them have list 4.
     pub fn family() -> ([Person; 4], RecoveryKey) {
         let words = RecoveryKey::random();
         let [mac, phone, tablet, vps] = ["mac", "phone", "tablet", "vps"].map(known);
-        let mut list = DeviceList::first(mac.1.clone(), &words);
-        Change::start(&mut list, &mac.0.signing, &words).unwrap();
+        let (mut list, mut server) = first(mac.1.clone(), &mac.0, &words);
         for (kind, new) in [
             (Kind::Device, &phone.1),
             (Kind::Device, &tablet.1),
             (Kind::Machine, &vps.1),
         ] {
-            let server = list.check_members(ServerView::new(&[], None)).unwrap();
-            list = list.with(kind, new.clone(), &server).unwrap();
-            Change::new(&mut list, &server, &mac.0.signing, None).unwrap();
+            let change = Change::new(&list, &mac.0.signing, Edit::Add(kind, new.clone())).unwrap();
+            list = install(change, &mut server);
         }
-        assert_eq!(list.number(), 4);
-        let people = [mac, phone, tablet, vps].map(|(_, known)| Person {
-            list: list.view_for(&known).unwrap(),
-            known,
-        });
+        let people = [mac, phone, tablet, vps].map(|(_, known)| Person { list: list.clone(), known });
         (people, words)
     }
 }

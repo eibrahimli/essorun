@@ -74,14 +74,10 @@ pub enum Refused {
     /// this device or machine again.
     #[error("the list of devices on the server does not follow the one on this device")]
     OtherMembers,
-    #[error("check the newest device list with a trusted device before accepting commands")]
-    SyncRequired,
     #[error("this change of the list of devices breaks a rule")]
     BadChange,
     #[error("this list breaks a rule")]
     BadList,
-    #[error("the newest list of devices cannot be opened, or does not fit")]
-    BadListFrom(Box<Signer>),
     #[error("this device was removed by another one")]
     Removed,
     #[error("this is meant for a machine and not for a device, or the other way round")]
@@ -138,21 +134,12 @@ pub enum CannotLock {
     WordsNeeded,
     #[error("somebody changed the list of devices. Get the newest one first")]
     OldList,
-    #[error("this device already has the newest list")]
-    NotNeeded,
     #[error("only a device can do this, and a machine never gets the main key")]
     OtherKind,
     #[error("this device or machine is not in the list")]
     NotInList,
     #[error("this device or machine is already in the list")]
     AlreadyKnown,
-    /// Ask the user before replacing the former machine.
-    #[error("a machine that you removed had the same id. Does this one replace it?")]
-    FormerMachine,
-    #[error("the last device cannot be removed")]
-    LastDevice,
-    #[error("the device list is full of history. Save the history before starting again")]
-    HistoryFull,
     /// Should never happen. Nothing was changed.
     #[error("this change breaks a rule")]
     BadChange,

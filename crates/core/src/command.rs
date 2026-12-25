@@ -100,16 +100,13 @@ impl Command {
         signing: &SigningKey,
         list: &DeviceList,
     ) -> Result<LockedCommand, CannotLock> {
-        let head = list.members()?;
-        if !head.is_device(&self.from) {
+        let head = list.members();
+        if list.kind() != Kind::Device || head.device(self.from).is_none() {
             return Err(CannotLock::NotInList);
         }
-        let daemon = list
-            .machines()
-            .iter()
-            .find(|daemon| daemon.id == self.to)
+        let daemon = head.machines().iter().find(|daemon| daemon.id == self.to)
             .ok_or(CannotLock::NotInList)?;
-        self.seal(signing, &daemon.device.receiver, head.name())
+        self.seal(signing, &daemon.keys.receiver, head.name())
     }
 
     fn seal(
@@ -165,9 +162,8 @@ impl LockedCommand {
         })
     }
 
-    /// A daemon checks its installed membership before accepting commands.
-    /// After loading from disk, resume with a trusted head or pair again. See
-    /// [`DeviceList::resume_machine`].
+    /// Ask the server for newer signed links on startup, before taking commands.
+    /// A machine from an old backup may be missing a removal it once knew.
     pub fn open(
         &self,
         keys: &DeviceKeys,
@@ -176,14 +172,11 @@ impl LockedCommand {
         now: Moment,
         seen: &mut impl SeenCommands,
     ) -> Result<Command, Refused> {
-        let head = list.members().map_err(|_| Refused::OtherMembers)?;
+        let head = list.members();
         if list.kind() != Kind::Machine
-            || head.role(&keys.signing.signer()) != Some(Role::Machine(machine))
+            || !head.machines().iter().any(|m| m.id == *machine && m.keys == keys.id())
         {
             return Err(Refused::OtherMachine);
-        }
-        if !list.machine_ready() {
-            return Err(Refused::SyncRequired);
         }
         self.open_inner(
             &keys.lock,
@@ -208,7 +201,8 @@ impl LockedCommand {
         let (known_devices, list) = known;
         let (from, content) = letter::open(COMMAND, key, known_devices, &self.letter)?;
         let mut reader = Reader::new(&content);
-        let (id, to) = (reader.id()?, reader.id()?);
+        let id = reader.id()?;
+        let to = reader.array::<ID>()?;
         let sent = Moment(i64::from_be_bytes(reader.array()?));
         let sender = || {
             Box::new(Sender {
@@ -223,7 +217,7 @@ impl LockedCommand {
             Ok(false) => return Err(Refused::Repeated(sender())),
             Err(NotSaved) => return Err(Refused::NotSaved(sender())),
         }
-        if to != *machine {
+        if to.as_slice() != machine.as_str().as_bytes() {
             return Err(Refused::OtherMachine);
         }
         let age = now.0.saturating_sub(sent.0);
@@ -235,7 +229,7 @@ impl LockedCommand {
         }
         let name = MembersName::read(&mut reader)?;
         if let Some(list) = list.filter(|list| !list.knows(name)) {
-            let head = list.members().map_err(|_| Refused::OtherMembers)?;
+            let head = list.members();
             return Err(Refused::OtherList(sender(), head.name()));
         }
         let request =
@@ -243,7 +237,7 @@ impl LockedCommand {
         Ok(Command {
             id,
             from,
-            to,
+            to: machine.clone(),
             sent,
             request,
         })
@@ -328,8 +322,18 @@ impl Answer {
     pub fn lock(
         &self,
         signing: &SigningKey,
-        device: &Receiver,
+        list: &DeviceList,
+        device: Signer,
     ) -> Result<LockedAnswer, CannotLock> {
+        let head = list.members();
+        if !matches!(head.role(&signing.signer()), Some(Role::Machine(_))) {
+            return Err(CannotLock::OtherSigner);
+        }
+        let member = head.device(device).ok_or(CannotLock::NotInList)?;
+        self.seal(signing, &member.keys.receiver)
+    }
+
+    fn seal(&self, signing: &SigningKey, device: &Receiver) -> Result<LockedAnswer, CannotLock> {
         let reply = to_json(&self.reply)?;
         let content = Writer::with_space(ID + reply.len())
             .id(&self.command)
@@ -360,7 +364,6 @@ impl LockedAnswer {
         machine: &Id,
         command: &Id,
     ) -> Result<Answer, Refused> {
-        list.members().map_err(|_| Refused::OtherMembers)?;
         let daemon = list.present_signer(machine).ok_or(Refused::UnknownDevice)?;
         self.open_inner(key, &daemon, command)
     }
@@ -713,7 +716,7 @@ mod tests {
             reply: Reply::Done,
         };
         let locked = answer
-            .lock(&t.daemon.signing, &t.phone.lock.receiver())
+            .seal(&t.daemon.signing, &t.phone.lock.receiver())
             .unwrap();
         let locked = LockedAnswer::from_bytes(&locked.to_bytes());
         let (key, daemon) = (&t.phone.lock, t.daemon.signing.signer());

@@ -1,66 +1,58 @@
 use essorun_core::{
     Refused,
-    envelope::SessionEnvelope,
+    devices::{DeviceList, Edit, Kind, Known},
+    entry::{Context, Kind as Content, SealedEntry},
+    envelope::{KeyFor, SessionEnvelope, SessionKeys},
     id::Id,
-    keys::{MainKey, SessionKey, SigningKey},
+    keys::DeviceKeys,
+    members::{Change, ServerState},
+    name::Name,
+    recovery::RecoveryKey,
 };
 
-fn fixture() -> (SigningKey, Id, Id, MainKey) {
-    let mut saved = vec![1];
-    saved.extend(1u64.to_be_bytes());
-    saved.extend([42; 32]);
-    (
-        SigningKey::random(),
-        Id::random(),
-        Id::random(),
-        MainKey::from_secret_bytes(&saved).unwrap(),
-    )
+fn fixture() -> (DeviceList, DeviceKeys, Id, Id) {
+    let owner = DeviceKeys::random();
+    let daemon = DeviceKeys::random();
+    let known = |keys: &DeviceKeys| Known {
+        id: Id::random(), device: keys.id(), name: Name::new("known").unwrap(),
+    };
+    let first = Change::start(known(&owner), &owner.signing, &RecoveryKey::random()).unwrap();
+    let mut server = ServerState::start(&first.to_bytes()).unwrap();
+    let list = first.accepted(server.head().name()).unwrap();
+    let machine = known(&daemon);
+    let id = machine.id.clone();
+    let change = Change::new(&list, &owner.signing, Edit::Add(Kind::Machine, machine)).unwrap();
+    let head = server.apply(&change.to_bytes()).unwrap();
+    (change.accepted(head).unwrap(), daemon, id, Id::random())
 }
 
 #[test]
-fn f07_two_successors_of_the_same_key_are_reported() {
-    let (signing, machine, session, main) = fixture();
-    let make = |number, before| {
-        let key = SessionKey::random(&main.public());
-        SessionEnvelope::lock_after(&key, &session, &machine, &signing, number, before).unwrap()
-    };
-    let first = make(0, None);
-    let a = make(5, Some(first.key));
-    let b = make(7, Some(first.key));
+fn f07_a_fork_only_closes_entries_from_its_first_boundary() {
+    let (list, daemon, machine, session) = fixture();
+    let make = |entry| SessionEnvelope::new_key(&list.for_machine(), &session, &machine, &daemon.signing, entry).unwrap();
+    let (key, first) = make(KeyFor::New);
+    let (_, a) = make(KeyFor::Continue { last: &first, first_entry: 5 });
+    let (_, b) = make(KeyFor::Continue { last: &first, first_entry: 7 });
     let fork = Some(first.key);
-    let envelopes = [a, first, b];
-    assert_eq!(
-        SessionEnvelope::key_at(&envelopes, &session, &machine, &[signing.signer()], 4),
-        Ok(&envelopes[1])
-    );
-    assert_eq!(
-        SessionEnvelope::key_at(&envelopes, &session, &machine, &[signing.signer()], 5),
-        Err(Refused::TwoKeys(fork))
-    );
+    let keys = SessionKeys::new(&list, &machine, &session, &[a, first, b]).unwrap();
+    let lock = |number| SealedEntry::lock(&Context {
+        session: session.clone(), number, kind: Content::Entry
+    }, b"hello", &key, &list.main(), &daemon.signing).unwrap();
+    assert_eq!(keys.open_entry(&lock(4), 4, &mut None), Ok(b"hello".to_vec()));
+    assert_eq!(keys.open_entry(&lock(5), 5, &mut None), Err(Refused::TwoKeys(fork)));
 }
 
 #[test]
 fn f07b_entries_follow_the_signed_boundary_and_parent() {
-    let (signing, machine, session, main) = fixture();
-    let make = |number, before| {
-        let key = SessionKey::random(&main.public());
-        SessionEnvelope::lock_after(&key, &session, &machine, &signing, number, before).unwrap()
-    };
-    let first = make(0, None);
-    let next = make(5, Some(first.key));
-    let last = make(10, Some(next.key));
-    let expected = [first.key, next.key, last.key];
-    let reread = SessionEnvelope::from_bytes(&last.to_bytes()).unwrap();
-    let envelopes = [last, first, next, reread];
-    let at = |number| {
-        SessionEnvelope::key_at(&envelopes, &session, &machine, &[signing.signer()], number)
-            .map(|envelope| envelope.key)
-    };
-    assert_eq!(at(4), Ok(expected[0]));
-    assert_eq!(at(5), Ok(expected[1]));
-    assert_eq!(at(15), Ok(expected[2]));
-    assert_eq!(
-        SessionEnvelope::key_at(&envelopes[..2], &session, &machine, &[signing.signer()], 15),
-        Err(Refused::KeyMissing)
-    );
+    let (list, daemon, machine, session) = fixture();
+    let make = |entry| SessionEnvelope::new_key(&list.for_machine(), &session, &machine, &daemon.signing, entry).unwrap();
+    let (key, first) = make(KeyFor::New);
+    let (next_key, next) = make(KeyFor::Continue { last: &first, first_entry: 5 });
+    let reread = SessionEnvelope::from_bytes(&next.to_bytes()).unwrap();
+    let keys = SessionKeys::new(&list, &machine, &session, &[next, first, reread]).unwrap();
+    let place = Context { session, number: 5, kind: Content::Entry };
+    let old = SealedEntry::lock(&place, b"old", &key, &list.main(), &daemon.signing).unwrap();
+    let new = SealedEntry::lock(&place, b"new", &next_key, &list.main(), &daemon.signing).unwrap();
+    assert_eq!(keys.open_entry(&old, 5, &mut None), Err(Refused::OtherKey));
+    assert_eq!(keys.open_entry(&new, 5, &mut None), Ok(b"new".to_vec()));
 }
