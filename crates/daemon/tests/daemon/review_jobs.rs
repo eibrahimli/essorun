@@ -185,7 +185,10 @@ fn a_deleted_session_leaves_no_password_in_the_database() {
     jobs.add(&job);
     jobs.set_clock(15);
     let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
-    assert!(database_has(&jobs, secret), "the test looks in the wrong place");
+    assert!(
+        database_has(&jobs, secret),
+        "the test looks in the wrong place"
+    );
     delete(&jobs, &run.session.unwrap());
     assert!(!database_has(&jobs, secret));
 }
@@ -462,7 +465,15 @@ fn a_killed_daemon_leaves_no_gh_behind() {
 #[test]
 #[cfg(target_os = "linux")]
 fn on_a_small_disk() {
-    let small = ["--dev-bind", "/", "/", "--size", "40000000", "--tmpfs", "/tmp"];
+    let small = [
+        "--dev-bind",
+        "/",
+        "/",
+        "--size",
+        "40000000",
+        "--tmpfs",
+        "/tmp",
+    ];
     let output = std::process::Command::new("bwrap")
         .args(small)
         .arg(std::env::current_exe().unwrap())
@@ -759,9 +770,9 @@ fn whatever_the_user_does_nothing_comes_twice() {
                 let Reply::History { entries, .. } = info else {
                     continue;
                 };
-                let question = entries.iter().rfind(|entry| {
-                    matches!(entry.item, essorun_core::api::Item::Question { .. })
-                });
+                let question = entries
+                    .iter()
+                    .rfind(|entry| matches!(entry.item, essorun_core::api::Item::Question { .. }));
                 question.map(|question| Request::Answer {
                     session,
                     question: question.number,

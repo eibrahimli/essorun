@@ -61,12 +61,26 @@ fn the_last_step_can_be_tried_again_after_the_job_is_removed() {
     let machine = Machine::running();
     let project = machine.home().join("my-app");
     let git = |args: &[&str]| {
-        let git = Command::new("git").args(args).current_dir(&project).status();
+        let git = Command::new("git")
+            .args(args)
+            .current_dir(&project)
+            .status();
         assert!(git.unwrap().success());
     };
     let new = [
-        "schedule", "--project", "my-app", "--agent", "codex", "--name", "nightly", "--daily",
-        "--time", "07:15", "--zone", "Europe/Berlin", "write new x\nwait 1000",
+        "schedule",
+        "--project",
+        "my-app",
+        "--agent",
+        "codex",
+        "--name",
+        "nightly",
+        "--daily",
+        "--time",
+        "07:15",
+        "--zone",
+        "Europe/Berlin",
+        "write new x\nwait 1000",
     ];
     machine.essorun(&new).good();
     let started = machine.essorun(&["job", "run", "nightly"]).good();
