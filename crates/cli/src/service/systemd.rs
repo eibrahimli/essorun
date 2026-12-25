@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Installation, Service, command};
+use super::{Installation, Service, command, run_all};
 use crate::line::{Result, Trouble};
 
 const NAME: &str = "essorun.service";
@@ -79,25 +79,29 @@ WantedBy=default.target
         ))
     }
 
-    fn after_install(&self) -> Vec<Vec<String>> {
+    fn after_install(&self) -> Result<()> {
         // `restart` also starts it, and a new version of the program counts.
-        calls(&[&["daemon-reload"], &["enable", NAME], &["restart", NAME]])
+        run_all(&calls(&[
+            &["daemon-reload"],
+            &["enable", NAME],
+            &["restart", NAME],
+        ]))
     }
 
-    fn before_uninstall(&self) -> Vec<Vec<String>> {
-        calls(&[&["disable", "--now", NAME]])
+    fn before_uninstall(&self) -> Result<()> {
+        run_all(&calls(&[&["disable", "--now", NAME]]))
     }
 
-    fn after_uninstall(&self) -> Vec<Vec<String>> {
-        calls(&[&["daemon-reload"]])
+    fn after_uninstall(&self) -> Result<()> {
+        run_all(&calls(&[&["daemon-reload"]]))
     }
 
-    fn start(&self) -> Vec<Vec<String>> {
-        calls(&[&["start", NAME]])
+    fn start(&self) -> Result<()> {
+        run_all(&calls(&[&["start", NAME]]))
     }
 
-    fn stop(&self) -> Vec<Vec<String>> {
-        calls(&[&["stop", NAME]])
+    fn stop(&self) -> Result<()> {
+        run_all(&calls(&[&["stop", NAME]]))
     }
 }
 
