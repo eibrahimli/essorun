@@ -25,4 +25,4 @@
 ## What follows
 
 - More complex repeats may come later.
-- Changing clocks are still an [open question](../open-questions.md#jobs).
+- What happens when the clocks change is in [decision 0025](0025-clock-changes.md).
