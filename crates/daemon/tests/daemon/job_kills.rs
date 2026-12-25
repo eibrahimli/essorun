@@ -1,17 +1,22 @@
 //! The daemon is killed at every step of a run. The message of the job reaches
 //! the agent at most once, and there is at most one commit and one pull request.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use essorun_core::{
-    api::{JobResult, JobSettings, Reply, Request, RunState},
+    api::{Item, JobResult, JobSettings, Problem, Reply, Request, RunInfo, RunState, SessionState},
     id::Id,
+    schedule::Repeat,
 };
 use serde_json::json;
 
 use crate::{
-    jobs::{DAY, Jobs, job},
-    machine::eventually,
+    jobs::{DAY, Jobs, job, pull_request},
+    machine::{Machine, alive, eventually, git},
+    pull_requests::{gh_pid, silent_gh},
 };
 
 /// The check wants a file that the agent makes only after the first check, so the
@@ -302,4 +307,363 @@ fn killed_at_any_moment_while_several_jobs_run() {
         }
     }
     look(&jobs, &all);
+}
+
+#[test]
+fn a_stopped_check_leaves_nothing_running() {
+    let jobs = Jobs::on(
+        Machine::with_real_workspaces(true),
+        Some("sleep 300 & sleep 300"),
+        json!({}),
+    );
+    let mut job = pull_request("write new x");
+    job.check = true;
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Checking);
+    let session = run.session.unwrap();
+    eventually("the check runs", || {
+        (!jobs.machine.programs().is_empty()).then_some(())
+    });
+    jobs.cancel(&session);
+    jobs.wait_for(&job, RunState::Interrupted);
+    eventually("the check has ended", || {
+        jobs.machine.programs().is_empty().then_some(())
+    });
+}
+
+/// `look` says how often the numbers of the programs are saved. Here this comes too
+/// late, so the new daemon has to find `gh` in another way.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_killed_daemon_leaves_no_gh_behind() {
+    let mut jobs = Jobs::new(None, json!({"look": 60000}));
+    silent_gh(&jobs);
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let gh = gh_pid(&jobs);
+    jobs.machine.kill();
+    jobs.machine.start();
+    let still_there = alive(gh);
+    if still_there {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(gh),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    assert!(!still_there);
+}
+
+/// The daemon dies twice in a row, at every pair of these points.
+#[test]
+#[ignore = "takes several minutes"]
+fn killed_twice_in_a_row() {
+    let points = [
+        "time-came",
+        "run-saved",
+        "preparing",
+        "workspace-made",
+        "conversation-saved",
+        "before-sending",
+        "sending-saved",
+        "sent",
+        "first-piece",
+        "turn-ended",
+        "done-saved",
+        "committing",
+        "committed",
+        "commit-saved",
+        "pushing",
+        "pushed",
+        "push-saved",
+        "pull-request-made",
+    ];
+    let mut jobs = Jobs::new(None, json!({}));
+    let mut all = Vec::new();
+    let mut day = 0;
+    // `FROM` leaves out the pairs before this one.
+    let from = std::env::var("FROM").ok();
+    let from: usize = from.and_then(|from| from.parse().ok()).unwrap_or(0);
+    for (number, first) in points.iter().enumerate() {
+        for (place, second) in points.iter().enumerate() {
+            if number * points.len() + place < from {
+                continue;
+            }
+            let mut job = pull_request(&format!("write new x\nsay run {}", all.len()));
+            job.name = format!("job {}", all.len());
+            // The clocks change after some of these days. Here they never do.
+            job.schedule.zone = "Africa/Abidjan".into();
+            job.schedule.repeat = Repeat::Daily {
+                time: "06:15".parse().unwrap(),
+            };
+            jobs.add(&job);
+            jobs.machine.stop();
+            jobs.set_clock(day * DAY + 15);
+            jobs.machine.start_and_die_at(first);
+            jobs.machine.wait_until_dead();
+            // The second point may never come, for example because it was before the
+            // first one. Then the run comes to its end.
+            jobs.machine.settings["die_at"] = json!(second);
+            jobs.machine.spawn();
+            jobs.machine.settings["die_at"] = json!(null);
+            let mut waited = 0;
+            let died = loop {
+                std::thread::sleep(Duration::from_millis(50));
+                waited += 1;
+                if !alive(jobs.machine.pid()) {
+                    break true;
+                }
+                if waited > 60 {
+                    break false;
+                }
+            };
+            if died {
+                jobs.machine.wait_until_dead();
+                jobs.machine.start();
+            }
+            let run = eventually("it is over", || {
+                jobs.last_run(&job).filter(|run| run.state.is_over())
+            });
+            eprintln!("{number} {first} {second} {died}: {:?}", run.state);
+            jobs.pause(&job, true);
+            all.push(job);
+            nothing_twice(&jobs, &all, &BTreeSet::new());
+            day += 1;
+            jobs.set_clock(day * DAY);
+        }
+    }
+}
+
+fn runs_of(jobs: &Jobs, job: &JobSettings) -> Vec<RunInfo> {
+    let request = Request::Runs {
+        job: job.id.clone(),
+        before: None,
+        most: 1000,
+    };
+    match jobs.machine.ask(request) {
+        Reply::Runs(runs) => runs,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// No task, message, commit or pull request came twice.
+fn nothing_twice(jobs: &Jobs, all: &[JobSettings], said: &BTreeSet<String>) {
+    // Before the pull requests are read, because a run can end in between.
+    let all_runs: Vec<_> = all.iter().map(|job| (job, runs_of(jobs, job))).collect();
+    let mut messages = BTreeMap::new();
+    for line in jobs.machine.messages() {
+        *messages.entry(line).or_insert(0) += 1;
+    }
+    for text in said {
+        assert!(messages.get(text).copied().unwrap_or(0) <= 1, "{text}");
+    }
+    let mut commits = BTreeMap::new();
+    let log = jobs.git(&["log", "--branches", "--format=%b"]);
+    for line in log.lines().filter(|line| line.starts_with("Essorun-Run")) {
+        *commits.entry(line.to_owned()).or_insert(0) += 1;
+    }
+    assert!(commits.values().all(|count| *count == 1), "{commits:?}");
+    let mut pulls = BTreeMap::new();
+    for branch in jobs.read("pulls.log").lines() {
+        *pulls.entry(branch.to_owned()).or_insert(0) += 1;
+    }
+    assert!(pulls.values().all(|count| *count == 1), "{pulls:?}");
+    assert_eq!(jobs.read("refused.log"), "");
+    let remote = jobs.machine.home().join("remote.git");
+    for (job, runs) in all_runs {
+        // A new run can have started since the messages were read.
+        let now = runs_of(jobs, job);
+        let begun = now.iter().filter(|run| run.state != RunState::Skipped);
+        let task = job.message.replace('\n', " | ");
+        let sent = messages.get(&task).copied().unwrap_or(0);
+        assert!(sent <= begun.count(), "{task}: {sent} times, {now:#?}");
+        let mut planned: Vec<_> = runs.iter().filter_map(|run| run.planned).collect();
+        let number = planned.len();
+        planned.sort_unstable();
+        planned.dedup();
+        assert_eq!(planned.len(), number, "{runs:#?}");
+        for run in &runs {
+            if let (Some(branch), Some(commit), Some(_)) =
+                (&run.branch, &run.commit, &run.pull_request)
+            {
+                assert_eq!(git(&remote, &["rev-parse", branch]), *commit);
+                assert_eq!(pulls.get(branch), Some(&1), "{run:?}");
+            }
+        }
+    }
+}
+
+/// Small numbers without a pattern, always the same for one seed.
+struct Chance(u64);
+
+impl Chance {
+    fn below(&mut self, end: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % end
+    }
+}
+
+/// The user does everything at any moment, and the daemon dies in between. `ROUNDS`
+/// makes it longer, and `SEED` repeats one.
+#[test]
+fn whatever_the_user_does_nothing_comes_twice() {
+    let number = |name: &str| std::env::var(name).ok()?.parse::<u64>().ok();
+    let rounds = number("ROUNDS").unwrap_or(60);
+    let seed = number("SEED").unwrap_or_else(|| {
+        let id = Id::random();
+        id.as_str()
+            .bytes()
+            .fold(1, |all, byte| all * 31 % 1_000_003 + u64::from(byte))
+    });
+    eprintln!("the seed is {seed}");
+    let mut chance = Chance(seed);
+    let check = "test -e corrected || { echo 'write corrected yes'; exit 1; }";
+    let mut jobs = Jobs::new(Some(check), json!({ "cancel": 1000 }));
+    let texts = [
+        "write new x\nsay one",
+        "write new x\nwait 200\nsay two",
+        "write new x\nask Delete everything\nsay three",
+    ];
+    let mut all = Vec::new();
+    for (number, text) in texts.iter().enumerate() {
+        let mut job = pull_request(text);
+        job.name = format!("job {number}");
+        job.check = number != 1;
+        jobs.add(&job);
+        all.push(job);
+    }
+    let (mut said, mut day) = (BTreeSet::new(), 0);
+    for round in 0..rounds {
+        let job = &all[chance.below(all.len() as u64) as usize];
+        let sessions: Vec<Id> = runs_of(&jobs, job)
+            .into_iter()
+            .filter_map(|run| run.session)
+            .take(3)
+            .collect();
+        let session = (!sessions.is_empty())
+            .then(|| sessions[chance.below(sessions.len() as u64) as usize].clone());
+        let job = job.id.clone();
+        let action = chance.below(17);
+        let request = match (action, session) {
+            (0..=3, _) => Some(Request::RunJob {
+                id: Id::random(),
+                job,
+            }),
+            (4, _) => {
+                // The next planned time.
+                day += 1;
+                jobs.set_clock(day * DAY + 15);
+                None
+            }
+            (5, _) => Some(Request::PauseJob {
+                job,
+                paused: chance.below(3) == 0,
+            }),
+            (6, Some(session)) => Some(Request::Cancel { session }),
+            (7 | 8, Some(session)) => Some(Request::Continue { session }),
+            (9, Some(session)) => {
+                let text = format!("say more {round}");
+                said.insert(text.clone());
+                Some(Request::Say {
+                    id: Id::random(),
+                    session,
+                    text,
+                })
+            }
+            (10, Some(run)) => Some(Request::RetryRun { run }),
+            (11, Some(session)) => Some(Request::Delete {
+                session,
+                anyway: chance.below(2) == 0,
+            }),
+            (12, Some(session)) => Some(Request::Archive { session }),
+            (13, Some(session)) => {
+                let info = jobs.machine.ask(Request::Read {
+                    session: session.clone(),
+                    after: 0,
+                    most: 1000,
+                });
+                let Reply::History { entries, .. } = info else {
+                    continue;
+                };
+                let question = entries
+                    .iter()
+                    .rfind(|entry| matches!(entry.item, Item::Question { .. }));
+                question.map(|question| Request::Answer {
+                    session,
+                    question: question.number,
+                    choice: "yes".into(),
+                })
+            }
+            (14, _) => {
+                jobs.machine.kill();
+                jobs.machine.start();
+                None
+            }
+            (15, _) => {
+                jobs.machine.stop();
+                jobs.machine.start();
+                None
+            }
+            _ => None,
+        };
+        if let Some(request) = request {
+            eprintln!("{round}: {request:?}");
+            if chance.below(3) == 0 {
+                // The daemon dies while it does this.
+                let line = serde_json::to_string(&request).unwrap() + "\n";
+                let mut device = jobs.machine.device();
+                device.send(line.as_bytes());
+                std::thread::sleep(Duration::from_millis(chance.below(60)));
+                jobs.machine.kill();
+                jobs.machine.start();
+            } else {
+                jobs.machine.ask(request);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(chance.below(150)));
+        nothing_twice(&jobs, &all, &said);
+    }
+    // In the end, every run is over or waits for the user.
+    let is_quiet = |run: &RunInfo| run.state.is_over() || run.state == RunState::NeedsYou;
+    for job in &all {
+        eventually("nothing is stuck", || {
+            let runs = runs_of(&jobs, job);
+            let busy: Vec<_> = runs.iter().filter(|run| !is_quiet(run)).collect();
+            busy.is_empty().then_some(())
+        });
+        let runs = runs_of(&jobs, job);
+        let mut ends = BTreeMap::new();
+        for run in &runs {
+            *ends.entry(format!("{:?}", run.state)).or_insert(0) += 1;
+            let Some(session) = &run.session else {
+                continue;
+            };
+            // A talk can still go on, but it ends too.
+            eventually("the session rests", || {
+                let state = jobs.machine.info(session).state;
+                let active = matches!(
+                    state,
+                    SessionState::Preparing | SessionState::Waiting | SessionState::Working
+                );
+                (!active).then_some(())
+            });
+        }
+        eprintln!("{}: {ends:?}", job.name);
+    }
+    nothing_twice(&jobs, &all, &said);
+    let busy = Reply::Problem(Problem::JobBusy);
+    for job in &all {
+        // No job is blocked, except by a question.
+        let waits = runs_of(&jobs, job)
+            .iter()
+            .any(|run| run.state == RunState::NeedsYou);
+        let request = Request::RunJob {
+            id: Id::random(),
+            job: job.id.clone(),
+        };
+        assert_eq!(jobs.machine.ask(request) == busy, waits);
+    }
 }

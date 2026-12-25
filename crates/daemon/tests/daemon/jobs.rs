@@ -22,29 +22,25 @@ const MORNING: i64 = 1_798_092_000_000;
 pub const DAY: i64 = 24 * 60;
 /// Git turns this address into the folder of the second repository.
 const ADDRESS: &str = "https://github.com/ada/my-app.git";
-const PULL: &str = "https://github.com/ada/my-app/pull/1";
+pub const PULL: &str = "https://github.com/ada/my-app/pull/1";
 
 /// It remembers every pull request in `pulls.log`, and refuses a second one for
 /// the same branch, as GitHub does. With a file `gh-says` it only writes that
-/// text and fails.
+/// text and fails. With `gh-is-out` it has no login.
 const GH: &str = r#"#!/bin/sh
 cd "$(dirname "$0")/.."
 echo "$@" >> gh.log
-[ "$1" = auth ] && {
-  [ -e gh-auth-fails ] && { cat gh-auth-fails >&2; exit 1; }
-  exit 0
-}
+[ "$1" = auth ] && { [ ! -e gh-is-out ]; exit; }
 [ -e gh-says ] && { cat gh-says >&2; exit 1; }
 for arg; do case "$arg" in --head=*) head=${arg#--head=};; esac; done
 case "$1" in
   pr) grep -qxF "$head" pulls.log 2>/dev/null && echo "https://github.com/ada/my-app/pull/1" ;;
   api) cat > pull-text
     head=$(sed -n 's/.*"head":"\([^"]*\)".*/\1/p' pull-text)
-    [ -n "$head" ] || exit 1
     if grep -qxF "$head" pulls.log 2>/dev/null; then
       echo "$head" >> refused.log; echo "a pull request already exists" >&2; exit 1
     fi
-    echo "$head" >> pulls.log; echo "Creating pull request"; echo
+    echo "$head" >> pulls.log
     [ -e gh-forgets ] || echo "https://github.com/ada/my-app/pull/1" ;;
 esac
 exit 0
@@ -185,9 +181,34 @@ impl Jobs {
         }
     }
 
-    fn retry(&self, run: &RunInfo) -> Reply {
+    pub fn retry(&self, run: &RunInfo) -> Reply {
         let run = run.id.clone();
         self.machine.ask(Request::RetryRun { run })
+    }
+
+    pub fn cancel(&self, session: &Id) {
+        let session = session.clone();
+        assert_eq!(self.machine.ask(Request::Cancel { session }), Reply::Done);
+    }
+
+    pub fn go_on(&self, session: &Id) {
+        let session = session.clone();
+        assert_eq!(self.machine.ask(Request::Continue { session }), Reply::Done);
+    }
+
+    pub fn delete(&self, session: &Id) {
+        let delete = Request::Delete {
+            session: session.clone(),
+            anyway: true,
+        };
+        assert_eq!(self.machine.ask(delete), Reply::Done);
+    }
+
+    /// Waits until nothing more happens in the newest run.
+    pub fn over(&self, job: &JobSettings) -> RunInfo {
+        eventually("the run is over", || {
+            self.last_run(job).filter(|run| run.state.is_over())
+        })
     }
 }
 
@@ -215,7 +236,14 @@ pub fn job(message: &str) -> JobSettings {
     }
 }
 
-fn reason(run: &RunInfo) -> &str {
+pub fn pull_request(message: &str) -> JobSettings {
+    JobSettings {
+        result: JobResult::PullRequest,
+        ..job(message)
+    }
+}
+
+pub fn reason(run: &RunInfo) -> &str {
     run.reason.as_deref().unwrap_or_default()
 }
 
@@ -286,8 +314,8 @@ fn a_job_starts_at_its_time_and_commits_on_its_own_branch() {
     let create = asked.lines().last().unwrap();
     for part in [
         "api repos/ada/my-app/pulls",
-        "--hostname github.com",
-        "--input -",
+        "--hostname=github.com",
+        "--input=-",
     ] {
         assert!(create.contains(part), "{part} is not in {create}");
     }
@@ -558,73 +586,7 @@ fn an_agent_that_works_too_long_is_stopped_and_its_work_is_kept() {
     assert!(jobs.pushed().is_empty());
 }
 
-#[test]
-fn a_push_that_fails_is_tried_again_by_the_user() {
-    let jobs = Jobs::new(None, json!({}));
-    let mut job = job("write new x");
-    job.result = JobResult::PullRequest;
-    jobs.add(&job);
-    jobs.git(&["fetch", "--quiet", "origin"]);
-    let remote = jobs.machine.home().join("remote.git");
-    let away = jobs.machine.home().join("away.git");
-    std::fs::rename(&remote, &away).unwrap();
-    jobs.set_clock(15);
-    let run = jobs.wait_for(&job, RunState::Failed);
-    assert!(reason(&run).contains("could not be pushed"), "{run:?}");
-    // The commit stays.
-    assert_eq!(jobs.files(&run), ["new"]);
-
-    std::fs::rename(&away, &remote).unwrap();
-    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
-    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
-    assert_eq!(run.pull_request.as_deref(), Some(PULL));
-    assert_eq!(jobs.pushed().len(), 1);
-    assert_eq!(jobs.retry(&run), Reply::Problem(Problem::NothingToRetry));
-    assert_eq!(jobs.machine.messages().len(), 1);
-}
-
-#[test]
-fn there_is_only_one_pull_request_after_a_failure() {
-    let jobs = Jobs::new(None, json!({}));
-    let mut job = job("write new x");
-    job.result = JobResult::PullRequest;
-    jobs.add(&job);
-    let says = jobs.write("gh-says", "To get started, please run:  gh auth login\n");
-    jobs.set_clock(15);
-    let run = jobs.wait_for(&job, RunState::Failed);
-    assert!(reason(&run).contains("not signed in"), "{run:?}");
-    assert_eq!(jobs.pushed().len(), 1);
-
-    // This time it makes one, but the answer gets lost.
-    std::fs::remove_file(says).unwrap();
-    jobs.write("gh-forgets", "");
-    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
-    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
-    assert_eq!(run.pull_request.as_deref(), Some(PULL));
-    assert_eq!(jobs.read("pulls.log").lines().count(), 1);
-    assert_eq!(jobs.read("refused.log"), "");
-}
-
-/// Where the work goes was saved before the agent started. Nothing that happens
-/// while it works can lead the login of the user to another place.
-#[test]
-fn the_work_goes_where_the_remote_was_before_the_agent_started() {
-    let jobs = Jobs::new(None, json!({}));
-    let mut job = job("write new x\nwait 500");
-    job.result = JobResult::PullRequest;
-    jobs.add(&job);
-    jobs.set_clock(15);
-    let run = jobs.wait_for(&job, RunState::Working);
-    jobs.machine.wait_for_word(&run.session.unwrap(), "new");
-    let other = "https://github.com/eve/other.git";
-    jobs.git(&["remote", "set-url", "origin", other]);
-    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
-    assert_eq!(jobs.pushed(), [run.branch.unwrap()]);
-    let asked = jobs.read("gh.log");
-    assert!(asked.contains("--repo=github.com/ada/my-app") && !asked.contains("eve"));
-}
-
-/// A chat leaves the run stopped. Continue lets it go on.
+/// A message is only a talk. "Continue" lets the run go on.
 #[test]
 fn an_interrupted_run_goes_on_only_after_continue() {
     let jobs = Jobs::new(Some("sleep 0.3; test -e checked"), json!({}));
@@ -635,11 +597,7 @@ fn an_interrupted_run_goes_on_only_after_continue() {
     let run = jobs.wait_for(&job, RunState::Working);
     let session = run.session.unwrap();
     jobs.machine.wait_for_word(&session, "new");
-    let cancel = || {
-        let session = session.clone();
-        assert_eq!(jobs.machine.ask(Request::Cancel { session }), Reply::Done);
-    };
-    cancel();
+    jobs.cancel(&session);
     let run = jobs.wait_for(&job, RunState::Interrupted);
     assert_eq!(reason(&run), "You stopped it.");
     jobs.machine.wait_for(&session, SessionState::Ready);
@@ -650,18 +608,15 @@ fn an_interrupted_run_goes_on_only_after_continue() {
     let paused = jobs.last_run(&job).unwrap();
     assert_eq!(paused.state, RunState::Interrupted);
     assert!(paused.commit.is_none());
-    let go_on = || Request::Continue {
-        session: session.clone(),
-    };
-    assert_eq!(jobs.machine.ask(go_on()), Reply::Done);
+    jobs.go_on(&session);
     jobs.wait_for(&job, RunState::Checking);
     let busy = jobs.machine.try_to_say(&session, "say no");
     assert_eq!(busy, Reply::Problem(Problem::Busy));
-    cancel();
+    jobs.cancel(&session);
     jobs.wait_for(&job, RunState::Interrupted);
     // Only the check runs again, and the agent is not asked.
     std::fs::write(jobs.machine.info(&session).workspace.join("checked"), "").unwrap();
-    assert_eq!(jobs.machine.ask(go_on()), Reply::Done);
+    jobs.go_on(&session);
     let run = jobs.wait_for(&job, RunState::Finished);
     assert_eq!(jobs.files(&run), ["checked", "more", "new"]);
     assert_eq!(jobs.machine.messages().len(), 2);
@@ -800,12 +755,19 @@ fn a_task_that_got_lost_can_be_given_by_hand() {
     jobs.wait_for(&job, RunState::Interrupted);
     assert!(jobs.machine.messages().is_empty());
 
+    // The user gives the task, and then goes on with the run.
     jobs.machine.say(&session, "write by-hand x");
-    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
-    assert_eq!(jobs.files(&run), ["by-hand"]);
-    assert_eq!(jobs.machine.messages(), ["write by-hand x"]);
     jobs.machine
         .wait_for_word(&session, "this is a new conversation");
+    jobs.machine.wait_for_word(&session, "by-hand");
+    jobs.machine.wait_for(&session, SessionState::Ready);
+    assert_eq!(jobs.last_run(&job).unwrap().state, RunState::Interrupted);
+    jobs.go_on(&session);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(jobs.files(&run), ["by-hand"]);
+    let messages = jobs.machine.messages();
+    assert_eq!(messages.len(), 2, "{messages:#?}");
+    assert_eq!(messages[0], "write by-hand x");
 }
 
 /// The agent does not know the conversation any more.
@@ -827,9 +789,9 @@ fn a_run_that_cannot_go_on_waits_for_the_user() {
     assert!(workspace.join("new").exists());
 }
 
-/// A run that could not begin says why.
+/// A run that could not begin says why, and waits for the user.
 #[test]
-fn a_setup_that_fails_ends_the_run() {
+fn a_setup_that_fails_stops_the_run() {
     let jobs = Jobs::new(None, json!({}));
     let project = ProjectSettings {
         name: "broken".into(),
@@ -916,7 +878,8 @@ fn a_job_that_cannot_work_is_refused() {
     refused(&|job| job.message = " ".into(), "empty");
     refused(&|job| job.agent = "nobody".into(), "nobody");
     refused(&|job| job.project = "nothing".into(), "nothing");
-    refused(&|job| job.check = true, "no check command");
+    // The user can follow this advice, also when the project has sessions already.
+    refused(&|job| job.check = true, "essorun schedule without --check");
     refused(&|job| job.schedule.zone = "Moon".into(), "Moon");
     refused(
         &|job| {
@@ -931,9 +894,17 @@ fn a_job_that_cannot_work_is_refused() {
         }
     };
     refused(&once, "already over");
+    // Without a login there is no pull request in the night.
+    let pull = |job: &mut JobSettings| job.result = JobResult::PullRequest;
+    let is_out = jobs.write("gh-is-out", "");
+    refused(&pull, "gh auth login --hostname github.com");
+    std::fs::remove_file(is_out).unwrap();
+    // The user pushes to a copy of their own.
+    jobs.git(&["config", "remote.pushDefault", "copy"]);
+    refused(&pull, "remote.pushDefault");
+    jobs.git(&["config", "--unset", "remote.pushDefault"]);
     // The remote is no place where a pull request can be made.
     jobs.git(&["remote", "set-url", "origin", "../remote.git"]);
-    let pull = |job: &mut JobSettings| job.result = JobResult::PullRequest;
     refused(&pull, "GitHub");
     jobs.git(&["remote", "remove", "origin"]);
     refused(&pull, "no remote");
@@ -1009,4 +980,164 @@ fn the_history_of_a_run_explains_every_step() {
     assert!(checking.contains("check of the project runs now"));
     assert!(committing.contains("The check passed"));
     assert!(end.contains("essorun/nightly/2026-12-24-0700"), "{end}");
+}
+
+/// The check passed, but the commit did not work. Then the agent changes something
+/// else, and the last step is tried again.
+#[test]
+fn a_run_that_says_checked_was_checked() {
+    let jobs = Jobs::new(Some("! test -e broken"), json!({}));
+    let mut job = job("write new x\nwait 300");
+    job.check = true;
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Working);
+    let session = run.session.clone().unwrap();
+    // Another program of Git holds the branch for too long.
+    let branch = run.branch.clone().unwrap();
+    let lock = jobs.machine.project().join(".git/refs/heads");
+    let lock = lock.join(format!("{branch}.lock"));
+    std::fs::write(&lock, "").unwrap();
+    let run = jobs.wait_for(&job, RunState::Failed);
+    assert_eq!(run.commit, None);
+    jobs.machine.say(&session, "write broken x");
+    jobs.machine.wait_for_word(&session, "broken");
+    jobs.machine.wait_for(&session, SessionState::Ready);
+    std::fs::remove_file(lock).unwrap();
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    // Now the check fails, and the agent cannot repair that.
+    let run = eventually("it is over", || {
+        let run = jobs.last_run(&job)?;
+        (run.commit.is_some() && run.state.is_over()).then_some(run)
+    });
+    assert_eq!(reason(&run), "The check failed 3 times.");
+}
+
+/// The user stops a run, because something is wrong, and asks the agent about it.
+/// Only "continue" lets the run go on and publish its work.
+#[test]
+fn a_question_about_a_stopped_run_publishes_nothing() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new wrong\nwait 60000");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Working);
+    let session = run.session.unwrap();
+    jobs.machine.wait_for_word(&session, "new");
+    jobs.cancel(&session);
+    jobs.wait_for(&job, RunState::Interrupted);
+    jobs.machine.wait_for(&session, SessionState::Ready);
+    let told = jobs.machine.story(&session).join("\n");
+    jobs.machine.say(&session, "say I do not know why");
+    // The message itself holds these words too.
+    jobs.machine
+        .wait_for_word(&session, "text: I do not know why");
+    eventually("everything rests", || {
+        let over = jobs.last_run(&job)?.state.is_over();
+        let rests = jobs.machine.info(&session).state == SessionState::Ready;
+        (over && rests).then_some(())
+    });
+    let pulls = jobs.read("pulls.log");
+    assert!(pulls.is_empty() && jobs.pushed().is_empty(), "{pulls}");
+    assert!(told.contains("essorun continue"), "{told}");
+    jobs.go_on(&session);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+}
+
+/// The setup did not work in the night, for example because the network was gone. The
+/// history says "Continue to send it now", and the user does that. Then the run is
+/// carried out like any other.
+#[test]
+fn a_run_that_could_not_begin_is_carried_out_when_the_user_goes_on() {
+    let jobs = Jobs::on(Machine::with_real_workspaces(false), None, json!({}));
+    let network = jobs.machine.home().join("network");
+    let project = ProjectSettings {
+        name: "other".into(),
+        setup: Some(format!("test -e '{}'", network.display())),
+        ..jobs.machine.project_settings()
+    };
+    jobs.machine.ask(Request::AddProject(project));
+    let mut job = pull_request("write new x");
+    job.project = "other".into();
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Interrupted);
+    let session = run.session.unwrap();
+    let told = jobs.machine.story(&session).join("\n");
+    assert!(told.contains("Continue to send it now"), "{told}");
+    assert!(
+        told.contains(&format!("essorun continue {}", session.short())),
+        "{told}"
+    );
+    std::fs::write(network, "").unwrap();
+    jobs.go_on(&session);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert!(
+        run.commit.is_some() && run.pull_request.is_some(),
+        "{run:?}"
+    );
+}
+
+/// The user stops the agent while it repairs its work. Then it needs the output of
+/// the check once more.
+#[test]
+fn the_agent_gets_the_output_of_the_check_again() {
+    let jobs = Jobs::new(Some("echo 'wait 60000'; exit 1"), json!({}));
+    let mut job = job("write new x");
+    job.check = true;
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    let message = |number: usize| {
+        eventually("the agent got it", || {
+            jobs.machine.messages().into_iter().nth(number)
+        })
+    };
+    assert!(message(1).contains("wait 60000"));
+    jobs.cancel(&session);
+    jobs.wait_for(&job, RunState::Interrupted);
+    jobs.go_on(&session);
+    let told = message(2);
+    assert!(told.contains("Do not repeat what is done"), "{told}");
+    assert!(told.contains("wait 60000"), "{told}");
+}
+
+/// The task is dropped, so there is nothing with which the run could go on.
+#[test]
+fn a_run_ends_when_the_user_drops_its_task() {
+    let jobs = Jobs::new(None, json!({}));
+    let project = ProjectSettings {
+        name: "broken".into(),
+        setup: Some("exit 3".into()),
+        ..jobs.machine.project_settings()
+    };
+    jobs.machine.ask(Request::AddProject(project));
+    let mut job = job("say never");
+    job.project = "broken".into();
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let session = jobs.wait_for(&job, RunState::Interrupted).session.unwrap();
+    jobs.cancel(&session);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    assert!(
+        reason(&run).contains("before the agent got its task"),
+        "{run:?}"
+    );
+    let go_on = Request::Continue { session };
+    assert!(matches!(jobs.machine.ask(go_on), Reply::Problem(_)));
+    assert!(jobs.machine.messages().is_empty());
+}
+
+#[test]
+fn a_branch_of_the_user_with_the_same_name_is_not_touched() {
+    let jobs = Jobs::new(None, json!({}));
+    let name = "essorun/nightly/2026-12-24-0715";
+    jobs.git(&["branch", name]);
+    let before = jobs.git(&["rev-parse", name]);
+    let job = job("write new x");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(run.branch, Some(format!("{name}-2")));
+    jobs.delete(&run.session.unwrap());
+    assert_eq!(jobs.git(&["rev-parse", name]), before);
 }

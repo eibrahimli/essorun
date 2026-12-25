@@ -136,7 +136,6 @@ impl Machine {
     /// we cannot look at. It must work in every state, so nothing here can fail.
     fn describe(&self) -> String {
         let mut text = format!("\n=== the machine ===\nsettings: {}\n", self.started_with);
-        let alive = |pid| process::list().iter().any(|one| one.pid == pid);
         text += &match self.daemon.as_ref().map(|daemon| daemon.id() as i32) {
             Some(pid) => format!("the daemon: {pid}, alive: {}\n", alive(pid)),
             None => "the daemon: not running\n".into(),
@@ -629,6 +628,10 @@ pub fn boot() -> String {
         String::from_utf8(output.unwrap().stdout).unwrap()
     };
     name.trim().to_owned()
+}
+
+pub fn alive(pid: i32) -> bool {
+    process::list().iter().any(|one| one.pid == pid)
 }
 
 /// Tries again and again until there is an answer.
