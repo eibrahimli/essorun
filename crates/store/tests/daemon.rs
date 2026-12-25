@@ -76,10 +76,7 @@ fn at(number: i64) -> Moment {
 }
 
 fn to(state: SessionState) -> Change {
-    Change {
-        state,
-        reason: None,
-    }
+    Change::to(state)
 }
 
 fn change(title: &str) -> essorun_store::daemon::Planned {
@@ -283,10 +280,7 @@ fn a_message_that_did_not_reach_the_agent_can_be_given_back() {
 fn a_dropped_message_is_never_sent() {
     let mut place = Place::new();
     let id = place.start("one");
-    let next = Change {
-        state: SessionState::Ready,
-        reason: Some("You stopped it.".into()),
-    };
+    let next = Change::because(SessionState::Ready, "You stopped it.");
     assert_eq!(place.store.drop_waiting(&id, &next, at(2)).unwrap(), 1);
     assert!(place.store.take_message(&id, at(3)).unwrap().is_none());
     assert!(place.open_again().resume.is_empty());
@@ -340,7 +334,7 @@ fn an_interruption_names_what_is_unknown_and_what_still_waits() {
     assert_eq!(place.state(&id), SessionState::Interrupted);
     // The user says so.
     place.store.archive(&id, true, at(6)).unwrap();
-    assert_eq!(place.store.go_on(&id, &next, at(7)).unwrap(), Said::New);
+    assert_eq!(place.store.go_on(&id, &next, "", at(7)).unwrap(), Said::New);
     let info = place.store.session(&id).unwrap().unwrap();
     assert_eq!((info.state, info.archived), (SessionState::Working, false));
     let message = place.store.take_message(&id, at(8)).unwrap().unwrap();
@@ -351,7 +345,7 @@ fn an_interruption_names_what_is_unknown_and_what_still_waits() {
         .store
         .finish(&message.receipt, end, &[], &ready, at(9))
         .unwrap();
-    let nothing = place.store.go_on(&id, &next, at(10)).unwrap();
+    let nothing = place.store.go_on(&id, &next, "", at(10)).unwrap();
     assert_eq!(nothing, Said::NothingWaits);
     assert_eq!(place.state(&id), SessionState::Ready, "nothing waits");
 }
@@ -552,7 +546,7 @@ fn a_second_try_to_make_the_workspace_is_known() {
 fn a_delete_that_was_interrupted_goes_on() {
     let mut place = Place::new();
     let id = place.start("one");
-    place.store.start_deleting(&id, false).unwrap();
+    place.store.start_deleting(&id, false, at(4)).unwrap();
     assert!(place.store.sessions(false).unwrap().is_empty());
     assert_eq!(
         place.store.session_ids().unwrap(),
@@ -575,7 +569,7 @@ fn a_delete_remembers_what_the_user_said() {
     let mut place = Place::new();
     for anyway in [false, true] {
         let id = place.start("one");
-        place.store.start_deleting(&id, anyway).unwrap();
+        place.store.start_deleting(&id, anyway, at(4)).unwrap();
         place.open_again();
         let details = place.store.details(&id).unwrap().unwrap();
         assert_eq!(details.delete_anyway, anyway);

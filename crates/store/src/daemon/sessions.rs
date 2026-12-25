@@ -7,8 +7,8 @@ use essorun_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::{
-    DaemonStore, Safety, from_json, from_word, history, key, known_key, to_id, to_json, to_number,
-    to_word,
+    DaemonStore, Safety, from_json, from_word, history, key, known_key, runs, to_id, to_json,
+    to_number, to_word,
 };
 use crate::{Error, Result};
 
@@ -48,7 +48,7 @@ const COLUMNS: &str = "id, project, agent, title, state, archived, created, chan
      workspace, newest, settings, start_commit, conversation, \
      EXISTS (SELECT 1 FROM messages WHERE session = sessions.key \
         AND state IN ('sending', 'done', 'unknown')), \
-     deleting = 2";
+     deleting = 2, (SELECT id FROM runs WHERE session = sessions.key)";
 
 /// SQLite and our own words can both be wrong, so there are two kinds of errors.
 fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
@@ -59,6 +59,7 @@ fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
     let (branch, newest) = (row.get(8)?, row.get(10)?);
     let (start_commit, conversation) = (row.get(12)?, row.get(13)?);
     let (talked, delete_anyway) = (row.get(14)?, row.get(15)?);
+    let run: Option<String> = row.get(16)?;
     let build = || {
         Ok(Details {
             info: SessionInfo {
@@ -72,7 +73,7 @@ fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
                 changed: Moment(changed),
                 branch,
                 workspace: workspace.into(),
-                run: None,
+                run: run.map(to_id).transpose()?,
                 newest: to_number(newest),
                 settings: from_json(&settings)?,
             },
@@ -91,52 +92,65 @@ pub(super) fn info(db: &Connection, key: i64) -> Result<SessionInfo> {
     Ok(find.query_row([key], read_details)??.info)
 }
 
+/// The id belongs to a session, or to one that was deleted.
+pub(super) fn is_used(db: &Connection, id: &Id) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM deleted_sessions WHERE id = ?1)
+        OR EXISTS (SELECT 1 FROM sessions WHERE id = ?1)";
+    Ok(db.query_row(sql, [id.as_str()], |row| row.get(0))?)
+}
+
+/// Saves a new session together with its first message. The message has the same
+/// id as the session. Returns the key.
+pub(super) fn insert(
+    db: &Connection,
+    new: &NewSession,
+    planned: &Planned,
+    at: Moment,
+) -> Result<i64> {
+    db.execute(
+        "INSERT INTO sessions (id, project, agent, title, state, created, changed,
+            branch, workspace, settings)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9)",
+        params![
+            new.id.as_str(),
+            new.project,
+            new.agent,
+            planned.title,
+            to_word(SessionState::Preparing)?,
+            at.0,
+            planned.branch,
+            planned.workspace.to_str().ok_or(Error::Unreadable)?,
+            to_json(&new.settings)?,
+        ],
+    )?;
+    let key = db.last_insert_rowid();
+    db.execute(
+        "INSERT INTO messages (id, session, text) VALUES (?, ?, ?)",
+        params![new.id.as_str(), key, new.message],
+    )?;
+    let first = [
+        Item::User {
+            text: new.message.clone(),
+        },
+        Item::State {
+            state: SessionState::Preparing,
+            reason: None,
+        },
+    ];
+    history::append(db, key, &first, at)?;
+    Ok(key)
+}
+
 impl DaemonStore {
-    /// Saves a new session together with its first message. The message has the
-    /// same id as the session.
     pub fn start(&mut self, new: &NewSession, planned: &Planned, at: Moment) -> Result<Started> {
-        let settings = to_json(&new.settings)?;
-        let workspace = planned.workspace.to_str().ok_or(Error::Unreadable)?;
         self.change(Safety::OnDisk, |db| {
             if let Some(key) = key(db, &new.id)? {
                 return Ok(Started::Exists(info(db, key)?));
             }
-            let sql = "SELECT EXISTS (SELECT 1 FROM deleted_sessions WHERE id = ?1)
-                OR EXISTS (SELECT 1 FROM sessions WHERE id = ?1)";
-            if db.query_row(sql, [new.id.as_str()], |row| row.get(0))? {
+            if is_used(db, &new.id)? {
                 return Ok(Started::Deleted);
             }
-            db.execute(
-                "INSERT INTO sessions (id, project, agent, title, state, created, changed,
-                    branch, workspace, settings)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9)",
-                params![
-                    new.id.as_str(),
-                    new.project,
-                    new.agent,
-                    planned.title,
-                    to_word(SessionState::Preparing)?,
-                    at.0,
-                    planned.branch,
-                    workspace,
-                    settings,
-                ],
-            )?;
-            let key = db.last_insert_rowid();
-            db.execute(
-                "INSERT INTO messages (id, session, text) VALUES (?, ?, ?)",
-                params![new.id.as_str(), key, new.message],
-            )?;
-            let first = [
-                Item::User {
-                    text: new.message.clone(),
-                },
-                Item::State {
-                    state: SessionState::Preparing,
-                    reason: None,
-                },
-            ];
-            history::append(db, key, &first, at)?;
+            let key = insert(db, new, planned, at)?;
             Ok(Started::New(info(db, key)?))
         })
     }
@@ -222,6 +236,17 @@ impl DaemonStore {
         })
     }
 
+    /// Keeps the branch for the workspace, which is not made yet. `false` when it
+    /// belongs to another session.
+    pub fn set_branch(&mut self, session: &Id, branch: &str) -> Result<bool> {
+        self.change(Safety::OnDisk, |db| {
+            let key = known_key(db, session)?;
+            let sql = "UPDATE sessions SET branch = ?1 WHERE key = ?2
+                AND NOT EXISTS (SELECT 1 FROM sessions WHERE branch = ?1 AND key != ?2)";
+            Ok(db.execute(sql, params![branch, key])? == 1)
+        })
+    }
+
     pub fn archive(&mut self, session: &Id, archived: bool, at: Moment) -> Result<()> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
@@ -234,9 +259,10 @@ impl DaemonStore {
     /// From now on the session is gone for the devices. When the daemon dies
     /// before [`Self::forget`], the next one goes on with deleting.
     /// `anyway`: the user knows that work could be lost.
-    pub fn start_deleting(&mut self, session: &Id, anyway: bool) -> Result<()> {
+    pub fn start_deleting(&mut self, session: &Id, anyway: bool, at: Moment) -> Result<()> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
+            runs::end_with_session(db, key, at)?;
             let how = if anyway { 2 } else { 1 };
             let sql = "UPDATE sessions SET deleting = ? WHERE key = ?";
             db.execute(sql, params![how, key])?;
@@ -250,7 +276,7 @@ impl DaemonStore {
             let sql = "INSERT OR IGNORE INTO deleted_sessions (id) VALUES (?)";
             db.execute(sql, [session.as_str()])?;
             db.execute("DELETE FROM sessions WHERE id = ?", [session.as_str()])?;
-            Ok(())
+            runs::forget_text(db, session)
         })?;
         // The text is still in the write-ahead file. This empties it. It does
         // not matter when somebody reads just now: the next time does it too.

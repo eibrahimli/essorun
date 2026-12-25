@@ -1,26 +1,48 @@
 //! What is put right when the daemon starts. It cannot know how the last one
 //! ended: it may have been stopped, killed, or lost its power.
+//!
+//! # A normal session
+//!
+//! A message that was being sent becomes `unknown`, and the user decides. A
+//! message that still waits is sent now.
+//!
+//! # A run of a job
+//!
+//! Nobody may be there at night, so more happens by itself. But the message of
+//! the job is never sent a second time either:
+//!
+//! | On the disk | What the new daemon does |
+//! | --- | --- |
+//! | the message still waits | The agent never got it. The run begins again, or is skipped when it would be more than 10 minutes late |
+//! | a message was being sent, also when a question was open | It becomes `unknown`. The agent gets a new message in the same conversation, which asks it to look at what is done and to finish |
+//! | a later message still waits | It is sent now |
+//! | checking, committing or pushing | The step is done again. Committing and pushing look first whether it was already done |
+//!
+//! After three starts in a row without any progress, the run waits for the user:
+//! perhaps the run itself is what kills the daemon.
 
 use essorun_core::{
-    api::{Item, Moment, SessionState},
+    api::{Item, Moment, RunState, SessionState},
     id::Id,
+    schedule::LATEST,
 };
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    Change, DaemonStore, Safety, from_word,
+    Change, DaemonStore, RunChange, Safety, from_word,
     history::{append, close_questions},
     is_active,
     messages::beginnings,
-    save_state, to_id,
+    runs, save_state, to_id,
 };
 use crate::Result;
 
 /// What the new daemon has to do.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Recovery {
-    /// These have a message that never reached the agent. It is sent now.
+    /// These have a message that never reached the agent, or a run that goes on.
     pub resume: Vec<Id>,
-    /// These were being deleted.
+    /// These were being deleted, or belong to a run that is skipped now.
     pub delete: Vec<Id>,
 }
 
@@ -31,11 +53,63 @@ pub type Reason<'a> = &'a dyn Fn(&str, &[String]) -> String;
 const RESUMED: &str = "Essorun has started again. Your message had not reached the agent yet, so \
     it goes on by itself.";
 
+const RUN_BEGINS: &str = "Essorun has started again. The agent had not got the task yet, so the \
+    run begins now.";
+
+const RUN_GOES_ON: &str = "Essorun has started again, and the run goes on.";
+
+/// For the agent.
+const FINISH: &str = "Essorun was restarted while you worked. Look at what is already done, and \
+    then finish the task. Do not repeat what is done.";
+
+const TOO_LATE: &str = "Essorun or this machine stopped before the agent got the task. When it \
+    ran again, the run was more than 10 minutes late.";
+
+const TOO_OFTEN: &str = "Essorun or this machine stopped four times in a row during this run, so \
+    it does not go on by itself.";
+
+/// So many times in a row a run goes on by itself.
+const MOST_RESTARTS: u32 = 3;
+
+/// A run that is not over.
+struct Busy {
+    state: RunState,
+    /// When it should have started, or when the user started it.
+    since: Moment,
+    restarts: u32,
+}
+
+fn busy_run(db: &Connection, session: i64) -> Result<Option<Busy>> {
+    let sql = "SELECT state, coalesce(planned, created), restarts FROM runs
+        WHERE session = ? AND ended IS NULL";
+    let found = db.query_row(sql, [session], |row| {
+        Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+    });
+    let Some((state, since, restarts)) = found.optional()? else {
+        return Ok(None);
+    };
+    Ok(Some(Busy {
+        state: runs::from_word(&state)?,
+        since: Moment(since),
+        restarts,
+    }))
+}
+
+/// Nobody knows whether the agent got the message that was being sent. Returns
+/// its beginning.
+fn forget_sending(db: &Connection, key: i64) -> Result<Option<String>> {
+    let sending = beginnings(db, key, "sending")?.into_iter().next();
+    if sending.is_some() {
+        let sql = "UPDATE messages SET state = 'unknown' WHERE session = ? AND state = 'sending'";
+        db.execute(sql, [key])?;
+    }
+    Ok(sending)
+}
+
 impl DaemonStore {
-    /// Every message that was being sent becomes `unknown`: nobody knows whether
-    /// the agent got it. What waits behind it still waits, but only the user may
-    /// send it now, because it was written before anybody knew this. Running it
-    /// a second time changes nothing.
+    /// What waits behind an unknown message still waits, but only the user may
+    /// send it now, because it was written before anybody knew this. Running it a
+    /// second time changes nothing in a normal session.
     pub fn recover(&mut self, at: Moment, reason: Reason<'_>) -> Result<Recovery> {
         self.change(Safety::OnDisk, |db| {
             let mut recovery = Recovery::default();
@@ -51,12 +125,14 @@ impl DaemonStore {
                     continue;
                 }
                 close_questions(db, key, at)?;
-                let sending = beginnings(db, key, "sending")?;
-                if let Some(unknown) = sending.first() {
-                    let sql = "UPDATE messages SET state = 'unknown'
-                        WHERE session = ? AND state = 'sending'";
-                    db.execute(sql, [key])?;
-                    let text = reason(unknown, &beginnings(db, key, "waiting")?);
+                if let Some(run) = busy_run(db, key)? {
+                    match recover_run(db, key, &run, reason, at)? {
+                        Next::GoOn => recovery.resume.push(id),
+                        Next::Remove => recovery.delete.push(id),
+                        Next::Wait => {}
+                    }
+                } else if let Some(unknown) = forget_sending(db, key)? {
+                    let text = reason(&unknown, &beginnings(db, key, "waiting")?);
                     let next = Change::because(SessionState::Interrupted, text);
                     save_state(db, key, &next, at)?;
                 } else if is_active(state) {
@@ -68,4 +144,105 @@ impl DaemonStore {
             Ok(recovery)
         })
     }
+}
+
+enum Next {
+    GoOn,
+    /// The user has to look at it.
+    Wait,
+    /// It never began, so nothing in its session is worth keeping.
+    Remove,
+}
+
+fn recover_run(
+    db: &Connection,
+    key: i64,
+    run: &Busy,
+    reason: Reason<'_>,
+    at: Moment,
+) -> Result<Next> {
+    let too_often = run.restarts >= MOST_RESTARTS;
+    let note = |text: &str| append(db, key, &[Item::Notice { text: text.into() }], at);
+    let next = if matches!(
+        run.state,
+        RunState::Checking | RunState::Committing | RunState::Pushing
+    ) {
+        if too_often {
+            stop_at_step(db, key, run.state, at)?;
+            return Ok(Next::Wait);
+        }
+        note(RUN_GOES_ON)?;
+        Next::GoOn
+    } else if let Some(unknown) = forget_sending(db, key)? {
+        let waiting = beginnings(db, key, "waiting")?;
+        // What the user wrote before knowing this is not sent by itself.
+        if too_often || !waiting.is_empty() {
+            let text = if too_often {
+                TOO_OFTEN.into()
+            } else {
+                reason(&unknown, &waiting)
+            };
+            interrupt(db, key, text, at)?;
+            return Ok(Next::Wait);
+        }
+        let mut step = RunChange::to(RunState::Working);
+        step.message = Some(FINISH.into());
+        let next = Change::because(SessionState::Working, RUN_GOES_ON);
+        save_state(db, key, &next.with_run(step), at)?;
+        Next::GoOn
+    } else if too_often {
+        interrupt(db, key, TOO_OFTEN.into(), at)?;
+        return Ok(Next::Wait);
+    } else if has_begun(db, key)? {
+        note(RUN_GOES_ON)?;
+        Next::GoOn
+    } else if u128::from(at.0.abs_diff(run.since.0)) > LATEST.as_millis() && at > run.since {
+        skip(db, key, at)?;
+        return Ok(Next::Remove);
+    } else {
+        note(RUN_BEGINS)?;
+        Next::GoOn
+    };
+    // After the steps above, because each of them begins to count again.
+    let sql = "UPDATE runs SET restarts = ? WHERE session = ?";
+    db.execute(sql, params![run.restarts + 1, key])?;
+    Ok(next)
+}
+
+/// The agent got a message of this session, or perhaps got one.
+fn has_begun(db: &Connection, key: i64) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM messages
+        WHERE session = ? AND state IN ('sending', 'done', 'unknown'))";
+    Ok(db.query_row(sql, [key], |row| row.get(0))?)
+}
+
+fn interrupt(db: &Connection, key: i64, text: String, at: Moment) -> Result<()> {
+    let step = RunChange::because(RunState::Interrupted, STOPPED);
+    let next = Change::because(SessionState::Interrupted, text);
+    save_state(db, key, &next.with_run(step), at)
+}
+
+/// The text in the list of runs. It holds nothing from the session.
+const STOPPED: &str = "Essorun or this machine stopped in the middle. The run waits for you.";
+
+fn stop_at_step(db: &Connection, key: i64, state: RunState, at: Moment) -> Result<()> {
+    // After the work, there is no conversation that could go on.
+    let (end, session) = match state {
+        RunState::Checking => (RunState::Interrupted, SessionState::Interrupted),
+        _ => (RunState::Failed, SessionState::Failed),
+    };
+    let mut step = RunChange::because(end, TOO_OFTEN);
+    step.again = Some(state);
+    let next = Change::because(session, TOO_OFTEN);
+    save_state(db, key, &next.with_run(step), at)
+}
+
+/// The run stays in the list without its session.
+fn skip(db: &Connection, key: i64, at: Moment) -> Result<()> {
+    let step = RunChange::because(RunState::Skipped, TOO_LATE);
+    runs::change(db, key, &step, at)?;
+    let sql = "UPDATE runs SET session = NULL, settings = NULL WHERE session = ?";
+    db.execute(sql, [key])?;
+    db.execute("UPDATE sessions SET deleting = 2 WHERE key = ?", [key])?;
+    Ok(())
 }

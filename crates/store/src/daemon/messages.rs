@@ -20,7 +20,7 @@ use essorun_core::{
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    Change, DaemonStore, Safety, history, is_active, key, known_key, save_state, state, to_id,
+    Change, DaemonStore, Safety, history, is_active, key, known_key, runs, save_state, state, to_id,
 };
 use crate::{Error, Result};
 
@@ -97,13 +97,17 @@ impl DaemonStore {
 
     /// The user wants the waiting messages to be sent now. `next` is the state of
     /// the session from now on.
-    pub fn go_on(&mut self, session: &Id, next: &Change, at: Moment) -> Result<Said> {
+    ///
+    /// When none waits, an interrupted run goes on all the same: with the step
+    /// after the work, or with `text`, a message of our own.
+    pub fn go_on(&mut self, session: &Id, next: &Change, text: &str, at: Moment) -> Result<Said> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
-            if count(db, key, "waiting")? == 0 {
+            if count(db, key, "waiting")? == 0 && !runs::go_on(db, key, text, at)? {
                 return Ok(Said::NothingWaits);
             }
             db.execute("UPDATE sessions SET archived = 0 WHERE key = ?", [key])?;
+            // A run that has just taken a later step stays in it.
             save_state(db, key, next, at)?;
             Ok(Said::New)
         })

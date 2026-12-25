@@ -171,6 +171,33 @@ impl DaemonStore {
         })
     }
 
+    /// The last text that the agent wrote without a break. Empty when it wrote
+    /// nothing.
+    pub fn last_answer(&self, session: &Id) -> Result<String> {
+        let Some(key) = key(&self.db, session)? else {
+            return Ok(String::new());
+        };
+        let sql = "SELECT item FROM entries WHERE session = ? ORDER BY number DESC";
+        let mut read = self.db.prepare_cached(sql)?;
+        let mut rows = read.query([key])?;
+        let (mut pieces, mut size) = (Vec::new(), 0);
+        while let Some(row) = rows.next()? {
+            match from_json(&row.get::<_, String>(0)?)? {
+                Item::Text { text } => {
+                    size += text.len();
+                    pieces.push(text);
+                    if size > LARGE_PART {
+                        break;
+                    }
+                }
+                _ if pieces.is_empty() => {}
+                _ => break,
+            }
+        }
+        pieces.reverse();
+        Ok(pieces.concat())
+    }
+
     /// The session as it is now, and at most `most` entries after the number
     /// `after`. There are fewer when they are large, but at least one if there
     /// is one.

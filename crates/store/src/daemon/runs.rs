@@ -1,0 +1,375 @@
+//! One time that a job is carried out.
+//!
+//! ```text
+//! planned ─► preparing ─► working ⇄ needs-you ─► checking ─► committing ─► pushing ─► finished
+//!                            ▲                      │
+//!                            └── the check failed ──┘
+//! ```
+//!
+//! While the agent works, the run follows its session: [`follow`] changes both
+//! in the same transaction. The later steps come with a [`RunChange`], again
+//! together with the state of the session. So the two can never disagree.
+//!
+//! Every step is saved before it starts. `recovery` says what a new daemon does
+//! with each of them.
+
+use essorun_core::{
+    api::{Item, JobSettings, Moment, RunInfo, RunState, SessionState},
+    id::Id,
+};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Change, DaemonStore, Safety, from_json, history, is_active, key, known_key, moment, save_state,
+    state, to_id, to_json,
+};
+use crate::{Error, Result};
+
+/// How a run ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outcome {
+    pub state: RunState,
+    pub reason: Option<String>,
+}
+
+/// Everything that is needed to go on with a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    pub info: RunInfo,
+    /// As they were when it started. `None` when its session is gone.
+    pub settings: Option<JobSettings>,
+    /// How it ends when the steps that still come go well.
+    pub outcome: Option<Outcome>,
+    /// The step that is done next when the user wants to go on.
+    pub again: Option<RunState>,
+    pub failed_checks: u32,
+    /// How long the agent worked, in milliseconds.
+    pub worked: u64,
+    /// The address to which the branch goes, and the main branch there.
+    pub remote: Option<(String, String)>,
+    /// The branch is on the remote.
+    pub pushed: bool,
+}
+
+/// The next step of a run. What is `None` stays as it was, except for the reason
+/// and `again`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunChange {
+    pub state: RunState,
+    /// For the user, when it is over.
+    pub reason: Option<String>,
+    pub outcome: Option<Outcome>,
+    pub again: Option<RunState>,
+    pub commit: Option<String>,
+    pub pull_request: Option<String>,
+    /// The check has failed once more.
+    pub failed_check: bool,
+    /// What Essorun itself wants to tell the agent. It waits like every other
+    /// message and goes to the agent at most once.
+    pub message: Option<String>,
+}
+
+impl RunChange {
+    pub fn to(state: RunState) -> Self {
+        Self {
+            state,
+            reason: None,
+            outcome: None,
+            again: None,
+            commit: None,
+            pull_request: None,
+            failed_check: false,
+            message: None,
+        }
+    }
+
+    pub fn because(state: RunState, reason: impl Into<String>) -> Self {
+        Self {
+            reason: Some(reason.into()),
+            ..Self::to(state)
+        }
+    }
+}
+
+/// How [`DaemonStore::retry_run`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Retried {
+    Yes(RunInfo),
+    NoRun,
+    /// It did not fail in its last step, or its session is gone.
+    Nothing,
+    /// The session does something else at the moment.
+    Busy,
+}
+
+const COLUMNS: &str = "runs.id, job, planned, runs.created, ended, runs.state, reason, \
+     sessions.id, sessions.branch, commit_id, pull_request, \
+     runs.settings, outcome, again, failed_checks, worked, remote, base, pushed";
+
+/// A session that is being deleted does not count any more.
+const TABLES: &str = "runs LEFT JOIN sessions \
+     ON sessions.key = runs.session AND NOT sessions.deleting";
+
+/// The same word that is used on the line to the devices.
+pub(super) fn to_word(state: RunState) -> Result<String> {
+    match serde_json::to_value(state) {
+        Ok(serde_json::Value::String(word)) => Ok(word),
+        _ => Err(Error::Unreadable),
+    }
+}
+
+pub(super) fn from_word(word: &str) -> Result<RunState> {
+    serde_json::from_value(word.into()).map_err(|_| Error::Unreadable)
+}
+
+fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
+    let (id, job, state): (String, String, String) = (row.get(0)?, row.get(1)?, row.get(5)?);
+    let (planned, created, ended) = (moment(row, 2)?, row.get(3)?, moment(row, 4)?);
+    let (reason, session): (_, Option<String>) = (row.get(6)?, row.get(7)?);
+    let (branch, commit, pull_request) = (row.get(8)?, row.get(9)?, row.get(10)?);
+    let (settings, outcome): (Option<String>, Option<String>) = (row.get(11)?, row.get(12)?);
+    let (again, failed_checks): (Option<String>, _) = (row.get(13)?, row.get(14)?);
+    let (worked, remote, base): (i64, Option<_>, Option<_>) =
+        (row.get(15)?, row.get(16)?, row.get(17)?);
+    let pushed = row.get(18)?;
+    let build = || {
+        Ok(Run {
+            info: RunInfo {
+                id: to_id(id)?,
+                job: to_id(job)?,
+                planned,
+                created: Moment(created),
+                ended,
+                state: from_word(&state)?,
+                reason,
+                session: session.map(to_id).transpose()?,
+                branch,
+                commit,
+                pull_request,
+            },
+            settings: settings.map(|text| from_json(&text)).transpose()?,
+            outcome: outcome.map(|text| from_json(&text)).transpose()?,
+            again: again.map(|word| from_word(&word)).transpose()?,
+            failed_checks,
+            worked: u64::try_from(worked).unwrap_or(0),
+            remote: remote.zip(base),
+            pushed,
+        })
+    };
+    Ok(build())
+}
+
+pub(super) fn find(db: &Connection, run: &Id) -> Result<Option<Run>> {
+    let sql = format!("SELECT {COLUMNS} FROM {TABLES} WHERE runs.id = ?");
+    let mut find = db.prepare_cached(&sql)?;
+    find.query_row([run.as_str()], read).optional()?.transpose()
+}
+
+pub(super) fn known(db: &Connection, run: &Id) -> Result<RunInfo> {
+    let run = find(db, run)?.ok_or(Error::WrongStep)?;
+    Ok(run.info)
+}
+
+pub(super) fn newest(
+    db: &Connection,
+    job: &Id,
+    before: Option<&Id>,
+    most: u32,
+) -> Result<Vec<RunInfo>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM {TABLES} WHERE job = ?1
+            AND (?2 IS NULL OR runs.key < (SELECT key FROM runs WHERE id = ?2))
+         ORDER BY runs.key DESC LIMIT ?3"
+    );
+    let mut all = db.prepare_cached(&sql)?;
+    let before = before.map(Id::as_str);
+    let all = all.query_map(params![job.as_str(), before, most], read)?;
+    all.map(|run| Ok(run??.info)).collect()
+}
+
+/// Something still happens by itself in a run of this job, or it waits for an
+/// answer of the user.
+pub(super) fn is_busy(db: &Connection, job: &str) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM runs WHERE job = ? AND ended IS NULL)";
+    Ok(db.query_row(sql, [job], |row| row.get(0))?)
+}
+
+/// Runs that nobody can see any more: the job is gone, and the session too.
+pub(super) fn forget_lost(db: &Connection) -> Result<()> {
+    let sql = "DELETE FROM runs WHERE session IS NULL AND job NOT IN (SELECT id FROM jobs)";
+    db.execute(sql, [])?;
+    Ok(())
+}
+
+/// The session is gone for good, and the message of the job was a part of it.
+pub(super) fn forget_text(db: &Connection, session: &Id) -> Result<()> {
+    let sql = "UPDATE runs SET settings = NULL WHERE id = ?";
+    db.execute(sql, [session.as_str()])?;
+    forget_lost(db)
+}
+
+const DELETED: &str = "You deleted its session before it was done.";
+
+/// The state of the run to which this session belongs.
+pub(super) fn state_of(db: &Connection, session: i64) -> Result<Option<RunState>> {
+    let mut find = db.prepare_cached("SELECT state FROM runs WHERE session = ?")?;
+    let found = find.query_row([session], |row| row.get::<_, String>(0));
+    found.optional()?.map(|word| from_word(&word)).transpose()
+}
+
+/// Until the agent is done, the run says the same as its session. A run at its
+/// end has a normal session, and nothing wakes it up again.
+pub(super) fn follow(db: &Connection, session: i64, now: SessionState, at: Moment) -> Result<()> {
+    use RunState::{Interrupted, NeedsYou, Planned, Preparing, Working};
+    let Some(old) = state_of(db, session)? else {
+        return Ok(());
+    };
+    if !matches!(old, Planned | Preparing | Working | NeedsYou | Interrupted) {
+        return Ok(());
+    }
+    let new = match now {
+        SessionState::Preparing => Preparing,
+        // It has not begun, and it waits for a free place.
+        SessionState::Waiting if matches!(old, Planned | Preparing) => old,
+        SessionState::Waiting | SessionState::Working => Working,
+        SessionState::NeedsYou => NeedsYou,
+        // Whoever ends the work says how the run goes on. Without that, it waits
+        // for the user.
+        SessionState::Ready | SessionState::Interrupted | SessionState::Failed => Interrupted,
+    };
+    if new != old {
+        change(db, session, &RunChange::to(new), at)?;
+    }
+    Ok(())
+}
+
+/// Takes the next step. Something was achieved, so the restarts are counted from
+/// the beginning again.
+pub(super) fn change(db: &Connection, session: i64, next: &RunChange, at: Moment) -> Result<()> {
+    let outcome = next.outcome.as_ref().map(to_json).transpose()?;
+    let again = next.again.map(to_word).transpose()?;
+    let ended = next.state.is_over().then_some(at.0);
+    let sql = "UPDATE runs SET state = ?2, reason = ?3, ended = ?4, again = ?5,
+            outcome = coalesce(?6, outcome), commit_id = coalesce(?7, commit_id),
+            pull_request = coalesce(?8, pull_request), failed_checks = failed_checks + ?9,
+            restarts = 0
+        WHERE session = ?1";
+    db.prepare_cached(sql)?.execute(params![
+        session,
+        to_word(next.state)?,
+        next.reason,
+        ended,
+        again,
+        outcome,
+        next.commit,
+        next.pull_request,
+        next.failed_check,
+    ])?;
+    if let Some(text) = &next.message {
+        tell_agent(db, session, text, at)?;
+    }
+    Ok(())
+}
+
+/// Saves a message of our own. The user sees it in the history.
+pub(super) fn tell_agent(db: &Connection, session: i64, text: &str, at: Moment) -> Result<()> {
+    let sql = "INSERT INTO messages (id, session, text, own) VALUES (?, ?, ?, 1)";
+    db.execute(sql, params![Id::random().as_str(), session, text])?;
+    let text = format!("Essorun wrote to the agent:\n{text}");
+    history::append(db, session, &[Item::Notice { text }], at)?;
+    Ok(())
+}
+
+/// The user deletes the session, so the run cannot go on.
+pub(super) fn end_with_session(db: &Connection, session: i64, at: Moment) -> Result<()> {
+    let goes_on = |run: RunState| !run.is_over() || run == RunState::Interrupted;
+    if state_of(db, session)?.is_some_and(goes_on) {
+        let end = RunChange::because(RunState::Failed, DELETED);
+        change(db, session, &end, at)?;
+    }
+    Ok(())
+}
+
+/// The user goes on with an interrupted run in which no message waits. `false`
+/// when this is not such a run.
+pub(super) fn go_on(db: &Connection, session: i64, text: &str, at: Moment) -> Result<bool> {
+    let sql = "SELECT again FROM runs WHERE session = ? AND state = ?";
+    let interrupted = to_word(RunState::Interrupted)?;
+    let found = db.query_row(sql, params![session, interrupted], |row| {
+        row.get::<_, Option<String>>(0)
+    });
+    let Some(again) = found.optional()? else {
+        return Ok(false);
+    };
+    let mut step = match again {
+        // The agent was done already.
+        Some(step) => RunChange::to(from_word(&step)?),
+        None => RunChange::to(RunState::Working),
+    };
+    if step.state == RunState::Working {
+        step.message = Some(text.into());
+    }
+    change(db, session, &step, at)?;
+    Ok(true)
+}
+
+impl DaemonStore {
+    /// A run by its id, which is also that of its session.
+    pub fn run(&self, run: &Id) -> Result<Option<Run>> {
+        find(&self.db, run)
+    }
+
+    /// Where the branch will go. It is saved before the agent can change
+    /// anything.
+    pub fn set_remote(&mut self, session: &Id, address: &str, base: &str) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            let key = known_key(db, session)?;
+            let sql = "UPDATE runs SET remote = ?, base = ? WHERE session = ?";
+            db.execute(sql, params![address, base, key])?;
+            Ok(())
+        })
+    }
+
+    /// The branch is on the remote.
+    pub fn set_pushed(&mut self, session: &Id) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            let key = known_key(db, session)?;
+            db.execute("UPDATE runs SET pushed = 1 WHERE session = ?", [key])?;
+            Ok(())
+        })
+    }
+
+    /// How long the agent has worked so far, in milliseconds.
+    pub fn set_worked(&mut self, session: &Id, worked: u64) -> Result<()> {
+        let worked = i64::try_from(worked).unwrap_or(i64::MAX);
+        self.change(Safety::Soon, |db| {
+            let key = known_key(db, session)?;
+            let sql = "UPDATE runs SET worked = ? WHERE session = ?";
+            db.execute(sql, params![worked, key])?;
+            Ok(())
+        })
+    }
+
+    /// Does the failed last step of a run again. `note` is for the history.
+    pub fn retry_run(&mut self, run: &Id, note: &str, at: Moment) -> Result<Retried> {
+        self.change(Safety::OnDisk, |db| {
+            let Some(found) = find(db, run)? else {
+                return Ok(Retried::NoRun);
+            };
+            let (RunState::Failed, Some(step)) = (found.info.state, found.again) else {
+                return Ok(Retried::Nothing);
+            };
+            let Some(session) = key(db, run)? else {
+                return Ok(Retried::Nothing);
+            };
+            if is_active(state(db, session)?) {
+                return Ok(Retried::Busy);
+            }
+            db.execute("UPDATE sessions SET archived = 0 WHERE key = ?", [session])?;
+            let next = Change::because(SessionState::Working, note);
+            save_state(db, session, &next.with_run(RunChange::to(step)), at)?;
+            Ok(Retried::Yes(known(db, run)?))
+        })
+    }
+}
