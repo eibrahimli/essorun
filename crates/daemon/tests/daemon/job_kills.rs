@@ -18,38 +18,6 @@ use crate::{
 /// every step is taken.
 const CHECK: &str = "test -e corrected || { echo 'write corrected yes'; exit 1; }";
 
-/// In the order in which a run comes to them.
-const POINTS: [&str; 27] = [
-    "run-saved",
-    "preparing",
-    "workspace-made",
-    "prepared",
-    "agent-started",
-    "conversation-opened",
-    "conversation-saved",
-    "before-sending",
-    "sending-saved",
-    "sent",
-    "first-piece",
-    "turn-ended",
-    "done-saved",
-    "checking",
-    "check-ended",
-    "check-saved",
-    // After the check failed.
-    "sending-saved:2",
-    "sent:2",
-    "checking:2",
-    "committing",
-    "committed",
-    "commit-saved",
-    "pushing",
-    "pushed",
-    "push-saved",
-    "pull-request-made",
-    "run-over",
-];
-
 fn one_run(number: usize) -> JobSettings {
     let mut job = job(&format!("write new x\nsay run {number}"));
     job.name = format!("job {number}");
@@ -94,9 +62,8 @@ fn is_over(jobs: &Jobs, job: &JobSettings) -> Option<RunState> {
 }
 
 /// One kill, exactly there. The run comes to its end by itself.
-#[test]
-fn killed_at_every_step_of_a_run() {
-    for (number, point) in POINTS.iter().enumerate() {
+fn killed_at(points: &[&str]) {
+    for (number, point) in points.iter().enumerate() {
         eprintln!("killed at {point}");
         let mut jobs = Jobs::new(Some(CHECK), json!({}));
         let job = one_run(number);
@@ -112,7 +79,64 @@ fn killed_at_every_step_of_a_run() {
         let unclear = matches!(*point, "sending-saved" | "sent") && end == RunState::Interrupted;
         assert!(unclear || end == RunState::Finished, "{point}: {end:?}");
         look(&jobs, &[job]);
+        assert_eq!(
+            jobs.read("refused.log"),
+            "",
+            "{point}: it did not look first"
+        );
     }
+}
+
+#[test]
+fn killed_before_the_agent_gets_its_task() {
+    killed_at(&[
+        "run-saved",
+        "preparing",
+        "workspace-made",
+        "prepared",
+        "agent-started",
+        "conversation-opened",
+        "conversation-saved",
+        "before-sending",
+    ]);
+}
+
+#[test]
+fn killed_while_the_agent_works() {
+    killed_at(&[
+        "sending-saved",
+        "sent",
+        "first-piece",
+        "turn-ended",
+        "done-saved",
+        // After the check failed.
+        "sending-saved:2",
+        "sent:2",
+    ]);
+}
+
+#[test]
+fn killed_while_it_is_checked_or_committed() {
+    killed_at(&[
+        "checking",
+        "check-ended",
+        "check-saved",
+        "checking:2",
+        "committing",
+        "committed",
+        "commit-saved",
+    ]);
+}
+
+#[test]
+fn killed_while_the_pull_request_is_made() {
+    killed_at(&[
+        "pushing",
+        "pushed",
+        "push-saved",
+        "pull-request-made",
+        "run-over",
+    ]);
 }
 
 /// Several runs at the same time, and the daemon dies again and again at any

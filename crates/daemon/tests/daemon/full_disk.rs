@@ -7,9 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use essorun_core::api::{Reply, Request, SessionState};
+use essorun_core::api::{Reply, Request, RunState, SessionState};
+use serde_json::json;
 
-use crate::machine::{Machine, eventually};
+use crate::{
+    jobs::{Jobs, job},
+    machine::{Machine, eventually},
+};
 
 /// Runs the tests below once more, in a small `/tmp` of their own.
 #[test]
@@ -44,7 +48,7 @@ fn a_full_disk() {
         return;
     }
     assert!(output.status.success(), "{text}");
-    assert!(text.contains("3 passed"), "{text}");
+    assert!(text.contains("4 passed"), "{text}");
 }
 
 /// False when this is the normal disk. Then nothing is filled.
@@ -155,6 +159,36 @@ fn work_is_saved_when_the_disk_has_space_again() {
     eprintln!("{state:?} with a full disk\n{story}");
     assert!(story.contains("the end of the work"));
     assert_eq!(machine.messages().len(), 1);
+}
+
+/// The end of the work cannot be saved at first. Then nothing is committed, and
+/// after that everything once.
+#[test]
+#[ignore = "the first test starts this with a small disk"]
+fn a_run_goes_on_when_the_disk_has_space_again() {
+    if !is_small() {
+        return;
+    }
+    // This small disk is always "almost full", so a run would never start.
+    let jobs = Jobs::on(
+        Machine::with_real_workspaces(false),
+        None,
+        json!({ "disk": 0 }),
+    );
+    let job = job("say begin\nwrite new x\nwait 1500\nsay the end");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Working);
+    let session = run.session.unwrap();
+    jobs.machine.wait_for_word(&session, "text: begin");
+    let filled = fill(&jobs.machine);
+    std::thread::sleep(Duration::from_secs(4));
+    let run = jobs.last_run(&job).unwrap();
+    assert_eq!((run.state, run.commit), (RunState::Working, None));
+    std::fs::remove_file(filled).unwrap();
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(jobs.files(&run), ["new"]);
+    assert_eq!(jobs.machine.messages().len(), 1);
 }
 
 /// The agent is ended in any case. The session itself cannot be deleted now, and

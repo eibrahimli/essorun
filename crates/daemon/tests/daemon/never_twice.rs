@@ -339,7 +339,7 @@ fn what_waits_behind_an_interrupted_message_is_named_and_not_sent() {
         machine.wait_for(&id, SessionState::Interrupted);
         let told = machine.story(&id).pop().unwrap();
         for part in [
-            "your message \"say one\"",
+            "the message \"say one\"",
             "\"say pay the bill\" was not sent and still waits",
             "goes to the agent before your next one",
         ] {

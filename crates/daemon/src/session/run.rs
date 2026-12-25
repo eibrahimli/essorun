@@ -17,6 +17,7 @@
 //!   line `Essorun-Run: <id>`. Commit only when it is not there.
 //! - **pushing**: Git never sends the same commit twice. Then look whether there
 //!   is a pull request for this branch, and make one only when there is none.
+//!   GitHub itself refuses a second one for the same branch.
 //!
 //! "Try again" of the user goes the same way.
 //!
@@ -35,7 +36,7 @@ use essorun_workspace::{
 };
 
 use super::{
-    Break, Session,
+    Break, Session, broken,
     open::{Needs, open_project},
     owed::Owed,
     prepare::workspace_of,
@@ -179,7 +180,8 @@ impl Session {
         self.wait_for_place().await?;
         let details = self.details().await?;
         let project = self.hub.project(&details.info.project).await;
-        let Some(command) = project.ok().flatten().and_then(|project| project.check) else {
+        let project = project.map_err(|error| broken(&error))?;
+        let Some(command) = project.and_then(|project| project.check) else {
             let next = Self::commit_and_end(
                 RunState::FinishedNotChecked,
                 None,
@@ -230,7 +232,7 @@ impl Session {
             // The agent can do nothing about this.
             Err(reason) => {
                 log::session(&self.id, "the check could not run");
-                let reason = format!("The check could not run: {reason}.");
+                let reason = format!("The check could not run: {}.", reason.trim_end_matches('.'));
                 let text = format!("{reason} The work is committed now.");
                 let next = Self::commit_and_end(RunState::Failed, Some(reason), text);
                 return self.step(next).await;
@@ -390,7 +392,15 @@ impl Session {
                 if let Some(known) = request.find().await? {
                     return Ok(known);
                 }
-                request.create(&title, &text).await
+                match request.create(&title, &text).await {
+                    // Perhaps it was made all the same: the answer got lost, or
+                    // the `gh` of a killed daemon was faster.
+                    Err(error) => match request.find().await {
+                        Ok(Some(known)) => Ok(known),
+                        _ => Err(error),
+                    },
+                    made => made,
+                }
             };
             let made: Result<String, Error> = hub.watched(&id, make).await;
             made.map_err(|error| error.to_string())

@@ -23,8 +23,9 @@ const DAY: i64 = 24 * 60;
 const ADDRESS: &str = "https://github.com/ada/my-app.git";
 const PULL: &str = "https://github.com/ada/my-app/pull/1";
 
-/// It remembers every pull request in `pulls.log`. With a file `gh-says` it only
-/// writes that text and fails.
+/// It remembers every pull request in `pulls.log`, and refuses a second one for
+/// the same branch, as GitHub does. With a file `gh-says` it only writes that
+/// text and fails.
 const GH: &str = r#"#!/bin/sh
 cd "$(dirname "$0")/.."
 echo "$@" >> gh.log
@@ -32,7 +33,11 @@ echo "$@" >> gh.log
 for arg; do case "$arg" in --head=*) head=${arg#--head=};; esac; done
 case "$2" in
   list) grep -qxF "$head" pulls.log 2>/dev/null && echo "https://github.com/ada/my-app/pull/1" ;;
-  create) echo "$head" >> pulls.log; cat > pull-text; echo "Creating pull request"; echo
+  create) cat > pull-text
+    if grep -qxF "$head" pulls.log 2>/dev/null; then
+      echo "$head" >> refused.log; echo "a pull request already exists" >&2; exit 1
+    fi
+    echo "$head" >> pulls.log; echo "Creating pull request"; echo
     [ -e gh-forgets ] || echo "https://github.com/ada/my-app/pull/1" ;;
 esac
 exit 0
@@ -529,17 +534,12 @@ fn there_is_only_one_pull_request_after_a_failure() {
 
     // This time it makes one, but the answer gets lost.
     std::fs::remove_file(says).unwrap();
-    let forgets = jobs.write("gh-forgets", "");
-    let tried = |state| {
-        assert!(matches!(jobs.retry(&run), Reply::Run(_)));
-        jobs.wait_for(&job, state)
-    };
-    let run = tried(RunState::Failed);
-    assert!(reason(&run).contains("did not say where"), "{run:?}");
-    std::fs::remove_file(forgets).unwrap();
-    let run = tried(RunState::FinishedNotChecked);
+    jobs.write("gh-forgets", "");
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
     assert_eq!(run.pull_request.as_deref(), Some(PULL));
     assert_eq!(jobs.read("pulls.log").lines().count(), 1);
+    assert_eq!(jobs.read("refused.log"), "");
 }
 
 /// The user can stop a run, talk to the agent, and then it goes on by itself.
