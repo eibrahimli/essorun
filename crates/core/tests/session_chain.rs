@@ -26,9 +26,13 @@ fn f07_two_successors_of_the_same_key_are_reported() {
     };
     let first = make(0, None);
     let a = make(5, Some(first.key));
-    let b = make(5, Some(first.key));
+    let b = make(7, Some(first.key));
     let fork = Some(first.key);
     let envelopes = [a, first, b];
+    assert_eq!(
+        SessionEnvelope::key_at(&envelopes, &session, &machine, &[signing.signer()], 4),
+        Ok(&envelopes[1])
+    );
     assert_eq!(
         SessionEnvelope::key_at(&envelopes, &session, &machine, &[signing.signer()], 5),
         Err(Refused::TwoKeys(fork))

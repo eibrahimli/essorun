@@ -4,7 +4,7 @@
 //! after startup, and again after a main key change. Save the envelope before
 //! sending entries for its key. Keep all envelopes, including after a fork.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::{
     CannotLock, Refused,
@@ -17,7 +17,7 @@ use crate::{
 };
 
 const ENVELOPE: Label = Label::new("essorun/envelope/1");
-/// Session, machine, and the names of both keys.
+/// Session, machine, three key names, entry number and parent mark.
 const PLACE: usize = 2 * ID + 3 * KeyName::LENGTH + 9;
 /// Version, one-time key, tag, label with its length, place and session key.
 const LOCKED: usize = 1 + 32 + 16 + 19 + PLACE + 32;
@@ -110,11 +110,9 @@ impl SessionEnvelope {
         if self.session != *session || self.before.is_some() {
             return Err(Refused::OtherPlace);
         }
-        self.open(
-            list.main_key().map_err(|_| Refused::OtherKind)?,
-            machine,
-            &signer,
-        )
+        list.main_key().map_err(|_| Refused::OtherKind)?;
+        let main = list.main_for(self.main).ok_or(Refused::OtherKey)?;
+        self.open(main, machine, &signer)
     }
 
     pub(crate) fn history_key(
@@ -157,8 +155,8 @@ impl SessionEnvelope {
             .ok_or(Refused::OtherKey)
     }
 
-    /// Select only after verifying the whole supplied chain. A missing or
-    /// conflicting link is an error even if an earlier key could open the entry.
+    /// Select a key from the signed envelopes, with `signers` oldest first.
+    /// A fork affects entries from the first disputed entry onward.
     pub fn key_at<'a>(
         envelopes: &'a [Self],
         session: &Id,
@@ -166,38 +164,63 @@ impl SessionEnvelope {
         signers: &[Signer],
         number: u64,
     ) -> Result<&'a Self, Refused> {
-        let mut next = HashMap::new();
-        let mut names = HashSet::new();
+        let mut next: HashMap<_, (u64, Option<_>)> = HashMap::new();
+        let mut names = HashMap::new();
         for envelope in envelopes {
             if envelope.session != *session || envelope.machine != *machine {
                 return Err(Refused::OtherPlace);
             }
-            if !signers.iter().any(|signer| envelope.check(signer).is_ok()) {
-                return Err(Refused::BadSignature);
-            }
-            if let Some(other) = next.insert(envelope.before, envelope) {
-                if other != envelope {
-                    return Err(Refused::TwoKeys(envelope.before));
+            if let Some(other) = names.insert(envelope.key, envelope) {
+                if other == envelope {
+                    continue;
                 }
-            } else if !names.insert(envelope.key) {
                 return Err(Refused::TwoKeys(envelope.before));
             }
+            let signer = signers
+                .iter()
+                .rposition(|signer| envelope.check(signer).is_ok())
+                .ok_or(Refused::BadSignature)?;
+            next.entry(envelope.before)
+                .and_modify(|(first, one)| {
+                    *first = (*first).min(envelope.first_entry);
+                    *one = None;
+                })
+                .or_insert((envelope.first_entry, Some((envelope, signer))));
         }
-        let mut current = next.remove(&None).ok_or(Refused::KeyMissing)?;
-        if current.first_entry != 0 {
-            return Err(Refused::KeyMissing);
-        }
-        let mut found = current;
-        while let Some(successor) = next.remove(&Some(current.key)) {
-            if successor.first_entry < current.first_entry {
+        let (mut parent, mut previous, mut found) = (None, 0, None);
+        let mut previous_signer = 0;
+        while let Some((first, one)) = next.remove(&parent) {
+            if parent.is_none() && first != 0 {
+                return Err(Refused::KeyMissing);
+            }
+            if first < previous {
                 return Err(Refused::OtherPlace);
             }
-            current = successor;
-            if current.first_entry <= number {
-                found = current;
+            let Some((envelope, signer)) = one else {
+                return if number >= first {
+                    Err(Refused::TwoKeys(parent))
+                } else {
+                    found.ok_or(Refused::KeyMissing)
+                };
+            };
+            if signer < previous_signer {
+                return if number >= first {
+                    Err(Refused::OldMachineSigner)
+                } else {
+                    found.ok_or(Refused::KeyMissing)
+                };
             }
+            if first <= number {
+                found = Some(envelope);
+            }
+            parent = Some(envelope.key);
+            previous = first;
+            previous_signer = signer;
         }
-        next.is_empty().then_some(found).ok_or(Refused::KeyMissing)
+        if !next.is_empty() {
+            return Err(Refused::KeyMissing);
+        }
+        found.ok_or(Refused::KeyMissing)
     }
 
     fn check(&self, signer: &Signer) -> Result<(), Refused> {

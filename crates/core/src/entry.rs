@@ -7,7 +7,7 @@
 //! | --- | --- |
 //! | 1 | version, now 1 |
 //! | 16 | session |
-//! | 16 | name of the session key, see [`KeyName`] |
+//! | 24 | name of the session key, see [`KeyName`] |
 //! | 8 | number |
 //! | 1 | kind: 1 is an entry, 2 is the state of the session |
 //! | 64 | signature of the daemon |
@@ -15,7 +15,7 @@
 //! | as long as the text | the text, locked with XChaCha20-Poly1305 |
 //! | 16 | proof that nothing was changed |
 //!
-//! The place is session, name of the key, number and kind (41 bytes). Signed, after the
+//! The place is session, name of the key, number and kind (49 bytes). Signed, after the
 //! label `essorun/entry/1`: the place and everything after the signature. The
 //! lock uses the same label, with its length in front, and the place as its
 //! associated data.
@@ -24,8 +24,7 @@
 //!
 //! **Who can write.** All devices of the user know the session key, also one
 //! that was removed later. So the lock alone does not say who wrote something.
-//! The signature does: only the daemon of that machine can add or replace an
-//! entry, not even the server together with a removed device.
+//! The signature binds the entry to the daemon's signing key.
 //!
 //! Use the signed envelope chain to select a key for an entry. Save the
 //! latest state number and report missing or conflicting data. The server can
@@ -43,7 +42,7 @@ use crate::{
 };
 
 const ENTRY: Label = Label::new("essorun/entry/1");
-const ENTRY_NAME: Label = Label::new("essorun/entry-name/1");
+const ENTRY_TEXT: Label = Label::new("essorun/entry-text/1");
 /// Session, name of the key, number and kind.
 const PLACE: usize = ID + KeyName::LENGTH + 8 + 1;
 
@@ -128,7 +127,7 @@ impl SealedEntry {
         let envelope = SessionEnvelope::key_at(envelopes, session, machine, &signers, number)?;
         let (key, signer) = envelope.history_key(list, machine)?;
         let plain = self.open_entry(&key, &signer, session, number)?;
-        let name = hash(ENTRY_NAME, &self.signature.to_bytes());
+        let name = hash(ENTRY_TEXT, &plain);
         if seen.is_some_and(|earlier| earlier != name) {
             return Err(Refused::EntryConflict(number));
         }

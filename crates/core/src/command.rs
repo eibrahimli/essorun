@@ -32,7 +32,10 @@
 //! `essorun/answer/1`. Its content is the id of the command (16) and the reply
 //! as JSON.
 
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    fmt,
+};
 
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -199,21 +202,30 @@ impl LockedCommand {
         now: Moment,
         seen: &mut impl SeenCommands,
     ) -> Result<Command, Refused> {
+        if self.machine != *machine {
+            return Err(Refused::OtherMachine);
+        }
         let (known_devices, list) = known;
         let (from, content) = letter::open(COMMAND, key, known_devices, &self.letter)?;
         let mut reader = Reader::new(&content);
         let (id, to) = (reader.id()?, reader.id()?);
         let sent = Moment(i64::from_be_bytes(reader.array()?));
-        let name = MembersName::read(&mut reader)?;
-        if to != *machine || self.machine != *machine {
-            return Err(Refused::OtherMachine);
-        }
         let sender = || {
             Box::new(Sender {
                 command: id.clone(),
                 device: from,
             })
         };
+        // A refusal is final for this command id.
+        let until = Moment(sent.0.saturating_add(REMEMBERED));
+        match seen.remember(&id, until) {
+            Ok(true) => {}
+            Ok(false) => return Err(Refused::Repeated(sender())),
+            Err(NotSaved) => return Err(Refused::NotSaved(sender())),
+        }
+        if to != *machine {
+            return Err(Refused::OtherMachine);
+        }
         let age = now.0.saturating_sub(sent.0);
         if age > OLDEST {
             return Err(Refused::TooOld(sender()));
@@ -221,24 +233,20 @@ impl LockedCommand {
         if age < -MOST_AHEAD {
             return Err(Refused::FromTheFuture(sender()));
         }
+        let name = MembersName::read(&mut reader)?;
         if let Some(list) = list.filter(|list| !list.knows(name)) {
             let head = list.members().map_err(|_| Refused::OtherMembers)?;
             return Err(Refused::OtherList(sender(), head.name()));
         }
         let request =
             serde_json::from_slice(reader.rest()).map_err(|_| Refused::UnknownRequest(sender()))?;
-        let until = Moment(sent.0.saturating_add(REMEMBERED));
-        match seen.remember(&id, until) {
-            Ok(true) => Ok(Command {
-                id,
-                from,
-                to,
-                sent,
-                request,
-            }),
-            Ok(false) => Err(Refused::Repeated(sender())),
-            Err(NotSaved) => Err(Refused::NotSaved(sender())),
-        }
+        Ok(Command {
+            id,
+            from,
+            to,
+            sent,
+            request,
+        })
     }
 }
 
@@ -250,9 +258,8 @@ impl LockedCommand {
 /// it also saves the latest `until` that it ever forgot, and answers `false` for
 /// everything that is not later than that. [`SeenInMemory`] shows how.
 pub trait SeenCommands {
-    /// `true` when this command is new. It must be saved before the command does
-    /// anything, best together with the first thing that it does. So it is still
-    /// known after a restart.
+    /// Save a new id and return `true`. Keep the old expiry for a repeated id.
+    /// Save the id even if the command will be refused. Keep it across restarts.
     fn remember(&mut self, command: &Id, until: Moment) -> Result<bool, NotSaved>;
 }
 
@@ -285,8 +292,14 @@ impl SeenInMemory {
 
 impl SeenCommands for SeenInMemory {
     fn remember(&mut self, command: &Id, until: Moment) -> Result<bool, NotSaved> {
-        let is_later = self.forgotten.is_none_or(|forgotten| until > forgotten);
-        Ok(is_later && self.until.insert(command.clone(), until).is_none())
+        if self.forgotten.is_some_and(|forgotten| until <= forgotten) {
+            return Ok(false);
+        }
+        let Entry::Vacant(slot) = self.until.entry(command.clone()) else {
+            return Ok(false);
+        };
+        slot.insert(until);
+        Ok(true)
     }
 }
 
@@ -529,6 +542,7 @@ mod tests {
         assert_eq!(refused.sender(), Some(&*sender));
         assert!(refused.to_string().contains("automatic time"));
         t.now = Moment(start - 10 * MINUTE - 1);
+        t.seen = SeenInMemory::default();
         let refused = t.open(&locked).unwrap_err();
         assert_eq!(refused, Refused::FromTheFuture(sender));
         assert!(refused.to_string().contains("automatic time"));
@@ -537,6 +551,23 @@ mod tests {
             t.seen = SeenInMemory::default();
             assert!(t.open(&locked).is_ok());
         }
+    }
+
+    #[test]
+    fn a_refused_command_stays_refused_after_the_clock_catches_up() {
+        let mut t = Try::new();
+        let mut command = t.command();
+        command.sent = Moment(t.now.0 + 10 * MINUTE + 1);
+        let locked = t.lock(&command);
+        let sender = t.sender(&command);
+        assert_eq!(t.open(&locked), Err(Refused::FromTheFuture(sender.clone())));
+
+        t.now = command.sent;
+        assert_eq!(t.open(&locked), Err(Refused::Repeated(sender)));
+
+        command.id = Id::random();
+        let locked = t.lock(&command);
+        assert_eq!(t.open(&locked), Ok(command));
     }
 
     #[test]
@@ -660,7 +691,7 @@ mod tests {
         };
         let refused = Refused::UnknownRequest(Box::new(sender));
         assert_eq!(t.open(&locked), Err(refused));
-        assert!(t.seen.until.is_empty());
+        assert!(matches!(t.open(&locked), Err(Refused::Repeated(_))));
     }
 
     #[test]

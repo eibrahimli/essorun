@@ -25,20 +25,22 @@ pub enum Refused {
     BadSignature,
     #[error("this is meant for another machine")]
     OtherMachine,
+    #[error("this session went back to a former machine key")]
+    OldMachineSigner,
     /// Often a wrong clock. The user must see this, so answer the sender.
     #[error(
         "this command is more than 10 minutes old, so it does not run. If you have just sent it, \
          a clock is wrong: turn on the automatic time on this machine and on your device, and \
-         send it again"
+         send a new command"
     )]
     TooOld(Box<Sender>),
     #[error(
         "this command comes from the future, so it does not run. A clock is wrong: turn on the \
-         automatic time on this machine and on your device, and send it again"
+         automatic time on this machine and on your device, and send a new command"
     )]
     FromTheFuture(Box<Sender>),
-    /// Both sides ask the server for the newest list, and then the device sends
-    /// the command again. When it stays like this, see [`Agreement::Different`].
+    /// Both sides ask the server for the newest list. The device can then send
+    /// a new command. When it stays like this, see [`Agreement::Different`].
     ///
     /// [`Agreement::Different`]: crate::devices::Agreement::Different
     #[error(

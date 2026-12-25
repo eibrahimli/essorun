@@ -550,15 +550,15 @@ impl ServerState {
     /// Call only after the user authorizes starting or resetting the server.
     pub fn start(bytes: &[u8]) -> Result<Self, Refused> {
         let change = Change::read(bytes)?;
+        if change.backup.is_none() {
+            return Err(Refused::BadChange);
+        }
         let mut state = Self {
             head: change.members.clone(),
             recovery: None,
             current_copy: Vec::new(),
             let_in: None,
         };
-        if state.head.number == 1 && change.backup.is_none() {
-            return Err(Refused::BadChange);
-        }
         state.install(change)?;
         Ok(state)
     }

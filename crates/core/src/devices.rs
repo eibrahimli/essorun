@@ -192,13 +192,13 @@ impl DeviceList {
             .map(|known| known.device.signer)
     }
 
+    /// The signers of this machine, oldest first.
     pub fn history_signers<'a>(&'a self, machine: &'a Id) -> impl Iterator<Item = Signer> + 'a {
-        self.present_signer(machine).into_iter().chain(
-            self.former()
-                .iter()
-                .filter(|known| known.id == *machine)
-                .map(|known| known.signer),
-        )
+        self.former()
+            .iter()
+            .filter(|known| known.id == *machine)
+            .map(|known| known.signer)
+            .chain(self.present_signer(machine))
     }
 
     pub fn members(&self) -> Result<&Members, CannotLock> {
@@ -534,11 +534,15 @@ impl DeviceList {
         let mut head = self.head.clone().ok_or(Refused::OtherMembers)?;
         let from = head.name();
         let mut history = self.history.clone();
-        for link in view.links.iter().copied().chain(view.head) {
+        let mut links = view.links.iter().copied().chain(view.head).peekable();
+        while let Some(link) = links.next() {
             if link == head.to_bytes() {
                 continue;
             }
             let next = Members::read(link)?;
+            if links.peek().is_none() && self.history.contains(&next.name()) {
+                return Err(Refused::Older);
+            }
             next.follows(&head)?;
             push_history(&mut history, head.name());
             head = next;

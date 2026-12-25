@@ -129,6 +129,16 @@ fn f01_a_list_only_advances_along_its_own_signed_chain() {
 }
 
 #[test]
+fn a_server_restored_to_a_known_head_is_older() {
+    let mut f = Family::new();
+    let backup = f.server.clone();
+    let (removed, chosen) = f.remove_phone();
+    f.server.apply(&chosen.to_bytes()).unwrap();
+    assert_eq!(removed.check_members(backup.view(&[])), Err(Refused::Older));
+    assert!(removed.check_members(f.server.view(&[])).is_ok());
+}
+
+#[test]
 fn f02_words_access_does_not_change_or_block_the_head() {
     let mut f = Family::new();
     let (_, removal) = f.remove_phone();
@@ -343,6 +353,68 @@ fn f13_a_removed_machine_has_only_a_history_signer() {
 }
 
 #[test]
+fn a_new_session_written_before_a_main_key_change_still_opens() {
+    let f = Family::new();
+    let session = Id::random();
+    let key = SessionKey::random(&f.list.main());
+    let envelope =
+        SessionEnvelope::lock(&key, &session, &f.machine_id, &f.machine.signing).unwrap();
+    let (removed, _) = f.remove_phone();
+    assert_eq!(
+        envelope.open_new(&removed, &f.machine_id, &session),
+        Ok(key)
+    );
+}
+
+#[test]
+fn a_session_cannot_return_to_a_former_machine_signer() {
+    let mut f = Family::new();
+    let mut retired = f
+        .list
+        .without(&f.machine.id().signer, &f.checked())
+        .unwrap();
+    let removal = Change::new(&mut retired, &f.checked(), &f.owner.signing, None).unwrap();
+    f.server.apply(&removal.to_bytes()).unwrap();
+    let (keys, mut known) = person("Replacement");
+    known.id = f.machine_id.clone();
+    let checked = retired.check_members(f.server.view(&[])).unwrap();
+    let mut replaced = retired.replace_machine(known, &checked).unwrap();
+    Change::new(&mut replaced, &checked, &f.owner.signing, None).unwrap();
+
+    let session = Id::random();
+    let main = replaced.main();
+    let make = |signing, number, before| {
+        let key = SessionKey::random(&main);
+        let envelope =
+            SessionEnvelope::lock_after(&key, &session, &f.machine_id, signing, number, before)
+                .unwrap();
+        let place = Context {
+            session: session.clone(),
+            number,
+            kind: Content::Entry,
+        };
+        let entry = SealedEntry::lock(&place, b"hello", &key, &main, signing).unwrap();
+        (envelope, entry)
+    };
+    let open = |entry: &SealedEntry, envelopes: &[SessionEnvelope]| {
+        entry.open_history(
+            &replaced,
+            envelopes,
+            &f.machine_id,
+            &session,
+            entry.number,
+            &mut None,
+        )
+    };
+    let (first, _) = make(&f.machine.signing, 0, None);
+    let (next, good) = make(&keys.signing, 1, Some(first.key));
+    let (old, refused) = make(&f.machine.signing, 2, Some(next.key));
+    let envelopes = [first, next, old];
+    assert_eq!(open(&good, &envelopes), Ok(b"hello".to_vec()));
+    assert_eq!(open(&refused, &envelopes), Err(Refused::OldMachineSigner));
+}
+
+#[test]
 fn f14_machine_names_exclude_invisible_letters_and_formatting() {
     for letter in [
         '\u{115f}',
@@ -381,7 +453,7 @@ fn f16_a_daemon_requires_a_trusted_head_after_restore() {
     let machine = f.paired_machine();
     let (new, change) = f.remove_phone();
     let now = Moment(1_800_000_000_000);
-    let command = Command {
+    let mut command = Command {
         id: Id::random(),
         from: f.owner.id().signer,
         to: f.machine_id.clone(),
@@ -426,6 +498,12 @@ fn f16_a_daemon_requires_a_trusted_head_after_restore() {
         stale.open(&f.machine, &f.machine_id, &machine, now, &mut seen),
         Err(Refused::UnknownDevice)
     );
+    assert!(matches!(
+        locked.open(&f.machine, &f.machine_id, &machine, now, &mut seen),
+        Err(Refused::Repeated(_))
+    ));
+    command.id = Id::random();
+    let locked = command.lock(&f.owner.signing, &new).unwrap();
     assert_eq!(
         locked.open(&f.machine, &f.machine_id, &machine, now, &mut seen),
         Ok(command)
@@ -758,6 +836,16 @@ fn h12_locally_authorized_server_start_can_use_a_later_checkpoint() {
     let mut later = next.with_new_main(&checked).unwrap();
     let change = Change::new(&mut later, &checked, &f.owner.signing, None).unwrap();
     assert!(server.apply(&change.to_bytes()).is_ok());
+}
+
+#[test]
+fn a_server_requires_recovery_data_even_for_a_later_checkpoint() {
+    let f = Family::new();
+    let (_, checkpoint) = f.remove_phone();
+    assert_eq!(
+        ServerState::start(&checkpoint.to_bytes()),
+        Err(Refused::BadChange)
+    );
 }
 
 #[test]
@@ -1115,6 +1203,26 @@ fn f07_a_new_key_interval_cannot_silently_replace_an_entry_already_seen() {
         Ok(b"First text".to_vec())
     );
     let original = seen;
+    let resent = SealedEntry::lock(
+        &place,
+        b"First text",
+        &new_key,
+        &machine.main(),
+        &f.machine.signing,
+    )
+    .unwrap();
+    assert_eq!(
+        resent.open_history(
+            &f.list,
+            &[first.clone(), next.clone()],
+            &f.machine_id,
+            &session,
+            5,
+            &mut seen
+        ),
+        Ok(b"First text".to_vec())
+    );
+    assert_eq!(seen, original);
     assert_eq!(
         new.open_history(
             &f.list,

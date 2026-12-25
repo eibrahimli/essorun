@@ -21,8 +21,7 @@
 //! the place of the locked text. Because each direction has its own key, a
 //! message that is sent back to its sender does not open.
 //!
-//! Both are version (1), random number (24), locked text and tag (16). Texts
-//! have their length (1) in front.
+//! Both are version (1), random number (24), locked text and tag (16).
 //!
 //! | Offer, bytes | Field |
 //! | --- | --- |
