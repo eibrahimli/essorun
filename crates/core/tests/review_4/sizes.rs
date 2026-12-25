@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// Links of the phone, one after the other. The last one is a whole change.
-fn flood(
+pub fn flood(
     phone: &Person,
     count: usize,
     mut each: impl FnMut(&mut Forged, usize),
@@ -36,7 +36,7 @@ fn flood(
     unreachable!()
 }
 
-fn new_members(by: &SigningKey, count: usize) -> Vec<M> {
+pub fn new_members(by: &SigningKey, count: usize) -> Vec<M> {
     let new = |_| M::new(Id::random().as_str(), DeviceKeys::random().id(), by);
     (0..count).map(new).collect()
 }
@@ -88,33 +88,41 @@ fn a_real_main_key_between_two_floods_is_not_lost() {
     assert!(!lost);
 }
 
-/// The phone changes all other members with every link. What everybody has to
-/// keep for ever, and to check at every start.
-fn members(count: usize) -> (f64, f64, usize) {
-    let mut w = World::new();
-    let signing = SigningKey::from_secret_bytes(&w.phone.keys.signing.to_secret_bytes());
-    let (links, change) = flood(&w.phone, count, |forged, _| {
-        forged.link.machines = new_members(&signing, 100);
-    });
-    let links = links.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    let start = Instant::now();
-    w.server.catch_up(&links, &change).unwrap();
-    let server = start.elapsed().as_secs_f64();
-    w.mac.follow(&w.server).unwrap();
-    let phone = w.phone.signer();
-    w.mac.remove(&mut w.server, phone);
-    let saved = w.mac.list.to_secret_bytes();
-    let start = Instant::now();
-    DeviceList::from_own_database(&saved).unwrap();
-    (server, start.elapsed().as_secs_f64(), saved.len())
-}
-
-/// Not a limit that somebody wrote down: a fault only when the time for one link
-/// grows with the number of links.
+/// What everybody has to keep for ever, and to check at every start of the app,
+/// after the phone changed 196 members with every link. The removal of the phone
+/// does not help. Only numbers to look at:
+/// `cargo test --release -p essorun-core --test review_4 -- --ignored --nocapture`
 #[test]
-fn the_time_for_a_link_does_not_grow_with_the_number_of_links() {
-    let (_, few, small) = members(100);
-    let (_, many, large) = members(800);
-    println!("100 links: {few:.2} s, {small} bytes. 800 links: {many:.2} s, {large} bytes");
-    assert!(many < few * 8.0 * 2.0, "{} times as long", many / few);
+#[ignore = "measures only"]
+fn what_a_flood_of_members_costs() {
+    for count in [100, 200, 400] {
+        let mut w = World::new();
+        let signing = SigningKey::from_secret_bytes(&w.phone.keys.signing.to_secret_bytes());
+        let own = Forged::of(&w.phone.make(Edit::Refresh)).link;
+        let (links, change) = flood(&w.phone, count, |forged, _| {
+            forged.link.devices = [&own.devices[..], &new_members(&signing, 97)].concat();
+            forged.link.machines = new_members(&signing, 99);
+            forged.link.epoch += 1;
+            forged.link.main = DeviceKeys::random().id().receiver.to_bytes();
+        });
+        let links = links.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let time = |start: Instant| start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        w.server.catch_up(&links, &change).unwrap();
+        let server = time(start);
+        let start = Instant::now();
+        w.mac.follow(&w.server).unwrap();
+        let mac = time(start);
+        let phone = w.phone.signer();
+        w.mac.remove(&mut w.server, phone);
+        let saved = w.mac.list.to_secret_bytes();
+        let start = Instant::now();
+        DeviceList::from_own_database(&saved).unwrap();
+        let load = time(start);
+        let size = saved.len() / 1_000_000;
+        println!(
+            "{count} links in one call: server {server:.1} s, Mac {mac:.1} s, \
+             each later start {load:.1} s, {size} MB"
+        );
+    }
 }

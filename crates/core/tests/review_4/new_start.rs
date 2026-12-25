@@ -11,6 +11,7 @@ use essorun_core::{
 
 use crate::{
     forge::{Forged, M},
+    sizes::{flood, new_members},
     tools::{Session, pair_again, phone_puts_a_machine_there},
     world::{Person, World, somebody, start},
 };
@@ -96,51 +97,34 @@ fn a_new_start_after_a_flood_of_members_opens_the_old_sessions() {
     let mut w = World::new();
     let session = Session::new(&w.vps, &["one", "two"]);
     let signing = SigningKey::from_secret_bytes(&w.phone.keys.signing.to_secret_bytes());
-    let signing = &signing;
-    let vps = w.vps.id().as_str().as_bytes().to_vec();
     let own = Forged::of(&w.phone.make(Edit::Refresh)).link;
-    let mut links = 0;
-    for round in 0..13u8 {
-        let mut forged = Forged::of(&w.phone.make(Edit::Refresh));
-        let many = |count| {
-            let new = |_| {
-                let id = essorun_core::id::Id::random();
-                M::new(id.as_str(), DeviceKeys::random().id(), signing)
-            };
-            (0..count).map(new).collect::<Vec<_>>()
-        };
-        forged.link.devices = [&own.devices[..], &many(97)].concat();
-        forged.link.machines = many(99);
+    let (links, change) = flood(&w.phone, 13, |forged, round| {
+        forged.link.devices = [&own.devices[..], &new_members(&signing, 97)].concat();
+        forged.link.machines = new_members(&signing, 99);
         if round < 6 {
-            let vps = own.machines.iter().filter(|m| m.id[..] == vps[..]);
-            forged.link.machines.extend(vps.cloned());
+            forged.link.machines.extend(own.machines.clone());
         }
-        let secret = [round + 1; 32];
-        forged.set_main(forged.link.epoch + 1, &secret);
-        w.server.apply(&forged.sign(signing, None)).unwrap();
-        w.phone.follow(&w.server).unwrap();
-        // The Mac is there all the time.
-        w.mac.follow(&w.server).unwrap();
-        links += 1;
-    }
+        // Devices leave, so there is a new main key each time.
+        forged.link.epoch += 1;
+        forged.link.main = DeviceKeys::random().id().receiver.to_bytes();
+    });
+    let links = links.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    w.server.catch_up(&links, &change).unwrap();
+    // The Mac is there all the time.
+    w.mac.follow(&w.server).unwrap();
     assert_eq!(session.read(&w.mac.list).unwrap(), ["one", "two"]);
+    w.phone.follow(&w.server).unwrap();
     let theirs = RecoveryKey::random();
     let (signers, words) = (&[w.mac.signer(), w.tablet.signer()][..], Some(&theirs));
     w.phone
         .change(&mut w.server, Edit::Remove { signers, words });
-    assert!(matches!(w.mac.follow(&w.server), Err(Refused::Removed(_))));
-    println!("{links} links and one more");
-    let restored = {
-        let mut other = Person {
-            keys: DeviceKeys::random(),
-            known: w.mac.known.clone(),
-            list: w.mac.list.clone(),
-        };
-        other.known.device = other.keys.id();
-        start_again(&mut other, &RecoveryKey::random()).unwrap();
-        session.read(&other.list)
-    };
-    assert_eq!(restored, Ok(vec!["one".into(), "two".into()]));
+    let followed = w.mac.follow(&w.server);
+    assert!(matches!(followed, Err(Refused::Removed(_))));
+    assert_eq!(session.read(&w.mac.list).unwrap(), ["one", "two"]);
+
+    start_again(&mut w.mac, &w.words).unwrap();
+    let read = session.read(&w.mac.list);
+    assert_eq!(read, Ok(vec!["one".into(), "two".into()]));
 }
 
 /// The phone was the first device of the user, so its program made the words. It

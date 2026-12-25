@@ -8,6 +8,7 @@ use essorun_core::{
     devices::{DeviceList, Edit, Kind as Who},
     id::Id,
     members::{LetIn, Role, ServerState},
+    recovery::RecoveryKey,
 };
 
 use crate::{
@@ -189,4 +190,17 @@ fn a_server_can_tell_a_removed_device_from_a_stranger() {
         (server.role(who).is_some(), view.links.len())
     };
     assert_ne!(ask(&w.server, phone), ask(&w.server, stranger));
+}
+
+/// "Zeros in the first link", says the table. Nobody checks it.
+#[test]
+fn a_first_link_names_no_link_before_it() {
+    let (keys, known) = somebody("mac");
+    let words = RecoveryKey::random();
+    let start = DeviceList::start(&known, &keys.signing, &words).unwrap();
+    let mut forged = crate::forge::Forged::of(&start);
+    assert_eq!(forged.link.before, [0; 32]);
+    forged.link.before = [5; 32];
+    let start = forged.sign(&keys.signing, Some(&words));
+    assert!(ServerState::start(&start).is_err());
 }

@@ -70,12 +70,12 @@ fn a_made_up_machine_cannot_take_the_old_entries_away() {
 /// It is also not better after the new VPS went on with the session.
 #[test]
 fn a_new_machine_repairs_what_a_made_up_one_spoiled() {
-    for way in 0..3 {
+    let read = [0, 1, 2].map(|way| {
         let read = read_after_the_attack(way, true);
-        let read = read.map(|texts| texts.len());
-        println!("way {way}: {read:?}");
-        assert_eq!(read, Ok(4), "way {way}");
-    }
+        read.map(|texts| texts.len())
+    });
+    println!("{read:?}");
+    assert_eq!(read, [Ok(4), Ok(4), Ok(4)]);
 }
 
 /// The small machine was sold a year ago. Nobody has its sessions, only the
