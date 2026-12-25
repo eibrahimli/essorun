@@ -1,0 +1,582 @@
+//! Makes, finds, commits and removes workspaces.
+//!
+//! Git keeps a folder for each worktree: `worktrees/<name>` in the Git folder of
+//! the project. We call it `own`. Agents can only read it, so it is trusted, and
+//! what we remember about a workspace is there too.
+
+use std::{
+    ffi::{OsStr, OsString},
+    fs, io,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, PermissionsExt},
+    },
+    path::{Component, Path, PathBuf},
+};
+
+use crate::{
+    Error, Project, Result, Source, Unmerged, Workspace, blocking,
+    copy::copy,
+    git::{self, Git, Input, line, problem},
+    newest::newest,
+    remove_tree,
+    stage::{check_out, look},
+};
+
+/// Holds the name of the branch that was made for the workspace.
+const BRANCH: &str = "essorun-branch";
+/// Keeps Git from forgetting a workspace whose `.git` file is gone. It is
+/// written together with the worktree, so it also marks one that is not ready.
+const LOCK: &str = "Essorun uses this workspace";
+
+pub async fn open(folder: &Path, main_branch: Option<&str>, hidden: &[PathBuf]) -> Result<Project> {
+    let folder = folder.canonicalize()?;
+    if !folder.is_dir() {
+        return Err(Error::NotAGitProject);
+    }
+    // Only here Git looks for its folder, because this is the user's own one.
+    let ask = async |args: &[&str]| -> Result<Option<PathBuf>> {
+        let mut command = git::plain_command()?;
+        let settings = git::environment(Path::new(""), &[]);
+        command.envs(settings).env_remove("GIT_DIR");
+        command.args(args).current_dir(&folder);
+        let answer = git::run(command, Input::Nothing).await?;
+        let output = answer.output.strip_suffix(b"\n").unwrap_or(&answer.output);
+        let path = PathBuf::from(OsStr::from_bytes(output));
+        Ok(answer.status.success().then_some(path))
+    };
+    let cannot = |reason: &str| Error::Git {
+        what: "open the project",
+        reason: reason.into(),
+    };
+    let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let Some(git_folder) = ask(&common).await? else {
+        return Err(Error::NotAGitProject);
+    };
+    let Some(top) = ask(&["rev-parse", "--show-toplevel"]).await? else {
+        return Err(cannot(
+            "this folder holds no files of the project, only the data of Git (a bare \
+             repository). Choose a folder in which the project is checked out",
+        ));
+    };
+    let git_folder = git_folder.canonicalize()?;
+    let git = Git::new(&git_folder);
+
+    let main_branch = match main_branch {
+        Some(name) => {
+            if !exists(&git, name).await? {
+                return Err(Error::NoBranch(name.into()));
+            }
+            name.to_owned()
+        }
+        None => {
+            let remote = ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"];
+            let remote = git.ask(&remote).await?.map(|name| line(&name));
+            let remote = remote.and_then(|name| {
+                let name = name.strip_prefix("refs/remotes/origin/")?;
+                Some(name.to_owned())
+            });
+            let current = ask(&["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
+            let current = current.and_then(|name| name.to_str().map(str::to_owned));
+            let choices = [remote, Some("main".into()), Some("master".into()), current];
+            let mut found = None;
+            for name in choices.into_iter().flatten() {
+                if found.is_none() && exists(&git, &name).await? {
+                    found = Some(name);
+                }
+            }
+            let Some(found) = found else {
+                let some = git.ask(&["rev-list", "--all", "--max-count=1"]).await?;
+                return Err(cannot(
+                    match some.is_some_and(|commit| !commit.is_empty()) {
+                        true => "it is not clear which branch is the main branch. Name it",
+                        false => "it has no commit yet. Make a first commit",
+                    },
+                ));
+            };
+            found
+        }
+    };
+    Ok(Project {
+        folder: top.canonicalize()?,
+        git_folder,
+        main_branch,
+        hidden: hidden.to_vec(),
+    })
+}
+
+/// The branch may be only on the remote until now.
+async fn exists(git: &Git, name: &str) -> Result<bool> {
+    let local = git.commit_of(&format!("refs/heads/{name}")).await?;
+    if local.is_some() {
+        return Ok(true);
+    }
+    let remotes = git.run("list the remotes", &["remote"]).await?;
+    for remote in String::from_utf8_lossy(&remotes).lines() {
+        let there = format!("refs/remotes/{remote}/{name}");
+        if git.commit_of(&there).await?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub async fn create(
+    project: &Project,
+    folder: &Path,
+    branch: &str,
+    files: Vec<PathBuf>,
+) -> Result<(Workspace, Source)> {
+    let what = "make the workspace";
+    let cannot = |reason: String| Error::Git { what, reason };
+    must_exist(project)?;
+    if !project.folder.is_dir() {
+        return Err(Error::ProjectGone(project.folder.clone()));
+    }
+    let git = Git::new(&project.git_folder);
+    // Git also knows short forms such as "@{-1}" and gives back what they mean.
+    let checked = git.ask(&["check-ref-format", "--branch", branch]).await?;
+    if checked.is_none_or(|name| line(&name) != branch) {
+        return Err(cannot(format!(
+            "\"{branch}\" cannot be the name of a branch"
+        )));
+    }
+    let full_name = format!("refs/heads/{branch}");
+    if git
+        .ask(&["show-ref", "--verify", "--quiet", &full_name])
+        .await?
+        .is_some()
+    {
+        return Err(cannot(format!("the branch \"{branch}\" exists already")));
+    }
+    let parents = Parents::make(folder)?;
+    let folder = real(folder)?;
+    if folder.symlink_metadata().is_ok() {
+        return Err(cannot(format!("{} exists already", folder.display())));
+    }
+    let (start, source) = newest(project).await?;
+
+    // The branch comes later. So a workspace that is not ready never owns a
+    // branch without saying so.
+    let mut args: Vec<OsString> = ["worktree", "add", "--quiet", "--detach", "--no-checkout"]
+        .map(OsString::from)
+        .into();
+    args.extend(["--lock", "--reason", LOCK, "--"].map(OsString::from));
+    args.extend([folder.clone().into(), OsString::from(&start)]);
+    git.run(what, &args).await?;
+
+    let workspace = Workspace {
+        folder,
+        branch: branch.to_owned(),
+        start,
+    };
+    match fill(project, &workspace, &full_name, files).await {
+        Ok(()) => {
+            parents.keep();
+            Ok((workspace, source))
+        }
+        Err(error) => {
+            // The first problem is the one that the user has to know.
+            let _ = remove(project, &workspace).await;
+            Err(error)
+        }
+    }
+}
+
+async fn fill(
+    project: &Project,
+    workspace: &Workspace,
+    full_name: &str,
+    files: Vec<PathBuf>,
+) -> Result<()> {
+    let what = "make the branch";
+    let own = own_folder(project, &workspace.folder)?.ok_or_else(|| not_ours(workspace))?;
+    // Git made it with the rights that it uses in the project.
+    fs::set_permissions(&workspace.folder, fs::Permissions::from_mode(0o700))?;
+    fs::write(own.join(BRANCH), &workspace.branch)?;
+    // An empty old value means that the branch must not exist.
+    let args = ["update-ref", full_name, &workspace.start, ""];
+    if let Err(error) = Git::new(&project.git_folder).run(what, &args).await {
+        // So it is not ours, and must not be removed.
+        fs::remove_file(own.join(BRANCH))?;
+        return Err(error);
+    }
+    let head = ["symbolic-ref", "HEAD", full_name];
+    Git::new(&own).run(what, &head).await?;
+    check_out(project, &workspace.folder, &own, &workspace.start).await?;
+    let (project, folder) = (project.clone(), workspace.folder.clone());
+    blocking(move || copy(&project, &folder, &own, &files)).await
+}
+
+/// The folders above a new workspace. Those that we made are removed again,
+/// except when the workspace is ready.
+struct Parents(Vec<PathBuf>);
+
+impl Parents {
+    fn make(folder: &Path) -> Result<Self> {
+        let above = folder.ancestors().skip(1);
+        let missing = above.take_while(|folder| !folder.exists());
+        let missing: Vec<PathBuf> = missing.map(Path::to_owned).collect();
+        if let Some(parent) = missing.first() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        Ok(Self(missing))
+    }
+
+    fn keep(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for Parents {
+    fn drop(&mut self) {
+        // Fails when somebody else uses it already, and that is right.
+        for folder in &self.0 {
+            let _ = fs::remove_dir(folder);
+        }
+    }
+}
+
+/// The path without links, also when nothing is there yet.
+fn real(folder: &Path) -> Result<PathBuf> {
+    match (folder.parent(), folder.file_name()) {
+        (Some(parent), Some(name)) if folder.is_absolute() => Ok(parent.canonicalize()?.join(name)),
+        _ => Err(other(format!(
+            "{} is not a full path to a folder",
+            folder.display()
+        ))),
+    }
+}
+
+/// Tells a project that is gone from other problems.
+fn must_exist(project: &Project) -> Result<()> {
+    match project.git_folder.join("HEAD").symlink_metadata() {
+        Ok(_) => Ok(()),
+        Err(error) => match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+                Err(Error::ProjectGone(project.folder.clone()))
+            }
+            _ => Err(error.into()),
+        },
+    }
+}
+
+/// The folder that Git has for a workspace. The workspace itself is not asked,
+/// because an agent can write there.
+fn own_folder(project: &Project, folder: &Path) -> Result<Option<PathBuf>> {
+    must_exist(project)?;
+    let all = match fs::read_dir(project.git_folder.join("worktrees")) {
+        Ok(all) => all,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in all {
+        let own = entry?.path();
+        let Ok(text) = fs::read(own.join("gitdir")) else {
+            continue;
+        };
+        let text = text.strip_suffix(b"\n").unwrap_or(&text);
+        let file = own.join(OsStr::from_bytes(text));
+        if file.parent().is_some_and(|parent| parent == folder) {
+            return Ok(Some(own));
+        }
+    }
+    Ok(None)
+}
+
+/// A workspace that we made, as Git knows it.
+fn find(project: &Project, workspace: &Workspace) -> Result<PathBuf> {
+    let own = own_folder(project, &real(&workspace.folder)?)?;
+    let own = own.filter(|own| own.join(BRANCH).exists());
+    own.ok_or_else(|| not_ours(workspace))
+}
+
+fn not_ours(workspace: &Workspace) -> Error {
+    Error::NotAWorkspace(workspace.folder.clone())
+}
+
+fn other(text: String) -> Error {
+    Error::Io(io::Error::other(text))
+}
+
+pub async fn read(project: &Project, commit: &str, file: &str) -> Result<Option<String>> {
+    let what = "read a file of a commit";
+    must_exist(project)?;
+    let git = Git::new(&project.git_folder);
+    let commit = format!("{commit}^{{commit}}");
+    let args = ["rev-parse", "--verify", "--end-of-options", &commit];
+    let commit = line(&git.run(what, &args).await?);
+    let plain = |part| matches!(part, Component::Normal(_));
+    if file.is_empty() || !Path::new(file).components().all(plain) {
+        return Ok(None);
+    }
+    if file.contains('\n') {
+        return Err(problem(what, b"its name has a line break"));
+    }
+    // Follows links inside of the commit, such as AGENTS.md -> CLAUDE.md.
+    let args = ["cat-file", "--batch", "--follow-symlinks"];
+    let question = format!("{commit}:{file}\n").into_bytes();
+    let answer = git.feed(what, &args, Input::Text(question)).await?;
+    // "<number> blob <size>", then the text and a line break.
+    let end = answer.iter().position(|byte| *byte == b'\n');
+    let (head, text) = answer.split_at(end.map_or(answer.len(), |end| end + 1));
+    let head = String::from_utf8_lossy(head);
+    let mut head = head.split_whitespace().skip(1);
+    if head.next() != Some("blob") {
+        return Ok(None);
+    }
+    let size = head.next().and_then(|size| size.parse().ok());
+    match size.and_then(|size: usize| text.get(..size)) {
+        Some(text) => Ok(Some(String::from_utf8_lossy(text).into_owned())),
+        None => Err(problem(what, b"its answer was not complete")),
+    }
+}
+
+pub async fn submodules(project: &Project, commit: &str) -> Result<Vec<PathBuf>> {
+    must_exist(project)?;
+    let args = [
+        "ls-tree",
+        "-r",
+        "-z",
+        "--full-tree",
+        "--end-of-options",
+        commit,
+    ];
+    let listing = Git::new(&project.git_folder)
+        .run("list the submodules", &args)
+        .await?;
+    let paths = git::parts(&listing).filter_map(|entry| {
+        let gitlink = entry.strip_prefix(b"160000 ")?;
+        let name = gitlink.splitn(2, |&byte| byte == b'\t').nth(1)?;
+        Some(PathBuf::from(OsStr::from_bytes(name)))
+    });
+    Ok(paths.collect())
+}
+
+pub async fn unmerged(project: &Project, workspace: &Workspace) -> Result<Unmerged> {
+    let what = "count the commits";
+    let own = find(project, workspace)?;
+    let full_name = format!("refs/heads/{}", workspace.branch);
+    let but = format!("--exclude={}", workspace.branch);
+    let git = Git::new(&own);
+    // The user can have made commits in the workspace without a branch.
+    let head = git
+        .ask(&["rev-parse", "--verify", "--quiet", "HEAD"])
+        .await?;
+    let branch = git.commit_of(&full_name).await?;
+    let tips: Vec<String> = head
+        .map(|head| line(&head))
+        .into_iter()
+        .chain(branch.clone())
+        .collect();
+    let mut commits = 0;
+    if !tips.is_empty() {
+        let mut args = vec!["rev-list", "--count"];
+        args.extend(tips.iter().map(String::as_str));
+        args.extend(["--not", &but, "--branches", "--remotes"]);
+        let count = line(&git.run(what, &args).await?);
+        commits = count.parse().unwrap_or(u32::MAX);
+    }
+    let folder = real(&workspace.folder)?;
+    let mut files = 0;
+    if folder.symlink_metadata().is_ok() {
+        let before = branch.unwrap_or_else(|| workspace.start.clone());
+        files = look(project, &folder, &own, &before).await?.count().await?;
+    }
+    Ok(Unmerged { commits, files })
+}
+
+pub async fn commit(
+    project: &Project,
+    workspace: &Workspace,
+    message: &str,
+) -> Result<Option<String>> {
+    let what = "commit";
+    let cannot = |reason: String| Error::Git { what, reason };
+    let own = find(project, workspace)?;
+    let folder = real(&workspace.folder)?;
+    if !folder.symlink_metadata().is_ok_and(|data| data.is_dir()) {
+        return Err(cannot(format!("{} is gone", folder.display())));
+    }
+    let git = Git::new(&project.git_folder);
+    for role in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
+        // Otherwise Git would make up a name and an address.
+        let args = ["-c", "user.useConfigOnly=true", "var", role];
+        if git.ask(&args).await?.is_none() {
+            return Err(cannot(
+                "it does not know your name. Run git config --global user.name \"Your Name\" and \
+                 git config --global user.email \"you@example.com\" on this machine"
+                    .into(),
+            ));
+        }
+    }
+
+    let full_name = format!("refs/heads/{}", workspace.branch);
+    let head = fs::read(own.join("HEAD"))?;
+    let parent = git.commit_of(&full_name).await?;
+    let Some(parent) = parent.filter(|_| line(&head) == format!("ref: {full_name}")) else {
+        return Err(cannot(format!(
+            "the workspace is not on its branch \"{}\" any more",
+            workspace.branch
+        )));
+    };
+    let look = look(project, &folder, &own, &parent).await?;
+    let staged = look.stage(project).await?;
+    if !staged.changed {
+        // A problem here only makes the next look slower.
+        let _ = staged.finish(project, &parent).await;
+        return Ok(None);
+    }
+    staged.keep(project).await?;
+
+    let mut message = message.replace('\0', "");
+    if !message.ends_with('\n') {
+        message.push('\n');
+    }
+    let args = ["commit-tree", "--no-gpg-sign", &staged.tree, "-p", &parent];
+    let new = git
+        .feed(what, &args, Input::Text(message.into_bytes()))
+        .await?;
+    let new = line(&new);
+    // Fails when somebody else changed the branch in the meantime.
+    git.run(
+        what,
+        &["update-ref", "-m", "commit", &full_name, &new, &parent],
+    )
+    .await?;
+    // The commit is done, and the next one does not need this. So a problem here
+    // does not matter.
+    let _ = staged.finish(project, &new).await;
+    Ok(Some(new))
+}
+
+pub async fn remove(project: &Project, workspace: &Workspace) -> Result<()> {
+    let what = "remove the workspace";
+    let cannot = |reason: String| Error::Git { what, reason };
+    let folder = maybe_gone(workspace)?;
+    let there = folder.symlink_metadata().ok();
+    let Some(own) = own_folder(project, &folder)? else {
+        // It was removed before.
+        return match there {
+            None => Ok(()),
+            Some(_) => Err(not_ours(workspace)),
+        };
+    };
+    let branch = fs::read_to_string(own.join(BRANCH)).ok();
+    let lock = fs::read_to_string(own.join("locked")).unwrap_or_default();
+    let is_ours = branch.is_some() || lock.trim_end() == LOCK;
+    if !is_ours || folder == project.folder || there.is_some_and(|data| !data.is_dir()) {
+        return Err(not_ours(workspace));
+    }
+    if let Some(branch) = &branch {
+        if *branch != workspace.branch {
+            return Err(cannot(format!("its branch is \"{branch}\"")));
+        }
+        if let Some(place) = open_elsewhere(project, &own, branch)? {
+            return Err(cannot(format!(
+                "the branch \"{branch}\" is open in {}. Switch to another branch there first",
+                place.display()
+            )));
+        }
+    }
+
+    // In this order, so that it can be done again after a problem.
+    blocking(move || Ok(remove_tree(&folder)?)).await?;
+    if let Some(branch) = branch {
+        let git = Git::new(&project.git_folder);
+        let full_name = format!("refs/heads/{branch}");
+        if git
+            .ask(&["show-ref", "--verify", "--quiet", &full_name])
+            .await?
+            .is_some()
+        {
+            git.run(what, &["update-ref", "-d", &full_name]).await?;
+        }
+        // Git writes these when the user pushes the branch by hand.
+        let section = format!("branch.{branch}");
+        for name in ["remote", "merge"] {
+            let name = format!("{section}.{name}");
+            if git
+                .ask(&["config", "--local", "--get", &name])
+                .await?
+                .is_some()
+            {
+                let args = ["config", "--local", "--remove-section", &section];
+                git.run(what, &args).await?;
+                break;
+            }
+        }
+    }
+    let worktrees = project.git_folder.join("worktrees");
+    blocking(move || Ok(remove_tree(&own)?)).await?;
+    // Works only when it is empty. Git does the same.
+    let _ = fs::remove_dir(worktrees);
+    Ok(())
+}
+
+/// The folder of a workspace. It may be gone, together with the one above it.
+fn maybe_gone(workspace: &Workspace) -> Result<PathBuf> {
+    match real(&workspace.folder) {
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(workspace.folder.clone())
+        }
+        folder => folder,
+    }
+}
+
+pub async fn forget(project: &Project, workspace: &Workspace) -> Result<()> {
+    let folder = maybe_gone(workspace)?;
+    match own_folder(project, &folder) {
+        Ok(None) | Err(Error::ProjectGone(_)) => {}
+        Ok(Some(_)) => {
+            return Err(other(format!(
+                "the project of {} is still there. Remove the workspace instead",
+                folder.display()
+            )));
+        }
+        Err(error) => return Err(error),
+    }
+    let Ok(data) = folder.symlink_metadata() else {
+        return Ok(());
+    };
+    // Nothing proves that the folder is ours. So at least it must not hold
+    // anything that is certainly not.
+    let home = std::env::home_dir();
+    let others = [
+        Some(&project.folder),
+        Some(&project.git_folder),
+        home.as_ref(),
+    ];
+    let holds_others = others.into_iter().flatten().any(|other| {
+        let real = other.canonicalize();
+        other.starts_with(&folder) || real.is_ok_and(|real| real.starts_with(&folder))
+    });
+    if holds_others || !data.is_dir() {
+        return Err(not_ours(workspace));
+    }
+    blocking(move || Ok(remove_tree(&folder)?)).await
+}
+
+/// Another folder in which the branch is checked out.
+fn open_elsewhere(project: &Project, own: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    let head = format!("ref: refs/heads/{branch}");
+    let is_open = |folder: &Path| {
+        let text = fs::read_to_string(folder.join("HEAD"));
+        text.is_ok_and(|text| text.trim_end() == head)
+    };
+    if is_open(&project.git_folder) {
+        let folder = project.git_folder.parent();
+        return Ok(Some(folder.unwrap_or(&project.git_folder).to_owned()));
+    }
+    for entry in fs::read_dir(project.git_folder.join("worktrees"))? {
+        let other = entry?.path();
+        if other != own && is_open(&other) {
+            let folder = fs::read_to_string(other.join("gitdir")).unwrap_or_default();
+            return Ok(Some(folder.trim_end().trim_end_matches("/.git").into()));
+        }
+    }
+    Ok(None)
+}

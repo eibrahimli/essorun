@@ -1,0 +1,149 @@
+//! What all sessions share.
+
+use std::{
+    pin::pin,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use essorun_agent::{AgentKind, process};
+use essorun_core::{
+    api::{Item, ProjectSettings},
+    id::Id,
+};
+use essorun_store::{Result, daemon::Program};
+use tokio::{
+    sync::{Semaphore, watch},
+    time::interval,
+};
+
+use crate::{
+    agents::{self, Agents},
+    database::Database,
+    folders::Folders,
+    limits::Limits,
+    news::News,
+    places::Places,
+    workspaces::Workspaces,
+};
+
+pub struct Hub {
+    pub folders: Folders,
+    pub limits: Limits,
+    pub database: Database,
+    pub agents: Arc<dyn Agents>,
+    pub workspaces: Arc<dyn Workspaces>,
+    /// For agents that work on messages.
+    pub places: Arc<Places>,
+    /// For workspaces that are being made.
+    pub preparing: Semaphore,
+    /// For a short start of an agent that gets no message, such as asking for
+    /// its models. There is only one of these at a time, besides the others.
+    pub short_visit: tokio::sync::Mutex<()>,
+    pub news: News,
+    /// Names the present start of the machine, for the numbers of programs.
+    pub boot: String,
+    /// Things that the user should know until the daemon starts again.
+    pub warnings: Mutex<Vec<String>>,
+    /// Becomes true when the daemon has to end.
+    pub stopping: watch::Receiver<bool>,
+}
+
+impl Hub {
+    /// Ends when the daemon has to end.
+    pub fn stopped(&self) -> impl Future<Output = ()> + Send + use<> {
+        let mut stopping = self.stopping.clone();
+        async move {
+            // An error means that the daemon is gone, which is the same.
+            let _ = stopping.wait_for(|stopping| *stopping).await;
+        }
+    }
+
+    pub fn warn(&self, text: String) {
+        let warnings = self.warnings.lock();
+        warnings.unwrap_or_else(PoisonError::into_inner).push(text);
+    }
+
+    pub async fn project(&self, name: &str) -> Result<Option<ProjectSettings>> {
+        let name = name.to_owned();
+        self.database.read(move |store| store.project(&name)).await
+    }
+
+    /// Finds the program of an agent and checks whether it can work.
+    pub async fn check_agent(
+        &self,
+        kind: AgentKind,
+    ) -> Result<essorun_agent::AgentCommand, String> {
+        let agents = self.agents.clone();
+        // All of these folders have names of the same length.
+        let temp = self.folders.temp(&Id::random());
+        let check = tokio::task::spawn_blocking(move || agents::check(&*agents, kind, &temp));
+        check
+            .await
+            .unwrap_or_else(|_| Err("the agent could not be checked".into()))
+    }
+
+    /// The same for a session. There, the reason needs the name of the agent.
+    pub async fn agent_for_session(
+        &self,
+        kind: AgentKind,
+    ) -> Result<essorun_agent::AgentCommand, String> {
+        let command = self.check_agent(kind).await;
+        command.map_err(|problem| format!("{} cannot work on this machine: {problem}", kind.name()))
+    }
+
+    /// Does a step in which Git or a setup command runs, and remembers what it
+    /// starts. A step that is dropped ends its programs itself.
+    pub async fn watched<T>(&self, session: &Id, step: impl Future<Output = T>) -> T {
+        let mut step = pin!(step);
+        let mut look = interval(self.limits.look);
+        let mut known = Vec::new();
+        let done = loop {
+            tokio::select! {
+                done = &mut step => break done,
+                _ = look.tick() => {
+                    // It may include agents of other sessions. All of them have
+                    // to end when this daemon is gone.
+                    let now = own_programs();
+                    if now != known {
+                        self.remember_programs(session, now.clone()).await;
+                        known = now;
+                    }
+                }
+            }
+        };
+        self.remember_programs(session, Vec::new()).await;
+        done
+    }
+
+    /// Remembers what an agent started, for the case that the daemon is killed.
+    /// It is only a help, so an error does not stop anything.
+    pub async fn remember_programs(&self, session: &Id, programs: Vec<Program>) {
+        let (id, boot) = (session.clone(), self.boot.clone());
+        let saved = self
+            .database
+            .change(move |store| store.set_programs(&id, &boot, &programs));
+        if let Err(error) = saved.await {
+            crate::log::store("the programs of an agent could not be saved", &error);
+        }
+    }
+}
+
+/// Everything that this daemon has started, directly or not.
+fn own_programs() -> Vec<Program> {
+    let me = std::process::id().cast_signed();
+    let all = process::family(me).into_iter();
+    let mut all: Vec<Program> = all
+        .filter(|one| one.pid != me)
+        .map(|one| Program {
+            pid: one.pid,
+            started: one.started,
+        })
+        .collect();
+    all.sort_unstable_by_key(|one| one.pid);
+    all
+}
+
+/// A message of Essorun itself in the history.
+pub fn notice(text: impl Into<String>) -> Item {
+    Item::Notice { text: text.into() }
+}

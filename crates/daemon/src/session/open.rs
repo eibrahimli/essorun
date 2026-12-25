@@ -1,0 +1,249 @@
+//! Starting the agent of a session and opening its conversation.
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use essorun_agent::{
+    Agent, AgentEvent, AgentKind, Error, OpenedSession, SessionLimits, Setting, StartOptions,
+    StopReport, process,
+};
+use essorun_core::id::Id;
+use essorun_store::daemon::{Details, Program};
+use essorun_workspace::Project;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::{folders, hub::Hub, log, point};
+
+/// An open agent with its conversation.
+pub struct Live {
+    pub agent: Agent,
+    pub events: UnboundedReceiver<AgentEvent>,
+    /// What the agent offers now.
+    pub settings: Vec<Setting>,
+    /// What was set since the conversation was opened.
+    set: BTreeMap<String, String>,
+    /// Everything that the agent started, as far as we know.
+    programs: Vec<Program>,
+}
+
+/// A choice of the user that the agent does not accept.
+pub struct Refused {
+    pub setting: String,
+    pub reason: String,
+}
+
+impl Live {
+    /// Says why the agent would not accept this. An agent that names no choices
+    /// decides for itself.
+    pub fn offers(&self, setting: &str, value: &str) -> Result<(), Error> {
+        let found = self.settings.iter().find(|one| one.id == setting);
+        let not_offered = |what, id: &str| Error::NotOffered {
+            what,
+            id: id.into(),
+        };
+        let found = found.ok_or_else(|| not_offered("setting", setting))?;
+        let choices = &found.choices;
+        if choices.is_empty() || choices.iter().any(|choice| choice.id == value) {
+            Ok(())
+        } else {
+            Err(not_offered("choice", value))
+        }
+    }
+
+    pub async fn set(&mut self, setting: &str, value: &str) -> Result<(), Error> {
+        self.offers(setting, value)?;
+        self.settings = self.agent.set(setting, value).await?;
+        self.set.insert(setting.into(), value.into());
+        Ok(())
+    }
+
+    /// Sets everything that the user chose and that is not set yet. After a
+    /// conversation is continued, that is everything, because some agents
+    /// forget it.
+    pub async fn set_all(&mut self, chosen: &BTreeMap<String, String>) -> Result<(), Refused> {
+        // The choices of the other settings can depend on the model.
+        let is_model = |id: &str| {
+            let mut all = self.settings.iter();
+            all.any(|one| one.id == id && one.category.as_deref() == Some("model"))
+        };
+        let (model, others): (Vec<_>, Vec<_>) = chosen.iter().partition(|(id, _)| is_model(id));
+        for (setting, value) in model.into_iter().chain(others) {
+            if self.set.get(setting) == Some(value) {
+                continue;
+            }
+            self.set(setting, value).await.map_err(|error| Refused {
+                setting: setting.clone(),
+                reason: error.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Looks what the agent has started, and says so when it is not the same as
+    /// before.
+    pub fn look(&mut self) -> Option<Vec<Program>> {
+        let numbers = self.agent.programs();
+        let known = |pid: &i32| self.programs.iter().any(|one| one.pid == *pid);
+        if numbers.len() == self.programs.len() && numbers.iter().all(known) {
+            return None;
+        }
+        self.programs = with_start_times(&numbers);
+        Some(self.programs.clone())
+    }
+}
+
+fn with_start_times(numbers: &[i32]) -> Vec<Program> {
+    let all = process::list().into_iter();
+    all.filter(|one| numbers.contains(&one.pid))
+        .map(|one| Program {
+            pid: one.pid,
+            started: one.started,
+        })
+        .collect()
+}
+
+/// Starts the agent and opens the conversation, or continues it. The errors are
+/// texts for the user. When this is dropped, the agent is killed.
+pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
+    let info = &details.info;
+    let text = |error: Error| error.to_string();
+    let kind = AgentKind::from_id(&info.agent).ok_or("Essorun does not know this agent")?;
+    // An agent does not always notice itself that its sandbox does not work.
+    let command = hub.agent_for_session(kind).await?;
+    let project = open_project(&hub, &info.project, Needs::Nothing).await;
+    let project = project.map_err(|error| error.to_string())?;
+    let start = details.start_commit.as_deref().unwrap_or_default();
+    // From the commit and not from the workspace, which an agent can change.
+    let rules = hub
+        .workspaces
+        .read(&project, start, kind.rules_file())
+        .await
+        .map_err(|error| error.to_string())?;
+    let temp = hub.folders.temp(&info.id);
+    folders::make(&temp).map_err(|error| error.to_string())?;
+    let options = StartOptions {
+        kind,
+        limits: SessionLimits {
+            workspace: info.workspace.clone(),
+            temp,
+            read_only: vec![project.git_folder],
+            hidden: vec![hub.folders.private()],
+        },
+        state: hub.folders.agents(),
+        rules,
+    };
+    let (mut agent, mut events) = Agent::start(&command, options).await.map_err(text)?;
+    let programs = with_start_times(&agent.programs());
+    hub.remember_programs(&info.id, programs.clone()).await;
+    point("agent-started");
+    log::session(&info.id, "the agent is open");
+    match conversation(&hub, &details, &mut agent, &mut events).await {
+        Ok(opened) => Ok(Live {
+            agent,
+            events,
+            settings: opened.settings,
+            set: BTreeMap::new(),
+            programs,
+        }),
+        Err(error) => {
+            let report = agent.stop().await;
+            note_the_end(&hub, &info.id, &report).await;
+            Err(error)
+        }
+    }
+}
+
+async fn conversation(
+    hub: &Hub,
+    details: &Details,
+    agent: &mut Agent,
+    events: &mut UnboundedReceiver<AgentEvent>,
+) -> Result<OpenedSession, String> {
+    let id = &details.info.id;
+    if let Some(known) = &details.conversation {
+        let opened = agent.continue_session(known).await;
+        // Some agents send the whole old conversation again. We have it already.
+        while events.try_recv().is_ok() {}
+        match opened {
+            // An agent may not keep a conversation without a message. When we
+            // never sent one, nothing is lost with a new conversation.
+            Err(Error::ConversationMissing | Error::CannotContinue) if !details.talked => {}
+            opened => return opened.map_err(|error| error.to_string()),
+        }
+    }
+    let opened = agent.open().await.map_err(|error| error.to_string())?;
+    point("conversation-opened");
+    // Before any message is sent, or nobody could continue it later.
+    let (session, conversation) = (id.clone(), opened.id.clone());
+    let saved = hub
+        .database
+        .change(move |store| store.set_conversation(&session, &conversation));
+    saved.await.map_err(|error| error.to_string())?;
+    point("conversation-saved");
+    Ok(opened)
+}
+
+/// Why a project cannot be opened. The texts are for the user.
+#[derive(Debug, thiserror::Error)]
+pub enum NoProject {
+    /// It can come back, when only its disk is not connected. The value is what
+    /// we still know about it.
+    #[error(
+        "the project in {} is gone. It was deleted or moved, or its disk is not connected now",
+        .0.folder.display()
+    )]
+    Gone(Box<Project>),
+    #[error("the project cannot be opened: {0}")]
+    Other(String),
+}
+
+/// What the project is opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Needs {
+    /// A new workspace starts from the main branch.
+    MainBranch,
+    /// The session has its workspace already. It must stay usable when the user
+    /// gives the main branch another name.
+    Nothing,
+}
+
+/// Finds the project of a session on the disk.
+pub async fn open_project(hub: &Hub, name: &str, needs: Needs) -> Result<Project, NoProject> {
+    let other = |text: &dyn std::fmt::Display| NoProject::Other(text.to_string());
+    let settings = hub.project(name).await.map_err(|error| other(&error))?;
+    let settings = settings.ok_or_else(|| other(&"Essorun does not know it any more"))?;
+    let hidden = [hub.folders.private()];
+    let main_branch = settings.main_branch.as_deref();
+    let open = |main_branch| hub.workspaces.open(&settings.folder, main_branch, &hidden);
+    let mut opened = open(main_branch).await;
+    if needs == Needs::Nothing && matches!(opened, Err(essorun_workspace::Error::NoBranch(_))) {
+        opened = open(None).await;
+    }
+    opened.map_err(|error| {
+        let is_gone = matches!(error, essorun_workspace::Error::ProjectGone(_));
+        if !is_gone && settings.folder.exists() {
+            return other(&error);
+        }
+        NoProject::Gone(Box::new(Project {
+            git_folder: settings.folder.join(".git"),
+            main_branch: settings.main_branch.unwrap_or_default(),
+            folder: settings.folder,
+            hidden: hidden.into(),
+        }))
+    })
+}
+
+/// Forgets the programs of an agent that was stopped. The user is told when
+/// something could not be ended.
+pub async fn note_the_end(hub: &Hub, id: &Id, report: &StopReport) {
+    log::session(id, "the agent is closed");
+    if report.left_running.is_empty() {
+        hub.remember_programs(id, Vec::new()).await;
+        return;
+    }
+    hub.remember_programs(id, with_start_times(&report.left_running))
+        .await;
+    hub.warn(format!(
+        "Programs of an agent could not be ended. Their numbers are {:?}.",
+        report.left_running
+    ));
+}

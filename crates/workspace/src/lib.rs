@@ -1,0 +1,325 @@
+//! The workspaces of sessions: separate Git worktrees that belong to one
+//! project. The user's own folder and branches are never changed.
+//!
+//! Everything in a workspace may have been written by an agent. So nothing in
+//! it is trusted, not even its `.git` file, and code from it runs only in a
+//! [`fence`].
+
+mod copy;
+pub mod fence;
+mod git;
+mod large;
+mod newest;
+mod place;
+mod stage;
+
+use std::{
+    fs, io,
+    os::{fd::AsFd, unix::fs::PermissionsExt},
+    path::{Path, PathBuf},
+};
+
+/// What can go wrong. The texts are shown to the user.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("this folder is not a Git project. Run \"git init\" in it and make a first commit")]
+    NotAGitProject,
+    #[error("the project has no branch with the name \"{0}\"")]
+    NoBranch(String),
+    #[error("{0} is not a file inside the project")]
+    NotInProject(PathBuf),
+    /// Its data can also be on a disk that is not connected now.
+    #[error("the project in {0} is gone. It was deleted or moved")]
+    ProjectGone(PathBuf),
+    /// Nothing was changed.
+    #[error("{0} is not a workspace of this project")]
+    NotAWorkspace(PathBuf),
+    /// Nothing was committed, and everything is still in the workspace.
+    #[error(
+        "{0} is larger than 100 MB, and Git hosts such as GitHub refuse such files. Delete it, \
+         name it in .gitignore, or use Git LFS for it"
+    )]
+    TooLarge(PathBuf),
+    #[error("Git could not {what}: {reason}")]
+    Git { what: &'static str, reason: String },
+    #[error("the sandbox for commands does not work on this machine: {0}")]
+    NoFence(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// A folder of the user that holds a Git project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    /// The top folder, without links.
+    pub folder: PathBuf,
+    /// The Git folder that all worktrees share. Agents may only read it.
+    pub git_folder: PathBuf,
+    pub main_branch: String,
+    /// Git runs in the fence when it reads a workspace, and nothing in there may
+    /// read these. For example the folder with the keys of the daemon.
+    pub hidden: Vec<PathBuf>,
+}
+
+/// Where the newest version of the main branch came from. All except the first
+/// are the branch on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    Remote,
+    /// There is no remote.
+    LocalNoRemote,
+    /// It has everything that the remote has, and commits that the remote does
+    /// not have yet.
+    LocalAhead,
+    /// The fetch failed. The text says why, in words for the user.
+    LocalAfterProblem(String),
+}
+
+/// A workspace that is ready.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workspace {
+    pub folder: PathBuf,
+    pub branch: String,
+    /// The commit from which the branch starts.
+    pub start: String,
+}
+
+/// Work that would be lost if the workspace were removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unmerged {
+    /// Commits that are on no other branch and not on a remote.
+    pub commits: u32,
+    /// Changed or new files that are in no commit.
+    pub files: u32,
+}
+
+impl Project {
+    /// Looks at a folder. Finds the main branch when `main_branch` is `None`.
+    /// `hidden` becomes [`Self::hidden`].
+    pub async fn open(
+        folder: &Path,
+        main_branch: Option<&str>,
+        hidden: &[PathBuf],
+    ) -> Result<Self> {
+        place::open(folder, main_branch, hidden).await
+    }
+
+    /// Fetches the main branch and makes a worktree with a new branch from it.
+    /// `copy` are ignored files of the user's folder, such as `.env`.
+    /// Leaves nothing behind when it fails, or when nobody waits for it any more.
+    pub async fn create(
+        &self,
+        folder: &Path,
+        branch: &str,
+        copy: &[PathBuf],
+    ) -> Result<(Workspace, Source)> {
+        let (answer, waiting) = tokio::sync::oneshot::channel();
+        let (project, folder) = (self.clone(), folder.to_owned());
+        let (branch, copy) = (branch.to_owned(), copy.to_owned());
+        tokio::spawn(async move {
+            let done = place::create(&project, &folder, &branch, copy).await;
+            if let Err(Ok((workspace, _))) = answer.send(done) {
+                let _ = place::remove(&project, &workspace).await;
+            }
+        });
+        waiting.await.map_err(|_| stopped())?
+    }
+
+    /// The text of a file in a commit, or `None` when it is not there. It never
+    /// reads the workspace.
+    pub async fn read(&self, commit: &str, file: &str) -> Result<Option<String>> {
+        place::read(self, commit, file).await
+    }
+
+    /// The submodule folders named by a commit of this project.
+    pub async fn submodules(&self, commit: &str) -> Result<Vec<PathBuf>> {
+        place::submodules(self, commit).await
+    }
+
+    pub async fn unmerged(&self, workspace: &Workspace) -> Result<Unmerged> {
+        place::unmerged(self, workspace).await
+    }
+
+    /// Commits everything in the workspace on its branch, as the user of this
+    /// machine. `None` when nothing changed. The files that were copied from the
+    /// user's folder are never committed. Git projects inside of the workspace
+    /// are left out too, and [`Self::unmerged`] still counts them.
+    pub async fn commit(&self, workspace: &Workspace, message: &str) -> Result<Option<String>> {
+        let (project, workspace) = (self.clone(), workspace.clone());
+        let message = message.to_owned();
+        to_the_end(async move { place::commit(&project, &workspace, &message).await }).await
+    }
+
+    /// Removes the workspace and its branch for good. Everything that ran in it
+    /// must have ended.
+    ///
+    /// When the user moved the project, open it at its new place and call this
+    /// there: it still knows its workspaces. When it is gone for good, see
+    /// [`Self::forget`].
+    pub async fn remove(&self, workspace: &Workspace) -> Result<()> {
+        let (project, workspace) = (self.clone(), workspace.clone());
+        to_the_end(async move { place::remove(&project, &workspace).await }).await
+    }
+
+    /// Deletes only the folder of a workspace whose project is gone
+    /// ([`Error::ProjectGone`]), or whose place was taken by a project that does
+    /// not know it ([`Error::NotAWorkspace`]). Nobody can check any more that the
+    /// folder is ours, so the caller must have made it. Work in it is lost.
+    pub async fn forget(&self, workspace: &Workspace) -> Result<()> {
+        let (project, workspace) = (self.clone(), workspace.clone());
+        to_the_end(async move { place::forget(&project, &workspace).await }).await
+    }
+}
+
+/// Goes on when nobody waits any more. A Git command that is killed in the
+/// middle would leave its lock behind.
+async fn to_the_end<T: Send + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    tokio::spawn(work).await.map_err(|_| stopped())?
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.map_err(|_| stopped())?
+}
+
+fn stopped() -> Error {
+    Error::Io(io::Error::other("the work was stopped in the middle"))
+}
+
+/// Finds a program in the folders of `PATH`. Relative folders do not count: an
+/// agent could put a program there.
+fn program(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(name))
+        .find(|file| {
+            let data = file.metadata();
+            data.is_ok_and(|data| data.is_file() && data.permissions().mode() & 0o111 != 0)
+        })
+}
+
+/// Deletes a folder, including read-only directories. The parent must be
+/// trusted. Links within the tree, including a link in place of the folder
+/// itself, are unlinked.
+pub fn remove_tree(folder: &Path) -> io::Result<()> {
+    // Drop a trailing slash or dot, which could make a link get followed.
+    let folder = match (folder.parent(), folder.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a folder name",
+            ));
+        }
+    };
+    for _ in 0..3 {
+        match fs::remove_dir_all(&folder) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                open_up(nix::fcntl::AT_FDCWD, &folder)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            done => return done,
+        }
+    }
+    match fs::remove_dir_all(&folder) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
+}
+
+/// Open each directory relative to its already open parent. Chmod the
+/// descriptor, so replacing an entry with a link cannot redirect the change.
+fn open_up(parent: impl AsFd, name: &(impl nix::NixPath + ?Sized)) -> io::Result<()> {
+    use nix::{
+        dir::Dir,
+        errno::Errno,
+        fcntl::{OFlag, openat},
+        sys::stat::{Mode, fchmod, fstat},
+    };
+
+    let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let folder = match openat(&parent, name, flags | OFlag::O_RDONLY, Mode::empty()) {
+        Ok(folder) => folder,
+        Err(Errno::ENOTDIR | Errno::ELOOP | Errno::ENOENT) => return Ok(()),
+        Err(Errno::EACCES) => {
+            make_readable(&parent, name)?;
+            openat(&parent, name, flags | OFlag::O_RDONLY, Mode::empty())?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mode = Mode::from_bits_truncate(fstat(&folder)?.st_mode);
+    if !mode.contains(Mode::S_IRWXU) {
+        fchmod(&folder, mode | Mode::S_IRWXU)?;
+    }
+    for entry in Dir::openat(&folder, c".", flags | OFlag::O_RDONLY, Mode::empty())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name != c"." && name != c".." {
+            open_up(&folder, name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Nobody may read this folder, so it cannot be opened to change its rights.
+/// Changes them by name. A link in its place is never followed.
+fn make_readable(parent: impl AsFd, name: &(impl nix::NixPath + ?Sized)) -> io::Result<()> {
+    use nix::{
+        fcntl::AtFlags,
+        sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, fstatat},
+    };
+
+    let data = fstatat(&parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    if SFlag::from_bits_truncate(data.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFDIR {
+        fchmodat(&parent, name, Mode::S_IRWXU, FchmodatFlags::NoFollowSymlink)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs::Permissions, os::unix::fs::symlink};
+
+    #[test]
+    fn deleting_read_only_folders_leaves_link_targets_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = home.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let file = outside.join("keep");
+        fs::write(&file, "keep").unwrap();
+        fs::set_permissions(&outside, Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(&file, Permissions::from_mode(0o640)).unwrap();
+
+        let folder = home.path().join("delete");
+        let nested = folder.join("read-only");
+        fs::create_dir_all(&nested).unwrap();
+        symlink(&outside, nested.join("link")).unwrap();
+        fs::hard_link(&file, nested.join("hard-link")).unwrap();
+        fs::set_permissions(&nested, Permissions::from_mode(0o555)).unwrap();
+        let unreadable = folder.join("unreadable");
+        fs::create_dir(&unreadable).unwrap();
+        fs::write(unreadable.join("file"), "temporary").unwrap();
+        fs::set_permissions(&unreadable, Permissions::from_mode(0o000)).unwrap();
+        remove_tree(&folder).unwrap();
+        assert!(!folder.exists());
+
+        symlink(&outside, &folder).unwrap();
+        // A trailing slash must not turn a link into a directory to traverse.
+        remove_tree(&folder.join("")).unwrap();
+        assert!(!folder.is_symlink());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+        assert_eq!(
+            outside.metadata().unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+    }
+}

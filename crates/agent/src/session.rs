@@ -162,6 +162,13 @@ impl Home {
     }
 }
 
+impl Home {
+    /// What an agent needs to find this folder.
+    pub fn environment(&self) -> impl Iterator<Item = (OsString, OsString)> {
+        self.env.iter().cloned()
+    }
+}
+
 /// Codex writes a new login through the link into the user's own file, and
 /// locks that file. Essorun never reads or copies it.
 fn link_login(login: &Path, link: &Path) -> Result<()> {

@@ -1,0 +1,452 @@
+//! What each command does.
+
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, IsTerminal},
+    path::Path,
+};
+
+use essorun_core::{
+    api::{NewSession, Problem, ProjectSettings, Reply, Request, SessionInfo, Setting, Status},
+    id::Id,
+};
+
+use crate::{
+    arguments::{AddProject, Arguments, Command, ConnectorsCommand, ProjectCommand, Start},
+    connectors,
+    line::{Line, Result, Trouble},
+    open::{self, Options},
+    question::Question,
+    screen, service, story,
+};
+
+pub async fn run(arguments: Arguments) -> Result<()> {
+    let tool = Tool {
+        line: Line::find()?,
+        json: arguments.json,
+    };
+    match arguments.command {
+        Command::Project(command) => tool.project(command).await,
+        Command::Start(start) => tool.start(start).await,
+        Command::List { archived } => tool.list(archived).await,
+        Command::Open { session, all, full } => {
+            let session = tool.find(&session).await?.id;
+            tool.open(&session, all, full).await
+        }
+        Command::Where { session } => tool.show_folder(&session).await,
+        Command::Say {
+            session,
+            message,
+            repeat,
+        } => {
+            let session = tool.find(&session).await?.id;
+            let request = Request::Say {
+                id: repeat.unwrap_or_else(Id::random),
+                session: session.clone(),
+                text: message,
+            };
+            let done = format!(
+                "Sent. See the answer with: essorun open {}",
+                session.short()
+            );
+            tool.simply(request, &done).await
+        }
+        Command::Continue { session } => {
+            let session = tool.find(&session).await?.id;
+            let done = format!(
+                "Sent. See the answer with: essorun open {}",
+                session.short()
+            );
+            tool.simply(Request::Continue { session }, &done).await
+        }
+        Command::Answer {
+            session,
+            question,
+            choice,
+        } => tool.answer(&session, question, &choice).await,
+        Command::Set {
+            session,
+            setting: (setting, value),
+        } => {
+            let session = tool.find(&session).await?.id;
+            let request = Request::Set {
+                session,
+                setting,
+                value,
+            };
+            tool.simply(request, "It counts from the next message on.")
+                .await
+        }
+        Command::Cancel { session } => {
+            let session = tool.find(&session).await?;
+            let done = if story::is_working(session.state) {
+                "The agent is told to stop. Messages that were not sent yet still wait."
+            } else {
+                "The agent did nothing. If a message still waited, it is dropped."
+            };
+            let session = session.id;
+            tool.simply(Request::Cancel { session }, done).await
+        }
+        Command::Archive { session } => {
+            let session = tool.find(&session).await?.id;
+            tool.simply(Request::Archive { session }, "The session is archived.")
+                .await
+        }
+        Command::Unarchive { session } => {
+            let session = tool.find(&session).await?.id;
+            tool.simply(
+                Request::Unarchive { session },
+                "The session is in the list again.",
+            )
+            .await
+        }
+        Command::Delete { session, anyway } => tool.delete(&session, anyway).await,
+        Command::Agents => tool.agents().await,
+        Command::Status => tool.status().await,
+        Command::Connectors(ConnectorsCommand::Install) => connectors::install(&tool.line).await,
+        Command::Daemon(command) => service::run(command, &tool.line).await,
+    }
+}
+
+fn strange() -> Trouble {
+    Trouble::text("the daemon gave a strange answer")
+}
+
+struct Tool {
+    line: Line,
+    json: bool,
+}
+
+impl Tool {
+    /// Asks something that needs no more than "done".
+    async fn simply(&self, request: Request, done: &str) -> Result<()> {
+        let reply = self.line.ask(&request).await?;
+        if self.json {
+            screen::json(&reply);
+        } else {
+            screen::line(done);
+        }
+        Ok(())
+    }
+
+    /// The archived sessions, or all others.
+    async fn sessions(&self, archived: bool) -> Result<Vec<SessionInfo>> {
+        match self.line.ask(&Request::Sessions { archived }).await? {
+            Reply::Sessions(sessions) => Ok(sessions),
+            _ => Err(strange()),
+        }
+    }
+
+    /// Finds a session by the first letters of its id.
+    async fn find(&self, start: &str) -> Result<SessionInfo> {
+        let mut found = Vec::new();
+        for archived in [false, true] {
+            let sessions = self.sessions(archived).await?.into_iter();
+            found.extend(sessions.filter(|session| session.id.as_str().starts_with(start)));
+        }
+        match found.len() {
+            1 => Ok(found.remove(0)),
+            0 => Err(Trouble::text(format!(
+                "there is no session that begins with \"{start}\". Look at \"essorun list\""
+            ))),
+            many => Err(Trouble::text(format!(
+                "there are {many} sessions that begin with \"{start}\". Write more letters"
+            ))),
+        }
+    }
+
+    async fn project(&self, command: ProjectCommand) -> Result<()> {
+        match command {
+            ProjectCommand::Add(add) => {
+                let settings = project_settings(add)?;
+                let name = settings.name.clone();
+                let done = format!(
+                    "The project \"{name}\" is added. Start a session with: essorun start \
+                     --project {name} --agent codex \"...\""
+                );
+                self.simply(Request::AddProject(settings), &done).await
+            }
+            ProjectCommand::Remove { name } => {
+                let done = format!("The project \"{name}\" is forgotten. Its folder stays.");
+                self.simply(Request::RemoveProject { project: name }, &done)
+                    .await
+            }
+            ProjectCommand::List => {
+                let reply = self.line.ask(&Request::Projects).await?;
+                if self.json {
+                    screen::json(&reply);
+                    return Ok(());
+                }
+                let Reply::Projects(projects) = reply else {
+                    return Err(strange());
+                };
+                if projects.is_empty() {
+                    screen::line(
+                        "There are no projects. Add one with: essorun project add <folder>",
+                    );
+                }
+                projects.iter().for_each(show_project);
+                Ok(())
+            }
+        }
+    }
+
+    async fn start(&self, start: Start) -> Result<()> {
+        let id = start.repeat.unwrap_or_else(Id::random);
+        let request = Request::Start(NewSession {
+            id: id.clone(),
+            project: start.project,
+            agent: start.agent,
+            message: start.message,
+            settings: start.set.into_iter().collect::<BTreeMap<_, _>>(),
+        });
+        let reply = self.line.ask(&request).await?;
+        if start.open {
+            return self.open(&id, true, false).await;
+        }
+        if self.json {
+            screen::json(&reply);
+        } else {
+            let short = id.short();
+            screen::line(&format!(
+                "The session {short} has started. See it with: essorun open {short}"
+            ));
+        }
+        Ok(())
+    }
+
+    async fn open(&self, session: &Id, all: bool, full: bool) -> Result<()> {
+        let options = Options {
+            all,
+            full,
+            json: self.json,
+        };
+        open::open(&self.line, session, options).await
+    }
+
+    /// Prints nothing else, so that a shell can use it.
+    async fn show_folder(&self, session: &str) -> Result<()> {
+        let session = self.find(session).await?;
+        if !session.workspace.is_dir() {
+            return Err(Trouble::text(format!(
+                "the workspace of this session is not there. It should be in {}",
+                session.workspace.display()
+            )));
+        }
+        if self.json {
+            screen::json(&Reply::Session(session));
+        } else {
+            screen::line(&session.workspace.display().to_string());
+        }
+        Ok(())
+    }
+
+    async fn list(&self, archived: bool) -> Result<()> {
+        let sessions = self.sessions(archived).await?;
+        if self.json {
+            screen::json(&Reply::Sessions(sessions));
+            return Ok(());
+        }
+        if sessions.is_empty() {
+            screen::line(if archived {
+                "There are no archived sessions."
+            } else {
+                "There are no sessions. Start one with: essorun start --project <name> --agent \
+                 codex \"...\""
+            });
+        }
+        for session in &sessions {
+            screen::line(&story::in_a_list(session));
+        }
+        Ok(())
+    }
+
+    /// The user names the question, because an answer can allow something. If we
+    /// chose the question, it could be one that the user never saw.
+    async fn answer(&self, session: &str, number: u64, typed: &str) -> Result<()> {
+        let session = self.find(session).await?.id;
+        let missing = || Trouble::text(format!("there is no question {number} in this session"));
+        let read = Request::Read {
+            session: session.clone(),
+            after: number.checked_sub(1).ok_or_else(missing)?,
+            most: 1,
+        };
+        let Reply::History { entries, .. } = self.line.ask(&read).await? else {
+            return Err(strange());
+        };
+        let entry = entries.first().filter(|entry| entry.number == number);
+        let question = entry.and_then(Question::read).ok_or_else(missing)?;
+        let Some(choice) = question.choose(typed) else {
+            return Err(Trouble::text(format!(
+                "\"{typed}\" is not a choice. The choices are {}",
+                question.all_choices()
+            )));
+        };
+        let request = Request::Answer {
+            session,
+            question: number,
+            choice: choice.id.clone(),
+        };
+        self.simply(request, &question.you_answered(choice)).await
+    }
+
+    async fn delete(&self, session: &str, anyway: bool) -> Result<()> {
+        let found = self.find(session).await?;
+        let (session, folder) = (found.id, found.workspace);
+        let delete = |anyway| Request::Delete {
+            session: session.clone(),
+            anyway,
+        };
+        let reply = match self.line.ask(&delete(anyway)).await {
+            Err(Trouble::Problem(Problem::UnmergedWork { what })) => {
+                let problem = Problem::UnmergedWork { what };
+                let problem = format!("{problem}. It is in {}", folder.display());
+                if !confirm(&format!("{problem}. Delete it anyway? [y/N] ")) {
+                    return Err(Trouble::text(format!(
+                        "{problem}. Nothing is deleted. To delete it for good, add --anyway"
+                    )));
+                }
+                self.line.ask(&delete(true)).await?
+            }
+            reply => reply?,
+        };
+        if self.json {
+            screen::json(&reply);
+            return Ok(());
+        }
+        screen::line(match reply {
+            Reply::DeletedExceptAgentCopy => {
+                "The session is deleted here, but the agent could not delete its own copy of the \
+                 conversation. That copy stays on this machine."
+            }
+            _ => "The session is deleted.",
+        });
+        Ok(())
+    }
+
+    async fn agents(&self) -> Result<()> {
+        let status = self.ask_status().await?;
+        for agent in status.agents {
+            let request = Request::AgentSettings {
+                agent: agent.id.clone(),
+            };
+            let settings = match agent.problem {
+                Some(problem) => Err(problem),
+                None => match self.line.ask(&request).await {
+                    Ok(reply) if self.json => {
+                        screen::json(&reply);
+                        continue;
+                    }
+                    Ok(Reply::Settings(settings)) => Ok(settings),
+                    Ok(_) => return Err(strange()),
+                    Err(Trouble::Problem(problem)) => Err(problem.to_string()),
+                    Err(trouble) => return Err(trouble),
+                },
+            };
+            if self.json {
+                let text = settings.err().unwrap_or_default();
+                screen::json(&Reply::Problem(Problem::Other { text }));
+                continue;
+            }
+            screen::line(&format!("{} (--agent {})", agent.name, agent.id));
+            match settings {
+                Ok(settings) => settings.iter().for_each(show_setting),
+                Err(problem) => screen::line(&format!("  It cannot work now: {problem}.")),
+            }
+        }
+        Ok(())
+    }
+
+    async fn ask_status(&self) -> Result<Status> {
+        match self.line.ask(&Request::Status).await? {
+            Reply::Status(status) => Ok(status),
+            _ => Err(strange()),
+        }
+    }
+
+    async fn status(&self) -> Result<()> {
+        let status = self.ask_status().await?;
+        if self.json {
+            screen::json(&Reply::Status(status));
+        } else {
+            show_status(&status);
+        }
+        Ok(())
+    }
+}
+
+/// The daemon runs somewhere else, so it needs the full path.
+fn project_settings(add: AddProject) -> Result<ProjectSettings> {
+    let folder = add.folder.canonicalize().map_err(|error| {
+        Trouble::text(format!(
+            "the folder {} cannot be opened: {error}",
+            add.folder.display()
+        ))
+    })?;
+    let named = |folder: &Path| Some(folder.file_name()?.to_str()?.to_owned());
+    let name = add.name.or_else(|| named(&folder));
+    Ok(ProjectSettings {
+        name: name.ok_or_else(|| Trouble::text("choose a name for the project with --name"))?,
+        folder,
+        main_branch: add.main_branch,
+        copy: add.copy,
+        setup: add.setup,
+        check: add.check,
+    })
+}
+
+fn show_project(project: &ProjectSettings) {
+    let branch = project.main_branch.as_deref().unwrap_or("?");
+    screen::line(&format!(
+        "{}  {} (main branch: {branch})",
+        project.name,
+        project.folder.display()
+    ));
+    for file in &project.copy {
+        screen::line(&format!("  copies {}", file.display()));
+    }
+    for (what, command) in [("setup", &project.setup), ("check", &project.check)] {
+        if let Some(command) = command {
+            screen::line(&format!("  {what}: {command}"));
+        }
+    }
+}
+
+fn show_setting(setting: &Setting) {
+    screen::line(&format!(
+        "  --set {}={}  ({}, now)",
+        setting.id, setting.current, setting.name
+    ));
+    let others = setting.choices.iter();
+    for choice in others.filter(|choice| choice.id != setting.current) {
+        screen::line(&format!("        {}  ({})", choice.id, choice.name));
+    }
+}
+
+pub fn show_status(status: &Status) {
+    screen::line(&format!("Essorun {} is running.", status.version));
+    screen::line(&format!(
+        "Agents at work: {}. Open agents: {}.",
+        status.sessions_working, status.sessions_open
+    ));
+    for agent in &status.agents {
+        match &agent.problem {
+            Some(problem) => screen::line(&format!("{} cannot work: {problem}.", agent.name)),
+            None => screen::line(&format!("{} is ready.", agent.name)),
+        }
+    }
+    for warning in &status.warnings {
+        screen::line(&format!("! {warning}"));
+    }
+}
+
+/// Asks only a person. A script has to say `--anyway`.
+fn confirm(question: &str) -> bool {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return false;
+    }
+    screen::piece(question);
+    let mut answer = String::new();
+    let read = std::io::stdin().lock().read_line(&mut answer);
+    read.is_ok() && matches!(answer.trim(), "y" | "Y" | "yes")
+}
