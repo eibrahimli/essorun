@@ -35,8 +35,8 @@ echo "$@" >> gh.log
 for arg; do case "$arg" in --head=*) head=${arg#--head=};; esac; done
 case "$1" in
   pr) grep -qxF "$head" pulls.log 2>/dev/null && echo "https://github.com/ada/my-app/pull/1" ;;
-  api) cat > pull-text
-    head=$(sed -n 's/.*"head":"\([^"]*\)".*/\1/p' pull-text)
+  api) all=$(cat); printf '%s\n' "$all" > pull-text
+    head=$(printf '%s\n' "$all" | sed -n 's/.*"head":"\([^"]*\)".*/\1/p')
     if grep -qxF "$head" pulls.log 2>/dev/null; then
       echo "$head" >> refused.log; echo "a pull request already exists" >&2; exit 1
     fi
@@ -619,7 +619,10 @@ fn an_interrupted_run_goes_on_only_after_continue() {
     jobs.go_on(&session);
     let run = jobs.wait_for(&job, RunState::Finished);
     assert_eq!(jobs.files(&run), ["checked", "more", "new"]);
-    assert_eq!(jobs.machine.messages().len(), 2);
+    // The task, the talk, and once the message of Essorun to finish.
+    let messages = jobs.machine.messages();
+    assert_eq!(messages.len(), 3, "{messages:#?}");
+    assert!(messages[2].contains("Do not repeat what is done"));
 }
 
 /// The agent does not react yet when the machine dies. The user stopped it, so
