@@ -43,8 +43,8 @@ impl Drop for Folders {
 }
 
 pub async fn run(installed: &Installed, options: Options) -> Result<bool> {
-    if let Some(problem) = essorun_agent::sandbox::problem(options.agent) {
-        eprintln!("Warning: {problem}");
+    if let Some(problem) = installed.problem(options.agent) {
+        return Err(problem.into());
     }
     let workspace = match options.workspace {
         Some(workspace) => workspace.canonicalize()?,

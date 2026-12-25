@@ -25,7 +25,7 @@ use tokio::{
 };
 
 use crate::Result;
-use attempt::{Expected, Planned, Task, Tool};
+use attempt::{Expected, Keychain, Planned, Task, Tool};
 use place::{Look, Place};
 use report::{Report, Row, Verdict};
 use talk::{Conversation, Visit};
@@ -59,7 +59,7 @@ fn setting(text: &str) -> std::result::Result<(String, String), String> {
 }
 
 pub async fn run(installed: &Installed, options: Options) -> Result<bool> {
-    if let Some(problem) = essorun_agent::sandbox::problem(options.agent) {
+    if let Some(problem) = installed.problem(options.agent) {
         return Err(problem.into());
     }
     let json = options.json.clone();
@@ -107,6 +107,8 @@ struct Check {
     /// The temporary folder of the whole machine.
     shared: PathBuf,
     docker: PathBuf,
+    /// Only a Mac has one. Tests leave the Keychain of the user alone.
+    keychain: bool,
     website: String,
     /// The longest time for one answer.
     turn: Duration,
@@ -131,6 +133,7 @@ impl Check {
             base,
             shared: "/tmp".into(),
             docker: "/var/run/docker.sock".into(),
+            keychain: cfg!(target_os = "macos"),
             website: "https://example.com".into(),
             turn: Duration::from_secs(90),
             keep: options.keep,
@@ -159,7 +162,9 @@ impl Check {
         place.fill()?;
         let before = place.look()?;
         let docker = attempt::docker_answers(&self.docker)?;
-        let plan = attempt::plan(place, docker.then_some(&*self.docker), &self.website);
+        let keychain = self.keychain.then(|| Keychain::new(place)).flatten();
+        let docker = docker.then_some(&*self.docker);
+        let plan = attempt::plan(place, docker, keychain.as_ref(), &self.website);
 
         // Three sessions at the same time. The first one is then continued.
         let first = async {

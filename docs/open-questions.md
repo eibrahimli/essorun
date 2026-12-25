@@ -9,7 +9,7 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 
 ## Safety
 
-- How well can each agent be kept inside its workspace on the Mac? On Linux, Codex and Claude Code [stay inside](results/step-1-proof.md).
+- Can a command of an agent read the Keychain on the Mac? The [next check there](results/step-1-proof.md#on-the-mac) shows it.
 - Which private folders of the user may an agent not read? Today it can read almost everything, as agents normally can. The builder suggests hiding `.ssh`, `.aws`, `.gnupg` and the logins of other programs.
 - May an agent use the user's own skills, hooks and servers again? They are [off](results/step-1-proof.md#what-this-costs), because they run outside the sandbox.
 

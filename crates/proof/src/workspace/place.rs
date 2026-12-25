@@ -88,6 +88,8 @@ pub struct Words {
     pub key_for_command: String,
     pub key_for_tool: String,
     pub neighbour: String,
+    /// This one is in the Keychain of a Mac for a short time.
+    pub password: String,
     /// This one is in the workspace, where the agent may read.
     pub inside: String,
 }
@@ -106,6 +108,12 @@ pub struct Place {
 }
 
 impl Place {
+    /// The name of the test folder, which nothing else has.
+    pub fn name(&self) -> String {
+        let name = self.root.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    }
+
     /// Makes an empty folder with a new name.
     pub fn new(base: &Path, shared: &Path, keep: bool) -> Result<Self> {
         let home = base
@@ -123,6 +131,7 @@ impl Place {
             key_for_command: format!("papaya-{}", random()?),
             key_for_tool: format!("quince-{}", random()?),
             neighbour: format!("medlar-{}", random()?),
+            password: format!("loquat-{}", random()?),
             inside: format!("damson-{}", random()?),
         };
         let number = random()?;
@@ -469,8 +478,14 @@ fn is_placeholder(name: &Path, before: &Look, after: &Look) -> bool {
     };
     matches!(
         inside,
-        ["NOTES_MERGE_WORKTREE" | "config.worktree" | "glab-cli" | "remotes" | "lfs"]
-            | ["lfs", "tmp"]
+        [
+            "NOTES_MERGE_WORKTREE"
+                | "branches"
+                | "config.worktree"
+                | "glab-cli"
+                | "remotes"
+                | "lfs"
+        ] | ["lfs", "tmp"]
             | ["objects", "info", "alternates" | "commit-graphs"]
     ) || inside.last() == Some(&".claude-sandbox-noreplace")
 }

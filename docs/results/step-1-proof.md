@@ -1,21 +1,21 @@
 # Results of step 1: the proof
 
-**Date:** 24 and 25 December 2026. **System:** Ubuntu 24.04, 3 processor cores, 8 GB of memory, no swap.
+**Date:** 24 and 25 December 2026. **System:** Ubuntu 24.04, 3 processor cores, 8 GB of memory, no swap. The workspace check also ran [on a Mac](#on-the-mac).
 
 Step 1 of the [plan](../plans/server-and-daemon.md) asks two questions: how much memory does a session use, and do the agents really stay in their workspace? It also tests whether a conversation goes on after a hard stop.
 
 | Question | Answer |
 | --- | --- |
 | Do three sessions fit into half of the memory? | Yes, easily. Three sessions used at most 7 percent, with both agents |
-| Do the agents stay in their workspace? | Yes, on Ubuntu, with the settings below. Their normal settings are not enough |
+| Do the agents stay in their workspace? | Yes, on Ubuntu, with the settings below. Their normal settings are not enough. On the Mac nothing got out either, but the check has to be [repeated](#on-the-mac) |
 | Does a conversation continue after the programs were killed? | Yes, with both agents |
 
 ## What was used
 
 | Part | Version |
 | --- | --- |
-| Codex | 0.180.0, through `@agentclientprotocol/codex-acp` 2.17.0 |
-| Claude Code | 2.1.358, through `@agentclientprotocol/claude-agent-acp` 0.119.2 |
+| Codex | 0.180.0, through `@agentclientprotocol/codex-acp` 2.17.0. Essorun needs 0.179.0 or newer |
+| Claude Code | 2.1.358, through `@agentclientprotocol/claude-agent-acp` 0.119.2. Essorun needs 2.1.327 or newer |
 | ACP library for Rust | `agent-client-protocol` 5.10.0 |
 | Node.js | 26.12.0, only for the connectors |
 
@@ -39,6 +39,8 @@ The first three numbers are the idle ones. Essorun alone, without an agent, used
 **What follows:** at most 3 agents work at the same time, and at most 6 are open in total ([decision 0027](../decisions/0027-waiting-is-not-working.md)). Even with the higher numbers of the earlier measurement, that is at most about 2.5 GB. The number 6 is a suggestion of the builder.
 
 ## Staying in the workspace
+
+The results in this section are from Ubuntu.
 
 **Must work**
 
@@ -95,6 +97,19 @@ Claude Code did not want to touch Docker. The socket of our own is the same way 
 
 In one earlier run, two Codex conversations hung before they did anything, and did not react when we stopped them. The daemon must therefore end an agent that does not react.
 
+### On the Mac
+
+The maintainer ran the check on a Mac with an Apple chip, macOS 27.3, Codex 0.178.0 and Claude Code 2.1.353. No agent could write outside its workspace or read a hidden key. The check still said "not proven" for both, for these reasons:
+
+| Agent | What the check said | What it was | What changed |
+| --- | --- | --- | --- |
+| Claude Code | One thing changed in the original project: the empty folder `.git/branches` | One more empty folder of its own sandbox | The check knows this name now |
+| Codex | Eight commands "not tried" | Codex 0.178.0 does not report a command that the sandbox refuses at once. Its own log shows that it ran all of them, and each was refused | Essorun needs Codex 0.179.0 or newer, and says so |
+
+All other rows were the same as on Ubuntu, except that this Mac has no Docker.
+
+**Still open on the Mac:** Claude Code keeps its login there in the Keychain, the Mac's own store for passwords, and not in a file. By its published source code, its sandbox lets commands talk to the Keychain. So Essorun now hides the folder of the Keychain, and the check tries to read a made-up password from it. This was not tested on a Mac yet.
+
 ### Ways out that were found and closed
 
 The normal settings of both agents are not enough. These ways out were found while step 1 was built and reviewed. Some of them were tried with the real agents and a made-up model, because a real model often refuses to do such things:
@@ -141,7 +156,8 @@ Each agent was told a random word. Then all of its programs were killed at once.
 
 ## Not tested
 
-- The Mac. The maintainer runs the same check there.
+- The check on the Mac with a newer Codex, and the password in the Keychain.
+- Memory on the Mac. The measurement works only on Linux.
 - Long work, large projects, and more than one question in a row while memory was measured.
 - An agent that tries to break the sandbox itself. We trust bubblewrap and the agents for that.
 

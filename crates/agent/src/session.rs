@@ -132,7 +132,13 @@ impl Home {
         let theirs = std::env::var_os("CODEX_HOME").map(PathBuf::from);
         let codex_login = theirs.unwrap_or(user.join(".codex")).join("auth.json");
         // An agent needs no login in its commands, neither its own nor another one.
-        let logins = [user.join(".claude/.credentials.json"), codex_login.clone()];
+        // On a Mac, Claude Code keeps its login in the Keychain. Its sandbox lets
+        // commands ask for passwords there, so the files of it are hidden.
+        let logins = [
+            user.join(".claude/.credentials.json"),
+            user.join("Library/Keychains"),
+            codex_login.clone(),
+        ];
         let logins = logins.iter().filter_map(|login| login.canonicalize().ok());
         let mut home = Self {
             env: Vec::new(),

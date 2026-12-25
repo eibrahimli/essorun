@@ -72,6 +72,26 @@ impl Installed {
         })
     }
 
+    /// Says why this agent cannot work here, in words for the user. `None`
+    /// means that all is well. It starts a few small programs, so ask it before
+    /// a session starts and not all the time.
+    pub fn problem(&self, kind: AgentKind) -> Option<String> {
+        let command = match self.command(kind) {
+            Ok(command) => command,
+            Err(error) => return Some(error.to_string()),
+        };
+        let program = command.env.first().map(|(_, program)| program)?;
+        let answer = std::process::Command::new(program)
+            .arg("--version")
+            .env_clear()
+            .envs(clean_environment())
+            .stdin(std::process::Stdio::null())
+            .output();
+        let answer = answer.map(|output| output.stdout).unwrap_or_default();
+        version_problem(kind, &String::from_utf8_lossy(&answer))
+            .or_else(|| crate::sandbox::problem(kind))
+    }
+
     pub fn command(&self, kind: AgentKind) -> Result<AgentCommand> {
         let (script, variable, program) = match kind {
             AgentKind::Codex => (
@@ -98,6 +118,43 @@ impl Installed {
             env: vec![(variable.into(), program.into_os_string())],
         })
     }
+}
+
+/// The oldest version of an agent that works well with Essorun.
+fn oldest(kind: AgentKind) -> [u32; 3] {
+    match kind {
+        // Older ones do not report a command that the sandbox refuses at once.
+        // It would be missing in the conversation.
+        AgentKind::Codex => [0, 179, 0],
+        // The connector needs this one.
+        AgentKind::ClaudeCode => [2, 1, 327],
+    }
+}
+
+/// Finds the first text such as `0.180.0` in the answer to `--version`.
+fn read_version(text: &str) -> Option<[u32; 3]> {
+    text.split(|c: char| !c.is_ascii_digit() && c != '.')
+        .find_map(|word| {
+            let mut numbers = word.split('.').map(|number| number.parse().ok());
+            let version = [numbers.next()??, numbers.next()??, numbers.next()??];
+            numbers.next().is_none().then_some(version)
+        })
+}
+
+fn version_problem(kind: AgentKind, answer: &str) -> Option<String> {
+    let name = kind.name();
+    let Some(found) = read_version(answer) else {
+        return Some(format!("{name} did not say which version it is"));
+    };
+    let show = |[one, two, three]: [u32; 3]| format!("{one}.{two}.{three}");
+    let needed = oldest(kind);
+    (found < needed).then(|| {
+        format!(
+            "{name} {} is too old. Essorun needs {} or newer. Update it and try again",
+            show(found),
+            show(needed)
+        )
+    })
 }
 
 /// One program to start. The environment in `env` comes on top of the clean one.
@@ -147,6 +204,25 @@ mod tests {
             assert_eq!(json, format!("\"{}\"", kind.id()));
         }
         assert_eq!(AgentKind::from_id("something"), None);
+    }
+
+    #[test]
+    fn an_agent_that_is_too_old_is_named_with_both_versions() {
+        let codex = |answer| version_problem(AgentKind::Codex, answer);
+        assert_eq!(codex("codex-cli 0.179.0\n"), None);
+        assert_eq!(codex("codex-cli 0.180.0-beta.1\n"), None);
+        assert_eq!(codex("codex-cli 1.0.0"), None);
+        let old = codex("codex-cli 0.178.0\n").unwrap();
+        assert!(old.contains("0.178.0") && old.contains("0.179.0"), "{old}");
+        for unclear in ["", "codex-cli", "codex 0.180", "1.2.3.4"] {
+            assert!(
+                codex(unclear).unwrap().contains("which version"),
+                "{unclear}"
+            );
+        }
+        let claude = |answer| version_problem(AgentKind::ClaudeCode, answer);
+        assert_eq!(claude("2.1.358 (Claude Code)"), None);
+        assert!(claude("2.1.326 (Claude Code)").is_some());
     }
 
     #[test]
