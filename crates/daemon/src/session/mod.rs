@@ -328,6 +328,12 @@ impl Session {
         self.look_up(|store, id| store.waiting(id)).await
     }
 
+    /// The same without the messages of Essorun itself. These are dropped when a
+    /// run is over.
+    async fn waiting_from_user(&self) -> Result<Vec<String>, Break> {
+        self.look_up(|store, id| store.waiting_from_user(id)).await
+    }
+
     /// Nothing is to do. The agent may still be open, for the next message.
     async fn rest(&mut self) -> Next {
         let mut stopped = pin!(self.hub.stopped());
@@ -479,7 +485,13 @@ impl Session {
     }
 
     async fn stopped_before_sending(&mut self, waiting: &[String]) -> Result<(), Break> {
-        let what = match self.run.as_ref().map(|run| run.info.state) {
+        let state = self.run.as_ref().map(|run| run.info.state);
+        if state.is_some_and(RunState::is_over) {
+            // It was at its end already, and only the disk was full.
+            self.settle().await?;
+            return Ok(());
+        }
+        let what = match state {
             Some(RunState::Checking) => "You stopped the check. Continue to run it again.",
             Some(RunState::Committing | RunState::Pushing) => {
                 "You stopped the run. You can try this step again."
@@ -671,7 +683,7 @@ impl Session {
                 self.not_sent(&reason).await
             }
             Err(Break::Cancelled(reply)) => {
-                let stopped = match self.waiting().await {
+                let stopped = match self.waiting_from_user().await {
                     Ok(waiting) => self.stopped_before_sending(&waiting).await,
                     Err(end) => Err(end),
                 };
@@ -695,7 +707,7 @@ impl Session {
     }
 
     async fn not_sent(&mut self, reason: &str) -> Result<(), Break> {
-        let waiting = words::still_waiting(&self.waiting().await?);
+        let waiting = words::still_waiting(&self.waiting_from_user().await?);
         let short = words::sentence(reason);
         let mut next = Change::because(SessionState::Failed, format!("{short}{waiting}"));
         if self.run.is_some() {
@@ -810,8 +822,14 @@ impl Session {
     async fn make_agent_ready(&mut self, details: Details) -> Result<(), Break> {
         if self.live.is_none() {
             let step = open::agent(self.hub.clone(), details.clone());
-            let live = self.patiently(step).await?;
-            self.live = Some(live.map_err(Break::Failed)?);
+            let live = self.patiently(step).await?.map_err(Break::Failed)?;
+            if live.began_again {
+                self.collector.push(notice(
+                    "The agent does not know anything about what you wrote before, so this is a \
+                     new conversation.",
+                ));
+            }
+            self.live = Some(live);
         }
         let live = self.live.as_mut().ok_or(Break::Broken)?;
         let Err(refused) = live.set_all(&details.info.settings).await else {

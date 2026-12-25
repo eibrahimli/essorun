@@ -93,8 +93,7 @@ fn is_over(jobs: &Jobs, job: &JobSettings) -> Option<RunState> {
     run.state.is_over().then_some(run.state)
 }
 
-/// One kill, exactly there. The run always comes to its end by itself, except
-/// when the agent could have got its first message in a new conversation.
+/// One kill, exactly there. The run comes to its end by itself.
 #[test]
 fn killed_at_every_step_of_a_run() {
     for (number, point) in POINTS.iter().enumerate() {
@@ -108,7 +107,10 @@ fn killed_at_every_step_of_a_run() {
         jobs.machine.wait_until_dead();
         jobs.machine.start();
         let end = eventually("it is over", || is_over(&jobs, &job));
-        assert_eq!(end, RunState::Finished, "killed at {point}");
+        // Nobody knows whether the agent got its task. When it did not, it does
+        // not know the conversation, and the user has to decide.
+        let unclear = matches!(*point, "sending-saved" | "sent") && end == RunState::Interrupted;
+        assert!(unclear || end == RunState::Finished, "{point}: {end:?}");
         look(&jobs, &[job]);
     }
 }
@@ -156,7 +158,8 @@ fn killed_at_any_moment_while_several_jobs_run() {
         if run.state == RunState::Interrupted {
             let session = run.session.unwrap();
             assert_eq!(jobs.machine.ask(Request::Continue { session }), Reply::Done);
-            jobs.wait_for(job, RunState::Finished);
+            // An agent that never got its task cannot go on.
+            eventually("it is over again", || is_over(&jobs, job));
         }
     }
     look(&jobs, &all);

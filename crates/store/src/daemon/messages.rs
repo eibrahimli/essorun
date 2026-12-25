@@ -191,6 +191,35 @@ impl DaemonStore {
         Ok(!self.waiting(session)?.is_empty())
     }
 
+    /// The agent does not know the conversation of this session any more. May a new
+    /// one begin? Only when the agent never said anything, so that nothing is
+    /// lost, and when the next message is from the user: our own ones speak about
+    /// a task that a new conversation does not know.
+    pub fn may_begin_again(&self, session: &Id) -> Result<bool> {
+        let Some(key) = key(&self.db, session)? else {
+            return Ok(false);
+        };
+        let sql = r#"SELECT NOT EXISTS (SELECT 1 FROM messages WHERE session = ?1 AND state = 'done')
+            AND NOT EXISTS (SELECT 1 FROM entries WHERE session = ?1 AND (item GLOB '{"text"*'
+                OR item GLOB '{"thought"*' OR item GLOB '{"tool"*' OR item GLOB '{"plan"*'
+                OR item GLOB '{"question"*'))
+            AND coalesce((SELECT NOT own FROM messages
+                WHERE session = ?1 AND state = 'waiting' ORDER BY number LIMIT 1), 0)"#;
+        Ok(self.db.query_row(sql, [key], |row| row.get(0))?)
+    }
+
+    /// Like [`Self::waiting`], but only what the user wrote.
+    pub fn waiting_from_user(&self, session: &Id) -> Result<Vec<String>> {
+        let Some(key) = key(&self.db, session)? else {
+            return Ok(Vec::new());
+        };
+        let sql = "SELECT substr(text, 1, 1000) FROM messages
+            WHERE session = ? AND state = 'waiting' AND NOT own ORDER BY number";
+        let mut all = self.db.prepare_cached(sql)?;
+        let all = all.query_map([key], |row| row.get(0))?;
+        Ok(all.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The beginnings of all messages that wait, in the order in which they go
     /// to the agent. They are only to name them.
     pub fn waiting(&self, session: &Id) -> Result<Vec<String>> {

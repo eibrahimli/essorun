@@ -581,6 +581,19 @@ fn a_branch_belongs_to_one_session() {
     let (first, other) = (place.started(&job, at(15)), self::job("other"));
     place.store.add_job(&other, at(0)).unwrap();
     let second = place.started(&other, at(15));
+    // Another job with the same name for Git, at the same time.
+    let mut same = self::job("same");
+    same.message = "third".into();
+    place.store.add_job(&same, at(0)).unwrap();
+    let id = Id::random();
+    let plan = |_: &JobSettings, _| Planned {
+        title: "third".into(),
+        branch: format!("essorun/other/{}", at(15).0),
+        workspace: "/w".into(),
+    };
+    place.store.run_now(&id, &same.id, at(15), &plan).unwrap();
+    let third = place.store.session(&id).unwrap().unwrap().branch;
+    assert_eq!(third, format!("essorun/other/{}-2", at(15).0));
     assert!(place.store.set_branch(&first, "essorun/a").unwrap());
     assert!(place.store.set_branch(&first, "essorun/a").unwrap());
     assert!(!place.store.set_branch(&second, "essorun/a").unwrap());
@@ -700,6 +713,50 @@ mod a_new_start {
         assert_eq!(place.state(&run).0, RunState::NeedsYou);
         assert_eq!(place.open_again(at(600)).resume.len(), 1);
         assert!(place.send(&run).text.contains("Do not repeat"));
+    }
+
+    /// The user stopped it, and the machine died before the agent reacted.
+    #[test]
+    fn keeps_a_run_stopped_that_the_user_stopped() {
+        let (mut place, job) = Place::with_job("nightly");
+        let run = place.started(&job, at(15));
+        let _ = place.send(&run);
+        place.store.stop_run(&run).unwrap();
+        assert!(place.open_again(at(16)).resume.is_empty());
+        assert_eq!(
+            place.state(&run),
+            (RunState::Interrupted, SessionState::Interrupted)
+        );
+        // It is forgotten as soon as the user goes on.
+        let next = Change::to(SessionState::Working);
+        place.store.go_on(&run, &next, "go on", at(17)).unwrap();
+        let _ = place.send(&run);
+        assert_eq!(place.open_again(at(18)).resume.len(), 1);
+    }
+
+    /// Somebody wrote it and is there, so nothing is hidden from them.
+    #[test]
+    fn asks_the_user_about_a_message_that_the_user_wrote() {
+        let (mut place, job) = Place::with_job("nightly");
+        let run = place.started(&job, at(15));
+        let message = place.send(&run);
+        let end = Change::to(SessionState::Interrupted);
+        let unknown = MessageEnd::Unknown;
+        place
+            .store
+            .finish(&message.receipt, unknown, &[], &end, at(16))
+            .unwrap();
+        let working = Change::to(SessionState::Working);
+        let said = place
+            .store
+            .say(&run, &Id::random(), "and more", &working, at(17));
+        assert_eq!(said.unwrap(), Said::New);
+        assert_eq!(place.send(&run).text, "and more");
+        assert!(place.open_again(at(18)).resume.is_empty());
+        assert_eq!(place.state(&run).0, RunState::Interrupted);
+        let (_, entries) = place.store.read(&run, 0, 1000).unwrap().unwrap();
+        let last = format!("{:?}", entries.last().unwrap());
+        assert!(last.contains("unknown: and more"), "{last}");
     }
 
     /// Something that kills the daemon every time must not go on for ever.

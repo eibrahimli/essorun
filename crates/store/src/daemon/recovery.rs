@@ -15,6 +15,7 @@
 //! | --- | --- |
 //! | the message still waits | The agent never got it. The run begins again, or is skipped when it would be more than 10 minutes late |
 //! | a message was being sent, also when a question was open | It becomes `unknown`. The agent gets a new message in the same conversation, which asks it to look at what is done and to finish |
+//! | the same with a message that the user wrote | It becomes `unknown`, and the user decides |
 //! | a later message still waits | It is sent now |
 //! | checking, committing or pushing | The step is done again. Committing and pushing look first whether it was already done |
 //!
@@ -79,16 +80,18 @@ struct Busy {
     restarts: u32,
     /// The user went on with it by hand.
     wanted: bool,
+    /// The user stopped it just before that.
+    stopping: bool,
 }
 
 fn busy_run(db: &Connection, session: i64) -> Result<Option<Busy>> {
-    let sql = "SELECT state, coalesce(planned, created), restarts, wanted FROM runs
+    let sql = "SELECT state, coalesce(planned, created), restarts, wanted, stopping FROM runs
         WHERE session = ? AND ended IS NULL";
     let found = db.query_row(sql, [session], |row| {
         let state: String = row.get(0)?;
-        Ok((state, row.get(1)?, row.get(2)?, row.get(3)?))
+        Ok((state, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
     });
-    let Some((state, since, restarts, wanted)) = found.optional()? else {
+    let Some((state, since, restarts, wanted, stopping)) = found.optional()? else {
         return Ok(None);
     };
     Ok(Some(Busy {
@@ -96,6 +99,7 @@ fn busy_run(db: &Connection, session: i64) -> Result<Option<Busy>> {
         since: Moment(since),
         restarts,
         wanted,
+        stopping,
     }))
 }
 
@@ -108,6 +112,15 @@ fn forget_sending(db: &Connection, key: i64) -> Result<Option<String>> {
         db.execute(sql, [key])?;
     }
     Ok(sending)
+}
+
+/// The message that is being sent is neither the task of the job nor from
+/// Essorun. So somebody is there, and decides like in every other session.
+fn is_from_user(db: &Connection, key: i64) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM messages
+        WHERE session = ?1 AND state = 'sending' AND NOT own
+            AND id != (SELECT id FROM sessions WHERE key = ?1))";
+    Ok(db.query_row(sql, [key], |row| row.get(0))?)
 }
 
 impl DaemonStore {
@@ -166,6 +179,7 @@ fn recover_run(
     at: Moment,
 ) -> Result<Next> {
     let too_often = run.restarts >= MOST_RESTARTS;
+    let from_user = is_from_user(db, key)?;
     let note = |text: &str| append(db, key, &[Item::Notice { text: text.into() }], at);
     let next = if matches!(
         run.state,
@@ -180,7 +194,7 @@ fn recover_run(
     } else if let Some(unknown) = forget_sending(db, key)? {
         let waiting = beginnings(db, key, "waiting")?;
         // What the user wrote before knowing this is not sent by itself.
-        if too_often || !waiting.is_empty() {
+        if run.stopping || too_often || from_user || !waiting.is_empty() {
             let text = if too_often {
                 TOO_OFTEN.into()
             } else {

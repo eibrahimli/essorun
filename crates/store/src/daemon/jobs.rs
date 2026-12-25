@@ -147,7 +147,8 @@ fn start(
         message: job.message.clone(),
         settings: job.settings.clone(),
     };
-    let chosen = plan(job, planned.unwrap_or(now));
+    let mut chosen = plan(job, planned.unwrap_or(now));
+    chosen.branch = sessions::free_branch(db, chosen.branch)?;
     let session = sessions::insert(db, &new, &chosen, now)?;
     db.execute(
         "INSERT INTO runs (id, job, planned, created, state, session, settings)

@@ -99,6 +99,19 @@ pub(super) fn is_used(db: &Connection, id: &Id) -> Result<bool> {
     Ok(db.query_row(sql, [id.as_str()], |row| row.get(0))?)
 }
 
+/// Two jobs can have the same name for Git and start at the same time. This adds
+/// a number to the name of the branch until no other session has it.
+pub(super) fn free_branch(db: &Connection, wanted: String) -> Result<String> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM sessions WHERE branch = ?)";
+    let mut find = db.prepare_cached(sql)?;
+    let (mut branch, mut number) = (wanted.clone(), 1);
+    while find.query_row([&branch], |row| row.get(0))? {
+        number += 1;
+        branch = format!("{wanted}-{number}");
+    }
+    Ok(branch)
+}
+
 /// Saves a new session together with its first message. The message has the same
 /// id as the session. Returns the key.
 pub(super) fn insert(

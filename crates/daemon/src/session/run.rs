@@ -97,22 +97,19 @@ impl Session {
         });
         let project = opened.await?.map_err(Break::Failed)?;
         let failed = |error: Error| Break::Failed(error.to_string());
-        let mut number = 1;
+        // The store has chosen a name that no other session has. But the user can
+        // have a branch with this name.
+        let (mut branch, mut number) = (details.info.branch.clone(), 1);
         loop {
-            let branch = match number {
-                1 => wanted.clone(),
-                number => format!("{wanted}-{number}"),
-            };
+            let next = branch.clone();
             number += 1;
-            let there = project.has_branch(&branch);
+            branch = format!("{wanted}-{number}");
+            let there = project.has_branch(&next);
             if self.patiently(there).await?.map_err(failed)? {
                 continue;
             }
             let id = self.id.clone();
-            if self
-                .save(move |store| store.set_branch(&id, &branch))
-                .await?
-            {
+            if self.save(move |store| store.set_branch(&id, &next)).await? {
                 break;
             }
         }
@@ -444,6 +441,16 @@ impl Session {
         step.reason = outcome.reason.clone();
         step.pull_request = pull_request;
         Change::because(state, format!("{first} {last}").trim_end()).with_run(step)
+    }
+
+    /// The user stops the agent. When this cannot be saved, for example because
+    /// the disk is full, the agent is stopped all the same.
+    pub(super) async fn save_stop(&mut self) {
+        let id = self.id.clone();
+        let saved = self.hub.database.change(move |store| store.stop_run(&id));
+        if let Err(error) = saved.await {
+            log::store("it could not be saved that a run was stopped", &error);
+        }
     }
 
     /// Remembers how long the agent has worked, so that no restart gives it more

@@ -363,7 +363,7 @@ fn a_run_that_needs_the_user_waits_without_a_limit() {
 
     let session = first.session.unwrap();
     let question = jobs.machine.wait_for_question(&session);
-    let answered = jobs.machine.answer(&session, question, "allow");
+    let answered = jobs.machine.answer(&session, question, "yes");
     assert_eq!(answered, Reply::Done);
     let first = eventually("it goes on", || {
         let runs = jobs.info(&job).last_runs;
@@ -579,6 +579,26 @@ fn an_interrupted_run_goes_on_after_a_message() {
     assert_eq!(jobs.machine.messages().len(), 2);
 }
 
+/// The agent does not react yet when the machine dies. The user stopped it, so
+/// nothing may go on by itself.
+#[test]
+fn a_stopped_run_stays_stopped_after_a_crash() {
+    let mut jobs = Jobs::new(None, json!({}));
+    let job = job("write new x\nrun sleep 20");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Working);
+    let session = run.session.unwrap();
+    jobs.machine.wait_for_word(&session, "sleep 20");
+    let cancel = Request::Cancel { session };
+    assert_eq!(jobs.machine.ask(cancel), Reply::Done);
+    jobs.machine.kill();
+    jobs.machine.start();
+    jobs.wait_for(&job, RunState::Interrupted);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(jobs.machine.messages().len(), 1);
+}
+
 /// An agent that ends in the middle: `continue` asks it to finish.
 #[test]
 fn continue_asks_the_agent_to_finish() {
@@ -616,6 +636,37 @@ fn a_run_goes_on_after_a_restart() {
     let messages = jobs.machine.messages();
     assert_eq!(messages.len(), 2, "{messages:#?}");
     assert!(messages[1].contains("Do not repeat what is done"));
+}
+
+/// The daemon dies just before the task leaves it. Nobody can know that, so the
+/// task is not sent again by itself. The user can do it.
+#[test]
+fn a_task_that_got_lost_can_be_given_by_hand() {
+    let mut jobs = Jobs::new(None, json!({}));
+    let job = job("write new x");
+    jobs.add(&job);
+    jobs.machine.stop();
+    jobs.set_clock(15);
+    jobs.machine.start_and_die_at("sending-saved");
+    jobs.machine.wait_until_dead();
+    jobs.machine.start();
+    let run = jobs.wait_for(&job, RunState::Interrupted);
+    let session = run.session.unwrap();
+    // "Finish the task" makes no sense for an agent that has none.
+    let go_on = Request::Continue {
+        session: session.clone(),
+    };
+    assert_eq!(jobs.machine.ask(go_on), Reply::Done);
+    jobs.machine.wait_for(&session, SessionState::Failed);
+    jobs.wait_for(&job, RunState::Interrupted);
+    assert!(jobs.machine.messages().is_empty());
+
+    jobs.machine.say(&session, "write by-hand x");
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(jobs.files(&run), ["by-hand"]);
+    assert_eq!(jobs.machine.messages(), ["write by-hand x"]);
+    jobs.machine
+        .wait_for_word(&session, "this is a new conversation");
 }
 
 /// The agent does not know the conversation any more.

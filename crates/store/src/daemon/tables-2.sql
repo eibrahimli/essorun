@@ -39,6 +39,8 @@ CREATE TABLE runs (
     -- 1: It was interrupted, and the user went on with it. So it is never
     -- skipped because it is late.
     wanted INTEGER NOT NULL DEFAULT 0,
+    -- 1: The user stopped it, and the agent did not react yet.
+    stopping INTEGER NOT NULL DEFAULT 0,
     failed_checks INTEGER NOT NULL DEFAULT 0,
     -- New starts of the daemon since the last step that was completed.
     restarts INTEGER NOT NULL DEFAULT 0,

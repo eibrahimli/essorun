@@ -132,7 +132,7 @@ impl Session {
                 self.give_up(message, why, beginning).await?;
                 return Err(Break::Delete(reply));
             }
-            Over::Stopping if self.run.is_some() => {
+            Over::Stopping if self.run.is_some() && (too_long || !was_cancelled) => {
                 // The message stays `sending`, as after a crash. So the next
                 // daemon asks the agent to finish the work.
                 self.flush().await?;
@@ -414,6 +414,9 @@ impl Session {
                 reply,
             } => self.decide(turn, question, choice, reply).await,
             Command::Cancel { reply } => {
+                if self.run.is_some() {
+                    self.save_stop().await;
+                }
                 self.cancel(turn);
                 tell(reply, Reply::Done);
                 Ok(())
