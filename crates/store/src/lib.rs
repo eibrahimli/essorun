@@ -20,8 +20,10 @@ pub enum Error {
     TooNew,
     #[error("the database could not be opened: {0}")]
     Open(#[source] std::io::Error),
+    #[error("the disk is full, so nothing can be saved. Free some space and try again")]
+    Full,
     #[error("the database did not work: {0}")]
-    Database(#[from] rusqlite::Error),
+    Database(#[source] rusqlite::Error),
     /// The reason is left out, because it could quote the text.
     #[error("something in the database cannot be read")]
     Unreadable,
@@ -29,24 +31,30 @@ pub enum Error {
     WrongStep,
 }
 
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DiskFull) => Self::Full,
+            _ => Self::Database(error),
+        }
+    }
+}
+
 impl Error {
     pub fn is_full(&self) -> bool {
-        self.code() == Some(rusqlite::ErrorCode::DiskFull)
+        matches!(self, Self::Full)
     }
 
     /// The same step can work later, for example when the disk has space again.
     pub fn is_temporary(&self) -> bool {
-        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked, DiskFull, SystemIoFailure};
-        matches!(
-            self.code(),
-            Some(DiskFull | DatabaseBusy | DatabaseLocked | SystemIoFailure)
-        )
-    }
-
-    fn code(&self) -> Option<rusqlite::ErrorCode> {
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked, SystemIoFailure};
         match self {
-            Self::Database(error) => error.sqlite_error_code(),
-            _ => None,
+            Self::Full => true,
+            Self::Database(error) => matches!(
+                error.sqlite_error_code(),
+                Some(DatabaseBusy | DatabaseLocked | SystemIoFailure)
+            ),
+            _ => false,
         }
     }
 }

@@ -7,7 +7,6 @@ use std::{
     collections::HashMap,
     path::{Component, Path},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::Duration,
 };
 
 use essorun_agent::AgentKind;
@@ -196,6 +195,10 @@ impl Daemon {
                 self.ask_session(&session, |reply| Command::Cancel { reply })
                     .await
             }
+            Request::Continue { session } => {
+                self.ask_session(&session, |reply| Command::Continue { reply })
+                    .await
+            }
             Request::Set {
                 session,
                 setting,
@@ -236,6 +239,7 @@ impl Daemon {
         }
         let (working, open) = self.hub.places.count();
         let mut warnings = locked(&self.hub.warnings).clone();
+        warnings.extend(self.hub.agents.warning());
         warnings.extend(folders::disk_warning(self.hub.folders.base()));
         let small = |number| u32::try_from(number).unwrap_or(u32::MAX);
         Reply::Status(Status {
@@ -484,6 +488,3 @@ pub async fn clean_temp(hub: &Hub) {
         }
     }
 }
-
-/// How long the end of the program may wait for threads that still do something.
-pub const LAST_WAIT: Duration = Duration::from_secs(1);

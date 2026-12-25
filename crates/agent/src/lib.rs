@@ -6,6 +6,7 @@
 
 mod client;
 mod command;
+mod delete;
 mod error;
 mod event;
 pub mod process;
@@ -14,6 +15,7 @@ mod session;
 
 pub use client::{Agent, AgentFeatures, StartOptions};
 pub use command::{AgentCommand, AgentKind, Installed, clean_environment};
+pub use delete::delete_copy;
 pub use error::{Error, Result};
 pub use event::{
     AgentEvent, Choice, PermissionAsk, PermissionChoice, PermissionKind, Setting, ToolState,

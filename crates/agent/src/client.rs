@@ -3,8 +3,8 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use agent_client_protocol::{
-    Agent as AgentRole, ByteStreams, Client, ErrorCode, on_receive_notification,
-    on_receive_request,
+    Agent as AgentRole, ByteStreams, Client, ErrorCode, is_connection_terminated,
+    is_incoming_transport_closed, on_receive_notification, on_receive_request,
     schema::ProtocolVersion,
     v1::{ConnectionTo, schema as acp},
 };
@@ -179,6 +179,17 @@ impl Agent {
         self.running.pid()
     }
 
+    /// The last lines that the connector wrote as errors. After
+    /// [`AgentEvent::Gone`] they are the best hint why it ended. They can hold
+    /// private text, so they are only for the user and never for a log.
+    pub async fn stderr(&self) -> String {
+        if is_over(&self.connection) {
+            self.running.stderr_at_the_end().await
+        } else {
+            self.running.stderr()
+        }
+    }
+
     /// True when no program of the agent can hide from [`Agent::stop`].
     pub fn is_caged(&self) -> bool {
         self.running.is_caged()
@@ -295,15 +306,16 @@ impl Agent {
     /// An error means that the message was not sent.
     pub async fn send(&self, text: &str) -> Result<()> {
         let id = self.session.clone().ok_or(Error::ConversationMissing)?;
-        if self.connection.is_incoming_closed() {
-            return Err(Error::Stopped {
-                stderr: self.running.stderr(),
-            });
+        if is_over(&self.connection) {
+            return Err(self.stopped().await);
         }
         if !self.events.guard.begin() {
             return Err(Error::Busy);
         }
-        let sent = self.send_now(id, text).await;
+        let mut sent = self.send_now(id, text).await;
+        if sent.is_err() && is_over(&self.connection) {
+            sent = Err(self.stopped().await);
+        }
         if sent.is_err() {
             self.events.guard.end();
         }
@@ -332,8 +344,8 @@ impl Agent {
                         acp::StopReason::Refusal => TurnEnd::Refused,
                         _ => TurnEnd::LimitReached,
                     },
-                    // The line broke, so this is not an answer. `Gone` follows.
-                    Err(_) if connection.is_incoming_closed() => return Ok(()),
+                    // `Gone` follows.
+                    Err(error) if is_no_answer(&error, &connection) => return Ok(()),
                     Err(error) => {
                         events.send(AgentEvent::Notice(error.message));
                         TurnEnd::Failed
@@ -390,6 +402,12 @@ impl Agent {
         self.running.stop(PATIENCE).await
     }
 
+    async fn stopped(&self) -> Error {
+        Error::Stopped {
+            stderr: self.running.stderr_at_the_end().await,
+        }
+    }
+
     async fn wait<T>(
         &self,
         limit: Duration,
@@ -399,14 +417,7 @@ impl Agent {
         match timeout(limit, answer).await {
             Err(_) => Err(Error::Timeout { what }),
             Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(error)) if self.connection.is_incoming_closed() => {
-                // Give the last lines of the error output time to arrive.
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let _ = error;
-                Err(Error::Stopped {
-                    stderr: self.running.stderr(),
-                })
-            }
+            Ok(Err(error)) if is_no_answer(&error, &self.connection) => Err(self.stopped().await),
             Ok(Err(error)) if error.code == ErrorCode::AUTH_REQUIRED => Err(Error::SignInNeeded),
             Ok(Err(error)) if error.code == ErrorCode::RESOURCE_NOT_FOUND => {
                 Err(Error::ConversationMissing)
@@ -414,6 +425,22 @@ impl Agent {
             Ok(Err(error)) => Err(Error::Agent(error.message)),
         }
     }
+}
+
+/// The line to the connector has ended, for any reason.
+fn is_over(connection: &ConnectionTo<AgentRole>) -> bool {
+    connection.is_incoming_closed() || connection.termination().is_some()
+}
+
+/// True when the line broke before there was an answer. The library makes an
+/// error of its own then. That can come before the line counts as closed, so the
+/// error itself has to be asked. It must never look like an answer: nobody knows
+/// what the agent did.
+fn is_no_answer(
+    error: &agent_client_protocol::Error,
+    connection: &ConnectionTo<AgentRole>,
+) -> bool {
+    is_connection_terminated(error) || is_incoming_transport_closed(error) || is_over(connection)
 }
 
 fn without_mode(mut settings: Vec<Setting>) -> Vec<Setting> {

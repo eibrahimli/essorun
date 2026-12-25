@@ -37,7 +37,7 @@ use crate::{
 pub use messages::{Message, MessageEnd, Receipt, Said};
 pub use programs::Program;
 pub use projects::Removed;
-pub use recovery::{Recovery, STOPPED};
+pub use recovery::{Reason, Recovery};
 pub use sessions::{Details, Planned, Started};
 
 /// Each step leads to the next version. A step that was once released is never

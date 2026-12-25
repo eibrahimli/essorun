@@ -1,90 +1,25 @@
-//! `essorun daemon install`, without touching the real system: the home folder
-//! is a temporary one, and `systemctl` and `loginctl` are small scripts that
-//! only write down how they were called.
+//! `essorun daemon install`, without touching the real system.
 
 #![cfg(target_os = "linux")]
 
-use std::{os::unix::fs::PermissionsExt, path::PathBuf};
+use std::path::PathBuf;
 
-use crate::machine::Machine;
+use crate::programs::Place;
 
-struct Place {
-    machine: Machine,
-    programs: PathBuf,
-}
-
-impl Place {
-    fn new() -> Self {
-        let machine = Machine::new();
-        // The tool looks for the daemon in its own folder.
-        let programs = machine.home().join("pro grams%$");
-        std::fs::create_dir(&programs).unwrap();
-        let place = Self { machine, programs };
-        std::fs::copy(
-            env!("CARGO_BIN_EXE_essorun"),
-            place.programs.join("essorun"),
-        )
-        .unwrap();
-        let calls = place.machine.home().join("calls");
-        for name in ["systemctl", "loginctl"] {
-            place.script(
-                name,
-                &format!("echo {name} \"$@\" >> '{}'", calls.display()),
-            );
-        }
-        place.script("essorun-daemon", "exit 0");
-        place
-    }
-
-    fn script(&self, name: &str, text: &str) {
-        let file = self.programs.join(name);
-        std::fs::write(&file, format!("#!/bin/sh\n{text}\n")).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
-    fn run(&self, args: &[&str]) -> (bool, String) {
-        // Only our scripts are on the PATH, so the real ones cannot be found.
-        let mut command = std::process::Command::new(self.programs.join("essorun"));
-        command
-            .args(args)
-            .env_clear()
-            .env("HOME", self.machine.home())
-            .env("PATH", &self.programs)
-            .env("ESSORUN_START_PATIENCE", "0");
-        // We have just written this program. Another test that starts something
-        // at the same moment can hold it open a little longer.
-        let output = loop {
-            match command.output() {
-                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                output => break output.unwrap(),
-            }
-        };
-        let text = [output.stdout, output.stderr].concat();
-        let text = String::from_utf8(text).unwrap();
-        (output.status.success(), text)
-    }
-
-    fn unit(&self) -> PathBuf {
-        let home = self.machine.home();
-        home.join(".config/systemd/user/essorun.service")
-    }
-
-    fn calls(&self) -> String {
-        std::fs::read_to_string(self.machine.home().join("calls")).unwrap_or_default()
-    }
+fn unit_file(place: &Place) -> PathBuf {
+    let home = place.machine.home();
+    home.join(".config/systemd/user/essorun.service")
 }
 
 #[test]
 fn install_writes_the_service_and_uninstall_removes_it() {
     let place = Place::new();
     let (_, said) = place.run(&["daemon", "install"]);
-    let unit = std::fs::read_to_string(place.unit()).expect(&said);
+    let unit = std::fs::read_to_string(unit_file(&place)).expect(&said);
     for line in [
         "Delegate=yes",
         "Restart=on-failure",
-        "UMask=0077",
+        "LimitCORE=0",
         "WantedBy=default.target",
     ] {
         assert!(unit.lines().any(|one| one == line), "{line}: {unit}");
@@ -108,7 +43,7 @@ fn install_writes_the_service_and_uninstall_removes_it() {
 
     let (worked, said) = place.run(&["daemon", "uninstall"]);
     assert!(worked, "{said}");
-    assert!(!place.unit().exists());
+    assert!(!unit_file(&place).exists());
     assert!(said.contains("stay"), "it says what is kept: {said}");
     let disable = "systemctl --user disable --now essorun.service";
     assert!(place.calls().contains(disable));
@@ -135,7 +70,22 @@ fn install_says_when_the_daemon_is_missing() {
     std::fs::remove_file(place.programs.join("essorun-daemon")).unwrap();
     let (worked, said) = place.run(&["daemon", "install"]);
     assert!(!worked && said.contains("essorun-daemon"), "{said}");
-    assert!(!place.unit().exists());
+    assert!(!unit_file(&place).exists());
+}
+
+/// Without them no agent works, so the service is not even written.
+#[test]
+fn install_puts_the_connectors_there_first() {
+    let place = Place::new();
+    place.script("npm", "echo 'npm error code ENOTFOUND' >&2; exit 1");
+    let (worked, said) = place.run(&["daemon", "install"]);
+    assert!(!worked && said.contains("internet"), "{said}");
+    assert!(!unit_file(&place).exists());
+    assert_eq!(place.calls(), "");
+    place.good_npm();
+    place.run(&["daemon", "install"]);
+    assert!(unit_file(&place).exists());
+    assert!(place.connectors().join("node_modules").is_dir());
 }
 
 /// systemd itself must understand the file. It only reads it here.
@@ -145,7 +95,7 @@ fn systemd_understands_the_file() {
     place.run(&["daemon", "install"]);
     let check = std::process::Command::new("systemd-analyze")
         .args(["--user", "verify", "--man=no"])
-        .arg(place.unit())
+        .arg(unit_file(&place))
         .output();
     match check {
         Ok(output) => {

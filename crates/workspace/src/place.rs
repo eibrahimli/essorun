@@ -7,7 +7,10 @@
 use std::{
     ffi::{OsStr, OsString},
     fs, io,
-    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, PermissionsExt},
+    },
     path::{Component, Path, PathBuf},
 };
 
@@ -17,7 +20,7 @@ use crate::{
     delete,
     git::{self, Git, Input, line, problem},
     newest::newest,
-    stage::{check_out, stage},
+    stage::{check_out, look},
 };
 
 /// Holds the name of the branch that was made for the workspace.
@@ -188,6 +191,8 @@ async fn fill(
 ) -> Result<()> {
     let what = "make the branch";
     let own = own_folder(project, &workspace.folder)?.ok_or_else(|| not_ours(workspace))?;
+    // Git made it with the rights that it uses in the project.
+    fs::set_permissions(&workspace.folder, fs::Permissions::from_mode(0o700))?;
     fs::write(own.join(BRANCH), &workspace.branch)?;
     // An empty old value means that the branch must not exist.
     let args = ["update-ref", full_name, &workspace.start, ""];
@@ -358,8 +363,7 @@ pub async fn unmerged(project: &Project, workspace: &Workspace) -> Result<Unmerg
     let mut files = 0;
     if folder.symlink_metadata().is_ok() {
         let before = branch.unwrap_or_else(|| workspace.start.clone());
-        let staged = stage(project, &folder, &own, &before).await?;
-        files = staged.changed.saturating_add(staged.nested);
+        files = look(project, &folder, &own, &before).await?.count().await?;
     }
     Ok(Unmerged { commits, files })
 }
@@ -398,8 +402,11 @@ pub async fn commit(
             workspace.branch
         )));
     };
-    let staged = stage(project, &folder, &own, &parent).await?;
-    if staged.changed == 0 {
+    let look = look(project, &folder, &own, &parent).await?;
+    let staged = look.stage(project).await?;
+    if !staged.changed {
+        // A problem here only makes the next look slower.
+        let _ = staged.finish(project, &parent).await;
         return Ok(None);
     }
     staged.keep(project).await?;
@@ -419,11 +426,9 @@ pub async fn commit(
         &["update-ref", "-m", "commit", &full_name, &new, &parent],
     )
     .await?;
-    // Only for people and agents who look with "git status". The commit is done,
-    // and the next one does not need this, so a problem here does not matter.
-    let _ = Git::new(&own)
-        .run(what, &["read-tree", "-i", "--reset", &new])
-        .await;
+    // The commit is done, and the next one does not need this. So a problem here
+    // does not matter.
+    let _ = staged.finish(project, &new).await;
     Ok(Some(new))
 }
 

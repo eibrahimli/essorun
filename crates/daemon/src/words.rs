@@ -88,6 +88,61 @@ pub fn sentence(text: &str) -> String {
     if is_ended { text } else { text + "." }
 }
 
+/// Names a message in the middle of a sentence.
+fn named(message: &str) -> String {
+    format!("\"{}\"", title(message))
+}
+
+/// Says which messages were not sent and wait now. Nothing sends them by itself.
+/// "Continue" and "cancel" are what the user can do, on the command line and in
+/// the apps. Empty when none waits.
+pub fn still_waiting(messages: &[String]) -> String {
+    match messages {
+        [] => String::new(),
+        [one] => format!(
+            " Your message {} was not sent and still waits. It goes to the agent before your next \
+             one. Continue to send it now, or cancel to drop it.",
+            named(one)
+        ),
+        many => {
+            let names: Vec<String> = many.iter().map(|one| named(one)).collect();
+            format!(
+                " {} messages were not sent and still wait: {}. They go to the agent before your \
+                 next one. Continue to send them now, or cancel to drop them.",
+                many.len(),
+                names.join(", ")
+            )
+        }
+    }
+}
+
+/// Stands between the answers to two messages.
+pub fn is_next(message: &str) -> String {
+    format!("Now your message {} is sent.", named(message))
+}
+
+/// The user dropped these.
+pub fn dropped(messages: &[String]) -> String {
+    let names: Vec<String> = messages.iter().map(|one| named(one)).collect();
+    format!("You dropped what still waited: {}.", names.join(", "))
+}
+
+/// Nobody knows how much of `message` was carried out. `why` is a sentence.
+pub fn interrupted(why: &str, message: &str, waiting: &[String]) -> String {
+    let next = match waiting {
+        [] => " Send a new message to go on.".into(),
+        waiting => still_waiting(waiting),
+    };
+    format!(
+        "{why} The agent may already have your message {} or a part of it, so it is not sent again \
+         by itself. Look at what was done.{next}",
+        named(message)
+    )
+}
+
+/// Essorun was stopped, or found out later that it was.
+pub const STOPPED: &str = "Essorun or this machine stopped in the middle of the answer.";
+
 /// The first line of a message, as a name for the session.
 pub fn title(message: &str) -> String {
     const LONGEST: usize = 80;
@@ -119,6 +174,34 @@ mod tests {
         assert_eq!(sentence("it is broken"), "It is broken.");
         assert_eq!(sentence("It works.\n"), "It works.");
         assert_eq!(sentence("ä"), "Ä.");
+    }
+
+    #[test]
+    fn what_waits_is_always_named() {
+        let texts = |all: &[&str]| all.iter().map(|&one| one.into()).collect::<Vec<String>>();
+        assert_eq!(still_waiting(&[]), "");
+        let one = still_waiting(&texts(&["pay the bill\nand more"]));
+        assert!(
+            one.contains("Your message \"pay the bill\" was not sent"),
+            "{one}"
+        );
+        let two = still_waiting(&texts(&["a", "b"]));
+        assert!(
+            two.contains("2 messages") && two.contains("\"a\", \"b\""),
+            "{two}"
+        );
+
+        let text = interrupted("It stopped.", "one", &[]);
+        assert!(
+            text.contains("\"one\"") && text.contains("Send a new message"),
+            "{text}"
+        );
+        // "Send a new message" would lead the user to write the second one again.
+        let text = interrupted("It stopped.", "one", &texts(&["two"]));
+        assert!(
+            text.contains("\"two\"") && !text.contains("Send a new"),
+            "{text}"
+        );
     }
 
     #[test]

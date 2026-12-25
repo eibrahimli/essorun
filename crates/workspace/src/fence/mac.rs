@@ -17,9 +17,11 @@ use std::{
 use tokio::process::Command;
 
 use super::{
-    Plan,
+    Plan, Start,
     family::{Mark, OPEN_FILE},
 };
+
+use crate::Result;
 
 const PROGRAM: &str = "/usr/bin/sandbox-exec";
 
@@ -53,9 +55,17 @@ const INTERNET: &str = r#"(allow system-socket)
   (global-name "com.apple.trustd.agent"))
 "#;
 
-pub fn command(plan: &Plan, mark: &Mark, first_step: &[OsString]) -> Command {
+/// Line 5 is for the report of the first step.
+const START: &str = r#"exec 5>&1 1>&2
+if [ -n "$ESSORUN_OUTPUT" ]; then exec 1>"$ESSORUN_OUTPUT"; unset ESSORUN_OUTPUT; fi
+exec "$0" "$@""#;
+
+/// Other users can see the names of the folders here, but not the command. The
+/// Mac has no other way for parameters.
+pub fn start(plan: &Plan, mark: &Mark, first_step: &[OsString]) -> Result<Start> {
     let (profile, names) = profile(plan);
-    let mut command = Command::new(PROGRAM);
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", START, PROGRAM]);
     for (name, path) in names {
         let mut pair = OsString::from(name);
         pair.push("=");
@@ -68,7 +78,13 @@ pub fn command(plan: &Plan, mark: &Mark, first_step: &[OsString]) -> Command {
         .args(["/bin/sh", "-c", OPEN_FILE, "sh"])
         .arg(&mark.file);
     command.args(first_step).current_dir(&plan.workspace);
-    command
+    let (report, reporter) = std::io::pipe()?;
+    Ok(Start {
+        command,
+        input: Vec::new(),
+        report: report.into(),
+        reporter: reporter.into(),
+    })
 }
 
 fn profile(plan: &Plan) -> (String, Vec<(String, &OsStr)>) {
@@ -129,6 +145,7 @@ mod tests {
             writable: vec!["/a/temp".into(), bad.into()],
             hidden: vec!["/a/keys".into(), format!("{bad}/key").into()],
             internet: false,
+            own_sockets: false,
         };
         let (text, names) = profile(&plan);
         assert!(!text.contains("(allow default)") && !text.contains("/a"));
@@ -151,6 +168,7 @@ mod tests {
             writable: vec!["/a/temp".into(), "/a/private/caches/one".into()],
             hidden: vec!["/a/private".into(), "/a/other".into()],
             internet: false,
+            own_sockets: false,
         };
         let (text, names) = profile(&plan);
         let seen: Vec<&OsStr> = names

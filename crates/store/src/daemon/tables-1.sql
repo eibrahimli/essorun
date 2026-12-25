@@ -18,6 +18,8 @@ CREATE TABLE sessions (
     changed INTEGER NOT NULL,
     -- The number of the newest entry.
     newest INTEGER NOT NULL DEFAULT 0,
+    -- Entries up to this number survive a power cut.
+    durable INTEGER NOT NULL DEFAULT 0,
     branch TEXT NOT NULL,
     workspace TEXT NOT NULL,
     -- How often the workspace was begun. More than once means that an earlier
@@ -66,6 +68,8 @@ CREATE TABLE open_questions (
 -- Programs of a session that may still run. They outlive their session on purpose.
 CREATE TABLE programs (
     session TEXT NOT NULL,
+    -- The start of the machine from which the start time counts.
+    boot TEXT NOT NULL,
     pid INTEGER NOT NULL,
     started INTEGER NOT NULL
 ) STRICT;

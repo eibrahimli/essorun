@@ -1,0 +1,189 @@
+//! A disk that is really full.
+
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+    time::{Duration, Instant},
+};
+
+use essorun_core::api::{Reply, Request, SessionState};
+
+use crate::machine::{Machine, eventually};
+
+/// Runs the tests below once more, in a small `/tmp` of their own.
+#[test]
+fn a_full_disk() {
+    let output = std::process::Command::new("bwrap")
+        .args([
+            "--dev-bind",
+            "/",
+            "/",
+            "--size",
+            "40000000",
+            "--tmpfs",
+            "/tmp",
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "full_disk::",
+            "--ignored",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .output();
+    let Ok(output) = output else {
+        eprintln!("NOT TESTED HERE: there is no bubblewrap");
+        return;
+    };
+    let text = [output.stdout, output.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    if !text.contains("running ") {
+        eprintln!("NOT TESTED HERE: bubblewrap does not work: {text}");
+        return;
+    }
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("3 passed"), "{text}");
+}
+
+/// False when this is the normal disk. Then nothing is filled.
+fn is_small() -> bool {
+    let output = std::process::Command::new("df")
+        .args(["-k", "/tmp"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let size = text
+        .lines()
+        .nth(1)
+        .and_then(|line| line.split_whitespace().nth(1)?.parse().ok());
+    size.is_some_and(|size: u64| size < 100_000)
+}
+
+fn fill(machine: &Machine) -> std::path::PathBuf {
+    let path = machine.home().join("fill");
+    let mut file = File::create(&path).unwrap();
+    for size in [64 * 1024, 4096, 512, 1] {
+        while file.write_all(&vec![1; size]).is_ok() {}
+    }
+    path
+}
+
+/// `None` when there is no answer in time.
+fn ask_for(machine: &Machine, request: &Request, longest: Duration) -> Option<Reply> {
+    let mut stream = UnixStream::connect(machine.folder().join("private/daemon.sock")).ok()?;
+    stream.set_read_timeout(Some(longest)).unwrap();
+    let line = serde_json::to_string(request).unwrap() + "\n";
+    stream.write_all(line.as_bytes()).unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+#[test]
+#[ignore = "the first test starts this with a small disk"]
+fn a_full_disk_loses_nothing_and_the_user_can_still_stop() {
+    if !is_small() {
+        return;
+    }
+    let mut machine = Machine::with_real_workspaces(false);
+    machine.start();
+    machine.add_project();
+    let works = machine.start_session("say begin\nwait 1500\nsay the end of the work");
+    let other = machine.start_session("say hello");
+    let long = machine.start_session("say begin\nwait 4000\nsay more\nwait 60000");
+    machine.wait_for(&other, SessionState::Ready);
+    machine.wait_for_word(&works, "text: begin");
+    machine.wait_for_word(&long, "text: begin");
+    let filled = fill(&machine);
+    let began = Instant::now();
+    let said = machine.try_to_say(&other, "say too much");
+    eprintln!("a new message, after {:?}: {said:?}", began.elapsed());
+    std::thread::sleep(Duration::from_secs(5));
+    eprintln!("the state after the work: {:?}", machine.info(&works).state);
+    let status = ask_for(&machine, &Request::Status, Duration::from_secs(10));
+    eprintln!("status: {status:?}");
+    let cancel = Request::Cancel {
+        session: long.clone(),
+    };
+    let began = Instant::now();
+    let stopped = ask_for(&machine, &cancel, Duration::from_secs(15));
+    eprintln!(
+        "cancel with a full disk, after {:?}: {stopped:?}",
+        began.elapsed()
+    );
+
+    // It dies now, and the disk is still full.
+    machine.kill();
+    machine.spawn();
+    std::thread::sleep(Duration::from_secs(2));
+    eprintln!("the log:\n{}", machine.log());
+    std::fs::remove_file(filled).unwrap();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| machine.kill()));
+    machine.start();
+    for id in [&works, &long, &other] {
+        let state = eventually("it rests", || {
+            let state = machine.info(id).state;
+            (!matches!(state, SessionState::Working | SessionState::Preparing)).then_some(state)
+        });
+        eprintln!("{state:?}: {:#?}", machine.story(id));
+    }
+    eprintln!("{:?}", machine.messages());
+    assert_eq!(machine.messages().len(), 3);
+    assert_eq!(stopped, Some(Reply::Done), "the user cannot stop the agent");
+}
+
+/// Without a kill, everything is there when the disk has space again.
+#[test]
+#[ignore = "the first test starts this with a small disk"]
+fn work_is_saved_when_the_disk_has_space_again() {
+    if !is_small() {
+        return;
+    }
+    let mut machine = Machine::with_real_workspaces(false);
+    machine.start();
+    machine.add_project();
+    let works = machine.start_session("say begin\nwait 1500\nsay the end of the work");
+    machine.wait_for_word(&works, "text: begin");
+    let filled = fill(&machine);
+    std::thread::sleep(Duration::from_secs(4));
+    let state = machine.info(&works).state;
+    std::fs::remove_file(filled).unwrap();
+    machine.wait_for(&works, SessionState::Ready);
+    let story = machine.story(&works).join("\n");
+    eprintln!("{state:?} with a full disk\n{story}");
+    assert!(story.contains("the end of the work"));
+    assert_eq!(machine.messages().len(), 1);
+}
+
+/// The agent is ended in any case. The session itself cannot be deleted now, and
+/// the user is told why.
+#[test]
+#[ignore = "the first test starts this with a small disk"]
+fn a_delete_ends_the_agent_even_when_nothing_can_be_saved() {
+    if !is_small() {
+        return;
+    }
+    let mut machine = Machine::with_real_workspaces(false);
+    machine.start();
+    machine.add_project();
+    let id = machine.start_session("say begin\nwait 1000\nsay more\nwait 60000");
+    machine.wait_for_word(&id, "text: begin");
+    let filled = fill(&machine);
+    std::thread::sleep(Duration::from_secs(2));
+    let delete = Request::Delete {
+        session: id.clone(),
+        anyway: true,
+    };
+    let reply = ask_for(&machine, &delete, Duration::from_secs(15));
+    let Some(Reply::Problem(problem)) = reply else {
+        panic!("{reply:?}")
+    };
+    assert!(problem.to_string().contains("disk is full"), "{problem}");
+    assert!(machine.programs().is_empty(), "the agent still works");
+    std::fs::remove_file(filled).unwrap();
+    machine.wait_for(&id, SessionState::Interrupted);
+    assert!(machine.story(&id).join("\n").contains("text: beginmore"));
+    assert_eq!(machine.ask(delete), Reply::Done);
+}

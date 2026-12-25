@@ -7,9 +7,11 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    fs::File,
+    fs::{self, File},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -83,10 +85,22 @@ pub fn environment(git_folder: &Path, more: &[(&str, &OsStr)]) -> Vec<(OsString,
 }
 
 pub fn path() -> Result<PathBuf> {
-    program("git").ok_or_else(|| Error::Git {
+    static REAL: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let git = program("git").ok_or_else(|| Error::Git {
         what: "start",
         reason: "it is not installed".into(),
-    })
+    })?;
+    // On the Mac, this one is only a guide that looks for the real one each time.
+    if cfg!(target_os = "macos") && git == Path::new("/usr/bin/git") {
+        let real = REAL.get_or_init(|| {
+            let mut guide = std::process::Command::new("/usr/bin/xcrun");
+            let answer = guide.args(["--find", "git"]).output().ok()?;
+            let real = PathBuf::from(line(&answer.stdout));
+            (real.is_absolute() && real.is_file()).then_some(real)
+        });
+        return Ok(real.clone().unwrap_or(git));
+    }
+    Ok(git)
 }
 
 /// What a command reads.
@@ -118,10 +132,29 @@ impl Git {
     /// The Git folder is named, and there is no work tree. So the current folder
     /// is one in which nothing can be found.
     pub fn command<A: AsRef<OsStr>>(&self, args: &[A]) -> Result<Command> {
-        let mut command = plain_command()?;
+        let mut command = clean_command("/bin/sh".as_ref());
         command.envs(environment(&self.folder, &[]));
-        command.args(args).current_dir("/");
+        // The daemon closes everything that it makes to other users. In the
+        // folder of the user, Git has to do what it does for the user.
+        command.args(["-c", r#"umask "$0" && exec "$@""#, &self.umask()]);
+        command.arg(path()?).args(args).current_dir("/");
         Ok(command)
+    }
+
+    /// The rights that new files do not get. We do not know the setting of the
+    /// user, but the folder of all objects was made with it. Git itself adds what
+    /// `core.sharedRepository` says.
+    fn umask(&self) -> String {
+        let folder = self.folder.join("objects");
+        let common = fs::read_to_string(self.folder.join("commondir"));
+        let folder = match common {
+            Ok(common) => self.folder.join(common.trim_end()).join("objects"),
+            Err(_) => folder,
+        };
+        let mode = folder
+            .metadata()
+            .map_or(0o700, |data| data.permissions().mode());
+        format!("{:03o}", !mode & 0o077)
     }
 
     /// `None` when Git says no.
@@ -176,14 +209,18 @@ impl Git {
 /// Git as the user would start it, but without the variables that could lead it
 /// somewhere else.
 pub fn plain_command() -> Result<Command> {
-    let mut command = Command::new(path()?);
+    Ok(clean_command(&path()?))
+}
+
+fn clean_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"GIT_") {
             command.env_remove(name);
         }
     }
     command.env_remove("EMAIL");
-    Ok(command)
+    command
 }
 
 pub async fn run(command: Command, input: Input) -> Result<Answer> {

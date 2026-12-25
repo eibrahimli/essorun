@@ -5,36 +5,33 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::OnceLock,
+    process::{Child, Command, ExitCode, Stdio},
     time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
 
-/// Builds the daemon when needed and says where it is.
-fn daemon_program() -> &'static Path {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let output = Command::new(cargo)
-            // With the whole workspace in mind, finished libraries are used again.
-            .args(["build", "--quiet", "--workspace", "--bin", "essorun-daemon"])
-            .args(["--message-format", "json-render-diagnostics"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .stderr(Stdio::inherit())
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "the daemon could not be built");
-        let text = String::from_utf8(output.stdout).unwrap();
-        let lines = text
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok());
-        let mut programs =
-            lines.filter_map(|line: Value| Some(PathBuf::from(line["executable"].as_str()?)));
-        let is_daemon = |path: &PathBuf| path.ends_with("essorun-daemon");
-        programs.find(is_daemon).expect("cargo names the program")
-    })
+/// This test program can also be the daemon. A second `cargo build` for the real
+/// program would compile nearly everything once more, because it needs other
+/// parts of the libraries. The tests of the daemon use the real program, and
+/// both do nothing but call this function.
+#[test]
+#[ignore = "the other tests start this as their daemon"]
+fn the_daemon() {
+    // Somebody who runs all tests by hand must not get a daemon for the real
+    // home folder.
+    if std::env::var_os("ESSORUN_TEST").is_none() {
+        return;
+    }
+    let worked = essorun_daemon::run_until_stopped() == ExitCode::SUCCESS;
+    std::process::exit(if worked { 0 } else { 1 });
+}
+
+fn daemon_program() -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["machine::the_daemon", "--exact", "--ignored", "--nocapture"]);
+    command.stdout(Stdio::null());
+    command
 }
 
 pub struct Said {
@@ -60,7 +57,10 @@ impl Said {
 }
 
 pub struct Machine {
-    home: tempfile::TempDir,
+    /// Removed at the end.
+    _folder: tempfile::TempDir,
+    /// Its name has a space, as the usual folder of Essorun on a Mac.
+    home: PathBuf,
     daemon: Option<Child>,
 }
 
@@ -68,12 +68,14 @@ impl Machine {
     /// Nothing runs yet.
     pub fn new() -> Self {
         // The usual place on a Mac has a name that is too long for a socket.
-        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let folder = tempfile::tempdir_in("/tmp").unwrap();
+        let home = folder.path().canonicalize().unwrap().join("a home");
         for name in ["my-app", "fake"] {
             let mut make = std::fs::DirBuilder::new();
-            make.mode(0o700).create(home.path().join(name)).unwrap();
+            make.recursive(true).mode(0o700);
+            make.create(home.join(name)).unwrap();
         }
-        let project = home.path().join("my-app");
+        let project = home.join("my-app");
         let git = |args: &[&str]| {
             let git = Command::new("git")
                 .args(args)
@@ -87,7 +89,11 @@ impl Machine {
         std::fs::write(project.join("README.md"), "hello\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "--quiet", "--message", "first"]);
-        Self { home, daemon: None }
+        Self {
+            _folder: folder,
+            home,
+            daemon: None,
+        }
     }
 
     pub fn running() -> Self {
@@ -98,19 +104,37 @@ impl Machine {
     }
 
     pub fn home(&self) -> &Path {
-        self.home.path()
+        &self.home
+    }
+
+    /// Where the tool and the daemon find each other.
+    pub fn folder(&self) -> PathBuf {
+        self.home().join(if cfg!(target_os = "macos") {
+            "Library/Application Support/Essorun"
+        } else {
+            ".local/share/essorun"
+        })
     }
 
     pub fn start(&mut self) {
-        let settings = json!({
-            "agent": [
-                essorun_fake_agent::path(),
-                "--state",
-                self.home().join("fake"),
-            ],
-            "plain_workspaces": true,
-        });
-        let daemon = Command::new(daemon_program())
+        self.start_behind(None);
+    }
+
+    /// `shell` can change what the agent says. `$@` in it starts the agent.
+    pub fn start_behind(&mut self, shell: Option<&str>) {
+        let mut agent = json!([
+            essorun_fake_agent::path(),
+            "--state",
+            self.home().join("fake"),
+        ]);
+        if let Some(shell) = shell {
+            let mut all = json!(["/bin/sh", "-c", shell, "sh"]);
+            let agent = agent.as_array_mut().unwrap();
+            all.as_array_mut().unwrap().append(agent);
+            *agent = all.as_array().unwrap().clone();
+        }
+        let settings = json!({ "agent": agent, "plain_workspaces": true });
+        let daemon = daemon_program()
             .env_remove("ESSORUN_FOLDER")
             .env("HOME", self.home())
             .env("ESSORUN_TEST", settings.to_string())
@@ -118,12 +142,7 @@ impl Machine {
             .stderr(Stdio::null())
             .spawn();
         self.daemon = Some(daemon.unwrap());
-        let place = if cfg!(target_os = "macos") {
-            "Library/Application Support/Essorun/private/daemon.sock"
-        } else {
-            ".local/share/essorun/private/daemon.sock"
-        };
-        let socket = self.home().join(place);
+        let socket = self.folder().join("private/daemon.sock");
         eventually("the daemon answers", || {
             let mut stream = UnixStream::connect(&socket).ok()?;
             stream.write_all(b"\"projects\"\n").ok()?;

@@ -1,7 +1,7 @@
 //! The most important rule: a message never reaches an agent twice, and
 //! finished work is never lost. The daemon is killed at every step.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 
 use essorun_agent::process;
 use essorun_core::{
@@ -282,93 +282,153 @@ fn a_delete_goes_on_after_every_kill() {
     }
 }
 
-/// A small random number generator, so that a failed run can be repeated.
-struct Chance(u64);
+/// Two messages wait, because the agent could not start. Then it can.
+fn two_messages(first: &str, second: &str) -> (Machine, Id) {
+    let mut machine = Machine::new();
+    machine.set_agent(&["--signed-out"]);
+    machine.start();
+    machine.add_project();
+    let id = machine.start_session(first);
+    machine.wait_for(&id, SessionState::Failed);
+    let told = machine.story(&id).pop().unwrap();
+    assert!(
+        told.contains("still waits") && told.contains("Continue"),
+        "{told}"
+    );
+    machine.stop();
+    machine.set_agent(&[]);
+    machine.start();
+    machine.say(&id, second);
+    (machine, id)
+}
 
-impl Chance {
-    fn below(&mut self, most: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % most
+fn go_on(machine: &Machine, session: &Id) -> Reply {
+    let session = session.clone();
+    machine.ask(Request::Continue { session })
+}
+
+fn cancel(machine: &Machine, session: &Id) -> Reply {
+    let session = session.clone();
+    machine.ask(Request::Cancel { session })
+}
+
+/// The first message is interrupted. The user must learn that the second one
+/// was not sent, or would write it again and have it twice.
+#[test]
+fn what_waits_behind_an_interrupted_message_is_named_and_not_sent() {
+    for how in ["kill", "stop", "crash", "hang"] {
+        let first = match how {
+            "crash" => "say one\nwait 300\ncrash",
+            "hang" => "say one\nrun sleep 300",
+            _ => "say one\nwait 60000",
+        };
+        let (mut machine, id) = two_messages(first, "say pay the bill");
+        machine.wait_for_word(&id, "text: one");
+        match how {
+            "kill" => machine.kill(),
+            "stop" => drop(machine.stop()),
+            "hang" => {
+                machine.wait_for_word(&id, "sleep 300");
+                assert_eq!(cancel(&machine, &id), Reply::Done);
+            }
+            _ => {}
+        }
+        if ["kill", "stop"].contains(&how) {
+            machine.start();
+        }
+        machine.wait_for(&id, SessionState::Interrupted);
+        let told = machine.story(&id).pop().unwrap();
+        for part in [
+            "your message \"say one\"",
+            "\"say pay the bill\" was not sent and still waits",
+            "goes to the agent before your next one",
+        ] {
+            assert!(told.contains(part), "{how}: {told}");
+        }
+        assert!(!told.contains("Send a new message"), "{how}: {told}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(machine.messages().len(), 1, "{how}: it was sent by itself");
+
+        assert_eq!(go_on(&machine, &id), Reply::Done);
+        machine.wait_for(&id, SessionState::Ready);
+        assert_eq!(count(&machine, "say pay the bill"), 1, "{how}");
+        let reply = go_on(&machine, &id);
+        assert!(matches!(reply, Reply::Problem(_)), "{how}: {reply:?}");
     }
 }
 
+/// The user stops the agent. It must not begin with something else.
 #[test]
-fn killed_at_random_moments() {
-    let seed = std::env::var("ESSORUN_SEED").ok();
-    let seed = seed.and_then(|seed| seed.parse().ok()).unwrap_or_else(|| {
-        let now = essorun_core::api::Moment::now().0;
-        now.unsigned_abs() | 1
-    });
-    eprintln!("to repeat this: ESSORUN_SEED={seed}");
-    let mut chance = Chance(seed);
-    let mut machine = Machine::running();
-    let first: Vec<Id> = (0..3)
-        .map(|number| machine.start_session(&format!("say first-{number}")))
-        .collect();
-    // Every message that the daemon accepted, or perhaps accepted.
-    let mut messages: BTreeMap<String, Id> = first
-        .iter()
-        .enumerate()
-        .map(|(number, id)| (format!("say first-{number}"), id.clone()))
-        .collect();
-    for round in 0..14 {
-        std::thread::sleep(Duration::from_millis(chance.below(500)));
-        for (number, id) in first.iter().enumerate() {
-            let text = format!("say {round}-{number} | wait 30 | say end-{round}-{number}");
-            let request = Request::Say {
-                id: Id::random(),
-                session: id.clone(),
-                text: text.replace(" | ", "\n"),
-            };
-            if machine.ask(request) == Reply::Done {
-                messages.insert(text, id.clone());
-            }
-            std::thread::sleep(Duration::from_millis(chance.below(40)));
-        }
-        machine.kill();
-        machine.start();
-    }
-    // Everything that waits is sent now, and nothing else.
-    for id in &first {
-        eventually("it comes to rest", || {
-            let state = machine.info(id).state;
-            matches!(state, SessionState::Ready | SessionState::Interrupted).then_some(())
-        });
-        if machine.info(id).state == SessionState::Interrupted {
-            machine.say(id, "say go on");
-            machine.wait_for(id, SessionState::Ready);
-        }
-    }
-    let sent = machine.messages();
-    let (mut answered, mut unknown) = (0, 0);
-    for (text, id) in &messages {
-        let times = sent.iter().filter(|one| *one == text).count();
-        assert!(times <= 1, "{text} was sent {times} times");
-        let story = machine.story(id);
-        let from = story
-            .iter()
-            .position(|line| *line == format!("user: {}", text.replace(" | ", "\n")))
-            .unwrap_or_else(|| panic!("{text} is not in the history: {story:#?}"));
-        let end = story[from..]
-            .iter()
-            .find(|line| line.starts_with("Ready") || line.starts_with("Interrupted"))
-            .unwrap_or_else(|| panic!("{text} has no end: {story:#?}"));
-        if end.starts_with("Interrupted") {
-            unknown += 1;
-        } else {
-            assert_eq!(times, 1, "{text} was lost: {story:#?}");
-            answered += 1;
-        }
-    }
-    let stories = first.iter().map(|id| machine.story(id).join("\n"));
-    let resumed = stories.map(|story| story.matches("had not reached").count());
-    eprintln!(
-        "{answered} answered, {unknown} interrupted; {} times a message waited during a restart",
-        resumed.sum::<usize>()
+fn after_a_cancel_nothing_is_sent_by_itself() {
+    let (machine, id) = two_messages("say one\nwait 60000", "say two");
+    machine.wait_for_word(&id, "text: one");
+    assert_eq!(cancel(&machine, &id), Reply::Done);
+    machine.wait_for(&id, SessionState::Ready);
+    let told = machine.story(&id).pop().unwrap();
+    assert!(told.contains("You stopped the agent."), "{told}");
+    assert!(told.contains("\"say two\" was not sent"), "{told}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(machine.messages().len(), 1, "the agent works again");
+    // It waits until the next message, and goes first.
+    machine.say(&id, "say three");
+    machine.wait_for(&id, SessionState::Ready);
+    assert_eq!(machine.messages()[1..], ["say two", "say three"]);
+    let story = machine.story(&id);
+    let end = [
+        "user: say three",
+        "Working",
+        "text: two",
+        "Working: Now your message \"say three\" is sent.",
+        "text: three",
+        "Ready",
+    ];
+    assert_eq!(story[story.len() - end.len()..], end);
+}
+
+/// The same before the first message was sent: it waits, and a second cancel
+/// drops it.
+#[test]
+fn a_cancel_before_sending_keeps_the_message_until_it_is_dropped() {
+    let machine = Machine::with_limits(json!({ "working": 1 }));
+    let works = machine.start_session("wait 60000");
+    machine.wait_for(&works, SessionState::Working);
+    let waits = machine.start_session("say later");
+    machine.wait_for(&waits, SessionState::Waiting);
+    assert_eq!(cancel(&machine, &waits), Reply::Done);
+    machine.wait_for(&waits, SessionState::Ready);
+    let told = machine.story(&waits).pop().unwrap();
+    assert!(told.contains("\"say later\" was not sent"), "{told}");
+    assert_eq!(cancel(&machine, &waits), Reply::Done);
+    let told = machine.story(&waits).pop().unwrap();
+    assert!(
+        told.contains("You dropped what still waited: \"say later\""),
+        "{told}"
     );
-    assert!(answered > 0);
+    assert_eq!(cancel(&machine, &works), Reply::Done);
+    machine.wait_for(&works, SessionState::Ready);
+    machine.say(&waits, "say new");
+    machine.wait_for(&waits, SessionState::Ready);
+    assert_eq!(count(&machine, "say later"), 0);
+}
+
+/// An error of the agent ends the work too. The next message may only make sense
+/// after the first one worked.
+#[test]
+fn after_an_error_nothing_is_sent_by_itself() {
+    let (machine, id) = two_messages("say one\nfail no credit", "say two");
+    machine.wait_for_word(&id, "no credit");
+    machine.wait_for(&id, SessionState::Failed);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(machine.messages().len(), 1);
+    let told = machine.story(&id).pop().unwrap();
+    assert!(told.contains("\"say two\" was not sent"), "{told}");
+    // An archived session is opened again, as with a message.
+    let session = id.clone();
+    machine.ask(Request::Archive { session });
+    assert_eq!(go_on(&machine, &id), Reply::Done);
+    machine.wait_for(&id, SessionState::Ready);
+    assert!(!machine.info(&id).archived);
+    assert_eq!(machine.messages().len(), 2);
 }
 
 /// Git is slow in a large project. The user must not wait for it, and it must

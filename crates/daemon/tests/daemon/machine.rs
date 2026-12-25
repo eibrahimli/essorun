@@ -13,12 +13,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(target_os = "linux")]
 use essorun_agent::process;
 use essorun_core::{
     api::{Entry, Item, NewSession, ProjectSettings, Reply, Request, SessionInfo, SessionState},
     id::Id,
 };
+use essorun_store::daemon::DaemonStore;
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
@@ -35,6 +35,8 @@ pub struct Machine {
     home: PathBuf,
     /// What the daemon reads from `ESSORUN_TEST`.
     pub settings: Value,
+    /// What the running daemon got.
+    started_with: String,
     daemon: Option<Child>,
 }
 
@@ -67,6 +69,7 @@ impl Machine {
             _folder: temporary,
             home,
             settings: json!({ "plain_workspaces": !real, "limits": {} }),
+            started_with: String::new(),
             daemon: None,
         };
         machine.set_agent(&[]);
@@ -128,6 +131,64 @@ impl Machine {
         std::fs::read_to_string(self.home().join("daemon.log")).unwrap_or_default()
     }
 
+    /// Everything that helps to understand a test that failed on a machine that
+    /// we cannot look at. It must work in every state, so nothing here can fail.
+    fn describe(&self) -> String {
+        let mut text = format!("\n=== the machine ===\nsettings: {}\n", self.started_with);
+        let alive = |pid| process::list().iter().any(|one| one.pid == pid);
+        text += &match self.daemon.as_ref().map(|daemon| daemon.id() as i32) {
+            Some(pid) => format!("the daemon: {pid}, alive: {}\n", alive(pid)),
+            None => "the daemon: not running\n".into(),
+        };
+        let socket = self.folder().join("private/daemon.sock");
+        let answers = answers_within(&socket, Duration::from_secs(3));
+        text += &format!("it answers: {}\n", answers.is_some());
+        text += &format!("messages that reached the agent: {:?}\n", self.messages());
+        let ps = Command::new("ps")
+            .args(["-axww", "-o", "pid=,ppid=,pgid=,etime=,command="])
+            .output();
+        let all = ps.map(|ps| String::from_utf8_lossy(&ps.stdout).into_owned());
+        let home = self.home.display().to_string();
+        let family = self
+            .daemon
+            .as_ref()
+            .map(|one| process::family(one.id() as i32));
+        let family = family.unwrap_or_default();
+        for line in all.unwrap_or_default().lines() {
+            let pid = line
+                .split_whitespace()
+                .next()
+                .and_then(|pid| pid.parse().ok());
+            if line.contains(&home) || family.iter().any(|one| Some(one.pid) == pid) {
+                text += &format!("program: {}\n", line.chars().take(300).collect::<String>());
+            }
+        }
+        text += &self
+            .describe_store()
+            .unwrap_or_else(|error| format!("database: {error}\n"));
+        text + "the log of the daemon:\n" + &self.log()
+    }
+
+    fn describe_store(&self) -> essorun_store::Result<String> {
+        let file = self.folder().join("private/daemon.db");
+        if !file.exists() {
+            return Ok("database: none\n".into());
+        }
+        let store = DaemonStore::open_to_read(&file)?;
+        let mut text = String::new();
+        for info in [store.sessions(false)?, store.sessions(true)?].concat() {
+            let details = store.details(&info.id)?;
+            text += &format!("session: {details:?}\n");
+            text += &format!("  a message waits: {}\n", store.has_waiting(&info.id)?);
+            let entries = store.read(&info.id, info.newest.saturating_sub(30), 30)?;
+            for line in story(&entries.unwrap_or((info, Vec::new())).1) {
+                let line: String = line.chars().take(300).collect();
+                text += &format!("  {line:?}\n");
+            }
+        }
+        Ok(text + &format!("saved programs: {:?}\n", store.programs(&boot())?))
+    }
+
     /// Everything that really reached the agent.
     pub fn messages(&self) -> Vec<String> {
         essorun_fake_agent::messages(&self.fake())
@@ -176,6 +237,7 @@ impl Machine {
     /// Does not wait until the daemon answers. It may even die before that.
     pub fn spawn(&mut self) {
         assert!(self.daemon.is_none(), "it runs already");
+        self.started_with = self.settings.to_string();
         self.daemon = Some(self.command().spawn().unwrap());
     }
 
@@ -364,22 +426,14 @@ impl Machine {
     /// Programs that belong to this machine: agents and what they started.
     #[cfg(target_os = "linux")]
     pub fn programs(&self) -> Vec<i32> {
-        let temp = format!("TMPDIR={}", self.folder().join("temp").display());
-        let private = self.folder().join("private").display().to_string();
-        let read = |pid: &i32, what: &str| {
-            let text = std::fs::read(format!("/proc/{pid}/{what}")).unwrap_or_default();
-            let words = text.split(|byte| *byte == 0);
-            let words = words.map(|word| String::from_utf8_lossy(word).into_owned());
-            words.collect::<Vec<_>>()
-        };
+        let temp = format!("TMPDIR={}", self.home.display());
         let ours = |pid: &i32| {
-            let is_sandbox = |words: Vec<String>| {
-                words.contains(&private) && words.iter().any(|word| word == "--die-with-parent")
-            };
-            read(pid, "environ")
-                .iter()
-                .any(|one| one.starts_with(&temp))
-                || is_sandbox(read(pid, "cmdline"))
+            let environment = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+            let mut all = environment.split(|byte| *byte == 0);
+            // Git and its hooks work in the project.
+            let works_here = std::fs::read_link(format!("/proc/{pid}/cwd"));
+            all.any(|one| one.starts_with(temp.as_bytes()))
+                || works_here.is_ok_and(|folder| folder.starts_with(&self.home))
         };
         let all = process::list().into_iter().map(|process| process.pid);
         all.filter(ours).collect()
@@ -404,7 +458,7 @@ impl Machine {
 impl Drop for Machine {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            eprintln!("the log of the daemon:\n{}", self.log());
+            eprintln!("{}", self.describe());
         }
         if let Some(mut daemon) = self.daemon.take() {
             let _ = kill(Pid::from_raw(daemon.id() as i32), Signal::SIGTERM);
@@ -457,7 +511,12 @@ pub fn story(history: &[Entry]) -> Vec<String> {
 /// Only a real answer counts. For a moment after a kill, the system still takes
 /// a line to the old daemon.
 fn answers(socket: &Path) -> Option<()> {
+    answers_within(socket, PATIENCE)
+}
+
+fn answers_within(socket: &Path, time: Duration) -> Option<()> {
     let mut stream = UnixStream::connect(socket).ok()?;
+    stream.set_read_timeout(Some(time)).ok()?;
     stream.write_all(b"\"projects\"\n").ok()?;
     let mut line = String::new();
     let read = BufReader::new(stream).read_line(&mut line).ok()?;
@@ -536,6 +595,18 @@ impl Device {
 /// sandbox of `essorun_workspace` instead of plain Git worktrees.
 pub fn real_workspaces() -> bool {
     std::env::var_os("ESSORUN_REAL_WORKSPACES").is_some()
+}
+
+/// The name of the present start of the machine, as the daemon finds it.
+pub fn boot() -> String {
+    let name = if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap()
+    } else {
+        let mut sysctl = Command::new("/usr/sbin/sysctl");
+        let output = sysctl.args(["-n", "kern.bootsessionuuid"]).output();
+        String::from_utf8(output.unwrap().stdout).unwrap()
+    };
+    name.trim().to_owned()
 }
 
 /// Tries again and again until there is an answer.

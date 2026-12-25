@@ -97,6 +97,7 @@ impl Collector {
     pub fn push(&mut self, item: Item) {
         self.close();
         self.since.get_or_insert_with(Instant::now);
+        self.bytes += size(&item);
         self.items.push(item);
     }
 
@@ -123,11 +124,32 @@ impl Collector {
         self.items.len() >= MANY_ITEMS || self.bytes >= MANY_BYTES
     }
 
+    /// How much text waits here, in bytes.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub fn take(&mut self) -> Vec<Item> {
         self.close();
         self.since = None;
         self.bytes = 0;
         std::mem::take(&mut self.items)
+    }
+}
+
+/// About how much memory an entry needs. Only texts can be large.
+fn size(item: &Item) -> usize {
+    match item {
+        Item::User { text }
+        | Item::Text { text }
+        | Item::Thought { text }
+        | Item::Notice { text } => text.len(),
+        Item::Tool(step) | Item::Question { step, .. } => {
+            let texts = [&step.title, &step.input, &step.output, &step.more_output];
+            texts.into_iter().flatten().map(String::len).sum()
+        }
+        Item::Plan { steps } => steps.iter().map(|step| step.text.len()).sum(),
+        Item::Answered { .. } | Item::State { .. } => 0,
     }
 }
 

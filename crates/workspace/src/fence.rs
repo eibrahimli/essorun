@@ -7,6 +7,7 @@
 //! and then becomes the command. Without this word the command never started,
 //! so a broken fence is never mistaken for a command that failed.
 
+mod calls;
 mod family;
 mod linux;
 mod mac;
@@ -14,16 +15,15 @@ mod output;
 
 use std::{
     ffi::{OsStr, OsString},
-    fs::File,
-    io::{ErrorKind, PipeReader},
-    os::fd::OwnedFd,
+    io::{ErrorKind, PipeWriter, Write},
+    os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     time::Duration,
 };
 
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncRead, AsyncReadExt},
     net::unix::pipe,
     process::{Child, Command},
     sync::oneshot,
@@ -45,6 +45,12 @@ pub struct Fence {
     pub hidden: Vec<PathBuf>,
     /// Only for setup commands.
     pub internet: bool,
+    /// The command may make Unix sockets, which some programs use to talk to
+    /// their own parts. Normally false. Linux cannot allow only its own ones: the
+    /// command can then also talk to a program that makes its socket later, in a
+    /// folder that is not hidden, and with internet to every one without a file.
+    /// The Mac does not need this, and always allows only its own ones.
+    pub own_sockets: bool,
     /// After this time, everything that the command started is stopped.
     pub longest: Duration,
 }
@@ -73,9 +79,17 @@ pub enum Ended {
     TooLate,
 }
 
-/// Runs inside the fence. Its input is the line on which it reports. The
-/// command gets an empty input instead, so it cannot use this line.
-const FIRST_STEP: &str = r#"echo ready >&0 && exec 0</dev/null && exec "$@""#;
+/// Runs inside the fence, and reports on line 5. The command gets an empty input
+/// and cannot use this line.
+const FIRST_STEP: &str = r#"echo ready >&5 && exec 5>&- 0</dev/null && exec "$@""#;
+/// Every user of the machine can see how programs were started, but not their
+/// environment. So the command of the user comes in a variable, and is not
+/// passed on to other programs.
+const RUN: &str = r#"essorun_command=$ESSORUN_COMMAND; unset ESSORUN_COMMAND
+eval "$essorun_command""#;
+const COMMAND: &str = "ESSORUN_COMMAND";
+/// Where the normal output goes, for the shells that start the fence.
+const OUTPUT: &str = "ESSORUN_OUTPUT";
 const READY: &str = "ready";
 
 /// Nothing is started when the fence does not work, so trying again is safe.
@@ -85,7 +99,8 @@ const TRIES: u32 = 3;
 /// How long we wait until Linux has cleaned up programs that were killed.
 const CLEANING_UP: Duration = Duration::from_secs(10);
 
-/// Logins of programs, in the home folder. No command may read them.
+/// Logins of programs, in the home folder. No command may read them. Some are
+/// folders in which a program puts its sockets.
 const LOGINS: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -97,6 +112,10 @@ const LOGINS: &[&str] = &[
     ".cursor",
     ".gemini",
     ".docker",
+    ".colima",
+    ".lima",
+    ".orbstack",
+    ".rd",
     ".kube",
     ".netrc",
     ".npmrc",
@@ -134,6 +153,28 @@ const LOGINS: &[&str] = &[
     "Library/Keychains",
     "Library/Messages",
     "Library/Safari",
+];
+
+/// The same, when the user chose another place. Then it stands in a variable.
+/// Some of them name several files.
+const MOVED_LOGINS: &[&str] = &[
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "GEMINI_CLI_HOME",
+    "GH_CONFIG_DIR",
+    "GLAB_CONFIG_DIR",
+    "GNUPGHOME",
+    "DOCKER_CONFIG",
+    "KUBECONFIG",
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AZURE_CONFIG_DIR",
+    "CLOUDSDK_CONFIG",
+    "NETRC",
+    "NPM_CONFIG_USERCONFIG",
+    "npm_config_userconfig",
+    "PASSWORD_STORE_DIR",
+    "PGPASSFILE",
 ];
 
 const PASSED_ON: &[&str] = &[
@@ -182,7 +223,7 @@ pub(crate) struct Inside {
     pub may_write: bool,
     /// Where the normal output goes. Without a file it is mixed with the error
     /// output, in the order in which both came.
-    pub output: Option<File>,
+    pub output: Option<PathBuf>,
 }
 
 /// Real folders, without links. The sandboxes compare real folders only.
@@ -198,6 +239,7 @@ pub(super) struct Plan {
     writable: Vec<PathBuf>,
     hidden: Vec<PathBuf>,
     internet: bool,
+    own_sockets: bool,
 }
 
 impl Plan {
@@ -229,8 +271,8 @@ impl Fence {
     pub async fn run(&self, command: &str) -> Result<Outcome> {
         let inside = Inside {
             program: "/bin/sh".into(),
-            args: vec!["-c".into(), command.into()],
-            env: Vec::new(),
+            args: vec!["-c".into(), RUN.into()],
+            env: vec![(COMMAND.into(), command.into())],
             may_write: true,
             output: None,
         };
@@ -238,11 +280,9 @@ impl Fence {
     }
 
     pub(crate) async fn run_inside(&self, inside: &Inside) -> Result<Outcome> {
-        if inside
-            .args
-            .iter()
-            .any(|arg| arg.as_encoded_bytes().contains(&0))
-        {
+        let values = inside.env.iter().map(|(_, value)| value);
+        let mut texts = values.chain(&inside.args);
+        if texts.any(|text| text.as_encoded_bytes().contains(&0)) {
             return Err(Error::NoFence("the command holds a zero byte".into()));
         }
         let end = Instant::now() + self.longest;
@@ -271,33 +311,43 @@ impl Fence {
             true => Some(plan.mark(may_write).await?),
             false => None,
         };
-        let mut command = match &mark {
-            Some(mark) => mac::command(&plan, mark, &first_step),
-            None => linux::command(&plan, &first_step)?,
+        let is_linux = mark.is_none();
+        let Start {
+            mut command,
+            input,
+            report,
+            reporter,
+        } = match &mark {
+            Some(mark) => mac::start(&plan, mark, &first_step)?,
+            None => linux::start(&plan, &first_step)?,
         };
-
-        let (report, reporter) = std::io::pipe()?;
+        let (question, answer) = std::io::pipe()?;
         let (all, writer) = std::io::pipe()?;
-        let normal = match &inside.output {
-            Some(file) => Stdio::from(file.try_clone()?),
-            None => Stdio::from(writer.try_clone()?),
-        };
         command
             .env_clear()
             .envs(self.environment())
             .envs(inside.env.iter().cloned())
-            .stdin(reporter)
-            .stdout(normal)
+            .stdin(question)
+            .stdout(Stdio::from(reporter))
             .stderr(writer)
             .process_group(0)
             .kill_on_drop(true);
         if let Some(mark) = &mark {
             command.env(family::MARK, &mark.word);
         }
+        if let Some(file) = &inside.output {
+            command.env(OUTPUT, file);
+        }
         // The end of a pipe is seen only when nobody holds the other side.
-        let first = First::start(command, report.try_clone()?).await?;
+        let first = First::start(command, report.try_clone()?, (answer, input)).await?;
         let mut group = Everything::new(first, mark)?;
-        let mut report = pipe::Receiver::from_owned_fd(OwnedFd::from(report))?;
+        let mut report: Report = if is_linux {
+            let report = UnixStream::from(report);
+            report.set_nonblocking(true)?;
+            Box::new(tokio::net::UnixStream::from_std(report)?)
+        } else {
+            Box::new(pipe::Receiver::from_owned_fd(report)?)
+        };
         let mut all = pipe::Receiver::from_owned_fd(OwnedFd::from(all))?;
 
         let mut tail = Tail::default();
@@ -353,12 +403,8 @@ impl Fence {
             }
             None => {}
         }
-        let logins = std::env::home_dir().into_iter().flat_map(|home| {
-            let inside_home = move |name: &&str| home.join(name);
-            LOGINS.iter().map(inside_home)
-        });
         let mut hidden = Vec::new();
-        for path in self.hidden.iter().cloned().chain(logins) {
+        for path in self.hidden.iter().cloned().chain(logins()) {
             // What does not exist cannot be read.
             match path.canonicalize() {
                 Ok(path) => hidden.push(path),
@@ -386,6 +432,7 @@ impl Fence {
             writable,
             hidden,
             internet: self.internet,
+            own_sockets: self.own_sockets,
         })
     }
 
@@ -422,6 +469,36 @@ impl Fence {
     }
 }
 
+/// All places of [`LOGINS`] and [`MOVED_LOGINS`], also those that do not exist.
+fn logins() -> Vec<PathBuf> {
+    let mut all = Vec::new();
+    if let Some(home) = std::env::home_dir() {
+        all.extend(LOGINS.iter().map(|name| home.join(name)));
+    }
+    let variable = |name: &str| std::env::var_os(name).into_iter();
+    for name in MOVED_LOGINS {
+        all.extend(variable(name).flat_map(|value| {
+            let paths: Vec<PathBuf> = std::env::split_paths(&value).collect();
+            paths
+        }));
+    }
+    for (name, usual) in [
+        ("XDG_CONFIG_HOME", ".config/"),
+        ("XDG_DATA_HOME", ".local/share/"),
+        ("CARGO_HOME", ".cargo/"),
+    ] {
+        let inside = LOGINS.iter().filter_map(|login| login.strip_prefix(usual));
+        for (folder, login) in variable(name).flat_map(|value| {
+            let folder = PathBuf::from(value);
+            inside.clone().map(move |login| (folder.clone(), login))
+        }) {
+            all.push(folder.join(login));
+        }
+    }
+    all.retain(|path| path.is_absolute());
+    all
+}
+
 fn real(path: &Path) -> Result<PathBuf> {
     let folder = path
         .canonicalize()
@@ -449,6 +526,17 @@ fn ended(status: ExitStatus) -> Ended {
     }
 }
 
+/// How the fence is started. The program gets `input` on line 0, reports on line
+/// 1, and writes its output and errors on line 2.
+pub(super) struct Start {
+    command: Command,
+    input: Vec<u8>,
+    report: OwnedFd,
+    reporter: OwnedFd,
+}
+
+type Report = Box<dyn AsyncRead + Unpin + Send>;
+
 /// The program that makes the fence. It is stopped wherever it gets lost, also
 /// when nobody waits for its start any more.
 struct First {
@@ -461,7 +549,7 @@ struct First {
 /// moments, it leaves its own first program behind.
 struct Held {
     /// Writing a report to nobody would end it.
-    _report: PipeReader,
+    _report: OwnedFd,
     /// Linux ends bubblewrap together with the thread that started it, not only
     /// with the whole program. The threads of tokio can end at any time, so the
     /// fence gets a thread of its own. That one waits until this is dropped.
@@ -469,7 +557,11 @@ struct Held {
 }
 
 impl First {
-    async fn start(mut command: Command, report: PipeReader) -> Result<Self> {
+    async fn start(
+        mut command: Command,
+        report: OwnedFd,
+        (mut answer_to, input): (PipeWriter, Vec<u8>),
+    ) -> Result<Self> {
         let (keep, wait) = std::sync::mpsc::channel::<()>();
         let (answer, started) = oneshot::channel();
         let runtime = tokio::runtime::Handle::current();
@@ -488,6 +580,9 @@ impl First {
                 }),
             });
             let _ = answer.send(first);
+            // Fails only when the program has ended already.
+            let _ = answer_to.write_all(&input);
+            drop(answer_to);
             let _ = wait.recv();
         };
         std::thread::Builder::new()
@@ -566,7 +661,7 @@ impl Everything {
 
     /// Returns when nothing runs any more. Reads the rest of the report, which
     /// also says which program is the first one inside of bubblewrap.
-    async fn stop(&mut self, report: &mut pipe::Receiver, reported: &mut Vec<u8>) {
+    async fn stop(&mut self, report: &mut Report, reported: &mut Vec<u8>) {
         if let Some(family) = self.family.take() {
             family.stop().await;
         }

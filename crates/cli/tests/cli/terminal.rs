@@ -30,11 +30,17 @@ fn no_command_shows_control_signs() {
     let open = machine.settled(session);
     assert_clean("open", &open);
     assert!(open.contains("evil"), "the text itself is shown: {open}");
+    let question = open.split("? Question ").nth(1).unwrap();
+    let question = question.split('.').next().unwrap().to_owned();
     let setting = format!("model={BAD}");
     let commands: &[&[&str]] = &[
         &["open", session, "--all", "--full"],
         &["list"],
-        &["answer", session, BAD],
+        &["where", session],
+        &["where", BAD],
+        &["answer", session, "1", BAD],
+        &["answer", session, &question, BAD],
+        &["continue", session],
         &["say", session, BAD],
         &["open", BAD],
         &["start", "--project", BAD, "--agent", "codex", "x"],
@@ -43,7 +49,7 @@ fn no_command_shows_control_signs() {
         &["project", "add", BAD],
         &["project", "remove", BAD],
         &["delete", session],
-        &["answer", session, "2"],
+        &["answer", session, &question, "2"],
         &["set", session, BAD],
         &["set", session, &setting],
         &[BAD],

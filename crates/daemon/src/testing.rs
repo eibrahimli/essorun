@@ -6,6 +6,7 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     path::{Path, PathBuf},
     process::{Output, Stdio},
     sync::{
@@ -33,7 +34,9 @@ use crate::{
 pub struct TestSettings {
     /// The program and its arguments. It stands in for every agent.
     pub agent: Vec<String>,
-    pub sandbox_problem: Option<String>,
+    /// Variables that the agent gets on top of the clean ones.
+    pub agent_env: BTreeMap<String, String>,
+    pub agent_problem: Option<String>,
     pub plain_workspaces: bool,
     /// Numbers and milliseconds, by the names in [`Limits`].
     pub limits: BTreeMap<String, u64>,
@@ -90,18 +93,26 @@ impl TestSettings {
 /// One program that stands in for every agent.
 pub struct FakeAgents(pub TestSettings);
 
+fn pair((name, value): (&String, &String)) -> (OsString, OsString) {
+    (name.into(), value.into())
+}
+
 impl Agents for FakeAgents {
     fn command(&self, _: AgentKind) -> essorun_agent::Result<AgentCommand> {
         let (program, args) = self.0.agent.split_first().expect("the test names an agent");
         Ok(AgentCommand {
             program: program.into(),
             args: args.iter().map(Into::into).collect(),
-            env: Vec::new(),
+            env: self.0.agent_env.iter().map(pair).collect(),
         })
     }
 
-    fn sandbox_problem(&self, _: AgentKind) -> Option<String> {
-        self.0.sandbox_problem.clone()
+    fn problem(&self, _: AgentKind) -> Option<String> {
+        self.0.agent_problem.clone()
+    }
+
+    fn warning(&self) -> Option<String> {
+        None
     }
 }
 

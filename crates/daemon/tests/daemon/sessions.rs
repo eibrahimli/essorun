@@ -556,6 +556,74 @@ fn work_that_is_not_merged_is_not_lost_by_mistake() {
     assert!(!workspace.exists());
 }
 
+/// The user (later: a job) made a commit in the workspace, and the folder is
+/// gone. The commit is only on the branch of the session.
+#[test]
+fn a_commit_is_not_lost_when_only_the_folder_is_gone() {
+    let mut machine = Machine::with_real_workspaces(true);
+    machine.start();
+    machine.add_project();
+    let id = machine.start_session("write new.txt hello");
+    let info = machine.wait_for(&id, SessionState::Ready);
+    git(&info.workspace, &["add", "new.txt"]);
+    git(&info.workspace, &["commit", "--quiet", "--message", "work"]);
+    let branches = || git(&machine.project(), &["branch", "--list", "essorun/*"]);
+    assert!(branches().contains("essorun/session"));
+    let delete = || {
+        machine.ask(Request::Delete {
+            session: id.clone(),
+            anyway: false,
+        })
+    };
+    // With the folder, the user is asked.
+    let reply = delete();
+    assert!(
+        matches!(reply, Reply::Problem(Problem::UnmergedWork { .. })),
+        "{reply:?}"
+    );
+    std::fs::remove_dir_all(&info.workspace).unwrap();
+    let reply = delete();
+    assert!(
+        matches!(reply, Reply::Problem(Problem::UnmergedWork { .. })),
+        "the commit is gone without a question: {reply:?}"
+    );
+    // The user knows it now.
+    let request = Request::Delete {
+        session: id.clone(),
+        anyway: true,
+    };
+    assert_eq!(machine.ask(request), Reply::Done);
+    assert_eq!(branches(), "");
+}
+
+/// The agent is done, but a program that it started still works. It writes its
+/// result after Essorun looked for changes, and before Essorun ends it.
+#[test]
+fn work_that_comes_after_the_look_is_not_deleted_without_a_question() {
+    let mut machine = Machine::with_real_workspaces(true);
+    machine.start();
+    machine.add_project();
+    let own = machine.project().join(".git/worktrees/*/essorun-work-*");
+    let proof = machine.home().join("proof");
+    let program = format!(
+        "run (until ls -d {own} 2>/dev/null; do sleep 0.01; done; \
+         while ls -d {own} 2>/dev/null; do sleep 0.01; done; \
+         echo result > late.txt && cp late.txt {proof}) >/dev/null 2>&1 &",
+        own = own.display(),
+        proof = proof.display()
+    );
+    let id = machine.start_session(&program);
+    machine.wait_for(&id, SessionState::Ready);
+    let reply = machine.ask(Request::Delete {
+        session: id.clone(),
+        anyway: false,
+    });
+    assert!(
+        !proof.exists() || matches!(reply, Reply::Problem(Problem::UnmergedWork { .. })),
+        "the result was deleted without a question"
+    );
+}
+
 /// Perhaps only the disk of the project is not connected, so the user decides.
 #[test]
 fn a_session_whose_project_is_gone_is_deleted_only_on_purpose() {
@@ -626,44 +694,65 @@ fn a_working_session_is_deleted_only_on_purpose() {
     assert!(machine.programs().is_empty());
 }
 
-/// Two kinds: one that cannot delete at all, and one that says yes and only
-/// moves the conversation somewhere else, as Codex does.
 #[test]
 fn the_user_is_told_when_the_agent_keeps_its_copy() {
     let mut machine = Machine::new();
     machine.set_agent_behind(r#""$@" | sed -u 's/"delete":{},//'"#);
     machine.start();
     machine.add_project();
-    let delete = |machine: &Machine, id: Id| {
-        machine.ask(Request::Delete {
-            session: id,
-            anyway: false,
-        })
-    };
     let id = machine.start_session("say hi");
     machine.wait_for(&id, SessionState::Ready);
-    assert_eq!(delete(&machine, id.clone()), Reply::DeletedExceptAgentCopy);
+    let delete = Request::Delete {
+        session: id.clone(),
+        anyway: false,
+    };
+    assert_eq!(machine.ask(delete), Reply::DeletedExceptAgentCopy);
     assert!(matches!(
         machine.ask(Request::Cancel { session: id }),
         Reply::Problem(Problem::NotFound { .. })
     ));
+}
 
-    machine.stop();
-    machine.set_agent(&[]);
+/// Codex deletes its copy with a command of its own.
+#[test]
+fn codex_is_asked_to_delete_its_copy_for_good() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut machine = Machine::new();
+    let codex = machine.home().join("codex");
+    let script = "#!/bin/sh\necho \"$@\" > \"$CODEX_HOME/called\"\n\
+         rm -f \"$CODEX_HOME\"/sessions/*\"$4\"*\n";
+    std::fs::write(&codex, script).unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    machine.settings["agent_env"] = serde_json::json!({ "CODEX_PATH": codex });
     machine.start();
-    let id = machine.start_session("say hi");
-    machine.wait_for(&id, SessionState::Ready);
-    let files = std::fs::read_dir(machine.fake()).unwrap().flatten();
-    let newest = files
-        .filter(|file| file.path().extension() == Some("json".as_ref()))
-        .max_by_key(|file| file.metadata().unwrap().modified().unwrap());
-    let name = newest.unwrap().file_name().into_string().unwrap();
-    let moved = machine
-        .folder()
-        .join("private/agents/codex/archived_sessions");
-    std::fs::create_dir_all(&moved).unwrap();
-    std::fs::write(moved.join(format!("rollout-1-{name}l")), "").unwrap();
-    assert_eq!(delete(&machine, id), Reply::DeletedExceptAgentCopy);
+    machine.add_project();
+    let ours = machine.folder().join("private/agents/codex");
+    for (keeps, expected) in [
+        ("sessions", Reply::Done),
+        ("archived_sessions", Reply::DeletedExceptAgentCopy),
+    ] {
+        let id = machine.start_session("say hi");
+        machine.wait_for(&id, SessionState::Ready);
+        let files = std::fs::read_dir(machine.fake()).unwrap().flatten();
+        let newest = files
+            .filter(|file| file.path().extension() == Some("json".as_ref()))
+            .max_by_key(|file| file.metadata().unwrap().modified().unwrap());
+        let name = newest.unwrap().file_name().into_string().unwrap();
+        let conversation = name.strip_suffix(".json").unwrap();
+        std::fs::create_dir_all(ours.join(keeps)).unwrap();
+        let copy = ours
+            .join(keeps)
+            .join(format!("rollout-1-{conversation}.jsonl"));
+        std::fs::write(copy, "the text").unwrap();
+        let delete = Request::Delete {
+            session: id,
+            anyway: false,
+        };
+        assert_eq!(machine.ask(delete), expected, "{keeps}");
+        let called = std::fs::read_to_string(ours.join("called")).unwrap();
+        assert_eq!(called.trim(), format!("delete --force -- {conversation}"));
+    }
+    assert!(machine.programs().is_empty());
 }
 
 #[test]

@@ -23,6 +23,7 @@ use nix::{
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
+    task::JoinHandle,
     time::{Instant, sleep},
 };
 
@@ -38,6 +39,9 @@ fn mark() -> Result<String> {
         .map_err(Error::Start)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
+
+/// How long we wait for the error output of a program that has ended.
+const LAST_WORDS: Duration = Duration::from_millis(500);
 
 /// How long programs may go on when the one that started them has ended.
 const ALONE: Duration = Duration::from_millis(500);
@@ -112,6 +116,8 @@ pub(crate) struct Running {
     /// Stands in the environment of everything that this agent starts.
     mark: String,
     stderr: Arc<std::sync::Mutex<Tail>>,
+    /// Reads the error output until its end.
+    reader: JoinHandle<()>,
     stopped: bool,
 }
 
@@ -149,7 +155,7 @@ impl Running {
             return Err(Error::Start(std::io::Error::other("no input or output")));
         };
         let tail = Arc::new(std::sync::Mutex::new(Tail::default()));
-        tokio::spawn({
+        let reader = tokio::spawn({
             let tail = tail.clone();
             async move {
                 let mut lines = BufReader::new(stderr).lines();
@@ -169,6 +175,7 @@ impl Running {
             cage: cage::Cage::around(pid),
             mark: format!("{MARK}={mark}"),
             stderr: tail,
+            reader,
             stopped: false,
         };
         Ok((running, stdin, stdout))
@@ -181,6 +188,16 @@ impl Running {
     /// True when no program of the agent can hide from [`Self::stop`].
     pub fn is_caged(&self) -> bool {
         self.cage.is_some()
+    }
+
+    /// Gives the last lines of the error output time to arrive. Something that
+    /// the program left running can hold it open, so this does not wait long.
+    pub async fn stderr_at_the_end(&self) -> String {
+        let end = Instant::now() + LAST_WORDS;
+        while !self.reader.is_finished() && Instant::now() < end {
+            sleep(Duration::from_millis(10)).await;
+        }
+        self.stderr()
     }
 
     /// The last lines of the error output. They can hold private text, so they

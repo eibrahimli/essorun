@@ -108,7 +108,7 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
     let text = |error: Error| error.to_string();
     let kind = AgentKind::from_id(&info.agent).ok_or("Essorun does not know this agent")?;
     // An agent does not always notice itself that its sandbox does not work.
-    let command = hub.check_agent(kind).await?;
+    let command = hub.agent_for_session(kind).await?;
     let project = open_project(&hub, &info.project, Needs::Nothing).await;
     let project = project.map_err(|error| error.to_string())?;
     let start = details.start_commit.as_deref().unwrap_or_default();

@@ -61,8 +61,8 @@ impl Service for Launchd {
                 text(value)?
             ));
         }
-        // 63 is 077 in the way in which `umask` counts. A normal end is not
-        // started again, but a crash is.
+        // A normal end is not started again, but a crash is. After a crash, the
+        // memory with private text is not written into a file.
         Ok(format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -85,8 +85,11 @@ impl Service for Launchd {
         <key>SuccessfulExit</key>
         <false/>
     </dict>
-    <key>Umask</key>
-    <integer>63</integer>
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>Core</key>
+        <integer>0</integer>
+    </dict>
     <key>ExitTimeOut</key>
     <integer>15</integer>
     <key>StandardErrorPath</key>
@@ -154,7 +157,7 @@ mod tests {
             "<string>/Applications/A &amp; B/&lt;x&gt;/essorun-daemon</string>",
             "<key>PATH</key>\n        <string>/opt/homebrew/bin:/usr/bin</string>",
             "<key>RunAtLoad</key>\n    <true/>",
-            "<key>Umask</key>\n    <integer>63</integer>",
+            "<key>Core</key>\n        <integer>0</integer>",
             "<string>/Users/me/Library/Application Support/Essorun/daemon.log</string>",
         ] {
             assert!(text.contains(part), "{part}: {text}");

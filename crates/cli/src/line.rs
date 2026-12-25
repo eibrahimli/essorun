@@ -25,6 +25,13 @@ pub enum Trouble {
          again"
     )]
     Ended,
+    /// `repeat` is the command that sends it again, with the same id.
+    #[error(
+        "the line to Essorun ended before it answered, so your message may have arrived. Look at \
+         \"essorun list\" before you try it again. This repeats it, and it still arrives only once: \
+         {repeat}"
+    )]
+    MayHaveArrived { repeat: String },
     #[error("{0}")]
     Problem(#[from] Problem),
     #[error("{0}")]
@@ -86,21 +93,25 @@ impl Line {
     /// Asks the daemon. A [`Problem`] is an error.
     pub async fn ask(&self, request: &Request) -> Result<Reply> {
         let mut answer = self.ask_once(request).await;
-        // These have an id of their own, so asking again does nothing twice.
-        if matches!(request, Request::Start(_) | Request::Say { .. }) {
-            let mut tries = 0;
-            let mut was_cut_off = false;
-            while tries < TRIES
-                && (matches!(answer, Err(Trouble::Ended))
-                    || was_cut_off && matches!(answer, Err(Trouble::NotRunning)))
-            {
-                was_cut_off = true;
-                tries += 1;
-                sleep(BETWEEN).await;
-                answer = self.ask_once(request).await;
-            }
+        // Without an id, asking again could do something twice.
+        let Some(repeat) = how_to_repeat(request) else {
+            return answer;
+        };
+        let mut tries = 0;
+        while tries < TRIES && matches!(answer, Err(Trouble::Ended))
+            || (1..TRIES).contains(&tries) && matches!(answer, Err(Trouble::NotRunning))
+        {
+            tries += 1;
+            sleep(BETWEEN).await;
+            answer = self.ask_once(request).await;
         }
-        answer
+        match answer {
+            // The first try may have done its work, although nobody answers now.
+            Err(Trouble::Ended | Trouble::NotRunning) if tries > 0 => {
+                Err(Trouble::MayHaveArrived { repeat })
+            }
+            answer => answer,
+        }
     }
 
     async fn ask_once(&self, request: &Request) -> Result<Reply> {
@@ -137,6 +148,22 @@ impl Follow {
         let read = self.stream.read_until(b'\n', &mut self.started).await;
         let line = std::mem::take(&mut self.started);
         understand(read, &line)
+    }
+}
+
+/// The command that repeats a request with the same id. The daemon knows the id,
+/// so the work is done only once.
+fn how_to_repeat(request: &Request) -> Option<String> {
+    match request {
+        Request::Say { id, session, .. } => Some(format!(
+            "essorun say {} --repeat {id} \"...\"",
+            session.short()
+        )),
+        Request::Start(new) => Some(format!(
+            "essorun start --project {} --agent {} --repeat {} \"...\"",
+            new.project, new.agent, new.id
+        )),
+        _ => None,
     }
 }
 
