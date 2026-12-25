@@ -4,7 +4,7 @@
 use std::{
     fs::File,
     io::{Read, Write},
-    os::unix::process::ExitStatusExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     process::{Child, Command, ExitStatus},
     sync::{Arc, Mutex},
     time::Duration,
@@ -128,6 +128,9 @@ impl Terminal {
     fn open(machine: &Machine, session: &str) -> Self {
         Self::with(|slave| {
             let mut view = machine.command(&["open", session]);
+            // Linux does not stop a group whose parents all belong to other
+            // sessions, as on GitHub. In a group of its own, we are the parent.
+            view.process_group(0);
             view.stdin(slave.try_clone().unwrap());
             view
         })
