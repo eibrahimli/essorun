@@ -85,12 +85,15 @@ fn the_work_goes_where_the_remote_was_before_the_agent_started() {
 #[test]
 fn nothing_goes_to_a_project_to_which_the_user_does_not_push() {
     let jobs = Jobs::new(None, json!({}));
-    let job = pull_request("write new x\nwait 500");
+    let job = pull_request("write new x\nwait 60000");
     jobs.add(&job);
     jobs.set_clock(15);
-    let run = jobs.wait_for(&job, RunState::Working);
-    jobs.machine.wait_for_word(&run.session.unwrap(), "new");
+    let session = jobs.wait_for(&job, RunState::Working).session.unwrap();
+    jobs.machine.wait_for_word(&session, "new");
     jobs.git(&["config", "remote.pushDefault", "copy"]);
+    jobs.cancel(&session);
+    jobs.wait_for(&job, RunState::Interrupted);
+    jobs.go_on(&session);
     let run = jobs.wait_for(&job, RunState::Failed);
     assert!(reason(&run).contains("remote.pushDefault"), "{run:?}");
     assert_eq!(jobs.pushed(), [] as [String; 0]);
@@ -102,7 +105,9 @@ fn nothing_goes_to_a_project_to_which_the_user_does_not_push() {
         (next.id != run.id).then_some(next)
     });
     assert!(reason(&next).contains("remote.pushDefault"), "{next:?}");
-    assert_eq!(jobs.machine.messages().len(), 1);
+    let tasks = jobs.machine.messages().into_iter();
+    let tasks = tasks.filter(|text| text.starts_with("write new x"));
+    assert_eq!(tasks.count(), 1);
 
     jobs.git(&["config", "--unset", "remote.pushDefault"]);
     assert!(matches!(jobs.retry(&run), Reply::Run(_)));
@@ -230,18 +235,18 @@ fn the_same_job_on_another_machine_does_not_stop_a_run() {
     assert_eq!(run.branch.as_deref(), Some(name));
 }
 
-/// A made-up `gh` that never answers. It writes its number into `gh-pid`.
-pub fn silent_gh(jobs: &Jobs) {
-    let gh = jobs.machine.programs_first().join("gh");
-    let text = "#!/bin/sh
-[ \"$1\" = auth ] && exit 0
-cd \"$(dirname \"$0\")/..\"
-\
-        echo $$ > new-pid
+/// It never answers. It writes its number into `gh-pid`.
+const SILENT_GH: &str = r#"#!/bin/sh
+[ "$1" = auth ] && exit 0
+cd "$(dirname "$0")/.."
+echo $$ > new-pid
 mv new-pid gh-pid
 exec sleep 45
-";
-    let new = jobs.write("new-gh", text);
+"#;
+
+pub fn silent_gh(jobs: &Jobs) {
+    let gh = jobs.machine.programs_first().join("gh");
+    let new = jobs.write("new-gh", SILENT_GH);
     std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::rename(new, gh).unwrap();
 }
