@@ -261,7 +261,6 @@ const LARGEST: u64 = 100 * 1024 * 1024;
 /// content was read.
 pub struct Look<'a> {
     git: Fenced<'a>,
-    folder: PathBuf,
     parent: String,
     /// The lines of `git ls-tree` for the commit before, by path.
     before: HashMap<Vec<u8>, Vec<u8>>,
@@ -277,6 +276,8 @@ pub struct Look<'a> {
     /// Paths that Git must not add.
     without: Vec<Vec<u8>>,
     copied: Copied,
+    /// All large files in these lists, and those that are in the commit before.
+    large: Large,
 }
 
 const READ: &str = "read the workspace";
@@ -317,12 +318,24 @@ pub async fn look<'a>(
     let mut answer = answer.split(|byte| *byte == 0);
 
     let copied = Copied::of(own, folder)?;
+    let committed = load_large(own, parent);
+    let (mut large, mut same) = (Large::new(), Vec::new());
     let (mut replaced, mut touched) = (Vec::new(), Vec::new());
     while let Some(kind) = answer.next().filter(|kind| !kind.is_empty()) {
         let path = answer.next().unwrap_or_default().to_vec();
         match kind {
             _ if copied.has(&path) => {}
-            b"M" => touched.push(path),
+            b"M" => match stamp(folder, &path) {
+                Some(stamp) => {
+                    let list = match committed.get(&path) == Some(&stamp) {
+                        true => &mut same,
+                        false => &mut touched,
+                    };
+                    list.push(path.clone());
+                    large.insert(path, stamp);
+                }
+                None => touched.push(path),
+            },
             _ => replaced.push(path),
         }
     }
@@ -330,6 +343,7 @@ pub async fn look<'a>(
         .iter()
         .filter(|(_, line)| line.starts_with(b"160000 "));
     let mut without: Vec<Vec<u8>> = modules.map(|(path, _)| path.clone()).collect();
+    without.extend(same);
     let (mut new, mut nested) = (Vec::new(), Vec::new());
     for path in answer.filter(|path| !path.is_empty()) {
         // A folder in this list is a Git project of its own.
@@ -339,12 +353,12 @@ pub async fn look<'a>(
         } else if copied.has(path) || is_left_behind(folder, path) {
             without.push(path.to_vec());
         } else {
+            large.extend(stamp(folder, path).map(|stamp| (path.to_vec(), stamp)));
             new.push(path.to_vec());
         }
     }
     Ok(Look {
         git,
-        folder: folder.to_owned(),
         parent: parent.to_owned(),
         before,
         new,
@@ -353,15 +367,11 @@ pub async fn look<'a>(
         nested,
         without,
         copied,
+        large,
     })
 }
 
 impl<'a> Look<'a> {
-    fn size(&self, path: &[u8]) -> u64 {
-        let data = self.folder.join(OsStr::from_bytes(path)).symlink_metadata();
-        data.map_or(0, |data| if data.is_file() { data.len() } else { 0 })
-    }
-
     /// How many files would be lost with the workspace. Reads only files that
     /// were touched and are not large.
     pub async fn count(self) -> Result<u32> {
@@ -369,7 +379,7 @@ impl<'a> Look<'a> {
         let (large, small): (Vec<_>, Vec<_>) = self
             .touched
             .iter()
-            .partition(|path| self.size(path) > LARGEST);
+            .partition(|path| self.large.contains_key(*path));
         let mut all = sure.into_iter().sum::<usize>() + large.len();
         if !small.is_empty() {
             let mut paths = Vec::new();
@@ -395,7 +405,7 @@ impl<'a> Look<'a> {
     /// Refuses files that are too large for Git, before anything reads them.
     async fn refuse_large(&self, project: &Project) -> Result<()> {
         let changed = self.new.iter().chain(&self.touched);
-        for path in changed.filter(|path| self.size(path) > LARGEST) {
+        for path in changed.filter(|path| self.large.contains_key(*path)) {
             // A filter such as the one of Git LFS keeps the content out of Git.
             self.git.scratch.ask("large", [&path[..], b"\0"].concat())?;
             let script = r#""$0" check-attr -z --stdin filter < "$ASKED/large""#;
@@ -464,9 +474,72 @@ impl<'a> Look<'a> {
             parent: self.parent,
             tree,
             changed: parts(changed).next().is_some(),
+            large: self.large,
             git: self.git,
         })
     }
+}
+
+/// A filter can be a script of the project, which an agent can change. It could
+/// write an index of its own in the fence. The settings of Git LFS are the same
+/// on every machine, and start nothing from the project.
+async fn only_known_filters(git: &Git) -> Result<bool> {
+    const KNOWN: &[&str] = &[
+        "true",
+        "git-lfs clean -- %f",
+        "git-lfs smudge -- %f",
+        "git-lfs smudge --skip -- %f",
+        "git-lfs filter-process",
+        "git-lfs filter-process --skip",
+    ];
+    let filters = ["config", "-z", "--get-regexp", r"^filter\."];
+    let filters = git.ask(&filters).await?.unwrap_or_default();
+    // The name, a line break, and the value.
+    Ok(parts(&filters).all(|filter| {
+        let filter = String::from_utf8_lossy(filter);
+        let value = filter.split_once('\n').map(|(_, value)| value);
+        filter.starts_with("filter.lfs.") && value.is_some_and(|value| KNOWN.contains(&value))
+    }))
+}
+
+/// Large files that are in the last commit, each with a stamp. Reading them only
+/// to see that nothing changed takes too long. The list is in the Git folder of
+/// the project, which agents cannot change.
+type Large = HashMap<Vec<u8>, String>;
+
+const LARGE_LIST: &str = "essorun-large";
+
+/// For a large file, something that changes whenever somebody writes it. The last
+/// time in it cannot be set to an older one.
+fn stamp(folder: &Path, path: &[u8]) -> Option<String> {
+    let path = folder.join(OsStr::from_bytes(path));
+    let data = path.symlink_metadata().ok()?;
+    let (size, number) = (data.len(), data.ino());
+    let time = (data.ctime(), data.ctime_nsec());
+    (data.is_file() && size > LARGEST).then(|| format!("{size} {number} {} {}", time.0, time.1))
+}
+
+fn save_large(own: &Path, commit: &str, files: &Large) -> Result<()> {
+    let mut list = format!("{commit}\0").into_bytes();
+    for (path, stamp) in files {
+        list.extend(format!("{stamp}\0").bytes());
+        list.extend(path);
+        list.push(0);
+    }
+    Ok(fs::write(own.join(LARGE_LIST), list)?)
+}
+
+/// Empty when the branch is at another commit now.
+fn load_large(own: &Path, commit: &str) -> Large {
+    let list = fs::read(own.join(LARGE_LIST)).unwrap_or_default();
+    let mut list = parts(&list);
+    let mut files = Large::new();
+    if list.next() == Some(commit.as_bytes()) {
+        while let (Some(stamp), Some(path)) = (list.next(), list.next()) {
+            files.insert(path.to_vec(), String::from_utf8_lossy(stamp).into_owned());
+        }
+    }
+    files
 }
 
 fn line_number(text: &[u8]) -> Option<u64> {
@@ -513,6 +586,7 @@ pub struct Staged<'a> {
     pub tree: String,
     /// Something is different from the commit before.
     pub changed: bool,
+    large: Large,
 }
 
 fn is_left_behind(folder: &Path, path: &[u8]) -> bool {
@@ -528,15 +602,12 @@ fn is_left_behind(folder: &Path, path: &[u8]) -> bool {
 }
 
 impl Staged<'_> {
-    /// Makes the index of the workspace fit the new commit, for the next look and
-    /// for people and agents who use "git status".
+    /// Everything in the workspace is in this commit now. Remembers that, so that
+    /// the next look is fast, and also "git status" of people and agents.
     pub async fn finish(&self, project: &Project, commit: &str) -> Result<()> {
+        save_large(self.git.own, commit, &self.large)?;
         let what = "update the index";
-        // A filter can be a program of the agent, and it could have written an
-        // index of its own.
-        let filters = ["config", "--get-regexp", r"^filter\."];
-        let filters = Git::new(&project.git_folder).ask(&filters).await?;
-        if filters.is_none() {
+        if only_known_filters(&Git::new(&project.git_folder)).await? {
             return self.git.adopt_index(what, commit).await;
         }
         let args = ["read-tree", "-i", "--reset", commit];

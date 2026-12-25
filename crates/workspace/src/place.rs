@@ -405,6 +405,8 @@ pub async fn commit(
     let look = look(project, &folder, &own, &parent).await?;
     let staged = look.stage(project).await?;
     if !staged.changed {
+        // A problem here only makes the next look slower.
+        let _ = staged.finish(project, &parent).await;
         return Ok(None);
     }
     staged.keep(project).await?;

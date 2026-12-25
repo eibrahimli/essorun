@@ -1208,22 +1208,63 @@ async fn a_huge_file_is_counted_but_not_committed() {
     assert_eq!(sample.git(&format!("show {commit}:sub/file")), "short");
 }
 
-/// Files that only have a new time are not changed, and nothing is read twice.
+/// Files that only have a new time are not changed. Many machines have settings
+/// for Git LFS that count for every project, so this is checked with them too.
 #[tokio::test]
 async fn a_touched_file_is_not_lost_work() {
     needs_fence!();
+    let large =
+        "config filter.lfs.required true && git config filter.lfs.clean 'git-lfs clean -- %f'";
+    for filter in ["status", large, "config filter.other.clean cat"] {
+        let sample = Sample::alone();
+        sample.git(filter);
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        let count = async || project.unmerged(&workspace).await.unwrap().files;
+        sh(folder, "touch -t 203001010000 file; echo three > sub/file");
+        assert_eq!(count().await, 1, "{filter}");
+        project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(count().await, 0, "{filter}");
+        sh(folder, "touch -t 203101010000 sub/file");
+        assert_eq!(count().await, 0, "{filter}");
+        if filter == large {
+            // The index knows the new files, so "git status" does not read them.
+            sh(folder, "touch sub/file; echo four > sub/file");
+            project.commit(&workspace, "more").await.unwrap().unwrap();
+            assert_eq!(sh(folder, "git diff-files --name-only"), "");
+        }
+    }
+}
+
+/// It is too large to be read again only for a count.
+#[tokio::test]
+async fn a_large_file_that_was_committed_is_not_lost_work() {
+    needs_fence!();
     let sample = Sample::alone();
+    sample.git("config filter.short.clean 'wc -c'");
     let (project, workspace) = sample.workspace(&[]).await;
-    sh(
-        &workspace.folder,
-        "touch -t 203001010000 file; echo three > sub/file",
-    );
-    assert_eq!(project.unmerged(&workspace).await.unwrap().files, 1);
+    let folder = &workspace.folder;
+    let count = async || project.unmerged(&workspace).await.unwrap().files;
+    fs::write(folder.join(".gitattributes"), "*.bin filter=short\n").unwrap();
+    sh(folder, "truncate -s 101M a.bin");
+    assert_eq!(count().await, 2);
     project.commit(&workspace, "work").await.unwrap().unwrap();
-    assert_eq!(project.unmerged(&workspace).await.unwrap().files, 0);
-    // The index knows the new files, so "git status" does not read them.
-    let dirty = sh(&workspace.folder, "git diff-files --name-only");
-    assert_eq!(dirty, "");
+    assert_eq!(count().await, 0);
+    // The next commit does not forget it.
+    sh(folder, "echo x > new");
+    project.commit(&workspace, "more").await.unwrap().unwrap();
+    assert_eq!(count().await, 0);
+    // The same size, and even the same time, but another content.
+    sh(
+        folder,
+        "touch -r a.bin time; printf x | dd of=a.bin conv=notrunc 2>&1; touch -r time a.bin; rm time",
+    );
+    assert_eq!(count().await, 1);
+    project.commit(&workspace, "changed").await.unwrap();
+    assert_eq!(count().await, 0);
+    // On another commit, nobody knows whether it is the same.
+    sample.git("update-ref refs/heads/essorun/job/a main");
+    assert_eq!(count().await, 3);
 }
 
 /// The daemon closes its files to others. The user's project stays as it was.
