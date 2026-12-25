@@ -45,7 +45,7 @@ In Figma each colour exists twice, for example `Dark/Text` and `Light/Text`.
 | Line | `#282C33` | `#DADDE2` | Thin lines |
 | Text | `#F4F5F6` | `#101216` | Main text |
 | Text quiet | `#A3A8B2` | `#555B65` | Details |
-| Text faint | `#7D838E` | `#6E747E` | Times and numbers |
+| Text faint | `#878D98` | `#616771` | Times, numbers and small details |
 | Main button | `#F4F5F6` | `#101216` | The one most important button |
 | Main button text | `#101216` | `#FFFFFF` | Text on that button |
 | Needs you | `#F2C14B` | `#C28800` | Yellow mark |
