@@ -1,42 +1,152 @@
 # UI
 
-**Status:** paused. The apps are designed after the server and daemon work ([decision 0003](decisions/0003-server-and-daemon-first.md)). Nothing has been drawn yet.
+**Status:** designed, not built. Every screen of the Mac app and the Android app is drawn in Figma, in a dark and a light version. The apps are built after the server and the daemon ([decision 0034](decisions/0034-design-the-apps-now.md)).
 
-The design is made in Figma. Questions are asked first, and drawing starts after the answers.
+This page describes how the apps look and work. The reasons are in the [decisions about the apps](decisions/README.md#the-apps).
 
-## Already chosen
+## In short
 
 | Topic | Choice |
 | --- | --- |
-| Look | A dark and a light version of every screen |
-| Colours | Black, white and grey. Colour only shows a status |
+| Look | [Compact and slightly rounded](decisions/0039-compact-look.md), with a dark and a light version of every screen |
+| Colours | Black, white and grey. Colour only shows a status, except in [changed lines of code](decisions/0040-green-and-red-lines.md) |
+| Own character | [The three bands of the logo](decisions/0038-bands-show-the-status.md) show the status |
 | Sessions | An agent is shown as a chat. One button opens its terminal |
-| First screen on Android | A "Needs you" list, then the sessions that are still running |
-| First screen on the Mac | The last session, with the "Needs you" list, projects and workspaces on the left |
+| Phone | Made for [quick answers](decisions/0035-phone-for-quick-answers.md). It opens with the "Needs you" list, then the sessions that are still running |
+| Mac | [Tabs, and at most two agents side by side](decisions/0037-tabs-on-the-mac.md). It opens with the last session |
 
 "Needs you" lists agents that wait for an answer, failed jobs and finished jobs.
 
-**Mac window**
+## Look
+
+The font is IBM Plex Sans. Code, commands and the terminal use IBM Plex Mono.
+
+| Size | Mac | Phone |
+| --- | --- | --- |
+| Page title | 20 | 20 |
+| Conversation | 13 | 15 |
+| Lists | 12 | 15, with details in 13 |
+| Buttons | 28 high | 44 to 48 high |
+| Row in a list | 24 high | 55 high |
+| Rounded corners | 6 to 14 | 6 to 20 |
+
+Small things such as buttons have the small corners, and large things such as a window on top of the page have the large ones.
+
+**Colours**
+
+In Figma each colour exists twice, for example `Dark/Text` and `Light/Text`.
+
+| Name | Dark | Light | Used for |
+| --- | --- | --- | --- |
+| Background | `#101216` | `#FFFFFF` | The page |
+| List background | `#0B0D10` | `#F5F6F7` | The list on the Mac, the terminal |
+| Raised | `#181B21` | `#F3F4F6` | Boxes, commands, message box |
+| Selected | `#1F232A` | `#E6E8EC` | The chosen row |
+| Line | `#282C33` | `#DADDE2` | Thin lines |
+| Text | `#F4F5F6` | `#101216` | Main text |
+| Text quiet | `#A3A8B2` | `#555B65` | Details |
+| Text faint | `#7D838E` | `#6E747E` | Times and numbers |
+| Main button | `#F4F5F6` | `#101216` | The one most important button |
+| Main button text | `#101216` | `#FFFFFF` | Text on that button |
+| Needs you | `#F2C14B` | `#C28800` | Yellow mark |
+| Needs you text | `#F2C14B` | `#8A6000` | Yellow text |
+| Failed | `#FF7A6E` | `#C4302B` | Red mark and text |
+| Passed | `#5FCB8B` | `#1F7A47` | Green mark and text |
+| New line | `#15291E` | `#DFF3E6` | Behind a new line of code |
+| Removed line | `#331D1C` | `#FBE5E2` | Behind a removed line of code |
+
+The status marks also use three greys for their bands: Band off, Band low and Band middle.
+
+**Status marks**
+
+A small mark made of three bands stands next to every session and run.
+
+| Status | Bands | Colour |
+| --- | --- | --- |
+| Working | They light up one after another | None |
+| Needs you | All three, still | Yellow |
+| Failed | The top band is missing | Red |
+| Passed | All three | Green |
+| Finished, not checked | All three | None |
+| Skipped | Only outlines | None |
+| Nothing is running | All three, pale | None |
+
+A word or a heading says the same, so nobody has to rely on colour alone. The small rows of the last runs of a job show only marks, and the page of that job has the words.
+
+## The Mac app
 
 ```
-┌───────────────┬───────────────────────────────┬ ─ ─ ─ ─ ─ ─ ┐
-│ Needs you     │                               │ Changed       
-│ Projects      │  Conversation                 │ files         │
-│ Workspaces    │                               │ (hidden       
-│               │  [ Message                  ] │  until opened)│
-└───────────────┴───────────────────────────────┴ ─ ─ ─ ─ ─ ─ ┘
+┌───────────────┬──────────────────────────────┬ ─ ─ ─ ─ ─ ─ ┐
+│ New session   │ tab │ tab │ tab │ +          │               
+├───────────────┼──────────────────────────────┤ Changed       
+│ Needs you     │ project, branch              │ files, or a   
+│ Jobs          │                              │ second agent  
+├───────────────┤  Conversation                │               
+│ Projects      │                              │ (hidden until 
+│  └ sessions   │                              │  opened)      
+├───────────────┤  [ Message                 ] │               
+│ Machines    ⚙ │                              │               
+└───────────────┴──────────────────────────────┴ ─ ─ ─ ─ ─ ─ ┘
 ```
 
-**Status colours**
+- Each tab is a session, a project, the jobs or the settings.
+- The terminal takes the place of the conversation, and a button leads back to the chat.
 
-| Colour | Meaning |
+## The phone app
+
+```
+┌──────────────────────────────┐
+│ Needs you 2                ⚙ │
+│ ┌──────────────────────────┐ │
+│ │ Push this branch?        │ │
+│ │ git push -u origin fix   │ │
+│ │ [  Deny  ]   [  Allow  ] │ │
+│ └──────────────────────────┘ │
+│ Working 1                    │
+│  Clean up old styles         │
+│                          (+) │
+├──────────────────────────────┤
+│   Home    Projects    Jobs   │
+└──────────────────────────────┘
+```
+
+- [Three buttons at the bottom](decisions/0036-three-places-on-the-phone.md) lead to the main places. The icon at the top opens machines and settings.
+- The round button starts a new session.
+- The terminal has an extra row of keys, such as Esc, Ctrl and the arrows, because a phone keyboard does not have them.
+
+## How things work
+
+| Part | How it works |
 | --- | --- |
-| Yellow | An agent needs you |
-| Red | Something failed |
-| Green | A job or check passed |
+| Conversation | The steps of an agent are folded into one line, such as "Worked for 4 min". One tap opens them |
+| Questions and permissions | The question, the full command and the buttons are together. [**Allow** counts once](decisions/0041-allow-means-once.md) |
+| New session | [One message box](decisions/0042-one-message-box.md), with the choices already filled in |
+| A machine that is asleep | [Nothing is sent to it](decisions/0043-no-work-for-a-sleeping-machine.md), and the VPS is offered |
+| Jobs | [One row for each job](decisions/0044-one-row-for-each-job.md). Its page shows all runs |
+| Changed files | You can [comment on a line](decisions/0045-comment-on-a-line.md). There is no code editor |
+| Pairing | [A QR code and a one-time code](decisions/0046-qr-code-and-one-time-code.md) |
+| Recovery key | Setup [asks for three of the 24 words](decisions/0047-type-three-words.md) |
+| No connection | You see [that something was not sent](decisions/0048-show-what-was-not-sent.md). Everything already on the device can still be read |
+| Something is wrong | The screen says what happened and what to do next, for example the command to sign in to an agent |
 
-Each status also has an icon or a word, so nobody has to rely on colour alone.
+## Which screens are drawn
 
-## Not chosen yet
+There are 39 screens for the phone and 25 for the Mac.
 
-The fonts, the exact dark background and the order in which screens are designed. See the [open questions](open-questions.md#apps).
+| Group | Phone | Mac |
+| --- | --- | --- |
+| Main | Home, conversation, new session, choose a machine, changed files, terminal, terminal with keyboard | Main window, two agents, new session, changed files, terminal |
+| Projects | Projects, earlier sessions with a menu, delete a session, project settings | Project, project settings |
+| Jobs | Jobs, one job, a failed run, new job | Jobs, new job |
+| First start | Welcome, recovery key, check the words, add a machine with the camera or a typed code, machine added | Welcome, recovery key, add a machine, connect this Mac |
+| Getting back in | The three ways, type the 24 words | The three ways, type the 24 words |
+| Settings | Machines and settings, one machine, one device, add a device, recovery key, notifications, look | Machines, devices, add a phone, remove a device, recovery key, notifications, look |
+| Empty | No sessions, no jobs, nothing needs you | No projects |
+| Problems | Mac asleep, private network off, server does not answer, agent not signed in, interrupted job, disk almost full | Private network off, agent not signed in |
+
+The names, texts, codes and models in the drawings are examples. Buttons, colours and text styles are shared parts in Figma: change one, and it changes on every screen.
+
+## Not decided or not drawn
+
+- Some buttons and settings in the drawings are only suggestions. They are listed in the [open questions](open-questions.md#apps).
+- Not drawn: messages for a wrong code or a wrong word, the small menus for choosing a number, and how the bands move.

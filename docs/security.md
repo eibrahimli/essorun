@@ -33,7 +33,7 @@ A daemon accepts a command only when one of your devices signed it. So the serve
 4. To add a machine, run `essorun pair` on it and scan the QR code with a connected device.
 5. To add a phone or computer app, scan a QR code shown by a connected device.
 
-A QR code works once and expires after a few minutes. You can create a new recovery key at any time, and the old one then stops working. Until the apps exist, the command-line tool creates the main key and uses a one-time code instead of a QR code.
+A QR code works once and expires after a few minutes. Every pairing screen also shows a one-time code to type or paste, which follows the same rules ([decision 0046](decisions/0046-qr-code-and-one-time-code.md)). You can create a new recovery key at any time, and the old one then stops working. Until the apps exist, the command-line tool creates the main key and uses a one-time code instead of a QR code.
 
 When a device is not on the private network, Essorun says so instead of showing a general connection error.
 
