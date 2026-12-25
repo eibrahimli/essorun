@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::{
     jobs::{DAY, Jobs, job, pull_request},
-    machine::{Machine, alive, eventually, git},
+    machine::{Machine, alive, eventually, eventually_within, git},
     pull_requests::{gh_pid, silent_gh},
 };
 
@@ -347,8 +347,10 @@ fn killed_at_any_moment_while_several_jobs_run() {
         jobs.machine.start();
     }
     let mut ends = BTreeMap::new();
+    // Many runs wait for a few places here, and each has a check and a push.
+    let patience = Duration::from_secs(180);
     for job in &all {
-        let end = eventually("every run is over", || is_over(&jobs, job));
+        let end = eventually_within(patience, "every run is over", || is_over(&jobs, job));
         *ends.entry(format!("{end:?}")).or_insert(0) += 1;
     }
     eprintln!("{} runs: {ends:?}", all.len());

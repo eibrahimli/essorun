@@ -722,11 +722,14 @@ fn the_agent_waits_for_a_commit_that_was_stopped() {
 fn a_normal_stop_waits_for_a_commit() {
     let mut jobs = Jobs::new(None, json!({}));
     let job = job("write .gitattributes new filter=slow\nwrite new x");
-    jobs.git(&["config", "filter.slow.clean", "sleep 1; cat"]);
+    let begun = jobs.machine.folder().join("commit-begun");
+    let slow = format!("touch '{}'; sleep 1; cat", begun.display());
+    jobs.git(&["config", "filter.slow.clean", &slow]);
     jobs.add(&job);
     jobs.set_clock(15);
     let run = jobs.wait_for(&job, RunState::Committing);
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    // On a busy machine, the commit begins later than the step.
+    eventually("the commit has begun", || begun.exists().then_some(()));
     assert!(jobs.machine.stop().0.success());
     assert_eq!(jobs.files(&run), [".gitattributes", "new"]);
     let commit = jobs.git(&["rev-parse", run.branch.as_deref().unwrap()]);
