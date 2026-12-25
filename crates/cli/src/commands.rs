@@ -101,6 +101,10 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             .await
         }
         Command::Delete { session, anyway } => tool.delete(&session, anyway).await,
+        Command::Schedule(new) => tool.schedule(new).await,
+        Command::Jobs => tool.jobs().await,
+        Command::Runs { job } => tool.runs(&job).await,
+        Command::Job(command) => tool.job(command).await,
         Command::Agents => tool.agents().await,
         Command::Status => tool.status().await,
         Command::Connectors(ConnectorsCommand::Install) => connectors::install(&tool.line).await,
@@ -108,18 +112,18 @@ pub async fn run(arguments: Arguments) -> Result<()> {
     }
 }
 
-fn strange() -> Trouble {
+pub fn strange() -> Trouble {
     Trouble::text("the daemon gave a strange answer")
 }
 
-struct Tool {
-    line: Line,
-    json: bool,
+pub struct Tool {
+    pub line: Line,
+    pub json: bool,
 }
 
 impl Tool {
     /// Asks something that needs no more than "done".
-    async fn simply(&self, request: Request, done: &str) -> Result<()> {
+    pub async fn simply(&self, request: Request, done: &str) -> Result<()> {
         let reply = self.line.ask(&request).await?;
         if self.json {
             screen::json(&reply);

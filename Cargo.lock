@@ -400,6 +400,7 @@ dependencies = [
  "essorun-core",
  "essorun-daemon",
  "essorun-fake-agent",
+ "jiff 1.1.1",
  "nix",
  "serde",
  "serde_json",

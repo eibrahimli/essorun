@@ -7,7 +7,8 @@ use essorun_core::id::Id;
 
 /// Runs coding agents on this machine and lets you talk to them.
 ///
-/// A session can be named by the first letters of its id.
+/// A session can be named by the first letters of its id. A run of a job has a
+/// session with the same id.
 #[derive(Debug, Parser)]
 #[command(name = "essorun", version)]
 pub struct Arguments {
@@ -82,6 +83,18 @@ pub enum Command {
         #[arg(long)]
         anyway: bool,
     },
+    /// Add a job: work that starts by itself at the times that you choose
+    Schedule(Schedule),
+    /// List the jobs, with their next time and their last run
+    Jobs,
+    /// List all runs of a job
+    Runs {
+        /// The name of the job
+        job: String,
+    },
+    /// Start, pause or remove a job
+    #[command(subcommand)]
+    Job(JobCommand),
     /// Show which agents work here, with their models and settings
     Agents,
     /// Show whether everything is all right on this machine
@@ -143,6 +156,83 @@ pub struct Start {
     #[arg(long, value_name = "ID", value_parser = id)]
     pub repeat: Option<Id>,
     pub message: String,
+}
+
+#[derive(Debug, Args)]
+pub struct Schedule {
+    #[arg(long)]
+    pub project: String,
+    /// codex or claude-code
+    #[arg(long)]
+    pub agent: String,
+    #[command(flatten)]
+    pub when: When,
+    /// The first words of the message are used when you leave this out
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Run the check command of the project when the agent is done
+    #[arg(long)]
+    pub check: bool,
+    /// Push the branch and make a pull request with GitHub's program gh. Without
+    /// this, the work is only committed on a branch of its own
+    #[arg(long)]
+    pub pull_request: bool,
+    /// A setting of the agent, such as model=... You can use this more than once
+    #[arg(long, value_name = "SETTING=VALUE", value_parser = setting)]
+    pub set: Vec<(String, String)>,
+    pub message: String,
+}
+
+#[derive(Debug, Args)]
+pub struct When {
+    #[command(flatten)]
+    pub days: Days,
+    /// The time of the day, such as 07:15
+    #[arg(long)]
+    pub time: Option<String>,
+    /// The time zone, such as Europe/Berlin. That of this machine is used when
+    /// you leave this out
+    #[arg(long)]
+    pub zone: Option<String>,
+}
+
+/// Exactly one of these.
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+pub struct Days {
+    /// Every day
+    #[arg(long, requires = "time")]
+    pub daily: bool,
+    /// On these days, such as mon-fri or mon,wed,sat
+    #[arg(long, requires = "time")]
+    pub days: Option<String>,
+    /// Only once, on this date, such as 2026-12-24
+    #[arg(long, value_name = "DATE", requires = "time")]
+    pub once: Option<String>,
+    /// Every 1 to 24 hours from now on, such as 6h
+    #[arg(long, value_name = "HOURS", conflicts_with = "time")]
+    pub every: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum JobCommand {
+    /// Start a job now. Its next time stays the same
+    Run { job: String },
+    /// Start no new runs until you resume it
+    Pause { job: String },
+    /// Start new runs again, from the next time on
+    Resume { job: String },
+    /// Remove a job for good. The sessions and branches of its runs stay
+    Remove { job: String },
+    /// Repeat the last step of a failed run: the commit, the push or the pull
+    /// request. The agent does not work again
+    Retry {
+        job: String,
+        /// One of the last five runs. The newest one is used when you leave this
+        /// out
+        #[arg(long)]
+        run: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Subcommand)]
