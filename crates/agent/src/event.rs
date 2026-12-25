@@ -460,8 +460,14 @@ fn tool_output(content: Vec<acp::ToolCallContent>) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
-/// Both connectors send the output of a command piece by piece in this place,
-/// which is not a part of the protocol itself.
+/// Asks for the output of a command piece by piece, and for its exit code. This
+/// is not a part of the protocol itself. Without it, the connector of Claude Code
+/// sends the output as a text to show, and no exit code at all.
+pub(crate) fn output_in_pieces() -> acp::Meta {
+    acp::Meta::from_iter([("terminal_output_delta".into(), true.into())])
+}
+
+/// Where both connectors send it after [`output_in_pieces`].
 fn terminal_output(meta: Option<&acp::Meta>) -> Option<String> {
     let data = meta?.get("terminal_output_delta")?.get("data")?;
     data.as_str().map(str::to_owned)

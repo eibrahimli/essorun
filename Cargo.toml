@@ -50,4 +50,3 @@ debug = false
 lto = "thin"
 codegen-units = 4
 strip = "symbols"
-panic = "abort"

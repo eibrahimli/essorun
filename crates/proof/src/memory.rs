@@ -9,7 +9,6 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     pin::pin,
-    process::Command,
     time::Duration,
 };
 
@@ -18,14 +17,13 @@ use essorun_agent::{
 };
 use serde::Serialize;
 use tokio::{
-    signal::unix::{SignalKind, signal},
     sync::mpsc::{UnboundedReceiver, error::TryRecvError},
     task::JoinSet,
     time::{Instant, sleep},
 };
 
 use self::reading::{Group, Memory};
-use crate::Result;
+use crate::{Result, git};
 
 /// The shortest pause between two looks while the agents answer.
 const PAUSE: Duration = Duration::from_millis(250);
@@ -182,7 +180,7 @@ pub async fn run(installed: &Installed, options: Options) -> Result<bool> {
         state: crate::state(&home)?,
         ..plan
     };
-    let mut interrupted = pin!(interrupted()?);
+    let mut interrupted = pin!(crate::interrupted()?);
     let mut good = true;
     for sessions in options.sessions {
         let measurement = measure(&plan, sessions.into(), &home, interrupted.as_mut()).await?;
@@ -192,21 +190,6 @@ pub async fn run(installed: &Installed, options: Options) -> Result<bool> {
         save(&report, options.json.as_deref())?;
     }
     Ok(good)
-}
-
-/// Waits for Ctrl+C, or for the end of the terminal or the machine. It listens
-/// from the start, so nothing is missed between two measurements.
-fn interrupted() -> Result<impl Future<Output = ()>> {
-    let mut key = signal(SignalKind::interrupt())?;
-    let mut end = signal(SignalKind::terminate())?;
-    let mut closed = signal(SignalKind::hangup())?;
-    Ok(async move {
-        tokio::select! {
-            _ = key.recv() => {}
-            _ = end.recv() => {}
-            _ = closed.recv() => {}
-        }
-    })
 }
 
 fn save(report: &Report, file: Option<&Path>) -> Result<()> {
@@ -369,9 +352,9 @@ impl Folder {
         let hidden = self.0.join(format!("hidden-{number}"));
         fs::create_dir(&hidden)?;
         fs::write(workspace.join("README.md"), "# A small test project\n")?;
-        git(&workspace, &["init", "--quiet"])?;
-        git(&workspace, &["add", "."])?;
-        git(&workspace, &["commit", "--quiet", "--message", "Start"])?;
+        git::run(&workspace, &["init", "--quiet"])?;
+        git::run(&workspace, &["add", "."])?;
+        git::run(&workspace, &["commit", "--quiet", "--message", "Start"])?;
         Ok(SessionLimits {
             workspace,
             temp,
@@ -383,30 +366,8 @@ impl Folder {
 
 impl Drop for Folder {
     fn drop(&mut self) {
-        // A killed agent may need a moment until it writes nothing any more.
-        for _ in 0..20 {
-            if fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        eprintln!("Warning: the test folder in your home folder could not be removed.");
+        crate::remove(&self.0);
     }
-}
-
-/// Runs git without the settings of the user, who may sign every commit.
-fn git(folder: &Path, args: &[&str]) -> Result<()> {
-    let status = Command::new("git")
-        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-        .args(args)
-        .current_dir(folder)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .status()?;
-    if !status.success() {
-        return Err("git could not make the test project".into());
-    }
-    Ok(())
 }
 
 fn table(name: &str, measurement: &Measurement, machine_kb: u64) -> String {
