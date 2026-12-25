@@ -18,8 +18,10 @@
 //! We hold the lock, and nothing of our own has started yet. So whatever is
 //! found here belongs to a daemon that is dead.
 
+#[cfg(any(target_os = "linux", test))]
+use std::path::Path;
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -34,7 +36,8 @@ use nix::{
 /// How long programs may take to end by themselves.
 const PATIENCE: Duration = Duration::from_secs(2);
 
-/// What is known about the last daemon.
+/// What is known about the last daemon. On a Mac, only the programs help.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub struct Last {
     pub programs: Vec<Program>,
     /// Our folder for temporary files.

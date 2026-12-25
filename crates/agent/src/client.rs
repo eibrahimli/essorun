@@ -18,7 +18,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use crate::{
     AgentCommand, AgentEvent, AgentKind, Error, OpenedSession, PermissionAsk, Result,
     SessionLimits, Setting, StopReport, TurnEnd, clean_environment,
-    event::{Events, Guard, settings},
+    event::{Events, Guard, output_in_pieces, settings},
     process::Running,
     session,
 };
@@ -152,7 +152,9 @@ impl Agent {
 
     async fn greet(&mut self) -> Result<AgentFeatures> {
         let me = acp::Implementation::new("essorun", env!("CARGO_PKG_VERSION"));
-        let request = acp::InitializeRequest::new(ProtocolVersion::V1).client_info(me);
+        let request = acp::InitializeRequest::new(ProtocolVersion::V1)
+            .client_info(me)
+            .client_capabilities(acp::ClientCapabilities::new().meta(output_in_pieces()));
         let answer = self
             .wait(
                 START,

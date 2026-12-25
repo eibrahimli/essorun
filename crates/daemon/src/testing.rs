@@ -42,6 +42,8 @@ pub struct TestSettings {
     pub limits: BTreeMap<String, u64>,
     /// The name of a [`point`]. `name:3` means the third time.
     pub die_at: Option<String>,
+    /// The same, but there our own code has a fault.
+    pub fault_at: Option<String>,
 }
 
 /// `None` when this is not a test.
@@ -54,14 +56,21 @@ pub fn settings() -> Option<&'static TestSettings> {
     SETTINGS.get_or_init(read).as_ref()
 }
 
-/// Kills the daemon here with `kill -9`, when the test wants that.
+/// Kills the daemon here with `kill -9`, or has a fault, when the test wants that.
 pub fn point(name: &str) {
-    static SEEN: AtomicU32 = AtomicU32::new(0);
-    let Some(wanted) = settings().and_then(|settings| settings.die_at.as_deref()) else {
+    static SEEN: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    let Some(settings) = settings() else {
         return;
     };
-    let (wanted, time) = wanted.split_once(':').unwrap_or((wanted, "1"));
-    if wanted == name && (SEEN.fetch_add(1, Ordering::SeqCst) + 1).to_string() == time {
+    let is_now = |wanted: &Option<String>, seen: &AtomicU32| {
+        let wanted = wanted.as_deref().unwrap_or_default();
+        let (wanted, time) = wanted.split_once(':').unwrap_or((wanted, "1"));
+        wanted == name && (seen.fetch_add(1, Ordering::SeqCst) + 1).to_string() == time
+    };
+    if is_now(&settings.fault_at, &SEEN[1]) {
+        panic!("this fault belongs to a test, and its text is a secret-word");
+    }
+    if is_now(&settings.die_at, &SEEN[0]) {
         let me = nix::unistd::Pid::this();
         let _ = nix::sys::signal::kill(me, nix::sys::signal::Signal::SIGKILL);
         // The signal may need a moment. Nothing may happen in the meantime.

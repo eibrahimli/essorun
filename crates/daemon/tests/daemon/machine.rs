@@ -262,6 +262,14 @@ impl Machine {
         assert_eq!(ended.signal(), Some(9), "{}", self.log());
     }
 
+    /// Waits for the daemon that ends by itself.
+    pub fn wait_until_ended(&mut self) -> ExitStatus {
+        let daemon = self.daemon.as_mut().unwrap();
+        let ended = eventually("the daemon ends", || daemon.try_wait().unwrap());
+        self.daemon = None;
+        ended
+    }
+
     pub fn pid(&self) -> i32 {
         self.daemon.as_ref().unwrap().id() as i32
     }

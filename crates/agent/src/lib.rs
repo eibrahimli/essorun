@@ -4,6 +4,11 @@
 //! starts it, reads its [`AgentEvent`]s, answers its [`PermissionAsk`]s and
 //! calls [`Agent::stop`] at the end, so that nothing is left running.
 
+// After a panic, `Drop` stops the agents and removes their folders. With "abort"
+// nothing of that happens.
+#[cfg(panic = "abort")]
+compile_error!("Essorun must be built with panic = \"unwind\"");
+
 mod client;
 mod command;
 mod delete;

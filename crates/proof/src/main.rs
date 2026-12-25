@@ -2,13 +2,19 @@
 //! the two risks, memory and staying inside the workspace.
 
 mod chat;
+mod git;
 mod memory;
 mod workspace;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
 
 use clap::{Parser, Subcommand};
 use essorun_agent::{AgentKind, Installed};
+use tokio::signal::unix::{SignalKind, signal};
 
 pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
@@ -35,10 +41,37 @@ enum What {
 
 /// Where an agent keeps the conversations of this program. It stays, so that
 /// they can be continued.
-pub fn state(home: &std::path::Path) -> Result<PathBuf> {
+pub fn state(home: &Path) -> Result<PathBuf> {
     let folder = home.join(".cache/essorun-proof");
     std::fs::create_dir_all(&folder)?;
     Ok(folder)
+}
+
+/// Waits for Ctrl+C, or for the end of the terminal or the machine. It listens
+/// from the start, so nothing is missed before somebody waits.
+fn interrupted() -> Result<impl Future<Output = ()>> {
+    let mut key = signal(SignalKind::interrupt())?;
+    let mut end = signal(SignalKind::terminate())?;
+    let mut closed = signal(SignalKind::hangup())?;
+    Ok(async move {
+        tokio::select! {
+            _ = key.recv() => {}
+            _ = end.recv() => {}
+            _ = closed.recv() => {}
+        }
+    })
+}
+
+/// Removes one of our own folders in the home folder.
+fn remove(folder: &Path) {
+    // A killed agent may need a moment until it writes nothing any more.
+    for _ in 0..20 {
+        if std::fs::remove_dir_all(folder).is_ok() || !folder.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!("Warning: a test folder in your home folder could not be removed.");
 }
 
 /// Reads the name of an agent on the command line.
