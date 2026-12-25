@@ -13,6 +13,8 @@ essorun daemon install
 essorun status
 ```
 
+The first build takes about 20 minutes on a small server. Later ones are much faster.
+
 `essorun daemon install` does two things, and needs no `sudo`:
 
 1. It installs [the connectors](results/step-1-proof.md) for the agents with `npm`, into the folder of Essorun. `essorun connectors install` does only this.
