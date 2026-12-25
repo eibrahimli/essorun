@@ -72,6 +72,7 @@ fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
                 changed: Moment(changed),
                 branch,
                 workspace: workspace.into(),
+                run: None,
                 newest: to_number(newest),
                 settings: from_json(&settings)?,
             },

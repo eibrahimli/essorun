@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::id::Id;
+use crate::{id::Id, schedule::Schedule};
 
 /// A moment, in milliseconds since 1970 (UTC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -94,6 +94,42 @@ pub enum Request {
         session: Id,
         anyway: bool,
     },
+
+    /// Adds a job. The device makes its id, so the same request counts once.
+    AddJob(JobSettings),
+    /// All jobs, each one with its next time and its last runs.
+    Jobs,
+    /// Replaces the settings of the job with this id. A run that is already
+    /// working goes on with the old ones.
+    ChangeJob(JobSettings),
+    /// A paused job keeps its settings and starts no new runs.
+    PauseJob {
+        job: Id,
+        paused: bool,
+    },
+    /// The job never runs again. A run that is still working goes on, and the
+    /// sessions of all its runs stay.
+    RemoveJob {
+        job: Id,
+    },
+    /// Starts the job now, whatever its schedule says. The device makes the id
+    /// of the run, so the same request starts only one.
+    RunJob {
+        id: Id,
+        job: Id,
+    },
+    /// The runs of a job, the newest one first. `before` is the last run that
+    /// the device already has.
+    Runs {
+        job: Id,
+        before: Option<Id>,
+        most: u32,
+    },
+    /// Repeats the last step of a failed run: the commit, the push or the pull
+    /// request. The agent does not work again.
+    RetryRun {
+        run: Id,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +146,10 @@ pub enum Reply {
         session: SessionInfo,
         entries: Vec<Entry>,
     },
+    Job(JobInfo),
+    Jobs(Vec<JobInfo>),
+    Run(RunInfo),
+    Runs(Vec<RunInfo>),
     /// The session is deleted, but the agent could not delete its own copy.
     DeletedExceptAgentCopy,
     Problem(Problem),
@@ -133,6 +173,10 @@ pub enum Problem {
     UnmergedWork { what: String },
     #[error("the project still has sessions or jobs")]
     ProjectInUse,
+    #[error("the last run of this job is still busy")]
+    JobBusy,
+    #[error("only the last step of a failed run can be repeated")]
+    NothingToRetry,
     /// The disk is almost full, the sandbox does not work, and so on.
     #[error("{text}")]
     Other { text: String },
@@ -224,6 +268,9 @@ pub struct SessionInfo {
     pub changed: Moment,
     pub branch: String,
     pub workspace: PathBuf,
+    /// The run of a job to which this session belongs.
+    #[serde(default)]
+    pub run: Option<Id>,
     /// The number of the newest entry in the history.
     pub newest: u64,
     #[serde(default)]
@@ -246,6 +293,100 @@ pub enum SessionState {
     /// message is never sent again by itself.
     Interrupted,
     Failed,
+}
+
+/// Work that starts by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobSettings {
+    pub id: Id,
+    /// Also a part of the names of its branches.
+    pub name: String,
+    pub project: String,
+    pub agent: String,
+    pub message: String,
+    #[serde(default)]
+    pub settings: BTreeMap<String, String>,
+    pub schedule: Schedule,
+    pub result: JobResult,
+    /// Run the check command of the project when the agent is done.
+    pub check: bool,
+}
+
+/// What happens with the changes of a run. In both cases they are committed on
+/// a branch of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JobResult {
+    Commit,
+    PullRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobInfo {
+    pub job: JobSettings,
+    pub paused: bool,
+    /// `None` when it is paused, or when its only time is over.
+    pub next: Option<Moment>,
+    /// The newest one first, at most five.
+    pub last_runs: Vec<RunInfo>,
+}
+
+/// One time that a job was carried out, or should have been.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunInfo {
+    pub id: Id,
+    pub job: Id,
+    /// `None` when the user started it by hand.
+    pub planned: Option<Moment>,
+    /// When its row was made.
+    pub created: Moment,
+    pub ended: Option<Moment>,
+    pub state: RunState,
+    /// Why it was skipped or failed, for the user.
+    pub reason: Option<String>,
+    /// Its conversation, once it has one.
+    pub session: Option<Id>,
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+    /// The web address of the pull request.
+    pub pull_request: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunState {
+    /// Saved, and nothing is done yet. It may wait for a free place.
+    Planned,
+    Preparing,
+    Working,
+    /// The agent asked a question. There is no time limit.
+    NeedsYou,
+    Checking,
+    Committing,
+    /// The branch goes to the Git host, and the pull request is made.
+    Pushing,
+    /// The work is committed, and the check passed.
+    Finished,
+    /// The work is committed. The job has no check.
+    FinishedNotChecked,
+    /// The agent changed nothing, so there is no commit.
+    NothingChanged,
+    Failed,
+    /// It never started. `reason` says why.
+    Skipped,
+    /// It may have reached the agent and could not go on. It waits for the user.
+    Interrupted,
+}
+
+impl RunState {
+    /// Nothing more happens by itself.
+    pub fn is_over(self) -> bool {
+        use RunState::*;
+        matches!(
+            self,
+            Finished | FinishedNotChecked | NothingChanged | Failed | Skipped | Interrupted
+        )
+    }
 }
 
 /// One line of the history. Entries are only added and never changed, so a
