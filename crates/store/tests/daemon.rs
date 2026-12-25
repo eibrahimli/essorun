@@ -25,7 +25,7 @@ impl Place {
     fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
         let mut store = DaemonStore::open(&folder.path().join("daemon.db")).unwrap();
-        assert!(store.add_project(&project("my-app")).unwrap());
+        assert_eq!(store.add_project(&project("my-app")).unwrap(), None);
         Self { folder, store }
     }
 
@@ -142,7 +142,14 @@ fn a_newer_database_is_refused_and_not_changed() {
 #[test]
 fn projects_are_kept_until_they_are_removed() {
     let mut place = Place::new();
-    assert!(!place.store.add_project(&project("my-app")).unwrap());
+    assert_eq!(
+        place
+            .store
+            .add_project(&project("my-app"))
+            .unwrap()
+            .as_deref(),
+        Some("my-app")
+    );
     place.open_again();
     assert_eq!(place.store.projects().unwrap(), [project("my-app")]);
     assert_eq!(place.store.project("other").unwrap(), None);
@@ -158,6 +165,36 @@ fn projects_are_kept_until_they_are_removed() {
     place.store.forget(&id).unwrap();
     assert_eq!(place.store.remove_project("my-app").unwrap(), Removed::Done);
     assert!(place.store.projects().unwrap().is_empty());
+}
+
+#[test]
+fn projects_refuse_names_that_differ_only_in_case() {
+    let place = Place::new();
+    let race = std::sync::Barrier::new(2);
+    let names = ["App", "app"];
+    let results = std::thread::scope(|scope| {
+        names
+            .map(|name| {
+                let mut store = DaemonStore::open(&place.file()).unwrap();
+                let race = &race;
+                scope.spawn(move || {
+                    race.wait();
+                    store.add_project(&project(name)).unwrap()
+                })
+            })
+            .map(|request| request.join().unwrap())
+    });
+    let present = names
+        .into_iter()
+        .filter(|name| place.store.project(name).unwrap().is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(present.len(), 1, "{present:?}");
+    for (name, conflict) in names.into_iter().zip(results) {
+        assert_eq!(
+            conflict.as_deref(),
+            (name != present[0]).then_some(present[0])
+        );
+    }
 }
 
 #[test]
