@@ -1,13 +1,16 @@
-//! Check the command path with a local phone and machine.
+//! A made-up phone gives a made-up machine a command. Then the phone is lost, and
+//! its next command does not count any more.
+//!
+//! `cargo run -p essorun-core --example made_up_command`
 
 use essorun_core::{
     Refused,
     api::{Moment, Request},
     command::{Command, SeenInMemory},
-    devices::{Edit, Kind, Known},
+    devices::{DeviceList, Edit, Kind, Known},
     id::Id,
     keys::DeviceKeys,
-    members::{Change, ServerState},
+    members::ServerState,
     name::Name,
     recovery::RecoveryKey,
 };
@@ -16,60 +19,53 @@ fn known(keys: &DeviceKeys, name: &str) -> Known {
     Known {
         id: Id::random(),
         device: keys.id(),
-        name: Name::new(name).unwrap(),
+        name: Name::new(name).expect("a short name"),
     }
 }
 
 fn main() {
-    let [owner, phone, daemon] = std::array::from_fn(|_| DeviceKeys::random());
-    let machine = known(&daemon, "Machine");
-    let start = Change::start(
-        known(&owner, "Owner"),
-        &owner.signing,
-        &RecoveryKey::random(),
-    )
-    .unwrap();
-    let mut server = ServerState::start(&start.to_bytes()).unwrap();
-    let mut list = start.accepted(server.head().name()).unwrap();
-    for (kind, who) in [
-        (Kind::Device, known(&phone, "Phone")),
-        (Kind::Machine, machine.clone()),
-    ] {
-        let change = Change::new(&list, &owner.signing, Edit::Add(kind, who)).unwrap();
-        let name = server.apply(&change.to_bytes()).unwrap();
-        list = change.accepted(name).unwrap();
-    }
-    let now = Moment::now();
-    let command = Command {
-        id: Id::random(),
-        from: phone.id().signer,
-        to: machine.id.clone(),
-        sent: now,
-        request: Request::Status,
+    let [mac, phone, daemon] = std::array::from_fn(|_| DeviceKeys::random());
+    let machine = known(&daemon, "vps");
+    let (words, owner) = (RecoveryKey::random(), known(&mac, "Mac"));
+    let start = DeviceList::start(&owner, &mac.signing, &words).expect("a new list");
+    let mut server = ServerState::start(&start.to_bytes()).expect("a good start");
+    let view = server.view(mac.id().signer, 0);
+    let list = DeviceList::started(&start, None, &mac, &view);
+    let mut list = list.expect("the server took it").list;
+
+    let mut change = |list: &DeviceList, edit: Edit<'_>| {
+        let change = list.change(&mac.signing, edit).expect("a good change");
+        server.apply(&change.to_bytes()).expect("nobody was faster");
+        let view = server.view(mac.id().signer, list.number());
+        list.follow(&mac, &view).expect("a good link").list
     };
-    let locked = command.lock(&phone.signing, &list).unwrap();
-    let mut seen = SeenInMemory::default();
-    let machine_list = list.for_machine();
-    assert_eq!(
-        locked.open(&daemon, &machine.id, &machine_list, now, &mut seen),
-        Ok(command)
+    list = change(&list, Edit::Add(Kind::Device, &known(&phone, "Phone")));
+    list = change(&list, Edit::Add(Kind::Machine, &machine));
+
+    let (now, mut seen) = (Moment::now(), SeenInMemory::default());
+    // The phone keeps the list from before its removal.
+    let of_phone = list.clone();
+    let mut order = |list: &DeviceList| {
+        let command = Command {
+            id: Id::random(),
+            from: phone.id().signer,
+            to: machine.id.clone(),
+            sent: now,
+            request: Request::Status,
+        };
+        let locked = command.lock(&phone.signing, &of_phone).expect("a member");
+        locked.open(&daemon, &machine.id, list, now, &mut seen)
+    };
+    let taken = order(&list);
+    println!(
+        "The machine opened: {:?}",
+        taken.expect("a good command").request
     );
-    let change = Change::new(
-        &list,
-        &owner.signing,
-        Edit::Remove {
-            signers: &[phone.id().signer],
-            words: None,
-        },
-    )
-    .unwrap();
-    server.apply(&change.to_bytes()).unwrap();
-    let checked = machine_list
-        .check_members(server.view(machine_list.number()))
-        .unwrap();
-    let (machine_list, _) = machine_list.follow(&daemon, &checked, None, None).unwrap();
-    assert_eq!(
-        locked.open(&daemon, &machine.id, &machine_list, now, &mut seen),
-        Err(Refused::UnknownDevice)
-    );
+
+    let signers = &[phone.id().signer][..];
+    let words = None;
+    let list = change(&list, Edit::Remove { signers, words });
+    let refused = order(&list).expect_err("the phone was removed");
+    assert_eq!(refused, Refused::UnknownDevice);
+    println!("After the phone was removed: {refused}");
 }

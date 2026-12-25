@@ -306,7 +306,7 @@ fn random_bytes_are_refused() {
 #[test]
 fn messages_that_are_far_too_long_are_refused() {
     let t = Try::new();
-    let long = vec![1; 33 * 1024 * 1024];
+    let long = vec![1; 17 * 1024 * 1024];
     for &(name, read) in READERS {
         assert!(read(&t, &long).is_err(), "{name}");
     }
