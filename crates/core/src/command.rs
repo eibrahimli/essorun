@@ -172,7 +172,7 @@ impl LockedCommand {
         now: Moment,
         seen: &mut impl SeenCommands,
     ) -> Result<Command, Refused> {
-        if self.machine != *machine || list.present_signer(machine) != Some(keys.signing.signer()) {
+        if self.machine != *machine {
             return Err(Refused::OtherMachine);
         }
         let devices = list.members().devices().iter();

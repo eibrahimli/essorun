@@ -229,6 +229,11 @@ fn a_device_goes_on_without_its_letter_and_nobody_loses_a_key() {
     assert_eq!(w.mac.list.members(), w.tablet.list.members());
     assert!(!w.mac.list.has_main_key());
     assert_eq!(session.read(&w.mac), Err(Refused::KeyMissing));
+    // It still says so when there is no newer link.
+    let mut view = w.mac.view(&w.server);
+    (view.letter, view.copy) = (None, None);
+    let news = w.mac.follow_view(&view).unwrap();
+    assert_eq!((news.parts, news.changes.len()), (Parts::Missing, 0));
 
     // It can make every change, and takes a new main key for it.
     let old = w.mac.list.main();

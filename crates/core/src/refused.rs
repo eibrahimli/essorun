@@ -80,7 +80,8 @@ pub enum Refused {
     OtherMembers,
     #[error("this change of the list of devices breaks a rule")]
     BadChange,
-    /// It keeps its list, and everything that it could open.
+    /// It keeps its list, and everything that it could open. A daemon takes no
+    /// commands and starts nothing from now on.
     #[error("this device or machine was removed by one of your devices")]
     Removed(Box<Signer>),
     /// Remove this device, or make a change with another one. Then it works

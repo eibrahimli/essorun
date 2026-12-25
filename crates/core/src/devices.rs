@@ -148,7 +148,7 @@ pub struct ListChanges {
 /// key ([`DeviceList::has_main_key`]) makes a new one with its next change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Parts {
-    /// Yes, or nothing new was needed.
+    /// Yes, or it needs nothing new.
     Good,
     /// The server did not give them, or gave something else. Ask again.
     Missing,
@@ -381,8 +381,10 @@ impl DeviceList {
         let let_in = server.let_in.map(|bytes| LetIn::open(&self.chain, bytes));
         let let_in = let_in.transpose()?;
         let (mut parts, mut refresh) = (Parts::Good, false);
+        let given = server.copy.is_some() || server.letter.is_some();
+        let needed = !new.is_empty() || !self.has_main_key();
         if let Some(own) = &mut self.private
-            && (!new.is_empty() || server.copy.is_some() || server.letter.is_some())
+            && (given || needed)
         {
             (parts, refresh) = own.take(keys, &self.chain, server);
         }
