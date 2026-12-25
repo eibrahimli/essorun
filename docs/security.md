@@ -17,10 +17,10 @@ The choices behind this page are [0008](decisions/0008-private-server.md), [0012
 
 | Key | Where it is | What it does |
 | --- | --- | --- |
-| Main key | On your devices ([where exactly](decisions/0031-where-the-main-key-is.md)), plus a locked backup on the server | Opens all your sessions |
+| Main key | On your devices ([where exactly](decisions/0031-where-the-main-key-is.md)), and on the server, locked for your recovery key | Opens all your sessions |
 | Session key | One for each session: on the machine that runs it, and on the server, locked for your main key. It is replaced when your main key changes | Opens that one session |
 | Device key | One for each phone, computer app and daemon | Proves who sent a message |
-| Recovery key | Only with you, for example in a password manager | Opens the backup of your main key, and proves to the server that you have the words |
+| Recovery key | Only with you, for example in a password manager | Opens your main key, and proves to the server that you have the words |
 
 A daemon never gets your main key. It gets only the public half: enough to lock new sessions for you, but not to open sessions from other machines.
 
@@ -60,13 +60,18 @@ Remove it with another device. The server cuts it off at once, and your other de
 
 - Each machine confirms that it knows about the removal. Essorun shows which machines have not confirmed yet. Until then, the phone still counts there.
 - If Essorun says "Pair this machine again", do it soon. Somebody else may still have access to that machine.
-- Type your 24 words again, or take new ones. Until then, they open only what is older.
+- Your 24 words still open everything. You need new words only when the lost phone was the device that set them. Essorun tells you.
+- Look at the devices and machines that the lost phone added. Essorun shows them, so that you can remove them too.
 
 The VPS alone cannot remove a phone completely, because it never has your main key. When you have no other device, get back in with one of the three ways first.
 
+### If the lost phone was faster than you
+
+Somebody with your unlocked phone can remove your other devices or set new words before you act. Then log in to the machine of the server and allow a new start there. You can make it with any good device, also with one that was removed, or with your 24 words when the phone did not replace them. Everything that this device or the words could open stays open. Pair your other devices and machines again.
+
 ### If somebody finds your 24 words
 
-They also need your private network. Then they can read all your sessions until you take new words. They cannot give orders to your machines, and they cannot remove your devices. A device that they add is shown on all your other devices. If they also control the server, or have a copy of its data, you will not see it.
+They also need your private network. Then they can read all your sessions until you take new words. They cannot give orders to your machines, and they cannot add or remove devices. They may only read, and your other devices show that somebody uses the words. If they also control the server, or have a copy of its data, you will not see it.
 
 ## Notifications
 
@@ -85,7 +90,7 @@ They also need your private network. Then they can read all your sessions until 
 
 ## What the server can still see
 
-How many devices and machines you have and when that changes, which machines are online, when messages are sent and how large they are, the kind of event, the agent's name, when your main key changes, and when somebody uses the 24 words. Project names, machine names, file names and all text are locked.
+How many devices and machines you have, their public keys, who added or removed them and when, which machines are online, when messages are sent and how large they are, the kind of event, the agent's name, when your main key changes, and when somebody uses the 24 words. Project names, machine names, file names and all text are locked.
 
 ## Protecting the server
 
@@ -105,6 +110,10 @@ How many devices and machines you have and when that changes, which machines are
 - Somebody with your unlocked phone can do everything that you can, until you remove it.
 - Somebody who controls the server **and** has a phone that you removed can still use a machine that has not heard of the removal. Essorun notices this only when the confirmation of that machine arrives.
 - The server can hold messages back. A new device cannot tell whether the newest ones are missing.
+- A machine that comes back from an old backup is like one that has not heard of a removal yet, until it reaches the server.
+- Somebody with your unlocked phone can put another machine in the place of yours. Essorun shows this change on your other devices.
+- Somebody with your unlocked phone can spoil what your 24 words open. The next change from another device repairs it.
+- After the server comes back from a backup, connect the device that you used last first. It gives the server what is missing.
 - Somebody who takes over a machine can read and change the sessions of that machine, also after you removed it.
 - Whoever gets a main key can read everything from its time and before.
 
