@@ -15,38 +15,42 @@
 //! | as long as the text | the text, locked with XChaCha20-Poly1305 |
 //! | 16 | proof that nothing was changed |
 //!
-//! The place is session, name of the key, number and kind (49 bytes). Signed, after the
-//! label `essorun/entry/1`: the place and everything after the signature. The
-//! lock uses the same label, with its length in front, and the place as its
-//! associated data.
+//! The place is session, name of the key, number and kind (49 bytes). Signed
+//! are, after the label `essorun/entry/1`, the place and everything after the
+//! signature. The lock uses the same label, with its length in front, and the
+//! place as its associated data.
 //!
 //! The server sees the place and the size. It needs them to find an entry.
 //!
 //! **Who can write.** All devices of the user know the session key, also one
 //! that was removed later. So the lock alone does not say who wrote something.
-//! The signature binds the entry to the daemon's signing key.
+//! The signature does. Only [`SessionKeys`](crate::envelope::SessionKeys) opens
+//! an entry, because it knows which key and which daemon count for its number.
 //!
-//! Use the signed envelope chain to select a key for an entry. Save the
-//! latest state number and report missing or conflicting data. The server can
-//! hide entries or a newer state, so ask the daemon when it is available.
+//! **What nobody can prevent.** The server can hide entries and a newer state.
+//! A gap in the numbers shows that an entry is missing. For the newest ones, ask
+//! the daemon. Somebody who took over a machine can change its sessions.
 
 use crate::{
     CannotLock, Refused,
     bytes::{ID, Reader, VERSION, Writer},
+    devices::DeviceList,
     id::Id,
-    keys::{KeyName, MainPublic, SessionKey, Signer, SigningKey},
+    keys::{KeyName, SessionKey, Signer, SigningKey},
     lock::{check_locked_size, hash, lock_shared, open_shared},
+    members::Role,
     sign::{Label, Signature},
 };
 
 const ENTRY: Label = Label::new("essorun/entry/1");
-const ENTRY_TEXT: Label = Label::new("essorun/entry-text/1");
+const TEXT: Label = Label::new("essorun/entry-text/1");
 /// Session, name of the key, number and kind.
 const PLACE: usize = ID + KeyName::LENGTH + 8 + 1;
 
 /// Where a text belongs. The daemon never uses a place for two different texts.
 /// Both would have a good signature, and the server could choose one of them.
-/// So it saves the number before it sends anything.
+/// So it saves the number and the text before it sends anything. To send the
+/// same text again is fine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Context {
     pub session: Id,
@@ -76,128 +80,87 @@ pub struct SealedEntry {
     locked: Vec<u8>,
 }
 
-/// The latest verified state number and text digest. Save these together.
+/// What a device saves about an entry or a state that it opened: the number, and
+/// a hash of the text (32 bytes). So it notices when the server shows another
+/// text later. It never leaves the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SeenInfo {
+pub struct Seen {
     pub number: u64,
-    pub digest: [u8; 32],
+    pub text: [u8; 32],
+}
+
+impl Seen {
+    pub(crate) fn new(number: u64, text: &[u8]) -> Self {
+        Self {
+            number,
+            text: hash(TEXT, text),
+        }
+    }
 }
 
 impl SealedEntry {
-    /// For the daemon. `main` is the public main key that it has now, and
-    /// `signing` its own key. A session key for an older main key is refused,
-    /// because a removed device may know it: make a new one for `main` first.
+    /// For the daemon, with its newest list. A session key for an older main key
+    /// is refused, because a removed device may know it. Make a new one first.
     pub fn lock(
         place: &Context,
-        plain: &[u8],
+        text: &[u8],
         key: &SessionKey,
-        main: &MainPublic,
+        list: &DeviceList,
         signing: &SigningKey,
     ) -> Result<Self, CannotLock> {
-        if !key.is_for(main) {
+        let role = list.members().role(signing.signer());
+        if !matches!(role, Some(Role::Machine(_))) {
+            return Err(CannotLock::NotInList);
+        }
+        if !key.is_for(&list.main()) {
             return Err(CannotLock::OtherKey);
         }
-        let Context {
-            session,
-            number,
-            kind,
-        } = place.clone();
         let mut sealed = Self {
-            session,
+            session: place.session.clone(),
             key: key.name(),
-            number,
-            kind,
+            number: place.number,
+            kind: place.kind,
             signature: Signature::from_bytes([0; Signature::LENGTH]),
             locked: Vec::new(),
         };
-        sealed.locked = lock_shared(key.secret(), &sealed.associated(), plain)?;
+        sealed.locked = lock_shared(key.secret(), &sealed.associated(), text)?;
         sealed.signature = signing.sign(ENTRY, &sealed.signed());
         Ok(sealed)
     }
 
-    pub(crate) fn open_seen(
-        &self, key: &SessionKey, daemon: &Signer, session: &Id, number: u64,
-        seen: &mut Option<[u8; 32]>,
-    ) -> Result<Vec<u8>, Refused> {
-        let plain = self.open_entry(key, daemon, session, number)?;
-        let name = hash(ENTRY_TEXT, &plain);
-        if seen.is_some_and(|earlier| earlier != name) {
-            return Err(Refused::EntryConflict(number));
-        }
-        *seen = Some(name);
-        Ok(plain)
-    }
-
-    pub(crate) fn open_seen_info(
-        &self, key: &SessionKey, daemon: &Signer, session: &Id, number: u64,
-        seen: &mut Option<SeenInfo>,
-    ) -> Result<Vec<u8>, Refused> {
-        if self.number != number { return Err(Refused::OtherPlace); }
-        let mut high = seen.as_ref().map_or(0, |previous| previous.number);
-        let plain = self.open_info(key, daemon, session, &mut high)?;
-        let digest = hash(ENTRY_TEXT, &plain);
-        if seen.as_ref().is_some_and(|previous| previous.number == number && previous.digest != digest) {
-            return Err(Refused::EntryConflict(number));
-        }
-        *seen = Some(SeenInfo { number, digest });
-        Ok(plain)
-    }
-
-    /// Opens entry `number` with the key chosen from the signed envelopes.
-    /// Use the signer registered for that part of the session history.
-    fn open_entry(
+    /// Nothing else in here counts before the signature was checked.
+    pub(crate) fn open(
         &self,
         key: &SessionKey,
-        daemon: &Signer,
+        daemon: Signer,
         session: &Id,
+        kind: Kind,
         number: u64,
     ) -> Result<Vec<u8>, Refused> {
-        self.check(daemon, session, Kind::Entry)?;
+        self.check(daemon, session, kind)?;
         if self.number != number {
             return Err(Refused::OtherPlace);
         }
-        self.unlock(key)
-    }
-
-    /// Opens the state and advances its saved number only on success.
-    fn open_info(
-        &self,
-        key: &SessionKey,
-        daemon: &Signer,
-        session: &Id,
-        seen: &mut u64,
-    ) -> Result<Vec<u8>, Refused> {
-        self.check(daemon, session, Kind::Info)?;
-        if self.number < *seen {
-            return Err(Refused::Older);
+        if self.key != key.name() {
+            return Err(Refused::OtherKey);
         }
-        let plain = self.unlock(key)?;
-        *seen = self.number;
-        Ok(plain)
+        open_shared(key.secret(), &self.associated(), &self.locked)
+            .map(|mut text| std::mem::take(&mut *text))
     }
 
     /// For a daemon that may come back from an old backup: the number of
     /// something that it locked itself, as the server still has it. Go on after
     /// the highest one, with a new session key when it is higher than the own.
     pub fn own_number(&self, own: &Signer, session: &Id, kind: Kind) -> Result<u64, Refused> {
-        self.check(own, session, kind)?;
+        self.check(*own, session, kind)?;
         Ok(self.number)
     }
 
-    /// Nothing else in here counts before the signature was checked.
-    fn check(&self, daemon: &Signer, session: &Id, kind: Kind) -> Result<(), Refused> {
+    fn check(&self, daemon: Signer, session: &Id, kind: Kind) -> Result<(), Refused> {
         daemon.check(ENTRY, &self.signed(), &self.signature)?;
         (self.session == *session && self.kind == kind)
             .then_some(())
             .ok_or(Refused::OtherPlace)
-    }
-
-    fn unlock(&self, key: &SessionKey) -> Result<Vec<u8>, Refused> {
-        if self.key != key.name() {
-            return Err(Refused::OtherKey);
-        }
-        open_shared(key.secret(), &self.associated(), &self.locked)
-            .map(|mut plain| std::mem::take(&mut *plain))
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -256,32 +219,37 @@ impl SealedEntry {
 mod tests {
     use super::*;
     use crate::{
-        devices::{Edit, Kind as Who},
-        envelope::SessionEnvelope,
-        keys::MainKey,
-        members::{Change, ServerState},
-        recovery::RecoveryKey,
-        testing::{known, with_a_changed_bit},
+        devices::Kind as Who,
+        envelope::{KeyFor, SessionEnvelope, SessionKeys},
+        lock::MOST_BYTES,
+        testing::{Mac, with_a_changed_bit},
     };
 
-    /// A machine with one session, and the main key of the user.
+    /// A machine with one session.
     struct Try {
-        main: MainKey,
+        mac: Mac,
         daemon: SigningKey,
         machine: Id,
         session: Id,
         key: SessionKey,
+        envelope: SessionEnvelope,
     }
 
     impl Try {
         fn new() -> Self {
-            let main = MainKey::after(0);
+            let mut mac = Mac::new();
+            let (daemon, vps) = mac.add(Who::Machine, "vps");
+            let (daemon, machine, session) = (daemon.signing, vps.id, Id::random());
+            let new = KeyFor::NewSession;
+            let (key, envelope) =
+                SessionEnvelope::new_key(&mac.list, &session, &machine, &daemon, new).unwrap();
             Self {
-                key: SessionKey::random(&main.public()),
-                daemon: SigningKey::random(),
-                machine: Id::random(),
-                session: Id::random(),
-                main,
+                mac,
+                daemon,
+                machine,
+                session,
+                key,
+                envelope,
             }
         }
 
@@ -293,35 +261,43 @@ mod tests {
             }
         }
 
-        fn lock(&self, number: u64, kind: Kind, plain: &[u8]) -> SealedEntry {
-            let (place, main) = (self.place(number, kind), self.main.public());
-            SealedEntry::lock(&place, plain, &self.key, &main, &self.daemon).unwrap()
+        fn lock(&self, number: u64, kind: Kind, text: &[u8]) -> SealedEntry {
+            let place = self.place(number, kind);
+            SealedEntry::lock(&place, text, &self.key, &self.mac.list, &self.daemon).unwrap()
+        }
+
+        fn keys(&self) -> SessionKeys {
+            let envelopes = std::slice::from_ref(&self.envelope);
+            SessionKeys::new(&self.mac.list, &self.machine, &self.session, envelopes).unwrap()
         }
 
         fn entry(&self, sealed: &SealedEntry, number: u64) -> Result<Vec<u8>, Refused> {
-            sealed.open_entry(&self.key, &self.daemon.signer(), &self.session, number)
+            self.keys().open_entry(sealed, number, &mut None)
         }
 
-        fn info(&self, sealed: &SealedEntry, mut seen: u64) -> Result<Vec<u8>, Refused> {
-            sealed.open_info(&self.key, &self.daemon.signer(), &self.session, &mut seen)
+        fn info(&self, sealed: &SealedEntry) -> Result<Vec<u8>, Refused> {
+            self.keys().open_info(sealed, &mut None)
         }
 
-        fn envelope(&self) -> SessionEnvelope {
-            SessionEnvelope::seal(&self.key, &self.session, &self.machine, &self.daemon, 0, None).unwrap()
+        /// The same text at the same place, signed by somebody else.
+        fn forge(&self, good: &SealedEntry, by: &SigningKey) -> SealedEntry {
+            let mut forged = good.clone();
+            forged.signature = by.sign(ENTRY, &good.signed());
+            forged
         }
     }
 
     #[test]
     fn what_the_daemon_locked_can_be_opened_again() {
         let t = Try::new();
-        for plain in [&b""[..], b"hello", &vec![7; 1024 * 1024]] {
-            let bytes = t.lock(41, Kind::Entry, plain).to_bytes();
-            assert_eq!(bytes.len(), plain.len() + 155);
+        for text in [&b""[..], b"hello", &vec![7; 1024 * 1024]] {
+            let bytes = t.lock(41, Kind::Entry, text).to_bytes();
+            assert_eq!(bytes.len(), text.len() + 155);
             let sealed = SealedEntry::from_bytes(&bytes).unwrap();
             assert_eq!((sealed.number, sealed.key), (41, t.key.name()));
-            assert!(t.entry(&sealed, 41).unwrap() == plain);
-            let sealed = t.lock(5, Kind::Info, plain);
-            assert!(t.info(&sealed, 0).unwrap() == plain);
+            assert!(t.entry(&sealed, 41).unwrap() == text);
+            let sealed = t.lock(5, Kind::Info, text);
+            assert!(t.info(&sealed).unwrap() == text);
         }
     }
 
@@ -337,145 +313,96 @@ mod tests {
         let t = Try::new();
         let sealed = t.lock(41, Kind::Entry, b"hello");
         assert_eq!(t.entry(&sealed, 42), Err(Refused::OtherPlace));
-        assert_eq!(t.info(&sealed, 0), Err(Refused::OtherPlace));
+        assert_eq!(t.info(&sealed), Err(Refused::OtherPlace));
         let info = t.lock(41, Kind::Info, b"hello");
         assert_eq!(t.entry(&info, 41), Err(Refused::OtherPlace));
-        let signer = t.daemon.signer();
-        let refused = sealed.open_entry(&t.key, &signer, &Id::random(), 41);
-        assert_eq!(refused, Err(Refused::OtherPlace));
-        // Another key of the same epoch.
-        let other = SessionKey::random(&t.main.public());
-        let refused = sealed.open_entry(&other, &signer, &t.session, 41);
-        assert_eq!(refused, Err(Refused::OtherKey));
+        // Another session of the same machine.
+        let mut other = t.place(41, Kind::Entry);
+        other.session = Id::random();
+        let list = &t.mac.list;
+        let sealed = SealedEntry::lock(&other, b"hello", &t.key, list, &t.daemon).unwrap();
+        assert_eq!(t.entry(&sealed, 41), Err(Refused::OtherPlace));
+        // Another key for the same main key.
+        let key = SessionKey::random(&list.main());
+        let place = t.place(41, Kind::Entry);
+        let sealed = SealedEntry::lock(&place, b"hello", &key, list, &t.daemon).unwrap();
+        assert_eq!(t.entry(&sealed, 41), Err(Refused::OtherKey));
     }
 
     #[test]
     fn the_server_cannot_move_an_entry() {
         let t = Try::new();
         let good = t.lock(41, Kind::Entry, b"hello");
-        let mut moved = good.clone();
-        moved.number = 42;
-        assert_eq!(t.entry(&moved, 42), Err(Refused::BadSignature));
-        let mut moved = good.clone();
-        moved.session = Id::random();
-        let refused = moved.open_entry(&t.key, &t.daemon.signer(), &moved.session, 41);
-        assert_eq!(refused, Err(Refused::BadSignature));
-        let mut moved = good.clone();
-        moved.kind = Kind::Info;
-        assert_eq!(t.info(&moved, 0), Err(Refused::BadSignature));
-        let mut moved = good;
-        moved.key = SessionKey::random(&t.main.public()).name();
-        assert_eq!(t.entry(&moved, 41), Err(Refused::BadSignature));
+        let check = |change: fn(&mut SealedEntry), open: fn(&Try, &SealedEntry) -> _| {
+            let mut moved = good.clone();
+            change(&mut moved);
+            let read: Result<Vec<u8>, Refused> = open(&t, &moved);
+            assert_eq!(read, Err(Refused::BadSignature));
+        };
+        check(|moved| moved.number = 42, |t, moved| t.entry(moved, 42));
+        check(
+            |moved| moved.session = Id::random(),
+            |t, moved| t.entry(moved, 41),
+        );
+        check(|moved| moved.kind = Kind::Info, |t, moved| t.info(moved));
     }
 
     #[test]
     fn a_single_changed_bit_is_noticed() {
         let t = Try::new();
         let good = t.lock(41, Kind::Entry, b"hello").to_bytes();
+        let keys = t.keys();
         for bad in with_a_changed_bit(&good) {
-            let refused = SealedEntry::from_bytes(&bad).and_then(|bad| t.entry(&bad, 41));
-            assert!(refused.is_err());
+            let bad = SealedEntry::from_bytes(&bad);
+            let read = bad.and_then(|bad| keys.open_entry(&bad, 41, &mut None));
+            assert!(read.is_err());
         }
     }
 
     /// A removed phone still has the session key, and the server helps it.
     #[test]
     fn only_the_daemon_can_write() {
-        let t = Try::new();
-        let phone = SigningKey::random();
-        let (place, main) = (t.place(41, Kind::Entry), t.main.public());
-        let made_up = SealedEntry::lock(&place, b"bad", &t.key, &main, &phone).unwrap();
-        assert_eq!(t.entry(&made_up, 41), Err(Refused::BadSignature));
-
-        // With the signature of the real entry at this place.
-        let real = t.lock(41, Kind::Entry, b"good");
-        let mut mixed = made_up;
-        mixed.signature = real.signature;
+        let mut t = Try::new();
+        let good = t.lock(41, Kind::Entry, b"good");
+        let (phone, _) = t.mac.add(Who::Device, "phone");
+        let (pi, _) = t.mac.add(Who::Machine, "pi");
+        for by in [&phone.signing, &pi.signing, &t.mac.keys.signing] {
+            let made_up = t.forge(&good, by);
+            assert_eq!(t.entry(&made_up, 41), Err(Refused::BadSignature));
+        }
+        // With another text and the signature of the real entry.
+        let mut mixed = good.clone();
+        mixed.locked = t.lock(41, Kind::Entry, b"bad!").locked;
         assert_eq!(t.entry(&mixed, 41), Err(Refused::BadSignature));
-        assert_eq!(t.entry(&real, 41), Ok(b"good".to_vec()));
-
-        // Another machine of the user is not the daemon of this session.
-        let other = SigningKey::random();
-        let made_up = SealedEntry::lock(&place, b"bad", &t.key, &main, &other).unwrap();
-        assert_eq!(t.entry(&made_up, 41), Err(Refused::BadSignature));
+        assert_eq!(t.entry(&good, 41), Ok(b"good".to_vec()));
+        // Only a machine can lock an entry at all.
+        let (place, list) = (t.place(41, Kind::Entry), &t.mac.list);
+        let refused = SealedEntry::lock(&place, b"bad", &t.key, list, &phone.signing);
+        assert_eq!(refused, Err(CannotLock::NotInList));
     }
 
     #[test]
     fn an_older_state_is_refused() {
         let t = Try::new();
-        let (old, new) = (
-            t.lock(7, Kind::Info, b"working"),
-            t.lock(8, Kind::Info, b"needs you"),
-        );
-        assert_eq!(t.info(&old, 0), Ok(b"working".to_vec()));
-        assert_eq!(t.info(&new, old.number), Ok(b"needs you".to_vec()));
-        assert_eq!(t.info(&old, new.number), Err(Refused::Older));
-        // The same one again does no harm.
-        assert_eq!(t.info(&new, new.number), Ok(b"needs you".to_vec()));
+        let old = t.lock(7, Kind::Info, b"working");
+        let new = t.lock(8, Kind::Info, b"needs you");
+        let (keys, mut seen) = (t.keys(), None);
+        assert_eq!(keys.open_info(&old, &mut seen), Ok(b"working".to_vec()));
+        assert_eq!(keys.open_info(&new, &mut seen), Ok(b"needs you".to_vec()));
+        assert_eq!(keys.open_info(&old, &mut seen), Err(Refused::Older));
+        // The same one again does no harm, and also not when it is sent again.
+        for again in [&new, &t.lock(8, Kind::Info, b"needs you")] {
+            assert_eq!(keys.open_info(again, &mut seen), Ok(b"needs you".to_vec()));
+        }
+        let other = t.lock(8, Kind::Info, b"ready");
+        let refused = keys.open_info(&other, &mut seen);
+        assert_eq!(refused, Err(Refused::Conflict(8)));
         // The server cannot give the old one a higher number.
         let mut renamed = old;
         renamed.number = 9;
-        assert_eq!(t.info(&renamed, 8), Err(Refused::BadSignature));
-    }
-
-    #[test]
-    fn a_removed_device_can_neither_read_nor_write_what_comes_after() {
-        let words = RecoveryKey::random();
-        let ((keys, mac), (lost_phone, phone)) = (known("mac"), known("phone"));
-        let first = Change::start(mac, &keys.signing, &words).unwrap();
-        let mut server = ServerState::start(&first.to_bytes()).unwrap();
-        let list = first.accepted(server.head().name()).unwrap();
-        let addition = Change::new(&list, &keys.signing, Edit::Add(Who::Device, phone)).unwrap();
-        let head = server.apply(&addition.to_bytes()).unwrap();
-        let list = addition.accepted(head).unwrap();
-        let mut t = Try::new();
-        t.main = list.main_key().unwrap().copy();
-        t.key = SessionKey::random(&t.main.public());
-        let before = t.lock(1, Kind::Entry, b"before");
-        // The lost phone keeps everything that it had.
-        let old_envelope = t.envelope();
-        let signer = t.daemon.signer();
-        let lost_key = old_envelope.open(&t.main, &t.machine, &signer).unwrap();
-        let removal = Change::new(&list, &keys.signing, Edit::Remove {
-            signers: &[lost_phone.signing.signer()], words: None,
-        }).unwrap();
-        let head = server.apply(&removal.to_bytes()).unwrap();
-        let next = removal.accepted(head).unwrap();
-        let lost_main = std::mem::replace(&mut t.main, next.main_key().unwrap().copy());
-
-        // The daemon cannot go on with the old key by mistake.
-        let (place, main) = (t.place(2, Kind::Entry), t.main.public());
-        assert!(!t.key.is_for(&main));
-        let refused = SealedEntry::lock(&place, b"after", &t.key, &main, &t.daemon);
-        assert_eq!(refused, Err(CannotLock::OtherKey));
-        t.key = SessionKey::random(&main);
-        let (envelope, after) = (t.envelope(), t.lock(2, Kind::Entry, b"after"));
-        assert_eq!((envelope.main, envelope.key), (main.name(), after.key));
-
-        // It cannot read.
-        let refused = after.open_entry(&lost_key, &signer, &t.session, 2);
-        assert_eq!(refused, Err(Refused::OtherKey));
-        let mut renamed = after.clone();
-        renamed.key = lost_key.name();
-        assert!(renamed.unlock(&lost_key).is_err());
-        let refused = envelope.open(&lost_main, &t.machine, &signer);
-        assert_eq!(refused, Err(Refused::OtherKey));
-
-        // It cannot write, neither for the new key nor for the old one.
-        let (old, phone) = (lost_main.public(), &lost_phone.signing);
-        let made_up = SealedEntry::lock(&place, b"bad", &lost_key, &old, phone).unwrap();
-        for name in [lost_key.name(), t.key.name()] {
-            let mut made_up = made_up.clone();
-            made_up.key = name;
-            for key in [&t.key, &lost_key] {
-                let refused = made_up.open_entry(key, &signer, &t.session, 2);
-                assert_eq!(refused, Err(Refused::BadSignature));
-            }
-        }
-
-        // It still opens what it could read before.
-        let old = before.open_entry(&lost_key, &signer, &t.session, 1);
-        assert_eq!(old, Ok(b"before".to_vec()));
+        let refused = keys.open_info(&renamed, &mut seen);
+        assert_eq!(refused, Err(Refused::BadSignature));
+        assert_eq!(seen, Some(Seen::new(8, b"needs you")));
     }
 
     /// After all devices were lost, the user starts again with a new main key.
@@ -483,11 +410,10 @@ mod tests {
     #[test]
     fn a_key_for_another_main_key_with_the_same_epoch_is_noticed() {
         let t = Try::new();
-        let new = MainKey::after(0).public();
-        assert_eq!(new.epoch, t.main.epoch());
-        assert!(t.key.is_for(&t.main.public()) && !t.key.is_for(&new));
-        let place = t.place(1, Kind::Entry);
-        let refused = SealedEntry::lock(&place, b"hello", &t.key, &new, &t.daemon);
+        let other = Try::new();
+        assert_eq!(other.mac.list.main().epoch, t.mac.list.main().epoch);
+        let (place, list) = (t.place(1, Kind::Entry), &t.mac.list);
+        let refused = SealedEntry::lock(&place, b"hello", &other.key, list, &t.daemon);
         assert_eq!(refused, Err(CannotLock::OtherKey));
     }
 
@@ -503,46 +429,18 @@ mod tests {
         let mut pushed = newest.clone();
         pushed.number = u64::MAX;
         assert_eq!(ask(&pushed, Kind::Entry), Err(Refused::BadSignature));
-        let (place, main) = (t.place(u64::MAX, Kind::Entry), t.main.public());
-        let other = SigningKey::random();
-        let made_up = SealedEntry::lock(&place, b"x", &t.key, &main, &other).unwrap();
+        let made_up = t.forge(&pushed, &SigningKey::random());
         assert_eq!(ask(&made_up, Kind::Entry), Err(Refused::BadSignature));
         let refused = newest.own_number(&own, &Id::random(), Kind::Entry);
         assert_eq!(refused, Err(Refused::OtherPlace));
     }
 
-    /// The backup knows entry 40 and state 300. The phone already saw 41 and 500.
-    #[test]
-    fn a_daemon_that_comes_back_from_a_backup_never_uses_a_place_twice() {
-        let mut t = Try::new();
-        let phone_key = SessionKey::from_secret_bytes(&t.key.to_secret_bytes()).unwrap();
-        let (own, session) = (t.daemon.signer(), t.session.clone());
-        let entry = t.lock(41, Kind::Entry, b"The tests fail");
-        let state = t.lock(500, Kind::Info, b"failed");
-        let numbers = [(40, &entry, Kind::Entry), (300, &state, Kind::Info)];
-        let [next_entry, next_state] = numbers.map(|(backup, newest, kind)| {
-            let known = newest.own_number(&own, &session, kind).unwrap();
-            assert!(known > backup);
-            known + 1
-        });
-        // It noticed the backup, so it takes a new session key.
-        t.key = SessionKey::random(&t.main.public());
-        let after = t.lock(next_entry, Kind::Entry, b"The tests pass");
-        assert_eq!(t.entry(&after, 42), Ok(b"The tests pass".to_vec()));
-        let newer = t.lock(next_state, Kind::Info, b"ready");
-        assert_eq!(t.info(&newer, state.number), Ok(b"ready".to_vec()));
-
-        let read = entry.open_entry(&phone_key, &own, &session, 41);
-        assert_eq!(read, Ok(b"The tests fail".to_vec()));
-    }
-
     #[test]
     fn a_text_that_is_too_large_is_refused_on_both_sides() {
-        use crate::lock::MOST_BYTES;
         let t = Try::new();
-        let (place, main) = (t.place(1, Kind::Entry), t.main.public());
+        let place = t.place(1, Kind::Entry);
         let large = vec![1; MOST_BYTES + 1000];
-        let refused = SealedEntry::lock(&place, &large, &t.key, &main, &t.daemon);
+        let refused = SealedEntry::lock(&place, &large, &t.key, &t.mac.list, &t.daemon);
         assert_eq!(refused, Err(CannotLock::TooLarge));
         let mut bytes = t.lock(1, Kind::Entry, b"hello").to_bytes();
         bytes.extend_from_slice(&large);

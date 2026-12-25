@@ -275,18 +275,11 @@ impl MainKey {
     /// The key after `epoch`. It is new, so the old keys say nothing about it.
     /// Only [`crate::devices`] makes one, for everybody.
     pub(crate) fn after(epoch: u64) -> Self {
-        Self {
-            epoch: epoch.saturating_add(1),
-            lock: LockKey::random(),
-        }
+        Self::new(epoch.saturating_add(1), LockKey::random())
     }
 
-    #[cfg(test)]
-    pub(crate) fn copy(&self) -> Self {
-        Self {
-            epoch: self.epoch,
-            lock: LockKey(self.lock.0.clone()),
-        }
+    pub(crate) fn new(epoch: u64, lock: LockKey) -> Self {
+        Self { epoch, lock }
     }
 
     /// Starts with 1, and goes up by one with each new main key.
@@ -308,32 +301,19 @@ impl MainKey {
 
     /// To save it where only this program can read it (decision 0031).
     pub fn to_secret_bytes(&self) -> Zeroizing<Vec<u8>> {
-        self.write(Writer::with_space(1 + Self::LENGTH).add(&[VERSION]))
+        Writer::with_space(41)
+            .add(&[VERSION])
+            .add(&self.epoch.to_be_bytes())
+            .add(self.lock.0.as_slice())
             .finish()
     }
 
     pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, Refused> {
         let mut reader = Reader::new(bytes);
         reader.version()?;
-        let key = Self::read(&mut reader)?;
+        let key = Self::new(read_epoch(&mut reader)?, LockKey(reader.secret()?));
         reader.end()?;
         Ok(key)
-    }
-
-    /// The epoch (8 bytes) and the secret (32 bytes), inside other formats.
-    pub(crate) const LENGTH: usize = 40;
-
-    pub(crate) fn write(&self, writer: Writer) -> Writer {
-        writer
-            .add(&self.epoch.to_be_bytes())
-            .add(self.lock.0.as_slice())
-    }
-
-    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Refused> {
-        Ok(Self {
-            epoch: read_epoch(reader)?,
-            lock: LockKey(reader.secret()?),
-        })
     }
 }
 
@@ -480,10 +460,6 @@ impl SessionKey {
         let key = Self::new(&MainPublic::read(&mut reader)?, reader.secret()?);
         reader.end()?;
         Ok(key)
-    }
-
-    pub(crate) fn main(&self) -> &MainPublic {
-        &self.main
     }
 
     pub(crate) fn secret(&self) -> &[u8; 32] {

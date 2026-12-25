@@ -1,20 +1,34 @@
-//! The 24 words derive a signing key and a receiver key.
-//! The server holds a main-key letter for that receiver at each head.
+//! The 24 words: a device that is always off.
+//!
+//! The words are 32 random bytes, written with the English list of BIP-39. From
+//! them come two keys, with HKDF-SHA256:
+//!
+//! - a signing key (label `essorun/recovery-signer/1`). It signs a link when
+//!   the words are new, and lets somebody in who has the words.
+//! - a lock key (label `essorun/recovery-lock/1`). Every link has a letter with
+//!   the main key for it, like the letter for a device.
+//!
+//! So the words open everything at any time, and nobody has to type them after
+//! a change. When the user takes new words, the old ones open nothing that is
+//! written later.
+//!
+//! How to use them: the device gets the bytes of the
+//! [`ServerState`](crate::members::ServerState) from the server, and opens them
+//! itself. The words never leave the device.
 
 use bip39::{Language, Mnemonic};
 use zeroize::Zeroizing;
 
 use crate::{
-    CannotLock, Refused,
     bytes::random,
-    devices::{DeviceList, Known},
-    keys::{DeviceId, KeyName, LockKey, MainKey, Signer, SigningKey, secret},
+    devices::DeviceList,
+    keys::{DeviceId, LockKey, SigningKey, secret},
     lock::derive,
-    members::{Change, CheckedMembers, ServerView},
     sign::Label,
 };
 
 const SIGNER: Label = Label::new("essorun/recovery-signer/1");
+const LOCK: Label = Label::new("essorun/recovery-lock/1");
 const WORDS: usize = 24;
 /// 24 words have at most 215 letters and spaces. More is no typing mistake.
 const MOST_TEXT: usize = 2000;
@@ -93,45 +107,35 @@ impl RecoveryKey {
         Ok(Self(key))
     }
 
-    /// Proves to the server that somebody has the words. No machine accepts it.
+    /// Signs links with new words, and lets somebody in. No machine takes orders
+    /// from it.
     pub fn signing(&self) -> SigningKey {
         SigningKey::from_secret_bytes(&derive(self.0.as_slice(), SIGNER))
     }
 
-    /// The public half. It is in the list, and says nothing about the words.
-    pub fn signer(&self) -> Signer {
-        self.signing().signer()
-    }
-
     pub(crate) fn lock_key(&self) -> LockKey {
-        LockKey::from_secret_bytes(&derive(self.0.as_slice(), Label::new("essorun/recovery-lock/2")))
+        LockKey::from_secret_bytes(&derive(self.0.as_slice(), LOCK))
     }
 
+    /// The public halves. They are in the chain, and say nothing about the words.
     pub fn public(&self) -> DeviceId {
-        DeviceId { signer: self.signer(), receiver: self.lock_key().receiver() }
+        DeviceId {
+            signer: self.signing().signer(),
+            receiver: self.lock_key().receiver(),
+        }
     }
 }
 
-/// A recovered list can read history and start a chain after local approval.
+/// What the 24 words opened. It reads every session, and a new chain can start
+/// from it ([`DeviceList::start_again`]). It changes nothing in the old chain,
+/// because whoever typed the words is no member there.
 #[derive(Debug, PartialEq, Eq)]
-pub struct OldList(pub(crate) DeviceList);
-
-impl OldList {
-    pub fn check_members(&self, view: ServerView<'_>) -> Result<CheckedMembers, Refused> {
-        self.0.check_members(view)
-    }
-
-    pub fn main_for(&self, name: KeyName) -> Option<&MainKey> {
-        self.0.main_for(name)
-    }
-
-    pub fn session_keys(&self, machine: &crate::id::Id, session: &crate::id::Id, envelopes: &[crate::envelope::SessionEnvelope]) -> Result<crate::envelope::SessionKeys, Refused> {
-        crate::envelope::SessionKeys::new(&self.0, machine, session, envelopes)
-    }
-
-    pub fn start_again(&self, this: Known, by: &SigningKey, words: &RecoveryKey) -> Result<Change, CannotLock> {
-        self.0.start_again(this, by, words)
-    }
+pub struct OldList {
+    pub list: DeviceList,
+    /// `false` when a device in the wrong hands spoiled the copy. Then the names
+    /// and the older main keys are missing. They come back with the next change
+    /// of another device.
+    pub complete: bool,
 }
 
 #[cfg(test)]
@@ -163,4 +167,43 @@ mod tests {
         assert_eq!(check(&long), WrongWords::DoNotFit);
     }
 
+    #[test]
+    fn the_keys_of_the_words_are_always_the_same_and_no_other_key() {
+        let words = RecoveryKey::random();
+        let again = RecoveryKey::from_words(&words.to_secret_words()).unwrap();
+        assert_eq!(again.public(), words.public());
+        assert_ne!(words.public(), RecoveryKey::random().public());
+        let raw = words.to_secret_bytes();
+        assert_ne!(
+            words.public().signer,
+            SigningKey::from_secret_bytes(&raw).signer()
+        );
+        assert_ne!(
+            words.public().receiver,
+            LockKey::from_secret_bytes(&raw).receiver()
+        );
+        assert_ne!(
+            words.signing().to_secret_bytes(),
+            words.lock_key().to_secret_bytes()
+        );
+    }
+
+    /// Two changed places would open something else. The checksum has only 8
+    /// bits, so a few get through, but they are never the same words.
+    #[test]
+    fn two_changed_places_are_never_the_same_words() {
+        let words = RecoveryKey::random();
+        let text = words.to_secret_words();
+        let good = text.split(' ').collect::<Vec<_>>();
+        for first in 0..WORDS {
+            for second in first + 1..WORDS {
+                let mut changed = good.clone();
+                changed.swap(first, second);
+                if changed != good {
+                    let read = RecoveryKey::from_words(&changed.join(" "));
+                    assert!(read.is_err() || read.is_ok_and(|read| read != words));
+                }
+            }
+        }
+    }
 }

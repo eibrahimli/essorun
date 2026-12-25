@@ -25,8 +25,6 @@ pub enum Refused {
     BadSignature,
     #[error("this is meant for another machine")]
     OtherMachine,
-    #[error("this session went back to a former machine key")]
-    OldMachineSigner,
     /// Often a wrong clock. The user must see this, so answer the sender.
     #[error(
         "this command is more than 10 minutes old, so it does not run. If you have just sent it, \
@@ -62,24 +60,33 @@ pub enum Refused {
     /// The server gave something else than what was asked for.
     #[error("this belongs to another session, or to another place in it")]
     OtherPlace,
-    #[error("this is older than what this device already knows")]
+    /// A list or a state of a session. The server came back from a backup, or it
+    /// hides something.
+    #[error("the server shows something older than what this device already knows")]
     Older,
-    #[error("this session has two different continuations, and nobody can tell which one is right")]
+    /// Two keys follow the one with this name.
+    #[error(
+        "two different versions of this session begin here, and nobody can tell which one is right"
+    )]
     TwoKeys(Option<KeyName>),
-    #[error("entry {0} differs from the one already saved for this session")]
-    EntryConflict(u64),
-    #[error("a part of this session is missing")]
+    #[error("number {0} of this session now has another text than before")]
+    Conflict(u64),
+    /// The server does not show it, or this device never got the main key.
+    #[error("a key for this session is missing")]
     KeyMissing,
-    /// The server is wrong or bad, or somebody made two lists. The user pairs
-    /// this device or machine again.
+    /// The server is wrong or bad, or it came back from a backup and somebody
+    /// else went on from there. The user pairs this device or machine again.
     #[error("the list of devices on the server does not follow the one on this device")]
     OtherMembers,
     #[error("this change of the list of devices breaks a rule")]
     BadChange,
-    #[error("this list breaks a rule")]
-    BadList,
-    #[error("this device was removed by another one")]
-    Removed,
+    /// It keeps its list, and everything that it could open.
+    #[error("this device or machine was removed by one of your devices")]
+    Removed(Signer),
+    /// Remove this device, or make a change with another one. Then it works
+    /// again.
+    #[error("one of your devices wrote something that nobody can open")]
+    BadPartFrom(Signer),
     #[error("this is meant for a machine and not for a device, or the other way round")]
     OtherKind,
     /// The code was used by two. The connected device has just added the other
@@ -127,19 +134,25 @@ pub enum CannotLock {
     /// A session key from before a new main key or before a new start.
     #[error("this key does not count any more. Make a new one")]
     OtherKey,
-    #[error("these are not the 24 words that belong to your devices")]
+    /// To let somebody in, they must be the present ones. New ones must be new.
+    #[error("these are not the right 24 words for this")]
     OtherWords,
     /// The 24 words were set by a device that leaves, so it knows them.
     #[error("the device that you remove knows your 24 words. Take new ones in the same step")]
     WordsNeeded,
-    #[error("somebody changed the list of devices. Get the newest one first")]
-    OldList,
-    #[error("only a device can do this, and a machine never gets the main key")]
+    #[error("a machine cannot do this, only a device")]
     OtherKind,
     #[error("this device or machine is not in the list")]
     NotInList,
-    #[error("this device or machine is already in the list")]
+    /// Somebody who left keeps the old keys, and maybe somebody else has them.
+    #[error(
+        "this device or machine is or was in the list with the same keys. Start the pairing again, \
+         so that it makes new keys"
+    )]
     AlreadyKnown,
+    /// See [`Edit::Replace`](crate::devices::Edit::Replace).
+    #[error("this was the id of somebody who left. Does this machine take the place of that one?")]
+    FormerId,
     /// Should never happen. Nothing was changed.
     #[error("this change breaks a rule")]
     BadChange,

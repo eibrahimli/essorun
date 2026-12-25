@@ -7,12 +7,13 @@
 //! - [`sign`]: proves who wrote something.
 //! - [`lock`]: hides something from the server.
 //! - [`command`]: a request of a device, and the answer of the daemon.
-//! - [`envelope`]: the key of a session, kept on the server.
+//! - [`envelope`]: the keys of a session, kept on the server.
 //! - [`entry`]: the content of a session, kept on the server.
-//! - [`recovery`]: the 24 words and the backup of the main key.
+//! - [`recovery`]: the 24 words, and what they open.
 //! - [`pairing`]: adds a machine or a device with a code that counts once.
-//! - [`devices`]: who belongs to the user, and what happens after a loss.
-//! - [`members`]: what the server knows about them, and how it is changed.
+//! - [`members`]: the signed chain of everybody who belongs to the user, and
+//!   what the server keeps of it.
+//! - [`devices`]: the list as one device or machine knows it, and its changes.
 //! - [`name`]: the name of a device or machine.
 //!
 //! The server sees everything that passes through it. It can keep, change,
@@ -53,7 +54,7 @@ mod testing {
         devices::{DeviceList, Edit, Kind, Known},
         id::Id,
         keys::DeviceKeys,
-        members::{Change, ServerState},
+        members::ServerState,
         name::Name,
         recovery::RecoveryKey,
     };
@@ -78,38 +79,36 @@ mod testing {
         (keys, known)
     }
 
-    /// Somebody with keys, and the list that this one has now.
-    pub struct Person {
-        pub known: Known,
+    /// A Mac with a list, and the server. More in the tests of this crate.
+    pub struct Mac {
+        pub keys: DeviceKeys,
         pub list: DeviceList,
+        pub server: ServerState,
     }
 
-    pub fn first(known: Known, keys: &DeviceKeys, words: &RecoveryKey) -> (DeviceList, ServerState) {
-        let first = Change::start(known, &keys.signing, words).unwrap();
-        let server = ServerState::start(&first.to_bytes()).unwrap();
-        let list = first.accepted(server.head().name()).unwrap();
-        (list, server)
-    }
-
-    pub fn install(change: Change, server: &mut ServerState) -> DeviceList {
-        let head = server.apply(&change.to_bytes()).unwrap();
-        change.accepted(head).unwrap()
-    }
-
-    /// A Mac, a phone and a tablet, and one machine. All of them have list 4.
-    pub fn family() -> ([Person; 4], RecoveryKey) {
-        let words = RecoveryKey::random();
-        let [mac, phone, tablet, vps] = ["mac", "phone", "tablet", "vps"].map(known);
-        let (mut list, mut server) = first(mac.1.clone(), &mac.0, &words);
-        for (kind, new) in [
-            (Kind::Device, &phone.1),
-            (Kind::Device, &tablet.1),
-            (Kind::Machine, &vps.1),
-        ] {
-            let change = Change::new(&list, &mac.0.signing, Edit::Add(kind, new.clone())).unwrap();
-            list = install(change, &mut server);
+    impl Mac {
+        pub fn new() -> Self {
+            let (keys, mac) = known("mac");
+            let start = DeviceList::start(&mac, &keys.signing, &RecoveryKey::random()).unwrap();
+            let server = ServerState::start(&start.to_bytes()).unwrap();
+            let view = server.view(keys.id().signer, 0);
+            let list = DeviceList::started(&start, None, &keys, &view)
+                .unwrap()
+                .list;
+            Self { keys, list, server }
         }
-        let people = [mac, phone, tablet, vps].map(|(_, known)| Person { list: list.clone(), known });
-        (people, words)
+
+        pub fn change(&mut self, edit: Edit<'_>) {
+            let change = self.list.change(&self.keys.signing, edit).unwrap();
+            self.server.apply(&change.to_bytes()).unwrap();
+            let view = self.server.view(self.keys.id().signer, self.list.number());
+            self.list = self.list.follow(&self.keys, &view).unwrap().list;
+        }
+
+        pub fn add(&mut self, kind: Kind, name: &str) -> (DeviceKeys, Known) {
+            let (keys, new) = known(name);
+            self.change(Edit::Add(kind, &new));
+            (keys, new)
+        }
     }
 }

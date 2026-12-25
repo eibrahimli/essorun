@@ -125,10 +125,6 @@ impl<'a> Reader<'a> {
         self.slice(usize::try_from(length).map_err(|_| Refused::NotReadable)?)
     }
 
-    pub fn remaining(&self) -> usize {
-        self.0.len()
-    }
-
     pub fn rest(self) -> &'a [u8] {
         self.0
     }
