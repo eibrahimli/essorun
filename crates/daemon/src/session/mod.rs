@@ -43,18 +43,31 @@
 //!
 //! An agent that ends or hangs while the daemon goes on is the same case: the
 //! message becomes `unknown`.
+//!
+//! With a full disk, no message can become `sending`, so none is sent. The end
+//! of a message that is already sent is kept in memory and saved later, see
+//! `owed`. When the daemon dies before that, the message is `unknown`.
+//!
+//! # What still waits is sent only when the user wants it
+//!
+//! Sometimes a message waits behind another one, because the first one could not
+//! be sent. `Say` and `Continue` send everything that waits, in its order. But
+//! after an interruption, a cancel, a refusal, a limit or an error, nothing is
+//! sent by itself any more: the user wrote the next message before knowing this.
+//! The history then names what waits.
 
 mod collector;
 mod delete;
 mod open;
+mod owed;
 mod prepare;
 mod turn;
 
 use std::{pin::pin, sync::Arc};
 
-use essorun_agent::AgentEvent;
+use essorun_agent::{AgentEvent, TurnEnd};
 use essorun_core::{
-    api::{Moment, Problem, Reply, SessionState},
+    api::{Item, Moment, Problem, Reply, SessionState},
     id::Id,
 };
 use essorun_store::{
@@ -63,18 +76,23 @@ use essorun_store::{
 };
 use tokio::{
     sync::{mpsc, oneshot},
-    time::{Duration, Instant, sleep, sleep_until},
+    time::{Instant, sleep, sleep_until},
 };
 
-use self::{collector::Collector, open::Live, prepare::Git};
+use self::{
+    collector::Collector,
+    open::Live,
+    owed::{Debts, Owed},
+    prepare::Git,
+};
 use crate::{
-    hub::Hub,
+    hub::{Hub, notice},
     log,
     places::{Rest, Seat},
     point, words,
 };
 
-pub use self::{delete::go_on as go_on_deleting, open::note_the_end};
+pub use self::delete::go_on as go_on_deleting;
 
 pub type Answer = oneshot::Sender<Reply>;
 
@@ -99,6 +117,10 @@ pub enum Command {
         reply: Answer,
     },
     Cancel {
+        reply: Answer,
+    },
+    /// Send what still waits.
+    Continue {
         reply: Answer,
     },
     Archive {
@@ -138,8 +160,13 @@ pub struct Session {
     hub: Arc<Hub>,
     inbox: mpsc::Receiver<Command>,
     git: Git,
-    /// What the agent said and what is not saved yet.
+    /// What the agent said and what is not in `debts` yet.
     collector: Collector,
+    /// What has to be saved.
+    debts: Debts,
+    /// The agent is done, and the user wants the next message to be sent. That
+    /// happens as soon as everything is saved.
+    goes_on: bool,
     // The order counts: the agent is dropped before its seat.
     live: Option<Live>,
     seat: Option<Arc<Seat>>,
@@ -162,6 +189,8 @@ impl Session {
             inbox,
             git: Git::default(),
             collector: Collector::default(),
+            debts: Debts::default(),
+            goes_on: false,
             live: None,
             seat: None,
         }
@@ -188,15 +217,70 @@ impl Session {
         let _ = self.flush().await;
     }
 
-    /// Saves something and tells the devices. When the disk is full, it tries
-    /// again until it works, because nothing may go on without it.
+    /// Puts a step into the list of what has to be saved, behind everything that
+    /// the agent said before it.
+    fn owe(&mut self, step: impl FnOnce(Vec<Item>) -> Owed) {
+        let bytes = self.collector.bytes();
+        self.debts.add(step(self.collector.take()), bytes);
+    }
+
+    /// Saves as much of the list as possible, and tells the devices. `false`
+    /// means that the disk does not take it now.
+    async fn settle(&mut self) -> Result<bool, Break> {
+        while let Some(first) = self.debts.first() {
+            let id = self.id.clone();
+            let saved = self
+                .hub
+                .database
+                .change(move |store| first.save(store, &id));
+            match saved.await {
+                Ok(()) => {
+                    self.debts.first_is_saved();
+                    self.hub.news.tell(&self.id);
+                }
+                Err(error) if error.is_temporary() => {
+                    if self.debts.failed() {
+                        log::store("something could not be saved, so it is tried again", &error);
+                    }
+                    return Ok(false);
+                }
+                Err(error) => return Err(broken(&error)),
+            }
+        }
+        self.debts.all_is_saved();
+        Ok(true)
+    }
+
+    /// Waits until everything is saved, and answers the devices meanwhile.
+    async fn settle_patiently(&mut self) -> Result<(), Break> {
+        while !self.settle().await? {
+            self.patiently(sleep(owed::PAUSE)).await?;
+        }
+        Ok(())
+    }
+
+    /// Saves the pieces that were collected. When that does not work now, they
+    /// are kept.
+    async fn flush(&mut self) -> Result<(), Break> {
+        if self.collector.since().is_some() {
+            self.owe(|items| Owed::Pieces { items });
+        }
+        self.settle().await?;
+        Ok(())
+    }
+
+    /// The next step needs this state on the disk.
+    async fn set_state(&mut self, next: Change) -> Result<(), Break> {
+        self.owe(|items| Owed::State { items, next });
+        self.settle_patiently().await
+    }
+
+    /// Saves something that the next step needs. Nothing is sent before that.
     async fn save<T: Send + 'static>(
-        &self,
+        &mut self,
         work: impl Fn(&mut DaemonStore) -> Result<T> + Send + Sync + 'static,
     ) -> Result<T, Break> {
         let work = Arc::new(work);
-        let mut stopped = pin!(self.hub.stopped());
-        let mut told = false;
         loop {
             let again = work.clone();
             match self.hub.database.change(move |store| again(store)).await {
@@ -205,44 +289,31 @@ impl Session {
                     return Ok(result);
                 }
                 Err(error) if error.is_temporary() => {
-                    if !told {
-                        log::store("something could not be saved, so it is tried again", &error);
-                        told = true;
-                    }
-                    tokio::select! {
-                        () = sleep(Duration::from_secs(1)) => {}
-                        () = &mut stopped => return Err(Break::Stopping),
-                    }
+                    self.patiently(sleep(owed::PAUSE)).await?;
                 }
-                Err(error) => {
-                    log::store("something could not be saved", &error);
-                    return Err(Break::Broken);
-                }
+                Err(error) => return Err(broken(&error)),
             }
         }
     }
 
-    async fn details(&self) -> Result<Details, Break> {
+    /// Asks the thread that also makes the changes, so nothing is missed.
+    async fn look_up<T: Send + 'static>(
+        &self,
+        look: impl FnOnce(&mut DaemonStore, &Id) -> Result<T> + Send + 'static,
+    ) -> Result<T, Break> {
         let id = self.id.clone();
-        let details = self.save(move |store| store.details(&id)).await?;
+        let found = self.hub.database.change(move |store| look(store, &id));
+        found.await.map_err(|error| broken(&error))
+    }
+
+    async fn details(&self) -> Result<Details, Break> {
+        let details = self.look_up(|store, id| store.details(id)).await?;
         details.ok_or(Break::Broken)
     }
 
-    async fn set_state(&mut self, next: Change) -> Result<(), Break> {
-        let (id, items) = (self.id.clone(), self.collector.take());
-        self.save(move |store| store.set_state(&id, &next, &items, Moment::now()))
-            .await
-    }
-
-    /// Saves the pieces that were collected.
-    async fn flush(&mut self) -> Result<(), Break> {
-        let (id, items) = (self.id.clone(), self.collector.take());
-        if items.is_empty() {
-            return Ok(());
-        }
-        self.save(move |store| store.add(&id, &items, Moment::now()))
-            .await?;
-        Ok(())
+    /// The beginnings of the messages that were not sent yet.
+    async fn waiting(&self) -> Result<Vec<String>, Break> {
+        self.look_up(|store, id| store.waiting(id)).await
     }
 
     /// Nothing is to do. The agent may still be open, for the next message.
@@ -254,6 +325,7 @@ impl Session {
                 .collector
                 .since()
                 .map(|since| since + self.hub.limits.collect);
+            let again_at = self.debts.again_at();
             let is_open = self.live.is_some();
             tokio::select! {
                 () = &mut stopped => return Next::End,
@@ -266,18 +338,32 @@ impl Session {
                 event = next_event(&mut self.live) => match event {
                     AgentEvent::Gone => {
                         log::session(&self.id, "the idle agent is gone");
+                        self.collector.push(notice(
+                            "The agent ended while it had nothing to do. It starts again with your \
+                             next message.",
+                        ));
+                        self.note_last_words().await;
                         self.close_agent().await;
                     }
                     // Nobody is there who could answer, so it is refused.
                     AgentEvent::Permission(ask) => ask.refuse(),
                     other => self.note(other),
                 },
-                () = must_leave(self.seat.as_deref()), if is_open => self.close_agent().await,
-                () = sleep_until(idle_until), if is_open => self.close_agent().await,
+                () = must_leave(self.seat.as_deref()), if is_open => {
+                    self.close_agent().await;
+                }
+                () = sleep_until(idle_until), if is_open => {
+                    self.close_agent().await;
+                }
                 () = at(flush_at) => {
                     if self.flush().await.is_err() {
                         return Next::End;
                     }
+                }
+                () = at(again_at) => match self.settle().await {
+                    Ok(true) if std::mem::take(&mut self.goes_on) => return Next::Work,
+                    Ok(_) => {}
+                    Err(_) => return Next::End,
                 }
             }
         }
@@ -291,19 +377,39 @@ impl Session {
         }
     }
 
+    /// The agent ended by itself. What it wrote as errors is the best hint why.
+    async fn note_last_words(&mut self) {
+        let Some(live) = &self.live else { return };
+        let words = live.agent.stderr().await;
+        if !words.trim().is_empty() {
+            let text = format!("The last words of the agent:\n{}", words.trim_end());
+            self.collector.push(notice(text));
+        }
+    }
+
     async fn answer_at_rest(&mut self, command: Command) -> Option<Next> {
         match command {
             Command::Go => return Some(Next::Work),
-            Command::Say { id, text, reply } => return self.hear(id, text, reply).await,
+            Command::Say { id, text, reply } => {
+                return self
+                    .start_work(reply, move |store, session, next, now| {
+                        store.say(session, &id, &text, next, now)
+                    })
+                    .await;
+            }
+            Command::Continue { reply } => {
+                return self
+                    .start_work(reply, |store, session, next, now| {
+                        store.go_on(session, next, now)
+                    })
+                    .await;
+            }
             Command::Delete { anyway, reply } => return Some(Next::Delete { anyway, reply }),
             Command::Answer { reply, .. } => tell(reply, problem(Problem::QuestionGone)),
-            Command::Cancel { reply } => {
-                // A message can still wait here after a failure.
-                match self.drop_waiting().await {
-                    Ok(()) => tell(reply, Reply::Done),
-                    Err(_) => return Some(Next::End),
-                }
-            }
+            Command::Cancel { reply } => match self.cancel_at_rest().await {
+                Ok(answer) => tell(reply, answer),
+                Err(_) => return Some(Next::End),
+            },
             Command::Set {
                 setting,
                 value,
@@ -329,14 +435,56 @@ impl Session {
         None
     }
 
-    /// Takes a new message.
-    async fn hear(&mut self, message: Id, text: String, reply: Answer) -> Option<Next> {
+    /// Nothing is done now, so this drops the messages that wait.
+    async fn cancel_at_rest(&mut self) -> Result<Reply, Break> {
+        let waiting = self.waiting().await?;
+        if waiting.is_empty() {
+            return Ok(Reply::Done);
+        }
+        if std::mem::take(&mut self.goes_on) {
+            // The agent was done, but the disk was full, so the next message
+            // was not sent yet. This is still the time before sending.
+            self.stopped_before_sending(&waiting).await?;
+            return Ok(Reply::Done);
+        }
+        let next = Change::because(SessionState::Ready, words::dropped(&waiting));
+        let id = self.id.clone();
+        Ok(self
+            .short_change(move |store| store.drop_waiting(&id, &next, Moment::now()).map(|_| ()))
+            .await)
+    }
+
+    async fn stopped_before_sending(&mut self, waiting: &[String]) -> Result<(), Break> {
+        let reason = format!(
+            "You stopped it before the message was sent.{}",
+            words::still_waiting(waiting)
+        );
+        let next = Change::because(SessionState::Ready, reason);
+        self.owe(|items| Owed::State { items, next });
+        self.settle().await?;
+        Ok(())
+    }
+
+    /// Lets the store decide whether there is something to send, and tells it
+    /// the state that the session has then.
+    async fn start_work(
+        &mut self,
+        reply: Answer,
+        ask: impl FnOnce(&mut DaemonStore, &Id, &Change, Moment) -> Result<Said> + Send + 'static,
+    ) -> Option<Next> {
         // What the agent said on its own comes before the new message.
-        let ready = match self.flush().await {
-            Ok(()) => self.details().await,
-            Err(end) => Err(end),
+        let is_saved = match self.flush().await {
+            Ok(()) => self.debts.is_empty(),
+            Err(_) => {
+                tell(reply, stopping());
+                return Some(Next::End);
+            }
         };
-        let Ok(details) = ready else {
+        if !is_saved {
+            tell(reply, problem(Problem::other(essorun_store::Error::Full)));
+            return None;
+        }
+        let Ok(details) = self.details().await else {
             tell(reply, stopping());
             return Some(Next::End);
         };
@@ -351,12 +499,12 @@ impl Session {
         let said = self
             .hub
             .database
-            .change(move |store| store.say(&id, &message, &text, &next, Moment::now()));
+            .change(move |store| ask(store, &id, &next, Moment::now()));
         let said = said.await;
         let is_new = matches!(said, Ok(Said::New));
         self.hub.news.tell(&self.id);
         tell(reply, reply_to_say(said, &self.id));
-        if is_new {
+        if is_new || std::mem::take(&mut self.goes_on) {
             return Some(Next::Work);
         }
         self.leave_seat();
@@ -368,6 +516,8 @@ impl Session {
     async fn answer_while_busy(&mut self, command: Command) -> Option<Break> {
         match command {
             Command::Go => {}
+            // It does that already.
+            Command::Continue { reply } => tell(reply, Reply::Done),
             Command::Say { id, text, reply } => {
                 let session = self.id.clone();
                 let next = Change::to(SessionState::Working);
@@ -456,61 +606,56 @@ impl Session {
         }
     }
 
-    /// Sends all waiting messages, one after the other.
+    /// Sends the waiting messages, one after the other.
     async fn work(&mut self) -> Next {
-        let ended = match self.send_waiting().await {
+        let ended = self.send_waiting().await;
+        self.leave_seat();
+        let done = match ended {
+            Ok(()) => Ok(()),
             Err(Break::Failed(reason)) => {
-                let reason = format!(
-                    "{}\nYour message was not sent. It goes to the agent before your next one.",
-                    words::sentence(&reason)
-                );
                 log::session(&self.id, "a message could not be sent");
-                self.set_state(Change::because(SessionState::Failed, reason))
-                    .await
+                self.not_sent(&reason).await
             }
             Err(Break::Cancelled(reply)) => {
-                let dropped = self.drop_waiting().await;
+                let stopped = match self.waiting().await {
+                    Ok(waiting) => self.stopped_before_sending(&waiting).await,
+                    Err(end) => Err(end),
+                };
                 tell(reply, Reply::Done);
-                dropped
+                stopped
             }
-            ended => ended,
-        };
-        self.leave_seat();
-        match ended {
-            Ok(()) => Next::Rest,
-            Err(Break::Delete(reply)) => Next::Delete {
-                anyway: true,
-                reply,
-            },
+            Err(Break::Delete(reply)) => {
+                return Next::Delete {
+                    anyway: true,
+                    reply,
+                };
+            }
             // The state on the disk is right for the next start.
+            Err(end) => Err(end),
+        };
+        match done {
+            Ok(()) => Next::Rest,
             Err(_) => Next::End,
         }
     }
 
-    /// The user does not want the messages any more that were not sent.
-    async fn drop_waiting(&mut self) -> Result<(), Break> {
-        let id = self.id.clone();
-        let next = Change::because(
-            SessionState::Ready,
-            "You stopped it before the message was sent.",
-        );
-        self.save(move |store| {
-            if store.has_waiting(&id)? {
-                store.drop_waiting(&id, &next, Moment::now())?;
-            }
-            Ok(())
-        })
-        .await
+    async fn not_sent(&mut self, reason: &str) -> Result<(), Break> {
+        let waiting = words::still_waiting(&self.waiting().await?);
+        let reason = format!("{}{waiting}", words::sentence(reason));
+        let next = Change::because(SessionState::Failed, reason);
+        self.owe(|items| Owed::State { items, next });
+        self.settle().await?;
+        Ok(())
     }
 
     async fn send_waiting(&mut self) -> Result<(), Break> {
         let mut is_second_try = false;
         loop {
-            let id = self.id.clone();
-            if !self.save(move |store| store.has_waiting(&id)).await? {
+            self.settle_patiently().await?;
+            let Some(beginning) = self.waiting().await?.into_iter().next() else {
                 // The state could still say that something waits.
                 return self.set_state(Change::to(SessionState::Ready)).await;
-            }
+            };
             let details = self.details().await?;
             if details.start_commit.is_none() {
                 self.prepare(details).await?;
@@ -528,9 +673,10 @@ impl Session {
             let live = self.live.as_ref().ok_or(Break::Broken)?;
             if let Err(error) = live.agent.send(&message.text).await {
                 // An error means that the text never left us.
-                let receipt = message.receipt;
-                self.save(move |store| store.give_back(&receipt)).await?;
+                let message = message.receipt;
+                self.debts.add(Owed::GiveBack { message }, 0);
                 self.close_agent().await;
+                self.settle_patiently().await?;
                 // The agent may have ended while it was idle.
                 if is_second_try || !matches!(error, essorun_agent::Error::Stopped { .. }) {
                     return Err(Break::Failed(error.to_string()));
@@ -540,7 +686,7 @@ impl Session {
             }
             point("sent");
             is_second_try = false;
-            if !self.turn(message.receipt).await? {
+            if !self.turn(message.receipt, &beginning).await? {
                 return Ok(());
             }
         }
@@ -612,22 +758,31 @@ impl Session {
         )))
     }
 
-    /// Stops the agent and everything it started, and gives the seat back.
-    async fn close_agent(&mut self) {
+    /// Stops the agent and everything it started, and gives the seat back. It may
+    /// have finished its answer just before that.
+    async fn close_agent(&mut self) -> Option<TurnEnd> {
+        let mut ended = None;
         if let Some(live) = self.live.take() {
             let mut events = live.events;
             let report = live.agent.stop().await;
             // It may have said something while it ended.
             while let Ok(event) = events.try_recv() {
-                self.collector.add(event);
+                match event {
+                    AgentEvent::TurnEnded(end) => ended = Some(end),
+                    event => self.collector.add(event),
+                }
             }
             open::note_the_end(&self.hub, &self.id, &report).await;
         }
         self.seat = None;
+        ended
     }
 
     /// Asks before it deletes. True when the session is gone.
     async fn delete(&mut self, anyway: bool, reply: Answer) -> bool {
+        // A program that the agent left running could still write something. So
+        // look for work only when everything has ended.
+        self.close_agent().await;
         let Ok(details) = self.details().await else {
             tell(reply, stopping());
             return false;
@@ -636,21 +791,33 @@ impl Session {
             tell(reply, problem(why_not));
             return false;
         }
-        self.close_agent().await;
         let id = self.id.clone();
-        let marked = self.save(move |store| {
+        let marked = self.hub.database.change(move |store| {
             store.start_deleting(&id, anyway)?;
             store.details(&id)
         });
-        let Ok(Some(details)) = marked.await else {
-            tell(reply, stopping());
-            return false;
+        let details = match marked.await {
+            Ok(Some(details)) => details,
+            Ok(None) => {
+                tell(reply, no_session(&self.id));
+                return true;
+            }
+            Err(error) => {
+                log::store("a session could not be deleted", &error);
+                tell(reply, problem(Problem::other(error)));
+                return false;
+            }
         };
         point("deleting-saved");
         let _git_is_done = self.git.clone().lock_owned().await;
         tell(reply, delete::go_on(&self.hub, &details).await);
         true
     }
+}
+
+fn broken(error: &essorun_store::Error) -> Break {
+    log::store("something could not be saved", error);
+    Break::Broken
 }
 
 fn reply_to_say(said: Result<Said>, session: &Id) -> Reply {
@@ -661,6 +828,7 @@ fn reply_to_say(said: Result<Said>, session: &Id) -> Reply {
             "another message was already sent with this id",
         )),
         Ok(Said::NoSession) => no_session(session),
+        Ok(Said::NothingWaits) => problem(Problem::other("no message waits in this session")),
         Err(error) => {
             log::store("a message could not be saved", &error);
             problem(Problem::other(error))

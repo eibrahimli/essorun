@@ -7,17 +7,16 @@ use std::{
 };
 
 use essorun_core::{
-    api::{
-        NewSession, Problem, ProjectSettings, Reply, Request, SessionInfo, SessionState, Setting,
-        Status,
-    },
+    api::{NewSession, Problem, ProjectSettings, Reply, Request, SessionInfo, Setting, Status},
     id::Id,
 };
 
 use crate::{
-    arguments::{AddProject, Arguments, Command, ProjectCommand, Start},
+    arguments::{AddProject, Arguments, Command, ConnectorsCommand, ProjectCommand, Start},
+    connectors,
     line::{Line, Result, Trouble},
     open::{self, Options},
+    question::Question,
     screen, service, story,
 };
 
@@ -34,10 +33,15 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             let session = tool.find(&session).await?.id;
             tool.open(&session, all, full).await
         }
-        Command::Say { session, message } => {
+        Command::Where { session } => tool.show_folder(&session).await,
+        Command::Say {
+            session,
+            message,
+            repeat,
+        } => {
             let session = tool.find(&session).await?.id;
             let request = Request::Say {
-                id: Id::random(),
+                id: repeat.unwrap_or_else(Id::random),
                 session: session.clone(),
                 text: message,
             };
@@ -47,7 +51,19 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             );
             tool.simply(request, &done).await
         }
-        Command::Answer { session, choice } => tool.answer(&session, &choice).await,
+        Command::Continue { session } => {
+            let session = tool.find(&session).await?.id;
+            let done = format!(
+                "Sent. See the answer with: essorun open {}",
+                session.short()
+            );
+            tool.simply(Request::Continue { session }, &done).await
+        }
+        Command::Answer {
+            session,
+            question,
+            choice,
+        } => tool.answer(&session, question, &choice).await,
         Command::Set {
             session,
             setting: (setting, value),
@@ -62,9 +78,14 @@ pub async fn run(arguments: Arguments) -> Result<()> {
                 .await
         }
         Command::Cancel { session } => {
-            let session = tool.find(&session).await?.id;
-            tool.simply(Request::Cancel { session }, "The agent is told to stop.")
-                .await
+            let session = tool.find(&session).await?;
+            let done = if story::is_working(session.state) {
+                "The agent is told to stop. Messages that were not sent yet still wait."
+            } else {
+                "The agent did nothing. If a message still waited, it is dropped."
+            };
+            let session = session.id;
+            tool.simply(Request::Cancel { session }, done).await
         }
         Command::Archive { session } => {
             let session = tool.find(&session).await?.id;
@@ -82,6 +103,7 @@ pub async fn run(arguments: Arguments) -> Result<()> {
         Command::Delete { session, anyway } => tool.delete(&session, anyway).await,
         Command::Agents => tool.agents().await,
         Command::Status => tool.status().await,
+        Command::Connectors(ConnectorsCommand::Install) => connectors::install(&tool.line).await,
         Command::Daemon(command) => service::run(command, &tool.line).await,
     }
 }
@@ -170,7 +192,7 @@ impl Tool {
     }
 
     async fn start(&self, start: Start) -> Result<()> {
-        let id = Id::random();
+        let id = start.repeat.unwrap_or_else(Id::random);
         let request = Request::Start(NewSession {
             id: id.clone(),
             project: start.project,
@@ -202,6 +224,23 @@ impl Tool {
         open::open(&self.line, session, options).await
     }
 
+    /// Prints nothing else, so that a shell can use it.
+    async fn show_folder(&self, session: &str) -> Result<()> {
+        let session = self.find(session).await?;
+        if !session.workspace.is_dir() {
+            return Err(Trouble::text(format!(
+                "the workspace of this session is not there. It should be in {}",
+                session.workspace.display()
+            )));
+        }
+        if self.json {
+            screen::json(&Reply::Session(session));
+        } else {
+            screen::line(&session.workspace.display().to_string());
+        }
+        Ok(())
+    }
+
     async fn list(&self, archived: bool) -> Result<()> {
         let sessions = self.sessions(archived).await?;
         if self.json {
@@ -222,34 +261,38 @@ impl Tool {
         Ok(())
     }
 
-    async fn answer(&self, session: &str, typed: &str) -> Result<()> {
-        let session = self.find(session).await?;
-        if session.state != SessionState::NeedsYou {
-            return Err(Problem::QuestionGone.into());
-        }
-        let question = open::find_question(&self.line, &session.id).await?;
-        let (question, choices) = question.ok_or(Problem::QuestionGone)?;
-        let Some(choice) = story::choose(&choices, typed) else {
-            let all = (1..).zip(&choices);
-            let all: Vec<String> = all
-                .map(|(number, choice)| format!("{number} ({})", choice.name))
-                .collect();
+    /// The user names the question, because an answer can allow something. If we
+    /// chose the question, it could be one that the user never saw.
+    async fn answer(&self, session: &str, number: u64, typed: &str) -> Result<()> {
+        let session = self.find(session).await?.id;
+        let missing = || Trouble::text(format!("there is no question {number} in this session"));
+        let read = Request::Read {
+            session: session.clone(),
+            after: number.checked_sub(1).ok_or_else(missing)?,
+            most: 1,
+        };
+        let Reply::History { entries, .. } = self.line.ask(&read).await? else {
+            return Err(strange());
+        };
+        let entry = entries.first().filter(|entry| entry.number == number);
+        let question = entry.and_then(Question::read).ok_or_else(missing)?;
+        let Some(choice) = question.choose(typed) else {
             return Err(Trouble::text(format!(
                 "\"{typed}\" is not a choice. The choices are {}",
-                all.join(", ")
+                question.all_choices()
             )));
         };
         let request = Request::Answer {
-            session: session.id,
-            question,
+            session,
+            question: number,
             choice: choice.id.clone(),
         };
-        self.simply(request, &format!("Your answer is \"{}\".", choice.name))
-            .await
+        self.simply(request, &question.you_answered(choice)).await
     }
 
     async fn delete(&self, session: &str, anyway: bool) -> Result<()> {
-        let session = self.find(session).await?.id;
+        let found = self.find(session).await?;
+        let (session, folder) = (found.id, found.workspace);
         let delete = |anyway| Request::Delete {
             session: session.clone(),
             anyway,
@@ -257,6 +300,7 @@ impl Tool {
         let reply = match self.line.ask(&delete(anyway)).await {
             Err(Trouble::Problem(Problem::UnmergedWork { what })) => {
                 let problem = Problem::UnmergedWork { what };
+                let problem = format!("{problem}. It is in {}", folder.display());
                 if !confirm(&format!("{problem}. Delete it anyway? [y/N] ")) {
                     return Err(Trouble::text(format!(
                         "{problem}. Nothing is deleted. To delete it for good, add --anyway"

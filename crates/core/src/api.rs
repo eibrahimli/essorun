@@ -72,8 +72,16 @@ pub enum Request {
         question: u64,
         choice: String,
     },
-    /// Stops what the agent is doing now. The session stays open.
+    /// Stops what the agent is doing now. The session stays open. Messages that
+    /// were not sent yet still wait after that. When nothing is done now, they
+    /// are dropped.
     Cancel {
+        session: Id,
+    },
+    /// Sends the messages that still wait after a failure, a cancel or an
+    /// interruption. They were never sent, and nothing else sends them, except
+    /// that they go to the agent before the next `Say`.
+    Continue {
         session: Id,
     },
     /// Changes the model or another setting, from the next message on.
@@ -352,6 +360,11 @@ mod tests {
         let expected = r#"{"read":{"session":"0123456789abcdef","after":41,"most":100}}"#;
         assert_eq!(line(&read), expected);
         assert_eq!(serde_json::from_str::<Request>(expected).unwrap(), read);
+        let go_on = Request::Continue {
+            session: Id::try_from("0123456789abcdef".to_owned()).unwrap(),
+        };
+        let expected = r#"{"continue":{"session":"0123456789abcdef"}}"#;
+        assert_eq!(line(&go_on), expected);
         let item = Item::State {
             state: SessionState::NeedsYou,
             reason: None,

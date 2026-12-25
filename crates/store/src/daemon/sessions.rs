@@ -154,6 +154,13 @@ impl DaemonStore {
         found.optional()?.transpose()
     }
 
+    /// The ids of all sessions, also of those that are being deleted.
+    pub fn session_ids(&self) -> Result<Vec<Id>> {
+        let mut all = self.db.prepare("SELECT id FROM sessions")?;
+        let all = all.query_map([], |row| row.get(0))?;
+        all.map(|id| to_id(id?)).collect()
+    }
+
     /// The archived sessions, or all others. The last changed one comes first.
     pub fn sessions(&self, archived: bool) -> Result<Vec<SessionInfo>> {
         let sql = format!(

@@ -1,9 +1,12 @@
 //! `essorun open`: shows a session, follows it, and sends what the user types.
 
-use std::io::{BufRead, IsTerminal};
+use std::{
+    io::{BufRead, IsTerminal},
+    time::Duration,
+};
 
 use essorun_core::{
-    api::{Problem, Reply, Request, SessionState},
+    api::{Problem, Reply, Request, SessionInfo, SessionState},
     id::Id,
 };
 use tokio::sync::mpsc;
@@ -17,8 +20,12 @@ use crate::{
 /// So many entries of a long history are shown at first.
 const LAST_ENTRIES: u64 = 200;
 
-const HELP: &str = "Type a message and press Enter. /cancel stops the agent, and /leave closes \
-    this view. The work goes on without it.";
+const HELP: &str = "Type a message and press Enter. /cancel stops the agent, /continue sends what \
+    still waits, and /leave closes this view. The work goes on without it.";
+
+/// A question must be on the screen for this long before a typed answer counts.
+/// Otherwise it could appear in the moment in which the user answers another one.
+const TIME_TO_READ: Duration = Duration::from_millis(700);
 
 pub struct Options {
     pub all: bool,
@@ -29,7 +36,8 @@ pub struct Options {
 /// Shows the session until the user leaves. Without a terminal, it ends when
 /// everything was read from the input and the agent is done.
 pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
-    let newest = newest(line, session).await?.0;
+    let info = look(line, session).await?;
+    let newest = info.newest;
     let after = if options.all {
         0
     } else {
@@ -39,12 +47,17 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
     let mut view = View {
         line,
         session,
-        story: Story::new(options.full),
+        story: Story::new(session, options.full),
+        is_terminal,
+        newest,
         shown: after,
         state: SessionState::Ready,
         leave_after: None,
         json: options.json,
     };
+    if !options.json {
+        story::introduce(&info);
+    }
     if after > 0 && !options.json {
         screen::line("... (see the beginning with --all)");
     }
@@ -67,7 +80,9 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
                 };
                 view.show(reply);
             }
-            text = typed.recv(), if input_is_open => match text {
+            // What is typed can be an answer. So first everything is shown that
+            // was there when the user began.
+            text = typed.recv(), if input_is_open && view.shown >= view.newest => match text {
                 Some(text) => {
                     if !view.typed(&text).await? {
                         return Ok(());
@@ -77,7 +92,7 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
                 None if is_terminal => return Ok(()),
                 None => {
                     input_is_open = false;
-                    view.leave_after = Some(self::newest(line, session).await?.0);
+                    view.leave_after = Some(look(line, session).await?.newest);
                 }
             }
         }
@@ -88,14 +103,15 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
     }
 }
 
-async fn newest(line: &Line, session: &Id) -> Result<(u64, SessionState)> {
+/// The session as it is now.
+async fn look(line: &Line, session: &Id) -> Result<SessionInfo> {
     let request = Request::Read {
         session: session.clone(),
         after: u64::MAX,
         most: 1,
     };
     match line.ask(&request).await? {
-        Reply::History { session, .. } => Ok((session.newest, session.state)),
+        Reply::History { session, .. } => Ok(session),
         _ => Err(Trouble::text("the daemon gave a strange answer")),
     }
 }
@@ -118,6 +134,9 @@ struct View<'a> {
     line: &'a Line,
     session: &'a Id,
     story: Story,
+    is_terminal: bool,
+    /// The number of the newest entry when the view was opened.
+    newest: u64,
     /// The number of the last entry on the screen.
     shown: u64,
     state: SessionState,
@@ -162,6 +181,7 @@ impl View<'_> {
     /// Returns `false` when the user wants to leave.
     async fn typed(&mut self, text: &str) -> Result<bool> {
         let session = self.session.clone();
+        let mut done = None;
         let request = match text.trim() {
             "" => return Ok(true),
             "/leave" => return Ok(false),
@@ -170,13 +190,17 @@ impl View<'_> {
                 return Ok(true);
             }
             "/cancel" => Request::Cancel { session },
-            _ => match self.waiting_question(text).await? {
-                Some(Ok(answer)) => answer,
-                Some(Err(help)) => {
+            "/continue" => Request::Continue { session },
+            _ => match self.understand(text) {
+                Typed::Answer { request, said } => {
+                    done = Some(said);
+                    request
+                }
+                Typed::Unclear(help) => {
                     self.tell(&help);
                     return Ok(true);
                 }
-                None => Request::Say {
+                Typed::Message => Request::Say {
                     id: Id::random(),
                     session,
                     text: text.into(),
@@ -184,7 +208,12 @@ impl View<'_> {
             },
         };
         match self.line.ask(&request).await {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                if let Some(said) = done {
+                    self.tell(&said);
+                }
+                Ok(true)
+            }
             Err(Trouble::Problem(Problem::Busy)) => {
                 self.tell(
                     "The agent still works, so your text was not sent. Wait, or stop the agent \
@@ -193,87 +222,92 @@ impl View<'_> {
                 Ok(true)
             }
             Err(Trouble::Problem(problem)) => {
-                self.tell(&format!("That did not work: {problem}."));
+                self.tell(&crate::sentence(&problem.to_string()));
                 Ok(true)
             }
             Err(trouble) => Err(trouble),
         }
     }
 
-    /// While a question waits, only a choice is sent. A message for the agent
-    /// must never become an answer by mistake.
-    async fn waiting_question(
-        &self,
-        text: &str,
-    ) -> Result<Option<std::result::Result<Request, String>>> {
-        let Some((question, choices)) = find_question(self.line, self.session).await? else {
-            return Ok(None);
+    /// While a question is open, a text is never sent as a message, and an answer
+    /// only goes to a question that is on the screen.
+    fn understand(&self, text: &str) -> Typed {
+        let open = self.story.open_questions();
+        let mut words = text.trim().splitn(2, ' ');
+        let first = words.next().and_then(|word| word.parse::<u64>().ok());
+        let named = first.and_then(|number| Some((open.get(&number)?, words.next()?)));
+        let (shown, choice) = match (named, open.len()) {
+            (Some(named), _) => named,
+            (None, 0) => return self.without_question(text),
+            (None, 1) => match open.first_key_value() {
+                Some((_, only)) => (only, text),
+                None => return Typed::Message,
+            },
+            (None, many) => {
+                let names: Vec<String> =
+                    open.values().map(|shown| shown.question.named()).collect();
+                let last = open.keys().next_back().copied().unwrap_or_default();
+                return Typed::Unclear(format!(
+                    "{many} questions are open: {}. Type the number of the question and that of \
+                     your choice, for example: {last} 1",
+                    names.join(", ")
+                ));
+            }
         };
-        Ok(Some(match story::choose(&choices, text) {
-            Some(choice) => Ok(Request::Answer {
+        let question = &shown.question;
+        let Some(choice) = question.choose(choice) else {
+            return Typed::Unclear(format!(
+                "Question {} is open, so your text was not sent. Type the number of your choice: \
+                 {}. Or stop the agent with /cancel.",
+                question.named(),
+                question.all_choices()
+            ));
+        };
+        if self.is_terminal && shown.since.elapsed() < TIME_TO_READ {
+            return Typed::Unclear(format!(
+                "Question {} is new. Read it first, and then type your answer again.",
+                question.named()
+            ));
+        }
+        Typed::Answer {
+            request: Request::Answer {
                 session: self.session.clone(),
-                question,
+                question: question.number,
                 choice: choice.id.clone(),
-            }),
-            None => Err(format!(
-                "The agent waits for an answer. Type the number of a choice, 1 to {}, or stop the \
-                 agent with /cancel. Your text was not sent.",
-                choices.len()
-            )),
-        }))
+            },
+            said: question.you_answered(choice),
+        }
+    }
+
+    fn without_question(&self, text: &str) -> Typed {
+        if self.state == SessionState::NeedsYou {
+            return Typed::Unclear(
+                "The agent asked something further up, so your text was not sent. Show it with \
+                 --all."
+                    .into(),
+            );
+        }
+        // Somebody else was faster, and this was meant as an answer.
+        let is_number = text.trim().parse::<u64>().is_ok();
+        if is_number && self.story.had_question() {
+            return Typed::Unclear(
+                "No question is open any more, so nothing was sent. If this is a message, use \
+                 \"essorun say\"."
+                    .into(),
+            );
+        }
+        Typed::Message
     }
 }
 
-type OpenQuestion = (u64, Vec<essorun_core::api::AnswerChoice>);
-
-/// Looks for the oldest question that waits for an answer, from the end of the
-/// history to its beginning.
-pub async fn find_question(line: &Line, session: &Id) -> Result<Option<OpenQuestion>> {
-    let (newest, state) = newest(line, session).await?;
-    if state != SessionState::NeedsYou {
-        return Ok(None);
-    }
-    const PART: u64 = 200;
-    let mut from = newest;
-    while from > 0 {
-        from = from.saturating_sub(PART);
-        let mut story = Questions::default();
-        let mut after = from;
-        // Every part is read to the end, so later answers are seen too.
-        while after < newest {
-            let request = Request::Read {
-                session: session.clone(),
-                after,
-                most: 1000,
-            };
-            let Reply::History { entries, .. } = line.ask(&request).await? else {
-                break;
-            };
-            let Some(last) = entries.last() else { break };
-            after = last.number;
-            entries.into_iter().for_each(|entry| story.see(entry));
-        }
-        if let Some(found) = story.0.pop_first() {
-            return Ok(Some(found));
-        }
-    }
-    Ok(None)
-}
-
-#[derive(Default)]
-struct Questions(std::collections::BTreeMap<u64, Vec<essorun_core::api::AnswerChoice>>);
-
-impl Questions {
-    fn see(&mut self, entry: essorun_core::api::Entry) {
-        use essorun_core::api::Item;
-        match entry.item {
-            Item::Question { choices, .. } => {
-                self.0.insert(entry.number, choices);
-            }
-            Item::Answered { question, .. } => {
-                self.0.remove(&question);
-            }
-            _ => {}
-        }
-    }
+/// What the user means.
+enum Typed {
+    Message,
+    Answer {
+        request: Request,
+        /// Repeats what was answered.
+        said: String,
+    },
+    /// Nothing is sent, and the user is told why.
+    Unclear(String),
 }

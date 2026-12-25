@@ -398,6 +398,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "essorun-core",
+ "essorun-daemon",
  "essorun-fake-agent",
  "nix",
  "serde",

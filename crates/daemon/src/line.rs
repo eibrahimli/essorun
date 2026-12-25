@@ -1,7 +1,7 @@
 //! The line to the daemon for devices on the same machine: a Unix socket in the
 //! private folder. Each request is one line of JSON, and so is each reply.
 
-use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+use std::{io::ErrorKind, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 
 use essorun_core::api::{Problem, Reply, Request};
 use tokio::{
@@ -14,7 +14,10 @@ use tokio::{
     time::{Duration, sleep},
 };
 
-use crate::daemon::{Daemon, Follower};
+use crate::{
+    daemon::{Daemon, Follower},
+    log,
+};
 
 /// A longer line ends the connection.
 const LONGEST_LINE: u64 = 16 * 1024 * 1024;
@@ -25,7 +28,7 @@ const MOST_DEVICES: usize = 100;
 /// socket of an earlier daemon.
 pub fn open(socket: &Path) -> std::io::Result<UnixListener> {
     match std::fs::remove_file(socket) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
         _ => {}
     }
     let listener = UnixListener::bind(socket)?;
@@ -44,8 +47,8 @@ pub async fn serve(daemon: Arc<Daemon>, listener: UnixListener) {
             sleep(Duration::from_millis(100)).await;
             continue;
         };
-        // Nobody else can open the folder. This is a second wall.
-        if stream.peer_cred().map(|peer| peer.uid()).ok() != Some(me) {
+        if !may_talk(stream.peer_cred().map(|peer| peer.uid()), me) {
+            log::line("a device was refused, because it is not known to belong to the user");
             continue;
         }
         let Ok(place) = places.clone().try_acquire_owned() else {
@@ -57,6 +60,19 @@ pub async fn serve(daemon: Arc<Daemon>, listener: UnixListener) {
             let _ = talk(&daemon, stream).await;
             drop(place);
         });
+    }
+}
+
+/// Nobody else can open the private folder or the socket. This is one more wall:
+/// the system says which user is at the other end.
+///
+/// A Mac says this only as long as the device is there. A device can send its
+/// request and hang up at once, for example because the user closes the terminal.
+/// Its request is carried out like any other, so it relies on the other walls.
+fn may_talk(user: std::io::Result<u32>, me: u32) -> bool {
+    match user {
+        Ok(user) => user == me,
+        Err(error) => cfg!(target_os = "macos") && error.kind() == ErrorKind::NotConnected,
     }
 }
 
@@ -115,4 +131,19 @@ async fn write(writer: &mut OwnedWriteHalf, reply: &Reply) -> std::io::Result<()
     let mut line = serde_json::to_vec(reply)?;
     line.push(b'\n');
     writer.write_all(&line).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_user_may_talk() {
+        assert!(may_talk(Ok(501), 501));
+        assert!(!may_talk(Ok(0), 501) && !may_talk(Ok(502), 501));
+        let error = |kind| may_talk(Err(std::io::Error::from(kind)), 501);
+        assert!(!error(ErrorKind::PermissionDenied) && !error(ErrorKind::Other));
+        // It has hung up already. Linux can still tell who it was.
+        assert_eq!(error(ErrorKind::NotConnected), cfg!(target_os = "macos"));
+    }
 }

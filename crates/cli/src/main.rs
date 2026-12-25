@@ -2,16 +2,19 @@
 //!
 //! - `arguments`: the commands. `commands`: what they do.
 //! - `line`: talks to the daemon on this machine.
-//! - `open` and `story`: show and follow a session.
+//! - `open` and `story`: show and follow a session. `question`: its questions.
 //! - `screen` and `clean`: the only way to the terminal, which makes every text
 //!   safe.
+//! - `connectors`: installs what Essorun needs to talk to the agents.
 //! - `service`: starts the daemon together with the machine.
 
 mod arguments;
 mod clean;
 mod commands;
+mod connectors;
 mod line;
 mod open;
+mod question;
 mod screen;
 mod service;
 mod story;

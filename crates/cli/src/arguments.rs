@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use essorun_core::id::Id;
 
 /// Runs coding agents on this machine and lets you talk to them.
 ///
@@ -40,10 +41,26 @@ pub enum Command {
         #[arg(long)]
         full: bool,
     },
+    /// Print the folder of a session, for: cd "$(essorun where <session>)"
+    Where { session: String },
     /// Send another message to a session
-    Say { session: String, message: String },
-    /// Answer the question of an agent, with the number or the name of a choice
-    Answer { session: String, choice: String },
+    Say {
+        session: String,
+        message: String,
+        /// Send a message again that was cut off, with the id that was shown then.
+        /// It arrives only once
+        #[arg(long, value_name = "ID", value_parser = id)]
+        repeat: Option<Id>,
+    },
+    /// Send the messages that still wait, for example after a failure
+    Continue { session: String },
+    /// Answer a question of an agent. "essorun open" shows its number
+    Answer {
+        session: String,
+        question: u64,
+        /// The number or the name of a choice
+        choice: String,
+    },
     /// Choose the model or another setting, from the next message on
     Set {
         session: String,
@@ -51,7 +68,8 @@ pub enum Command {
         #[arg(value_parser = setting)]
         setting: (String, String),
     },
-    /// Stop what the agent does now. The session stays
+    /// Stop what the agent does now. The session stays, and messages that were
+    /// not sent yet still wait. When nothing is done now, they are dropped
     Cancel { session: String },
     /// Take a session out of the list. Everything is kept
     Archive { session: String },
@@ -68,6 +86,9 @@ pub enum Command {
     Agents,
     /// Show whether everything is all right on this machine
     Status,
+    /// Install the connectors, with which Essorun talks to the agents
+    #[command(subcommand)]
+    Connectors(ConnectorsCommand),
     /// Set up the program that runs in the background
     #[command(subcommand)]
     Daemon(DaemonCommand),
@@ -117,12 +138,22 @@ pub struct Start {
     /// Show the session at once, as "essorun open" does
     #[arg(long)]
     pub open: bool,
+    /// Start a session again that was cut off, with the id that was shown then.
+    /// It starts only once
+    #[arg(long, value_name = "ID", value_parser = id)]
+    pub repeat: Option<Id>,
     pub message: String,
 }
 
 #[derive(Debug, Clone, Copy, Subcommand)]
+pub enum ConnectorsCommand {
+    /// Install or update them. This needs Node.js and the internet
+    Install,
+}
+
+#[derive(Debug, Clone, Copy, Subcommand)]
 pub enum DaemonCommand {
-    /// Start Essorun together with this machine
+    /// Install the connectors, and start Essorun together with this machine
     Install,
     /// Stop it and do not start it any more. Your sessions stay
     Uninstall,
@@ -130,6 +161,10 @@ pub enum DaemonCommand {
     Stop,
     /// Show whether it runs
     Status,
+}
+
+fn id(text: &str) -> Result<Id, String> {
+    Id::try_from(text.to_owned()).map_err(|error| error.to_string())
 }
 
 fn setting(text: &str) -> Result<(String, String), String> {

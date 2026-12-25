@@ -10,7 +10,7 @@ use super::{
     Change, DaemonStore, Safety, from_word,
     history::{append, close_questions},
     is_active,
-    messages::count,
+    messages::beginnings,
     save_state, to_id,
 };
 use crate::Result;
@@ -24,18 +24,19 @@ pub struct Recovery {
     pub delete: Vec<Id>,
 }
 
-/// For the user. The daemon says the same when it is stopped in the normal way.
-pub const STOPPED: &str = "Essorun or this machine stopped in the middle of the answer. The agent may \
-    have your last message already, so it is not sent again by itself. Look at what was done, and \
-    send a new message to go on.";
+/// Writes the text for the user from the beginning of the message that is unknown
+/// now, and from the beginnings of those that still wait.
+pub type Reason<'a> = &'a dyn Fn(&str, &[String]) -> String;
 
 const RESUMED: &str = "Essorun has started again. Your message had not reached the agent yet, so \
     it goes on by itself.";
 
 impl DaemonStore {
     /// Every message that was being sent becomes `unknown`: nobody knows whether
-    /// the agent got it. Running it a second time changes nothing.
-    pub fn recover(&mut self, at: Moment) -> Result<Recovery> {
+    /// the agent got it. What waits behind it still waits, but only the user may
+    /// send it now, because it was written before anybody knew this. Running it
+    /// a second time changes nothing.
+    pub fn recover(&mut self, at: Moment, reason: Reason<'_>) -> Result<Recovery> {
         self.change(Safety::OnDisk, |db| {
             let mut recovery = Recovery::default();
             let sql = "SELECT key, id, state, deleting FROM sessions ORDER BY key";
@@ -50,11 +51,13 @@ impl DaemonStore {
                     continue;
                 }
                 close_questions(db, key, at)?;
-                if count(db, key, "sending")? > 0 {
+                let sending = beginnings(db, key, "sending")?;
+                if let Some(unknown) = sending.first() {
                     let sql = "UPDATE messages SET state = 'unknown'
                         WHERE session = ? AND state = 'sending'";
                     db.execute(sql, [key])?;
-                    let next = Change::because(SessionState::Interrupted, STOPPED);
+                    let text = reason(unknown, &beginnings(db, key, "waiting")?);
+                    let next = Change::because(SessionState::Interrupted, text);
                     save_state(db, key, &next, at)?;
                 } else if is_active(state) {
                     let text = RESUMED.into();

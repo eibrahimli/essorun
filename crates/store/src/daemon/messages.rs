@@ -3,7 +3,7 @@
 //! ```text
 //! waiting ──► sending ──► done       the agent answered
 //!    │           └──────► unknown    it may have reached the agent
-//!    └──► dropped                    the user stopped it before it was sent
+//!    └──► dropped                    the user does not want it any more
 //! ```
 //!
 //! [`DaemonStore::take_message`] is the only way to get the text of a message
@@ -47,16 +47,18 @@ pub enum MessageEnd {
     Unknown,
 }
 
-/// How [`DaemonStore::say`] ended.
+/// How [`DaemonStore::say`] and [`DaemonStore::go_on`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Said {
     New,
     /// The same request came before. There is nothing to do.
     Again,
     Busy,
-    /// Another session has a message with this id.
+    /// There is another message with this id, or in another session.
     IdInUse,
     NoSession,
+    /// The user wanted to go on, but there is nothing to send.
+    NothingWaits,
 }
 
 impl DaemonStore {
@@ -74,8 +76,8 @@ impl DaemonStore {
             let Some(key) = key(db, session)? else {
                 return Ok(Said::NoSession);
             };
-            if let Some(owner) = owner(db, id)? {
-                return Ok(if owner == key {
+            if let Some((owner, old_text)) = find(db, id)? {
+                return Ok(if owner == key && old_text == text {
                     Said::Again
                 } else {
                     Said::IdInUse
@@ -93,10 +95,18 @@ impl DaemonStore {
         })
     }
 
-    /// True when the same request came before.
-    pub fn was_said(&self, session: &Id, id: &Id) -> Result<bool> {
-        let key = key(&self.db, session)?;
-        Ok(key.is_some() && owner(&self.db, id)? == key)
+    /// The user wants the waiting messages to be sent now. `next` is the state of
+    /// the session from now on.
+    pub fn go_on(&mut self, session: &Id, next: &Change, at: Moment) -> Result<Said> {
+        self.change(Safety::OnDisk, |db| {
+            let key = known_key(db, session)?;
+            if count(db, key, "waiting")? == 0 {
+                return Ok(Said::NothingWaits);
+            }
+            db.execute("UPDATE sessions SET archived = 0 WHERE key = ?", [key])?;
+            save_state(db, key, next, at)?;
+            Ok(Said::New)
+        })
     }
 
     /// Takes the oldest waiting message and marks it as `sending`. This is on
@@ -174,16 +184,32 @@ impl DaemonStore {
     }
 
     pub fn has_waiting(&self, session: &Id) -> Result<bool> {
+        Ok(!self.waiting(session)?.is_empty())
+    }
+
+    /// The beginnings of all messages that wait, in the order in which they go
+    /// to the agent. They are only to name them.
+    pub fn waiting(&self, session: &Id) -> Result<Vec<String>> {
         let key = key(&self.db, session)?;
-        Ok(key.map_or(Ok(0), |key| count(&self.db, key, "waiting"))? > 0)
+        key.map_or(Ok(Vec::new()), |key| beginnings(&self.db, key, "waiting"))
     }
 }
 
-/// The session to which a message belongs.
-fn owner(db: &Connection, message: &Id) -> Result<Option<i64>> {
-    let sql = "SELECT session FROM messages WHERE id = ?";
-    let found = db.query_row(sql, [message.as_str()], |row| row.get(0));
+/// The session to which a message belongs, and its text.
+fn find(db: &Connection, message: &Id) -> Result<Option<(i64, String)>> {
+    let sql = "SELECT session, text FROM messages WHERE id = ?";
+    let found = db.query_row(sql, [message.as_str()], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    });
     Ok(found.optional()?)
+}
+
+pub(super) fn beginnings(db: &Connection, key: i64, state: &str) -> Result<Vec<String>> {
+    let sql = "SELECT substr(text, 1, 1000) FROM messages
+        WHERE session = ? AND state = ? ORDER BY number";
+    let mut all = db.prepare_cached(sql)?;
+    let all = all.query_map(params![key, state], |row| row.get(0))?;
+    Ok(all.collect::<rusqlite::Result<_>>()?)
 }
 
 pub(super) fn count(db: &Connection, key: i64, state: &str) -> Result<i64> {

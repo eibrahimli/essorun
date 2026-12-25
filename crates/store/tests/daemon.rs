@@ -36,7 +36,7 @@ impl Place {
     /// Like a new start of the daemon.
     fn open_again(&mut self) -> Recovery {
         self.store = DaemonStore::open(&self.file()).unwrap();
-        self.store.recover(Moment(9000)).unwrap()
+        self.store.recover(Moment(9000), &reason).unwrap()
     }
 
     fn start(&mut self, message: &str) -> Id {
@@ -64,6 +64,11 @@ impl Place {
     fn entries(&self, id: &Id) -> Vec<Entry> {
         self.store.read(id, 0, 100_000).unwrap().unwrap().1
     }
+}
+
+/// The daemon writes the real text.
+fn reason(unknown: &str, waiting: &[String]) -> String {
+    format!("unknown: {unknown}, waiting: {waiting:?}")
 }
 
 fn at(number: i64) -> Moment {
@@ -257,7 +262,7 @@ fn a_message_leaves_the_store_only_once() {
     let Item::State { reason, .. } = last.item else {
         panic!("{last:?}")
     };
-    assert!(reason.unwrap().contains("not sent again"));
+    assert_eq!(reason.unwrap(), "unknown: one, waiting: []");
     // And it stays like that.
     let before = place.entries(&id);
     place.open_again();
@@ -308,6 +313,71 @@ fn a_failed_session_waits_for_the_user_and_then_sends_everything_in_order() {
             .finish(&message.receipt, MessageEnd::Done, &[], &state, at(5))
             .unwrap();
     }
+}
+
+/// After an interruption nothing is sent by itself, so the user has to know
+/// exactly what waits.
+#[test]
+fn an_interruption_names_what_is_unknown_and_what_still_waits() {
+    let mut place = Place::new();
+    let id = place.start("one");
+    let failed = to(SessionState::Failed);
+    place.store.set_state(&id, &failed, &[], at(2)).unwrap();
+    let next = to(SessionState::Working);
+    let two = Id::random();
+    place.store.say(&id, &two, "two", &next, at(3)).unwrap();
+    let _ = place.store.take_message(&id, at(4)).unwrap().unwrap();
+    assert!(place.open_again().resume.is_empty());
+    let last = place.entries(&id).pop().unwrap();
+    let expected = r#"unknown: one, waiting: ["two"]"#;
+    assert!(matches!(last.item, Item::State { reason: Some(text), .. } if text == expected));
+    assert_eq!(place.store.waiting(&id).unwrap(), ["two"]);
+
+    // The same request comes again, because its answer was lost. That is not
+    // the user, so it sends nothing.
+    let again = place.store.say(&id, &two, "two", &next, at(5)).unwrap();
+    assert_eq!(again, Said::Again);
+    assert_eq!(place.state(&id), SessionState::Interrupted);
+    // The user says so.
+    place.store.archive(&id, true, at(6)).unwrap();
+    assert_eq!(place.store.go_on(&id, &next, at(7)).unwrap(), Said::New);
+    let info = place.store.session(&id).unwrap().unwrap();
+    assert_eq!((info.state, info.archived), (SessionState::Working, false));
+    let message = place.store.take_message(&id, at(8)).unwrap().unwrap();
+    assert_eq!(message.text, "two");
+    let ready = to(SessionState::Ready);
+    let end = MessageEnd::Done;
+    place
+        .store
+        .finish(&message.receipt, end, &[], &ready, at(9))
+        .unwrap();
+    let nothing = place.store.go_on(&id, &next, at(10)).unwrap();
+    assert_eq!(nothing, Said::NothingWaits);
+    assert_eq!(place.state(&id), SessionState::Ready, "nothing waits");
+}
+
+/// A long text is only named, so its beginning is enough.
+#[test]
+fn only_the_beginning_of_a_waiting_message_is_read() {
+    let mut place = Place::new();
+    let id = place.start(&"ä".repeat(100_000));
+    let waiting = place.store.waiting(&id).unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert!(waiting[0].len() < 5000 && waiting[0].starts_with("ää"));
+}
+
+/// A device repeats a request with the same id. With another text it is not the
+/// same request, and somebody would believe that the new text was sent.
+#[test]
+fn an_old_id_with_a_new_text_is_refused() {
+    let mut place = Place::new();
+    let id = place.ready();
+    let next = to(SessionState::Working);
+    let message = Id::random();
+    let mut say = |text: &str| place.store.say(&id, &message, text, &next, at(4)).unwrap();
+    assert_eq!(say("two"), Said::New);
+    assert_eq!(say("three"), Said::IdInUse);
+    assert_eq!(say("two"), Said::Again);
 }
 
 #[test]
@@ -484,6 +554,10 @@ fn a_delete_that_was_interrupted_goes_on() {
     let id = place.start("one");
     place.store.start_deleting(&id, false).unwrap();
     assert!(place.store.sessions(false).unwrap().is_empty());
+    assert_eq!(
+        place.store.session_ids().unwrap(),
+        std::slice::from_ref(&id)
+    );
     let recovery = place.open_again();
     assert_eq!(recovery.delete, std::slice::from_ref(&id));
     assert!(recovery.resume.is_empty(), "it is never sent");
@@ -537,17 +611,119 @@ fn the_programs_of_an_agent_are_remembered() {
     let mut place = Place::new();
     let id = place.start("one");
     let program = |pid| Program { pid, started: 77 };
-    place
-        .store
-        .set_programs(&id, &[program(1), program(2)])
-        .unwrap();
-    place.store.set_programs(&id, &[program(3)]).unwrap();
+    let set = |place: &mut Place, programs: &[Program]| {
+        place.store.set_programs(&id, "boot-1", programs).unwrap();
+    };
+    set(&mut place, &[program(1), program(2)]);
+    set(&mut place, &[program(3)]);
     // Also when the session itself is gone.
     place.store.forget(&id).unwrap();
     place.open_again();
-    assert_eq!(place.store.programs().unwrap(), [program(3)]);
-    place.store.set_programs(&id, &[]).unwrap();
-    assert!(place.store.programs().unwrap().is_empty());
+    assert_eq!(place.store.programs("boot-1").unwrap(), [program(3)]);
+    // The start time counts from the start of the machine. After that, the same
+    // numbers can belong to any other program.
+    assert!(place.store.programs("boot-2").unwrap().is_empty());
+    set(&mut place, &[]);
+    assert!(place.store.programs("boot-1").unwrap().is_empty());
+}
+
+/// The size of the write-ahead file. New changes are written at its end.
+fn log_size(place: &Place) -> u64 {
+    let log = place.folder.path().join("daemon.db-wal");
+    std::fs::metadata(log).unwrap().len()
+}
+
+/// Opens the database as it is after a power cut: of the write-ahead file, only
+/// this many bytes came to the disk.
+fn after_a_power_cut(place: &Place, bytes: u64) -> (tempfile::TempDir, DaemonStore) {
+    let folder = tempfile::tempdir().unwrap();
+    for name in ["daemon.db", "daemon.db-wal"] {
+        std::fs::copy(place.folder.path().join(name), folder.path().join(name)).unwrap();
+    }
+    let log = std::fs::OpenOptions::new()
+        .write(true)
+        .open(folder.path().join("daemon.db-wal"))
+        .unwrap();
+    log.set_len(bytes).unwrap();
+    let store = DaemonStore::open(&folder.path().join("daemon.db")).unwrap();
+    (folder, store)
+}
+
+/// An entry may leave the machine only when its number can never be given to
+/// another entry. A power cut takes the last entries away, and then new ones get
+/// their numbers.
+#[test]
+fn entries_that_are_durable_survive_a_power_cut() {
+    let mut place = Place::new();
+    let id = place.start("one");
+    let durable = |place: &Place| place.store.durable_up_to(&id).unwrap().unwrap();
+    assert_eq!(durable(&place), 2, "a new session is forced to the disk");
+    let on_disk = log_size(&place);
+    let newest = place
+        .store
+        .add(&id, &[text("a"), text("b")], at(2))
+        .unwrap();
+    assert_eq!((newest, durable(&place)), (4, 2), "pieces of text are not");
+
+    // Now they may leave.
+    assert_eq!(place.store.make_durable(&id).unwrap(), Some(4));
+    assert_eq!(durable(&place), 4);
+    let forced = log_size(&place);
+    assert!(forced > on_disk);
+    let nothing_new = place.store.make_durable(&id).unwrap();
+    assert_eq!((nothing_new, log_size(&place)), (Some(4), forced));
+
+    for round in 0..20 {
+        place.store.add(&id, &[text("c")], at(round)).unwrap();
+    }
+    assert_eq!(durable(&place), 4);
+    // The disk has everything that was forced, and any part of the rest.
+    let end = log_size(&place);
+    let mut lost = 0;
+    for bytes in (forced..=end).step_by(1000).chain([end]) {
+        let (_folder, store) = after_a_power_cut(&place, bytes);
+        let (info, entries) = store.read(&id, 0, 1000).unwrap().unwrap();
+        assert!(info.newest >= 4 && store.durable_up_to(&id).unwrap() == Some(4));
+        assert_eq!(entries.len() as u64, info.newest, "{bytes}");
+        assert_eq!(entries[..4], place.entries(&id)[..4]);
+        lost += usize::from(info.newest < 24);
+    }
+    assert!(lost > 0, "the test proves something");
+}
+
+/// Every change that is forced to the disk takes all earlier entries with it.
+#[test]
+fn a_new_state_makes_everything_before_it_durable() {
+    let mut place = Place::new();
+    let id = place.start("one");
+    let durable = |place: &Place| place.store.durable_up_to(&id).unwrap().unwrap();
+    let newest = |place: &Place| place.store.session(&id).unwrap().unwrap().newest;
+    let message = place.store.take_message(&id, at(2)).unwrap().unwrap();
+    place.store.add(&id, &[text("a")], at(3)).unwrap();
+    assert!(durable(&place) < newest(&place));
+    let choices = vec![];
+    let question = place.store.ask(&id, ToolStep::default(), choices, at(4));
+    assert_eq!(durable(&place), newest(&place));
+    place.store.add(&id, &[text("b")], at(5)).unwrap();
+    place
+        .store
+        .answer(&id, question.unwrap(), "yes", None, at(6))
+        .unwrap();
+    assert_eq!(durable(&place), newest(&place));
+    let state = to(SessionState::Ready);
+    let end = MessageEnd::Done;
+    place.store.add(&id, &[text("c")], at(7)).unwrap();
+    place
+        .store
+        .finish(&message.receipt, end, &[text("d")], &state, at(8))
+        .unwrap();
+    assert_eq!(durable(&place), newest(&place));
+    // Our own end is no power cut, so nothing is lost, but nobody forced it.
+    let last = place.store.add(&id, &[text("e")], at(9)).unwrap();
+    place.open_again();
+    assert_eq!((newest(&place), durable(&place)), (last, last - 1));
+    assert_eq!(place.store.durable_up_to(&Id::random()).unwrap(), None);
+    assert_eq!(place.store.make_durable(&Id::random()).unwrap(), None);
 }
 
 /// Nothing is half saved when the disk is full.
@@ -559,7 +735,8 @@ fn a_full_disk_changes_nothing() {
     place.store.limit_size(64).unwrap();
     let large = text(&"x".repeat(1024 * 1024));
     let error = place.store.add(&id, &[large], at(2)).unwrap_err();
-    assert!(error.is_full(), "{error}");
+    assert!(error.is_full() && error.is_temporary());
+    assert!(error.to_string().contains("disk is full"), "{error}");
     assert_eq!(place.entries(&id), before);
     place.store.limit_size(1 << 20).unwrap();
     place.store.add(&id, &[text("fits")], at(3)).unwrap();

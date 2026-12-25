@@ -4,12 +4,14 @@
 use std::{os::unix::fs::PermissionsExt, path::Path, process::Command, time::Duration};
 
 use essorun_agent::process;
-use essorun_core::api::{Problem, Reply, Request, SessionState};
+use essorun_core::{
+    api::{Problem, Reply, Request, SessionState},
+    id::Id,
+};
+use essorun_store::daemon::{DaemonStore, Program};
 use serde_json::json;
 
-use crate::machine::Machine;
-#[cfg(target_os = "linux")]
-use crate::machine::eventually;
+use crate::machine::{Machine, boot, eventually, git};
 
 fn mode(path: &Path) -> u32 {
     std::fs::symlink_metadata(path)
@@ -88,6 +90,30 @@ fn only_the_user_can_open_anything() {
         assert_eq!(mode(&base.join(name)), 0o700, "{name}");
     }
     assert_eq!(mode(&base.join("temp").join(id.as_str())), 0o700);
+}
+
+/// It holds the text of the sessions, and later keys.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_memory_of_the_daemon_is_closed() {
+    let machine = Machine::running();
+    let read = |what: &str| std::fs::read_to_string(format!("/proc/{}/{what}", machine.pid()));
+    let limits = read("limits").unwrap();
+    let core = limits
+        .lines()
+        .find(|line| line.starts_with("Max core file size"));
+    let words: Vec<&str> = core.unwrap().split_whitespace().collect();
+    assert_eq!(words[4..6], ["0", "0"], "{core:?}");
+    if nix::unistd::getuid().is_root() {
+        eprintln!("not tested here: this is the administrator, who may read everything");
+        return;
+    }
+    // The system asks the same question for the environment and for the memory.
+    let error = read("environ").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    // Its agents work as before.
+    let id = machine.start_session("say hi");
+    machine.wait_for(&id, SessionState::Ready);
 }
 
 #[test]
@@ -170,6 +196,28 @@ fn nonsense_on_the_line_does_not_hurt() {
     );
     assert_eq!(endless.next(), None, "the line has ended");
     assert!(matches!(machine.ask(Request::Status), Reply::Status(_)));
+}
+
+/// As when the user presses Enter and closes the terminal. The daemon may see
+/// the device only when it is already gone.
+#[test]
+fn a_request_counts_also_when_the_device_hangs_up_at_once() {
+    let machine = Machine::running();
+    let sent: Vec<_> = (0..20)
+        .map(|number| {
+            let mut settings = machine.project_settings();
+            settings.name = format!("project-{number}");
+            let line = serde_json::to_string(&Request::AddProject(settings)).unwrap() + "\n";
+            machine.device().send(line.as_bytes());
+        })
+        .collect();
+    eventually("all requests are carried out", || {
+        let Reply::Projects(projects) = machine.ask(Request::Projects) else {
+            panic!("no list")
+        };
+        (projects.len() == sent.len() + 1).then_some(())
+    });
+    assert!(!machine.log().contains("refused"), "{}", machine.log());
 }
 
 #[test]
@@ -296,13 +344,12 @@ fn a_sandbox_that_was_just_starting_is_ended() {
         let text = std::fs::read_to_string(wait.with_extension("pid")).ok()?;
         text.trim().parse::<i32>().ok()
     });
-    // It names our private folder too, but it is not a sandbox. It could be an
-    // editor of the user.
-    let private = machine.folder().join("private");
+    // It works on the same workspace, but it could be an editor of the user.
+    let workspace = machine.info(&id).workspace;
     let other = Other::start(
         Command::new("/bin/sh")
             .args(["-c", "sleep 300; true"])
-            .arg(&private),
+            .arg(&workspace),
     );
     let runs = |pid: i32| process::list().iter().any(|one| one.pid == pid);
 
@@ -322,15 +369,20 @@ fn a_sandbox_that_was_just_starting_is_ended() {
 fn a_number_that_was_used_again_is_left_alone() {
     let mut machine = Machine::running();
     let other = Other::start(Command::new("/bin/sleep").arg("300"));
+    let now = process::list()
+        .into_iter()
+        .find(|one| one.pid == other.pid());
+    let started = now.unwrap().started;
     machine.kill();
     let file = machine.folder().join("private/daemon.db");
-    let mut store = essorun_store::daemon::DaemonStore::open(&file).unwrap();
-    let old = essorun_store::daemon::Program {
-        pid: other.pid(),
-        started: 1,
-    };
-    let id = essorun_core::id::Id::random();
-    store.set_programs(&id, &[old]).unwrap();
+    let mut store = DaemonStore::open(&file).unwrap();
+    // After a start of the machine, all start times begin again, so even both
+    // numbers together can belong to another program.
+    for (boot, started) in [(boot(), started ^ 1), ("an-earlier-start".into(), started)] {
+        let pid = other.pid();
+        let old = Program { pid, started };
+        store.set_programs(&Id::random(), &boot, &[old]).unwrap();
+    }
     drop(store);
     machine.start();
     assert!(other.runs(), "it was ended");
@@ -345,4 +397,72 @@ fn a_stop_does_not_wait_for_an_agent_that_hangs() {
     assert!(ended.success());
     assert!(took < Duration::from_secs(10), "{took:?}");
     assert!(machine.programs().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+/// Files of the daemon stay with the daemon.
+#[test]
+fn no_open_file_of_the_daemon_is_passed_on() {
+    let mut machine = Machine::with_real_workspaces(true);
+    machine.start();
+    let mut settings = machine.project_settings();
+    settings.setup = Some(
+        "ls -l /proc/self/fd > handles.txt; env > env.txt; ls /proc > proc.txt; \
+         (cat /proc/1/cmdline | tr '\\0' ' ') > first.txt 2>&1; ls -la \"$HOME\" > /dev/null"
+            .into(),
+    );
+    assert_eq!(machine.ask(Request::AddProject(settings)), Reply::Done);
+    let id = machine.start_session(
+        "run ls -l /proc/self/fd > agent-handles.txt; ls -l /proc/$PPID/fd > parent.txt; env > agent-env.txt",
+    );
+    let info = machine.wait_for(&id, SessionState::Ready);
+    for name in ["handles.txt", "agent-handles.txt", "parent.txt"] {
+        let text = std::fs::read_to_string(info.workspace.join(name)).unwrap();
+        assert!(!text.contains("daemon."), "{name}");
+    }
+    for name in ["env.txt", "agent-env.txt"] {
+        let text = std::fs::read_to_string(info.workspace.join(name)).unwrap();
+        assert!(!text.contains("ESSORUN_TEST="), "{name}");
+    }
+}
+
+/// What Essorun writes into the Git folder of the user keeps the rights that
+/// the user's own Git would give.
+#[test]
+fn new_folders_in_the_git_folder_can_be_read_as_before() {
+    let mut machine = Machine::with_real_workspaces(true);
+    let remote = machine.home().join("remote.git");
+    let place = machine.home().to_owned();
+    git(
+        &place,
+        &["clone", "--quiet", "--bare", "my-app", "remote.git"],
+    );
+    let project = machine.project();
+    git(
+        &project,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&project, &["fetch", "--quiet"]);
+    git(&place, &["clone", "--quiet", "remote.git", "colleague"]);
+    let colleague = place.join("colleague");
+    git(&colleague, &["config", "user.name", "Test"]);
+    git(&colleague, &["config", "user.email", "test@example.com"]);
+    std::fs::write(colleague.join("newer"), "x\n").unwrap();
+    git(&colleague, &["add", "."]);
+    git(&colleague, &["commit", "--quiet", "--message", "newer"]);
+    git(&colleague, &["push", "--quiet", "origin", "main"]);
+    machine.start();
+    machine.add_project();
+    let id = machine.start_session("say hi");
+    machine.wait_for(&id, SessionState::Ready);
+    let mut closed = Vec::new();
+    for entry in std::fs::read_dir(project.join(".git/objects"))
+        .unwrap()
+        .flatten()
+    {
+        if entry.metadata().unwrap().permissions().mode() & 0o077 == 0 {
+            closed.push(entry.file_name());
+        }
+    }
+    assert!(closed.is_empty(), "closed for others: {closed:?}");
 }

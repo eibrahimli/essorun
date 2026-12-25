@@ -1,13 +1,13 @@
 //! One message and its answer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use essorun_agent::{AgentEvent, PermissionAsk, TurnEnd};
 use essorun_core::api::{Moment, Problem, Reply, SessionState};
-use essorun_store::daemon::{Change, MessageEnd, Receipt, STOPPED};
+use essorun_store::daemon::{Change, MessageEnd, Receipt};
 use tokio::time::{Instant, MissedTickBehavior, interval};
 
-use super::{Answer, Break, Command, Session, at, next_event, problem, tell};
+use super::{Answer, Break, Command, Session, at, broken, next_event, owed::Owed, problem, tell};
 use crate::{log, places::Rest, point, words};
 
 /// Why the answer is over.
@@ -17,6 +17,8 @@ enum Over {
     Gone,
     /// It did not stop when the user wanted it.
     Hangs,
+    /// The disk is full for so long that the text of the agent fills the memory.
+    TooMuch,
     Deleted(Answer),
     /// The daemon ends.
     Stopping,
@@ -33,9 +35,14 @@ impl From<Break> for Over {
     }
 }
 
+/// The most text that is kept in memory while the disk is full, in bytes.
+const TOO_MUCH: usize = 16 * 1024 * 1024;
+
 /// What happens while the agent works on one message.
 #[derive(Default)]
 struct Turn {
+    /// Questions that could not be saved yet, so nobody has seen them.
+    unsaved: VecDeque<PermissionAsk>,
     /// Questions that nobody answered yet, by the number of their entry.
     questions: BTreeMap<u64, PermissionAsk>,
     /// Answers that wait until the agent has a place to work again.
@@ -44,97 +51,124 @@ struct Turn {
     cancelled_until: Option<Instant>,
 }
 
-const LOOK_FIRST: &str = "It may have done a part of your message, so the message is not sent \
-    again by itself. Look at what was done, and send a new message to go on.";
-
 impl Session {
-    /// Waits for the whole answer and saves it. Returns `true` when the next
-    /// message may be sent.
-    pub(super) async fn turn(&mut self, message: Receipt) -> Result<bool, Break> {
+    /// Waits for the whole answer and saves it. `beginning` is that of the
+    /// message, to name it. Returns `true` when the next message may be sent.
+    pub(super) async fn turn(&mut self, message: Receipt, beginning: &str) -> Result<bool, Break> {
         let mut turn = Turn::default();
         let over = self.listen(&mut turn).await;
         let was_cancelled = turn.cancelled_until.is_some();
         // Nobody answers the open questions any more.
         drop(turn);
         self.look().await;
-        match over {
+        let why = match over {
             Over::Ended(end) => {
                 point("turn-ended");
-                self.ended(&message, end, was_cancelled).await
+                return self.ended(message, end, was_cancelled).await;
             }
             Over::Gone => {
                 log::session(&self.id, "the agent stopped unexpectedly");
+                self.note_last_words().await;
                 self.close_agent().await;
-                let reason = format!("The agent stopped unexpectedly. {LOOK_FIRST}");
-                self.give_up(&message, reason).await?;
-                Ok(false)
+                "The agent stopped unexpectedly."
             }
             Over::Hangs => {
                 log::session(&self.id, "the agent did not react and is ended");
+                if let Some(end) = self.close_agent().await {
+                    return self.ended(message, end, was_cancelled).await;
+                }
+                "The agent did not stop, so Essorun ended it."
+            }
+            Over::TooMuch => {
+                log::session(&self.id, "the disk is full, and the agent is ended");
                 self.close_agent().await;
-                let reason = format!("The agent did not stop, so Essorun ended it. {LOOK_FIRST}");
-                self.give_up(&message, reason).await?;
-                Ok(false)
+                "The disk is full, and the agent wrote more than Essorun can keep, so it was ended."
             }
             Over::Deleted(reply) => {
-                self.give_up(&message, "The session is deleted.".into())
-                    .await?;
-                Err(Break::Delete(reply))
+                let why = "The agent was ended, because you wanted to delete the session.";
+                self.give_up(message, why, beginning).await?;
+                return Err(Break::Delete(reply));
             }
             Over::Stopping => {
                 // First save, because there may not be much time.
-                self.give_up(&message, STOPPED.into()).await?;
-                Err(Break::Stopping)
+                self.give_up(message, words::STOPPED, beginning).await?;
+                return Err(Break::Stopping);
             }
-            Over::Broken => Err(Break::Broken),
-        }
+            Over::Broken => return Err(Break::Broken),
+        };
+        self.give_up(message, why, beginning).await?;
+        Ok(false)
     }
 
     /// The agent answered. This is the only place where a message is `done`.
     async fn ended(
         &mut self,
-        message: &Receipt,
+        message: Receipt,
         end: TurnEnd,
         was_cancelled: bool,
     ) -> Result<bool, Break> {
+        let waiting = self.waiting().await?;
+        // Only after a good end is the next message still what the user wants.
+        let goes_on = end == TurnEnd::Done && !was_cancelled && !waiting.is_empty();
+        let because = |state, reason: &str| {
+            let waiting = words::still_waiting(&waiting);
+            Change::because(state, format!("{reason}{waiting}"))
+        };
         let next = match end {
-            TurnEnd::Done => Change::to(SessionState::Ready),
+            // Without this line, the two answers would run together.
+            TurnEnd::Done if goes_on => {
+                Change::because(SessionState::Working, words::is_next(&waiting[0]))
+            }
+            TurnEnd::Done if waiting.is_empty() => Change::to(SessionState::Ready),
+            TurnEnd::Done => because(
+                SessionState::Ready,
+                "The agent was done before you stopped it.",
+            ),
             TurnEnd::Cancelled if was_cancelled => {
-                Change::because(SessionState::Ready, "You stopped the agent.")
+                because(SessionState::Ready, "You stopped the agent.")
             }
             TurnEnd::Cancelled => {
-                Change::because(SessionState::Ready, "The agent stopped before it was done.")
+                because(SessionState::Ready, "The agent stopped before it was done.")
             }
-            TurnEnd::LimitReached => Change::because(
+            TurnEnd::LimitReached => because(
                 SessionState::Ready,
                 "The agent reached one of its own limits.",
             ),
-            TurnEnd::Refused => Change::because(SessionState::Ready, "The model refused to go on."),
-            TurnEnd::Failed => {
-                Change::because(SessionState::Failed, "The agent answered with an error.")
-            }
+            TurnEnd::Refused => because(SessionState::Ready, "The model refused to go on."),
+            TurnEnd::Failed => because(SessionState::Failed, "The agent answered with an error."),
         };
-        let goes_on = end != TurnEnd::Failed;
         self.finish(message, MessageEnd::Done, next).await?;
+        if !self.debts.is_empty() {
+            // `rest` goes on when the disk has space again.
+            self.goes_on = goes_on;
+            return Ok(false);
+        }
         point("done-saved");
         Ok(goes_on)
     }
 
     /// Nobody knows how much of the message was carried out.
-    async fn give_up(&mut self, message: &Receipt, reason: String) -> Result<(), Break> {
+    async fn give_up(&mut self, message: Receipt, why: &str, beginning: &str) -> Result<(), Break> {
+        let waiting = self.waiting().await?;
+        let reason = words::interrupted(why, beginning, &waiting);
         let next = Change::because(SessionState::Interrupted, reason);
         self.finish(message, MessageEnd::Unknown, next).await
     }
 
     async fn finish(
         &mut self,
-        message: &Receipt,
+        message: Receipt,
         end: MessageEnd,
         next: Change,
     ) -> Result<(), Break> {
-        let (message, items) = (message.clone(), self.collector.take());
-        self.save(move |store| store.finish(&message, end, &items, &next, Moment::now()))
-            .await
+        self.owe(|items| Owed::End {
+            message,
+            end,
+            items,
+            next,
+        });
+        self.settle().await?;
+        Ok(())
     }
 
     /// Reads what the agent says and answers the devices, until it is over.
@@ -147,6 +181,7 @@ impl Session {
                 .collector
                 .since()
                 .map(|since| since + self.hub.limits.collect);
+            let again_at = self.debts.again_at();
             let seat = self.seat.clone();
             let has_place = async move {
                 match seat {
@@ -163,6 +198,9 @@ impl Session {
                     event => {
                         self.note(event);
                         point("first-piece");
+                        if self.debts.bytes() + self.collector.bytes() > TOO_MUCH {
+                            return Over::TooMuch;
+                        }
                         if self.collector.is_large() {
                             self.flush().await
                         } else {
@@ -175,6 +213,7 @@ impl Session {
                     None => return Over::Stopping,
                 },
                 () = at(flush_at) => self.flush().await,
+                () = at(again_at) => self.save_questions(turn).await,
                 () = has_place, if !turn.answered.is_empty() => self.pass_on(turn).await,
                 () = at(turn.cancelled_until) => return Over::Hangs,
                 _ = look.tick() => {
@@ -195,22 +234,47 @@ impl Session {
         }
     }
 
-    /// The agent needs a decision and waits. It gives its place to others.
+    /// The agent needs a decision and waits.
     async fn ask(&mut self, turn: &mut Turn, ask: PermissionAsk) -> Result<(), Break> {
-        let choices = words::choices(&ask);
-        if turn.cancelled_until.is_some() || choices.is_empty() {
+        if turn.cancelled_until.is_some() || ask.choices.is_empty() {
             ask.refuse();
             return Ok(());
         }
+        turn.unsaved.push_back(ask);
         self.flush().await?;
-        let (id, step) = (self.id.clone(), words::step(ask.step.clone()));
-        let asked =
-            self.save(move |store| store.ask(&id, step.clone(), choices.clone(), Moment::now()));
-        turn.questions.insert(asked.await?, ask);
-        point("question-saved");
-        // It stays in line when an earlier answer still waits for a place.
-        if turn.answered.is_empty() {
-            self.rest_while_asking();
+        self.save_questions(turn).await
+    }
+
+    /// Saves everything that waits for the disk, and then the questions. Only a
+    /// question that is saved can be seen and answered.
+    async fn save_questions(&mut self, turn: &mut Turn) -> Result<(), Break> {
+        while self.settle().await?
+            && let Some(ask) = turn.unsaved.front()
+        {
+            let (id, step) = (self.id.clone(), words::step(ask.step.clone()));
+            let choices = words::choices(ask);
+            let asked = self
+                .hub
+                .database
+                .change(move |store| store.ask(&id, step, choices, Moment::now()));
+            match asked.await {
+                Ok(number) => {
+                    self.hub.news.tell(&self.id);
+                    turn.questions
+                        .extend(turn.unsaved.pop_front().map(|ask| (number, ask)));
+                    point("question-saved");
+                    // It gives its place to others, except when an earlier
+                    // answer still waits for a place.
+                    if turn.answered.is_empty() {
+                        self.rest_while_asking();
+                    }
+                }
+                Err(error) if error.is_temporary() => {
+                    self.debts.failed();
+                    return Ok(());
+                }
+                Err(error) => return Err(broken(&error)),
+            }
         }
         Ok(())
     }
@@ -250,6 +314,7 @@ impl Session {
             let _ = live.agent.cancel();
         }
         // The agent hears "stop" first and then "no".
+        turn.unsaved.clear();
         turn.questions.clear();
         turn.answered.clear();
     }
@@ -282,9 +347,22 @@ impl Session {
             })
         });
         let (id, chosen) = (self.id.clone(), choice.clone());
-        let saved = self
-            .save(move |store| store.answer(&id, question, &chosen, next.as_ref(), Moment::now()));
-        let saved = saved.await?;
+        let saved = self.hub.database.change(move |store| {
+            store.answer(&id, question, &chosen, next.as_ref(), Moment::now())
+        });
+        let saved = match saved.await {
+            Ok(saved) => saved,
+            Err(error) if error.is_temporary() => {
+                // The question stays open, and the device can try again.
+                if is_last {
+                    self.rest_while_asking();
+                }
+                tell(reply, problem(Problem::other(error)));
+                return Ok(());
+            }
+            Err(error) => return Err(broken(&error)),
+        };
+        self.hub.news.tell(&self.id);
         point("answer-saved");
         let ask = turn.questions.remove(&question);
         let (true, Some(ask)) = (saved, ask) else {
@@ -304,7 +382,9 @@ impl Session {
     /// The agent has a place again and gets the answer.
     async fn pass_on(&mut self, turn: &mut Turn) -> Result<(), Break> {
         if turn.questions.is_empty() {
-            self.set_state(Change::to(SessionState::Working)).await?;
+            let next = Change::to(SessionState::Working);
+            self.owe(|items| Owed::State { items, next });
+            self.settle().await?;
         } else {
             // It asked something else in the meantime.
             self.rest_while_asking();

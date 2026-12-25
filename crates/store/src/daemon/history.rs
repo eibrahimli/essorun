@@ -1,5 +1,11 @@
 //! The entries of a session. They are only added, and their numbers have no
 //! gaps, because the newest number is changed in the same transaction.
+//!
+//! Pieces of an answer are not forced to the disk one by one. A power cut can
+//! take the last ones away, and then new entries get their numbers. On this
+//! machine that is no problem. But another machine that already has entry 57
+//! would never ask for the new entry 57. So an entry may leave this machine only
+//! when it is not newer than [`DaemonStore::durable_up_to`].
 
 use essorun_core::{
     api::{AnswerChoice, Entry, Item, Moment, SessionInfo, SessionState, ToolStep},
@@ -16,8 +22,17 @@ use crate::Result;
 /// One part of the history is cut short when it gets larger than this.
 const LARGE_PART: usize = 1024 * 1024;
 
-/// Adds entries and returns the number of the last one.
+/// Adds entries in a change that is forced to the disk, and returns the number
+/// of the last one. Forcing it takes everything with it that was saved before.
 pub(super) fn append(db: &Connection, key: i64, items: &[Item], at: Moment) -> Result<u64> {
+    let newest = append_soon(db, key, items, at)?;
+    let sql = "UPDATE sessions SET durable = newest WHERE key = ?";
+    db.prepare_cached(sql)?.execute([key])?;
+    Ok(newest)
+}
+
+/// Adds entries that a power cut may take away.
+fn append_soon(db: &Connection, key: i64, items: &[Item], at: Moment) -> Result<u64> {
     let sql = "SELECT newest FROM sessions WHERE key = ?";
     let mut number: i64 = db.prepare_cached(sql)?.query_row([key], |row| row.get(0))?;
     let sql = "INSERT INTO entries (session, number, at, item) VALUES (?, ?, ?, ?)";
@@ -58,8 +73,40 @@ impl DaemonStore {
     pub fn add(&mut self, session: &Id, items: &[Item], at: Moment) -> Result<u64> {
         self.change(Safety::Soon, |db| {
             let key = known_key(db, session)?;
-            append(db, key, items, at)
+            append_soon(db, key, items, at)
         })
+    }
+
+    /// The number of the newest entry that certainly survives a power cut.
+    pub fn durable_up_to(&self, session: &Id) -> Result<Option<u64>> {
+        Ok(self
+            .newest_and_durable(session)?
+            .map(|(_, durable)| durable))
+    }
+
+    /// Forces all entries of the session to the disk and returns the number of
+    /// the newest one. Call this before entries leave the machine.
+    pub fn make_durable(&mut self, session: &Id) -> Result<Option<u64>> {
+        match self.newest_and_durable(session)? {
+            Some((newest, durable)) if newest > durable => {}
+            nothing_to_do => return Ok(nothing_to_do.map(|(newest, _)| newest)),
+        }
+        self.change(Safety::OnDisk, |db| {
+            let key = known_key(db, session)?;
+            let sql = "UPDATE sessions SET durable = newest WHERE key = ? RETURNING newest";
+            let newest = db.query_row(sql, [key], |row| row.get(0))?;
+            Ok(Some(to_number(newest)))
+        })
+    }
+
+    fn newest_and_durable(&self, session: &Id) -> Result<Option<(u64, u64)>> {
+        let Some(key) = key(&self.db, session)? else {
+            return Ok(None);
+        };
+        let sql = "SELECT newest, durable FROM sessions WHERE key = ?";
+        let mut find = self.db.prepare_cached(sql)?;
+        let found = find.query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(Some((to_number(found.0), to_number(found.1))))
     }
 
     /// Adds the last pieces and then the new state.

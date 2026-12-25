@@ -49,7 +49,7 @@ async fn make(
     let _place = hub.preparing.acquire().await;
     // The setup can take long, so say at once when the agent cannot work.
     let kind = AgentKind::from_id(&info.agent).ok_or("Essorun does not know this agent")?;
-    hub.check_agent(kind).await?;
+    hub.agent_for_session(kind).await?;
     let settings = hub.project(&info.project).await;
     let settings = settings.map_err(|error| error.to_string())?;
     let settings = settings.ok_or("the project does not exist any more")?;
@@ -131,12 +131,13 @@ async fn run_setup(
         folders::make(folder).map_err(|error| error.to_string())?;
     }
     let fence = Fence {
-        own_sockets: false,
         workspace: info.workspace.clone(),
         temp,
         cache: Some(Cache::Write(cache)),
         hidden: vec![hub.folders.private()],
         internet: true,
+        // It could reach other programs through a socket.
+        own_sockets: false,
         longest: hub.limits.setup,
     };
     let outcome = hub.workspaces.run(&fence, setup).await;

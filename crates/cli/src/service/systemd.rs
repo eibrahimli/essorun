@@ -63,8 +63,8 @@ Description=Essorun runs coding agents in the background
 ExecStart={program}
 {environment}Restart=on-failure
 RestartSec=2
-# Only for the user, also what the agents write.
-UMask=0077
+# After a crash, the memory with private text is not written into a file.
+LimitCORE=0
 # Essorun makes a control group for each agent, so that it can end all of its
 # programs at once.
 Delegate=yes

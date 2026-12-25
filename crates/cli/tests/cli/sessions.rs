@@ -1,6 +1,9 @@
 //! The whole way of a user, from the first project to deleting a session.
 
-use std::process::Stdio;
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::Stdio,
+};
 
 use crate::machine::{Machine, eventually};
 
@@ -37,7 +40,9 @@ fn the_whole_way() {
         "{list}"
     );
 
-    machine.essorun(&["answer", session, "1"]).good();
+    let question = open.split("? Question ").nth(1).unwrap();
+    let question = question.split('.').next().unwrap();
+    machine.essorun(&["answer", session, question, "1"]).good();
     let open = machine.settled(session);
     assert!(open.contains("allowed") && open.contains("done"), "{open}");
 
@@ -90,7 +95,7 @@ fn messages_and_answers_can_be_typed() {
     machine.settled(&session);
     let typed = "\nask delete it\n";
     let open = machine.typing(&["open", &session], typed).good();
-    assert!(open.contains("? The agent asks"), "{open}");
+    assert!(open.contains("The agent asks: delete it"), "{open}");
     // Text is not an answer, so nothing is sent by mistake.
     let open = machine.typing(&["open", &session], "say no\n").good();
     assert!(open.contains("number"), "{open}");
@@ -125,6 +130,49 @@ fn a_session_is_found_by_its_first_letters() {
     machine.essorun(&["open", &one[..=same]]).good();
 }
 
+/// The user finds the work of the agent.
+#[test]
+fn the_folder_of_a_session_is_shown() {
+    let machine = Machine::running();
+    let session = machine.session("write new.txt hello");
+    machine.settled(&session);
+    // The top shows the state at the moment of opening.
+    let open = machine.settled(&session);
+    let folder = machine.essorun(&["where", &session[..6]]).good();
+    let folder = folder.strip_suffix('\n').unwrap();
+    assert!(folder.contains("a home") && !folder.contains('\n'));
+    for line in [
+        "Project:   my-app",
+        "Agent:     codex",
+        "State:     ready",
+        &format!("Branch:    essorun/session/{session}"),
+        &format!("Workspace: {folder}"),
+    ] {
+        assert!(open.lines().any(|one| one == line), "{line}: {open}");
+    }
+    let top = open.find("Workspace:").unwrap();
+    assert!(
+        top < open.find("> write new.txt").unwrap(),
+        "it is at the top"
+    );
+
+    // As the help says it. The path has a space.
+    let shell = std::process::Command::new("/bin/sh")
+        .args(["-c", "cd \"$(\"$0\" where \"$1\")\" && cat new.txt"])
+        .args([env!("CARGO_BIN_EXE_essorun"), &session[..6]])
+        .env_remove("ESSORUN_FOLDER")
+        .env("HOME", machine.home())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(shell.stdout).unwrap(), "hello\n");
+
+    let reply = machine.json(&["where", &session]);
+    assert_eq!(reply["session"]["workspace"], folder);
+    std::fs::remove_dir_all(folder).unwrap();
+    let error = machine.essorun(&["where", &session]).bad();
+    assert!(error.contains("is not there"), "{error}");
+}
+
 #[test]
 fn work_that_is_not_merged_is_only_deleted_on_purpose() {
     let machine = Machine::running();
@@ -133,6 +181,8 @@ fn work_that_is_not_merged_is_only_deleted_on_purpose() {
     let error = machine.essorun(&["delete", &session]).bad();
     assert!(error.contains("1 changed file"), "{error}");
     assert!(error.contains("--anyway"), "{error}");
+    let folder = machine.essorun(&["where", &session]).good();
+    assert!(error.contains(folder.trim()), "{error}");
     assert!(machine.essorun(&["list"]).good().contains(&session[..6]));
     machine.essorun(&["delete", &session, "--anyway"]).good();
 }
@@ -148,6 +198,100 @@ fn work_can_be_cancelled() {
     machine.essorun(&["cancel", &session]).good();
     let open = machine.settled(&session);
     assert!(open.contains("You stopped"), "{open}");
+}
+
+/// The agent is signed out, so the message waits. The user signs in and sends it
+/// with one command, or drops it.
+#[test]
+fn what_still_waits_is_sent_or_dropped() {
+    let mut machine = Machine::new();
+    let signed_in = machine.home().join("signed-in");
+    machine.start_behind(Some(&format!(
+        r#"if [ -e '{}' ]; then exec "$@"; else exec "$@" --signed-out; fi"#,
+        signed_in.display()
+    )));
+    machine.essorun(&["project", "add", "my-app"]).good();
+    let (one, two) = (machine.session("say one"), machine.session("say two"));
+    let open = machine.settled(&one);
+    assert!(open.contains("\"say one\" was not sent"), "{open}");
+    machine.settled(&two);
+    std::fs::write(signed_in, "").unwrap();
+    machine.essorun(&["continue", &one]).good();
+    assert!(machine.settled(&one).contains("one\n"));
+    let error = machine.essorun(&["continue", &one]).bad();
+    assert!(error.contains("No message waits"), "{error}");
+
+    let said = machine.essorun(&["cancel", &two]).good();
+    assert!(said.contains("dropped"), "{said}");
+    let open = machine.typing(&["open", &two], "/continue\n").good();
+    assert!(open.contains("No message waits"), "{open}");
+    assert_eq!(machine.messages(), ["say one"]);
+}
+
+/// The daemon saves the message and dies before it answers.
+#[test]
+fn a_message_that_was_cut_off_may_have_arrived() {
+    let machine = Machine::new();
+    let private = machine.folder().join("private");
+    std::fs::create_dir_all(&private).unwrap();
+    let socket = private.join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let id = "0123456789abcdef";
+    let session = serde_json::json!({
+        "id": id, "project": "my-app", "agent": "codex", "title": "t",
+        "state": "ready", "archived": false, "created": 0, "changed": 0,
+        "branch": "b", "workspace": "/w", "newest": 1, "settings": {},
+    });
+    let daemon = std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut line = String::new();
+            let mut stream = BufReader::new(stream);
+            stream.read_line(&mut line).unwrap();
+            if line.contains("\"say\"") {
+                // Saved. Then it dies, and does not come back.
+                std::fs::remove_file(&socket).unwrap();
+                return line;
+            }
+            let sessions = if line.contains("true") {
+                vec![]
+            } else {
+                vec![session.clone()]
+            };
+            let all = serde_json::json!({ "sessions": sessions });
+            writeln!(stream.get_mut(), "{all}").unwrap();
+        }
+        unreachable!()
+    });
+    let error = machine.essorun(&["say", id, "pay the bill"]).bad();
+    let line = daemon.join().unwrap();
+    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let sent = request["say"]["id"].as_str().unwrap();
+    assert!(error.contains("may have arrived"), "{error}");
+    assert!(error.contains("before you try it again"), "{error}");
+    let repeat = format!("essorun say 012345 --repeat {sent} ");
+    assert!(error.contains(&repeat), "{error}");
+}
+
+/// The same id does its work once, and another text with it is refused.
+#[test]
+fn a_repeated_message_arrives_once() {
+    let machine = Machine::running();
+    let start = ["start", "--project", "my-app", "--agent", "codex", "--open"];
+    let repeat = ["--repeat", "0123456789abcdef"];
+    for _ in 0..2 {
+        let open = machine
+            .essorun(&[&start[..], &repeat, &["say one"]].concat())
+            .good();
+        assert!(open.contains("one\n"), "{open}");
+    }
+    let say = |id: &str, text: &str| machine.essorun(&["say", "012345", "--repeat", id, text]);
+    say("fedcba9876543210", "say two").good();
+    machine.settled("012345");
+    say("fedcba9876543210", "say two").good();
+    let error = say("fedcba9876543210", "say three").bad();
+    assert!(error.contains("id"), "{error}");
+    assert!(!say("nonsense", "x").worked);
+    assert_eq!(machine.messages(), ["say one", "say two"]);
 }
 
 #[test]

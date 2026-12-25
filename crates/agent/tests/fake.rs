@@ -523,3 +523,202 @@ async fn a_program_that_ends_at_once_is_an_error() {
     assert!(error.to_string().contains("it is broken"), "{error}");
     assert!(Path::new("/bin/sh").exists());
 }
+
+/// A shell command around the fake agent. `$@` in it starts the agent.
+fn behind(place: &Place, shell: &str) -> AgentCommand {
+    let agent = place.command(&[]);
+    let mut args = vec!["-c".into(), shell.into(), "sh".into(), agent.program.into()];
+    args.extend(agent.args);
+    AgentCommand {
+        program: "/bin/sh".into(),
+        args,
+        env: Vec::new(),
+    }
+}
+
+/// The connector does not read any more, but its output is still open. Then our
+/// own line breaks before we learn that the connector has ended.
+#[tokio::test]
+async fn a_line_that_breaks_while_starting_is_not_an_answer() {
+    let place = Place::new();
+    let command = AgentCommand {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            "exec 0<&-; echo it is broken >&2; sleep 1".into(),
+        ],
+        env: Vec::new(),
+    };
+    let started = Agent::start(&command, place.options(AgentKind::Codex)).await;
+    let error = started.err().expect("it cannot work");
+    assert!(matches!(error, Error::Stopped { .. }), "{error}");
+    assert!(error.to_string().contains("it is broken"), "{error}");
+}
+
+/// The same with a message. "The agent answered with an error" would be wrong:
+/// nobody knows what happened to the message.
+#[tokio::test]
+async fn a_line_that_breaks_with_a_message_is_not_an_answer() {
+    let place = Place::new();
+    // Three requests open the conversation. After them, nobody reads any more.
+    let shell = r#"
+        exec 3<&0 0<&-
+        (n=0; while [ $n -lt 3 ] && read -r line <&3; do printf '%s\n' "$line"; n=$((n+1)); done) |
+            "$@" 3<&- &
+        exec 3<&-; wait; sleep 1"#;
+    let command = behind(&place, shell);
+    let started = Agent::start(&command, place.options(AgentKind::Codex)).await;
+    let (mut agent, mut events) = started.unwrap();
+    agent.open().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let sent = agent.send("say hi").await;
+    let mut seen = Vec::new();
+    while let Some(event) = events.recv().await {
+        let is_last = matches!(event, AgentEvent::Gone);
+        seen.push(event);
+        if is_last {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 1, "{sent:?} {seen:?}");
+    let error = agent.send("say hi").await.unwrap_err();
+    assert!(matches!(error, Error::Stopped { .. }), "{error}");
+    agent.stop().await;
+}
+
+/// What the connector wrote before it ended is the only hint for the user.
+#[tokio::test]
+async fn the_last_words_of_an_agent_can_be_read() {
+    let place = Place::new();
+    let shell = r#""$@"; echo "out of memory" >&2; echo "good bye" >&2"#;
+    let command = behind(&place, shell);
+    let started = Agent::start(&command, place.options(AgentKind::Codex)).await;
+    let (mut agent, mut events) = started.unwrap();
+    agent.open().await.unwrap();
+    assert_eq!(agent.stderr().await, "");
+    agent.send("crash").await.unwrap();
+    while !matches!(events.recv().await, Some(AgentEvent::Gone) | None) {}
+    assert_eq!(agent.stderr().await, "out of memory\ngood bye");
+    agent.stop().await;
+}
+
+/// A program that stands in for `codex` when a conversation is deleted.
+struct FakeCodex {
+    place: Place,
+    command: AgentCommand,
+}
+
+const TALK: &str = "0199c2a4-0000-7000-8000-000000000001";
+
+impl FakeCodex {
+    /// `script` runs instead of Codex. A conversation is already there.
+    fn new(script: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let place = Place::new();
+        let program = place.folder("bin").join("codex");
+        std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = place.command(&[]);
+        command.env = vec![("CODEX_PATH".into(), program.into())];
+        let fake = Self { place, command };
+        let sessions = fake.home().join("sessions/2026/12");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(fake.file(), "the text of the conversation").unwrap();
+        let index = format!("{{\"id\":\"{TALK}\"}}\n{{\"id\":\"another\"}}\n");
+        std::fs::write(fake.home().join("session_index.jsonl"), index).unwrap();
+        fake
+    }
+
+    fn home(&self) -> PathBuf {
+        self.place.folder("state").join("codex")
+    }
+
+    fn file(&self) -> PathBuf {
+        let name = format!("sessions/2026/12/rollout-1-{TALK}.jsonl");
+        self.home().join(name)
+    }
+
+    async fn delete(&self, id: &str) -> Result<bool, Error> {
+        let options = self.place.options(AgentKind::Codex);
+        essorun_agent::delete_copy(&self.command, options, id).await
+    }
+}
+
+/// Does what the real one does.
+const DELETES: &str = r#"
+[ "$1 $2 $3" = "delete --force --" ] || exit 9
+find "$CODEX_HOME/sessions" -name "*$4*" -delete
+grep -v "$4" "$CODEX_HOME/session_index.jsonl" > "$CODEX_HOME/new"
+mv "$CODEX_HOME/new" "$CODEX_HOME/session_index.jsonl"
+env > "$CODEX_HOME/environment"
+"#;
+
+#[tokio::test]
+async fn codex_itself_deletes_its_copy_of_a_conversation() {
+    let codex = FakeCodex::new(DELETES);
+    assert!(codex.delete(TALK).await.unwrap());
+    assert!(!codex.file().exists());
+    let index = std::fs::read_to_string(codex.home().join("session_index.jsonl")).unwrap();
+    assert_eq!(index, "{\"id\":\"another\"}\n");
+    // It got our folder and nothing of ours that it does not need.
+    let environment = std::fs::read_to_string(codex.home().join("environment")).unwrap();
+    let home = format!(
+        "CODEX_HOME={}",
+        codex.home().canonicalize().unwrap().display()
+    );
+    assert!(
+        environment.lines().any(|line| line == home),
+        "{environment}"
+    );
+    assert!(!environment.contains("CARGO"), "{environment}");
+    // The connector was not started at all.
+    assert!(essorun_fake_agent::messages(codex.place.state.path()).is_empty());
+    // Once more: there is nothing left to delete.
+    assert!(codex.delete(TALK).await.unwrap());
+}
+
+/// The real one says "failed" for a conversation that it does not know.
+#[tokio::test]
+async fn only_what_is_left_decides_and_not_what_codex_says() {
+    let codex = FakeCodex::new(&format!("{DELETES}\necho 'failed to delete' >&2; exit 1"));
+    assert!(codex.delete(TALK).await.unwrap());
+
+    let codex = FakeCodex::new("exit 0");
+    assert!(
+        !codex.delete(TALK).await.unwrap(),
+        "the file is still there"
+    );
+
+    // The file is gone, but the list still names the conversation.
+    let codex = FakeCodex::new(r#"rm "$CODEX_HOME"/sessions/2026/12/*"#);
+    assert!(!codex.delete(TALK).await.unwrap());
+
+    // It failed, and a database still knows the conversation.
+    let script = format!("{DELETES}\necho \"row $4\" > \"$CODEX_HOME/state_5.sqlite\"; exit 1");
+    let codex = FakeCodex::new(&script);
+    assert!(!codex.delete(TALK).await.unwrap());
+}
+
+/// The name comes from the agent, and it becomes a word on a command line.
+#[tokio::test]
+async fn a_strange_name_is_never_passed_to_codex() {
+    let codex = FakeCodex::new(r#"touch "$CODEX_HOME/called""#);
+    for id in ["", "--all", "a b", "../x", "x;y"] {
+        assert!(codex.delete(id).await.is_err(), "{id:?}");
+    }
+    assert!(!codex.home().join("called").exists());
+}
+
+#[tokio::test]
+async fn claude_code_deletes_its_copy_through_the_connector() {
+    let place = Place::new();
+    let options = || place.options(AgentKind::ClaudeCode);
+    let command = place.command(&[]);
+    let (mut agent, _events) = Agent::start(&command, options()).await.unwrap();
+    let id = agent.open().await.unwrap().id;
+    agent.stop().await;
+    let file = place.state.path().join(format!("{id}.json"));
+    assert!(file.exists());
+    let deleted = essorun_agent::delete_copy(&command, options(), &id).await;
+    assert!(deleted.unwrap() && !file.exists());
+}

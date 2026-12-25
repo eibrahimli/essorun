@@ -24,7 +24,7 @@ essorun-agent.workspace = true
 essorun-core.workspace = true
 essorun-store.workspace = true
 essorun-workspace.workspace = true
-nix = { workspace = true, features = ["fs", "user"] }
+nix = { workspace = true, features = ["fs", "resource", "user"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

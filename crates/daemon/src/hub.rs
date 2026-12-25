@@ -40,6 +40,8 @@ pub struct Hub {
     /// its models. There is only one of these at a time, besides the others.
     pub short_visit: tokio::sync::Mutex<()>,
     pub news: News,
+    /// Names the present start of the machine, for the numbers of programs.
+    pub boot: String,
     /// Things that the user should know until the daemon starts again.
     pub warnings: Mutex<Vec<String>>,
     /// Becomes true when the daemon has to end.
@@ -66,7 +68,7 @@ impl Hub {
         self.database.read(move |store| store.project(&name)).await
     }
 
-    /// Finds the program of an agent and checks its sandbox.
+    /// Finds the program of an agent and checks whether it can work.
     pub async fn check_agent(
         &self,
         kind: AgentKind,
@@ -78,6 +80,15 @@ impl Hub {
         check
             .await
             .unwrap_or_else(|_| Err("the agent could not be checked".into()))
+    }
+
+    /// The same for a session. There, the reason needs the name of the agent.
+    pub async fn agent_for_session(
+        &self,
+        kind: AgentKind,
+    ) -> Result<essorun_agent::AgentCommand, String> {
+        let command = self.check_agent(kind).await;
+        command.map_err(|problem| format!("{} cannot work on this machine: {problem}", kind.name()))
     }
 
     /// Does a step in which Git or a setup command runs, and remembers what it
@@ -107,10 +118,10 @@ impl Hub {
     /// Remembers what an agent started, for the case that the daemon is killed.
     /// It is only a help, so an error does not stop anything.
     pub async fn remember_programs(&self, session: &Id, programs: Vec<Program>) {
-        let id = session.clone();
+        let (id, boot) = (session.clone(), self.boot.clone());
         let saved = self
             .database
-            .change(move |store| store.set_programs(&id, &programs));
+            .change(move |store| store.set_programs(&id, &boot, &programs));
         if let Err(error) = saved.await {
             crate::log::store("the programs of an agent could not be saved", &error);
         }

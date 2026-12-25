@@ -136,9 +136,12 @@ fn a_waiting_session_can_be_cancelled_or_deleted() {
     let deleted = machine.start_session("say never two");
     machine.wait_for(&cancelled, SessionState::Waiting);
     machine.wait_for(&deleted, SessionState::Waiting);
-    let session = cancelled.clone();
-    assert_eq!(machine.ask(Request::Cancel { session }), Reply::Done);
-    machine.wait_for(&cancelled, SessionState::Ready);
+    // The first cancel stops it, and the second one drops the message.
+    for _ in 0..2 {
+        let session = cancelled.clone();
+        assert_eq!(machine.ask(Request::Cancel { session }), Reply::Done);
+        machine.wait_for(&cancelled, SessionState::Ready);
+    }
     let request = Request::Delete {
         session: deleted,
         anyway: true,

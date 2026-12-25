@@ -17,9 +17,9 @@ use crate::{hub::Hub, log, point, short_visit, words::number_of};
 /// Says what would be lost. The user is asked too when nobody can see it.
 pub async fn reason_against(hub: &Hub, details: &Details) -> Option<Problem> {
     let info = &details.info;
-    if !info.workspace.exists() {
-        return None;
-    }
+    // Before that, no agent was in the workspace. When only the folder is gone,
+    // there can still be commits on its branch.
+    details.start_commit.as_ref()?;
     let nobody_knows = |error: String| {
         Some(Problem::UnmergedWork {
             what: format!("nobody can see how much, because {error}"),
@@ -29,8 +29,6 @@ pub async fn reason_against(hub: &Hub, details: &Details) -> Option<Problem> {
         Ok(project) => project,
         Err(error) => return nobody_knows(error.to_string()),
     };
-    // Before that, no agent was in the workspace.
-    details.start_commit.as_ref()?;
     let workspace = workspace_of(details);
     let look = hub.workspaces.unmerged(&project, &workspace);
     let unmerged = match hub.watched(&info.id, look).await {
@@ -53,7 +51,7 @@ pub async fn reason_against(hub: &Hub, details: &Details) -> Option<Problem> {
 pub async fn go_on(hub: &Hub, details: &Details) -> Reply {
     let info = &details.info;
     let copy_is_gone = match (&details.conversation, AgentKind::from_id(&info.agent)) {
-        (Some(conversation), Some(kind)) => short_visit::delete_copy(hub, kind, conversation).await,
+        (Some(conversation), Some(kind)) => short_visit::delete(hub, kind, conversation).await,
         _ => true,
     };
     point("copy-deleted");
@@ -94,7 +92,7 @@ async fn remove_folders(hub: &Hub, details: &Details) -> Result<(), String> {
         },
         // Perhaps only its disk is not connected, and the project still knows
         // this workspace. So without a clear word we wait for the disk.
-        Err(NoProject::Gone(project)) if details.delete_anyway || !info.workspace.exists() => {
+        Err(NoProject::Gone(project)) if details.delete_anyway || is_half_made => {
             workspaces.forget(&project, &workspace).await
         }
         Err(error) => return Err(error.to_string()),

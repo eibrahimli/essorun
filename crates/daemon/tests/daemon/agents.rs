@@ -41,6 +41,23 @@ fn an_agent_that_crashes_does_not_get_the_message_again() {
     assert_eq!(machine.messages().len(), 3);
 }
 
+/// The user sees why, and the log does not.
+#[test]
+fn the_last_words_of_an_agent_are_shown() {
+    let mut machine = Machine::new();
+    machine.set_agent_behind(r#""$@"; echo "private last words" >&2"#);
+    machine.start();
+    machine.add_project();
+    let id = machine.start_session("say half\ncrash");
+    machine.wait_for(&id, SessionState::Interrupted);
+    let story = machine.story(&id);
+    let words = "notice: The last words of the agent:\nprivate last words";
+    let at = |text: &str| story.iter().position(|line| line.starts_with(text));
+    let place = at(words).unwrap_or_else(|| panic!("{story:#?}"));
+    assert!(at("text: half").unwrap() < place && place < at("Interrupted").unwrap());
+    assert!(!machine.log().contains("last words"), "{}", machine.log());
+}
+
 /// For example because the system had no memory left. Nothing was lost.
 #[test]
 fn an_agent_that_dies_while_it_is_idle_is_started_again() {
@@ -51,6 +68,8 @@ fn an_agent_that_dies_while_it_is_idle_is_started_again() {
         let pid = nix::unistd::Pid::from_raw(pid);
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
     }
+    machine.wait_for_word(&id, "The agent ended while it had nothing to do");
+    assert_eq!(machine.info(&id).state, SessionState::Ready);
     machine.say(&id, "recall");
     machine.wait_for(&id, SessionState::Ready);
     assert!(machine.story(&id).contains(&"text: papaya".into()));
@@ -97,13 +116,14 @@ fn an_agent_that_is_signed_out_says_so_and_nothing_is_lost() {
 #[test]
 fn an_agent_whose_sandbox_does_not_work_is_never_started() {
     let mut machine = Machine::new();
-    machine.settings["sandbox_problem"] = json!("bubblewrap is not installed");
+    machine.settings["agent_problem"] = json!("bubblewrap is not installed");
     machine.start();
     machine.add_project();
     let id = machine.start_session("say one");
     machine.wait_for(&id, SessionState::Failed);
     let story = machine.story(&id).join("\n");
-    assert!(story.contains("bubblewrap is not installed"), "{story}");
+    let reason = "Codex cannot work on this machine: bubblewrap is not installed.";
+    assert!(story.contains(reason), "{story}");
     let conversations = std::fs::read_dir(machine.fake()).unwrap().count();
     assert_eq!(conversations, 0, "it was started");
     let Reply::Status(status) = machine.ask(Request::Status) else {
@@ -144,6 +164,36 @@ fn an_agent_that_widens_its_limits_is_ended() {
     let story = machine.story(&id).join("\n");
     assert!(story.contains("limits"), "{story}");
     assert!(!info.workspace.join("made.txt").exists());
+}
+
+/// docs/results/step-1-proof.md: "Essorun needs Codex 0.179.0 or newer, and
+/// says so."
+#[test]
+fn an_agent_that_is_too_old_is_named() {
+    let mut machine = Machine::new();
+    machine.settings["agent"] = json!([]);
+    let programs = machine.programs_first();
+    std::fs::create_dir_all(&programs).unwrap();
+    let script = |name: &str, text: &str| {
+        let file = programs.join(name);
+        std::fs::write(&file, text).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(&file, mode).unwrap();
+    };
+    script("codex", "#!/bin/sh\necho codex-cli 0.100.0\n");
+    script("node", "#!/bin/sh\nexit 1\n");
+    let connector = machine
+        .folder()
+        .join("connectors/node_modules/@agentclientprotocol/codex-acp/dist");
+    std::fs::create_dir_all(&connector).unwrap();
+    std::fs::write(connector.join("index.js"), "").unwrap();
+    machine.start();
+    let Reply::Status(status) = machine.ask(Request::Status) else {
+        panic!()
+    };
+    let codex = status.agents.iter().find(|one| one.id == "codex").unwrap();
+    let problem = codex.problem.clone().unwrap_or_default();
+    assert!(problem.contains("too old"), "{codex:?}");
 }
 
 /// Some agents run several tools at once, and each one can need permission.

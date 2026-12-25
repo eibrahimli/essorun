@@ -6,7 +6,6 @@ mod systemd;
 
 use std::{
     ffi::OsString,
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -18,6 +17,7 @@ use tokio::time::{Instant, sleep};
 use crate::{
     arguments::DaemonCommand,
     commands::show_status,
+    connectors,
     line::{Line, Result, Trouble, base_folder},
     screen,
 };
@@ -183,11 +183,11 @@ fn write(service: &dyn Service, installation: &Installation) -> Result<()> {
 
 async fn install(service: &dyn Service, line: &Line) -> Result<()> {
     let installation = Installation::find()?;
-    // The Mac writes the log into it before the daemon can make it.
-    let base = base_folder()?;
-    let mut make = std::fs::DirBuilder::new();
-    let made = make.recursive(true).mode(0o700).create(&base);
-    made.map_err(|error| Trouble::text(format!("{}: {error}", base.display())))?;
+    // The daemon is started again below, and that would interrupt an agent.
+    connectors::no_agent_is_open(line).await?;
+    // This also makes the folder of Essorun. The Mac writes the log into it
+    // before the daemon could make it.
+    connectors::install(line).await?;
     write(service, &installation)?;
     run_all(&service.after_install())?;
     if cfg!(target_os = "linux") {

@@ -44,7 +44,7 @@ fn start(machine: &Machine) -> Option<Unit> {
         .args(["--user", "--quiet", "--collect", "--unit", &unit.0])
         .args(["-p", "Delegate=yes", "-p", "KillMode=mixed"])
         .args(["-p", "Restart=on-failure", "-p", "RestartSec=200ms"])
-        .args(["-p", "UMask=0077", "-p", "TimeoutStopSec=15"])
+        .args(["-p", "LimitCORE=0", "-p", "TimeoutStopSec=15"])
         .arg(format!(
             "--setenv=ESSORUN_FOLDER={}",
             machine.folder().display()
