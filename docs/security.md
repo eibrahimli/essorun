@@ -84,6 +84,10 @@ Your devices, which machines are online, when messages are sent and how large th
 
 **The VPS itself:** someone who takes over the whole VPS can read the code and sessions on it. Encryption cannot prevent that. During setup, Essorun checks the VPS and warns about SSH login with a password, a firewall that is too open, missing security updates, and agents that run as the administrator.
 
+## Setup commands
+
+On a Mac, a project's setup command can ask a system service outside the sandbox to check HTTPS certificates.
+
 ## How we check it
 
 1. While a session runs, the server's database and logs contain no readable question, answer, code or project name.
