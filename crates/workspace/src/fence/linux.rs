@@ -103,8 +103,10 @@ fn arguments(plan: &Plan, sockets: &BTreeSet<PathBuf>) -> Vec<OsString> {
             all.cover(socket);
         }
     }
-    // The workspace could be in a folder that was covered just now.
-    all.add("--ro-bind", &[&plan.workspace, &plan.workspace]);
+    // They could be in a folder that was covered just now.
+    for folder in &plan.readable {
+        all.add("--ro-bind", &[folder, folder]);
+    }
     for folder in &plan.writable {
         all.add("--bind", &[folder, folder]);
     }
@@ -216,6 +218,7 @@ mod tests {
         let plan = Plan {
             workspace: "/a/work".into(),
             git_file: None,
+            readable: vec!["/a/work".into()],
             writable: vec!["/a/temp".into(), "/a/work".into()],
             hidden: vec!["/a".into(), "/a/work/key".into(), "/tmp/x".into()],
             internet: false,

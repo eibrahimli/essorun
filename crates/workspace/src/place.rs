@@ -12,7 +12,7 @@ use std::{
 };
 
 use crate::{
-    Error, Project, Result, Source, Unmerged, Workspace,
+    Error, Project, Result, Source, Unmerged, Workspace, blocking,
     copy::copy,
     delete,
     git::{self, Git, Input, line, problem},
@@ -26,7 +26,7 @@ const BRANCH: &str = "essorun-branch";
 /// written together with the worktree, so it also marks one that is not ready.
 const LOCK: &str = "Essorun uses this workspace";
 
-pub async fn open(folder: &Path, main_branch: Option<&str>) -> Result<Project> {
+pub async fn open(folder: &Path, main_branch: Option<&str>, hidden: &[PathBuf]) -> Result<Project> {
     let folder = folder.canonicalize()?;
     if !folder.is_dir() {
         return Err(Error::NotAGitProject);
@@ -34,7 +34,7 @@ pub async fn open(folder: &Path, main_branch: Option<&str>) -> Result<Project> {
     // Only here Git looks for its folder, because this is the user's own one.
     let ask = async |args: &[&str]| -> Result<Option<PathBuf>> {
         let mut command = git::plain_command()?;
-        let settings = git::environment(Path::new(""));
+        let settings = git::environment(Path::new(""), &[]);
         command.envs(settings).env_remove("GIT_DIR");
         command.args(args).current_dir(&folder);
         let answer = git::run(command, Input::Nothing).await?;
@@ -98,6 +98,7 @@ pub async fn open(folder: &Path, main_branch: Option<&str>) -> Result<Project> {
         folder: top.canonicalize()?,
         git_folder,
         main_branch,
+        hidden: hidden.to_vec(),
     })
 }
 
@@ -125,6 +126,10 @@ pub async fn create(
 ) -> Result<(Workspace, Source)> {
     let what = "make the workspace";
     let cannot = |reason: String| Error::Git { what, reason };
+    must_exist(project)?;
+    if !project.folder.is_dir() {
+        return Err(Error::ProjectGone(project.folder.clone()));
+    }
     let git = Git::new(&project.git_folder);
     // Git also knows short forms such as "@{-1}" and gives back what they mean.
     let checked = git.ask(&["check-ref-format", "--branch", branch]).await?;
@@ -241,9 +246,23 @@ fn real(folder: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Tells a project that is gone from other problems.
+fn must_exist(project: &Project) -> Result<()> {
+    match project.git_folder.join("HEAD").symlink_metadata() {
+        Ok(_) => Ok(()),
+        Err(error) => match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+                Err(Error::ProjectGone(project.folder.clone()))
+            }
+            _ => Err(error.into()),
+        },
+    }
+}
+
 /// The folder that Git has for a workspace. The workspace itself is not asked,
 /// because an agent can write there.
 fn own_folder(project: &Project, folder: &Path) -> Result<Option<PathBuf>> {
+    must_exist(project)?;
     let all = match fs::read_dir(project.git_folder.join("worktrees")) {
         Ok(all) => all,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -271,26 +290,16 @@ fn find(project: &Project, workspace: &Workspace) -> Result<PathBuf> {
 }
 
 fn not_ours(workspace: &Workspace) -> Error {
-    other(format!(
-        "{} is not a workspace of this project",
-        workspace.folder.display()
-    ))
+    Error::NotAWorkspace(workspace.folder.clone())
 }
 
 fn other(text: String) -> Error {
     Error::Io(io::Error::other(text))
 }
 
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|_| crate::stopped())?
-}
-
 pub async fn read(project: &Project, commit: &str, file: &str) -> Result<Option<String>> {
     let what = "read a file of a commit";
+    must_exist(project)?;
     let git = Git::new(&project.git_folder);
     let commit = format!("{commit}^{{commit}}");
     let args = ["rev-parse", "--verify", "--end-of-options", &commit];
@@ -421,12 +430,7 @@ pub async fn commit(
 pub async fn remove(project: &Project, workspace: &Workspace) -> Result<()> {
     let what = "remove the workspace";
     let cannot = |reason: String| Error::Git { what, reason };
-    let folder = match real(&workspace.folder) {
-        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-            workspace.folder.clone()
-        }
-        folder => folder?,
-    };
+    let folder = maybe_gone(workspace)?;
     let there = folder.symlink_metadata().ok();
     let Some(own) = own_folder(project, &folder)? else {
         // It was removed before.
@@ -485,6 +489,49 @@ pub async fn remove(project: &Project, workspace: &Workspace) -> Result<()> {
     // Works only when it is empty. Git does the same.
     let _ = fs::remove_dir(worktrees);
     Ok(())
+}
+
+/// The folder of a workspace. It may be gone, together with the one above it.
+fn maybe_gone(workspace: &Workspace) -> Result<PathBuf> {
+    match real(&workspace.folder) {
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(workspace.folder.clone())
+        }
+        folder => folder,
+    }
+}
+
+pub async fn forget(project: &Project, workspace: &Workspace) -> Result<()> {
+    let folder = maybe_gone(workspace)?;
+    match own_folder(project, &folder) {
+        Ok(None) | Err(Error::ProjectGone(_)) => {}
+        Ok(Some(_)) => {
+            return Err(other(format!(
+                "the project of {} is still there. Remove the workspace instead",
+                folder.display()
+            )));
+        }
+        Err(error) => return Err(error),
+    }
+    let Ok(data) = folder.symlink_metadata() else {
+        return Ok(());
+    };
+    // Nothing proves that the folder is ours. So at least it must not hold
+    // anything that is certainly not.
+    let home = std::env::home_dir();
+    let others = [
+        Some(&project.folder),
+        Some(&project.git_folder),
+        home.as_ref(),
+    ];
+    let holds_others = others.into_iter().flatten().any(|other| {
+        let real = other.canonicalize();
+        other.starts_with(&folder) || real.is_ok_and(|real| real.starts_with(&folder))
+    });
+    if holds_others || !data.is_dir() {
+        return Err(not_ours(workspace));
+    }
+    blocking(move || Ok(delete(&folder)?)).await
 }
 
 /// Another folder in which the branch is checked out.

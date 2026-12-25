@@ -8,6 +8,7 @@
 mod copy;
 pub mod fence;
 mod git;
+mod large;
 mod newest;
 mod place;
 mod stage;
@@ -28,6 +29,12 @@ pub enum Error {
     NoBranch(String),
     #[error("{0} is not a file inside the project")]
     NotInProject(PathBuf),
+    /// Its data can also be on a disk that is not connected now.
+    #[error("the project in {0} is gone. It was deleted or moved")]
+    ProjectGone(PathBuf),
+    /// Nothing was changed.
+    #[error("{0} is not a workspace of this project")]
+    NotAWorkspace(PathBuf),
     #[error("Git could not {what}: {reason}")]
     Git { what: &'static str, reason: String },
     #[error("the sandbox for commands does not work on this machine: {0}")]
@@ -46,15 +53,22 @@ pub struct Project {
     /// The Git folder that all worktrees share. Agents may only read it.
     pub git_folder: PathBuf,
     pub main_branch: String,
+    /// Git runs in the fence when it reads a workspace, and nothing in there may
+    /// read these. For example the folder with the keys of the daemon.
+    pub hidden: Vec<PathBuf>,
 }
 
-/// Where the newest version of the main branch came from.
+/// Where the newest version of the main branch came from. All except the first
+/// are the branch on this machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     Remote,
     /// There is no remote.
-    LocalOnly,
-    /// The remote did not answer. The text says why.
+    LocalNoRemote,
+    /// It has everything that the remote has, and commits that the remote does
+    /// not have yet.
+    LocalAhead,
+    /// The fetch failed. The text says why, in words for the user.
     LocalAfterProblem(String),
 }
 
@@ -78,8 +92,13 @@ pub struct Unmerged {
 
 impl Project {
     /// Looks at a folder. Finds the main branch when `main_branch` is `None`.
-    pub async fn open(folder: &Path, main_branch: Option<&str>) -> Result<Self> {
-        place::open(folder, main_branch).await
+    /// `hidden` becomes [`Self::hidden`].
+    pub async fn open(
+        folder: &Path,
+        main_branch: Option<&str>,
+        hidden: &[PathBuf],
+    ) -> Result<Self> {
+        place::open(folder, main_branch, hidden).await
     }
 
     /// Fetches the main branch and makes a worktree with a new branch from it.
@@ -125,9 +144,22 @@ impl Project {
 
     /// Removes the workspace and its branch for good. Everything that ran in it
     /// must have ended.
+    ///
+    /// When the user moved the project, open it at its new place and call this
+    /// there: it still knows its workspaces. When it is gone for good, see
+    /// [`Self::forget`].
     pub async fn remove(&self, workspace: &Workspace) -> Result<()> {
         let (project, workspace) = (self.clone(), workspace.clone());
         to_the_end(async move { place::remove(&project, &workspace).await }).await
+    }
+
+    /// Deletes only the folder of a workspace whose project is gone
+    /// ([`Error::ProjectGone`]), or whose place was taken by a project that does
+    /// not know it ([`Error::NotAWorkspace`]). Nobody can check any more that the
+    /// folder is ours, so the caller must have made it. Work in it is lost.
+    pub async fn forget(&self, workspace: &Workspace) -> Result<()> {
+        let (project, workspace) = (self.clone(), workspace.clone());
+        to_the_end(async move { place::forget(&project, &workspace).await }).await
     }
 }
 
@@ -137,6 +169,13 @@ async fn to_the_end<T: Send + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
     tokio::spawn(work).await.map_err(|_| stopped())?
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.map_err(|_| stopped())?
 }
 
 fn stopped() -> Error {

@@ -53,8 +53,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("pack.packSizeLimit", "0"),
 ];
 
-/// The environment for every Git command.
-pub fn environment(git_folder: &Path) -> Vec<(OsString, OsString)> {
+/// The environment for every Git command. `more` are settings for this one.
+pub fn environment(git_folder: &Path, more: &[(&str, &OsStr)]) -> Vec<(OsString, OsString)> {
     let mut all: Vec<(OsString, OsString)> = Vec::new();
     let mut set = |name: &str, value: &OsStr| all.push((name.into(), value.into()));
     set("GIT_DIR", git_folder.as_os_str());
@@ -70,10 +70,14 @@ pub fn environment(git_folder: &Path) -> Vec<(OsString, OsString)> {
     ] {
         set(name, OsStr::new(value));
     }
-    set("GIT_CONFIG_COUNT", OsStr::new(&SETTINGS.len().to_string()));
-    for (number, (name, value)) in SETTINGS.iter().enumerate() {
+    let count = SETTINGS.len() + more.len();
+    set("GIT_CONFIG_COUNT", OsStr::new(&count.to_string()));
+    let settings = SETTINGS
+        .iter()
+        .map(|(name, value)| (*name, OsStr::new(value)));
+    for (number, (name, value)) in settings.chain(more.iter().copied()).enumerate() {
         set(&format!("GIT_CONFIG_KEY_{number}"), OsStr::new(name));
-        set(&format!("GIT_CONFIG_VALUE_{number}"), OsStr::new(value));
+        set(&format!("GIT_CONFIG_VALUE_{number}"), value);
     }
     all
 }
@@ -115,7 +119,7 @@ impl Git {
     /// is one in which nothing can be found.
     pub fn command<A: AsRef<OsStr>>(&self, args: &[A]) -> Result<Command> {
         let mut command = plain_command()?;
-        command.envs(environment(&self.folder));
+        command.envs(environment(&self.folder, &[]));
         command.args(args).current_dir("/");
         Ok(command)
     }

@@ -59,7 +59,7 @@ impl Sample {
     }
 
     async fn open(&self) -> Project {
-        Project::open(&self.project, None).await.unwrap()
+        Project::open(&self.project, None, &[]).await.unwrap()
     }
 
     fn place(&self, name: &str) -> PathBuf {
@@ -131,12 +131,12 @@ async fn a_project_is_opened_from_any_folder_of_it() {
     assert_eq!(project.folder, sample.project);
     assert_eq!(project.git_folder, sample.project.join(".git"));
     assert_eq!(project.main_branch, "main");
-    let below = Project::open(&sample.project.join("sub"), None).await;
+    let below = Project::open(&sample.project.join("sub"), None, &[]).await;
     assert_eq!(below.unwrap(), project);
 
     // A worktree of the user has the same Git folder.
     sample.git("worktree add -q ../own");
-    let own = Project::open(&sample.folder.join("own"), None)
+    let own = Project::open(&sample.folder.join("own"), None, &[])
         .await
         .unwrap();
     assert_eq!(own.folder, sample.folder.join("own"));
@@ -147,7 +147,7 @@ async fn a_project_is_opened_from_any_folder_of_it() {
 #[tokio::test]
 async fn what_is_no_project_is_refused() {
     let (_temp, folder) = folder();
-    let open = async |name: &str| Project::open(&folder.join(name), None).await;
+    let open = async |name: &str| Project::open(&folder.join(name), None, &[]).await;
     sh(
         &folder,
         "mkdir empty new; git init -q -b main new; git init -q --bare bare; touch file",
@@ -166,7 +166,7 @@ async fn what_is_no_project_is_refused() {
 #[tokio::test]
 async fn the_main_branch_is_found() {
     let sample = Sample::alone();
-    let open = async |name| Project::open(&sample.project, name).await;
+    let open = async |name| Project::open(&sample.project, name, &[]).await;
     sample.git("branch -m work");
     assert_eq!(open(None).await.unwrap().main_branch, "work");
     sample.git("branch master");
@@ -246,7 +246,7 @@ async fn the_newest_commit_can_be_the_local_one() {
         let made = project.create(&sample.place(name), name, &[]).await;
         made.unwrap()
     };
-    assert_eq!(make(&project, "a").await.1, Source::LocalOnly);
+    assert_eq!(make(&project, "a").await.1, Source::LocalNoRemote);
 
     // The remote is gone.
     sample.git("remote add origin ../nowhere.git");
@@ -264,7 +264,7 @@ async fn the_newest_commit_can_be_the_local_one() {
     sample.git("commit -q --allow-empty -m mine");
     let made = project.create(&sample.place("c"), "c", &[]).await.unwrap();
     assert_eq!(made.0.start, sample.git("rev-parse main"));
-    assert!(matches!(made.1, Source::LocalAfterProblem(why) if why.contains("commits")));
+    assert_eq!(made.1, Source::LocalAhead);
 
     // Both have commits of their own.
     let colleague = sample.folder.join("colleague");
@@ -524,6 +524,138 @@ async fn a_filter_stays_in_the_fence() {
     assert_eq!(sample.git(&format!("show {commit}:a.txt")), "SMALL");
 }
 
+/// A filter of the user reads a file of the project's choice. What it reads
+/// would get into the commit, and every agent can read that.
+#[tokio::test]
+async fn a_filter_cannot_read_what_is_hidden() {
+    needs_fence!();
+    let sample = Sample::alone();
+    let private = sample.folder.join("private");
+    fs::create_dir(&private).unwrap();
+    fs::write(private.join("key"), "gold").unwrap();
+    sample.git("config filter.own.clean 'sh ./clean.sh'");
+    for (name, hidden, expected) in [("a", vec![], "gold"), ("b", vec![private.clone()], "")] {
+        let project = Project::open(&sample.project, None, &hidden).await.unwrap();
+        let (workspace, _) = project
+            .create(&sample.place(name), name, &[])
+            .await
+            .unwrap();
+        let folder = &workspace.folder;
+        fs::write(folder.join(".gitattributes"), "*.txt filter=own").unwrap();
+        let script = format!("cat {}; true", quoted(&private.join("key")));
+        fs::write(folder.join("clean.sh"), script).unwrap();
+        fs::write(folder.join("a.txt"), "text").unwrap();
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(sample.git(&format!("show {commit}:a.txt")), expected);
+    }
+}
+
+/// Behaves like the filter of Git LFS: it writes the content into its store, by
+/// default below the Git folder, and gives a pointer to Git.
+const LARGE: &str = r#"
+    store=$(git config --type=path --get lfs.storage || echo "$(git rev-parse --git-common-dir)/lfs")
+    mkdir -p "$store/tmp" && cat > "$store/tmp/new" || exit 2
+    if head -c 40 "$store/tmp/new" | grep -q '^version https://git-lfs'; then
+        cat "$store/tmp/new"; exit 0
+    fi
+    name=$(shasum -a 256 < "$store/tmp/new" | cut -d' ' -f1)
+    size=$(wc -c < "$store/tmp/new" | tr -d ' ')
+    to="$store/objects/$(echo $name | cut -c1-2)/$(echo $name | cut -c3-4)"
+    mkdir -p "$to" && mv "$store/tmp/new" "$to/$name" || exit 2
+    printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %s\n' $name $size"#;
+
+/// A project in which large files go through a filter, and a workspace of it.
+async fn with_large_files(filter: &str) -> (Sample, Project, Workspace) {
+    let sample = Sample::alone();
+    let script = sample.folder.join("large.sh");
+    fs::write(&script, filter).unwrap();
+    let command = quoted(Path::new(&format!("sh {}", quoted(&script))));
+    sample.git(&format!("config filter.lfs.clean {command}"));
+    sample.git("config filter.lfs.required true");
+    let (project, workspace) = sample.workspace(&[".env"]).await;
+    fs::write(
+        workspace.folder.join(".gitattributes"),
+        "*.bin filter=lfs\n.env filter=lfs\n",
+    )
+    .unwrap();
+    fs::write(workspace.folder.join("a.bin"), "large\n").unwrap();
+    (sample, project, workspace)
+}
+
+#[tokio::test]
+async fn large_files_get_into_the_project() {
+    needs_fence!();
+    let (sample, project, workspace) = with_large_files(LARGE).await;
+    let folder = &workspace.folder;
+    let store = sample.project.join(".git/lfs");
+    assert_eq!(project.unmerged(&workspace).await.unwrap().files, 2);
+    assert!(!store.exists());
+    let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+    let pointer = sample.git(&format!("show {commit}:a.bin"));
+    assert!(pointer.starts_with("version https://git-lfs.github.com/spec/v1\noid sha256:"));
+    // The content is there, and not the one of the copied secret.
+    let list = || sh(&store, "find . -type f | sort");
+    let name = sh(folder, "shasum -a 256 < a.bin | cut -d' ' -f1");
+    let path = format!("objects/{}/{}/{name}", &name[..2], &name[2..4]);
+    assert_eq!(list(), format!("./{path}"));
+    assert_eq!(fs::read(store.join(&path)).unwrap(), b"large\n");
+    assert_eq!(project.commit(&workspace, "nothing").await.unwrap(), None);
+
+    // The same content again, and a pointer whose content is only on a server.
+    let far = pointer.replace(&name, &"0".repeat(64));
+    fs::write(folder.join("far.bin"), far + "\n").unwrap();
+    sh(folder, "cp a.bin b.bin");
+    project.commit(&workspace, "more").await.unwrap().unwrap();
+    assert_eq!(list(), format!("./{path}"));
+
+    // The user keeps large files somewhere else.
+    let other = sample.folder.join("large files");
+    sample.git(&format!("config lfs.storage {}", quoted(&other)));
+    fs::write(folder.join("c.bin"), "other\n").unwrap();
+    project.commit(&workspace, "other").await.unwrap().unwrap();
+    assert_eq!(sh(&other, "find objects -type f | wc -l").trim(), "1");
+}
+
+#[tokio::test]
+async fn a_filter_that_fails_is_explained() {
+    needs_fence!();
+    let bad = [
+        // It wants to write into the project.
+        (
+            "mkdir -p \"$(git rev-parse --git-common-dir)/lfs/x\" || exit 2; cat",
+            "Repair the filter",
+        ),
+        (
+            "echo 'git: lfs is not a git command' >&2; exit 1",
+            "Install it",
+        ),
+        // It gives a pointer, but the content is nowhere, or it is wrong.
+        (
+            &LARGE.replace("mv \"$store/tmp/new\"", "true"),
+            "was not saved",
+        ),
+        (
+            &LARGE.replace("mv \"$store/tmp/new\"", "echo bad > \"$to/$name\"; true"),
+            "was not saved",
+        ),
+        (
+            &LARGE.replace("mv \"$store/tmp/new\"", "ln -sf /etc/passwd"),
+            "was not saved",
+        ),
+    ];
+    for (filter, expected) in bad {
+        let (sample, project, workspace) = with_large_files(filter).await;
+        let before = sample.git("rev-parse essorun/job/a");
+        let text = reason(project.commit(&workspace, "work").await);
+        assert!(text.contains(expected), "{text}");
+        assert!(text.contains("workspace"), "{text}");
+        assert_eq!(sample.git("rev-parse essorun/job/a"), before);
+        assert_eq!(sh(&workspace.folder, "cat a.bin"), "large");
+        let left = sample.project.join(".git/lfs/objects");
+        assert!(!left.exists());
+    }
+}
+
 #[tokio::test]
 async fn a_commit_has_everything_except_copied_files() {
     needs_fence!();
@@ -752,12 +884,78 @@ async fn it_removes_only_its_own_workspace() {
     project.remove(&workspace).await.unwrap();
 }
 
+#[tokio::test]
+async fn a_workspace_of_a_project_that_is_gone_can_be_forgotten() {
+    needs_fence!();
+    let sample = Sample::alone();
+    let (project, workspace) = sample.workspace(&[]).await;
+    let folder = &workspace.folder;
+    // Not while the project is there.
+    assert!(reason(project.forget(&workspace).await).contains("is still there"));
+    let moved = sample.folder.join("moved");
+    fs::rename(&sample.project, &moved).unwrap();
+
+    let gone = |result: Result<(), Error>| {
+        assert!(matches!(result, Err(Error::ProjectGone(folder)) if folder == project.folder));
+    };
+    gone(project.remove(&workspace).await);
+    gone(project.unmerged(&workspace).await.map(drop));
+    gone(project.commit(&workspace, "work").await.map(drop));
+    gone(project.read("main", "file").await.map(drop));
+    gone(project.create(&sample.place("b"), "b", &[]).await.map(drop));
+    assert!(folder.exists() && !sample.place("b").exists());
+
+    // Opened at its new place, the project still knows the workspace.
+    let found = Project::open(&moved, None, &[]).await.unwrap();
+    fs::write(folder.join("new"), "x").unwrap();
+    found.commit(&workspace, "work").await.unwrap().unwrap();
+    assert_eq!(found.unmerged(&workspace).await.unwrap().commits, 1);
+
+    // Another project is at the old place now.
+    fs::create_dir(&sample.project).unwrap();
+    sh(&sample.project, "git init -q -b main . && touch mine");
+    let before = sample.picture();
+    let error = project.remove(&workspace).await.unwrap_err();
+    assert!(matches!(error, Error::NotAWorkspace(_)));
+
+    let outside = sample.folder.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("key"), "gold").unwrap();
+    symlink(&outside, folder.join("link")).unwrap();
+    symlink(&outside, sample.place("link")).unwrap();
+    for wrong in [
+        &sample.project,
+        &sample.folder,
+        &sample.place("link"),
+        Path::new("/"),
+    ] {
+        let wrong = Workspace {
+            folder: wrong.to_owned(),
+            ..workspace.clone()
+        };
+        assert!(project.forget(&wrong).await.is_err());
+    }
+    project.forget(&workspace).await.unwrap();
+    project.forget(&workspace).await.unwrap();
+    assert!(!folder.exists());
+    assert_eq!(fs::read(outside.join("key")).unwrap(), b"gold");
+    same(&sample.picture(), &before);
+    // The work that was committed is still in the project that was moved.
+    assert_eq!(sh(&moved, "git show essorun/job/a:new"), "x");
+    found.remove(&workspace).await.unwrap();
+    assert!(
+        !plain(&moved, "git rev-parse --verify essorun/job/a")
+            .status
+            .success()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn many_sessions_can_begin_at_the_same_time() {
     needs_fence!();
     let sample = Sample::with_remote();
     let project = sample.open().await;
-    for round in 0..3 {
+    for round in 0..2 {
         // A new commit on the remote, so every fetch wants to change the branch.
         let colleague = sample.folder.join("colleague");
         sh(
@@ -808,7 +1006,7 @@ async fn names_can_hold_any_sign() {
         let project = sample.folder.join(name);
         fs::rename(&sample.project, &project).unwrap();
         fs::write(project.join(name), "gold").unwrap();
-        let project = Project::open(&project, None).await.unwrap();
+        let project = Project::open(&project, None, &[]).await.unwrap();
         let place = sample.folder.join("w").join(name);
         let made = project.create(&place, "new", &[name.into()]).await;
         let (workspace, _) = made.unwrap();

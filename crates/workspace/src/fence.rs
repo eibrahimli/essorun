@@ -30,7 +30,7 @@ use tokio::{
     time::{Instant, sleep, timeout, timeout_at},
 };
 
-use crate::{Error, Result, program};
+use crate::{Error, Result, blocking, program};
 use output::Tail;
 
 /// What a command may do.
@@ -40,14 +40,23 @@ pub struct Fence {
     pub workspace: PathBuf,
     /// For temporary files. The command may write here.
     pub temp: PathBuf,
-    /// A package cache that belongs to Essorun. Only for setup commands.
-    pub cache: Option<PathBuf>,
+    pub cache: Option<Cache>,
     /// The command may not read these.
     pub hidden: Vec<PathBuf>,
     /// Only for setup commands.
     pub internet: bool,
     /// After this time, everything that the command started is stopped.
     pub longest: Duration,
+}
+
+/// A package cache that belongs to Essorun. The folder must exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cache {
+    /// For setup commands, which fill it.
+    Write(PathBuf),
+    /// For check commands. They run code of the agent, which must not change
+    /// what later sessions use.
+    Read(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,17 +152,25 @@ const CACHES: &[(&str, &str)] = &[
     ("BUN_INSTALL_CACHE_DIR", "bun"),
     ("PIP_CACHE_DIR", "pip"),
     ("UV_CACHE_DIR", "uv"),
+    ("UV_PYTHON_INSTALL_DIR", "uv-python"),
     ("CARGO_HOME", "cargo"),
     ("GOMODCACHE", "go-mod"),
     ("GOCACHE", "go-build"),
 ];
 
-/// Without a cache, these programs refuse to work when they cannot write
-/// theirs. They hold nothing that is missed later.
-const NEEDED: &[(&str, &str)] = &[
+/// These programs refuse to work when they cannot write their cache. So they
+/// get an empty one when there is no other. Nothing that matters is missing then.
+const WITHOUT_CACHE: &[(&str, &str)] = &[
     ("XDG_CACHE_HOME", "cache/xdg"),
     ("npm_config_cache", "cache/npm"),
     ("GOCACHE", "cache/go-build"),
+];
+
+/// The same, when the cache can only be read.
+const NOT_READ_ONLY: &[(&str, &str)] = &[
+    ("GOCACHE", "cache/go-build"),
+    ("UV_CACHE_DIR", "cache/uv"),
+    ("npm_config_logs_dir", "cache/npm-logs"),
 ];
 
 /// A program that runs inside the fence.
@@ -174,7 +191,10 @@ pub(super) struct Plan {
     workspace: PathBuf,
     /// The `.git` file of the workspace, when it is still a file.
     git_file: Option<PathBuf>,
-    /// The workspace is not in this list when it may only be read.
+    /// The command needs these, also when they are in a hidden folder.
+    readable: Vec<PathBuf>,
+    /// A folder can be in both lists. Then it can be written. The first one is
+    /// for temporary files.
     writable: Vec<PathBuf>,
     hidden: Vec<PathBuf>,
     internet: bool,
@@ -182,8 +202,18 @@ pub(super) struct Plan {
 
 impl Plan {
     fn is_open(&self, path: &Path) -> bool {
-        let open = |folder: &PathBuf| path.starts_with(folder);
-        open(&self.workspace) || self.writable.iter().any(open)
+        let mut open = self.readable.iter().chain(&self.writable);
+        open.any(|folder| path.starts_with(folder))
+    }
+
+    /// Only a command that may write in the workspace is alone in it.
+    async fn mark(&self, alone: bool) -> Result<family::Mark> {
+        let temp = self.writable[0].clone();
+        let mut folders = vec![temp.clone()];
+        if alone {
+            folders.push(self.workspace.clone());
+        }
+        blocking(move || Ok(family::Mark::new(&temp, folders)?)).await
     }
 
     /// Hidden places outside of the open folders, and those inside of them. The
@@ -228,18 +258,22 @@ impl Fence {
 
     /// The inner error says why the fence does not work.
     async fn attempt(&self, inside: &Inside, end: Instant) -> Result<Result<Outcome, String>> {
-        let plan = self.plan(inside.may_write)?;
+        let may_write = inside.may_write;
+        let plan = self.plan(may_write)?;
         let first_step: Vec<OsString> = ["/bin/sh", "-c", FIRST_STEP, "sh"]
             .into_iter()
             .map(OsString::from)
             .chain([inside.program.clone().into_os_string()])
             .chain(inside.args.iter().cloned())
             .collect();
-        let mark = family::mark()?;
-        let mut command = if cfg!(target_os = "macos") {
-            mac::command(&plan, &first_step)
-        } else {
-            linux::command(&plan, &first_step)?
+        // Linux ends all programs of the fence by itself.
+        let mark = match cfg!(target_os = "macos") {
+            true => Some(plan.mark(may_write).await?),
+            false => None,
+        };
+        let mut command = match &mark {
+            Some(mark) => mac::command(&plan, mark, &first_step),
+            None => linux::command(&plan, &first_step)?,
         };
 
         let (report, reporter) = std::io::pipe()?;
@@ -257,12 +291,12 @@ impl Fence {
             .stderr(writer)
             .process_group(0)
             .kill_on_drop(true);
-        if cfg!(target_os = "macos") {
-            command.env(family::MARK, &mark);
+        if let Some(mark) = &mark {
+            command.env(family::MARK, &mark.word);
         }
         // The end of a pipe is seen only when nobody holds the other side.
         let first = First::start(command, report.try_clone()?).await?;
-        let mut group = Everything::new(first, mark);
+        let mut group = Everything::new(first, mark)?;
         let mut report = pipe::Receiver::from_owned_fd(OwnedFd::from(report))?;
         let mut all = pipe::Receiver::from_owned_fd(OwnedFd::from(all))?;
 
@@ -304,8 +338,20 @@ impl Fence {
         if may_write {
             writable.push(workspace.clone());
         }
-        if let Some(cache) = &self.cache {
-            writable.push(real(cache)?);
+        let mut readable = vec![workspace.clone()];
+        match &self.cache {
+            Some(Cache::Write(cache)) => writable.push(real(cache)?),
+            Some(Cache::Read(cache)) => {
+                let cache = real(cache)?;
+                if writable.iter().any(|folder| cache.starts_with(folder)) {
+                    return Err(Error::NoFence(format!(
+                        "{} should be read-only, but it is in a folder that is open",
+                        cache.display()
+                    )));
+                }
+                readable.push(cache);
+            }
+            None => {}
         }
         let logins = std::env::home_dir().into_iter().flat_map(|home| {
             let inside_home = move |name: &&str| home.join(name);
@@ -322,7 +368,7 @@ impl Fence {
         }
         hidden.sort();
         hidden.dedup();
-        let both = |path: &&PathBuf| writable.contains(path) || **path == workspace;
+        let both = |path: &&PathBuf| writable.contains(path) || readable.contains(path);
         if let Some(path) = hidden.iter().find(both) {
             return Err(Error::NoFence(format!(
                 "{} should be hidden and open at the same time",
@@ -336,6 +382,7 @@ impl Fence {
         Ok(Plan {
             workspace,
             git_file: is_file.then_some(git_file),
+            readable,
             writable,
             hidden,
             internet: self.internet,
@@ -350,14 +397,19 @@ impl Fence {
         let mut set = |name: &str, value: &OsStr| all.push((name.into(), value.into()));
         set("TMPDIR", self.temp.as_os_str());
         set("CI", OsStr::new("1"));
-        let (folder, names) = match &self.cache {
-            Some(cache) => (cache, CACHES),
-            None => (&self.temp, NEEDED),
+        // The last one counts when a name comes twice.
+        let (cache, in_temp) = match &self.cache {
+            Some(Cache::Write(cache)) => (Some(cache), &[][..]),
+            Some(Cache::Read(cache)) => (Some(cache), NOT_READ_ONLY),
+            None => (None, WITHOUT_CACHE),
         };
-        for (name, inside) in names {
-            set(name, folder.join(inside).as_os_str());
+        for (name, inside) in cache.iter().flat_map(|_| CACHES) {
+            set(name, cache.unwrap_or(&self.temp).join(inside).as_os_str());
         }
-        if self.cache.is_some() {
+        for (name, inside) in in_temp {
+            set(name, self.temp.join(inside).as_os_str());
+        }
+        if cache.is_some() {
             // A linked file would be the same file in the workspace and in the
             // cache. Then a later command could change the cache.
             set("npm_config_package_import_method", OsStr::new("copy"));
@@ -495,36 +547,27 @@ impl Drop for First {
 struct Everything {
     first: First,
     /// Only on the Mac. Linux ends all programs of the fence by itself.
-    family: Option<family::Family>,
+    family: Option<family::Watched>,
 }
 
 impl Everything {
-    fn new(first: First, mark: String) -> Self {
-        let family = first
-            .pid()
-            .filter(|_| cfg!(target_os = "macos"))
-            .map(|pid| family::Family::new(pid, mark));
-        Self { first, family }
+    fn new(first: First, mark: Option<family::Mark>) -> Result<Self> {
+        let family = match mark.zip(first.pid()) {
+            Some((mark, pid)) => Some(family::watch(pid, mark)?),
+            None => None,
+        };
+        Ok(Self { first, family })
     }
 
     /// Waits for the command. What it left in the background may still run.
     async fn wait(&mut self) -> std::io::Result<ExitStatus> {
-        loop {
-            let Some(family) = &mut self.family else {
-                return self.first.wait().await;
-            };
-            family.look().await;
-            let pause = Duration::from_millis(250);
-            if let Ok(status) = timeout(pause, self.first.wait()).await {
-                return status;
-            }
-        }
+        self.first.wait().await
     }
 
     /// Returns when nothing runs any more. Reads the rest of the report, which
     /// also says which program is the first one inside of bubblewrap.
     async fn stop(&mut self, report: &mut pipe::Receiver, reported: &mut Vec<u8>) {
-        if let Some(family) = &mut self.family {
+        if let Some(family) = self.family.take() {
             family.stop().await;
         }
         let _ = self.first.kill().await;

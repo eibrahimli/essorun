@@ -40,7 +40,7 @@ async fn newest_within(project: &Project, patience: Duration) -> Result<(String,
     let missing = || Error::NoBranch(main.clone());
     let local = git.commit_of(&format!("refs/heads/{main}")).await?;
     let Some(remote) = remote_of(&git, main).await? else {
-        return Ok((local.ok_or_else(missing)?, Source::LocalOnly));
+        return Ok((local.ok_or_else(missing)?, Source::LocalNoRemote));
     };
     let fetched = fetch(project, &git, &remote, patience).await?;
     let theirs = git.commit_of(&remote.tracking()).await?;
@@ -52,9 +52,7 @@ async fn newest_within(project: &Project, patience: Duration) -> Result<(String,
     if let Some(local) = local.filter(|local| *local != theirs) {
         let ahead = ["merge-base", "--is-ancestor", &theirs, &local];
         if git.ask(&ahead).await?.is_some() {
-            let why =
-                format!("your branch \"{main}\" has commits that the remote does not have yet");
-            return Ok((local, Source::LocalAfterProblem(why)));
+            return Ok((local, Source::LocalAhead));
         }
     }
     Ok((theirs, Source::Remote))
@@ -239,6 +237,7 @@ mod tests {
             git_folder: folder.join(".git"),
             folder,
             main_branch: "main".into(),
+            hidden: Vec::new(),
         };
         let patience = Duration::from_secs(1);
         let started = std::time::Instant::now();

@@ -1,28 +1,48 @@
 //! Finds and stops everything that a command started, on the Mac. There is no
-//! closed list of programs there as in bubblewrap, so there are three ways to
-//! find them: who started whom, the process group, and a mark in the
-//! environment. A program that hides from all three can be missed. It stays in
-//! the fence: it can still write only in the open folders.
+//! closed list of programs there as in bubblewrap. A program can leave its group
+//! and lose its parent within a moment, so there are several ways to find it:
+//!
+//! 1. Who started whom, and the process group. We look several times a second
+//!    and remember what we saw.
+//! 2. A mark in the environment. The Mac does not show it for its own programs.
+//! 3. An open file that nobody else knows. Each program passes it on to the
+//!    programs that it starts, except when it closes it.
+//! 4. A program without a parent that is new since the start, and works in a
+//!    folder of the command. Only for commands of the user, because at another
+//!    time it could belong to an agent.
+//!
+//! A program that hides from all of them is missed. It stays in the fence: it
+//! can still write only in the open folders.
 //!
 //! `crates/agent/src/process.rs` does the same for agents. This part also runs
 //! on Linux, but only in tests.
 
-use std::{collections::BTreeMap, io::Read, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
 };
-use tokio::time::sleep;
+use tokio::sync::oneshot;
 
+/// The name of the mark in the environment.
 pub const MARK: &str = "ESSORUN_FENCE";
+/// The number of the open file. Shells know only numbers with one digit.
+const NUMBER: &str = "9";
+/// Opens the file whose name comes first, and becomes the command after it.
+pub const OPEN_FILE: &str = r#"exec 9<"$1" && shift && exec "$@""#;
 
-/// A word that no other start has.
-pub fn mark() -> std::io::Result<String> {
-    let mut bytes = [0; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
-}
+/// How often we look while the command runs.
+const PAUSE: Duration = Duration::from_millis(100);
+const LONGEST_STOP: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Process {
@@ -33,62 +53,141 @@ struct Process {
     started: String,
 }
 
+/// By number, with the start time.
+type Programs = BTreeMap<i32, String>;
+
+/// What tells the programs of one command apart from all others.
 #[derive(Debug)]
-pub struct Family {
+pub struct Mark {
+    /// A word that no other start has.
+    pub word: String,
+    /// The file that stays open. Its name holds the word.
+    pub file: PathBuf,
+    /// Only programs in these folders count for the last way.
+    folders: Vec<PathBuf>,
+    /// What ran before.
+    before: Programs,
+    /// The number of the user, who owns the file.
+    user: u32,
+}
+
+impl Mark {
+    /// `folder` is one that the command may read.
+    pub fn new(folder: &Path, folders: Vec<PathBuf>) -> io::Result<Self> {
+        let mut bytes = [0; 16];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let word: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let file = folder.join(format!(".essorun-{word}"));
+        let mut new = OpenOptions::new();
+        let new = new.write(true).create_new(true).open(&file)?;
+        let all = list().into_iter();
+        Ok(Self {
+            word,
+            file,
+            folders,
+            user: new.metadata()?.uid(),
+            before: all.map(|one| (one.pid, one.started)).collect(),
+        })
+    }
+
+    /// Whether the open files of a program show that it is ours.
+    fn is_on(&self, process: &Process, open: &OpenFiles) -> bool {
+        let Some(open) = open.get(&process.pid) else {
+            return false;
+        };
+        let alone = process.parent == 1;
+        let new = self.before.get(&process.pid) != Some(&process.started);
+        let works_here = |folder: &PathBuf| Path::new(&open.folder).starts_with(folder);
+        open.marked.ends_with(&self.word) || (alone && new && self.folders.iter().any(works_here))
+    }
+}
+
+impl Drop for Mark {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.file);
+    }
+}
+
+/// A family with a thread of its own. Looking takes time, and it must go on when
+/// nobody waits any more. When this is dropped, everything is stopped.
+#[derive(Debug)]
+pub struct Watched {
+    keep: mpsc::Sender<()>,
+    done: oneshot::Receiver<()>,
+}
+
+impl Watched {
+    /// Returns when everything has ended that we can find.
+    pub async fn stop(self) {
+        drop(self.keep);
+        let _ = self.done.await;
+    }
+}
+
+pub fn watch(first: i32, mark: Mark) -> io::Result<Watched> {
+    let (keep, wait) = mpsc::channel::<()>();
+    let (tell, done) = oneshot::channel();
+    let work = move || {
+        let mut family = Family::new(first, mark);
+        while let Err(mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(PAUSE) {
+            family.look();
+        }
+        family.stop();
+        let _ = tell.send(());
+    };
+    std::thread::Builder::new().spawn(work)?;
+    Ok(Watched { keep, done })
+}
+
+#[derive(Debug)]
+struct Family {
     /// The first program. It leads the process group.
     first: i32,
-    first_started: Option<String>,
-    seen: BTreeMap<i32, String>,
-    mark: String,
-    stopped: bool,
+    seen: Programs,
+    mark: Mark,
 }
 
 impl Family {
-    pub fn new(first: i32, mark: String) -> Self {
+    fn new(first: i32, mark: Mark) -> Self {
         Self {
             first,
-            first_started: None,
-            seen: BTreeMap::new(),
-            mark: format!("{MARK}={mark}"),
-            stopped: false,
+            seen: Programs::new(),
+            mark,
         }
     }
 
     /// Remembers what runs now.
-    pub async fn look(&mut self) {
-        let all = tokio::task::spawn_blocking(list).await;
-        self.remember(&all.unwrap_or_default());
+    fn look(&mut self) {
+        self.remember(&list());
     }
 
-    /// Returns when everything has ended, or after about five seconds.
-    pub async fn stop(&mut self) {
-        for _ in 0..50 {
-            if self.kill_all() == 0 {
-                self.stopped = true;
-                return;
-            }
-            sleep(Duration::from_millis(100)).await;
+    /// Returns when everything has ended that we can find, or after some
+    /// seconds.
+    fn stop(&mut self) {
+        let end = Instant::now() + LONGEST_STOP;
+        // Most programs are known, and `lsof` can take a second.
+        self.kill_known(&list());
+        while self.kill_all() > 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
     fn remember(&mut self, all: &[Process]) {
-        let first = all.iter().find(|process| process.pid == self.first);
-        if self.first_started.is_none() {
-            self.first_started = first.map(|process| process.started.clone());
+        let now: BTreeMap<i32, &str> = all.iter().map(|one| (one.pid, &*one.started)).collect();
+        if let Some(started) = now.get(&self.first) {
+            let first = self.seen.entry(self.first);
+            first.or_insert_with(|| (*started).to_owned());
         }
-        // The number of the group is free again when the group is empty. Then
-        // another program could have it.
-        let ours = first.is_none_or(|now| Some(&now.started) == self.first_started.as_ref());
         loop {
             let before = self.seen.len();
             for process in all {
-                let known = |pid| {
-                    let now = all.iter().find(|process| process.pid == pid);
-                    now.is_some_and(|now| self.seen.get(&pid) == Some(&now.started))
+                // Another program can get a number only when its group is empty.
+                // So a group whose leader has ended is still the same one.
+                let ours = |pid| match now.get(&pid) {
+                    Some(started) => self.seen.get(&pid).is_some_and(|seen| seen == started),
+                    None => pid == self.first || self.seen.contains_key(&pid),
                 };
-                if (ours && (process.pid == self.first || process.group == self.first))
-                    || known(process.parent)
-                {
+                if ours(process.group) || ours(process.parent) {
                     self.seen.insert(process.pid, process.started.clone());
                 }
             }
@@ -98,17 +197,25 @@ impl Family {
         }
     }
 
-    /// The number of programs that were still running.
+    /// Looks in every way. Returns how many programs were still running.
     fn kill_all(&mut self) -> usize {
-        let marked = with_mark(&self.mark);
+        let marked = with_mark(&format!("{MARK}={}", self.mark.word));
+        let open = open_files(self.mark.user);
         let all = list();
-        for process in all.iter().filter(|process| marked.contains(&process.pid)) {
-            self.seen.insert(process.pid, process.started.clone());
-        }
-        self.remember(&all);
-        let mut alive = 0;
         for process in &all {
-            if self.seen.get(&process.pid) == Some(&process.started) {
+            if marked.contains(&process.pid) || self.mark.is_on(process, &open) {
+                self.seen.insert(process.pid, process.started.clone());
+            }
+        }
+        self.kill_known(&all)
+    }
+
+    fn kill_known(&mut self, all: &[Process]) -> usize {
+        self.remember(all);
+        let mut alive = 0;
+        for process in all {
+            let myself = process.pid.unsigned_abs() == std::process::id();
+            if !myself && self.seen.get(&process.pid) == Some(&process.started) {
                 let _ = kill(Pid::from_raw(process.pid), Signal::SIGKILL);
                 alive += 1;
             }
@@ -117,20 +224,53 @@ impl Family {
     }
 }
 
-impl Drop for Family {
-    /// Nobody waits any more, so there is only a short time.
-    fn drop(&mut self) {
-        for _ in 0..5 {
-            if self.stopped || self.kill_all() == 0 {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
+/// What a program has open.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Open {
+    /// The folder in which it works.
+    folder: String,
+    /// The file with our number.
+    marked: String,
 }
 
-fn ps(args: &[&str]) -> String {
-    let output = std::process::Command::new("/bin/ps")
+type OpenFiles = BTreeMap<i32, Open>;
+
+/// Asks `lsof`, which belongs to the Mac.
+fn open_files(user: u32) -> OpenFiles {
+    let lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"];
+    let Some(lsof) = lsof.into_iter().find(|file| Path::new(file).exists()) else {
+        return OpenFiles::new();
+    };
+    let user = user.to_string();
+    let files = format!("cwd,{NUMBER}");
+    // Without warnings, without looking up names, and everything has to fit.
+    let args = [
+        "-w", "-n", "-P", "-a", "-u", &user, "-d", &files, "-F", "pfn",
+    ];
+    parse_open_files(&output(lsof, &args))
+}
+
+/// One field on each line, and its first letter says which one it is.
+fn parse_open_files(text: &str) -> OpenFiles {
+    let mut all = OpenFiles::new();
+    let (mut pid, mut file) = (0, "");
+    for line in text.lines() {
+        let Some((kind, value)) = line.split_at_checked(1) else {
+            continue;
+        };
+        match (kind, file) {
+            ("p", _) => pid = value.parse().unwrap_or_default(),
+            ("f", _) => file = value,
+            ("n", "cwd") => all.entry(pid).or_default().folder = value.into(),
+            ("n", NUMBER) => all.entry(pid).or_default().marked = value.into(),
+            _ => {}
+        }
+    }
+    all
+}
+
+fn output(program: &str, args: &[&str]) -> String {
+    let output = std::process::Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
         .output();
@@ -142,7 +282,7 @@ fn ps(args: &[&str]) -> String {
 
 /// Everything that runs on this machine, without programs that have ended.
 fn list() -> Vec<Process> {
-    ps(&["-axo", "pid=,ppid=,pgid=,stat=,lstart="])
+    output("/bin/ps", &["-axo", "pid=,ppid=,pgid=,stat=,lstart="])
         .lines()
         .filter_map(parse)
         .collect()
@@ -171,7 +311,7 @@ fn with_mark(mark: &str) -> Vec<i32> {
     } else {
         "xeww"
     };
-    ps(&[options, "-o", "pid=,command="])
+    output("/bin/ps", &[options, "-o", "pid=,command="])
         .lines()
         .filter(|line| line.split(' ').any(|word| word == mark))
         .filter_map(|line| line.split_whitespace().next()?.parse().ok())
@@ -180,6 +320,8 @@ fn with_mark(mark: &str) -> Vec<i32> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::CommandExt;
+
     use super::*;
 
     #[test]
@@ -191,40 +333,113 @@ mod tests {
         assert_eq!(parse("12 1 12 Z+ Thu Dec 24 10:00:00 2026"), None);
     }
 
-    /// One program stays in the group, one leaves it while its parent lives, and
-    /// one leaves it and loses its parent.
-    #[tokio::test]
-    async fn everything_is_found_and_stopped() {
+    #[test]
+    fn the_answer_of_lsof_is_read() {
+        let text = "p12\nfcwd\nn/a b/c\nf9\nn/temp/.essorun-word\np13\nfcwd\nn/\n";
+        let all = parse_open_files(text);
+        let open = |folder: &str, marked: &str| Open {
+            folder: folder.into(),
+            marked: marked.into(),
+        };
+        assert_eq!(all[&12], open("/a b/c", "/temp/.essorun-word"));
+        assert_eq!(all[&13], open("/", ""));
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn a_number_that_was_used_again_is_not_ours() {
+        let process = |pid, parent, group, started: &str| Process {
+            pid,
+            parent,
+            group,
+            started: started.into(),
+        };
         let temp = tempfile::tempdir().unwrap();
-        let file = temp.path().join("pids");
-        let script = r#"
-            alone='use POSIX; setsid(); open F, ">>", $ENV{OUT}; print F "$$\n"; close F; sleep 300'
-            sleep 300 & echo $! >> "$OUT"
-            perl -e "$alone" &
-            (perl -e "$alone" &)
-            wait"#;
-        let mark = mark().unwrap();
-        let mut child = tokio::process::Command::new("/bin/sh")
-            .args(["-c", script])
-            .env("OUT", &file)
-            .env(MARK, &mark)
+        let mark = Mark::new(temp.path(), Vec::new()).unwrap();
+        let mut family = Family::new(1000, mark);
+        // The second one leads a group of its own.
+        let first = [process(1000, 1, 1000, "a"), process(1001, 1000, 1001, "a")];
+        family.remember(&first);
+        // Both have ended. One child of the second one is left, and another
+        // program has the number of the first one.
+        let later = [
+            process(1002, 1, 1001, "b"),
+            process(1000, 1, 1000, "c"),
+            process(1003, 1000, 1000, "c"),
+        ];
+        family.remember(&later);
+        let seen: Vec<i32> = family.seen.keys().copied().collect();
+        assert_eq!(seen, [1000, 1001, 1002]);
+        assert_eq!(family.seen[&1000], "a");
+    }
+
+    /// Starts a script as on the Mac, without a fence, and stops its family.
+    /// Nobody looks before that. Returns how many programs are left of those
+    /// that wrote their number into `$OUT`.
+    fn left_after_stop(script: &str, expected: usize) -> usize {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        let out = folder.join("pids");
+        let work = folder.join("work");
+        fs::create_dir(&work).unwrap();
+        let mark = Mark::new(&folder, vec![work.clone()]).unwrap();
+        // It hides the environment, as the Mac does for its own programs.
+        let script = format!(
+            "alone='use POSIX; fork and exit; setsid(); open F, \">>\", $ARGV[0];
+                syswrite F, \"$$\\n\"; close F; exec \"sleep\", \"300\"'
+             {script}"
+        );
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", OPEN_FILE, "sh"])
+            .arg(&mark.file)
+            .args(["env", "-i", "/bin/sh", "-c", &script, "sh"])
+            .arg(&out)
+            .current_dir(&work)
             .process_group(0)
             .spawn()
             .unwrap();
-        let mut family = Family::new(child.id().unwrap() as i32, mark);
         let pids = loop {
-            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            let text = fs::read_to_string(&out).unwrap_or_default();
             let pids: Vec<i32> = text.lines().filter_map(|pid| pid.parse().ok()).collect();
-            if pids.len() == 3 {
+            if pids.len() == expected {
                 break pids;
             }
-            sleep(Duration::from_millis(20)).await;
+            std::thread::sleep(Duration::from_millis(20));
         };
-        let alive = || list().iter().filter(|one| pids.contains(&one.pid)).count();
-        assert_eq!(alive(), 3);
-        family.look().await;
-        family.stop().await;
-        child.wait().await.unwrap();
-        assert_eq!(alive(), 0);
+        let alive = || {
+            let all = list().into_iter();
+            all.filter(|one| pids.contains(&one.pid)).count()
+        };
+        assert_eq!(alive(), expected);
+        let mut family = Family::new(child.id() as i32, mark);
+        let reaper = std::thread::spawn(move || child.wait());
+        family.stop();
+        reaper.join().unwrap().unwrap();
+        let left = alive();
+        for pid in pids {
+            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+        left
+    }
+
+    #[test]
+    fn programs_without_group_parent_and_mark_are_found() {
+        // In the group. Alone, with the open file, in another folder. Alone, in
+        // the folder of the command, without the open file.
+        let script = r#"
+            sleep 300 & echo $! >> "$1"
+            (cd / && perl -e "$alone" "$1")
+            perl -e "$alone" "$1" 9<&-
+            wait"#;
+        assert_eq!(left_after_stop(script, 3), 0);
+    }
+
+    /// This is what the Mac does not cover: a program that leaves its group and
+    /// its parent before we look, closes all files, works in another folder, and
+    /// whose environment is not shown.
+    #[test]
+    fn a_program_that_hides_in_every_way_is_missed() {
+        let script = r#"(cd / && perl -e "$alone" "$1" 9<&-); sleep 300"#;
+        assert_eq!(left_after_stop(script, 1), 1);
     }
 }

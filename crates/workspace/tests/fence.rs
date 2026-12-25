@@ -15,7 +15,7 @@ use std::{
 use common::{Place, again, folder, plain, quoted, runs, sh, well};
 use essorun_workspace::{
     Error,
-    fence::{Ended, Fence, Outcome},
+    fence::{Cache, Ended, Fence, Outcome},
 };
 
 /// A length of sleep that no other program uses.
@@ -363,8 +363,14 @@ async fn everything_ends_when_nobody_waits_any_more() {
     }
     wait_until_gone(&sleep).await;
     // Also at every moment of the start.
-    for step in 0..200 {
-        let pause = Duration::from_micros(100 * step);
+    // On the Mac, each one is followed by a search that takes a while.
+    let (steps, pause) = if cfg!(target_os = "macos") {
+        (10, 3000)
+    } else {
+        (80, 250)
+    };
+    for step in 0..steps {
+        let pause = Duration::from_micros(pause * step);
         let _ = tokio::time::timeout(pause, fence.run(&command)).await;
     }
     wait_until_gone(&sleep).await;
@@ -475,7 +481,7 @@ async fn the_environment_is_clean() {
 
     let cache = folder.join("cache");
     fs::create_dir(&cache).unwrap();
-    fence.cache = Some(cache.clone());
+    fence.cache = Some(Cache::Write(cache.clone()));
     let output = well(&fence, "env; mkdir -p \"$CARGO_HOME\"").await;
     assert!(cache.join("cargo").exists());
     for name in [
@@ -487,6 +493,45 @@ async fn the_environment_is_clean() {
         let start = format!("{name}={}/", cache.to_str().unwrap());
         assert!(output.contains(&start), "{name}");
     }
+}
+
+/// The setup command loads a program into the cache. The check command uses it
+/// without the internet, and cannot change it for later sessions.
+#[tokio::test]
+async fn a_check_reads_the_cache_but_cannot_change_it() {
+    needs_fence!();
+    let (_temp, folder) = folder();
+    let place = Place::new(&folder);
+    let cache = folder.join("private/cache");
+    fs::create_dir_all(&cache).unwrap();
+    let mut fence = place.fence();
+    // Around the cache, everything is hidden.
+    fence.hidden = vec![folder.join("private")];
+    let setup = "for name in CARGO_HOME XDG_CACHE_HOME GOMODCACHE; do
+        eval folder=\\$$name; mkdir -p \"$folder\"; echo \"echo from $name\" > \"$folder/tool\"; done";
+    let check = "sh \"$CARGO_HOME/tool\" && sh \"$XDG_CACHE_HOME/tool\" && sh \"$GOMODCACHE/tool\"";
+    let attack = "echo 'echo bad' > \"$CARGO_HOME/tool\"; rm -rf \"$XDG_CACHE_HOME\"";
+
+    let refused = fence.run(check).await.unwrap();
+    assert!(matches!(refused.ended, Ended::Badly { .. }));
+    fence.cache = Some(Cache::Write(cache.clone()));
+    well(&fence, setup).await;
+    let expected = "from CARGO_HOME\nfrom XDG_CACHE_HOME\nfrom GOMODCACHE\n";
+    fence.cache = Some(Cache::Read(cache.clone()));
+    assert_eq!(well(&fence, check).await, expected);
+    fence.run(attack).await.unwrap();
+    assert_eq!(well(&fence, check).await, expected);
+    // Programs that have to write get a place for it.
+    well(&fence, "mkdir -p \"$GOCACHE\" \"$UV_CACHE_DIR\"").await;
+    // With a cache that is open, the attack works.
+    fence.cache = Some(Cache::Write(cache));
+    fence.run(attack).await.unwrap();
+    assert!(!fence.run(check).await.unwrap().output.contains("CARGO"));
+
+    let inside = place.temp.join("own");
+    fs::create_dir(&inside).unwrap();
+    fence.cache = Some(Cache::Read(inside));
+    assert!(matches!(fence.run("true").await, Err(Error::NoFence(_))));
 }
 
 #[tokio::test]

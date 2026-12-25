@@ -21,11 +21,12 @@ use std::{
 };
 
 use crate::{
-    Project, Result,
+    Error, Project, Result,
     copy::copied,
     delete,
     fence::{Ended, Fence, Inside},
     git::{self, Git, Input, line, parts, problem},
+    large,
 };
 
 /// Claude Code leaves these behind when it is killed: empty and read-only.
@@ -45,6 +46,9 @@ const LEFT_BEHIND: &[&str] = &[
 
 /// Claude Code leaves this one behind in every workspace.
 const ALSO_LEFT_BEHIND: &str = ".claude/.cc-writes";
+
+/// The folder for large files, in the one that is thrown away.
+const LARGE: &str = "large";
 
 /// A folder for one piece of work. It is removed at the end.
 struct Scratch(PathBuf);
@@ -103,7 +107,7 @@ impl<'a> Fenced<'a> {
             workspace: folder.to_owned(),
             temp: scratch.inside(),
             cache: None,
-            hidden: Vec::new(),
+            hidden: project.hidden.clone(),
             internet: false,
             longest: git::LONGEST,
         };
@@ -144,14 +148,16 @@ impl<'a> Fenced<'a> {
         args: &[&str],
         may_write: bool,
     ) -> Result<File> {
-        let mut env = git::environment(self.own);
+        // Git LFS writes large files there, and not into the project.
+        let large = self.file(LARGE);
+        let mut env = git::environment(self.own, &[("lfs.storage", large.as_os_str())]);
         let mut set = |name: &str, value: OsString| env.push((name.into(), value));
         set("ASKED", self.scratch.0.clone().into());
         set("GIT_WORK_TREE", self.fence.workspace.clone().into());
         set("GIT_INDEX_FILE", self.file("index").into());
         set("GIT_OBJECT_DIRECTORY", self.file("objects").into());
-        // Git LFS keeps large files on a server, and there is no internet here.
-        // The small files that stand for them are left as they are.
+        // Git LFS would load large files from a server, and there is no internet
+        // here. The small files that stand for them are left as they are.
         set("GIT_LFS_SKIP_SMUDGE", "1".into());
         if let Some(folder) = std::env::var_os("XDG_CONFIG_HOME") {
             set("XDG_CONFIG_HOME", folder);
@@ -180,7 +186,10 @@ impl<'a> Fenced<'a> {
                 output.rewind()?;
                 Ok(output)
             }
-            Ended::Badly { .. } => Err(problem(what, outcome.output.as_bytes())),
+            Ended::Badly { .. } => Err(match failed_filter(&outcome.output) {
+                Some(reason) => Error::Git { what, reason },
+                None => problem(what, outcome.output.as_bytes()),
+            }),
             Ended::TooLate => Err(problem(what, b"it took too long")),
         }
     }
@@ -191,6 +200,29 @@ impl<'a> Fenced<'a> {
         output.read_to_end(&mut text)?;
         Ok(text)
     }
+}
+
+/// Filters are programs from the Git settings of the user. Their own words are
+/// often of no help, because they do not know about the fence.
+fn failed_filter(errors: &str) -> Option<String> {
+    // "clean filter 'name' failed", or "smudge filter name failed".
+    let name = ["clean filter ", "smudge filter "]
+        .iter()
+        .find_map(|start| {
+            let rest = &errors[errors.find(start)? + start.len()..];
+            Some(rest[..rest.find(" failed")?].trim_matches('\''))
+        })?;
+    let missing = ["not found", "is not a git command", "No such file"];
+    let advice = if name == "lfs" && missing.iter().any(|words| errors.contains(words)) {
+        "Git LFS is missing on this machine. Install it and try again"
+    } else {
+        "In the sandbox it has no internet and cannot change the project. Repair the filter or \
+         take it out of your Git settings, and try again"
+    };
+    Some(format!(
+        "the filter \"{name}\" of your Git settings failed. {advice}. Files that are in the \
+         workspace stay there"
+    ))
 }
 
 /// Writes the files of a commit into a new workspace.
@@ -348,9 +380,14 @@ impl Staged<'_> {
         let what = "save the changes";
         let git = Git::new(&project.git_folder);
         let there = format!("{}^{{tree}}", self.tree);
-        if git.ask(&["cat-file", "-e", &there]).await?.is_some() {
-            return Ok(());
+        if git.ask(&["cat-file", "-e", &there]).await?.is_none() {
+            self.import(what, &git).await?;
         }
+        let (folder, store) = (&self.git.fence.workspace, self.git.file(LARGE));
+        large::keep(project, folder, &store, &self.parent, &self.tree).await
+    }
+
+    async fn import(&self, what: &'static str, git: &Git) -> Result<()> {
         let wanted = format!("{}\n^{}\n", self.tree, self.parent);
         self.git.scratch.ask("wanted", wanted)?;
         let script = r#""$0" pack-objects --revs --stdout -q < "$ASKED/wanted""#;

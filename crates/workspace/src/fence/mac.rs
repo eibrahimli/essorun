@@ -15,7 +15,10 @@ use std::{
 
 use tokio::process::Command;
 
-use super::Plan;
+use super::{
+    Plan,
+    family::{Mark, OPEN_FILE},
+};
 
 const PROGRAM: &str = "/usr/bin/sandbox-exec";
 
@@ -49,7 +52,7 @@ const INTERNET: &str = r#"(allow system-socket)
   (global-name "com.apple.trustd.agent"))
 "#;
 
-pub fn command(plan: &Plan, first_step: &[OsString]) -> Command {
+pub fn command(plan: &Plan, mark: &Mark, first_step: &[OsString]) -> Command {
     let (profile, names) = profile(plan);
     let mut command = Command::new(PROGRAM);
     for (name, path) in names {
@@ -59,6 +62,10 @@ pub fn command(plan: &Plan, first_step: &[OsString]) -> Command {
         command.arg("-D").arg(pair);
     }
     command.arg("-p").arg(profile);
+    // Everything that the command starts keeps this file open.
+    command
+        .args(["/bin/sh", "-c", OPEN_FILE, "sh"])
+        .arg(&mark.file);
     command.args(first_step).current_dir(&plan.workspace);
     command
 }
@@ -81,7 +88,9 @@ fn profile(plan: &Plan) -> (String, Vec<(String, &OsStr)>) {
     const HIDE: &str = "(deny file-read* file-write* (subpath $))";
     let (outside, inside) = plan.hidden();
     outside.iter().for_each(|path| rule(HIDE, path));
-    rule("(allow file-read* (subpath $))", &plan.workspace);
+    for folder in &plan.readable {
+        rule("(allow file-read* (subpath $))", folder);
+    }
     for folder in &plan.writable {
         rule("(allow file-read* file-write* (subpath $))", folder);
         // Sockets that belong to the command itself.
@@ -104,6 +113,7 @@ mod tests {
         let plan = Plan {
             workspace: bad.into(),
             git_file: Some(format!("{bad}/.git").into()),
+            readable: vec![bad.into()],
             writable: vec!["/a/temp".into(), bad.into()],
             hidden: vec!["/a/keys".into(), format!("{bad}/key").into()],
             internet: false,
