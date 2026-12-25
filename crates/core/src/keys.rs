@@ -1,8 +1,8 @@
 //! The keys: who somebody is, and what somebody can open.
 //!
 //! Every key comes in two halves. The secret half ([`SigningKey`], [`LockKey`],
-//! [`MainKey`]) stays on its device. The public half ([`Signer`], [`Receiver`],
-//! [`MainPublic`]) may be known by everybody.
+//! and the main key) stays on its device. The public half ([`Signer`],
+//! [`Receiver`], [`MainPublic`]) may be known by everybody.
 //!
 //! A secret type is wiped from memory when it is dropped, cannot be copied by
 //! accident, and never shows its content. Wiping is a help, not a promise: the
@@ -13,7 +13,7 @@
 //! | Format | Bytes |
 //! | --- | --- |
 //! | [`DeviceKeys::to_secret_bytes`] | version (1), signing key (32), lock key (32) |
-//! | [`MainKey::to_secret_bytes`] | version (1), epoch (8), lock key (32) |
+//! | [`SessionKey::to_secret_bytes`] | version (1), epoch (8) and receiver (32) of the main key, session key (32) |
 //!
 //! A [`KeyName`] has 24 bytes: the epoch (8), and 16 bytes that differ for each
 //! key. For a main key they are the start of the SHA-256 of the label
@@ -264,27 +264,22 @@ pub struct DeviceId {
 }
 
 /// Opens all sessions. Only the devices of the user have it, never a daemon.
-pub struct MainKey {
+/// Nobody gets it out of the [`DeviceList`](crate::devices::DeviceList).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MainKey {
     epoch: u64,
     lock: LockKey,
 }
 
-secret!(MainKey);
-
 impl MainKey {
     /// The key after `epoch`. It is new, so the old keys say nothing about it.
     /// Only [`crate::devices`] makes one, for everybody.
-    pub(crate) fn after(epoch: u64) -> Self {
+    pub fn after(epoch: u64) -> Self {
         Self::new(epoch.saturating_add(1), LockKey::random())
     }
 
-    pub(crate) fn new(epoch: u64, lock: LockKey) -> Self {
+    pub fn new(epoch: u64, lock: LockKey) -> Self {
         Self { epoch, lock }
-    }
-
-    /// Starts with 1, and goes up by one with each new main key.
-    pub fn epoch(&self) -> u64 {
-        self.epoch
     }
 
     pub fn lock(&self) -> &LockKey {
@@ -298,29 +293,13 @@ impl MainKey {
             receiver: self.lock.receiver(),
         }
     }
-
-    /// To save it where only this program can read it (decision 0031).
-    pub fn to_secret_bytes(&self) -> Zeroizing<Vec<u8>> {
-        Writer::with_space(41)
-            .add(&[VERSION])
-            .add(&self.epoch.to_be_bytes())
-            .add(self.lock.0.as_slice())
-            .finish()
-    }
-
-    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, Refused> {
-        let mut reader = Reader::new(bytes);
-        reader.version()?;
-        let key = Self::new(read_epoch(&mut reader)?, LockKey(reader.secret()?));
-        reader.end()?;
-        Ok(key)
-    }
 }
 
-/// The public half of the [`MainKey`]: enough to lock sessions for the user,
-/// but not to open them.
+/// The public half of the main key: enough to lock sessions for the user, but
+/// not to open them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MainPublic {
+    /// Starts with 1, and goes up by one with each new main key.
     pub epoch: u64,
     pub receiver: Receiver,
 }
@@ -420,9 +399,9 @@ pub struct SessionKey {
 secret!(SessionKey);
 
 impl SessionKey {
-    /// For a new session, and for one that goes on with a new main key. Next,
-    /// make the [`SessionEnvelope`](crate::envelope::SessionEnvelope) for it.
-    pub fn random(main: &MainPublic) -> Self {
+    /// [`SessionEnvelope::new_key`](crate::envelope::SessionEnvelope::new_key)
+    /// makes it together with its envelope.
+    pub(crate) fn random(main: &MainPublic) -> Self {
         Self::new(main, random())
     }
 
@@ -480,12 +459,7 @@ mod tests {
         assert_eq!(read.id(), keys.id());
 
         let main = MainKey::after(1);
-        let saved = main.to_secret_bytes();
-        let read = MainKey::from_secret_bytes(&saved).unwrap();
-        assert_eq!(read, main);
-        assert_eq!(read.public(), main.public());
-        assert_eq!(read.epoch(), 2);
-
+        assert_eq!(main.public().epoch, 2);
         let key = SessionKey::random(&main.public());
         let saved = key.to_secret_bytes();
         assert_eq!(saved.len(), 73);
@@ -497,11 +471,10 @@ mod tests {
 
     #[test]
     fn saved_keys_are_read_strictly() {
-        let main = MainKey::after(0);
+        let key = SessionKey::random(&MainKey::after(0).public());
         for saved in [
             DeviceKeys::random().to_secret_bytes(),
-            main.to_secret_bytes(),
-            SessionKey::random(&main.public()).to_secret_bytes(),
+            key.to_secret_bytes(),
         ] {
             let mut longer = saved.to_vec();
             longer.push(0);
@@ -509,14 +482,13 @@ mod tests {
             newer[0] = 2;
             for bad in [&longer[..], &newer, &saved[..saved.len() - 1], &[]] {
                 assert!(DeviceKeys::from_secret_bytes(bad).is_err());
-                assert!(MainKey::from_secret_bytes(bad).is_err());
                 assert!(SessionKey::from_secret_bytes(bad).is_err());
             }
         }
         for epoch in [0, MOST_EPOCHS + 1, u64::MAX] {
-            let mut bad = main.to_secret_bytes();
+            let mut bad = key.to_secret_bytes();
             bad[1..9].copy_from_slice(&epoch.to_be_bytes());
-            assert!(MainKey::from_secret_bytes(&bad).is_err(), "{epoch}");
+            assert!(SessionKey::from_secret_bytes(&bad).is_err(), "{epoch}");
         }
     }
 

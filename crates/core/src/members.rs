@@ -724,10 +724,13 @@ impl Change {
 /// change in one step, before it answers.
 ///
 /// What the server must do besides:
-/// - Cut the connection of everybody whose [`role`](Self::role) changed.
-/// - After a change of one device, let the others go first for some seconds.
-///   Otherwise a device in the wrong hands makes one change after the other, and
-///   nobody has the time to remove it.
+/// - Cut the connection of everybody whose [`role`](Self::role) changed. Somebody
+///   who was removed may still get the [`view`](Self::view), and nothing else.
+///   So it learns that it was removed. Everything in it is public or locked.
+/// - Take only a few changes in a minute, and after a change of one device let
+///   the others go first. Otherwise a device in the wrong hands makes one change
+///   after the other, and nobody has the time to remove it.
+/// - Take entries and envelopes only from the present machine of the session.
 /// - Slow down everybody who proves to have the words, before it checks a
 ///   signature.
 #[derive(Debug, Clone, PartialEq, Eq)]

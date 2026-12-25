@@ -9,7 +9,7 @@ use essorun_core::{
     entry::{Kind as Content, SealedEntry},
     envelope::{SessionEnvelope, SessionKeys},
     id::Id,
-    keys::{DeviceId, DeviceKeys, MainKey, Receiver, SessionKey, Signer, SigningKey},
+    keys::{DeviceId, DeviceKeys, Receiver, SessionKey, Signer, SigningKey},
     members::{Change, LetIn, ServerState, ServerView},
     name::Name,
     pairing::{Offer, PairingCode, Welcome},
@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     commands::NOW,
-    forge::{CONTENT, Copy, Forged, LETTER, derive, hash, lock_shared, main_secret},
+    forge::{CONTENT, Copy, Forged, LETTER, derive, hash, lock_shared},
     sessions::{Session, lock},
     world::World,
 };
@@ -145,9 +145,6 @@ const READERS: &[(&str, Reads)] = &[
     ("saved list", |_, bytes| {
         DeviceList::from_own_database(bytes).map(drop)
     }),
-    ("saved main key", |_, bytes| {
-        MainKey::from_secret_bytes(bytes).map(drop)
-    }),
     ("saved session key", |_, bytes| {
         SessionKey::from_secret_bytes(bytes).map(drop)
     }),
@@ -214,14 +211,6 @@ impl Try {
             signer: SigningKey::random().signer(),
         };
         let letter = self.change.letter_for(self.w.tablet.signer());
-        let main = MainKey::from_secret_bytes(
-            &[
-                &[1][..],
-                &[0, 0, 0, 0, 0, 0, 0, 1],
-                &main_secret(&phone.list),
-            ]
-            .concat(),
-        );
         vec![
             ("command", command.unwrap().to_bytes()),
             ("answer", answer.unwrap().to_bytes()),
@@ -252,7 +241,6 @@ impl Try {
             ),
             ("server", self.w.server.to_bytes()),
             ("saved list", phone.list.to_secret_bytes().to_vec()),
-            ("saved main key", main.unwrap().to_secret_bytes().to_vec()),
             ("saved session key", key.to_secret_bytes().to_vec()),
             ("saved device keys", phone.keys.to_secret_bytes().to_vec()),
         ]
@@ -281,6 +269,21 @@ fn cut_off_and_longer_messages_are_refused() {
     }
 }
 
+/// For what has no test like this next to its code.
+#[test]
+fn a_single_changed_bit_is_noticed() {
+    let t = Try::new();
+    let names = ["envelope", "letter", "copy", "confirmation", "let in"];
+    let messages = t.good().into_iter();
+    for (name, good) in messages.filter(|(name, _)| names.contains(name)) {
+        for place in 0..good.len() {
+            let mut bad = good.clone();
+            bad[place] ^= 1 << (place % 8);
+            assert!(reader(name)(&t, &bad).is_err(), "{name} {place}");
+        }
+    }
+}
+
 #[test]
 fn random_bytes_are_refused() {
     let t = Try::new();
@@ -289,11 +292,7 @@ fn random_bytes_are_refused() {
         for round in 0..150 {
             let bytes = noise.message(400);
             // Keys are random, so any bytes of the right length are good ones.
-            let any_is_good = [
-                ("saved device keys", 65),
-                ("saved main key", 41),
-                ("saved session key", 73),
-            ];
+            let any_is_good = [("saved device keys", 65), ("saved session key", 73)];
             if any_is_good.contains(&(name, bytes.len())) {
                 continue;
             }
@@ -603,7 +602,7 @@ fn a_secret_is_never_shown() {
         assert_eq!(shown, expected);
     }
     let shown = format!("{:?} {:?}", phone.list, t.keys);
-    assert!(shown.contains("MainKey(secret)"));
+    assert!(shown.contains("LockKey(secret)"));
     assert!(shown.contains("SessionKey(secret)"));
 }
 

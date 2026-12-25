@@ -104,6 +104,11 @@ fn only_a_device_of_the_link_before_signs() {
         let change = forged.sign(by, None);
         assert!(verdict(&w, &change).is_err());
     }
+    // It says that the Mac signed it.
+    let mut link = link_of(&forged.sign(&stranger, None)).to_vec();
+    link[1..33].copy_from_slice(&w.mac.signer().to_bytes());
+    let taken = verdict(&w, &forged.write(&link));
+    assert_eq!(taken, Err(Refused::BadSignature));
     let own = forged.link.devices.last_mut().unwrap();
     own.added_by = thief.1.device.signer.to_bytes();
     let change = forged.sign(&thief.0.signing, None);

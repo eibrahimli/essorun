@@ -271,6 +271,42 @@ fn the_state_from_before_a_restart_still_opens() {
     assert_eq!(keys.open_info(&state, &mut seen), Ok(b"ready".to_vec()));
 }
 
+/// The phone makes a new main key and gives it to nobody. What the VPS writes
+/// until the next change opens only with this key. The rest of the session still
+/// opens. The VPS has the text, so it locks it again, from the same number on.
+#[test]
+fn what_was_locked_for_a_lost_main_key_can_be_locked_again() {
+    let mut w = World::new();
+    let session = Session::new(&w.vps, b"hello");
+    let mut forged = Forged::of(&w.phone.make(Edit::NewMain));
+    forged.set_main(2, &[3; 32]);
+    forged.letters = vec![vec![1; 100]; 3];
+    let change = forged.sign(&w.phone.keys.signing, None);
+    w.server.apply(&change).unwrap();
+    w.vps.follow(&w.server).unwrap();
+    let (key, second) = next_key(&w.vps, &session.envelope, 1, 1);
+    let lost = lock(&w.vps, &session.id, &key, Kind::Entry, 1, b"lost");
+    w.mac.follow(&w.server).unwrap();
+    let mut envelopes = vec![session.envelope.clone(), second.clone()];
+    let keys = session.keys(&w.mac.list, &envelopes).unwrap();
+    let read = |keys: &SessionKeys, entry: &SealedEntry| {
+        let number = entry.number;
+        keys.open_entry(entry, number, &mut None)
+    };
+    assert_eq!(read(&keys, &session.entry), Ok(b"hello".to_vec()));
+    assert_eq!(read(&keys, &lost), Err(Refused::KeyMissing));
+
+    let phone = w.phone.signer();
+    w.mac.remove(&mut w.server, phone);
+    w.vps.follow(&w.server).unwrap();
+    let (key, third) = next_key(&w.vps, &second, 1, 1);
+    let again = lock(&w.vps, &session.id, &key, Kind::Entry, 1, b"lost");
+    envelopes.push(third);
+    let keys = session.keys(&w.mac.list, &envelopes).unwrap();
+    assert_eq!(read(&keys, &session.entry), Ok(b"hello".to_vec()));
+    assert_eq!(read(&keys, &again), Ok(b"lost".to_vec()));
+}
+
 /// A key that begins before the one it follows would take away entries that
 /// somebody read already.
 #[test]

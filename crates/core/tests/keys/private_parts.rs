@@ -5,7 +5,7 @@ use essorun_core::{
     CannotLock, Refused,
     devices::{Edit, Kind, Parts},
     id::Id,
-    keys::{DeviceKeys, LockKey},
+    keys::{DeviceKeys, LockKey, MainPublic},
     members::Change,
 };
 
@@ -164,6 +164,12 @@ fn a_device_takes_only_what_the_chain_names() {
     let mut copy = Copy::open(&main, &forged.copy);
     copy.keys[0].1 = [7; 32];
     copy.keys.extend((1..100).map(|n| ([n; 24], [n; 32])));
+    // A real main key with its right name, but from nowhere.
+    let own = MainPublic {
+        epoch: 1,
+        receiver: LockKey::from_secret_bytes(&[8; 32]).receiver(),
+    };
+    copy.keys.push((own.name().to_bytes(), [8; 32]));
     copy.names
         .extend((1..100).map(|n| ([n; 16], "x".to_owned())));
     forged.copy = copy.lock(&main);
@@ -301,6 +307,8 @@ fn a_mixed_part_comes_from_the_server_and_a_bad_one_from_the_device() {
     }
 }
 
+type Spoil<'a> = dyn Fn(&World, &mut Forged) + 'a;
+
 /// The phone signs parts that nobody can open. Everybody knows who it was, and
 /// can remove it.
 #[test]
@@ -308,7 +316,7 @@ fn a_bad_part_names_the_device_that_signed_it() {
     let good = || World::new();
     let garbage = vec![1; 200];
     let (secret, other) = ([3; 32], [4; 32]);
-    let cases: [&dyn Fn(&World, &mut Forged); 7] = [
+    let cases: [&Spoil<'_>; 7] = [
         &|_, forged| forged.letters[0].clone_from(&garbage),
         &|_, forged| forged.copy.clone_from(&garbage),
         &|_, forged| forged.copy.clear(),

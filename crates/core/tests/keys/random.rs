@@ -48,6 +48,16 @@ struct Game {
     changes: Vec<Vec<u8>>,
     names: HashMap<Signer, String>,
     sessions: Vec<Session>,
+    count: Count,
+}
+
+/// So that nobody changes this test until it tries nothing any more.
+#[derive(Debug, Default)]
+struct Count {
+    honest: u32,
+    strange: u32,
+    accepted: u32,
+    new_starts: u32,
 }
 
 fn signers(list: &DeviceList) -> HashSet<Signer> {
@@ -93,6 +103,7 @@ impl Game {
             names,
             good: Vec::new(),
             phone: w.phone,
+            count: Count::default(),
         };
         for (person, kind) in [
             (w.mac, Kind::Device),
@@ -223,6 +234,7 @@ impl Game {
             change => change.expect("an honest device can always make a change"),
         };
         let change = change.to_bytes();
+        self.count.honest += 1;
         self.branches[branch].apply(&change).unwrap();
         self.names.insert(pi.1.device.signer, "pi".to_owned());
         self.learn(&change, branch);
@@ -256,7 +268,9 @@ impl Game {
         }
         let change = forged.sign(&self.bad[by].signing, words.as_ref());
         self.bad_words.extend(words);
+        self.count.strange += 1;
         if self.branches[branch].apply(&change).is_ok() {
+            self.count.accepted += 1;
             self.learn(&change, branch);
         }
     }
@@ -408,7 +422,7 @@ impl Game {
 
     /// The user finds out, and takes any good device. After this everything
     /// works, and everything that this device had is there.
-    fn finish(mut self) {
+    fn finish(mut self) -> Count {
         let can_act = |game: &mut Self, at| game.show(at, 0);
         let fixer = match (can_act(&mut self, 0), can_act(&mut self, 1)) {
             (true, _) => 0,
@@ -486,6 +500,7 @@ impl Game {
                 assert!(!signers(list).contains(&bad.signing.signer()));
             }
         }
+        self.count
     }
 
     /// The bad side removed all good devices, or the server shows them something
@@ -505,12 +520,14 @@ impl Game {
         let list = DeviceList::started(&change, Some(&mac.list), &keys, &view);
         let list = list.unwrap().list;
         *mac = Person { keys, known, list };
+        self.count.new_starts += 1;
         self.branches[0] = server;
     }
 }
 
 #[test]
 fn nobody_who_was_removed_comes_back_in_random_games() {
+    let mut all = Count::default();
     for seed in 0..GAMES {
         println!("game {seed}");
         let mut game = Game::new(seed);
@@ -519,6 +536,13 @@ fn nobody_who_was_removed_comes_back_in_random_games() {
             game.step();
             game.check();
         }
-        game.finish();
+        let one = game.finish();
+        all.honest += one.honest;
+        all.strange += one.strange;
+        all.accepted += one.accepted;
+        all.new_starts += one.new_starts;
     }
+    println!("{all:?}");
+    assert!(all.honest > 100 && all.strange > 200);
+    assert!(all.accepted > 50 && all.new_starts > 5);
 }

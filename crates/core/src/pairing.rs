@@ -206,6 +206,7 @@ pub struct Offer {
     /// Made by the new one. A machine that was set up again may keep its old id.
     /// See [`Edit::Replace`](crate::devices::Edit::Replace).
     pub id: Id,
+    /// New keys for each pairing. The list refuses keys that it ever had.
     pub device: DeviceId,
     pub kind: Kind,
     pub name: Name,
