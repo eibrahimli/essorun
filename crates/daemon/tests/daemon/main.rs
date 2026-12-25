@@ -1,6 +1,7 @@
 //! Runs the real program `essorun-daemon` with the fake agent.
 
 mod agents;
+mod faults;
 #[cfg(target_os = "linux")]
 mod full_disk;
 mod job_kills;

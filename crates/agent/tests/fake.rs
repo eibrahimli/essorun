@@ -245,6 +245,32 @@ async fn the_output_of_a_command_arrives_in_pieces() {
     agent.stop().await;
 }
 
+/// The connectors tell the exit code of a command only to a client that asks for it.
+#[tokio::test]
+async fn a_blocked_command_tells_its_exit_code() {
+    let place = Place::new();
+    for kind in AgentKind::ALL {
+        let started = Agent::start(&place.command(&[]), place.options(kind)).await;
+        let (mut agent, mut events) = started.unwrap();
+        agent.open().await.unwrap();
+        agent.send("run echo no way out >&2; exit 7").await.unwrap();
+        let (mut text, mut exit) = (String::new(), None);
+        loop {
+            match events.recv().await.expect("the line is open") {
+                AgentEvent::Tool(step) => {
+                    assert_eq!(step.output, None, "the output is not a text to show");
+                    text.push_str(&step.more_output.unwrap_or_default());
+                    exit = step.exit.or(exit);
+                }
+                AgentEvent::TurnEnded(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!((text.as_str(), exit), ("no way out\n", Some(7)), "{kind:?}");
+        agent.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn work_can_be_cancelled() {
     let place = Place::new();
@@ -310,6 +336,29 @@ async fn nothing_is_left_running() {
     assert!(report.left_running.is_empty());
     assert!(!alive(child), "a program in another group was left running");
     assert!(!alive(pid));
+}
+
+/// This works only because a release build does not end at once after a panic.
+#[tokio::test]
+async fn a_panic_of_ours_stops_the_agent_too() {
+    let place = Place::new();
+    let (mut agent, mut events) = place.start(&[]).await;
+    agent.open().await.unwrap();
+    agent.send("leave 300").await.unwrap();
+    let child: i32 = turn(&mut events).await.0.parse().unwrap();
+    let pid = agent.pid();
+    let task = tokio::spawn(async move {
+        let _agent = agent;
+        panic!("this panic belongs to the test");
+    });
+    assert!(task.await.unwrap_err().is_panic());
+    for _ in 0..40 {
+        if !alive(child) && !alive(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("something was left running");
 }
 
 /// Two agents in the same folders, as with two "chat" commands.
@@ -463,6 +512,34 @@ async fn codex_gets_limits_that_a_project_cannot_change() {
     assert_eq!(config["approval_policy"], "on-request");
     assert_eq!(config["features"]["plugins"], false);
     assert_eq!(files[&temp], "write");
+}
+
+/// Codex writes the text of conversations into several files, also into
+/// databases that do not exist yet when the first session starts.
+#[tokio::test]
+async fn no_agent_can_read_the_conversations_of_codex() {
+    let place = Place::new();
+    let codex = place.folder("state").join("codex");
+    let claude = place.options(AgentKind::ClaudeCode);
+    let (mut agent, _events) = Agent::start(&place.command(&[]), claude).await.unwrap();
+    let id = agent.open().await.unwrap().id;
+    let settings = &place.state_of(&id)["meta"]["claudeCode"]["options"]["settings"];
+    agent.stop().await;
+    let closed = settings["sandbox"]["filesystem"]["denyRead"].as_array();
+    assert!(closed.unwrap().contains(&codex.to_str().unwrap().into()));
+    let deny = settings["permissions"]["deny"].as_array().unwrap();
+    assert!(deny.contains(&format!("Read(/{}/**)", codex.display()).into()));
+
+    let (mut agent, mut events) = place.start(&[]).await;
+    agent.open().await.unwrap();
+    let order = "run printf %s \"$CODEX_CONFIG\" > config";
+    agent.send(order).await.unwrap();
+    turn(&mut events).await;
+    agent.stop().await;
+    let config = std::fs::read(place.workspace.path().join("config")).unwrap();
+    let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+    let files = &config["permissions"]["essorun"]["filesystem"];
+    assert_eq!(files[codex.to_str().unwrap()], "deny");
 }
 
 #[tokio::test]
@@ -677,6 +754,19 @@ async fn codex_itself_deletes_its_copy_of_a_conversation() {
     assert!(essorun_fake_agent::messages(codex.place.state.path()).is_empty());
     // Once more: there is nothing left to delete.
     assert!(codex.delete(TALK).await.unwrap());
+}
+
+/// Codex removes this file only when it ends in the normal way.
+#[tokio::test]
+async fn what_a_killed_codex_left_is_deleted_too() {
+    let codex = FakeCodex::new(DELETES);
+    let folder = codex.home().join("shell_snapshots");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (ours, other) = (format!("{TALK}.17982.sh"), "another.17982.sh");
+    std::fs::write(folder.join(&ours), "shopt -s checkwinsize").unwrap();
+    std::fs::write(folder.join(other), "shopt -s checkwinsize").unwrap();
+    assert!(codex.delete(TALK).await.unwrap());
+    assert!(!folder.join(&ours).exists() && folder.join(other).exists());
 }
 
 /// The real one says "failed" for a conversation that it does not know.

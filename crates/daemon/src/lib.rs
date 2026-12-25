@@ -91,6 +91,8 @@ enum Error {
     Line(std::io::Error),
     #[error("the system does not let Essorun wait for signals: {0}")]
     Signal(std::io::Error),
+    #[error("stopped because of the fault, to start again")]
+    Fault,
 }
 
 /// The parts that the tests replace.
@@ -153,7 +155,9 @@ pub fn run_until_stopped() -> ExitCode {
         .build();
     let ended = match runtime {
         Ok(runtime) => {
-            let ended = runtime.block_on(run());
+            // In a task of its own, so that a fault in it is only an error here.
+            let ended = runtime.block_on(async { tokio::spawn(run()).await });
+            let ended = ended.unwrap_or(Err(Error::Fault));
             runtime.shutdown_timeout(LAST_WAIT);
             ended.map_err(|error| error.to_string())
         }
@@ -171,6 +175,7 @@ pub fn run_until_stopped() -> ExitCode {
 async fn run() -> Result<(), Error> {
     let mut stop_signal = StopSignal::listen()?;
     let folders = Folders::find()?.prepare()?;
+    point("starting");
     let _lock = folders.lock()?;
     let database = Database::open(&folders.database())?;
     let parts = Parts::find(&folders);
@@ -207,7 +212,13 @@ async fn run() -> Result<(), Error> {
     let jobs = tokio::spawn(jobs::keep_time(daemon.clone()));
     log::line("ready");
 
-    stop_signal.wait().await;
+    // After a fault, a part of the daemon is missing, and nobody knows what else is
+    // wrong. So it saves what it can, ends the agents, and is started again by the
+    // system. The next start finds out which messages may have arrived.
+    let ended = tokio::select! {
+        () = stop_signal.wait() => Ok(()),
+        () = log::fault() => Err(Error::Fault),
+    };
     log::line("stopping");
     let _ = stop.send(true);
     // No new run after this. One that is just being saved starts next time.
@@ -216,7 +227,7 @@ async fn run() -> Result<(), Error> {
     devices.abort();
     let _ = std::fs::remove_file(hub.folders.socket());
     log::line("stopped");
-    Ok(())
+    ended
 }
 
 /// Nothing may start before the programs of the last daemon have ended.

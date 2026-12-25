@@ -7,12 +7,19 @@ use nix::sys::resource::{Resource, setrlimit};
 /// no other program of the user may read it while the daemon runs. The programs
 /// that the daemon starts do not write such a file either.
 pub fn close() {
-    let mut is_closed = setrlimit(Resource::RLIMIT_CORE, 0, 0).is_ok();
-    #[cfg(target_os = "linux")]
-    {
-        is_closed &= nix::sys::prctl::set_dumpable(false).is_ok();
-    }
-    if !is_closed {
+    let no_file = setrlimit(Resource::RLIMIT_CORE, 0, 0).is_ok();
+    if !no_file || !no_other_program() {
         crate::log::line("the system did not close the memory of the daemon");
     }
+}
+
+#[cfg(target_os = "linux")]
+fn no_other_program() -> bool {
+    nix::sys::prctl::set_dumpable(false).is_ok()
+}
+
+/// Only Linux has such a switch.
+#[cfg(not(target_os = "linux"))]
+fn no_other_program() -> bool {
+    true
 }

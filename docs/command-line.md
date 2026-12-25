@@ -13,7 +13,16 @@ essorun daemon install
 essorun status
 ```
 
-`essorun daemon install` starts the daemon in the background, now and after every start of the machine. It does not need `sudo`. On Linux, services of a user end with the last login, unless you allow them to stay once with `sudo loginctl enable-linger "$USER"`.
+The first build takes about 20 minutes on a small server. Later ones are much faster.
+
+`essorun daemon install` does two things, and needs no `sudo`:
+
+1. It installs [the connectors](results/step-1-proof.md) for the agents with `npm`, into the folder of Essorun. `essorun connectors install` does only this.
+2. It starts the daemon in the background, now and after every start of the machine.
+
+On Linux, services of a user end with the last login, unless the system may keep them. `daemon install` asks for that too. When the system says no, it prints the one `sudo` command that you need.
+
+To update, build again, copy both programs again, and run `essorun daemon install` again. It refuses while an agent is open.
 
 `essorun status` says what is missing, for example an agent that is not signed in.
 
@@ -40,19 +49,23 @@ essorun open 4f7a
 ```
 
 - `start` makes a workspace with a branch of its own, starts the agent and sends your message.
-- `open` shows the conversation and follows it. You can type messages, and answer questions with the number of a choice. Closing it or pressing Ctrl+C does not stop the agent.
+- `open` shows the conversation and follows it. You can type messages, and answer a question with the number of a choice. Closing it or pressing Ctrl+C does not stop the agent.
 - A session can be named by the first letters of its id.
 - `essorun agents` lists the models and settings. Choose one with `--set`, for example `--set model=haiku`.
 
 | You want to | Command |
 | --- | --- |
 | Send another message | `essorun say 4f7a "Add a test too"` |
-| Answer a question | `essorun answer 4f7a 1` |
+| Answer question 12 with choice 1 | `essorun answer 4f7a 12 1` |
 | Stop what the agent does now | `essorun cancel 4f7a` |
+| Send the messages that still wait | `essorun continue 4f7a` |
 | Take a session out of the list | `essorun archive 4f7a` |
 | Remove a session for good | `essorun delete 4f7a` |
 
-`delete` refuses when the workspace has work that is not merged yet. `--anyway` removes it all the same.
+- `open` shows the number of each question, so that you never answer one that you did not read.
+- While the agent works, it takes no new message. Wait for its answer, or stop it with `cancel`.
+- Sometimes a message could not be sent, for example because the agent did not start. Then it waits, and the conversation says so. It goes to the agent before your next message. `continue` sends it at once, and `cancel` drops it.
+- `delete` refuses when the workspace has work that is not merged yet. `--anyway` removes it all the same. It also deletes the agent's own copy of the conversation. [Codex can keep old text](open-questions.md) in unused parts of its database files for a while.
 
 ## What the states mean
 

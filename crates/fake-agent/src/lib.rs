@@ -12,7 +12,7 @@
 //! | `wait <milliseconds>` | works for that long, and can be cancelled |
 //! | `ask <title>` | asks for permission, then says `allowed` or `refused` |
 //! | `write <path> <text>` | writes a file, relative to the workspace |
-//! | `run <command>` | runs a command and sends its output, the way Codex does |
+//! | `run <command>` | runs a command and sends its output, the way Claude Code does |
 //! | `read <path>` | reads a file and sends its text |
 //! | `leave <seconds>` | starts a program in a group of its own and forgets it |
 //! | `notice <text>` | sends a notice |
@@ -23,6 +23,9 @@
 //! | `fail <text>` | answers the message with an error |
 //!
 //! Anything else is repeated as `you said: ...`.
+//!
+//! The output of a command comes in pieces and with its exit code only when the
+//! client said at the start that it wants that. Otherwise it is a normal text.
 //!
 //! Start it with `--state <folder>`. There it keeps its conversations, so that
 //! they can be continued, and `messages.log` with one line for each message
@@ -110,6 +113,7 @@ pub fn run() {
         later: VecDeque::new(),
         next_id: 0,
         cwd: PathBuf::new(),
+        wants_pieces: false,
     }
     .serve();
 }
@@ -120,6 +124,8 @@ struct Fake {
     later: VecDeque<Value>,
     next_id: u64,
     cwd: PathBuf,
+    /// The client understands `terminal_output_delta` and `terminal_exit`.
+    wants_pieces: bool,
 }
 
 /// How an order ended.
@@ -156,6 +162,8 @@ impl Fake {
         let session = params["sessionId"].as_str().unwrap_or_default().to_owned();
         match method {
             "initialize" => {
+                let theirs = &params["clientCapabilities"]["_meta"];
+                self.wants_pieces = theirs["terminal_output_delta"] == json!(true);
                 let mut can = json!({"close": {}, "delete": {}, "list": {}});
                 if !self.options.no_continue {
                     can["resume"] = json!({});
@@ -292,6 +300,11 @@ impl Fake {
                     }
                     Err(error) => (-1, error.to_string()),
                 };
+                if !self.wants_pieces {
+                    let text = format!("```console\n{}\n```", text.trim_end());
+                    self.step_done(session, &step, code == 0, &text);
+                    return Next::Go;
+                }
                 let change = |status: Option<&str>, meta: Value| {
                     let mut update = json!({"sessionUpdate": "tool_call_update",
                         "toolCallId": step, "_meta": meta});
