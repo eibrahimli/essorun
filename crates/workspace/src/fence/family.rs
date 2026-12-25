@@ -49,6 +49,8 @@ struct Process {
     pid: i32,
     parent: i32,
     group: i32,
+    /// The number of its user.
+    user: u32,
     /// Tells programs apart that got the same number one after the other.
     started: String,
 }
@@ -90,15 +92,18 @@ impl Mark {
         })
     }
 
+    fn is_new(&self, process: &Process) -> bool {
+        self.before.get(&process.pid) != Some(&process.started)
+    }
+
     /// Whether the open files of a program show that it is ours.
     fn is_on(&self, process: &Process, open: &OpenFiles) -> bool {
         let Some(open) = open.get(&process.pid) else {
             return false;
         };
-        let alone = process.parent == 1;
-        let new = self.before.get(&process.pid) != Some(&process.started);
+        let alone = process.parent == 1 && self.is_new(process);
         let works_here = |folder: &PathBuf| Path::new(&open.folder).starts_with(folder);
-        open.marked.ends_with(&self.word) || (alone && new && self.folders.iter().any(works_here))
+        open.marked.ends_with(&self.word) || (alone && self.folders.iter().any(works_here))
     }
 }
 
@@ -199,15 +204,35 @@ impl Family {
 
     /// Looks in every way. Returns how many programs were still running.
     fn kill_all(&mut self) -> usize {
-        let marked = with_mark(&format!("{MARK}={}", self.mark.word));
-        let open = open_files(self.mark.user);
-        let all = list();
-        for process in &all {
-            if marked.contains(&process.pid) || self.mark.is_on(process, &open) {
-                self.seen.insert(process.pid, process.started.clone());
+        let mut all = list();
+        self.remember(&all);
+        let lost = self.lost(&all);
+        if !lost.is_empty() {
+            let marked = with_mark(&format!("{MARK}={}", self.mark.word), &lost);
+            let open = open_files(&lost);
+            // Asking took a moment.
+            all = list();
+            for process in all.iter().filter(|one| lost.contains(&one.pid)) {
+                if marked.contains(&process.pid) || self.mark.is_on(process, &open) {
+                    self.seen.insert(process.pid, process.started.clone());
+                }
             }
         }
         self.kill_known(&all)
+    }
+
+    /// Programs that could be ours, although nothing leads to them. A program
+    /// whose parent has ended belongs to the first program of the system. So
+    /// there is always such a one above all others that we do not know. Asking
+    /// for its open files is slow, and most of the time there is none.
+    fn lost(&self, all: &[Process]) -> Vec<i32> {
+        let is_lost = |one: &&Process| {
+            one.parent == 1
+                && one.user == self.mark.user
+                && self.mark.is_new(one)
+                && self.seen.get(&one.pid) != Some(&one.started)
+        };
+        all.iter().filter(is_lost).map(|one| one.pid).collect()
     }
 
     fn kill_known(&mut self, all: &[Process]) -> usize {
@@ -236,16 +261,16 @@ struct Open {
 type OpenFiles = BTreeMap<i32, Open>;
 
 /// Asks `lsof`, which belongs to the Mac.
-fn open_files(user: u32) -> OpenFiles {
+fn open_files(pids: &[i32]) -> OpenFiles {
     let lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"];
     let Some(lsof) = lsof.into_iter().find(|file| Path::new(file).exists()) else {
         return OpenFiles::new();
     };
-    let user = user.to_string();
+    let pids = numbers(pids);
     let files = format!("cwd,{NUMBER}");
     // Without warnings, without looking up names, and everything has to fit.
     let args = [
-        "-w", "-n", "-P", "-a", "-u", &user, "-d", &files, "-F", "pfn",
+        "-w", "-n", "-P", "-a", "-p", &pids, "-d", &files, "-F", "pfn",
     ];
     parse_open_files(&output(lsof, &args))
 }
@@ -269,6 +294,11 @@ fn parse_open_files(text: &str) -> OpenFiles {
     all
 }
 
+fn numbers(pids: &[i32]) -> String {
+    let pids: Vec<String> = pids.iter().map(i32::to_string).collect();
+    pids.join(",")
+}
+
 fn output(program: &str, args: &[&str]) -> String {
     let output = std::process::Command::new(program)
         .args(args)
@@ -282,7 +312,7 @@ fn output(program: &str, args: &[&str]) -> String {
 
 /// Everything that runs on this machine, without programs that have ended.
 fn list() -> Vec<Process> {
-    output("/bin/ps", &["-axo", "pid=,ppid=,pgid=,stat=,lstart="])
+    output("/bin/ps", &["-axo", "pid=,ppid=,pgid=,uid=,stat=,lstart="])
         .lines()
         .filter_map(parse)
         .collect()
@@ -292,6 +322,7 @@ fn parse(line: &str) -> Option<Process> {
     let mut fields = line.split_whitespace();
     let mut number = || fields.next()?.parse().ok();
     let (pid, parent, group) = (number()?, number()?, number()?);
+    let user = fields.next()?.parse().ok()?;
     if fields.next()?.starts_with('Z') {
         return None;
     }
@@ -299,23 +330,27 @@ fn parse(line: &str) -> Option<Process> {
         pid,
         parent,
         group,
+        user,
         started: fields.collect::<Vec<_>>().join(" "),
     })
 }
 
 /// The Mac does not show the environment of its own programs, such as `/bin/sh`.
 /// The environment can hold secrets, so nothing of it is kept.
-fn with_mark(mark: &str) -> Vec<i32> {
+fn with_mark(mark: &str, pids: &[i32]) -> Vec<i32> {
     let options = if cfg!(target_os = "macos") {
-        "-xEww"
+        "-Eww"
     } else {
-        "xeww"
+        "eww"
     };
-    output("/bin/ps", &[options, "-o", "pid=,command="])
-        .lines()
-        .filter(|line| line.split(' ').any(|word| word == mark))
-        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
-        .collect()
+    output(
+        "/bin/ps",
+        &[options, "-p", &numbers(pids), "-o", "pid=,command="],
+    )
+    .lines()
+    .filter(|line| line.split(' ').any(|word| word == mark))
+    .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+    .collect()
 }
 
 #[cfg(test)]
@@ -326,11 +361,12 @@ mod tests {
 
     #[test]
     fn a_line_of_ps_is_read() {
-        let line = "  12     1    12 Ss   Thu Dec 24 10:00:00 2026";
+        let line = "  12     1    12   501 Ss   Thu Dec 24 10:00:00 2026";
         let found = parse(line).unwrap();
         assert_eq!((found.pid, found.parent, found.group), (12, 1, 12));
+        assert_eq!(found.user, 501);
         assert_eq!(found.started, "Thu Dec 24 10:00:00 2026");
-        assert_eq!(parse("12 1 12 Z+ Thu Dec 24 10:00:00 2026"), None);
+        assert_eq!(parse("12 1 12 501 Z+ Thu Dec 24 10:00:00 2026"), None);
     }
 
     #[test]
@@ -352,6 +388,7 @@ mod tests {
             pid,
             parent,
             group,
+            user: 501,
             started: started.into(),
         };
         let temp = tempfile::tempdir().unwrap();

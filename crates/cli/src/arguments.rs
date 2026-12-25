@@ -1,0 +1,160 @@
+//! The commands and their options. The comments are the help for the user.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+/// Runs coding agents on this machine and lets you talk to them.
+///
+/// A session can be named by the first letters of its id.
+#[derive(Debug, Parser)]
+#[command(name = "essorun", version)]
+pub struct Arguments {
+    /// Print JSON for other programs
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Add, list or remove the projects on this machine
+    #[command(subcommand)]
+    Project(ProjectCommand),
+    /// Start a session: a new workspace, an agent and your first message
+    Start(Start),
+    /// List the sessions
+    List {
+        /// List the archived sessions instead
+        #[arg(long)]
+        archived: bool,
+    },
+    /// Show a session and follow it. You can type messages and answers
+    Open {
+        session: String,
+        /// Show the history from the beginning
+        #[arg(long)]
+        all: bool,
+        /// Show the whole output of commands
+        #[arg(long)]
+        full: bool,
+    },
+    /// Send another message to a session
+    Say { session: String, message: String },
+    /// Answer the question of an agent, with the number or the name of a choice
+    Answer { session: String, choice: String },
+    /// Choose the model or another setting, from the next message on
+    Set {
+        session: String,
+        /// Such as model=...
+        #[arg(value_parser = setting)]
+        setting: (String, String),
+    },
+    /// Stop what the agent does now. The session stays
+    Cancel { session: String },
+    /// Take a session out of the list. Everything is kept
+    Archive { session: String },
+    /// Put an archived session back into the list
+    Unarchive { session: String },
+    /// Remove a session and its workspace for good
+    Delete {
+        session: String,
+        /// Also when the workspace has work that is not merged yet
+        #[arg(long)]
+        anyway: bool,
+    },
+    /// Show which agents work here, with their models and settings
+    Agents,
+    /// Show whether everything is all right on this machine
+    Status,
+    /// Set up the program that runs in the background
+    #[command(subcommand)]
+    Daemon(DaemonCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectCommand {
+    /// Add a folder with a Git project
+    Add(AddProject),
+    /// List the projects
+    List,
+    /// Forget a project. Its folder stays
+    Remove { name: String },
+}
+
+#[derive(Debug, Args)]
+pub struct AddProject {
+    pub folder: PathBuf,
+    /// The name of the folder is used when you leave this out
+    #[arg(long)]
+    pub name: Option<String>,
+    /// The branch from which sessions start
+    #[arg(long)]
+    pub main_branch: Option<String>,
+    /// An ignored file that every workspace needs, such as .env. You can use
+    /// this more than once
+    #[arg(long, value_name = "FILE")]
+    pub copy: Vec<PathBuf>,
+    /// A command that prepares a new workspace, such as "npm install"
+    #[arg(long, value_name = "COMMAND")]
+    pub setup: Option<String>,
+    /// A command that checks the result of a job, such as "npm test"
+    #[arg(long, value_name = "COMMAND")]
+    pub check: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct Start {
+    #[arg(long)]
+    pub project: String,
+    /// codex or claude-code
+    #[arg(long)]
+    pub agent: String,
+    /// A setting of the agent, such as model=... You can use this more than once
+    #[arg(long, value_name = "SETTING=VALUE", value_parser = setting)]
+    pub set: Vec<(String, String)>,
+    /// Show the session at once, as "essorun open" does
+    #[arg(long)]
+    pub open: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, Subcommand)]
+pub enum DaemonCommand {
+    /// Start Essorun together with this machine
+    Install,
+    /// Stop it and do not start it any more. Your sessions stay
+    Uninstall,
+    Start,
+    Stop,
+    /// Show whether it runs
+    Status,
+}
+
+fn setting(text: &str) -> Result<(String, String), String> {
+    match text.split_once('=') {
+        Some((name, value)) if !name.is_empty() && !value.is_empty() => {
+            Ok((name.into(), value.into()))
+        }
+        _ => Err(format!("write it like this: {text}=...")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn the_commands_fit_together() {
+        Arguments::command().debug_assert();
+    }
+
+    #[test]
+    fn a_setting_has_a_name_and_a_value() {
+        assert_eq!(setting("a=b=c"), Ok(("a".into(), "b=c".into())));
+        assert!(setting("a").is_err() && setting("=b").is_err());
+    }
+}

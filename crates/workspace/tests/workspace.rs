@@ -565,19 +565,26 @@ const LARGE: &str = r#"
     printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %s\n' $name $size"#;
 
 /// A project in which large files go through a filter, and a workspace of it.
-async fn with_large_files(filter: &str) -> (Sample, Project, Workspace) {
+/// `None` is the real Git LFS. The made-up one has another name, because the
+/// settings of a machine for Git LFS would win over ours.
+async fn with_large_files(filter: Option<&str>) -> (Sample, Project, Workspace) {
     let sample = Sample::alone();
-    let script = sample.folder.join("large.sh");
-    fs::write(&script, filter).unwrap();
-    let command = quoted(Path::new(&format!("sh {}", quoted(&script))));
-    sample.git(&format!("config filter.lfs.clean {command}"));
-    sample.git("config filter.lfs.required true");
+    let name = if let Some(filter) = filter {
+        let script = sample.folder.join("large.sh");
+        fs::write(&script, filter).unwrap();
+        let command = quoted(Path::new(&format!("sh {}", quoted(&script))));
+        sample.git(&format!("config filter.large.clean {command}"));
+        "large"
+    } else {
+        sample.git("config filter.lfs.clean 'git-lfs clean -- %f'");
+        sample.git("config filter.lfs.smudge 'git-lfs smudge -- %f'");
+        sample.git("config filter.lfs.process 'git-lfs filter-process'");
+        "lfs"
+    };
+    sample.git(&format!("config filter.{name}.required true"));
     let (project, workspace) = sample.workspace(&[".env"]).await;
-    fs::write(
-        workspace.folder.join(".gitattributes"),
-        "*.bin filter=lfs\n.env filter=lfs\n",
-    )
-    .unwrap();
+    let rules = format!("*.bin filter={name}\n.env filter={name}\n");
+    fs::write(workspace.folder.join(".gitattributes"), rules).unwrap();
     fs::write(workspace.folder.join("a.bin"), "large\n").unwrap();
     (sample, project, workspace)
 }
@@ -585,20 +592,67 @@ async fn with_large_files(filter: &str) -> (Sample, Project, Workspace) {
 #[tokio::test]
 async fn large_files_get_into_the_project() {
     needs_fence!();
-    let (sample, project, workspace) = with_large_files(LARGE).await;
+    check_large_files(with_large_files(Some(LARGE)).await).await;
+}
+
+/// The same with the real Git LFS, where it is installed.
+#[tokio::test]
+async fn large_files_work_with_the_real_git_lfs() {
+    needs_fence!();
+    if !plain(Path::new("/"), "git-lfs version").status.success() {
+        common::not_tested("Git LFS is not installed");
+        return;
+    }
+    let large = with_large_files(None).await;
+    let (sample, workspace) = (&large.0, &large.2);
+    let before = sample.picture();
+    let commit = {
+        let (_, project, _) = &large;
+        project.commit(workspace, "first").await.unwrap().unwrap()
+    };
+    // Git LFS likes to write hooks and settings into a project.
+    let mut after = sample.picture();
+    after.retain(|path, _| {
+        let path = path.to_str().unwrap();
+        let ours = [
+            "lfs",
+            "worktrees",
+            "refs/heads/essorun",
+            "logs/refs/heads/essorun",
+        ];
+        !ours
+            .iter()
+            .any(|ours| path.starts_with(&format!(".git/{ours}")))
+    });
+    let mut before = before;
+    before.retain(|path, _| after.contains_key(path));
+    same(&after, &before);
+    // Git LFS finds everything, and the user gets the content back.
+    sample.git(&format!("lfs fsck {commit}"));
+    sample.git(&format!("worktree add -q --detach ../look {commit}"));
+    let look = sample.folder.join("look/a.bin");
+    assert_eq!(fs::read(look).unwrap(), b"large\n");
+    sample.git("worktree remove --force ../look");
+    check_large_files(large).await;
+}
+
+/// The files of [`with_large_files`] may be in a commit already.
+async fn check_large_files((sample, project, workspace): (Sample, Project, Workspace)) {
     let folder = &workspace.folder;
     let store = sample.project.join(".git/lfs");
-    assert_eq!(project.unmerged(&workspace).await.unwrap().files, 2);
-    assert!(!store.exists());
-    let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
-    let pointer = sample.git(&format!("show {commit}:a.bin"));
+    if project.unmerged(&workspace).await.unwrap().files > 0 {
+        assert!(!store.exists());
+        project.commit(&workspace, "work").await.unwrap().unwrap();
+    }
+    let pointer = sample.git("show essorun/job/a:a.bin");
     assert!(pointer.starts_with("version https://git-lfs.github.com/spec/v1\noid sha256:"));
     // The content is there, and not the one of the copied secret.
-    let list = || sh(&store, "find . -type f | sort");
+    let list = || sh(&store.join("objects"), "find . -type f | sort");
     let name = sh(folder, "shasum -a 256 < a.bin | cut -d' ' -f1");
-    let path = format!("objects/{}/{}/{name}", &name[..2], &name[2..4]);
+    let path = format!("{}/{}/{name}", &name[..2], &name[2..4]);
     assert_eq!(list(), format!("./{path}"));
-    assert_eq!(fs::read(store.join(&path)).unwrap(), b"large\n");
+    let content = store.join("objects").join(&path);
+    assert_eq!(fs::read(content).unwrap(), b"large\n");
     assert_eq!(project.commit(&workspace, "nothing").await.unwrap(), None);
 
     // The same content again, and a pointer whose content is only on a server.
@@ -625,10 +679,7 @@ async fn a_filter_that_fails_is_explained() {
             "mkdir -p \"$(git rev-parse --git-common-dir)/lfs/x\" || exit 2; cat",
             "Repair the filter",
         ),
-        (
-            "echo 'git: lfs is not a git command' >&2; exit 1",
-            "Install it",
-        ),
+        ("echo no >&2; exit 1", "Repair the filter"),
         // It gives a pointer, but the content is nowhere, or it is wrong.
         (
             &LARGE.replace("mv \"$store/tmp/new\"", "true"),
@@ -644,7 +695,7 @@ async fn a_filter_that_fails_is_explained() {
         ),
     ];
     for (filter, expected) in bad {
-        let (sample, project, workspace) = with_large_files(filter).await;
+        let (sample, project, workspace) = with_large_files(Some(filter)).await;
         let before = sample.git("rev-parse essorun/job/a");
         let text = reason(project.commit(&workspace, "work").await);
         assert!(text.contains(expected), "{text}");

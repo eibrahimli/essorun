@@ -1,0 +1,168 @@
+//! The line to the daemon on this machine.
+
+use std::{io::ErrorKind, path::PathBuf, time::Duration};
+
+use essorun_core::{
+    api::{Problem, Reply, Request},
+    id::Id,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+    time::sleep,
+};
+
+/// What went wrong, in words for the user.
+#[derive(Debug, thiserror::Error)]
+pub enum Trouble {
+    #[error(
+        "Essorun is not running in the background on this machine. Start it with \
+         \"essorun daemon start\". If you never set it up, run \"essorun daemon install\" first"
+    )]
+    NotRunning,
+    #[error(
+        "the line to Essorun ended before it answered. Look at \"essorun list\" before you try it \
+         again"
+    )]
+    Ended,
+    #[error("{0}")]
+    Problem(#[from] Problem),
+    #[error("{0}")]
+    Text(String),
+}
+
+impl Trouble {
+    pub fn text(text: impl ToString) -> Self {
+        Self::Text(text.to_string())
+    }
+}
+
+pub type Result<T, E = Trouble> = std::result::Result<T, E>;
+
+/// Tries for a request that was cut off, for example by a restart.
+const TRIES: u32 = 20;
+const BETWEEN: Duration = Duration::from_millis(250);
+
+/// Where the daemon keeps its files. It looks in the same place.
+pub fn base_folder() -> Result<PathBuf> {
+    if let Some(folder) = std::env::var_os("ESSORUN_FOLDER") {
+        return Ok(folder.into());
+    }
+    let home = std::env::home_dir().ok_or_else(|| Trouble::text("there is no home folder"))?;
+    Ok(home.join(if cfg!(target_os = "macos") {
+        "Library/Application Support/Essorun"
+    } else {
+        ".local/share/essorun"
+    }))
+}
+
+pub struct Line {
+    socket: PathBuf,
+}
+
+impl Line {
+    pub fn find() -> Result<Self> {
+        let socket = base_folder()?.join("private/daemon.sock");
+        Ok(Self { socket })
+    }
+
+    async fn connect(&self) -> Result<BufReader<UnixStream>> {
+        match UnixStream::connect(&self.socket).await {
+            Ok(stream) => Ok(BufReader::new(stream)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                Err(Trouble::NotRunning)
+            }
+            Err(error) => Err(Trouble::text(format!(
+                "Essorun cannot be reached on this machine: {error}"
+            ))),
+        }
+    }
+
+    /// Asks the daemon. A [`Problem`] is an error.
+    pub async fn ask(&self, request: &Request) -> Result<Reply> {
+        let mut answer = self.ask_once(request).await;
+        // These have an id of their own, so asking again does nothing twice.
+        if matches!(request, Request::Start(_) | Request::Say { .. }) {
+            let mut tries = 0;
+            let mut was_cut_off = false;
+            while tries < TRIES
+                && (matches!(answer, Err(Trouble::Ended))
+                    || was_cut_off && matches!(answer, Err(Trouble::NotRunning)))
+            {
+                was_cut_off = true;
+                tries += 1;
+                sleep(BETWEEN).await;
+                answer = self.ask_once(request).await;
+            }
+        }
+        answer
+    }
+
+    async fn ask_once(&self, request: &Request) -> Result<Reply> {
+        let mut stream = self.connect().await?;
+        send(&mut stream, request).await?;
+        match receive(&mut stream).await? {
+            Some(reply) => Ok(reply),
+            None => Err(Trouble::Ended),
+        }
+    }
+
+    /// The history after the entry `after`, and then everything new.
+    pub async fn follow(&self, session: &Id, after: u64) -> Result<Follow> {
+        let mut stream = self.connect().await?;
+        let session = session.clone();
+        send(&mut stream, &Request::Follow { session, after }).await?;
+        Ok(Follow {
+            stream,
+            started: Vec::new(),
+        })
+    }
+}
+
+pub struct Follow {
+    stream: BufReader<UnixStream>,
+    /// The part of a line that is already here. It is kept when somebody stops
+    /// waiting for the rest.
+    started: Vec<u8>,
+}
+
+impl Follow {
+    /// `None` means that the daemon has ended the line.
+    pub async fn next(&mut self) -> Result<Option<Reply>> {
+        let read = self.stream.read_until(b'\n', &mut self.started).await;
+        let line = std::mem::take(&mut self.started);
+        understand(read, &line)
+    }
+}
+
+async fn send(stream: &mut BufReader<UnixStream>, request: &Request) -> Result<()> {
+    let mut line = serde_json::to_vec(request).map_err(Trouble::text)?;
+    line.push(b'\n');
+    let sent = stream.get_mut().write_all(&line).await;
+    sent.map_err(|_| Trouble::Ended)
+}
+
+async fn receive(stream: &mut BufReader<UnixStream>) -> Result<Option<Reply>> {
+    let mut line = Vec::new();
+    let read = stream.read_until(b'\n', &mut line).await;
+    understand(read, &line)
+}
+
+fn understand(read: std::io::Result<usize>, line: &[u8]) -> Result<Option<Reply>> {
+    if read.is_err() || line.last() != Some(&b'\n') {
+        return Ok(None);
+    }
+    match serde_json::from_slice(line) {
+        Ok(Reply::Problem(problem)) => Err(problem.into()),
+        Ok(reply) => Ok(Some(reply)),
+        Err(_) => Err(Trouble::text(
+            "this version of \"essorun\" does not understand the daemon. Both must have the same \
+             version",
+        )),
+    }
+}

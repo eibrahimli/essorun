@@ -398,7 +398,12 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "essorun-core",
+ "essorun-fake-agent",
+ "nix",
+ "serde",
  "serde_json",
+ "tempfile",
+ "thiserror",
  "tokio",
 ]
 
@@ -423,6 +428,7 @@ dependencies = [
  "essorun-store",
  "essorun-workspace",
  "nix",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -455,7 +461,9 @@ version = "0.1.0"
 dependencies = [
  "essorun-core",
  "rusqlite",
+ "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

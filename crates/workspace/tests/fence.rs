@@ -245,7 +245,7 @@ async fn it_cannot_ask_systemd() {
     );
     plain(&place.workspace, &attack);
     if !file.exists() {
-        let _ = writeln!(std::io::stderr(), "\n*** NOT TESTED HERE: no systemd ***\n");
+        common::not_tested("no systemd");
         assert!(std::env::var_os("GITHUB_ACTIONS").is_some());
         return;
     }

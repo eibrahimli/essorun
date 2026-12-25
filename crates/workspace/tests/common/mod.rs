@@ -31,12 +31,16 @@ pub async fn fence_works() -> bool {
     match place.fence().run("true").await {
         Ok(_) => true,
         Err(error) if std::env::var_os("GITHUB_ACTIONS").is_some() => {
-            // Not `eprintln!`, because the test program hides that.
-            let _ = writeln!(std::io::stderr(), "\n*** NOT TESTED HERE: {error} ***\n");
+            not_tested(&error.to_string());
             false
         }
         Err(error) => panic!("{error}"),
     }
+}
+
+pub fn not_tested(why: &str) {
+    // Not `eprintln!`, because the test program hides that.
+    let _ = writeln!(std::io::stderr(), "\n*** NOT TESTED HERE: {why} ***\n");
 }
 
 #[macro_export]

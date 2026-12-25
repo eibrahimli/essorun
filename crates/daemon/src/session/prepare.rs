@@ -1,0 +1,159 @@
+//! Making the workspace of a new session.
+
+use std::sync::Arc;
+
+use essorun_agent::AgentKind;
+use essorun_core::api::Item;
+use essorun_store::daemon::Details;
+use essorun_workspace::{
+    Error, Project, Source, Workspace,
+    fence::{Cache, Ended, Fence},
+};
+
+use super::open::{Needs, open_project};
+use crate::{folders, hub::Hub, hub::notice, point, words, workspaces::Workspaces};
+
+/// Held while Git works on the workspace of a session. Git is never stopped in
+/// the middle, because it would leave its own locks behind. So it goes on when
+/// the user cancels or deletes the session, and whoever wants to change the
+/// workspace next waits for it.
+pub type Git = Arc<tokio::sync::Mutex<()>>;
+
+pub struct Prepared {
+    /// What the user should know about it.
+    pub notices: Vec<Item>,
+    /// The commit from which the branch starts, or what went wrong.
+    pub start_commit: Result<String, String>,
+}
+
+/// Makes the workspace and runs the setup command in it. Until this is done, no
+/// agent was ever in the workspace, so an earlier try can simply be removed.
+pub async fn workspace(hub: Arc<Hub>, git: Git, details: Details, is_new_try: bool) -> Prepared {
+    let mut notices = Vec::new();
+    let step = make(&hub, git, &details, is_new_try, &mut notices);
+    let start_commit = hub.watched(&details.info.id, step).await;
+    Prepared {
+        notices,
+        start_commit,
+    }
+}
+
+async fn make(
+    hub: &Arc<Hub>,
+    git: Git,
+    details: &Details,
+    is_new_try: bool,
+    notices: &mut Vec<Item>,
+) -> Result<String, String> {
+    let info = &details.info;
+    let _place = hub.preparing.acquire().await;
+    // The setup can take long, so say at once when the agent cannot work.
+    let kind = AgentKind::from_id(&info.agent).ok_or("Essorun does not know this agent")?;
+    hub.check_agent(kind).await?;
+    let settings = hub.project(&info.project).await;
+    let settings = settings.map_err(|error| error.to_string())?;
+    let settings = settings.ok_or("the project does not exist any more")?;
+    let project = open_project(hub, &info.project, Needs::MainBranch).await;
+    let project = project.map_err(|error| error.to_string())?;
+    let git = git.lock_owned().await;
+    let (hub_too, plan, copy) = (hub.clone(), workspace_of(details), settings.copy.clone());
+    let made = tokio::spawn(async move {
+        let _until_it_is_done = git;
+        let workspaces = &hub_too.workspaces;
+        if is_new_try {
+            remove_half_made(&**workspaces, &project, &plan).await?;
+        }
+        let made = workspaces.create(&project, &plan.folder, &plan.branch, &copy);
+        made.await.map(|made| (made, project.main_branch))
+    });
+    let made = made.await.map_err(|error| error.to_string())?;
+    let ((workspace, source), main_branch) = made.map_err(|error| error.to_string())?;
+    point("workspace-made");
+    notices.extend(where_from(&source, &main_branch).map(notice));
+    if let Some(setup) = &settings.setup {
+        run_setup(hub, details, setup, notices).await?;
+    }
+    Ok(workspace.start)
+}
+
+/// No agent was ever in it, so there is no work that could be lost.
+pub async fn remove_half_made(
+    workspaces: &dyn Workspaces,
+    project: &Project,
+    workspace: &Workspace,
+) -> essorun_workspace::Result<()> {
+    match workspaces.remove(project, workspace).await {
+        // Git does not know it yet. We chose the name of the folder, so it is
+        // ours.
+        Err(Error::NotAWorkspace(_)) => workspaces.forget(project, workspace).await,
+        removed => removed,
+    }
+}
+
+/// The workspace of a session. It may be only half made, and then its start is
+/// empty.
+pub fn workspace_of(details: &Details) -> Workspace {
+    Workspace {
+        folder: details.info.workspace.clone(),
+        branch: details.info.branch.clone(),
+        start: details.start_commit.clone().unwrap_or_default(),
+    }
+}
+
+/// Says so when the code may not be the newest (decision 0021).
+fn where_from(source: &Source, main_branch: &str) -> Option<String> {
+    match source {
+        Source::Remote => None,
+        Source::LocalNoRemote => Some(format!(
+            "This project has no remote, so the session starts from the branch \"{main_branch}\" \
+             on this machine."
+        )),
+        Source::LocalAhead => Some(format!(
+            "The branch \"{main_branch}\" on this machine is newer than the one on the remote, so \
+             the session starts from it."
+        )),
+        Source::LocalAfterProblem(reason) => Some(format!(
+            "The newest version could not be fetched, so the session starts from the branch \
+             \"{main_branch}\" on this machine. The reason: {reason}"
+        )),
+    }
+}
+
+async fn run_setup(
+    hub: &Hub,
+    details: &Details,
+    setup: &str,
+    notices: &mut Vec<Item>,
+) -> Result<(), String> {
+    let info = &details.info;
+    let (temp, cache) = (hub.folders.temp(&info.id), hub.folders.cache(&info.project));
+    for folder in [&temp, &cache] {
+        folders::make(folder).map_err(|error| error.to_string())?;
+    }
+    let fence = Fence {
+        workspace: info.workspace.clone(),
+        temp,
+        cache: Some(Cache::Write(cache)),
+        hidden: vec![hub.folders.private()],
+        internet: true,
+        longest: hub.limits.setup,
+    };
+    let outcome = hub.workspaces.run(&fence, setup).await;
+    let outcome = outcome.map_err(|error| error.to_string())?;
+    let how = match outcome.ended {
+        Ended::Well => return Ok(()),
+        Ended::Badly { code: Some(code) } => format!("with the code {code}"),
+        Ended::Badly { code: None } => "because something ended it".into(),
+        Ended::TooLate => {
+            let minutes = hub.limits.setup.as_secs() / 60;
+            format!("because it took longer than {minutes} minutes")
+        }
+    };
+    if !outcome.output.trim().is_empty() {
+        notices.push(notice(words::shorten(format!(
+            "The last output of the setup command:\n{}",
+            outcome.output.trim_end()
+        ))));
+    }
+    Err(format!("The setup command failed {how}."))
+}

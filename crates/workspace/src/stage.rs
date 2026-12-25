@@ -25,7 +25,7 @@ use crate::{
     copy::copied,
     delete,
     fence::{Ended, Fence, Inside},
-    git::{self, Git, Input, line, parts, problem},
+    git::{self, Git, Input, line, parts, problem, readable},
     large,
 };
 
@@ -221,7 +221,8 @@ fn failed_filter(errors: &str) -> Option<String> {
     };
     Some(format!(
         "the filter \"{name}\" of your Git settings failed. {advice}. Files that are in the \
-         workspace stay there"
+         workspace stay there. Git says: {}",
+        readable(errors)
     ))
 }
 
@@ -395,5 +396,22 @@ impl Staged<'_> {
         let args = ["index-pack", "--stdin", "--strict"];
         git.feed(what, &args, Input::File(pack)).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_filter_that_fails_is_named() {
+        let missing = "git: 'lfs' is not a git command. See 'git --help'.\n\
+            error: external filter 'git-lfs filter-process' failed\n\
+            fatal: a.bin: clean filter 'lfs' failed\n";
+        assert!(failed_filter(missing).unwrap().contains("Install it"));
+        let other = "fatal: a.bin: smudge filter own failed\n";
+        let text = failed_filter(other).unwrap();
+        assert!(text.contains("\"own\"") && text.contains("Repair the filter"));
+        assert_eq!(failed_filter("fatal: no space left on device"), None);
     }
 }

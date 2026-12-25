@@ -1,0 +1,114 @@
+//! Removing a session for good.
+//!
+//! The session is marked first. When the daemon dies in the middle, the next
+//! one does all steps again. A step that was already done changes nothing.
+
+use essorun_agent::AgentKind;
+use essorun_core::api::{Problem, Reply};
+use essorun_store::daemon::Details;
+use essorun_workspace::Error;
+
+use super::{
+    open::{Needs, NoProject, open_project},
+    prepare::{remove_half_made, workspace_of},
+};
+use crate::{hub::Hub, log, point, short_visit, words::number_of};
+
+/// Says what would be lost. The user is asked too when nobody can see it.
+pub async fn reason_against(hub: &Hub, details: &Details) -> Option<Problem> {
+    let info = &details.info;
+    if !info.workspace.exists() {
+        return None;
+    }
+    let nobody_knows = |error: String| {
+        Some(Problem::UnmergedWork {
+            what: format!("nobody can see how much, because {error}"),
+        })
+    };
+    let project = match open_project(hub, &info.project, Needs::Nothing).await {
+        Ok(project) => project,
+        Err(error) => return nobody_knows(error.to_string()),
+    };
+    // Before that, no agent was in the workspace.
+    details.start_commit.as_ref()?;
+    let workspace = workspace_of(details);
+    let look = hub.workspaces.unmerged(&project, &workspace);
+    let unmerged = match hub.watched(&info.id, look).await {
+        Ok(unmerged) => unmerged,
+        Err(error) => return nobody_knows(error.to_string()),
+    };
+    let mut what = Vec::new();
+    if unmerged.commits > 0 {
+        what.push(number_of(unmerged.commits, "commit"));
+    }
+    if unmerged.files > 0 {
+        what.push(number_of(unmerged.files, "changed file"));
+    }
+    (!what.is_empty()).then(|| Problem::UnmergedWork {
+        what: what.join(" and "),
+    })
+}
+
+/// Does all steps of a delete that was already marked.
+pub async fn go_on(hub: &Hub, details: &Details) -> Reply {
+    let info = &details.info;
+    let copy_is_gone = match (&details.conversation, AgentKind::from_id(&info.agent)) {
+        (Some(conversation), Some(kind)) => short_visit::delete_copy(hub, kind, conversation).await,
+        _ => true,
+    };
+    point("copy-deleted");
+    let removed = remove_folders(hub, details);
+    if let Err(error) = hub.watched(&info.id, removed).await {
+        log::session(&info.id, "the workspace could not be removed");
+        return Reply::Problem(Problem::other(format!(
+            "the session is gone, but its workspace could not be removed completely: {error}. \
+             Essorun tries it again when it starts the next time"
+        )));
+    }
+    point("workspace-removed");
+    let id = info.id.clone();
+    let forgotten = hub.database.change(move |store| store.forget(&id)).await;
+    hub.news.tell(&info.id);
+    match forgotten {
+        Ok(()) if copy_is_gone => Reply::Done,
+        Ok(()) => Reply::DeletedExceptAgentCopy,
+        Err(error) => {
+            log::store("a session could not be deleted", &error);
+            Reply::Problem(Problem::other(error))
+        }
+    }
+}
+
+async fn remove_folders(hub: &Hub, details: &Details) -> Result<(), String> {
+    let info = &details.info;
+    let workspaces = &*hub.workspaces;
+    let workspace = workspace_of(details);
+    let is_half_made = details.start_commit.is_none();
+    let removed = match open_project(hub, &info.project, Needs::Nothing).await {
+        Ok(project) if is_half_made => remove_half_made(workspaces, &project, &workspace).await,
+        Ok(project) => match workspaces.remove(&project, &workspace).await {
+            Err(Error::NotAWorkspace(_)) if details.delete_anyway => {
+                workspaces.forget(&project, &workspace).await
+            }
+            removed => removed,
+        },
+        // Perhaps only its disk is not connected, and the project still knows
+        // this workspace. So without a clear word we wait for the disk.
+        Err(NoProject::Gone(project)) if details.delete_anyway || !info.workspace.exists() => {
+            workspaces.forget(&project, &workspace).await
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    removed.map_err(|error| error.to_string())?;
+    remove(&hub.folders.temp(&info.id)).await
+}
+
+/// Removes a folder of Essorun. It may be large or not there at all.
+async fn remove(folder: &std::path::Path) -> Result<(), String> {
+    let folder = folder.to_owned();
+    let removed = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(folder)).await;
+    match removed.unwrap_or_else(|_| Err(std::io::Error::other("it was not carried out"))) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+        _ => Ok(()),
+    }
+}

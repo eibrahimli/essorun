@@ -8,6 +8,7 @@
 //! path can change the rules. The last rule that fits counts.
 
 use std::{
+    collections::BTreeSet,
     ffi::{OsStr, OsString},
     fmt::Write,
     path::Path,
@@ -88,6 +89,17 @@ fn profile(plan: &Plan) -> (String, Vec<(String, &OsStr)>) {
     const HIDE: &str = "(deny file-read* file-write* (subpath $))";
     let (outside, inside) = plan.hidden();
     outside.iter().for_each(|path| rule(HIDE, path));
+    // Programs look at every folder on the way to the open ones. When such a
+    // folder is hidden, they may see that it is there, but not what is in it.
+    let open = || plan.readable.iter().chain(&plan.writable);
+    let on_the_way = |hidden: &Path| {
+        let above = open().flat_map(|folder| folder.ancestors().skip(1));
+        let above = above.filter(|folder| folder.starts_with(hidden));
+        above.collect::<BTreeSet<_>>()
+    };
+    for folder in outside.iter().flat_map(|hidden| on_the_way(hidden)) {
+        rule("(allow file-read-metadata (literal $))", folder);
+    }
     for folder in &plan.readable {
         rule("(allow file-read* (subpath $))", folder);
     }
@@ -128,5 +140,30 @@ mod tests {
         let (name, path) = names.last().unwrap();
         assert!(last.contains(&format!("(param \"{name}\")")));
         assert_eq!(*path, OsStr::new(&format!("{bad}/key")));
+    }
+    /// Otherwise `mkdir -p` fails in a cache that is in a hidden folder.
+    #[test]
+    fn a_hidden_folder_on_the_way_can_be_seen_but_not_read() {
+        let plan = Plan {
+            workspace: "/a/work".into(),
+            git_file: None,
+            readable: vec!["/a/work".into()],
+            writable: vec!["/a/temp".into(), "/a/private/caches/one".into()],
+            hidden: vec!["/a/private".into(), "/a/other".into()],
+            internet: false,
+        };
+        let (text, names) = profile(&plan);
+        let seen: Vec<&OsStr> = names
+            .iter()
+            .filter(|(name, _)| {
+                text.contains(&format!(
+                    "(allow file-read-metadata (literal (param \"{name}\")))"
+                ))
+            })
+            .map(|(_, path)| *path)
+            .collect();
+        assert_eq!(seen, ["/a/private", "/a/private/caches"]);
+        let hidden = text.find("(deny file-read*").unwrap();
+        assert!(hidden < text.find("file-read-metadata").unwrap());
     }
 }
