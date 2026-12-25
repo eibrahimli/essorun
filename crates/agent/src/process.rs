@@ -198,7 +198,13 @@ impl Running {
             return cage.members();
         }
         let all = list();
-        if started_in(&all, self.pid).is_none_or(|now| Some(now) == self.started) {
+        let leader = started_in(&all, self.pid);
+        // The list could not be read at the start. As long as we did not collect
+        // the exit status, nobody else can have this number.
+        if self.started.is_none() && self.child.id().is_some() {
+            self.started = leader;
+        }
+        if leader.is_none_or(|now| Some(now) == self.started) {
             for process in family_in(&all, self.pid) {
                 self.seen.insert(process.pid, process.started);
             }
@@ -608,6 +614,45 @@ mod tests {
         assert!(alive());
         let report = running.stop(Duration::from_millis(100)).await;
         assert!(report.left_running.is_empty() && !alive());
+    }
+
+    /// The first look at the list of programs can fail. The other program has a
+    /// group of its own and hides the mark, as the programs of a Mac do.
+    #[tokio::test]
+    async fn the_family_is_found_when_the_start_time_was_unknown() {
+        let temp = tempfile::tempdir().unwrap();
+        let other = "env -i /usr/bin/perl -e 'setpgrp(0, 0); exec \"/bin/sleep\", \"300\"'";
+        let command = AgentCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), format!("{other} & wait").into()],
+            env: Vec::new(),
+        };
+        let started = Running::start(&command, temp.path(), temp.path(), &[]);
+        let (mut running, _stdin, _stdout) = started.unwrap();
+        (running.cage, running.started) = (None, None);
+        let leader = running.pid();
+        let find = || {
+            let all = list().into_iter();
+            all.filter(|one| one.parent == leader && one.group == one.pid)
+                .map(|one| one.pid)
+                .next()
+        };
+        let mut found = None;
+        for _ in 0..100 {
+            found = find();
+            if found.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        let other = found.expect("the other program starts");
+        let report = running.stop(Duration::from_millis(100)).await;
+        assert!(report.left_running.is_empty());
+        let left = list().into_iter().find(|process| process.pid == other);
+        if left.is_some() {
+            let _ = kill(Pid::from_raw(other), Signal::SIGKILL);
+        }
+        assert_eq!(left, None, "a program was left running");
     }
 
     #[cfg(target_os = "linux")]

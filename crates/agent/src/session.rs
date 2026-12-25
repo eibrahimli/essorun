@@ -140,23 +140,25 @@ impl Home {
             codex_login.clone(),
         ];
         let logins = logins.iter().filter_map(|login| login.canonicalize().ok());
-        let mut home = Self {
-            env: Vec::new(),
-            private: logins.collect(),
-        };
+        let mut private: Vec<PathBuf> = logins.collect();
+        // Codex writes the text of conversations into several files in its
+        // folder. Some are databases that come later, with a number in the name.
+        // So the whole folder is hidden, and from the other agents too. Codex
+        // itself runs outside of its sandbox and still reads it.
+        let ours = state.join("codex");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&ours)
+            .map_err(Error::Start)?;
+        let ours = real(&ours)?;
+        private.push(ours.clone());
+        let mut env = Vec::new();
         if kind == AgentKind::Codex {
-            let ours = state.join("codex");
-            let sessions = ours.join("sessions");
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&sessions)
-                .map_err(Error::Start)?;
             link_login(&codex_login, &ours.join("auth.json"))?;
-            home.private.push(real(&sessions)?);
-            home.env = vec![("CODEX_HOME".into(), real(&ours)?.into())];
+            env.push(("CODEX_HOME".into(), ours.into()));
         }
-        Ok(home)
+        Ok(Self { env, private })
     }
 }
 
