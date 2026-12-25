@@ -194,7 +194,7 @@ impl View<'_> {
             _ => match self.understand(text) {
                 Typed::Answer { request, said } => {
                     done = Some(said);
-                    request
+                    *request
                 }
                 Typed::Unclear(help) => {
                     self.tell(&help);
@@ -270,11 +270,11 @@ impl View<'_> {
             ));
         }
         Typed::Answer {
-            request: Request::Answer {
+            request: Box::new(Request::Answer {
                 session: self.session.clone(),
                 question: question.number,
                 choice: choice.id.clone(),
-            },
+            }),
             said: question.you_answered(choice),
         }
     }
@@ -304,7 +304,7 @@ impl View<'_> {
 enum Typed {
     Message,
     Answer {
-        request: Request,
+        request: Box<Request>,
         /// Repeats what was answered.
         said: String,
     },
