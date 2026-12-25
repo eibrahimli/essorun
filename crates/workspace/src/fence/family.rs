@@ -170,8 +170,6 @@ impl Family {
     /// seconds.
     fn stop(&mut self) {
         let end = Instant::now() + LONGEST_STOP;
-        // Most programs are known, and `lsof` can take a second.
-        self.kill_known(&list());
         while self.kill_all() > 0 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -204,21 +202,23 @@ impl Family {
 
     /// Looks in every way. Returns how many programs were still running.
     fn kill_all(&mut self) -> usize {
-        let mut all = list();
-        self.remember(&all);
+        let all = list();
+        let known = self.kill_known(&all);
         let lost = self.lost(&all);
-        if !lost.is_empty() {
+        if lost.is_empty() {
+            known
+        } else {
             let marked = with_mark(&format!("{MARK}={}", self.mark.word), &lost);
             let open = open_files(&lost);
             // Asking took a moment.
-            all = list();
+            let all = list();
             for process in all.iter().filter(|one| lost.contains(&one.pid)) {
                 if marked.contains(&process.pid) || self.mark.is_on(process, &open) {
                     self.seen.insert(process.pid, process.started.clone());
                 }
             }
+            known + self.kill_known(&all)
         }
-        self.kill_known(&all)
     }
 
     /// Programs that could be ours, although nothing leads to them. A program

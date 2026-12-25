@@ -35,6 +35,12 @@ pub enum Error {
     /// Nothing was changed.
     #[error("{0} is not a workspace of this project")]
     NotAWorkspace(PathBuf),
+    /// Nothing was committed, and everything is still in the workspace.
+    #[error(
+        "{0} is larger than 100 MB, and Git hosts such as GitHub refuse such files. Delete it, \
+         name it in .gitignore, or use Git LFS for it"
+    )]
+    TooLarge(PathBuf),
     #[error("Git could not {what}: {reason}")]
     Git { what: &'static str, reason: String },
     #[error("the sandbox for commands does not work on this machine: {0}")]

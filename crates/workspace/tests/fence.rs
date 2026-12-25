@@ -214,9 +214,11 @@ async fn it_cannot_talk_to_other_programs() {
         let attack = format!("perl -e '{script}' {}", quoted(&socket));
         assert_eq!(sh(&place.workspace, &attack), "hello");
         assert_eq!(seen(), 1);
-        for internet in [false, true] {
+        for (internet, own_sockets) in [(false, false), (true, false), (false, true), (true, true)]
+        {
             let mut fence = place.fence();
             fence.internet = internet;
+            fence.own_sockets = own_sockets;
             let outcome = fence.run(&attack).await.unwrap();
             assert!(!outcome.output.contains("hello"), "{outcome:?}");
         }
@@ -227,6 +229,138 @@ async fn it_cannot_talk_to_other_programs() {
     if cfg!(target_os = "linux") {
         assert_eq!(well(&place.fence(), gone).await, "");
     }
+}
+
+/// A setup command has the internet. Then it also has every socket without a
+/// file ("abstract"), such as those of X11 and of an older D-Bus.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_setup_command_cannot_talk_to_an_abstract_socket() {
+    use std::os::linux::net::SocketAddrExt;
+    needs_fence!();
+    let (_temp, folder) = folder();
+    let place = Place::new(&folder);
+    let name = format!("essorun-review-{}", std::process::id());
+    let address = std::os::unix::net::SocketAddr::from_abstract_name(&name).unwrap();
+    talk(std::os::unix::net::UnixListener::bind_addr(&address).unwrap());
+    let script = "use Socket; socket(my $s, PF_UNIX, SOCK_STREAM, 0) or die; \
+        connect($s, pack(q(S), AF_UNIX) . chr(0) . $ARGV[0]) or die; print <$s>";
+    let attack = format!("perl -e '{script}' {name}");
+    assert_eq!(sh(&place.workspace, &attack), "hello");
+    for internet in [false, true] {
+        let mut fence = place.fence();
+        fence.internet = internet;
+        let outcome = fence.run(&attack).await.unwrap();
+        assert!(!outcome.output.contains("hello"), "internet: {internet}");
+    }
+}
+
+/// Sockets are covered when the command starts. A setup can take 30 minutes.
+#[tokio::test]
+async fn a_socket_that_comes_later_is_closed_too() {
+    needs_fence!();
+    let (_temp, folder) = folder();
+    let place = Place::new(&folder);
+    let socket = place.outside.join("s");
+    let script = "use IO::Socket::UNIX; my $s = IO::Socket::UNIX->new($ARGV[0]) or die; print <$s>";
+    let attack = format!(
+        "touch began; while [ ! -S {0} ]; do sleep 0.05; done; perl -e '{script}' {0}",
+        quoted(&socket)
+    );
+    let mut fence = place.fence();
+    fence.longest = Duration::from_secs(5);
+    let began = place.workspace.join("began");
+    let run = tokio::spawn(async move { fence.run(&attack).await.unwrap() });
+    while !began.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    talk(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    let outcome = run.await.unwrap();
+    assert!(!outcome.output.contains("hello"), "{outcome:?}");
+}
+
+/// The user can keep logins somewhere else. Variables say where, and some of
+/// them name several files.
+#[tokio::test]
+async fn a_login_in_another_folder_is_hidden() {
+    needs_fence!();
+    let (_temp, folder) = folder();
+    for name in ["codex", "config/gh"] {
+        fs::create_dir_all(folder.join(name)).unwrap();
+        fs::write(folder.join(name).join("login"), "gold").unwrap();
+    }
+    fs::write(folder.join("kube"), "gold").unwrap();
+    let kube = format!("{0}/none:{0}/kube", folder.display());
+    let environment = [
+        ("CODEX_HOME", &*folder.join("codex")),
+        ("XDG_CONFIG_HOME", &*folder.join("config")),
+        ("KUBECONFIG", Path::new(&kube)),
+    ];
+    if !again("a_login_in_another_folder_is_hidden", &environment) {
+        return;
+    }
+    let codex = PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+    let home = codex.parent().unwrap();
+    let place = Place::new(home);
+    let secrets = ["codex/login", "config/gh/login", "kube"].map(|name| quoted(&home.join(name)));
+    let read = format!("cat {}", secrets.join(" "));
+    assert_eq!(sh(home, &read), "goldgoldgold");
+    let outcome = place.fence().run(&read).await.unwrap();
+    assert!(!outcome.output.contains("gold"), "{outcome:?}");
+}
+
+/// Programs that need sockets of their own get them only when they are allowed.
+#[tokio::test]
+async fn a_command_can_have_its_own_sockets() {
+    needs_fence!();
+    // The path of a socket can only be short.
+    let (_temp, folder) = folder();
+    let place = Place::new(&folder);
+    let mut fence = place.fence();
+    let own = "perl -e 'use IO::Socket::UNIX; my $l = IO::Socket::UNIX->new(Local => q(s), \
+        Listen => 1) or die qq($!); my $s = IO::Socket::UNIX->new(q(s)) or die; print q(own)'";
+    // Two ends that belong together are always allowed. Node.js needs them.
+    let pair = "perl -e 'use Socket; socketpair(my $a, my $b, AF_UNIX, SOCK_STREAM, 0) or die; \
+        print q(pair)'";
+    assert_eq!(well(&fence, pair).await, "pair");
+    if cfg!(target_os = "linux") {
+        let outcome = fence.run(own).await.unwrap();
+        assert!(
+            outcome.output.contains("Operation not permitted"),
+            "{outcome:?}"
+        );
+    }
+    fence.own_sockets = true;
+    assert_eq!(well(&fence, own).await, "own");
+}
+
+/// Every user of the machine can see how a program was started.
+#[tokio::test]
+async fn nobody_sees_the_command_in_the_list_of_programs() {
+    needs_fence!();
+    let (_temp, folder) = folder();
+    let place = Place::new(&folder);
+    let hidden = folder.join("very-private");
+    fs::create_dir(&hidden).unwrap();
+    let mut fence = place.fence();
+    fence.hidden = vec![hidden];
+    let command = "PASSWORD=open-sesame; touch ready; while [ ! -e seen ]; do sleep 0.1; done; \
+        echo \"$PASSWORD\"; env";
+    let run = tokio::spawn(async move { fence.run(command).await.unwrap() });
+    while !place.workspace.join("ready").exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let seen = runs("open-sesame");
+    // The Mac has no way to keep the names of folders out of the list.
+    let folder_seen = cfg!(target_os = "linux") && runs("very-private");
+    fs::write(place.workspace.join("seen"), "").unwrap();
+    let outcome = run.await.unwrap();
+    assert!(!seen && !folder_seen);
+    assert_eq!(
+        outcome.output.matches("open-sesame").count(),
+        1,
+        "{outcome:?}"
+    );
 }
 
 /// systemd would start a program for us, outside of the fence.

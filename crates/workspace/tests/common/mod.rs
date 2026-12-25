@@ -39,8 +39,12 @@ pub async fn fence_works() -> bool {
 }
 
 pub fn not_tested(why: &str) {
-    // Not `eprintln!`, because the test program hides that.
-    let _ = writeln!(std::io::stderr(), "\n*** NOT TESTED HERE: {why} ***\n");
+    say(&format!("\n*** NOT TESTED HERE: {why} ***\n"));
+}
+
+/// Not `eprintln!`, because the test program hides that.
+pub fn say(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
 }
 
 #[macro_export]
@@ -79,6 +83,7 @@ impl Place {
             cache: None,
             hidden: Vec::new(),
             internet: false,
+            own_sockets: false,
             longest: Duration::from_secs(30),
         }
     }

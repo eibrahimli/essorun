@@ -3,13 +3,17 @@
 //! The whole disk can be read, and nothing can be written except the named
 //! folders. `/run` and `/tmp` are empty, because the sockets of other programs
 //! are there: Docker, systemd, D-Bus, tmux. A read-only disk does not stop a
-//! program from talking to a socket, so sockets elsewhere are covered too.
+//! program from talking to a socket. So Linux refuses to make Unix sockets
+//! ([`calls`]). When the command needs its own ones, the sockets that exist
+//! are covered instead.
 
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
     fs,
-    os::unix::fs::FileTypeExt,
+    io::Write,
+    net::Shutdown,
+    os::unix::{fs::FileTypeExt, net::UnixStream},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -20,11 +24,15 @@ use nix::{
 };
 use tokio::process::Command;
 
-use super::{Plan, fence_program};
+use super::{Plan, Start, calls, fence_program};
 use crate::Result;
 
-/// The first shell gives bubblewrap a second line for its own report.
-const START: &str = r#"exec 3>&0 "$0" --json-status-fd 3 "$@""#;
+/// Line 1 comes as a socket, so it works in both directions. bubblewrap reads the
+/// filter from it (4) and reports on it (3), and later the first step does (5).
+/// The names of folders are private too, so they come on line 0 (see [`super::RUN`]).
+const START: &str = r#"exec 3>&1 4<&1 5>&1 1>&2
+if [ -n "$ESSORUN_OUTPUT" ]; then exec 1>"$ESSORUN_OUTPUT"; unset ESSORUN_OUTPUT; fi
+exec "$0" --args 0 --json-status-fd 3 --seccomp 4 -- "$@""#;
 
 const ALWAYS: &[&str] = &[
     "--unshare-user",
@@ -50,21 +58,41 @@ const ALWAYS: &[&str] = &[
     "/tmp",
     "--tmpfs",
     "/run",
+    "--size",
+    "1073741824",
+    "--tmpfs",
+    "/var/tmp",
 ];
 
 /// These are replaced as a whole.
-const REPLACED: &[&str] = &["/tmp", "/run", "/dev", "/proc"];
+const REPLACED: &[&str] = &["/tmp", "/run", "/var/tmp", "/dev", "/proc"];
 
-pub fn command(plan: &Plan, first_step: &[OsString]) -> Result<Command> {
+pub fn start(plan: &Plan, first_step: &[OsString]) -> Result<Start> {
     let bwrap = fence_program(
         "bwrap",
         "bubblewrap is missing. Install the package \"bubblewrap\"",
     )?;
     let mut command = Command::new("/bin/sh");
     command.args(["-c", START]).arg(bwrap);
-    command.args(arguments(plan, &sockets()));
-    command.arg("--").args(first_step).current_dir("/");
-    Ok(command)
+    command.args(first_step).current_dir("/");
+    let sockets = match plan.own_sockets {
+        true => sockets(),
+        false => BTreeSet::new(),
+    };
+    let mut input = Vec::new();
+    for argument in arguments(plan, &sockets) {
+        input.extend_from_slice(argument.as_encoded_bytes());
+        input.push(0);
+    }
+    let (mut report, reporter) = UnixStream::pair()?;
+    report.write_all(&calls::filter(plan.own_sockets))?;
+    report.shutdown(Shutdown::Write)?;
+    Ok(Start {
+        command,
+        input,
+        report: report.into(),
+        reporter: reporter.into(),
+    })
 }
 
 struct Arguments(Vec<OsString>);
@@ -222,6 +250,7 @@ mod tests {
             writable: vec!["/a/temp".into(), "/a/work".into()],
             hidden: vec!["/a".into(), "/a/work/key".into(), "/tmp/x".into()],
             internet: false,
+            own_sockets: true,
         };
         let sockets = ["/a/socket", "/b/socket", "/a/work/socket"].map(PathBuf::from);
         let all = arguments(&plan, &sockets.into());

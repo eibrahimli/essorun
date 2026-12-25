@@ -7,8 +7,9 @@
 //! project. Only content that the commit names gets there.
 
 use std::{
-    fs::{self, File},
+    fs::{self, File, Permissions},
     io::{self, Read, Write},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -73,8 +74,15 @@ pub async fn keep(
     let own = ["config", "--type=path", "--get", "lfs.storage"];
     let own = git.ask(&own).await?.map(|path| line(&path));
     let store = project.git_folder.join(own.as_deref().unwrap_or("lfs"));
+    // The store gets the same rights as the folder of all objects.
+    let mode = project.git_folder.join("objects").metadata()?.mode() & 0o2777;
     let from = from.to_owned();
-    crate::blocking(move || pointers.iter().try_for_each(|one| one.keep(&from, &store))).await
+    crate::blocking(move || {
+        pointers
+            .iter()
+            .try_for_each(|one| one.keep(&from, &store, mode))
+    })
+    .await
 }
 
 /// The new pointers of a tree, without those that stand in the workspace as they
@@ -153,7 +161,7 @@ fn holds(folder: &Path, path: &[u8], text: &[u8]) -> bool {
 }
 
 impl Pointer {
-    fn keep(&self, from: &Path, store: &Path) -> Result<()> {
+    fn keep(&self, from: &Path, store: &Path, mode: u32) -> Result<()> {
         let to = self.file(store);
         if to.symlink_metadata().is_ok_and(|data| data.is_file()) {
             return Ok(());
@@ -169,7 +177,7 @@ impl Pointer {
             return Err(missing());
         }
         let half = store.join("tmp");
-        fs::create_dir_all(&half)?;
+        make_folder(&half, mode)?;
         let half = half.join(format!("essorun-{}-{}", std::process::id(), self.name));
         let copied = copy(&source, &half);
         if !copied
@@ -181,10 +189,27 @@ impl Pointer {
             return Err(missing());
         }
         if let Some(folder) = to.parent() {
-            fs::create_dir_all(folder)?;
+            make_folder(folder, mode)?;
         }
+        fs::set_permissions(&half, Permissions::from_mode(mode & 0o666))?;
         Ok(fs::rename(half, to)?)
     }
+}
+
+/// Makes a folder and those above it that are missing.
+fn make_folder(folder: &Path, mode: u32) -> io::Result<()> {
+    if folder.is_dir() {
+        return Ok(());
+    }
+    if let Some(above) = folder.parent() {
+        make_folder(above, mode)?;
+    }
+    match fs::create_dir(folder) {
+        // Another session was faster.
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        done => done?,
+    }
+    fs::set_permissions(folder, Permissions::from_mode(mode))
 }
 
 /// Returns the size and the SHA-256 of what was written.

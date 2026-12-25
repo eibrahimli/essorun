@@ -131,6 +131,7 @@ async fn run_setup(
         folders::make(folder).map_err(|error| error.to_string())?;
     }
     let fence = Fence {
+        own_sockets: false,
         workspace: info.workspace.clone(),
         temp,
         cache: Some(Cache::Write(cache)),

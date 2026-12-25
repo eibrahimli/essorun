@@ -1134,3 +1134,193 @@ async fn a_file_is_read_from_a_commit() {
     assert!(project.read("nothing", "file").await.is_err());
     assert!(project.read("--all", "file").await.is_err());
 }
+
+/// Large projects are often cloned without all old files.
+#[tokio::test]
+async fn a_partial_clone_can_have_workspaces() {
+    needs_fence!();
+    let sample = Sample::with_remote();
+    sh(
+        &sample.folder,
+        "git -C remote.git config uploadpack.allowFilter true &&
+         git -C remote.git config uploadpack.allowAnySHA1InWant true &&
+         git clone -q --filter=blob:none \"file://$PWD/remote.git\" partial &&
+         cd colleague && echo newest > newest && git add newest &&
+         git commit -q -m newest && git push -q origin main",
+    );
+    let project = Project::open(&sample.folder.join("partial"), None, &[])
+        .await
+        .unwrap();
+    let made = project
+        .create(&sample.place("p"), "essorun/job/p", &[])
+        .await;
+    assert!(made.unwrap().0.folder.join("newest").exists());
+}
+
+/// The user works with only a part of a large project.
+#[tokio::test]
+async fn a_project_with_a_part_of_its_files_loses_nothing() {
+    needs_fence!();
+    let sample = Sample::alone();
+    sample.git("sparse-checkout set --cone sub");
+    let (project, workspace) = sample.workspace(&[]).await;
+    eprintln!(
+        "{}",
+        sh(&workspace.folder, "ls -A; git status --short --branch")
+    );
+    let lost = project.unmerged(&workspace).await.unwrap();
+    assert_eq!(lost, Unmerged::default());
+    fs::write(workspace.folder.join("sub/new"), "x").unwrap();
+    project.commit(&workspace, "work").await.unwrap().unwrap();
+    let changes = sample.git("diff --name-status main essorun/job/a");
+    assert_eq!(changes, "A\tsub/new");
+}
+
+#[tokio::test]
+async fn a_huge_file_is_counted_but_not_committed() {
+    needs_fence!();
+    let sample = Sample::alone();
+    let (project, workspace) = sample.workspace(&[]).await;
+    let folder = &workspace.folder;
+    // It has no content, but reading it would take minutes.
+    sh(
+        folder,
+        "truncate -s 4G 'huge file' && truncate -s 4G sub/file && echo x > new",
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(project.unmerged(&workspace).await.unwrap().files, 3);
+    let error = project.commit(&workspace, "work").await.unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(matches!(&error, Error::TooLarge(file) if file == Path::new("huge file")));
+    assert!(error.to_string().contains(".gitignore"));
+    assert!(folder.join("huge file").exists());
+    assert_eq!(sample.git("rev-parse essorun/job/a"), workspace.start);
+
+    // Two ways out: an ignored file, and a filter that keeps the content away.
+    sample.git("config filter.short.clean 'echo short'");
+    fs::write(folder.join(".gitignore"), "huge*\n").unwrap();
+    fs::write(folder.join(".gitattributes"), "sub/file filter=short\n").unwrap();
+    let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+    assert_eq!(sample.git(&format!("show {commit}:sub/file")), "short");
+}
+
+/// Files that only have a new time are not changed, and nothing is read twice.
+#[tokio::test]
+async fn a_touched_file_is_not_lost_work() {
+    needs_fence!();
+    let sample = Sample::alone();
+    let (project, workspace) = sample.workspace(&[]).await;
+    sh(
+        &workspace.folder,
+        "touch -t 203001010000 file; echo three > sub/file",
+    );
+    assert_eq!(project.unmerged(&workspace).await.unwrap().files, 1);
+    project.commit(&workspace, "work").await.unwrap().unwrap();
+    assert_eq!(project.unmerged(&workspace).await.unwrap().files, 0);
+    // The index knows the new files, so "git status" does not read them.
+    let dirty = sh(&workspace.folder, "git diff-files --name-only");
+    assert_eq!(dirty, "");
+}
+
+/// The daemon closes its files to others. The user's project stays as it was.
+#[tokio::test]
+async fn git_keeps_the_rights_of_the_project() {
+    needs_fence!();
+    if std::env::var_os("ESSORUN_TEST_AGAIN").is_none() {
+        // The same test in a program that has the setting of the daemon.
+        let test = std::env::current_exe().unwrap();
+        let script = format!(
+            "umask 077; ESSORUN_TEST_AGAIN=1 exec {} --exact git_keeps_the_rights_of_the_project",
+            quoted(&test)
+        );
+        sh(Path::new("/"), &script);
+        return;
+    }
+    // The user and the group, only the user, and a project for a group.
+    for (umask, shared, folders, files) in [
+        ("022", "false", 0o755, 0o644),
+        ("002", "false", 0o775, 0o664),
+        ("077", "false", 0o700, 0o600),
+        ("022", "group", 0o2775, 0o664),
+    ] {
+        let (_temp, folder) = folder();
+        let top = folder.join("project");
+        fs::create_dir(&top).unwrap();
+        let init = format!("umask {umask}; git init -q -b main --shared={shared} .;");
+        sh(&top, &(init + SETUP));
+        sh(
+            &top,
+            &format!(
+                "git config filter.large.clean 'sh {}'",
+                folder.join("large.sh").display()
+            ),
+        );
+        fs::write(folder.join("large.sh"), LARGE).unwrap();
+        let before = fs::read_dir(top.join(".git/objects")).unwrap().count();
+        let project = Project::open(&top, None, &[]).await.unwrap();
+        let place = folder.join("workspaces/a");
+        let (workspace, _) = project
+            .create(&place, "one/two", &[".env".into()])
+            .await
+            .unwrap();
+        fs::write(place.join(".gitattributes"), "*.bin filter=large\n").unwrap();
+        fs::write(place.join("a.bin"), "large\n").unwrap();
+        project.commit(&workspace, "work").await.unwrap().unwrap();
+        let git = top.join(".git");
+        let mode = |path: PathBuf| path.metadata().unwrap().mode() & 0o7777;
+        for name in [
+            "objects/pack",
+            "refs/heads/one",
+            "logs/refs/heads/one",
+            "lfs",
+            "lfs/objects",
+        ] {
+            assert_eq!(
+                mode(git.join(name)) & 0o777,
+                folders & 0o777,
+                "{umask} {shared} {name}"
+            );
+        }
+        assert!(fs::read_dir(git.join("objects")).unwrap().count() >= before);
+        for name in ["refs/heads/one/two", "logs/refs/heads/one/two"] {
+            assert_eq!(mode(git.join(name)), files, "{umask} {shared} {name}");
+        }
+        // Our own folder stays closed, whatever the project allows.
+        assert_eq!(mode(place), 0o700);
+    }
+}
+
+/// Shows in the log of every system what a user waits for.
+#[tokio::test]
+async fn how_long_a_session_waits() {
+    needs_fence!();
+    let sample = Sample::alone();
+    let project = sample.open().await;
+    let mut times = Vec::new();
+    let mut last = std::time::Instant::now();
+    let mut lap = |what: &str| {
+        times.push(format!("{what} {} ms", last.elapsed().as_millis()));
+        last = std::time::Instant::now();
+    };
+    let place = sample.place("a");
+    let (workspace, _) = project
+        .create(&place, "new", &[".env".into()])
+        .await
+        .unwrap();
+    lap("create");
+    let nothing = common::Place::new(&sample.folder).fence();
+    nothing.run("true").await.unwrap();
+    lap("an empty command");
+    fs::write(place.join("new"), "x").unwrap();
+    project.unmerged(&workspace).await.unwrap();
+    lap("count");
+    project.commit(&workspace, "work").await.unwrap().unwrap();
+    lap("commit");
+    project.remove(&workspace).await.unwrap();
+    lap("remove");
+    common::say(&format!("TIMES: {}", times.join(", ")));
+}
