@@ -754,6 +754,19 @@ async fn codex_itself_deletes_its_copy_of_a_conversation() {
     assert!(codex.delete(TALK).await.unwrap());
 }
 
+/// Codex removes this file only when it ends in the normal way.
+#[tokio::test]
+async fn what_a_killed_codex_left_is_deleted_too() {
+    let codex = FakeCodex::new(DELETES);
+    let folder = codex.home().join("shell_snapshots");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (ours, other) = (format!("{TALK}.17982.sh"), "another.17982.sh");
+    std::fs::write(folder.join(&ours), "shopt -s checkwinsize").unwrap();
+    std::fs::write(folder.join(other), "shopt -s checkwinsize").unwrap();
+    assert!(codex.delete(TALK).await.unwrap());
+    assert!(!folder.join(&ours).exists() && folder.join(other).exists());
+}
+
 /// The real one says "failed" for a conversation that it does not know.
 #[tokio::test]
 async fn only_what_is_left_decides_and_not_what_codex_says() {

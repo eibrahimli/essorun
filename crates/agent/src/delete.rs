@@ -73,7 +73,10 @@ async fn codex(
     let worked = run(program, &options.limits.workspace, environment, id).await?;
     let folder = options.state.join("codex");
     let id = id.to_owned();
-    let look = move || is_left(&folder, &id, !worked);
+    let look = move || {
+        remove_shell_settings(&folder, &id);
+        is_left(&folder, &id, !worked)
+    };
     // When nobody can look, nobody can promise that it is gone.
     Ok(!tokio::task::spawn_blocking(look).await.unwrap_or(true))
 }
@@ -106,6 +109,20 @@ async fn run(
                 let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
             }
             Err(Error::Timeout { what: WHAT })
+        }
+    }
+}
+
+/// While a conversation is open, Codex keeps the settings of the user's shell in a
+/// file with its name. After a `kill -9` this file stays, also when Codex deletes
+/// the conversation. [`is_left`] notices when it cannot be removed.
+fn remove_shell_settings(folder: &Path, id: &str) {
+    let files = fs::read_dir(folder.join("shell_snapshots"));
+    for file in files.into_iter().flatten().flatten() {
+        let name = file.file_name();
+        let of_this_one = name.to_string_lossy().starts_with(&format!("{id}."));
+        if of_this_one && file.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = fs::remove_file(file.path());
         }
     }
 }

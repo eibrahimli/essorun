@@ -60,7 +60,7 @@ Each step has its own pull request, and each one builds on the one before it.
 | Step | Status |
 | --- | --- |
 | 1. Proof | Built, and tested on Ubuntu and on the Mac ([results](../results/step-1-proof.md)) |
-| 2. Daemon | Built, and reviewed now. How to use it is on the [page about the command-line tool](../command-line.md) |
+| 2. Daemon | Built, reviewed, and tried with real agents on Ubuntu. On the Mac only the automatic tests ran. How to use it is on the [page about the command-line tool](../command-line.md) |
 | 3. Jobs | The time rules are built. Running jobs comes next |
 | 4. Shared core | Built. Findings of the review are being fixed |
 | 5. Server | Not started |

@@ -13,6 +13,8 @@ essorun daemon install
 essorun status
 ```
 
+The first build takes about 20 minutes on a small server. Later ones are much faster.
+
 `essorun daemon install` does two things, and needs no `sudo`:
 
 1. It installs [the connectors](results/step-1-proof.md) for the agents with `npm`, into the folder of Essorun. `essorun connectors install` does only this.
@@ -61,7 +63,8 @@ essorun open 4f7a
 | Remove a session for good | `essorun delete 4f7a` |
 
 - `open` shows the number of each question, so that you never answer one that you did not read.
-- You can send several messages. Each one goes to the agent when it is done with the one before. After you stop the agent, or after a failure, nothing goes by itself: the conversation names what still waits. `continue` sends it, and a second `cancel` drops it.
+- While the agent works, it takes no new message. Wait for its answer, or stop it with `cancel`.
+- Sometimes a message could not be sent, for example because the agent did not start. Then it waits, and the conversation says so. It goes to the agent before your next message. `continue` sends it at once, and `cancel` drops it.
 - `delete` refuses when the workspace has work that is not merged yet. `--anyway` removes it all the same. It also deletes the agent's own copy of the conversation. [Codex can keep old text](open-questions.md) in unused parts of its database files for a while.
 
 ## What the states mean
