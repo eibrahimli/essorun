@@ -4,7 +4,7 @@
 
 ## Decision
 
-A small mark made of the three bands of the logo shows the status of every session and run. The bands move while an agent works, and stand still in every other status. The full list is in [UI](../ui.md#look).
+A small mark made of the three bands of the logo shows the status of every session and run. The bands move while an agent works, and stand still in every other status. The full list is in [UI](../ui.md#status-marks).
 
 ## Why
 

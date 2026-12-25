@@ -32,7 +32,7 @@ The font is IBM Plex Sans. Code, commands and the terminal use IBM Plex Mono.
 
 Small things such as buttons have the small corners, and large things such as a window on top of the page have the large ones.
 
-**Colours**
+### Colours
 
 In Figma each colour exists twice, for example `Dark/Text` and `Light/Text`.
 
@@ -57,7 +57,7 @@ In Figma each colour exists twice, for example `Dark/Text` and `Light/Text`.
 
 The status marks also use three greys for their bands: Band off, Band low and Band middle.
 
-**Status marks**
+### Status marks
 
 A small mark made of three bands stands next to every session and run.
 
@@ -74,6 +74,10 @@ A small mark made of three bands stands next to every session and run.
 A word or a heading says the same, so nobody has to rely on colour alone. The small rows of the last runs of a job show only marks, and the page of that job has the words.
 
 ## The Mac app
+
+| Dark | Light |
+| --- | --- |
+| <img src="images/mac-main-window-dark.png" alt="The main window on the Mac, dark: the list on the left, a conversation with Codex and a question for permission" width="430"> | <img src="images/mac-main-window-light.png" alt="The same window on the Mac, light" width="430"> |
 
 ```
 ┌───────────────┬──────────────────────────────┬ ─ ─ ─ ─ ─ ─ ┐
@@ -93,6 +97,10 @@ A word or a heading says the same, so nobody has to rely on colour alone. The sm
 - The terminal takes the place of the conversation, and a button leads back to the chat.
 
 ## The phone app
+
+| Dark | Light |
+| --- | --- |
+| <img src="images/phone-home-dark.png" alt="Home on the phone, dark: two agents that need an answer, a failed job, a finished job and three working agents" width="300"> | <img src="images/phone-home-light.png" alt="The same screen on the phone, light" width="300"> |
 
 ```
 ┌──────────────────────────────┐
@@ -138,7 +146,7 @@ There are 39 screens for the phone and 25 for the Mac.
 | Main | Home, conversation, new session, choose a machine, changed files, terminal, terminal with keyboard | Main window, two agents, new session, changed files, terminal |
 | Projects | Projects, earlier sessions with a menu, delete a session, project settings | Project, project settings |
 | Jobs | Jobs, one job, a failed run, new job | Jobs, new job |
-| First start | Welcome, recovery key, check the words, add a machine with the camera or a typed code, machine added | Welcome, recovery key, add a machine, connect this Mac |
+| First start | Welcome, recovery key, check the words, add a machine with the camera, add a machine with a typed code, machine added | Welcome, recovery key, add a machine, connect this Mac |
 | Getting back in | The three ways, type the 24 words | The three ways, type the 24 words |
 | Settings | Machines and settings, one machine, one device, add a device, recovery key, notifications, look | Machines, devices, add a phone, remove a device, recovery key, notifications, look |
 | Empty | No sessions, no jobs, nothing needs you | No projects |
