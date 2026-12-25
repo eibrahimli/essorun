@@ -254,7 +254,7 @@ impl Game {
             let secret = self.noise.bytes(32).try_into().unwrap();
             forged.set_main(forged.link.epoch + 1, &secret);
             self.secrets.insert(secret);
-            if self.noise.below(4) == 0 {
+            if self.noise.below(2) == 0 {
                 let letter = self.noise.below(forged.letters.len());
                 forged.letters[letter] = self.noise.bytes(80);
             }
