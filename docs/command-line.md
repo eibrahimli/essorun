@@ -52,6 +52,7 @@ essorun open 4f7a
 
 - `start` makes a workspace with a branch of its own, starts the agent and sends your message.
 - `open` shows the conversation and follows it. You can type messages, and answer a question with the number of a choice. Closing it or pressing Ctrl+C does not stop the agent.
+- A text with several lines can be pasted into `open`. Press Enter to send it as one message. A few old terminals do not tell programs what is pasted. There it is sent at once, and a slow connection can split it.
 - A session can be named by the first letters of its id.
 - `essorun agents` lists the models and settings. Choose one with `--set`, for example `--set model=haiku`.
 
