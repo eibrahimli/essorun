@@ -378,7 +378,7 @@ fn after_a_cancel_nothing_is_sent_by_itself() {
         "user: say three",
         "Working",
         "text: two",
-        "Working: Now your message \"say three\" is sent.",
+        "Working: Now the message \"say three\" is sent.",
         "text: three",
         "Ready",
     ];

@@ -1,0 +1,822 @@
+//! Jobs with the real program. The clock of the jobs stands still, and only the
+//! test moves it. A second repository on this machine is the remote, and a small
+//! script stands in for GitHub's `gh`.
+
+use std::path::PathBuf;
+
+use essorun_core::{
+    api::{
+        Item, JobInfo, JobResult, JobSettings, Moment, Problem, ProjectSettings, Reply, Request,
+        RunInfo, RunState, SessionState,
+    },
+    id::Id,
+    schedule::{Repeat, Schedule},
+};
+use serde_json::{Value, json};
+
+use crate::machine::{Machine, eventually, git};
+
+/// 24 December 2026, 07:00 in Berlin.
+const MORNING: i64 = 1_798_092_000_000;
+const DAY: i64 = 24 * 60;
+/// Git turns this address into the folder of the second repository.
+const ADDRESS: &str = "https://github.com/ada/my-app.git";
+const PULL: &str = "https://github.com/ada/my-app/pull/1";
+
+/// It remembers every pull request in `pulls.log`. With a file `gh-says` it only
+/// writes that text and fails.
+const GH: &str = r#"#!/bin/sh
+cd "$(dirname "$0")/.."
+echo "$@" >> gh.log
+[ -e gh-says ] && { cat gh-says >&2; exit 1; }
+for arg; do case "$arg" in --head=*) head=${arg#--head=};; esac; done
+case "$2" in
+  list) grep -qxF "$head" pulls.log 2>/dev/null && echo "https://github.com/ada/my-app/pull/1" ;;
+  create) echo "$head" >> pulls.log; cat > pull-text; echo "Creating pull request"; echo
+    [ -e gh-forgets ] || echo "https://github.com/ada/my-app/pull/1" ;;
+esac
+exit 0
+"#;
+
+pub struct Jobs {
+    pub machine: Machine,
+}
+
+impl Jobs {
+    pub fn new(check: Option<&str>, limits: Value) -> Self {
+        Self::on(Machine::new(), check, limits)
+    }
+
+    pub fn on(mut machine: Machine, check: Option<&str>, limits: Value) -> Self {
+        for (name, value) in limits.as_object().unwrap() {
+            machine.settings["limits"][name] = value.clone();
+        }
+        machine.settings["limits"]["clock"] = json!(20);
+        let home = machine.home().to_owned();
+        machine.settings["clock"] = json!(home.join("clock"));
+        let project = machine.project();
+        git(&home, &["clone", "-q", "--bare", "my-app", "remote.git"]);
+        git(&project, &["remote", "add", "origin", ADDRESS]);
+        let instead = format!("url.{}.insteadOf", home.join("remote.git").display());
+        git(&project, &["config", &instead, ADDRESS]);
+        std::fs::create_dir(machine.programs_first()).unwrap();
+        let gh = machine.programs_first().join("gh");
+        std::fs::write(&gh, GH).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(&gh, mode).unwrap();
+
+        let mut jobs = Self { machine };
+        jobs.set_clock(0);
+        jobs.machine.start();
+        let settings = ProjectSettings {
+            check: check.map(Into::into),
+            ..jobs.machine.project_settings()
+        };
+        let added = jobs.machine.ask(Request::AddProject(settings));
+        assert_eq!(added, Reply::Done);
+        jobs
+    }
+
+    /// Minutes after 07:00.
+    pub fn set_clock(&self, minutes: i64) {
+        let new = self.machine.home().join("new-clock");
+        std::fs::write(&new, at(minutes).0.to_string()).unwrap();
+        std::fs::rename(new, self.machine.home().join("clock")).unwrap();
+    }
+
+    pub fn try_to_add(&self, job: &JobSettings) -> Reply {
+        self.machine.ask(Request::AddJob(job.clone()))
+    }
+
+    pub fn add(&self, job: &JobSettings) -> JobInfo {
+        match self.try_to_add(job) {
+            Reply::Job(info) => info,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    pub fn info(&self, job: &JobSettings) -> JobInfo {
+        let Reply::Jobs(all) = self.machine.ask(Request::Jobs) else {
+            panic!("no list of jobs")
+        };
+        all.into_iter().find(|one| one.job.id == job.id).unwrap()
+    }
+
+    pub fn last_run(&self, job: &JobSettings) -> Option<RunInfo> {
+        self.info(job).last_runs.into_iter().next()
+    }
+
+    /// Waits until the newest run of the job is in this state.
+    pub fn wait_for(&self, job: &JobSettings, state: RunState) -> RunInfo {
+        let mut last = None;
+        eventually(&format!("the run is {state:?}"), || {
+            let run = self.last_run(job)?;
+            if last.as_ref() != Some(&run.state) {
+                eprintln!("the run is {:?}: {:?}", run.state, run.reason);
+                last = Some(run.state);
+            }
+            (run.state == state).then_some(run)
+        })
+    }
+
+    pub fn run_now(&self, job: &JobSettings) -> Id {
+        let (id, job) = (Id::random(), job.id.clone());
+        let request = Request::RunJob {
+            id: id.clone(),
+            job,
+        };
+        let reply = self.machine.ask(request);
+        assert!(matches!(reply, Reply::Run(_)), "{reply:?}");
+        id
+    }
+
+    pub fn git(&self, args: &[&str]) -> String {
+        git(&self.machine.project(), args)
+    }
+
+    /// The files that the last commit of the branch changed.
+    pub fn files(&self, run: &RunInfo) -> Vec<String> {
+        let branch = run.branch.as_deref().unwrap();
+        let args = ["diff", "--name-only", "main", branch];
+        self.git(&args).lines().map(Into::into).collect()
+    }
+
+    /// The branches of the runs on the remote.
+    pub fn pushed(&self) -> Vec<String> {
+        let list = [
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/essorun",
+        ];
+        let all = git(&self.machine.home().join("remote.git"), &list);
+        all.lines().map(Into::into).collect()
+    }
+
+    pub fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.machine.home().join(name)).unwrap_or_default()
+    }
+
+    pub fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.machine.home().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn pause(&self, job: &JobSettings, paused: bool) -> JobInfo {
+        let request = Request::PauseJob {
+            job: job.id.clone(),
+            paused,
+        };
+        match self.machine.ask(request) {
+            Reply::Job(info) => info,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn retry(&self, run: &RunInfo) -> Reply {
+        let run = run.id.clone();
+        self.machine.ask(Request::RetryRun { run })
+    }
+}
+
+pub fn at(minutes: i64) -> Moment {
+    Moment(MORNING + minutes * 60_000)
+}
+
+/// Every day at 07:15.
+pub fn job(message: &str) -> JobSettings {
+    JobSettings {
+        id: Id::random(),
+        name: "nightly".into(),
+        project: "my-app".into(),
+        agent: "codex".into(),
+        message: message.into(),
+        settings: Default::default(),
+        schedule: Schedule {
+            repeat: Repeat::Daily {
+                time: "07:15".parse().unwrap(),
+            },
+            zone: "Europe/Berlin".into(),
+        },
+        result: JobResult::Commit,
+        check: false,
+    }
+}
+
+fn reason(run: &RunInfo) -> &str {
+    run.reason.as_deref().unwrap_or_default()
+}
+
+/// "Try it" of step 3, with the real workspaces.
+#[test]
+fn a_job_starts_at_its_time_and_commits_on_its_own_branch() {
+    let jobs = Jobs::on(
+        Machine::with_real_workspaces(true),
+        Some("test -s new"),
+        json!({}),
+    );
+    // None of these may run, not even with the login of the user.
+    let hooks = jobs.machine.project().join(".git/hooks");
+    let ran = jobs.machine.home().join("hooks-ran");
+    for name in [
+        "pre-commit",
+        "prepare-commit-msg",
+        "commit-msg",
+        "post-commit",
+        "pre-push",
+        "post-checkout",
+        "reference-transaction",
+    ] {
+        let hook = hooks.join(name);
+        let text = format!("#!/bin/sh\necho {name} >> '{}'\n", ran.display());
+        std::fs::write(&hook, text).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(&hook, mode).unwrap();
+    }
+    let mut job = job("write new hello\nsay I wrote it for @ada");
+    job.check = true;
+    job.result = JobResult::PullRequest;
+    assert_eq!(jobs.add(&job).next, Some(at(15)));
+    jobs.set_clock(14);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(jobs.last_run(&job), None);
+
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Finished);
+    assert_eq!(run.planned, Some(at(15)));
+    let branch = "essorun/nightly/2026-12-24-0715";
+    assert_eq!(run.branch.as_deref(), Some(branch));
+    assert_eq!(jobs.info(&job).next, Some(at(15 + DAY)));
+    assert_eq!(jobs.files(&run), ["new"]);
+    // The author is the Git user of this machine, and nobody else is named.
+    let shown = jobs.git(&["log", "-1", "--format=%an <%ae>, %cn%n%B", branch]);
+    let expected = format!(
+        "Test <test@example.com>, Test\nnightly\n\nwrite new hello\n\nEssorun-Run: {}",
+        run.id
+    );
+    assert_eq!(shown, expected);
+    assert_eq!(run.commit, Some(jobs.git(&["rev-parse", branch])));
+
+    assert_eq!(jobs.pushed(), [branch]);
+    assert_eq!(run.pull_request.as_deref(), Some(PULL));
+    assert_eq!(jobs.read("pulls.log"), format!("{branch}\n"));
+    // In a block of code, "@ada" tells nobody anything.
+    let text = jobs.read("pull-text");
+    let block = "```text\nI wrote it for @ada\n```\n";
+    assert_eq!(text, format!("The last answer of the agent:\n\n{block}"));
+    let asked = jobs.read("gh.log");
+    let create = asked.lines().last().unwrap();
+    for part in [
+        "--repo=github.com/ada/my-app",
+        &format!("--head={branch}"),
+        "--base=main",
+        "--title=nightly: write new hello",
+    ] {
+        assert!(create.contains(part), "{part} is not in {create}");
+    }
+    assert!(!ran.exists(), "{}", jobs.read("hooks-ran"));
+
+    // Its session is a normal one now.
+    let session = run.session.clone().unwrap();
+    assert_eq!(jobs.machine.info(&session).run, Some(run.id.clone()));
+    jobs.machine.wait_for(&session, SessionState::Ready);
+    jobs.machine.say(&session, "write more x\nsay done");
+    jobs.machine.wait_for_word(&session, "done");
+    jobs.machine.wait_for(&session, SessionState::Ready);
+    let same = jobs.last_run(&job).unwrap();
+    assert_eq!(same, run);
+    assert_eq!(jobs.files(&run), ["new"]);
+}
+
+#[test]
+fn a_late_job_starts_only_within_ten_minutes() {
+    let mut jobs = Jobs::new(None, json!({}));
+    let job = job("say hello");
+    jobs.add(&job);
+    jobs.machine.stop();
+    jobs.set_clock(20);
+    jobs.machine.start();
+    jobs.wait_for(&job, RunState::NothingChanged);
+    assert_eq!(jobs.machine.messages().len(), 1);
+
+    jobs.machine.stop();
+    jobs.set_clock(DAY + 26);
+    jobs.machine.start();
+    let run = jobs.wait_for(&job, RunState::Skipped);
+    assert!(reason(&run).contains("more than 10 minutes late"));
+    assert_eq!((run.planned, run.session), (Some(at(DAY + 15)), None));
+
+    // Off for a week. That is one line in the list, and then it goes on.
+    jobs.machine.stop();
+    jobs.set_clock(8 * DAY);
+    jobs.machine.start();
+    eventually("it is skipped", || {
+        (jobs.info(&job).last_runs.len() == 3).then_some(())
+    });
+    assert_eq!(jobs.info(&job).next, Some(at(8 * DAY + 15)));
+    jobs.set_clock(8 * DAY + 15);
+    jobs.wait_for(&job, RunState::NothingChanged);
+    assert_eq!(jobs.machine.messages().len(), 2);
+}
+
+/// A job that runs once stays in the list, and the user can still start it.
+#[test]
+fn a_missed_single_job_can_be_started_by_hand() {
+    let mut jobs = Jobs::new(None, json!({}));
+    let mut job = job("write new x");
+    job.schedule.repeat = Repeat::Once {
+        date: "2026-12-24".into(),
+        time: "07:15".parse().unwrap(),
+    };
+    jobs.add(&job);
+    jobs.machine.stop();
+    jobs.set_clock(60);
+    jobs.machine.start();
+    jobs.wait_for(&job, RunState::Skipped);
+    assert_eq!(jobs.info(&job).next, None);
+    jobs.run_now(&job);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    // The name shows when it really ran.
+    assert_eq!(
+        run.branch.as_deref(),
+        Some("essorun/nightly/2026-12-24-0800")
+    );
+}
+
+#[test]
+fn a_run_that_needs_the_user_waits_without_a_limit() {
+    let jobs = Jobs::new(None, json!({ "work": 500, "cancel": 300 }));
+    let job = job("ask Delete everything\nwrite new x");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let first = jobs.wait_for(&job, RunState::NeedsYou);
+    // The limit is for work only.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    jobs.set_clock(DAY + 15);
+    let second = jobs.wait_for(&job, RunState::Skipped);
+    assert!(reason(&second).contains("was not over yet"), "{second:?}");
+    let busy = Request::RunJob {
+        id: Id::random(),
+        job: job.id.clone(),
+    };
+    assert_eq!(jobs.machine.ask(busy), Reply::Problem(Problem::JobBusy));
+
+    let session = first.session.unwrap();
+    let question = jobs.machine.wait_for_question(&session);
+    let answered = jobs.machine.answer(&session, question, "allow");
+    assert_eq!(answered, Reply::Done);
+    let first = eventually("it goes on", || {
+        let runs = jobs.info(&job).last_runs;
+        let first = runs.into_iter().find(|run| run.id == session)?;
+        (first.state == RunState::FinishedNotChecked).then_some(first)
+    });
+    assert_eq!(jobs.files(&first), ["new"]);
+}
+
+#[test]
+fn two_jobs_start_at_the_same_moment() {
+    let jobs = Jobs::new(None, json!({}));
+    let first = job("write new one");
+    let mut second = job("write new two");
+    // In the name of a branch, both are the same.
+    second.name = "nightly?".into();
+    jobs.add(&first);
+    jobs.add(&second);
+    jobs.set_clock(15);
+    let first = jobs.wait_for(&first, RunState::FinishedNotChecked);
+    let second = jobs.wait_for(&second, RunState::FinishedNotChecked);
+    let mut branches = [first.branch.unwrap(), second.branch.unwrap()];
+    branches.sort();
+    let name = "essorun/nightly/2026-12-24-0715";
+    assert_eq!(branches, [name.to_owned(), format!("{name}-2")]);
+    assert_eq!(jobs.machine.messages().len(), 2);
+}
+
+#[test]
+fn a_paused_or_removed_job_starts_nothing() {
+    let jobs = Jobs::new(None, json!({}));
+    let paused = job("say paused");
+    jobs.add(&paused);
+    assert_eq!(jobs.pause(&paused, true).next, None);
+    let mut removed = job("wait 500\nwrite new x");
+    removed.name = "removed".into();
+    jobs.add(&removed);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&removed, RunState::Working);
+    let remove = || {
+        let job = removed.id.clone();
+        jobs.machine.ask(Request::RemoveJob { job })
+    };
+    assert_eq!((remove(), remove()), (Reply::Done, Reply::Done));
+    assert!(matches!(
+        jobs.try_to_add(&removed),
+        Reply::Problem(Problem::NotFound { .. })
+    ));
+    // Its run goes on to the end, and everything of it stays.
+    let session = run.session.clone().unwrap();
+    jobs.machine.wait_for(&session, SessionState::Ready);
+    assert_eq!(jobs.files(&run), ["new"]);
+    assert_eq!(jobs.last_run(&paused), None);
+
+    jobs.set_clock(DAY);
+    assert_eq!(jobs.pause(&paused, false).next, Some(at(DAY + 15)));
+    jobs.set_clock(DAY + 15);
+    jobs.wait_for(&paused, RunState::NothingChanged);
+    assert_eq!(jobs.machine.messages().len(), 2);
+}
+
+/// The check asks the fake agent to do something, so that the next one passes.
+#[test]
+fn the_agent_gets_two_chances_to_correct_a_failed_check() {
+    let check = "echo x >> checks; [ $(wc -l < checks) -ge 3 ] && exit 0; \
+         echo 'write corrected yes'; exit 7";
+    let jobs = Jobs::new(Some(check), json!({}));
+    let mut job = job("write new x");
+    job.check = true;
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Finished);
+    assert_eq!(jobs.files(&run), ["checks", "corrected", "new"]);
+    let messages = jobs.machine.messages();
+    assert_eq!(messages.len(), 3, "{messages:#?}");
+    let told = &messages[1];
+    assert!(told.contains("ended with the code 7") && told.contains("write corrected"));
+    // The user sees that Essorun wrote this, and not they.
+    let session = run.session.unwrap();
+    let story = jobs.machine.story(&session);
+    let ours = |line: &&String| line.starts_with("notice: Essorun wrote to the agent:");
+    assert_eq!(story.iter().filter(ours).count(), 2, "{story:#?}");
+}
+
+#[test]
+fn after_the_third_failed_check_the_work_is_kept_but_not_sent() {
+    let jobs = Jobs::new(Some("echo no; false"), json!({}));
+    let mut job = job("write new x");
+    job.check = true;
+    job.result = JobResult::PullRequest;
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    assert_eq!(reason(&run), "The check failed 3 times.");
+    assert_eq!(jobs.files(&run), ["new"]);
+    assert_eq!(jobs.machine.messages().len(), 3);
+    assert_eq!((jobs.pushed().len(), run.pull_request.as_ref()), (0, None));
+    // There is nothing that could be tried again.
+    assert_eq!(jobs.retry(&run), Reply::Problem(Problem::NothingToRetry));
+}
+
+#[test]
+fn a_check_that_never_ends_is_stopped() {
+    let jobs = Jobs::new(Some("sleep 300"), json!({ "check": 200 }));
+    let mut job = job("write new x");
+    job.check = true;
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    assert_eq!(reason(&run), "The check failed 3 times.");
+    let told = jobs.machine.messages().pop().unwrap();
+    assert!(told.contains("took longer than"), "{told}");
+}
+
+#[test]
+fn an_agent_that_works_too_long_is_stopped_and_its_work_is_kept() {
+    let jobs = Jobs::new(None, json!({ "work": 400 }));
+    let mut job = job("write new x\nwait 60000");
+    job.result = JobResult::PullRequest;
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    assert!(reason(&run).contains("longest time for a run"), "{run:?}");
+    assert_eq!(jobs.files(&run), ["new"]);
+    assert!(jobs.pushed().is_empty());
+}
+
+#[test]
+fn a_push_that_fails_is_tried_again_by_the_user() {
+    let jobs = Jobs::new(None, json!({}));
+    let mut job = job("write new x");
+    job.result = JobResult::PullRequest;
+    jobs.add(&job);
+    let remote = jobs.machine.home().join("remote.git");
+    let away = jobs.machine.home().join("away.git");
+    std::fs::rename(&remote, &away).unwrap();
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    assert!(reason(&run).contains("could not be pushed"), "{run:?}");
+    // The commit stays.
+    assert_eq!(jobs.files(&run), ["new"]);
+
+    std::fs::rename(&away, &remote).unwrap();
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(run.pull_request.as_deref(), Some(PULL));
+    assert_eq!(jobs.pushed().len(), 1);
+    assert_eq!(jobs.retry(&run), Reply::Problem(Problem::NothingToRetry));
+    assert_eq!(jobs.machine.messages().len(), 1);
+}
+
+#[test]
+fn there_is_only_one_pull_request_after_a_failure() {
+    let jobs = Jobs::new(None, json!({}));
+    let mut job = job("write new x");
+    job.result = JobResult::PullRequest;
+    jobs.add(&job);
+    let says = jobs.write("gh-says", "To get started, please run:  gh auth login\n");
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    assert!(reason(&run).contains("not signed in"), "{run:?}");
+    assert_eq!(jobs.pushed().len(), 1);
+
+    // This time it makes one, but the answer gets lost.
+    std::fs::remove_file(says).unwrap();
+    let forgets = jobs.write("gh-forgets", "");
+    let tried = |state| {
+        assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+        jobs.wait_for(&job, state)
+    };
+    let run = tried(RunState::Failed);
+    assert!(reason(&run).contains("did not say where"), "{run:?}");
+    std::fs::remove_file(forgets).unwrap();
+    let run = tried(RunState::FinishedNotChecked);
+    assert_eq!(run.pull_request.as_deref(), Some(PULL));
+    assert_eq!(jobs.read("pulls.log").lines().count(), 1);
+}
+
+/// The user can stop a run, talk to the agent, and then it goes on by itself.
+#[test]
+fn an_interrupted_run_goes_on_after_a_message() {
+    let jobs = Jobs::new(Some("sleep 0.3; test -e checked"), json!({}));
+    let mut job = job("write new x\nwait 60000");
+    job.check = true;
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Working);
+    let session = run.session.unwrap();
+    jobs.machine.wait_for_word(&session, "new");
+    let cancel = || {
+        let session = session.clone();
+        assert_eq!(jobs.machine.ask(Request::Cancel { session }), Reply::Done);
+    };
+    cancel();
+    let run = jobs.wait_for(&job, RunState::Interrupted);
+    assert_eq!(reason(&run), "You stopped it.");
+    jobs.machine.wait_for(&session, SessionState::Ready);
+
+    jobs.machine.say(&session, "write more x");
+    jobs.wait_for(&job, RunState::Checking);
+    let busy = jobs.machine.try_to_say(&session, "say no");
+    assert_eq!(busy, Reply::Problem(Problem::Busy));
+    cancel();
+    jobs.wait_for(&job, RunState::Interrupted);
+    // Only the check runs again, and the agent is not asked.
+    std::fs::write(jobs.machine.info(&session).workspace.join("checked"), "").unwrap();
+    let go_on = Request::Continue {
+        session: session.clone(),
+    };
+    assert_eq!(jobs.machine.ask(go_on), Reply::Done);
+    let run = jobs.wait_for(&job, RunState::Finished);
+    assert_eq!(jobs.files(&run), ["checked", "more", "new"]);
+    assert_eq!(jobs.machine.messages().len(), 2);
+}
+
+/// An agent that ends in the middle: `continue` asks it to finish.
+#[test]
+fn continue_asks_the_agent_to_finish() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = job("write new x\ncrash");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Interrupted);
+    assert!(reason(&run).contains("stopped unexpectedly"), "{run:?}");
+    let session = run.session.unwrap();
+    assert_eq!(jobs.machine.ask(Request::Continue { session }), Reply::Done);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(jobs.files(&run), ["new"]);
+    let messages = jobs.machine.messages();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[1].contains("Do not repeat what is done"));
+}
+
+/// The normal end of the daemon is no reason to leave a run behind.
+#[test]
+fn a_run_goes_on_after_a_restart() {
+    let mut jobs = Jobs::new(None, json!({}));
+    let job = job("write new x\nwait 60000");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Working);
+    let session = run.session.unwrap();
+    jobs.machine.wait_for_word(&session, "new");
+    assert!(jobs.machine.stop().0.success());
+    // Much later. It has begun, so it is not skipped.
+    jobs.set_clock(300);
+    jobs.machine.start();
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(jobs.files(&run), ["new"]);
+    let messages = jobs.machine.messages();
+    assert_eq!(messages.len(), 2, "{messages:#?}");
+    assert!(messages[1].contains("Do not repeat what is done"));
+}
+
+/// The agent does not know the conversation any more.
+#[test]
+fn a_run_that_cannot_go_on_waits_for_the_user() {
+    let mut jobs = Jobs::new(None, json!({}));
+    let job = job("write new x\nwait 60000");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Working);
+    jobs.machine.wait_for_word(&run.session.unwrap(), "new");
+    jobs.machine.kill();
+    jobs.machine.set_agent(&["--forgetful"]);
+    jobs.machine.start();
+    let run = jobs.wait_for(&job, RunState::Interrupted);
+    assert_eq!(jobs.machine.messages().len(), 1);
+    // Nothing is lost.
+    let workspace = jobs.machine.info(&run.session.unwrap()).workspace;
+    assert!(workspace.join("new").exists());
+}
+
+/// A run that could not begin says why.
+#[test]
+fn a_setup_that_fails_ends_the_run() {
+    let jobs = Jobs::new(None, json!({}));
+    let project = ProjectSettings {
+        name: "broken".into(),
+        setup: Some("echo nothing works; exit 3".into()),
+        ..jobs.machine.project_settings()
+    };
+    jobs.machine.ask(Request::AddProject(project));
+    let mut job = job("say never");
+    job.project = "broken".into();
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    assert_eq!(reason(&run), "The setup command failed with the code 3.");
+    assert!(jobs.machine.messages().is_empty());
+}
+
+#[test]
+fn nothing_starts_when_the_disk_is_almost_full() {
+    let mut jobs = Jobs::new(None, json!({}));
+    let job = job("say hello");
+    jobs.add(&job);
+    jobs.machine.settings["limits"]["disk"] = json!(u64::MAX);
+    jobs.machine.restart();
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Skipped);
+    assert!(reason(&run).contains("almost full"), "{run:?}");
+    let by_hand = Request::RunJob {
+        id: Id::random(),
+        job: job.id.clone(),
+    };
+    assert!(matches!(jobs.machine.ask(by_hand), Reply::Problem(_)));
+    let Reply::Status(status) = jobs.machine.ask(Request::Status) else {
+        panic!("no status")
+    };
+    assert!(status.warnings[0].contains("almost full"));
+    assert!(jobs.machine.messages().is_empty());
+}
+
+/// The clock of a machine can be wrong for a moment.
+#[test]
+fn a_clock_that_jumps_starts_nothing_twice() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = job("say hello");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    jobs.wait_for(&job, RunState::NothingChanged);
+    // An hour back, and again over the same time.
+    for minutes in [-45, 14, 15, 16] {
+        jobs.set_clock(minutes);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+    assert_eq!(jobs.info(&job).last_runs.len(), 1);
+    let warnings = |jobs: &Jobs| match jobs.machine.ask(Request::Status) {
+        Reply::Status(status) => status.warnings,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(warnings(&jobs), [] as [String; 0]);
+
+    // A year ahead for a moment. Nothing runs, and the user is told.
+    jobs.set_clock(365 * DAY);
+    jobs.wait_for(&job, RunState::Skipped);
+    jobs.set_clock(16);
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let warnings = warnings(&jobs);
+    assert!(warnings[0].contains("went back"), "{warnings:?}");
+    assert_eq!(jobs.machine.messages().len(), 1);
+}
+
+/// What would go wrong at night is refused at once.
+#[test]
+fn a_job_that_cannot_work_is_refused() {
+    let jobs = Jobs::new(None, json!({}));
+    let refused = |change: &dyn Fn(&mut JobSettings), expected: &str| {
+        let mut job = job("say hello");
+        change(&mut job);
+        let Reply::Problem(problem) = jobs.try_to_add(&job) else {
+            panic!("{expected}: it was added")
+        };
+        let problem = problem.to_string();
+        assert!(problem.contains(expected), "{problem}");
+    };
+    refused(&|job| job.name = " ".into(), "1 to 64 letters");
+    refused(&|job| job.name = "a\nb".into(), "one line");
+    refused(&|job| job.message = " ".into(), "empty");
+    refused(&|job| job.agent = "nobody".into(), "nobody");
+    refused(&|job| job.project = "nothing".into(), "nothing");
+    refused(&|job| job.check = true, "no check command");
+    refused(&|job| job.schedule.zone = "Moon".into(), "Moon");
+    refused(
+        &|job| {
+            job.settings.insert("mode".into(), "x".into());
+        },
+        "mode",
+    );
+    let once = |job: &mut JobSettings| {
+        job.schedule.repeat = Repeat::Once {
+            date: "2026-12-23".into(),
+            time: "07:15".parse().unwrap(),
+        }
+    };
+    refused(&once, "already over");
+    // The remote is no place where a pull request can be made.
+    jobs.git(&["remote", "set-url", "origin", "../remote.git"]);
+    let pull = |job: &mut JobSettings| job.result = JobResult::PullRequest;
+    refused(&pull, "GitHub");
+    jobs.git(&["remote", "remove", "origin"]);
+    refused(&pull, "no remote");
+    assert_eq!(jobs.machine.ask(Request::Jobs), Reply::Jobs(Vec::new()));
+}
+
+#[test]
+fn a_job_can_be_changed_and_its_project_stays() {
+    let jobs = Jobs::new(None, json!({}));
+    let old = job("say old");
+    jobs.add(&old);
+    let same = jobs.add(&old);
+    assert_eq!(same.job, old);
+    let mut new = old.clone();
+    new.message = "say new".into();
+    new.schedule.repeat = Repeat::Daily {
+        time: "07:30".parse().unwrap(),
+    };
+    let changed = jobs.machine.ask(Request::ChangeJob(new.clone()));
+    assert!(matches!(changed, Reply::Job(info) if info.next == Some(at(30))));
+    let project = "my-app".into();
+    let remove = jobs.machine.ask(Request::RemoveProject { project });
+    assert_eq!(remove, Reply::Problem(Problem::ProjectInUse));
+    jobs.set_clock(30);
+    jobs.wait_for(&new, RunState::NothingChanged);
+    assert_eq!(jobs.machine.messages(), ["say new"]);
+}
+
+/// The session of a run is deleted like any other. The run stays in the list.
+#[test]
+fn the_session_of_a_run_can_be_deleted_while_it_works() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = job("wait 60000");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Working);
+    let session = run.session.unwrap();
+    let delete = |anyway| Request::Delete {
+        session: session.clone(),
+        anyway,
+    };
+    assert_eq!(
+        jobs.machine.ask(delete(false)),
+        Reply::Problem(Problem::Busy)
+    );
+    assert_eq!(jobs.machine.ask(delete(true)), Reply::Done);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    assert_eq!((run.session.as_ref(), run.branch.as_ref()), (None, None));
+    assert_eq!(jobs.git(&["branch", "--list", "essorun/*"]), "");
+    // The job goes on.
+    jobs.set_clock(DAY + 15);
+    jobs.wait_for(&job, RunState::Working);
+}
+
+/// The history says in words what happened.
+#[test]
+fn the_history_of_a_run_explains_every_step() {
+    let jobs = Jobs::new(Some("true"), json!({}));
+    let mut job = job("write new x");
+    job.check = true;
+    jobs.add(&job);
+    let run = jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::Finished);
+    let history = jobs.machine.history(&run);
+    let states = history.iter().filter_map(|entry| match &entry.item {
+        Item::State { reason, .. } => reason.clone(),
+        _ => None,
+    });
+    let states: Vec<String> = states.collect();
+    let [checking, committing, end] = &states[..] else {
+        panic!("{states:#?}")
+    };
+    assert!(checking.contains("check of the project runs now"));
+    assert!(committing.contains("The check passed"));
+    assert!(end.contains("essorun/nightly/2026-12-24-0700"), "{end}");
+}

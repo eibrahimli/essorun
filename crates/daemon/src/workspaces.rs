@@ -1,5 +1,7 @@
 //! The seam between the daemon and `essorun_workspace`. The functions are the
-//! same, so that the tests can use a simple stand-in without a sandbox.
+//! same, so that the tests can use a simple stand-in without a sandbox. What only
+//! asks Git about the project, or sends a commit to its remote, is not here: the
+//! tests use the real functions for that.
 
 use std::{
     path::{Path, PathBuf},
@@ -43,6 +45,14 @@ pub trait Workspaces: Send + Sync {
         project: &'a Project,
         workspace: &'a Workspace,
     ) -> Later<'a, Unmerged>;
+
+    /// Commits everything. `None` when nothing changed.
+    fn commit<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        message: &'a str,
+    ) -> Later<'a, Option<String>>;
 
     fn remove<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, ()>;
 
@@ -91,6 +101,15 @@ impl Workspaces for RealWorkspaces {
         workspace: &'a Workspace,
     ) -> Later<'a, Unmerged> {
         Box::pin(project.unmerged(workspace))
+    }
+
+    fn commit<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        message: &'a str,
+    ) -> Later<'a, Option<String>> {
+        Box::pin(project.commit(workspace, message))
     }
 
     fn remove<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, ()> {

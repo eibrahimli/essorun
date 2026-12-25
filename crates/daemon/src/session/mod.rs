@@ -61,18 +61,19 @@ mod delete;
 mod open;
 mod owed;
 mod prepare;
+mod run;
 mod turn;
 
 use std::{pin::pin, sync::Arc};
 
 use essorun_agent::{AgentEvent, TurnEnd};
 use essorun_core::{
-    api::{Item, Moment, Problem, Reply, SessionState},
+    api::{Item, Moment, Problem, Reply, RunState, SessionState},
     id::Id,
 };
 use essorun_store::{
     Result,
-    daemon::{Change, DaemonStore, Details, Said},
+    daemon::{Change, DaemonStore, Details, Retried, Run, RunChange, Said},
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -92,7 +93,10 @@ use crate::{
     point, words,
 };
 
-pub use self::delete::go_on as go_on_deleting;
+pub use self::{
+    delete::go_on as go_on_deleting,
+    open::{Needs, open_project},
+};
 
 pub type Answer = oneshot::Sender<Reply>;
 
@@ -119,8 +123,12 @@ pub enum Command {
     Cancel {
         reply: Answer,
     },
-    /// Send what still waits.
+    /// Send what still waits, or go on with an interrupted run.
     Continue {
+        reply: Answer,
+    },
+    /// Do the failed last step of a run again.
+    Retry {
         reply: Answer,
     },
     Archive {
@@ -167,6 +175,9 @@ pub struct Session {
     /// The agent is done, and the user wants the next message to be sent. That
     /// happens as soon as everything is saved.
     goes_on: bool,
+    /// The run to which this session belongs, while the session works on it.
+    /// `None` when there is none or when it is over.
+    run: Option<Run>,
     // The order counts: the agent is dropped before its seat.
     live: Option<Live>,
     seat: Option<Arc<Seat>>,
@@ -191,6 +202,7 @@ impl Session {
             collector: Collector::default(),
             debts: Debts::default(),
             goes_on: false,
+            run: None,
             live: None,
             seat: None,
         }
@@ -400,9 +412,14 @@ impl Session {
             Command::Continue { reply } => {
                 return self
                     .start_work(reply, |store, session, next, now| {
-                        store.go_on(session, next, now)
+                        store.go_on(session, next, words::GO_ON, now)
                     })
                     .await;
+            }
+            Command::Retry { reply } => {
+                if self.retry(reply).await {
+                    return Some(Next::Work);
+                }
             }
             Command::Delete { anyway, reply } => return Some(Next::Delete { anyway, reply }),
             Command::Answer { reply, .. } => tell(reply, problem(Problem::QuestionGone)),
@@ -447,22 +464,54 @@ impl Session {
             self.stopped_before_sending(&waiting).await?;
             return Ok(Reply::Done);
         }
-        let next = Change::because(SessionState::Ready, words::dropped(&waiting));
+        let mut next = Change::because(SessionState::Ready, words::dropped(&waiting));
         let id = self.id.clone();
+        let run = self.look_up(|store, id| store.run(id)).await?;
+        let talked = self.details().await?.talked;
+        if !talked && run.is_some_and(|run| run.info.state == RunState::Interrupted) {
+            // Without its task, the run has nothing to go on with.
+            let text = "You stopped it before the agent got its task.";
+            next = next.with_run(RunChange::because(RunState::Failed, text));
+        }
         Ok(self
             .short_change(move |store| store.drop_waiting(&id, &next, Moment::now()).map(|_| ()))
             .await)
     }
 
     async fn stopped_before_sending(&mut self, waiting: &[String]) -> Result<(), Break> {
-        let reason = format!(
-            "You stopped it before the message was sent.{}",
-            words::still_waiting(waiting)
-        );
-        let next = Change::because(SessionState::Ready, reason);
+        let what = match self.run.as_ref().map(|run| run.info.state) {
+            Some(RunState::Checking) => "You stopped the check. Continue to run it again.",
+            Some(RunState::Committing | RunState::Pushing) => {
+                "You stopped the run. You can try this step again."
+            }
+            _ => "You stopped it before the message was sent.",
+        };
+        let reason = format!("{what}{}", words::still_waiting(waiting));
+        let mut next = Change::because(SessionState::Ready, reason);
+        if let Some(step) = self.stopped_step() {
+            next = next.with_run(step);
+        }
         self.owe(|items| Owed::State { items, next });
         self.settle().await?;
         Ok(())
+    }
+
+    /// `true` when there is something to do now.
+    async fn retry(&mut self, reply: Answer) -> bool {
+        let id = self.id.clone();
+        let retried = self
+            .hub
+            .database
+            .change(move |store| store.retry_run(&id, words::AGAIN, Moment::now()));
+        let (is_new, answer) = match retried.await {
+            Ok(Retried::Yes(run)) => (true, Reply::Run(run)),
+            Ok(Retried::Busy) => (false, problem(Problem::Busy)),
+            Ok(Retried::Nothing | Retried::NoRun) => (false, problem(Problem::NothingToRetry)),
+            Err(error) => (false, problem(Problem::other(error))),
+        };
+        self.hub.news.tell(&self.id);
+        tell(reply, answer);
+        is_new
     }
 
     /// Lets the store decide whether there is something to send, and tells it
@@ -518,6 +567,10 @@ impl Session {
             Command::Go => {}
             // It does that already.
             Command::Continue { reply } => tell(reply, Reply::Done),
+            Command::Retry { reply } => {
+                // The store refuses it, because the session is busy.
+                self.retry(reply).await;
+            }
             Command::Say { id, text, reply } => {
                 let session = self.id.clone();
                 let next = Change::to(SessionState::Working);
@@ -606,9 +659,10 @@ impl Session {
         }
     }
 
-    /// Sends the waiting messages, one after the other.
+    /// Sends the waiting messages, one after the other, and takes the later
+    /// steps of a run.
     async fn work(&mut self) -> Next {
-        let ended = self.send_waiting().await;
+        let ended = self.carry_out().await;
         self.leave_seat();
         let done = match ended {
             Ok(()) => Ok(()),
@@ -633,6 +687,7 @@ impl Session {
             // The state on the disk is right for the next start.
             Err(end) => Err(end),
         };
+        self.run = None;
         match done {
             Ok(()) => Next::Rest,
             Err(_) => Next::End,
@@ -641,8 +696,17 @@ impl Session {
 
     async fn not_sent(&mut self, reason: &str) -> Result<(), Break> {
         let waiting = words::still_waiting(&self.waiting().await?);
-        let reason = format!("{}{waiting}", words::sentence(reason));
-        let next = Change::because(SessionState::Failed, reason);
+        let short = words::sentence(reason);
+        let mut next = Change::because(SessionState::Failed, format!("{short}{waiting}"));
+        if self.run.is_some() {
+            // When the agent has worked already, the run can still go on.
+            let end = if self.details().await?.talked {
+                RunState::Interrupted
+            } else {
+                RunState::Failed
+            };
+            next = next.with_run(RunChange::because(end, short));
+        }
         self.owe(|items| Owed::State { items, next });
         self.settle().await?;
         Ok(())
@@ -697,7 +761,12 @@ impl Session {
         let id = self.id.clone();
         let is_new_try = self.save(move |store| store.start_preparing(&id)).await?;
         point("preparing");
-        let step = prepare::workspace(self.hub.clone(), self.git.clone(), details, is_new_try);
+        if is_new_try {
+            let step = prepare::remove_old_try(self.hub.clone(), self.git.clone(), details.clone());
+            self.patiently(step).await?.map_err(Break::Failed)?;
+        }
+        let details = self.plan_run(details).await?;
+        let step = prepare::workspace(self.hub.clone(), self.git.clone(), details);
         let prepared = self.patiently(step).await?;
         prepared
             .notices
@@ -793,7 +862,7 @@ impl Session {
         }
         let id = self.id.clone();
         let marked = self.hub.database.change(move |store| {
-            store.start_deleting(&id, anyway)?;
+            store.start_deleting(&id, anyway, Moment::now())?;
             store.details(&id)
         });
         let details = match marked.await {

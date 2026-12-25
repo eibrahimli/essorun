@@ -3,6 +3,8 @@
 mod agents;
 #[cfg(target_os = "linux")]
 mod full_disk;
+mod job_kills;
+mod jobs;
 mod limits;
 mod long;
 mod machine;

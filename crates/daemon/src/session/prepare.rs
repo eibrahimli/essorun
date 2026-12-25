@@ -26,11 +26,26 @@ pub struct Prepared {
     pub start_commit: Result<String, String>,
 }
 
-/// Makes the workspace and runs the setup command in it. Until this is done, no
-/// agent was ever in the workspace, so an earlier try can simply be removed.
-pub async fn workspace(hub: Arc<Hub>, git: Git, details: Details, is_new_try: bool) -> Prepared {
+/// Until the workspace is ready, no agent was ever in it. So what an earlier try
+/// left behind can simply be removed.
+pub async fn remove_old_try(hub: Arc<Hub>, git: Git, details: Details) -> Result<(), String> {
+    let project = open_project(&hub, &details.info.project, Needs::Nothing).await;
+    let project = project.map_err(|error| error.to_string())?;
+    let (git, hub_too) = (git.lock_owned().await, hub.clone());
+    let workspace = workspace_of(&details);
+    let removed = tokio::spawn(async move {
+        let _until_it_is_done = git;
+        remove_half_made(&*hub_too.workspaces, &project, &workspace).await
+    });
+    let removed = hub.watched(&details.info.id, removed).await;
+    let removed = removed.map_err(|error| error.to_string())?;
+    removed.map_err(|error| error.to_string())
+}
+
+/// Makes the workspace and runs the setup command in it.
+pub async fn workspace(hub: Arc<Hub>, git: Git, details: Details) -> Prepared {
     let mut notices = Vec::new();
-    let step = make(&hub, git, &details, is_new_try, &mut notices);
+    let step = make(&hub, git, &details, &mut notices);
     let start_commit = hub.watched(&details.info.id, step).await;
     Prepared {
         notices,
@@ -42,7 +57,6 @@ async fn make(
     hub: &Arc<Hub>,
     git: Git,
     details: &Details,
-    is_new_try: bool,
     notices: &mut Vec<Item>,
 ) -> Result<String, String> {
     let info = &details.info;
@@ -60,9 +74,6 @@ async fn make(
     let made = tokio::spawn(async move {
         let _until_it_is_done = git;
         let workspaces = &hub_too.workspaces;
-        if is_new_try {
-            remove_half_made(&**workspaces, &project, &plan).await?;
-        }
         let made = workspaces.create(&project, &plan.folder, &plan.branch, &copy);
         made.await.map(|made| (made, project.main_branch))
     });

@@ -1,0 +1,467 @@
+//! What comes after the work of the agent, when the session belongs to a run of a
+//! job: the check, the commit, the push and the pull request.
+//!
+//! ```text
+//! the agent works ─► checking ─► committing ─► pushing ─► over
+//!        ▲              │
+//!        └── it failed ─┘
+//! ```
+//!
+//! # At most one commit and one pull request
+//!
+//! Every step is saved before it starts, together with the end of the step
+//! before it. When the daemon dies, the next one does the last saved step again:
+//!
+//! - **checking**: the check only reads and tests, so it can simply run again.
+//! - **committing**: first look whether the branch already has a commit with the
+//!   line `Essorun-Run: <id>`. Commit only when it is not there.
+//! - **pushing**: Git never sends the same commit twice. Then look whether there
+//!   is a pull request for this branch, and make one only when there is none.
+//!
+//! "Try again" of the user goes the same way.
+//!
+//! # A run that is over
+//!
+//! Its session becomes a normal one. The user can write to it, but nothing is
+//! checked, committed or pushed by itself any more.
+
+use std::time::Duration;
+
+use essorun_core::api::{JobResult, RunState, SessionState};
+use essorun_store::daemon::{Change, DaemonStore, Details, Outcome, Run, RunChange};
+use essorun_workspace::{
+    Error, PullRequest, Workspace,
+    fence::{Cache, Ended, Fence},
+};
+
+use super::{
+    Break, Session,
+    open::{Needs, open_project},
+    owed::Owed,
+    prepare::workspace_of,
+};
+use crate::{folders, hub::notice, log, point, words};
+
+/// After so many failed checks the run is over.
+const MOST_CHECKS: u32 = 3;
+
+/// What the commit step found.
+enum Committed {
+    New(String),
+    NothingChanged,
+}
+
+impl Session {
+    /// Sends what waits, and then takes all steps of the run, if this session
+    /// belongs to one that is not over.
+    pub(super) async fn carry_out(&mut self) -> Result<(), Break> {
+        let mut is_run = false;
+        loop {
+            // The next step counts only when the last one is on the disk.
+            self.settle_patiently().await?;
+            // The loop goes on by itself.
+            self.goes_on = false;
+            let run = self.look_up(|store, id| store.run(id)).await?;
+            self.run = run.filter(|run| !run.info.state.is_over());
+            let Some(run) = self.run.clone() else {
+                if is_run {
+                    return Ok(());
+                }
+                return self.send_waiting().await;
+            };
+            is_run = true;
+            match run.info.state {
+                RunState::Checking => self.check(&run).await?,
+                RunState::Committing => self.commit(&run).await?,
+                RunState::Pushing => self.publish(&run).await?,
+                _ => self.send_waiting().await?,
+            }
+        }
+    }
+
+    /// Before the workspace of a run is made: chooses a branch that nobody has,
+    /// and remembers where it will go. After this, an agent works, and nothing
+    /// that comes later may change where the branch goes.
+    pub(super) async fn plan_run(&mut self, details: Details) -> Result<Details, Break> {
+        let Some(run) = &self.run else {
+            return Ok(details);
+        };
+        let Some(job) = run.settings.clone() else {
+            return Err(Break::Broken);
+        };
+        let wanted = words::run_branch(&job, run.info.planned.unwrap_or(run.info.created));
+        let (hub, name) = (self.hub.clone(), details.info.project.clone());
+        let opened = self.patiently(async move {
+            let project = open_project(&hub, &name, Needs::MainBranch).await;
+            project.map_err(|error| error.to_string())
+        });
+        let project = opened.await?.map_err(Break::Failed)?;
+        let failed = |error: Error| Break::Failed(error.to_string());
+        let mut number = 1;
+        loop {
+            let branch = match number {
+                1 => wanted.clone(),
+                number => format!("{wanted}-{number}"),
+            };
+            number += 1;
+            let there = project.has_branch(&branch);
+            if self.patiently(there).await?.map_err(failed)? {
+                continue;
+            }
+            let id = self.id.clone();
+            if self
+                .save(move |store| store.set_branch(&id, &branch))
+                .await?
+            {
+                break;
+            }
+        }
+        if job.result == JobResult::PullRequest
+            && let Some(remote) = self.patiently(project.remote()).await?.map_err(failed)?
+        {
+            let id = self.id.clone();
+            let save = move |store: &mut DaemonStore| {
+                store.set_remote(&id, &remote.address, &remote.main_branch)
+            };
+            self.save(save).await?;
+        }
+        self.details().await
+    }
+
+    /// Saves the next step together with everything before it.
+    pub(super) async fn step(&mut self, next: Change) -> Result<(), Break> {
+        if let (Some(run), Some(step)) = (&mut self.run, &next.run) {
+            run.info.state = step.state;
+        }
+        self.owe(|items| Owed::State { items, next });
+        self.settle_patiently().await
+    }
+
+    /// The step after the work of the agent.
+    pub(super) fn after_work(run: &Run) -> Change {
+        let checks = run.settings.as_ref().is_some_and(|job| job.check);
+        if checks {
+            Change::because(SessionState::Working, words::CHECKING)
+                .with_run(RunChange::to(RunState::Checking))
+        } else {
+            Self::commit_and_end(RunState::FinishedNotChecked, None, words::COMMITTING)
+        }
+    }
+
+    /// The step "commit", and how the run ends after it.
+    pub(super) fn commit_and_end(
+        end: RunState,
+        reason: Option<String>,
+        for_user: impl Into<String>,
+    ) -> Change {
+        let mut step = RunChange::to(RunState::Committing);
+        step.outcome = Some(Outcome { state: end, reason });
+        Change::because(SessionState::Working, for_user).with_run(step)
+    }
+
+    /// The user stopped the run in the step in which it is. `None` for a normal
+    /// session.
+    pub(super) fn stopped_step(&self) -> Option<RunChange> {
+        let state = self.run.as_ref()?.info.state;
+        let (end, again) = match state {
+            RunState::Checking => (RunState::Interrupted, Some(state)),
+            RunState::Committing | RunState::Pushing => (RunState::Failed, Some(state)),
+            _ => (RunState::Interrupted, None),
+        };
+        let mut step = RunChange::because(end, words::YOU_STOPPED_IT);
+        step.again = again;
+        Some(step)
+    }
+
+    /// Runs the check command of the project in the fence.
+    async fn check(&mut self, run: &Run) -> Result<(), Break> {
+        point("checking");
+        // Everything that the agent started ends here. So what is checked is
+        // also what is committed.
+        self.close_agent().await;
+        self.wait_for_place().await?;
+        let details = self.details().await?;
+        let project = self.hub.project(&details.info.project).await;
+        let Some(command) = project.ok().flatten().and_then(|project| project.check) else {
+            let next = Self::commit_and_end(
+                RunState::FinishedNotChecked,
+                None,
+                "This project has no check command any more. The work is committed now.",
+            );
+            return self.step(next).await;
+        };
+        let (hub, longest) = (self.hub.clone(), self.hub.limits.check);
+        let (check, info) = (command.clone(), details.info);
+        let outcome = self.patiently(async move {
+            let (temp, cache) = (hub.folders.temp(&info.id), hub.folders.cache(&info.project));
+            for folder in [&temp, &cache] {
+                folders::make(folder).map_err(|error| error.to_string())?;
+            }
+            let fence = Fence {
+                workspace: info.workspace.clone(),
+                temp,
+                cache: Some(Cache::Read(cache)),
+                hidden: vec![hub.folders.private()],
+                internet: false,
+                own_sockets: false,
+                longest,
+            };
+            let run = hub.workspaces.run(&fence, &check);
+            let outcome = hub.watched(&info.id, run).await;
+            outcome.map_err(|error| error.to_string())
+        });
+        let outcome = outcome.await?;
+        self.seat = None;
+        point("check-ended");
+        let (how, output) = match outcome {
+            Ok(outcome) => match outcome.ended {
+                Ended::Well => {
+                    let text = "The check passed. The work is committed now.";
+                    let next = Self::commit_and_end(RunState::Finished, None, text);
+                    return self.step(next).await;
+                }
+                Ended::Badly { code: Some(code) } => {
+                    (format!("It ended with the code {code}."), outcome.output)
+                }
+                Ended::Badly { code: None } => ("Something ended it.".into(), outcome.output),
+                Ended::TooLate => {
+                    let time = words::time(longest);
+                    let how = format!("It was stopped, because it took longer than {time}.");
+                    (how, outcome.output)
+                }
+            },
+            // The agent can do nothing about this.
+            Err(reason) => {
+                log::session(&self.id, "the check could not run");
+                let reason = format!("The check could not run: {reason}.");
+                let text = format!("{reason} The work is committed now.");
+                let next = Self::commit_and_end(RunState::Failed, Some(reason), text);
+                return self.step(next).await;
+            }
+        };
+        let is_last = run.failed_checks + 1 >= MOST_CHECKS;
+        let mut next = if is_last {
+            self.collector
+                .push(notice(words::check_output(&command, &how, &output)));
+            let reason = format!("The check failed {MOST_CHECKS} times.");
+            let text = format!("{reason} The work is committed now.");
+            Self::commit_and_end(RunState::Failed, Some(reason), text)
+        } else {
+            let mut step = RunChange::to(RunState::Working);
+            step.message = Some(words::check_failed(&command, &how, &output));
+            let text = "The check failed, so the agent gets its output and works on.";
+            Change::because(SessionState::Working, text).with_run(step)
+        };
+        if let Some(step) = &mut next.run {
+            step.failed_check = true;
+        }
+        self.step(next).await?;
+        point("check-saved");
+        Ok(())
+    }
+
+    /// Commits everything on the branch of the run, unless that was done before.
+    async fn commit(&mut self, run: &Run) -> Result<(), Break> {
+        point("committing");
+        self.close_agent().await;
+        let outcome = run.outcome.clone().unwrap_or(Outcome {
+            state: RunState::FinishedNotChecked,
+            reason: None,
+        });
+        let details = self.details().await?;
+        let workspace = workspace_of(&details);
+        let Some(job) = &run.settings else {
+            return Err(Break::Broken);
+        };
+        let line = words::run_line(&self.id);
+        let message = words::commit_message(job, &line);
+        let made = self.commit_once(&details.info.project, workspace, line, message);
+        let made = made.await?;
+        point("committed");
+        let is_good = outcome.state != RunState::Failed;
+        let next = match made {
+            Err(reason) => {
+                log::session(&self.id, "the work could not be committed");
+                let reason = format!("The work could not be committed. {reason}");
+                let all = outcome.reason.iter().cloned().chain([reason]);
+                Self::failed_at(RunState::Committing, all.collect::<Vec<_>>().join(" "))
+            }
+            Ok(Committed::NothingChanged) if is_good => {
+                let text = "The agent changed nothing, so there is no commit.";
+                Change::because(SessionState::Ready, text)
+                    .with_run(RunChange::because(RunState::NothingChanged, text))
+            }
+            Ok(Committed::NothingChanged) => Self::end(&outcome, None, "Nothing was changed."),
+            Ok(Committed::New(commit)) => {
+                let where_it_is = words::committed(&details.info.branch, &commit);
+                let mut next = if is_good && job.result == JobResult::PullRequest {
+                    let text = format!("{where_it_is} The branch goes to the remote now.");
+                    Change::because(SessionState::Working, text)
+                        .with_run(RunChange::to(RunState::Pushing))
+                } else {
+                    Self::end(&outcome, None, &where_it_is)
+                };
+                if let Some(step) = &mut next.run {
+                    step.commit = Some(commit);
+                }
+                next
+            }
+        };
+        self.step(next).await?;
+        point("commit-saved");
+        Ok(())
+    }
+
+    /// Git is never stopped in the middle, so this goes on when the user stops
+    /// the run. The inner error is for the user.
+    async fn commit_once(
+        &mut self,
+        project: &str,
+        workspace: Workspace,
+        line: String,
+        message: String,
+    ) -> Result<Result<Committed, String>, Break> {
+        let (hub, git) = (self.hub.clone(), self.git.clone());
+        let (id, project) = (self.id.clone(), project.to_owned());
+        let made = tokio::spawn(async move {
+            let _until_it_is_done = git.lock_owned().await;
+            let commit = async {
+                let project = open_project(&hub, &project, Needs::Nothing).await;
+                let project = project.map_err(|error| error.to_string())?;
+                let text = |error: Error| error.to_string();
+                if let Some(known) = project.find_commit(&workspace, &line).await.map_err(text)? {
+                    return Ok(Committed::New(known));
+                }
+                let made = hub.workspaces.commit(&project, &workspace, &message);
+                if let Some(new) = made.await.map_err(text)? {
+                    return Ok(Committed::New(new));
+                }
+                // Perhaps the user committed it by hand.
+                let by_hand = project.new_commit(&workspace).await.map_err(text)?;
+                Ok(by_hand.map_or(Committed::NothingChanged, Committed::New))
+            };
+            hub.watched(&id, commit).await
+        });
+        let made = self.patiently(made).await?;
+        let made = made.unwrap_or_else(|_| Err("it was not carried out".into()));
+        Ok(made.map_err(|error: String| words::sentence(&error)))
+    }
+
+    /// Sends the branch to the remote and makes the pull request, as far as that
+    /// was not done before.
+    async fn publish(&mut self, run: &Run) -> Result<(), Break> {
+        point("pushing");
+        let details = self.details().await?;
+        let branch = details.info.branch.clone();
+        let (Some(commit), Some(job)) = (&run.info.commit, &run.settings) else {
+            return Err(Break::Broken);
+        };
+        let Some((address, base)) = run.remote.clone() else {
+            let mut next = Self::failed_at(RunState::Pushing, words::sentence(words::NO_REMOTE));
+            if let Some(step) = &mut next.run {
+                step.again = None;
+            }
+            return self.step(next).await;
+        };
+        if !run.pushed {
+            let (hub, id, name) = (self.hub.clone(), self.id.clone(), details.info.project);
+            let (address, branch) = (address.clone(), branch.clone());
+            let commit = commit.clone();
+            let pushed = self.patiently(async move {
+                let project = open_project(&hub, &name, Needs::Nothing).await;
+                let project = project.map_err(|error| words::sentence(&error.to_string()))?;
+                let push = project.push(&address, &branch, &commit, hub.limits.push);
+                let pushed = hub.watched(&id, push).await;
+                pushed.map_err(|error| error.to_string())
+            });
+            if let Err(reason) = pushed.await? {
+                log::session(&self.id, "the branch could not be pushed");
+                return self.step(Self::failed_at(RunState::Pushing, reason)).await;
+            }
+            point("pushed");
+            let id = self.id.clone();
+            self.save(move |store| store.set_pushed(&id)).await?;
+            point("push-saved");
+        }
+        let answer = self.look_up(|store, id| store.last_answer(id)).await?;
+        let (title, text) = (words::run_title(job), words::pull_request(&answer));
+        let (hub, id) = (self.hub.clone(), self.id.clone());
+        let made = self.patiently(async move {
+            let request = PullRequest::new(&address, &branch, &base).await;
+            let request = request.ok_or_else(|| words::sentence(words::NO_HOST))?;
+            let make = async {
+                if let Some(known) = request.find().await? {
+                    return Ok(known);
+                }
+                request.create(&title, &text).await
+            };
+            let made: Result<String, Error> = hub.watched(&id, make).await;
+            made.map_err(|error| error.to_string())
+        });
+        let next = match made.await? {
+            Ok(address) => {
+                point("pull-request-made");
+                let outcome = run.outcome.clone().unwrap_or(Outcome {
+                    state: RunState::FinishedNotChecked,
+                    reason: None,
+                });
+                Self::end(&outcome, Some(address), "")
+            }
+            Err(reason) => {
+                log::session(&self.id, "the pull request could not be made");
+                Self::failed_at(RunState::Pushing, reason)
+            }
+        };
+        self.step(next).await?;
+        point("run-over");
+        Ok(())
+    }
+
+    /// The last step failed, and the user can let it be done again.
+    fn failed_at(step: RunState, reason: String) -> Change {
+        let text = format!("{reason} You can try this step again.");
+        let mut end = RunChange::because(RunState::Failed, reason);
+        end.again = Some(step);
+        Change::because(SessionState::Failed, text).with_run(end)
+    }
+
+    /// The run is over. `more` says where the work is.
+    fn end(outcome: &Outcome, pull_request: Option<String>, more: &str) -> Change {
+        let first = match (outcome.state, &outcome.reason) {
+            (_, Some(reason)) => reason.as_str(),
+            (RunState::Finished, None) => "The run is finished, and the check passed.",
+            _ => "The run is finished. It was not checked.",
+        };
+        let last = match &pull_request {
+            Some(address) => format!("The pull request is {address}"),
+            None => more.to_owned(),
+        };
+        let state = match outcome.state {
+            RunState::Failed => SessionState::Failed,
+            _ => SessionState::Ready,
+        };
+        let mut step = RunChange::to(outcome.state);
+        step.reason = outcome.reason.clone();
+        step.pull_request = pull_request;
+        Change::because(state, format!("{first} {last}").trim_end()).with_run(step)
+    }
+
+    /// Remembers how long the agent has worked, so that no restart gives it more
+    /// time. It is only a help, so an error does not stop anything.
+    pub(super) async fn save_worked(&mut self, worked: Duration) {
+        let Some(run) = &mut self.run else { return };
+        let worked = u64::try_from(worked.as_millis()).unwrap_or(u64::MAX);
+        if run.worked == worked {
+            return;
+        }
+        run.worked = worked;
+        let id = self.id.clone();
+        let saved = self
+            .hub
+            .database
+            .change(move |store| store.set_worked(&id, worked));
+        if let Err(error) = saved.await {
+            log::store("the time of a run could not be saved", &error);
+        }
+    }
+}

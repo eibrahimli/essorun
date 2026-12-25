@@ -12,14 +12,15 @@ use essorun_core::{
 };
 use essorun_store::{Result, daemon::Program};
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::{Notify, Semaphore, watch},
     time::interval,
 };
 
 use crate::{
     agents::{self, Agents},
+    clock::Clock,
     database::Database,
-    folders::Folders,
+    folders::{self, Folders},
     limits::Limits,
     news::News,
     places::Places,
@@ -30,6 +31,10 @@ pub struct Hub {
     pub folders: Folders,
     pub limits: Limits,
     pub database: Database,
+    /// Only the jobs use it.
+    pub clock: Arc<dyn Clock>,
+    /// Rings when the next time of a job may have changed.
+    pub jobs_changed: Notify,
     pub agents: Arc<dyn Agents>,
     pub workspaces: Arc<dyn Workspaces>,
     /// For agents that work on messages.
@@ -61,6 +66,12 @@ impl Hub {
     pub fn warn(&self, text: String) {
         let warnings = self.warnings.lock();
         warnings.unwrap_or_else(PoisonError::into_inner).push(text);
+    }
+
+    /// Says when the disk is almost full.
+    pub fn disk_warning(&self) -> Option<String> {
+        let limits = &self.limits;
+        folders::disk_warning(self.folders.base(), limits.disk, limits.disk_percent)
     }
 
     pub async fn project(&self, name: &str) -> Result<Option<ProjectSettings>> {

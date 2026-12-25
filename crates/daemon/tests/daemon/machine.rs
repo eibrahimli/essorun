@@ -68,7 +68,8 @@ impl Machine {
         let mut machine = Self {
             _folder: temporary,
             home,
-            settings: json!({ "plain_workspaces": !real, "limits": {} }),
+            // The disk of the machine that tests must not decide about a test.
+            settings: json!({ "plain_workspaces": !real, "limits": { "disk_percent": 0 } }),
             started_with: String::new(),
             daemon: None,
         };
@@ -176,6 +177,9 @@ impl Machine {
         }
         let store = DaemonStore::open_to_read(&file)?;
         let mut text = String::new();
+        for job in store.jobs()? {
+            text += &format!("job: {job:?}\n");
+        }
         for info in [store.sessions(false)?, store.sessions(true)?].concat() {
             let details = store.details(&info.id)?;
             text += &format!("session: {details:?}\n");
