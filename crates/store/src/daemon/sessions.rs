@@ -1,0 +1,260 @@
+use std::path::PathBuf;
+
+use essorun_core::{
+    api::{Item, Moment, NewSession, SessionInfo, SessionState},
+    id::Id,
+};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use super::{
+    DaemonStore, Safety, from_json, from_word, history, key, known_key, to_id, to_json, to_number,
+    to_word,
+};
+use crate::{Error, Result};
+
+/// What the daemon chooses for a new session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Planned {
+    pub title: String,
+    pub branch: String,
+    pub workspace: PathBuf,
+}
+
+/// How [`DaemonStore::start`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Started {
+    New(SessionInfo),
+    /// The same request came before.
+    Exists(SessionInfo),
+    /// The session was deleted. It must not come back.
+    Deleted,
+}
+
+/// Everything that is needed to go on with a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Details {
+    pub info: SessionInfo,
+    /// `None` until the workspace is completely ready.
+    pub start_commit: Option<String>,
+    /// The agent's own name for the conversation. `None` before the first one.
+    pub conversation: Option<String>,
+    /// True when a message was sent in it, or may have been sent.
+    pub talked: bool,
+    /// The user wants it deleted, also when work could be lost.
+    pub delete_anyway: bool,
+}
+
+const COLUMNS: &str = "id, project, agent, title, state, archived, created, changed, branch, \
+     workspace, newest, settings, start_commit, conversation, \
+     EXISTS (SELECT 1 FROM messages WHERE session = sessions.key \
+        AND state IN ('sending', 'done', 'unknown')), \
+     deleting = 2";
+
+/// SQLite and our own words can both be wrong, so there are two kinds of errors.
+fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
+    let (id, state): (String, String) = (row.get(0)?, row.get(4)?);
+    let (workspace, settings): (String, String) = (row.get(9)?, row.get(11)?);
+    let (project, agent, title) = (row.get(1)?, row.get(2)?, row.get(3)?);
+    let (archived, created, changed) = (row.get(5)?, row.get(6)?, row.get(7)?);
+    let (branch, newest) = (row.get(8)?, row.get(10)?);
+    let (start_commit, conversation) = (row.get(12)?, row.get(13)?);
+    let (talked, delete_anyway) = (row.get(14)?, row.get(15)?);
+    let build = || {
+        Ok(Details {
+            info: SessionInfo {
+                id: to_id(id)?,
+                project,
+                agent,
+                title,
+                state: from_word(&state)?,
+                archived,
+                created: Moment(created),
+                changed: Moment(changed),
+                branch,
+                workspace: workspace.into(),
+                newest: to_number(newest),
+                settings: from_json(&settings)?,
+            },
+            start_commit,
+            conversation,
+            talked,
+            delete_anyway,
+        })
+    };
+    Ok(build())
+}
+
+pub(super) fn info(db: &Connection, key: i64) -> Result<SessionInfo> {
+    let sql = format!("SELECT {COLUMNS} FROM sessions WHERE key = ?");
+    let mut find = db.prepare_cached(&sql)?;
+    Ok(find.query_row([key], read_details)??.info)
+}
+
+impl DaemonStore {
+    /// Saves a new session together with its first message. The message has the
+    /// same id as the session.
+    pub fn start(&mut self, new: &NewSession, planned: &Planned, at: Moment) -> Result<Started> {
+        let settings = to_json(&new.settings)?;
+        let workspace = planned.workspace.to_str().ok_or(Error::Unreadable)?;
+        self.change(Safety::OnDisk, |db| {
+            if let Some(key) = key(db, &new.id)? {
+                return Ok(Started::Exists(info(db, key)?));
+            }
+            let sql = "SELECT EXISTS (SELECT 1 FROM deleted_sessions WHERE id = ?1)
+                OR EXISTS (SELECT 1 FROM sessions WHERE id = ?1)";
+            if db.query_row(sql, [new.id.as_str()], |row| row.get(0))? {
+                return Ok(Started::Deleted);
+            }
+            db.execute(
+                "INSERT INTO sessions (id, project, agent, title, state, created, changed,
+                    branch, workspace, settings)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9)",
+                params![
+                    new.id.as_str(),
+                    new.project,
+                    new.agent,
+                    planned.title,
+                    to_word(SessionState::Preparing)?,
+                    at.0,
+                    planned.branch,
+                    workspace,
+                    settings,
+                ],
+            )?;
+            let key = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO messages (id, session, text) VALUES (?, ?, ?)",
+                params![new.id.as_str(), key, new.message],
+            )?;
+            let first = [
+                Item::User {
+                    text: new.message.clone(),
+                },
+                Item::State {
+                    state: SessionState::Preparing,
+                    reason: None,
+                },
+            ];
+            history::append(db, key, &first, at)?;
+            Ok(Started::New(info(db, key)?))
+        })
+    }
+
+    pub fn session(&self, session: &Id) -> Result<Option<SessionInfo>> {
+        key(&self.db, session)?
+            .map(|key| info(&self.db, key))
+            .transpose()
+    }
+
+    /// Finds also a session that is just being deleted.
+    pub fn details(&self, session: &Id) -> Result<Option<Details>> {
+        let sql = format!("SELECT {COLUMNS} FROM sessions WHERE id = ?");
+        let mut find = self.db.prepare_cached(&sql)?;
+        let found = find.query_row([session.as_str()], read_details);
+        found.optional()?.transpose()
+    }
+
+    /// The ids of all sessions, also of those that are being deleted.
+    pub fn session_ids(&self) -> Result<Vec<Id>> {
+        let mut all = self.db.prepare("SELECT id FROM sessions")?;
+        let all = all.query_map([], |row| row.get(0))?;
+        all.map(|id| to_id(id?)).collect()
+    }
+
+    /// The archived sessions, or all others. The last changed one comes first.
+    pub fn sessions(&self, archived: bool) -> Result<Vec<SessionInfo>> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM sessions WHERE archived = ? AND NOT deleting
+             ORDER BY changed DESC, key DESC"
+        );
+        let mut all = self.db.prepare_cached(&sql)?;
+        let all = all.query_map([archived], read_details)?;
+        all.map(|one| Ok(one??.info)).collect()
+    }
+
+    /// The workspace is made now. Returns `true` when an earlier try did not
+    /// come to an end, so that something may be left of it.
+    pub fn start_preparing(&mut self, session: &Id) -> Result<bool> {
+        self.change(Safety::OnDisk, |db| {
+            let key = known_key(db, session)?;
+            let sql = "UPDATE sessions SET tries = tries + 1 WHERE key = ? RETURNING tries > 1";
+            Ok(db.query_row(sql, [key], |row| row.get(0))?)
+        })
+    }
+
+    /// The workspace is completely ready, with the setup command.
+    pub fn prepared(&mut self, session: &Id, start_commit: &str) -> Result<()> {
+        self.set_text(session, "start_commit", start_commit)
+    }
+
+    pub fn set_conversation(&mut self, session: &Id, conversation: &str) -> Result<()> {
+        self.set_text(session, "conversation", conversation)
+    }
+
+    fn set_text(&mut self, session: &Id, column: &'static str, text: &str) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            let key = known_key(db, session)?;
+            let sql = format!("UPDATE sessions SET {column} = ? WHERE key = ?");
+            db.execute(&sql, params![text, key])?;
+            Ok(())
+        })
+    }
+
+    /// Keeps what the user chose, such as the model. `None` takes it back.
+    pub fn choose(
+        &mut self,
+        session: &Id,
+        setting: &str,
+        value: Option<&str>,
+        at: Moment,
+    ) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            let key = known_key(db, session)?;
+            let mut settings = info(db, key)?.settings;
+            match value {
+                Some(value) => settings.insert(setting.into(), value.into()),
+                None => settings.remove(setting),
+            };
+            let sql = "UPDATE sessions SET settings = ?, changed = ? WHERE key = ?";
+            db.execute(sql, params![to_json(&settings)?, at.0, key])?;
+            Ok(())
+        })
+    }
+
+    pub fn archive(&mut self, session: &Id, archived: bool, at: Moment) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            let key = known_key(db, session)?;
+            let sql = "UPDATE sessions SET archived = ?, changed = ? WHERE key = ?";
+            db.execute(sql, params![archived, at.0, key])?;
+            Ok(())
+        })
+    }
+
+    /// From now on the session is gone for the devices. When the daemon dies
+    /// before [`Self::forget`], the next one goes on with deleting.
+    /// `anyway`: the user knows that work could be lost.
+    pub fn start_deleting(&mut self, session: &Id, anyway: bool) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            let key = known_key(db, session)?;
+            let how = if anyway { 2 } else { 1 };
+            let sql = "UPDATE sessions SET deleting = ? WHERE key = ?";
+            db.execute(sql, params![how, key])?;
+            Ok(())
+        })
+    }
+
+    /// Removes everything about a session, except that its id was used.
+    pub fn forget(&mut self, session: &Id) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            let sql = "INSERT OR IGNORE INTO deleted_sessions (id) VALUES (?)";
+            db.execute(sql, [session.as_str()])?;
+            db.execute("DELETE FROM sessions WHERE id = ?", [session.as_str()])?;
+            Ok(())
+        })?;
+        // The text is still in the write-ahead file. This empties it. It does
+        // not matter when somebody reads just now: the next time does it too.
+        let empty = "PRAGMA wal_checkpoint(TRUNCATE)";
+        self.db.query_row(empty, [], |_| Ok(()))?;
+        Ok(())
+    }
+}

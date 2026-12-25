@@ -84,6 +84,10 @@ Your devices, which machines are online, when messages are sent and how large th
 
 **The VPS itself:** someone who takes over the whole VPS can read the code and sessions on it. Encryption cannot prevent that. During setup, Essorun checks the VPS and warns about SSH login with a password, a firewall that is too open, missing security updates, and agents that run as the administrator.
 
+## Setup commands
+
+On a Mac, a project's setup command can ask a system service outside the sandbox to check HTTPS certificates.
+
 ## YOLO
 
 YOLO is a [permission mode](ui.md#permission-modes) that the user can choose for a session or a job. The agent never asks, and nothing keeps it inside its workspace. It can do everything that the user can do on that machine:

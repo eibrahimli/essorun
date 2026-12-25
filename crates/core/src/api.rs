@@ -1,0 +1,375 @@
+//! The questions that a device asks a daemon, and the answers.
+//!
+//! The same words are used on both ways to a daemon: directly on the same
+//! machine, and locked through the server. Text for people is made by the
+//! command-line tool and the apps, not here.
+
+use std::{collections::BTreeMap, path::PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::id::Id;
+
+/// A moment, in milliseconds since 1970 (UTC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Moment(pub i64);
+
+impl Moment {
+    pub fn now() -> Self {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        Self(since.map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        }))
+    }
+}
+
+/// What a device can ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum Request {
+    /// Is everything all right on this machine?
+    Status,
+    /// The models and other settings that an agent offers on this machine.
+    AgentSettings {
+        agent: String,
+    },
+
+    AddProject(ProjectSettings),
+    Projects,
+    /// Forgets a project. Its folder stays. Refused while it has sessions or jobs.
+    RemoveProject {
+        project: String,
+    },
+
+    /// Makes a workspace, starts the agent and sends the message.
+    Start(NewSession),
+    Sessions {
+        archived: bool,
+    },
+    /// The history of a session after the entry with this number (0 is the start).
+    Read {
+        session: Id,
+        after: u64,
+        most: u32,
+    },
+    /// Like `Read`, and then every new entry until the device hangs up.
+    Follow {
+        session: Id,
+        after: u64,
+    },
+    /// Sends another message. An archived session is opened again first. The
+    /// device makes `id`: when the same request comes twice, because an answer
+    /// got lost, the agent still gets the message only once.
+    Say {
+        id: Id,
+        session: Id,
+        text: String,
+    },
+    /// Answers a question of the agent. `choice` is one of its choices.
+    Answer {
+        session: Id,
+        question: u64,
+        choice: String,
+    },
+    /// Stops what the agent is doing now. The session stays open. Messages that
+    /// were not sent yet still wait after that. When nothing is done now, they
+    /// are dropped.
+    Cancel {
+        session: Id,
+    },
+    /// Sends the messages that still wait after a failure, a cancel or an
+    /// interruption. They were never sent, and nothing else sends them, except
+    /// that they go to the agent before the next `Say`.
+    Continue {
+        session: Id,
+    },
+    /// Changes the model or another setting, from the next message on.
+    Set {
+        session: Id,
+        setting: String,
+        value: String,
+    },
+    Archive {
+        session: Id,
+    },
+    Unarchive {
+        session: Id,
+    },
+    /// Removes the conversation and the workspace for good. Work that is not
+    /// merged yet is refused with [`Problem::UnmergedWork`], unless `anyway`.
+    Delete {
+        session: Id,
+        anyway: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum Reply {
+    Done,
+    Status(Status),
+    Settings(Vec<Setting>),
+    Projects(Vec<ProjectSettings>),
+    Session(SessionInfo),
+    Sessions(Vec<SessionInfo>),
+    /// The newest state of the session, and a part of its history.
+    History {
+        session: SessionInfo,
+        entries: Vec<Entry>,
+    },
+    /// The session is deleted, but the agent could not delete its own copy.
+    DeletedExceptAgentCopy,
+    Problem(Problem),
+}
+
+/// Why something did not work. The text for the user is made from this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum Problem {
+    #[error("there is no {what} with the name \"{name}\"")]
+    NotFound { what: String, name: String },
+    #[error("there is already a {what} with the name \"{name}\"")]
+    Exists { what: String, name: String },
+    #[error("this folder is not a Git project. Run \"git init\" in it and make a first commit")]
+    NotAGitProject,
+    #[error("the agent is still working on the last message")]
+    Busy,
+    #[error("this question was already answered or is gone")]
+    QuestionGone,
+    #[error("the workspace has work that is not merged yet: {what}")]
+    UnmergedWork { what: String },
+    #[error("the project still has sessions or jobs")]
+    ProjectInUse,
+    /// The disk is almost full, the sandbox does not work, and so on.
+    #[error("{text}")]
+    Other { text: String },
+}
+
+impl Problem {
+    pub fn other(text: impl ToString) -> Self {
+        Self::Other {
+            text: text.to_string(),
+        }
+    }
+}
+
+/// A project on one machine. The commands come only from the user, never from
+/// a file in the project, because an agent could change such a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSettings {
+    pub name: String,
+    pub folder: PathBuf,
+    /// Found by the daemon when it is left out.
+    pub main_branch: Option<String>,
+    /// Ignored files that every workspace needs, such as `.env`.
+    #[serde(default)]
+    pub copy: Vec<PathBuf>,
+    /// Prepares a new workspace, such as `npm install`.
+    pub setup: Option<String>,
+    /// Checks the result of a job, such as `npm test`.
+    pub check: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewSession {
+    /// Made by the device. When the same request comes twice, because an
+    /// answer got lost, there is still only one session.
+    pub id: Id,
+    pub project: String,
+    /// `codex` or `claude-code`.
+    pub agent: String,
+    pub message: String,
+    /// What the user chose, such as `model` and its value.
+    #[serde(default)]
+    pub settings: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub version: String,
+    /// Agents that can work now, and agents that cannot, with the reason.
+    pub agents: Vec<AgentStatus>,
+    pub sessions_working: u32,
+    pub sessions_open: u32,
+    /// Things that the user should know, such as an almost full disk.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStatus {
+    pub id: String,
+    pub name: String,
+    pub problem: Option<String>,
+}
+
+/// Something that the user can choose. It comes from the installed agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Setting {
+    pub id: String,
+    pub name: String,
+    pub category: Option<String>,
+    pub current: String,
+    pub choices: Vec<Choice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choice {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: Id,
+    pub project: String,
+    pub agent: String,
+    /// The first line of the first message.
+    pub title: String,
+    pub state: SessionState,
+    pub archived: bool,
+    pub created: Moment,
+    pub changed: Moment,
+    pub branch: String,
+    pub workspace: PathBuf,
+    /// The number of the newest entry in the history.
+    pub newest: u64,
+    #[serde(default)]
+    pub settings: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionState {
+    /// The workspace is being made.
+    Preparing,
+    /// Other agents use all places. It starts by itself.
+    Waiting,
+    Working,
+    /// The agent asked a question and waits.
+    NeedsYou,
+    /// The agent is done. You can send another message.
+    Ready,
+    /// The daemon or the machine stopped in the middle of an answer. The
+    /// message is never sent again by itself.
+    Interrupted,
+    Failed,
+}
+
+/// One line of the history. Entries are only added and never changed, so a
+/// device that knows entry 41 asks for everything after 41.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// Starts with 1 in each session and has no gaps.
+    pub number: u64,
+    pub at: Moment,
+    pub item: Item,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum Item {
+    /// A message of the user.
+    User { text: String },
+    /// A piece of the answer. When the entry before it is also a `Text`, both
+    /// belong together, without a line break.
+    Text { text: String },
+    /// A piece of the agent's thinking. Pieces belong together like `Text`.
+    Thought { text: String },
+    /// A step of the agent. A later one with the same id has the newer state,
+    /// and only the fields that changed.
+    Tool(ToolStep),
+    /// The agent's plan. A later one replaces it.
+    Plan { steps: Vec<PlanStep> },
+    /// A message from Essorun or the agent that is not part of the answer.
+    Notice { text: String },
+    /// The agent needs a decision. The number of this entry names the question.
+    Question {
+        step: ToolStep,
+        choices: Vec<AnswerChoice>,
+    },
+    /// `choice` is empty when the question ended without an answer.
+    Answered {
+        question: u64,
+        choice: Option<String>,
+    },
+    /// The state of the session changed.
+    State {
+        state: SessionState,
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ToolStep {
+    pub id: String,
+    pub title: Option<String>,
+    /// `read`, `edit`, `execute` and so on.
+    pub kind: Option<String>,
+    pub state: Option<ToolState>,
+    #[serde(default)]
+    pub files: Vec<PathBuf>,
+    pub input: Option<String>,
+    /// The output or the changed text. It replaces what came before.
+    pub output: Option<String>,
+    /// A new piece of output. It comes after what is already there.
+    pub more_output: Option<String>,
+    /// How a command ended. 0 means that it worked.
+    pub exit: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolState {
+    Waiting,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub text: String,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerChoice {
+    pub id: String,
+    pub name: String,
+    pub allows: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Old devices and daemons must understand each other, so these texts may
+    /// only change on purpose.
+    #[test]
+    fn the_words_on_the_line_stay_the_same() {
+        let id = Id::try_from("0123456789abcdef".to_owned()).unwrap();
+        let line = |request: &Request| serde_json::to_string(request).unwrap();
+        assert_eq!(line(&Request::Status), r#""status""#);
+        let read = Request::Read {
+            session: id,
+            after: 41,
+            most: 100,
+        };
+        let expected = r#"{"read":{"session":"0123456789abcdef","after":41,"most":100}}"#;
+        assert_eq!(line(&read), expected);
+        assert_eq!(serde_json::from_str::<Request>(expected).unwrap(), read);
+        let go_on = Request::Continue {
+            session: Id::try_from("0123456789abcdef".to_owned()).unwrap(),
+        };
+        let expected = r#"{"continue":{"session":"0123456789abcdef"}}"#;
+        assert_eq!(line(&go_on), expected);
+        let item = Item::State {
+            state: SessionState::NeedsYou,
+            reason: None,
+        };
+        let text = serde_json::to_string(&item).unwrap();
+        assert_eq!(text, r#"{"state":{"state":"needs-you","reason":null}}"#);
+    }
+}

@@ -1,0 +1,491 @@
+//! Answers the requests of all devices.
+//!
+//! [`Daemon::handle`] and [`Daemon::follow`] know nothing about the line on
+//! which a request came, so the server can use them later too.
+
+use std::{
+    collections::HashMap,
+    path::{Component, Path},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use essorun_agent::AgentKind;
+use essorun_core::{
+    api::{
+        AgentStatus, Moment, NewSession, Problem, ProjectSettings, Reply, Request, SessionInfo,
+        Status,
+    },
+    id::Id,
+};
+use essorun_store::daemon::{Details, Planned, Recovery, Removed, Started};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinSet,
+    time::timeout,
+};
+
+use crate::{
+    folders,
+    hub::Hub,
+    log, point,
+    session::{self, Command, Session, no_session, stopping},
+    short_visit, words,
+};
+
+/// Longer texts belong into a file of the project.
+const LONGEST_MESSAGE: usize = 1024 * 1024;
+const MOST_ENTRIES: u32 = 1000;
+const LONGEST_NAME: usize = 64;
+
+pub struct Daemon {
+    hub: Arc<Hub>,
+    /// The tasks of the sessions that had something to do since the start.
+    sessions: Mutex<HashMap<Id, mpsc::Sender<Command>>>,
+    tasks: Mutex<JoinSet<()>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn other(text: impl ToString) -> Reply {
+    Reply::Problem(Problem::other(text))
+}
+
+fn not_found(what: &str, name: &str) -> Reply {
+    Reply::Problem(Problem::NotFound {
+        what: what.into(),
+        name: name.into(),
+    })
+}
+
+impl Daemon {
+    pub fn new(hub: Arc<Hub>) -> Arc<Self> {
+        Arc::new(Self {
+            hub,
+            sessions: Mutex::default(),
+            tasks: Mutex::default(),
+        })
+    }
+
+    /// Goes on with what the last daemon could not finish.
+    pub async fn resume(&self, recovery: Recovery) {
+        for id in recovery.resume {
+            let _ = self.session(&id).send(Command::Go).await;
+        }
+        for id in recovery.delete {
+            let hub = self.hub.clone();
+            locked(&self.tasks).spawn(async move {
+                let find = id.clone();
+                let details = hub.database.read(move |store| store.details(&find)).await;
+                if let Ok(Some(details)) = details {
+                    session::go_on_deleting(&hub, &details).await;
+                }
+            });
+        }
+    }
+
+    /// Waits until all sessions are saved and all agents have ended, but not
+    /// longer than the limit. What is left then is killed.
+    pub async fn finish(&self) {
+        let mut tasks = std::mem::take(&mut *locked(&self.tasks));
+        let all = async { while tasks.join_next().await.is_some() {} };
+        if timeout(self.hub.limits.stop, all).await.is_err() {
+            log::line("some agents did not end in time and are killed");
+        }
+        // An agent whose task is dropped is killed at once.
+        tasks.shutdown().await;
+        // Everything that was sent to the database before this is saved now.
+        let _ = self.hub.database.change(|_| Ok(())).await;
+    }
+
+    /// The task of a session. It is started when there is none.
+    fn session(&self, id: &Id) -> mpsc::Sender<Command> {
+        let mut sessions = locked(&self.sessions);
+        if let Some(sender) = sessions.get(id)
+            && !sender.is_closed()
+        {
+            return sender.clone();
+        }
+        let (sender, inbox) = mpsc::channel(16);
+        let session = Session::new(id.clone(), self.hub.clone(), inbox);
+        let mut tasks = locked(&self.tasks);
+        // Forget the tasks that have ended.
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(session.run());
+        sessions.retain(|_, sender| !sender.is_closed());
+        sessions.insert(id.clone(), sender.clone());
+        sender
+    }
+
+    /// Passes a request on to the task of the session.
+    async fn ask_session(
+        &self,
+        id: &Id,
+        command: impl FnOnce(session::Answer) -> Command,
+    ) -> Reply {
+        if *self.hub.stopping.borrow() {
+            return stopping();
+        }
+        let find = id.clone();
+        match self
+            .hub
+            .database
+            .read(move |store| store.session(&find))
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => return no_session(id),
+            Err(error) => return other(error),
+        }
+        let (reply, answer) = oneshot::channel();
+        // An error means that the task has ended in the meantime.
+        let _ = self.session(id).send(command(reply)).await;
+        match answer.await {
+            Ok(reply) => reply,
+            Err(_) if *self.hub.stopping.borrow() => stopping(),
+            Err(_) => no_session(id),
+        }
+    }
+
+    pub async fn handle(&self, request: Request) -> Reply {
+        match request {
+            Request::Status => self.status().await,
+            Request::AgentSettings { agent } => self.agent_settings(&agent).await,
+            Request::AddProject(settings) => self.add_project(settings).await,
+            Request::Projects => {
+                let projects = self.hub.database.read(|store| store.projects());
+                projects.await.map_or_else(other, Reply::Projects)
+            }
+            Request::RemoveProject { project } => self.remove_project(project).await,
+            Request::Start(new) => self.start(new).await,
+            Request::Sessions { archived } => {
+                let sessions = self
+                    .hub
+                    .database
+                    .read(move |store| store.sessions(archived));
+                sessions.await.map_or_else(other, Reply::Sessions)
+            }
+            Request::Read {
+                session,
+                after,
+                most,
+            } => self.read(&session, after, most).await,
+            Request::Follow { .. } => other("this line cannot be used to follow a session"),
+            Request::Say { id, session, text } => {
+                if let Some(refused) = check_message(&text) {
+                    return refused;
+                }
+                self.ask_session(&session, |reply| Command::Say { id, text, reply })
+                    .await
+            }
+            Request::Answer {
+                session,
+                question,
+                choice,
+            } => {
+                let command = |reply| Command::Answer {
+                    question,
+                    choice,
+                    reply,
+                };
+                self.ask_session(&session, command).await
+            }
+            Request::Cancel { session } => {
+                self.ask_session(&session, |reply| Command::Cancel { reply })
+                    .await
+            }
+            Request::Continue { session } => {
+                self.ask_session(&session, |reply| Command::Continue { reply })
+                    .await
+            }
+            Request::Set {
+                session,
+                setting,
+                value,
+            } => {
+                if setting == "mode" {
+                    return other(essorun_agent::Error::ModeIsFixed);
+                }
+                let command = |reply| Command::Set {
+                    setting,
+                    value,
+                    reply,
+                };
+                self.ask_session(&session, command).await
+            }
+            Request::Archive { session } => self.archive(&session, true).await,
+            Request::Unarchive { session } => self.archive(&session, false).await,
+            Request::Delete { session, anyway } => {
+                self.ask_session(&session, |reply| Command::Delete { anyway, reply })
+                    .await
+            }
+        }
+    }
+
+    async fn archive(&self, session: &Id, archived: bool) -> Reply {
+        self.ask_session(session, |reply| Command::Archive { archived, reply })
+            .await
+    }
+
+    async fn status(&self) -> Reply {
+        let mut agents = Vec::new();
+        for kind in AgentKind::ALL {
+            agents.push(AgentStatus {
+                id: kind.id().into(),
+                name: kind.name().into(),
+                problem: self.hub.check_agent(kind).await.err(),
+            });
+        }
+        let (working, open) = self.hub.places.count();
+        let mut warnings = locked(&self.hub.warnings).clone();
+        warnings.extend(self.hub.agents.warning());
+        warnings.extend(folders::disk_warning(self.hub.folders.base()));
+        let small = |number| u32::try_from(number).unwrap_or(u32::MAX);
+        Reply::Status(Status {
+            version: env!("CARGO_PKG_VERSION").into(),
+            agents,
+            sessions_working: small(working),
+            sessions_open: small(open),
+            warnings,
+        })
+    }
+
+    async fn agent_settings(&self, agent: &str) -> Reply {
+        let Some(kind) = AgentKind::from_id(agent) else {
+            return not_found("agent", agent);
+        };
+        if *self.hub.stopping.borrow() {
+            return stopping();
+        }
+        match short_visit::settings(&self.hub, kind).await {
+            Ok(settings) => Reply::Settings(words::settings(settings)),
+            Err(error) => other(error),
+        }
+    }
+
+    async fn add_project(&self, mut settings: ProjectSettings) -> Reply {
+        if let Err(reason) = check_project(&settings) {
+            return other(reason);
+        }
+        let hidden = [self.hub.folders.private()];
+        let opened =
+            self.hub
+                .workspaces
+                .open(&settings.folder, settings.main_branch.as_deref(), &hidden);
+        match opened.await {
+            Ok(project) => {
+                settings.folder = project.folder;
+                settings.main_branch = Some(project.main_branch);
+            }
+            Err(essorun_workspace::Error::NotAGitProject) => {
+                return Reply::Problem(Problem::NotAGitProject);
+            }
+            Err(error) => return other(error),
+        }
+        let added = self
+            .hub
+            .database
+            .change(move |store| store.add_project(&settings));
+        match added.await {
+            Ok(None) => Reply::Done,
+            Ok(Some(name)) => Reply::Problem(Problem::Exists {
+                what: "project".into(),
+                name,
+            }),
+            Err(error) => other(error),
+        }
+    }
+
+    async fn remove_project(&self, project: String) -> Reply {
+        let name = project.clone();
+        let removed = self
+            .hub
+            .database
+            .change(move |store| store.remove_project(&name));
+        match removed.await {
+            Ok(Removed::Done) => {
+                // Only packages that can be downloaded again. The name is a
+                // name of a project, so it was checked before.
+                let cache = self.hub.folders.cache(&project);
+                let _ = tokio::task::spawn_blocking(move || essorun_workspace::remove_tree(&cache))
+                    .await;
+                Reply::Done
+            }
+            Ok(Removed::Missing) => not_found("project", &project),
+            Ok(Removed::InUse) => Reply::Problem(Problem::ProjectInUse),
+            Err(error) => other(error),
+        }
+    }
+
+    async fn start(&self, new: NewSession) -> Reply {
+        // The same request can come a second time, so look for that first.
+        let id = new.id.clone();
+        match self
+            .hub
+            .database
+            .read(move |store| store.session(&id))
+            .await
+        {
+            Ok(Some(session)) => return Reply::Session(session),
+            Ok(None) => {}
+            Err(error) => return other(error),
+        }
+        if *self.hub.stopping.borrow() {
+            return stopping();
+        }
+        if let Some(refused) = check_message(&new.message) {
+            return refused;
+        }
+        if AgentKind::from_id(&new.agent).is_none() {
+            return not_found("agent", &new.agent);
+        }
+        if new.settings.contains_key("mode") {
+            return other(essorun_agent::Error::ModeIsFixed);
+        }
+        match self.hub.project(&new.project).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return not_found("project", &new.project),
+            Err(error) => return other(error),
+        }
+        let id = new.id.clone();
+        let planned = Planned {
+            title: words::title(&new.message),
+            branch: format!("essorun/session/{id}"),
+            workspace: self.hub.folders.workspace(&id),
+        };
+        let started = self
+            .hub
+            .database
+            .change(move |store| store.start(&new, &planned, Moment::now()));
+        match started.await {
+            Ok(Started::New(session)) => {
+                point("session-saved");
+                log::session(&id, "started");
+                let _ = self.session(&id).send(Command::Go).await;
+                Reply::Session(session)
+            }
+            Ok(Started::Exists(session)) => Reply::Session(session),
+            Ok(Started::Deleted) => no_session(&id),
+            Err(error) => other(error),
+        }
+    }
+
+    async fn read(&self, session: &Id, after: u64, most: u32) -> Reply {
+        let id = session.clone();
+        let most = most.min(MOST_ENTRIES);
+        let read = self
+            .hub
+            .database
+            .read(move |store| store.read(&id, after, most));
+        match read.await {
+            Ok(Some((session, entries))) => Reply::History { session, entries },
+            Ok(None) => no_session(session),
+            Err(error) => other(error),
+        }
+    }
+
+    /// The history after the entry `after`, and then everything new.
+    pub fn follow(self: &Arc<Self>, session: Id, after: u64) -> Follower {
+        Follower {
+            news: self.hub.news.follow(&session),
+            daemon: self.clone(),
+            session,
+            after,
+            last: None,
+            ended: false,
+        }
+    }
+}
+
+/// Follows one session for one device. It keeps only its place in the history,
+/// so a slow device costs no memory.
+pub struct Follower {
+    daemon: Arc<Daemon>,
+    session: Id,
+    after: u64,
+    news: watch::Receiver<()>,
+    last: Option<SessionInfo>,
+    ended: bool,
+}
+
+impl Follower {
+    /// Waits for the next part. The first one comes at once, also when there is
+    /// nothing new, so that the device knows the state. `None` is the end.
+    pub async fn next(&mut self) -> Option<Reply> {
+        while !self.ended {
+            // Look at the news first: what comes while we read is seen later.
+            self.news.borrow_and_update();
+            let reply = self
+                .daemon
+                .read(&self.session, self.after, MOST_ENTRIES)
+                .await;
+            let Reply::History { session, entries } = &reply else {
+                self.ended = true;
+                return Some(reply);
+            };
+            if !entries.is_empty() || self.last.as_ref() != Some(session) {
+                self.after = entries.last().map_or(self.after, |entry| entry.number);
+                self.last = Some(session.clone());
+                return Some(reply);
+            }
+            tokio::select! {
+                changed = self.news.changed() => self.ended = changed.is_err(),
+                () = self.daemon.hub.stopped() => self.ended = true,
+            }
+        }
+        None
+    }
+}
+
+fn check_message(text: &str) -> Option<Reply> {
+    if text.trim().is_empty() {
+        return Some(other("the message is empty"));
+    }
+    (text.len() > LONGEST_MESSAGE).then(|| {
+        other("the message is too long. Put the text into a file of the project and name the file")
+    })
+}
+
+/// The name is also used for a folder, so it must be simple.
+fn check_project(settings: &ProjectSettings) -> Result<(), &'static str> {
+    let name = &settings.name;
+    let good = |letter: char| letter.is_ascii_alphanumeric() || "-_.".contains(letter);
+    if name.is_empty() || name.len() > LONGEST_NAME || !name.chars().all(good) {
+        return Err(
+            "the name of a project can have letters, numbers, \"-\", \"_\" and \".\", and at most \
+             64 of them",
+        );
+    }
+    if name.starts_with(['.', '-']) {
+        return Err("the name of a project cannot start with \".\" or \"-\"");
+    }
+    if !settings.folder.is_absolute() {
+        return Err("the folder of the project must be a full path");
+    }
+    let inside = |path: &Path| {
+        let mut parts = path.components();
+        path.components().next().is_some() && parts.all(|part| matches!(part, Component::Normal(_)))
+    };
+    if !settings.copy.iter().all(|path| inside(path)) {
+        return Err("files to copy must be inside the project, for example \".env\"");
+    }
+    Ok(())
+}
+
+/// Removes folders for temporary files that belong to no session, such as those
+/// of a short visit that was cut off.
+pub async fn clean_temp(hub: &Hub) {
+    let entries = std::fs::read_dir(hub.folders.all_temp());
+    for entry in entries.into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(id) = Id::try_from(name) else { continue };
+        let found: Result<Option<Details>, _> =
+            hub.database.read(move |store| store.details(&id)).await;
+        if matches!(found, Ok(None)) {
+            let folder = entry.path();
+            let _ =
+                tokio::task::spawn_blocking(move || essorun_workspace::remove_tree(&folder)).await;
+        }
+    }
+}

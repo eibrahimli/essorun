@@ -8,6 +8,7 @@
 | [UI](ui.md) | How do the apps look and work, and which screens are drawn? |
 | [Decisions](decisions/README.md) | What did we choose, and why? |
 | [Plan: server and daemon](plans/server-and-daemon.md) | What is built first, in which steps, and when is it finished? |
+| [The command-line tool](command-line.md) | How do I set up and use Essorun until the apps exist? |
 | [Results of step 1](results/step-1-proof.md) | How much memory do sessions use, and do agents stay in their workspace? |
 | [Open questions](open-questions.md) | What is not decided yet? |
 
