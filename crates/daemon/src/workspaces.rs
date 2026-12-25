@@ -31,6 +31,7 @@ pub trait Workspaces: Send + Sync {
         folder: &'a Path,
         branch: &'a str,
         copy: &'a [PathBuf],
+        remote_only: bool,
     ) -> Later<'a, (Workspace, Source)>;
 
     fn read<'a>(
@@ -82,8 +83,9 @@ impl Workspaces for RealWorkspaces {
         folder: &'a Path,
         branch: &'a str,
         copy: &'a [PathBuf],
+        remote_only: bool,
     ) -> Later<'a, (Workspace, Source)> {
-        Box::pin(project.create(folder, branch, copy))
+        Box::pin(project.create_from(folder, branch, copy, remote_only))
     }
 
     fn read<'a>(

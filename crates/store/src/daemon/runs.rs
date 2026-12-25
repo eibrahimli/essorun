@@ -47,7 +47,7 @@ pub struct Run {
     /// How long the agent worked, in milliseconds.
     pub worked: u64,
     /// The address to which the branch goes, and the main branch there.
-    pub remote: Option<(String, String)>,
+    pub remote: Option<(String, String, String)>,
     /// The branch is on the remote.
     pub pushed: bool,
 }
@@ -105,7 +105,7 @@ pub enum Retried {
 
 const COLUMNS: &str = "runs.id, job, planned, runs.created, ended, runs.state, reason, \
      sessions.id, sessions.branch, commit_id, pull_request, \
-     runs.settings, outcome, again, failed_checks, worked, remote, base, pushed";
+     runs.settings, outcome, again, failed_checks, worked, remote, base, endpoint, pushed";
 
 /// A session that is being deleted does not count any more.
 const TABLES: &str = "runs LEFT JOIN sessions \
@@ -132,7 +132,8 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
     let (again, failed_checks): (Option<String>, _) = (row.get(13)?, row.get(14)?);
     let (worked, remote, base): (i64, Option<_>, Option<_>) =
         (row.get(15)?, row.get(16)?, row.get(17)?);
-    let pushed = row.get(18)?;
+    let endpoint: Option<String> = row.get(18)?;
+    let pushed = row.get(19)?;
     let build = || {
         Ok(Run {
             info: RunInfo {
@@ -153,7 +154,9 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
             again: again.map(|word| from_word(&word)).transpose()?,
             failed_checks,
             worked: u64::try_from(worked).unwrap_or(0),
-            remote: remote.zip(base),
+            remote: remote.zip(base).zip(endpoint).map(|((address, base), endpoint)| {
+                (address, base, endpoint)
+            }),
             pushed,
         })
     };
@@ -188,6 +191,16 @@ pub(super) fn newest(
     all.map(|run| Ok(run??.info)).collect()
 }
 
+pub(super) fn active(db: &Connection, job: &Id) -> Result<Option<RunInfo>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM {TABLES} WHERE job = ? AND ended IS NULL
+         ORDER BY runs.key DESC LIMIT 1"
+    );
+    let mut find = db.prepare_cached(&sql)?;
+    let found = find.query_row([job.as_str()], read).optional()?.transpose()?;
+    Ok(found.map(|run| run.info))
+}
+
 /// Something still happens by itself in a run of this job, or it waits for an
 /// answer of the user.
 pub(super) fn is_busy(db: &Connection, job: &str) -> Result<bool> {
@@ -204,7 +217,9 @@ pub(super) fn forget_lost(db: &Connection) -> Result<()> {
 
 /// The session is gone for good, and the message of the job was a part of it.
 pub(super) fn forget_text(db: &Connection, session: &Id) -> Result<()> {
-    let sql = "UPDATE runs SET settings = NULL WHERE id = ?";
+    let sql = "UPDATE runs SET settings = NULL, remote = NULL, base = NULL,
+               endpoint = NULL, check_prompt = NULL, answer_start = NULL, answer_end = NULL
+               WHERE id = ?";
     db.execute(sql, [session.as_str()])?;
     forget_lost(db)
 }
@@ -225,7 +240,7 @@ pub(super) fn follow(db: &Connection, session: i64, now: SessionState, at: Momen
     let Some(old) = state_of(db, session)? else {
         return Ok(());
     };
-    if !matches!(old, Planned | Preparing | Working | NeedsYou | Interrupted) {
+    if !matches!(old, Planned | Preparing | Working | NeedsYou) {
         return Ok(());
     }
     let new = match now {
@@ -253,7 +268,9 @@ pub(super) fn change(db: &Connection, session: i64, next: &RunChange, at: Moment
     let sql = "UPDATE runs SET state = ?2, reason = ?3, ended = ?4, again = ?5,
             outcome = coalesce(?6, outcome), commit_id = coalesce(?7, commit_id),
             pull_request = coalesce(?8, pull_request), failed_checks = failed_checks + ?9,
-            restarts = 0, stopping = 0, wanted = wanted OR state = ?10
+            restarts = 0, stopping = 0, wanted = wanted OR state = ?10,
+            check_prompt = CASE WHEN ?2 = 'committing' THEN NULL
+                                ELSE coalesce(?11, check_prompt) END
         WHERE session = ?1";
     db.prepare_cached(sql)?.execute(params![
         session,
@@ -266,6 +283,7 @@ pub(super) fn change(db: &Connection, session: i64, next: &RunChange, at: Moment
         next.pull_request,
         next.failed_check,
         to_word(RunState::Interrupted)?,
+        next.message.as_ref().filter(|_| next.failed_check),
     ])?;
     if next.state.is_over() {
         // What Essorun itself wanted to tell the agent has no meaning any more.
@@ -299,15 +317,20 @@ pub(super) fn end_with_session(db: &Connection, session: i64, at: Moment) -> Res
     Ok(())
 }
 
-/// The user goes on with an interrupted run in which no message waits. `false`
-/// when this is not such a run.
-pub(super) fn go_on(db: &Connection, session: i64, text: &str, at: Moment) -> Result<bool> {
-    let sql = "SELECT again FROM runs WHERE session = ? AND state = ?";
+/// The user explicitly goes on with an interrupted run.
+pub(super) fn go_on(
+    db: &Connection,
+    session: i64,
+    waiting: bool,
+    text: &str,
+    at: Moment,
+) -> Result<bool> {
+    let sql = "SELECT again, check_prompt FROM runs WHERE session = ? AND state = ?";
     let interrupted = to_word(RunState::Interrupted)?;
     let found = db.query_row(sql, params![session, interrupted], |row| {
-        row.get::<_, Option<String>>(0)
+        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
     });
-    let Some(again) = found.optional()? else {
+    let Some((again, check_prompt)) = found.optional()? else {
         return Ok(false);
     };
     let mut step = match again {
@@ -315,8 +338,8 @@ pub(super) fn go_on(db: &Connection, session: i64, text: &str, at: Moment) -> Re
         Some(step) => RunChange::to(from_word(&step)?),
         None => RunChange::to(RunState::Working),
     };
-    if step.state == RunState::Working {
-        step.message = Some(text.into());
+    if step.state == RunState::Working && !waiting {
+        step.message = Some(check_prompt.unwrap_or_else(|| text.into()));
     }
     change(db, session, &step, at)?;
     Ok(true)
@@ -328,13 +351,32 @@ impl DaemonStore {
         find(&self.db, run)
     }
 
+    /// Two matches are enough to tell that the user needs a longer id.
+    pub fn run_ids(&self, prefix: &str, job: Option<&Id>) -> Result<Vec<Id>> {
+        if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            return Ok(Vec::new());
+        }
+        let sql = "SELECT id FROM runs WHERE id GLOB ?1 AND (?2 IS NULL OR job = ?2) LIMIT 2";
+        let mut find = self.db.prepare_cached(sql)?;
+        let found = find.query_map(params![format!("{prefix}*"), job.map(Id::as_str)], |row| {
+            row.get(0)
+        })?;
+        found.map(|id| to_id(id?)).collect()
+    }
+
     /// Where the branch will go. It is saved before the agent can change
     /// anything.
-    pub fn set_remote(&mut self, session: &Id, address: &str, base: &str) -> Result<()> {
+    pub fn set_remote(
+        &mut self,
+        session: &Id,
+        address: &str,
+        base: &str,
+        endpoint: &str,
+    ) -> Result<()> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
-            let sql = "UPDATE runs SET remote = ?, base = ? WHERE session = ?";
-            db.execute(sql, params![address, base, key])?;
+            let sql = "UPDATE runs SET remote = ?, base = ?, endpoint = ? WHERE session = ?";
+            db.execute(sql, params![address, base, endpoint, key])?;
             Ok(())
         })
     }

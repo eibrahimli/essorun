@@ -291,6 +291,10 @@ impl DaemonStore {
             db.execute("DELETE FROM sessions WHERE id = ?", [session.as_str()])?;
             runs::forget_text(db, session)
         })?;
+        self.clear_deleted_text()
+    }
+
+    pub(super) fn clear_deleted_text(&self) -> Result<()> {
         // The text is still in the write-ahead file. This empties it. It does
         // not matter when somebody reads just now: the next time does it too.
         let empty = "PRAGMA wal_checkpoint(TRUNCATE)";

@@ -68,7 +68,7 @@ use std::{pin::pin, sync::Arc};
 
 use essorun_agent::{AgentEvent, TurnEnd};
 use essorun_core::{
-    api::{Item, Moment, Problem, Reply, RunState, SessionState},
+    api::{Item, JobResult, Moment, Problem, Reply, RunState, SessionState},
     id::Id,
 };
 use essorun_store::{
@@ -331,6 +331,10 @@ impl Session {
         self.look_up(|store, id| store.waiting(id)).await
     }
 
+    async fn ready_messages(&self) -> Result<Vec<String>, Break> {
+        self.look_up(|store, id| store.ready_messages(id)).await
+    }
+
     /// The same without the messages of Essorun itself. These are dropped when a
     /// run is over.
     async fn waiting_from_user(&self) -> Result<Vec<String>, Break> {
@@ -476,8 +480,8 @@ impl Session {
         let mut next = Change::because(SessionState::Ready, words::dropped(&waiting));
         let id = self.id.clone();
         let run = self.look_up(|store, id| store.run(id)).await?;
-        let talked = self.details().await?.talked;
-        if !talked && run.is_some_and(|run| run.info.state == RunState::Interrupted) {
+        let task_waits = self.look_up(|store, id| store.task_waits(id)).await?;
+        if task_waits && run.is_some_and(|run| run.info.state == RunState::Interrupted) {
             // Without its task, the run has nothing to go on with.
             let text = "You stopped it before the agent got its task.";
             next = next.with_run(RunChange::because(RunState::Failed, text));
@@ -495,13 +499,26 @@ impl Session {
             return Ok(());
         }
         let what = match state {
-            Some(RunState::Checking) => "You stopped the check. Continue to run it again.",
-            Some(RunState::Committing | RunState::Pushing) => {
-                "You stopped the run. You can try this step again."
-            }
-            _ => "You stopped it before the message was sent.",
+            Some(RunState::Checking) => format!(
+                "You stopped the check. Run essorun continue {} to run it again.", self.id
+            ),
+            Some(RunState::Pushing) => format!(
+                "You stopped the run. The branch or pull request may already be on the remote. \
+                 Run essorun job retry {} to finish this step.", self.id
+            ),
+            Some(RunState::Committing) => format!(
+                "You stopped the run. Run essorun job retry {} to finish this step.", self.id
+            ),
+            Some(_) => format!(
+                "You stopped it before the message was sent. {}", words::continue_run(&self.id)
+            ),
+            None => "You stopped it before the message was sent.".into(),
         };
-        let reason = format!("{what}{}", words::still_waiting(waiting));
+        let reason = if state.is_some() {
+            what
+        } else {
+            format!("{what}{}", words::still_waiting(waiting))
+        };
         let mut next = Change::because(SessionState::Ready, reason);
         if let Some(step) = self.stopped_step() {
             next = next.with_run(step);
@@ -710,18 +727,23 @@ impl Session {
     }
 
     async fn not_sent(&mut self, reason: &str) -> Result<(), Break> {
-        let waiting = words::still_waiting(&self.waiting_from_user().await?);
         let short = words::sentence(reason);
-        let mut next = Change::because(SessionState::Failed, format!("{short}{waiting}"));
-        if self.run.is_some() {
-            // When the agent has worked already, the run can still go on.
-            let end = if self.details().await?.talked {
-                RunState::Interrupted
+        let next = if self.run.is_some() {
+            let waiting = self.waiting_from_user().await?;
+            let action = if waiting.is_empty() {
+                words::continue_run(&self.id)
             } else {
-                RunState::Failed
+                format!(
+                    "The message still waits. Continue to send it now with essorun continue {}.",
+                    self.id
+                )
             };
-            next = next.with_run(RunChange::because(end, short));
-        }
+            Change::because(SessionState::Failed, format!("{short} {action}"))
+                .with_run(RunChange::because(RunState::Interrupted, short))
+        } else {
+            let waiting = words::still_waiting(&self.ready_messages().await?);
+            Change::because(SessionState::Failed, format!("{short}{waiting}"))
+        };
         self.owe(|items| Owed::State { items, next });
         self.settle().await?;
         Ok(())
@@ -731,7 +753,7 @@ impl Session {
         let mut is_second_try = false;
         loop {
             self.settle_patiently().await?;
-            let Some(beginning) = self.waiting().await?.into_iter().next() else {
+            let Some(beginning) = self.ready_messages().await?.into_iter().next() else {
                 // The state could still say that something waits.
                 return self.set_state(Change::to(SessionState::Ready)).await;
             };
@@ -784,8 +806,17 @@ impl Session {
             let step = prepare::remove_old_try(self.hub.clone(), self.git.clone(), details.clone());
             self.patiently(step).await?.map_err(Break::Failed)?;
         }
-        let details = self.plan_run(details).await?;
-        let step = prepare::workspace(self.hub.clone(), self.git.clone(), details);
+        let run = self.look_up(|store, id| store.run(id)).await?;
+        let run = run.as_ref().filter(|run| {
+            !run.info.state.is_over() || run.info.state == RunState::Interrupted
+        });
+        let remote_only = run.and_then(|run| run.settings.as_ref())
+            .is_some_and(|job| job.result == JobResult::PullRequest);
+        let details = match run {
+            Some(run) => self.plan_run(details, run).await?,
+            None => details,
+        };
+        let step = prepare::workspace(self.hub.clone(), self.git.clone(), details, remote_only);
         let prepared = self.patiently(step).await?;
         prepared
             .notices
@@ -898,6 +929,19 @@ impl Session {
             }
             Err(error) => {
                 log::store("a session could not be deleted", &error);
+                if let Some(run) = self.run.take()
+                    && !run.info.state.is_over()
+                {
+                    let reason = "The session could not be deleted, so the run was stopped.";
+                    let text = format!("{reason} {}", words::continue_run(&self.id));
+                    let mut step = RunChange::because(RunState::Interrupted, reason);
+                    if matches!(run.info.state, RunState::Checking | RunState::Committing | RunState::Pushing) {
+                        step.again = Some(run.info.state);
+                    }
+                    let next = Change::because(SessionState::Interrupted, text).with_run(step);
+                    self.owe(|items| Owed::State { items, next });
+                    let _ = self.settle().await;
+                }
                 tell(reply, problem(Problem::other(error)));
                 return false;
             }

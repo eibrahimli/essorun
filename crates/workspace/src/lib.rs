@@ -58,6 +58,11 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// Gives the commands of one session its temporary folder.
+pub async fn with_temp<T>(temp: PathBuf, work: impl Future<Output = T>) -> T {
+    git::TEMP.scope(Some(temp), work).await
+}
+
 /// A folder of the user that holds a Git project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
@@ -83,6 +88,8 @@ pub enum Source {
     LocalAhead,
     /// The fetch failed. The text says why, in words for the user.
     LocalAfterProblem(String),
+    /// The fetch failed. The run uses the last known version from the remote.
+    CachedRemote(String),
 }
 
 /// A workspace that is ready.
@@ -101,6 +108,8 @@ pub struct Remote {
     pub address: String,
     /// The name of the main branch there.
     pub main_branch: String,
+    /// Where Git goes after applying the user's URL rules.
+    pub endpoint: String,
 }
 
 impl std::fmt::Debug for Remote {
@@ -138,16 +147,32 @@ impl Project {
         branch: &str,
         copy: &[PathBuf],
     ) -> Result<(Workspace, Source)> {
+        self.create_from(folder, branch, copy, false).await
+    }
+
+    /// For a pull request, use only a version of the remote branch.
+    pub async fn create_from(
+        &self,
+        folder: &Path,
+        branch: &str,
+        copy: &[PathBuf],
+        remote_only: bool,
+    ) -> Result<(Workspace, Source)> {
         let (answer, waiting) = tokio::sync::oneshot::channel();
         let (project, folder) = (self.clone(), folder.to_owned());
         let (branch, copy) = (branch.to_owned(), copy.to_owned());
-        tokio::spawn(async move {
-            let done = place::create(&project, &folder, &branch, copy).await;
+        git::spawn(async move {
+            let done = place::create(&project, &folder, &branch, copy, remote_only).await;
             if let Err(Ok((workspace, _))) = answer.send(done) {
                 let _ = place::remove(&project, &workspace).await;
             }
         });
         waiting.await.map_err(|_| stopped())?
+    }
+
+    /// The start commit for a pull request job.
+    pub async fn remote_start(&self) -> Result<(String, Source)> {
+        newest::newest(self, true).await
     }
 
     /// The text of a file in a commit, or `None` when it is not there. It never
@@ -196,6 +221,22 @@ impl Project {
         publish::remote(self).await
     }
 
+    pub async fn remote_branches(&self, remote: &Remote, longest: Duration) -> Vec<String> {
+        publish::remote_branches(self, remote, longest).await
+    }
+
+    /// Pushes only after checking that every new commit belongs to this run.
+    pub async fn push_run(
+        &self,
+        remote: &Remote,
+        workspace: &Workspace,
+        commit: &str,
+        run_line: &str,
+        longest: Duration,
+    ) -> Result<()> {
+        publish::push_run(self, remote, workspace, commit, run_line, longest).await
+    }
+
     /// Sends this commit to a branch of the remote, with the login of the user.
     /// It runs outside of the fence, so nothing in it comes from a workspace: the
     /// address was saved before, hooks are off, and nothing is ever overwritten.
@@ -236,7 +277,7 @@ impl Project {
 async fn to_the_end<T: Send + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
-    tokio::spawn(work).await.map_err(|_| stopped())?
+    git::spawn(work).await.map_err(|_| stopped())?
 }
 
 async fn blocking<T: Send + 'static>(

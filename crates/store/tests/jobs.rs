@@ -466,7 +466,7 @@ fn a_message_to_a_finished_run_does_not_wake_it() {
 fn the_steps_after_the_work_are_kept() {
     let (mut place, job) = Place::with_job("nightly");
     let run = place.started(&job, at(15));
-    place.store.set_remote(&run, "the address", "main").unwrap();
+    place.store.set_remote(&run, "the address", "main", "the target").unwrap();
     place.store.set_worked(&run, 5000).unwrap();
     let message = place.send(&run);
     let mut failed = RunChange::to(RunState::Working);
@@ -480,7 +480,7 @@ fn the_steps_after_the_work_are_kept() {
     place.set(&run, &step(SessionState::Working, failed));
     let found = place.store.run(&run).unwrap().unwrap();
     assert_eq!((found.failed_checks, found.worked), (1, 5000));
-    assert_eq!(found.remote, Some(("the address".into(), "main".into())));
+    assert_eq!(found.remote, Some(("the address".into(), "main".into(), "the target".into())));
     // Our own message is in the history, but not as a message of the user.
     let message = place.send(&run);
     assert_eq!(message.text, "fix it");

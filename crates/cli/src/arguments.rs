@@ -224,12 +224,11 @@ pub enum JobCommand {
     Resume { job: String },
     /// Remove a job for good. The sessions and branches of its runs stay
     Remove { job: String },
-    /// Repeat the last step of a failed run: the commit, the push or the pull
-    /// request. The agent does not work again
+    /// Retry a failed check, commit, push or pull request
     Retry {
+        /// A job name or a run id
         job: String,
-        /// One of the last five runs. The newest one is used when you leave this
-        /// out
+        /// Choose a run by its id. A job name alone uses its newest run
         #[arg(long)]
         run: Option<String>,
     },

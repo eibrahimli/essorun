@@ -133,10 +133,14 @@ pub enum Request {
         before: Option<Id>,
         most: u32,
     },
-    /// Repeats the last step of a failed run: the commit, the push or the pull
-    /// request. The agent does not work again.
+    /// Goes back to the check or repeats a failed commit, push or pull request.
     RetryRun {
         run: Id,
+    },
+    /// The same, using a unique beginning of a run id.
+    RetryRunByPrefix {
+        prefix: String,
+        job: Option<Id>,
     },
 }
 
@@ -337,6 +341,9 @@ pub struct JobInfo {
     pub next: Option<Moment>,
     /// The newest one first, at most five.
     pub last_runs: Vec<RunInfo>,
+    /// The run that is still active, even if several later runs were skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run: Option<RunInfo>,
 }
 
 /// One time that a job was carried out, or should have been.

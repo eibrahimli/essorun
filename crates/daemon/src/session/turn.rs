@@ -180,12 +180,16 @@ impl Session {
         end: TurnEnd,
         was_cancelled: bool,
     ) -> Result<bool, Break> {
-        let waiting = self.waiting().await?;
+        let waiting = self.ready_messages().await?;
         // Only after a good end is the next message still what the user wants.
         let goes_on = end == TurnEnd::Done && !was_cancelled && !waiting.is_empty();
         let because = |state, reason: &str| {
-            let waiting = words::still_waiting(&waiting);
-            Change::because(state, format!("{reason}{waiting}"))
+            let next = if self.run.is_some() {
+                format!(" {}", words::continue_run(&self.id))
+            } else {
+                words::still_waiting(&waiting)
+            };
+            Change::because(state, format!("{reason}{next}"))
         };
         let next = match end {
             // Without this line, the two answers would run together.
@@ -239,8 +243,9 @@ impl Session {
 
     /// Nobody knows how much of the message was carried out.
     async fn give_up(&mut self, message: Receipt, why: &str, beginning: &str) -> Result<(), Break> {
-        let waiting = self.waiting().await?;
-        let reason = words::interrupted(why, beginning, &waiting);
+        let waiting = self.ready_messages().await?;
+        let run = self.run.as_ref().map(|_| &self.id);
+        let reason = words::interrupted(why, beginning, &waiting, run);
         let mut next = Change::because(SessionState::Interrupted, reason);
         if self.run.is_some() {
             next = next.with_run(RunChange::because(RunState::Interrupted, why));

@@ -55,7 +55,8 @@ pub async fn go_on(hub: &Hub, details: &Details) -> Reply {
         _ => true,
     };
     point("copy-deleted");
-    let removed = remove_folders(hub, details);
+    let removed =
+        essorun_workspace::with_temp(hub.folders.temp(&info.id), remove_folders(hub, details));
     if let Err(error) = hub.watched(&info.id, removed).await {
         log::session(&info.id, "the workspace could not be removed");
         return Reply::Problem(Problem::other(format!(

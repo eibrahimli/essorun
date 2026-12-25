@@ -135,16 +135,21 @@ pub fn dropped(messages: &[String]) -> String {
 }
 
 /// Nobody knows how much of `message` was carried out. `why` is a sentence.
-pub fn interrupted(why: &str, message: &str, waiting: &[String]) -> String {
-    let next = match waiting {
-        [] => " Send a new message to go on.".into(),
-        waiting => still_waiting(waiting),
+pub fn interrupted(why: &str, message: &str, waiting: &[String], run: Option<&Id>) -> String {
+    let next = match (run, waiting) {
+        (Some(id), _) => format!(" {}", continue_run(id)),
+        (None, []) => " Send a new message to go on.".into(),
+        (None, waiting) => still_waiting(waiting),
     };
     format!(
         "{why} The agent may already have the message {} or a part of it, so it is not sent again \
          by itself. Look at what was done.{next}",
         named(message)
     )
+}
+
+pub fn continue_run(id: &Id) -> String {
+    format!("Run essorun continue {id} to go on with the job. A new message only starts a chat.")
 }
 
 /// Essorun was stopped, or found out later that it was.
@@ -332,13 +337,13 @@ mod tests {
             "{two}"
         );
 
-        let text = interrupted("It stopped.", "one", &[]);
+        let text = interrupted("It stopped.", "one", &[], None);
         assert!(
             text.contains("\"one\"") && text.contains("Send a new message"),
             "{text}"
         );
         // "Send a new message" would lead the user to write the second one again.
-        let text = interrupted("It stopped.", "one", &texts(&["two"]));
+        let text = interrupted("It stopped.", "one", &texts(&["two"]), None);
         assert!(
             text.contains("\"two\"") && !text.contains("Send a new"),
             "{text}"

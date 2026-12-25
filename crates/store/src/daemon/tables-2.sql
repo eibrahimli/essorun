@@ -50,6 +50,11 @@ CREATE TABLE runs (
     -- the agent starts.
     remote TEXT,
     base TEXT,
+    endpoint TEXT,
+    -- The last answer from the work of the run, and where that work ended.
+    answer_start INTEGER,
+    answer_end INTEGER,
+    check_prompt TEXT,
     commit_id TEXT,
     pushed INTEGER NOT NULL DEFAULT 0,
     pull_request TEXT,

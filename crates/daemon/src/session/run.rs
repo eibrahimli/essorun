@@ -29,9 +29,9 @@
 use std::time::Duration;
 
 use essorun_core::api::{JobResult, RunState, SessionState};
-use essorun_store::daemon::{Change, DaemonStore, Details, Outcome, Run, RunChange};
+use essorun_store::daemon::{Change, Details, Outcome, Run, RunChange};
 use essorun_workspace::{
-    Error, PullRequest, Workspace,
+    Error, Remote, Workspace,
     fence::{Cache, Ended, Fence},
 };
 
@@ -83,14 +83,9 @@ impl Session {
     /// Before the workspace of a run is made: chooses a branch that nobody has,
     /// and remembers where it will go. After this, an agent works, and nothing
     /// that comes later may change where the branch goes.
-    pub(super) async fn plan_run(&mut self, details: Details) -> Result<Details, Break> {
-        let Some(run) = &self.run else {
-            return Ok(details);
-        };
-        let Some(job) = run.settings.clone() else {
-            return Err(Break::Broken);
-        };
-        let wanted = words::run_branch(&job, run.info.planned.unwrap_or(run.info.created));
+    pub(super) async fn plan_run(&mut self, details: Details, run: &Run) -> Result<Details, Break> {
+        let job = run.settings.as_ref().ok_or(Break::Broken)?;
+        let wanted = words::run_branch(job, run.info.planned.unwrap_or(run.info.created));
         let (hub, name) = (self.hub.clone(), details.info.project.clone());
         let opened = self.patiently(async move {
             let project = open_project(&hub, &name, Needs::MainBranch).await;
@@ -98,6 +93,16 @@ impl Session {
         });
         let project = opened.await?.map_err(Break::Failed)?;
         let failed = |error: Error| Break::Failed(error.to_string());
+        let mut branches = Vec::new();
+        if job.result == JobResult::PullRequest {
+            let remote = self.patiently(project.remote()).await?.map_err(failed)?
+                .ok_or_else(|| Break::Failed(words::sentence(words::NO_REMOTE)))?;
+            branches = self.patiently(project.remote_branches(&remote, self.hub.limits.push)).await?;
+            let id = self.id.clone();
+            self.save(move |store| {
+                store.set_remote(&id, &remote.address, &remote.main_branch, &remote.endpoint)
+            }).await?;
+        }
         // The store has chosen a name that no other session has. But the user can
         // have a branch with this name.
         let (mut branch, mut number) = (details.info.branch.clone(), 1);
@@ -106,22 +111,13 @@ impl Session {
             number += 1;
             branch = format!("{wanted}-{number}");
             let there = project.has_branch(&next);
-            if self.patiently(there).await?.map_err(failed)? {
+            if branches.contains(&next) || self.patiently(there).await?.map_err(failed)? {
                 continue;
             }
             let id = self.id.clone();
             if self.save(move |store| store.set_branch(&id, &next)).await? {
                 break;
             }
-        }
-        if job.result == JobResult::PullRequest
-            && let Some(remote) = self.patiently(project.remote()).await?.map_err(failed)?
-        {
-            let id = self.id.clone();
-            let save = move |store: &mut DaemonStore| {
-                store.set_remote(&id, &remote.address, &remote.main_branch)
-            };
-            self.save(save).await?;
         }
         self.details().await
     }
@@ -179,6 +175,27 @@ impl Session {
         self.close_agent().await;
         self.wait_for_place().await?;
         let details = self.details().await?;
+        let (hub, name, workspace) = (
+            self.hub.clone(), details.info.project.clone(), workspace_of(&details),
+        );
+        let look = self.patiently(async move {
+            let project = open_project(&hub, &name, Needs::Nothing).await
+                .map_err(|error| error.to_string())?;
+            if project.new_commit(&workspace).await.map_err(|error| error.to_string())?.is_some() {
+                return Ok(true);
+            }
+            let work = hub.workspaces.unmerged(&project, &workspace).await
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>(work.files > 0)
+        }).await?;
+        match look {
+            Ok(true) => {}
+            Ok(false) => return self.step(Self::nothing_changed()).await,
+            Err(error) => {
+                let why = format!("Could not see what changed. {}", words::sentence(&error));
+                return self.step(self.failed_at(RunState::Checking, why)).await;
+            }
+        }
         let project = self.hub.project(&details.info.project).await;
         let project = project.map_err(|error| broken(&error))?;
         let Some(command) = project.and_then(|project| project.check) else {
@@ -283,13 +300,10 @@ impl Session {
                 log::session(&self.id, "the work could not be committed");
                 let reason = format!("The work could not be committed. {reason}");
                 let all = outcome.reason.iter().cloned().chain([reason]);
-                Self::failed_at(RunState::Committing, all.collect::<Vec<_>>().join(" "))
+                let again = if job.check { RunState::Checking } else { RunState::Committing };
+                self.failed_at(again, all.collect::<Vec<_>>().join(" "))
             }
-            Ok(Committed::NothingChanged) if is_good => {
-                let text = "The agent changed nothing, so there is no commit.";
-                Change::because(SessionState::Ready, text)
-                    .with_run(RunChange::because(RunState::NothingChanged, text))
-            }
+            Ok(Committed::NothingChanged) if is_good => Self::nothing_changed(),
             Ok(Committed::NothingChanged) => Self::end(&outcome, None, "Nothing was changed."),
             Ok(Committed::New(commit)) => {
                 let where_it_is = words::committed(&details.info.branch, &commit);
@@ -322,7 +336,8 @@ impl Session {
     ) -> Result<Result<Committed, String>, Break> {
         let (hub, git) = (self.hub.clone(), self.git.clone());
         let (id, project) = (self.id.clone(), project.to_owned());
-        let made = tokio::spawn(async move {
+        let temp = hub.folders.temp(&id);
+        let made = tokio::spawn(essorun_workspace::with_temp(temp, async move {
             let _until_it_is_done = git.lock_owned().await;
             let commit = async {
                 let project = open_project(&hub, &project, Needs::Nothing).await;
@@ -340,7 +355,7 @@ impl Session {
                 Ok(by_hand.map_or(Committed::NothingChanged, Committed::New))
             };
             hub.watched(&id, commit).await
-        });
+        }));
         let made = self.patiently(made).await?;
         let made = made.unwrap_or_else(|_| Err("it was not carried out".into()));
         Ok(made.map_err(|error: String| words::sentence(&error)))
@@ -351,42 +366,44 @@ impl Session {
     async fn publish(&mut self, run: &Run) -> Result<(), Break> {
         point("pushing");
         let details = self.details().await?;
+        let workspace = workspace_of(&details);
         let branch = details.info.branch.clone();
         let (Some(commit), Some(job)) = (&run.info.commit, &run.settings) else {
             return Err(Break::Broken);
         };
-        let Some((address, base)) = run.remote.clone() else {
-            let mut next = Self::failed_at(RunState::Pushing, words::sentence(words::NO_REMOTE));
-            if let Some(step) = &mut next.run {
-                step.again = None;
-            }
+        let Some((address, main_branch, endpoint)) = run.remote.clone() else {
+            let text = words::sentence(words::NO_REMOTE);
+            let next = Change::because(SessionState::Failed, &text)
+                .with_run(RunChange::because(RunState::Failed, &text));
             return self.step(next).await;
         };
+        let remote = Remote { address, main_branch, endpoint };
         if !run.pushed {
             let (hub, id, name) = (self.hub.clone(), self.id.clone(), details.info.project);
-            let (address, branch) = (address.clone(), branch.clone());
+            let remote = remote.clone();
             let commit = commit.clone();
             let pushed = self.patiently(async move {
                 let project = open_project(&hub, &name, Needs::Nothing).await;
                 let project = project.map_err(|error| words::sentence(&error.to_string()))?;
-                let push = project.push(&address, &branch, &commit, hub.limits.push);
+                let line = words::run_line(&id);
+                let push = project.push_run(&remote, &workspace, &commit, &line, hub.limits.push);
                 let pushed = hub.watched(&id, push).await;
                 pushed.map_err(|error| error.to_string())
             });
             if let Err(reason) = pushed.await? {
                 log::session(&self.id, "the branch could not be pushed");
-                return self.step(Self::failed_at(RunState::Pushing, reason)).await;
+                return self.step(self.failed_at(RunState::Pushing, reason)).await;
             }
             point("pushed");
             let id = self.id.clone();
             self.save(move |store| store.set_pushed(&id)).await?;
             point("push-saved");
         }
-        let answer = self.look_up(|store, id| store.last_answer(id)).await?;
+        let answer = self.look_up(|store, id| store.run_answer(id)).await?;
         let (title, text) = (words::run_title(job), words::pull_request(&answer));
         let (hub, id) = (self.hub.clone(), self.id.clone());
         let made = self.patiently(async move {
-            let request = PullRequest::new(&address, &branch, &base).await;
+            let request = remote.pull_request(&branch).await;
             let request = request.ok_or_else(|| words::sentence(words::NO_HOST))?;
             let make = async {
                 if let Some(known) = request.find().await? {
@@ -416,7 +433,7 @@ impl Session {
             }
             Err(reason) => {
                 log::session(&self.id, "the pull request could not be made");
-                Self::failed_at(RunState::Pushing, reason)
+                self.failed_at(RunState::Pushing, reason)
             }
         };
         self.step(next).await?;
@@ -425,11 +442,20 @@ impl Session {
     }
 
     /// The last step failed, and the user can let it be done again.
-    fn failed_at(step: RunState, reason: String) -> Change {
-        let text = format!("{reason} You can try this step again.");
+    fn failed_at(&self, step: RunState, reason: String) -> Change {
+        let text = format!(
+            "{reason} You can try this step again with essorun job retry {}.",
+            self.id
+        );
         let mut end = RunChange::because(RunState::Failed, reason);
         end.again = Some(step);
         Change::because(SessionState::Failed, text).with_run(end)
+    }
+
+    fn nothing_changed() -> Change {
+        let text = "The agent changed nothing, so there is no commit.";
+        Change::because(SessionState::Ready, text)
+            .with_run(RunChange::because(RunState::NothingChanged, text))
     }
 
     /// The run is over. `more` says where the work is.

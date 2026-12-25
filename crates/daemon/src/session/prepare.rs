@@ -33,19 +33,20 @@ pub async fn remove_old_try(hub: Arc<Hub>, git: Git, details: Details) -> Result
     let project = project.map_err(|error| error.to_string())?;
     let (git, hub_too) = (git.lock_owned().await, hub.clone());
     let workspace = workspace_of(&details);
-    let removed = tokio::spawn(async move {
+    let temp = hub.folders.temp(&details.info.id);
+    let removed = tokio::spawn(essorun_workspace::with_temp(temp, async move {
         let _until_it_is_done = git;
         remove_half_made(&*hub_too.workspaces, &project, &workspace).await
-    });
+    }));
     let removed = hub.watched(&details.info.id, removed).await;
     let removed = removed.map_err(|error| error.to_string())?;
     removed.map_err(|error| error.to_string())
 }
 
 /// Makes the workspace and runs the setup command in it.
-pub async fn workspace(hub: Arc<Hub>, git: Git, details: Details) -> Prepared {
+pub async fn workspace(hub: Arc<Hub>, git: Git, details: Details, remote_only: bool) -> Prepared {
     let mut notices = Vec::new();
-    let step = make(&hub, git, &details, &mut notices);
+    let step = make(&hub, git, &details, &mut notices, remote_only);
     let start_commit = hub.watched(&details.info.id, step).await;
     Prepared {
         notices,
@@ -58,6 +59,7 @@ async fn make(
     git: Git,
     details: &Details,
     notices: &mut Vec<Item>,
+    remote_only: bool,
 ) -> Result<String, String> {
     let info = &details.info;
     let _place = hub.preparing.acquire().await;
@@ -71,18 +73,20 @@ async fn make(
     let project = project.map_err(|error| error.to_string())?;
     let git = git.lock_owned().await;
     let (hub_too, plan, copy) = (hub.clone(), workspace_of(details), settings.copy.clone());
-    let made = tokio::spawn(async move {
+    let temp = hub.folders.temp(&info.id);
+    folders::make(&temp).map_err(|error| error.to_string())?;
+    let made = tokio::spawn(essorun_workspace::with_temp(temp, async move {
         let _until_it_is_done = git;
         let workspaces = &hub_too.workspaces;
         let (workspace, source) = workspaces
-            .create(&project, &plan.folder, &plan.branch, &copy)
+            .create(&project, &plan.folder, &plan.branch, &copy, remote_only)
             .await?;
         let submodules = project
             .submodules(&workspace.start)
             .await
             .unwrap_or_default();
         Ok::<_, Error>((workspace, source, project.main_branch, submodules))
-    });
+    }));
     let made = made.await.map_err(|error| error.to_string())?;
     let (workspace, source, main_branch, submodules) = made.map_err(|error| error.to_string())?;
     point("workspace-made");
@@ -133,6 +137,9 @@ fn where_from(source: &Source, main_branch: &str) -> Option<String> {
         Source::LocalAfterProblem(reason) => Some(format!(
             "The newest version could not be fetched, so the session starts from the branch \
              \"{main_branch}\" on this machine. The reason: {reason}"
+        )),
+        Source::CachedRemote(reason) => Some(format!(
+            "The newest version could not be fetched, so the run starts from the last version +             Git saved from the remote. {reason}"
         )),
     }
 }

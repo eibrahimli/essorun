@@ -11,7 +11,7 @@ use essorun_core::{
     api::{AnswerChoice, Entry, Item, Moment, SessionInfo, SessionState, ToolStep},
     id::Id,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
     Change, DaemonStore, Safety, from_json, from_number, key, known_key, save_state, sessions,
@@ -21,6 +21,29 @@ use crate::Result;
 
 /// One part of the history is cut short when it gets larger than this.
 const LARGE_PART: usize = 1024 * 1024;
+
+fn last_answer_in(db: &Connection, session: i64, after: i64, through: i64) -> Result<String> {
+    let sql = "SELECT item FROM entries WHERE session = ? AND number > ? AND number <= ?
+               ORDER BY number DESC";
+    let mut read = db.prepare_cached(sql)?;
+    let mut rows = read.query(params![session, after, through])?;
+    let (mut pieces, mut size) = (Vec::new(), 0);
+    while let Some(row) = rows.next()? {
+        match from_json(&row.get::<_, String>(0)?)? {
+            Item::Text { text } => {
+                size += text.len();
+                pieces.push(text);
+                if size > LARGE_PART {
+                    break;
+                }
+            }
+            _ if pieces.is_empty() => {}
+            _ => break,
+        }
+    }
+    pieces.reverse();
+    Ok(pieces.concat())
+}
 
 /// Adds entries in a change that is forced to the disk, and returns the number
 /// of the last one. Forcing it takes everything with it that was saved before.
@@ -177,25 +200,20 @@ impl DaemonStore {
         let Some(key) = key(&self.db, session)? else {
             return Ok(String::new());
         };
-        let sql = "SELECT item FROM entries WHERE session = ? ORDER BY number DESC";
-        let mut read = self.db.prepare_cached(sql)?;
-        let mut rows = read.query([key])?;
-        let (mut pieces, mut size) = (Vec::new(), 0);
-        while let Some(row) = rows.next()? {
-            match from_json(&row.get::<_, String>(0)?)? {
-                Item::Text { text } => {
-                    size += text.len();
-                    pieces.push(text);
-                    if size > LARGE_PART {
-                        break;
-                    }
-                }
-                _ if pieces.is_empty() => {}
-                _ => break,
-            }
+        last_answer_in(&self.db, key, 0, i64::MAX)
+    }
+
+    /// What the agent said while it worked on this run.
+    pub fn run_answer(&self, run: &Id) -> Result<String> {
+        let sql = "SELECT session, answer_start, answer_end FROM runs
+                   WHERE id = ? AND session IS NOT NULL AND answer_end IS NOT NULL";
+        let found = self.db.query_row(sql, [run.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        });
+        match found.optional()? {
+            Some((session, start, end)) => last_answer_in(&self.db, session, start, end),
+            None => Ok(String::new()),
         }
-        pieces.reverse();
-        Ok(pieces.concat())
     }
 
     /// The session as it is now, and at most `most` entries after the number

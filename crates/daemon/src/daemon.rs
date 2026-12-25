@@ -111,7 +111,7 @@ impl Daemon {
         let mut tasks = locked(&self.tasks);
         // Forget the tasks that have ended.
         while tasks.try_join_next().is_some() {}
-        tasks.spawn(session.run());
+        tasks.spawn(essorun_workspace::with_temp(self.hub.folders.temp(id), session.run()));
         sessions.retain(|_, sender| !sender.is_closed());
         sessions.insert(id.clone(), sender.clone());
         sender
@@ -227,6 +227,7 @@ impl Daemon {
             Request::RunJob { id, job } => self.run_job(id, job).await,
             Request::Runs { job, before, most } => self.runs(job, before, most).await,
             Request::RetryRun { run } => self.retry_run(run).await,
+            Request::RetryRunByPrefix { prefix, job } => self.retry_run_by_prefix(prefix, job).await,
         }
     }
 

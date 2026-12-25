@@ -27,6 +27,17 @@ use tokio::{
 
 use crate::{Error, Result, program};
 
+tokio::task_local! {
+    pub(crate) static TEMP: Option<PathBuf>;
+}
+
+pub fn spawn<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let temp = TEMP.try_with(Clone::clone).unwrap_or_default();
+    tokio::spawn(TEMP.scope(temp, work))
+}
+
 /// For one Git command. Large projects need time.
 pub const LONGEST: Duration = Duration::from_secs(10 * 60);
 
@@ -94,6 +105,11 @@ pub fn path() -> Result<PathBuf> {
     if cfg!(target_os = "macos") && git == Path::new("/usr/bin/git") {
         let real = REAL.get_or_init(|| {
             let mut guide = std::process::Command::new("/usr/bin/xcrun");
+            let _ = TEMP.try_with(|temp| {
+                if let Some(temp) = temp {
+                    guide.env("TMPDIR", temp);
+                }
+            });
             let answer = guide.args(["--find", "git"]).output().ok()?;
             let real = PathBuf::from(line(&answer.stdout));
             (real.is_absolute() && real.is_file()).then_some(real)
@@ -132,8 +148,16 @@ impl Git {
     /// The Git folder is named, and there is no work tree. So the current folder
     /// is one in which nothing can be found.
     pub fn command<A: AsRef<OsStr>>(&self, args: &[A]) -> Result<Command> {
+        self.command_with(args, &[])
+    }
+
+    pub fn command_with<A: AsRef<OsStr>>(
+        &self,
+        args: &[A],
+        settings: &[(&str, &OsStr)],
+    ) -> Result<Command> {
         let mut command = clean_command("/bin/sh".as_ref());
-        command.envs(environment(&self.folder, &[]));
+        command.envs(environment(&self.folder, settings));
         // The daemon closes everything that it makes to other users. In the
         // folder of the user, Git has to do what it does for the user.
         command.args(["-c", r#"umask "$0" && exec "$@""#, &self.umask()]);
@@ -220,6 +244,11 @@ pub fn clean_command(program: &Path) -> Command {
         }
     }
     command.env_remove("EMAIL");
+    let _ = TEMP.try_with(|temp| {
+        if let Some(temp) = temp {
+            command.env("TMPDIR", temp);
+        }
+    });
     command
 }
 
@@ -234,7 +263,7 @@ pub async fn run(command: Command, input: Input) -> Result<Answer> {
 /// `None` when the time was over. Then the command and everything in its group
 /// was stopped.
 pub async fn run_for(longest: Duration, command: Command, input: Input) -> Result<Option<Answer>> {
-    start(longest, command, input, false).await
+    start(longest, command, input, false, true).await
 }
 
 /// The same for a command that goes to another machine with the login of the
@@ -244,7 +273,13 @@ pub async fn run_alone(
     command: Command,
     input: Input,
 ) -> Result<Option<Answer>> {
-    start(longest, command, input, true).await
+    start(longest, command, input, true, true).await
+}
+
+/// Checks a command's exit status without reading anything it writes.
+pub async fn status_alone(longest: Duration, command: Command) -> Result<Option<ExitStatus>> {
+    let answer = start(longest, command, Input::Nothing, true, false).await?;
+    Ok(answer.map(|answer| answer.status))
 }
 
 async fn start(
@@ -252,16 +287,18 @@ async fn start(
     mut command: Command,
     input: Input,
     end_all: bool,
+    capture: bool,
 ) -> Result<Option<Answer>> {
     let (stdin, text) = match input {
         Input::Nothing => (Stdio::null(), None),
         Input::File(file) => (file.into(), None),
         Input::Text(text) => (Stdio::piped(), Some(text)),
     };
+    let output = || if capture { Stdio::piped() } else { Stdio::null() };
     let mut child = command
         .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(output())
+        .stderr(output())
         .process_group(0)
         .kill_on_drop(true)
         .spawn()?;

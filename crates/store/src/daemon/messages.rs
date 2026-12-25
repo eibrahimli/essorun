@@ -14,13 +14,14 @@
 //! the daemon.
 
 use essorun_core::{
-    api::{Item, Moment, SessionState},
+    api::{Item, Moment, RunState, SessionState},
     id::Id,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    Change, DaemonStore, Safety, history, is_active, key, known_key, runs, save_state, state, to_id,
+    Change, DaemonStore, Safety, from_number, history, is_active, key, known_key, runs, save_state,
+    state, to_id,
 };
 use crate::{Error, Result};
 
@@ -37,6 +38,7 @@ pub struct Message {
 pub struct Receipt {
     id: Id,
     session: Id,
+    after: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +105,11 @@ impl DaemonStore {
     pub fn go_on(&mut self, session: &Id, next: &Change, text: &str, at: Moment) -> Result<Said> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
-            if count(db, key, "waiting")? == 0 && !runs::go_on(db, key, text, at)? {
+            if is_active(state(db, key)?) {
+                return Ok(Said::Busy);
+            }
+            let waiting = count(db, key, "waiting")? > 0;
+            if !runs::go_on(db, key, waiting, text, at)? && !waiting {
                 return Ok(Said::NothingWaits);
             }
             db.execute("UPDATE sessions SET archived = 0 WHERE key = ?", [key])?;
@@ -124,13 +130,15 @@ impl DaemonStore {
             if count(db, key, "sending")? > 0 {
                 return Ok(None);
             }
+            let paused = runs::state_of(db, key)? == Some(RunState::Interrupted);
             let taken = db
                 .query_row(
                     "UPDATE messages SET state = 'sending'
                      WHERE state = 'waiting' AND number =
-                        (SELECT min(number) FROM messages WHERE session = ? AND state = 'waiting')
+                        (SELECT min(number) FROM messages WHERE session = ?1 AND state = 'waiting'
+                         AND (NOT ?2 OR (NOT own AND id <> ?3)))
                      RETURNING id, text",
-                    [key],
+                    params![key, paused, session.as_str()],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
                 )
                 .optional()?;
@@ -138,9 +146,13 @@ impl DaemonStore {
                 return Ok(None);
             };
             save_state(db, key, &Change::to(SessionState::Working), at)?;
+            let after = db.query_row("SELECT newest FROM sessions WHERE key = ?", [key], |row| {
+                row.get(0)
+            })?;
             let receipt = Receipt {
                 id: to_id(id)?,
                 session: session.clone(),
+                after,
             };
             Ok(Some(Message { text, receipt }))
         })
@@ -168,7 +180,13 @@ impl DaemonStore {
             };
             leave_sending(db, message, word)?;
             let key = known_key(db, &message.session)?;
-            history::append(db, key, items, at)?;
+            let through = history::append(db, key, items, at)?;
+            if matches!(runs::state_of(db, key)?, Some(RunState::Working | RunState::NeedsYou)) {
+                let sql = r#"UPDATE runs SET answer_start = ?2, answer_end = ?3 WHERE session = ?1
+                    AND EXISTS (SELECT 1 FROM entries WHERE session = ?1 AND number > ?2
+                                AND number <= ?3 AND item GLOB '{"text"*')"#;
+                db.execute(sql, params![key, message.after, from_number(through)])?;
+            }
             history::close_questions(db, key, at)?;
             save_state(db, key, next, at)
         })
@@ -225,6 +243,27 @@ impl DaemonStore {
     pub fn waiting(&self, session: &Id) -> Result<Vec<String>> {
         let key = key(&self.db, session)?;
         key.map_or(Ok(Vec::new()), |key| beginnings(&self.db, key, "waiting"))
+    }
+
+    /// What can be sent now. A chat in an interrupted run leaves its task alone.
+    pub fn ready_messages(&self, session: &Id) -> Result<Vec<String>> {
+        let Some(key) = key(&self.db, session)? else {
+            return Ok(Vec::new());
+        };
+        if runs::state_of(&self.db, key)? != Some(RunState::Interrupted) {
+            return beginnings(&self.db, key, "waiting");
+        }
+        let sql = "SELECT substr(text, 1, 1000) FROM messages
+                   WHERE session = ? AND state = 'waiting' AND NOT own AND id <> ?
+                   ORDER BY number";
+        let mut read = self.db.prepare_cached(sql)?;
+        let all = read.query_map(params![key, session.as_str()], |row| row.get(0))?;
+        Ok(all.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn task_waits(&self, session: &Id) -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ? AND state = 'waiting')";
+        Ok(self.db.query_row(sql, [session.as_str()], |row| row.get(0))?)
     }
 }
 

@@ -133,7 +133,7 @@ fn a_run_that_says_checked_was_checked() {
 /// FAULT: the branch of the run starts from them, so the push publishes them.
 #[test]
 fn a_pull_request_does_not_publish_commits_of_the_user() {
-    let jobs = Jobs::on(Machine::with_real_workspaces(true), None, json!({}));
+    let jobs = Jobs::new(None, json!({}));
     let project = jobs.machine.project();
     std::fs::write(project.join("private-notes"), "not for others\n").unwrap();
     jobs.git(&["add", "private-notes"]);
@@ -147,6 +147,7 @@ fn a_pull_request_does_not_publish_commits_of_the_user() {
     });
     let remote = jobs.machine.home().join("remote.git");
     let there = git(&remote, &["log", "--all", "--format=%H %s"]);
+    assert_eq!(run.state, RunState::FinishedNotChecked, "{run:?}");
     assert!(!there.contains(&private), "{run:?}\n{there}");
 }
 
@@ -237,10 +238,10 @@ fn a_question_about_a_stopped_run_publishes_nothing() {
         (over && rests).then_some(())
     });
     let pulls = jobs.read("pulls.log");
-    assert!(
-        pulls.is_empty() || told.contains("goes on"),
-        "{pulls}\nThis is all that the user was told before:\n{told}"
-    );
+    assert!(pulls.is_empty(), "{pulls}");
+    assert!(told.contains("essorun continue"), "{told}");
+    go_on(&jobs, &session);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
 }
 
 /// The setup did not work in the night, for example because the network was gone. The
@@ -262,18 +263,14 @@ fn a_run_that_could_not_begin_is_carried_out_when_the_user_goes_on() {
     job.project = "other".into();
     jobs.add(&job);
     jobs.set_clock(15);
-    let run = jobs.wait_for(&job, RunState::Failed);
+    let run = jobs.wait_for(&job, RunState::Interrupted);
     let session = run.session.unwrap();
     let told = jobs.machine.story(&session).join("\n");
     assert!(told.contains("Continue to send it now"), "{told}");
     std::fs::write(network, "").unwrap();
     go_on(&jobs, &session);
-    jobs.machine.wait_for_word(&session, "new");
-    jobs.machine.wait_for(&session, SessionState::Ready);
-    std::thread::sleep(Duration::from_secs(1));
-    let run = jobs.last_run(&job).unwrap();
-    let story = jobs.machine.story(&session);
-    assert_eq!(run.state, RunState::FinishedNotChecked, "{story:#?}");
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert!(run.commit.is_some() && run.pull_request.is_some(), "{run:?}");
 }
 
 /// Many people fetch from the project of somebody else and push to a copy of their
@@ -397,7 +394,7 @@ fn what_the_check_leaves_behind_is_not_the_work_of_the_agent() {
 /// A made-up `gh` that never answers. It writes its number into `gh-pid`.
 fn silent_gh(jobs: &Jobs) {
     let gh = jobs.machine.programs_first().join("gh");
-    let text = "#!/bin/sh\ncd \"$(dirname \"$0\")/..\"\necho $$ > new-pid\nmv new-pid gh-pid\n\
+    let text = "#!/bin/sh\n[ \"$1\" = auth ] && exit 0\ncd \"$(dirname \"$0\")/..\"\necho $$ > new-pid\nmv new-pid gh-pid\n\
         exec sleep 45\n";
     let new = jobs.write("new-gh", text);
     std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -447,8 +444,9 @@ fn a_stopped_step_leaves_nothing_running() {
 /// FAULT: the numbers of `git push` and `gh` are saved only after half a second, and
 /// nothing else leads to them. So they can outlive a killed daemon.
 #[test]
+#[cfg(target_os = "linux")]
 fn a_killed_daemon_leaves_no_gh_behind() {
-    let mut jobs = Jobs::new(None, json!({}));
+    let mut jobs = Jobs::new(None, json!({"look": 60000}));
     silent_gh(&jobs);
     let job = pull_request("write new x");
     jobs.add(&job);
@@ -456,7 +454,6 @@ fn a_killed_daemon_leaves_no_gh_behind() {
     let gh = gh_pid(&jobs);
     jobs.machine.kill();
     jobs.machine.start();
-    std::thread::sleep(Duration::from_secs(1));
     let still_there = alive(gh);
     if still_there {
         let _ = nix::sys::signal::kill(

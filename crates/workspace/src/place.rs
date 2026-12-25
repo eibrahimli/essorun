@@ -126,6 +126,7 @@ pub async fn create(
     folder: &Path,
     branch: &str,
     files: Vec<PathBuf>,
+    remote_only: bool,
 ) -> Result<(Workspace, Source)> {
     let what = "make the workspace";
     let cannot = |reason: String| Error::Git { what, reason };
@@ -154,7 +155,7 @@ pub async fn create(
     if folder.symlink_metadata().is_ok() {
         return Err(cannot(format!("{} exists already", folder.display())));
     }
-    let (start, source) = newest(project).await?;
+    let (start, source) = newest(project, remote_only).await?;
 
     // The branch comes later. So a workspace that is not ready never owns a
     // branch without saying so.

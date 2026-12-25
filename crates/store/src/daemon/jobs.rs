@@ -106,6 +106,7 @@ impl Job {
     fn info(self, db: &Connection) -> Result<JobInfo> {
         Ok(JobInfo {
             last_runs: runs::newest(db, &self.settings.id, None, LAST_RUNS)?,
+            active_run: runs::active(db, &self.settings.id)?,
             job: self.settings,
             paused: self.paused,
             next: self.next,
@@ -249,7 +250,7 @@ impl DaemonStore {
     /// The sessions of its runs stay, and a run that works goes on. `false` when
     /// there was never such a job.
     pub fn remove_job(&mut self, job: &Id) -> Result<bool> {
-        self.change(Safety::OnDisk, |db| {
+        let removed = self.change(Safety::OnDisk, |db| {
             let id = job.as_str();
             if db.execute("DELETE FROM jobs WHERE id = ?", [id])? == 0 {
                 return exists(db, "SELECT 1 FROM removed_jobs WHERE id = ?", [id]);
@@ -257,7 +258,11 @@ impl DaemonStore {
             db.execute("INSERT INTO removed_jobs (id) VALUES (?)", [id])?;
             runs::forget_lost(db)?;
             Ok(true)
-        })
+        })?;
+        if removed {
+            self.clear_deleted_text()?;
+        }
+        Ok(removed)
     }
 
     /// When the next job starts.

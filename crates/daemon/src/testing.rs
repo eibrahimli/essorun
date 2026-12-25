@@ -197,10 +197,16 @@ impl Workspaces for PlainWorkspaces {
         folder: &'a Path,
         branch: &'a str,
         copy: &'a [PathBuf],
+        remote_only: bool,
     ) -> Later<'a, (Workspace, Source)> {
         Box::pin(async move {
-            let main = project.main_branch.as_str();
-            let add = ["worktree", "add", "-b", branch, text(folder), main];
+            let (start, source) = if remote_only {
+                project.remote_start().await?
+            } else {
+                let start = git(&project.folder, &["rev-parse", &project.main_branch]).await?;
+                (start, Source::LocalNoRemote)
+            };
+            let add = ["worktree", "add", "-b", branch, text(folder), &start];
             // Several sessions can start at the same time, and Git locks its files.
             let mut tries = 0;
             while let Err(error) = git(&project.folder, &add).await {
@@ -216,9 +222,9 @@ impl Workspaces for PlainWorkspaces {
             let workspace = Workspace {
                 folder: folder.into(),
                 branch: branch.into(),
-                start: git(folder, &["rev-parse", "HEAD"]).await?,
+                start,
             };
-            Ok((workspace, Source::LocalNoRemote))
+            Ok((workspace, source))
         })
     }
 

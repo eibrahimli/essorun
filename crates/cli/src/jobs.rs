@@ -93,6 +93,14 @@ impl Tool {
 
     /// Finds a job by its name, or by the first letters of its id.
     async fn find_job(&self, name: &str) -> Result<JobInfo> {
+        self.matching_job(name).await?.ok_or_else(|| {
+            Trouble::text(format!(
+                "there is no job with the name \"{name}\". Look at \"essorun jobs\""
+            ))
+        })
+    }
+
+    async fn matching_job(&self, name: &str) -> Result<Option<JobInfo>> {
         let mut jobs = self.all_jobs().await?;
         let by_name = jobs.iter().position(|one| one.job.name == name);
         let mut by_id = (0..jobs.len()).filter(|&one| {
@@ -100,12 +108,7 @@ impl Tool {
             name.len() >= 4 && id.starts_with(name)
         });
         let found = by_name.or_else(|| by_id.next().filter(|_| by_id.next().is_none()));
-        match found {
-            Some(found) => Ok(jobs.swap_remove(found)),
-            None => Err(Trouble::text(format!(
-                "there is no job with the name \"{name}\". Look at \"essorun jobs\""
-            ))),
-        }
+        Ok(found.map(|found| jobs.swap_remove(found)))
     }
 
     pub async fn runs(&self, job: &str) -> Result<()> {
@@ -156,8 +159,7 @@ impl Tool {
             JobCommand::Resume { job } => self.pause(&job, false).await,
             JobCommand::Remove { job } => {
                 let info = self.find_job(&job).await?;
-                let works = info.last_runs.iter().find(|run| !run.state.is_over());
-                let run = works.map(|run| {
+                let run = info.active_run.as_ref().map(|run| {
                     let id = run.id.short();
                     format!(
                         " The run {id} still works and goes on to its end. Stop it with: essorun \
@@ -205,23 +207,47 @@ impl Tool {
 
     /// The failed last step of a run is done again.
     async fn retry(&self, job: &str, run: Option<&str>) -> Result<()> {
-        let info = self.find_job(job).await?;
-        let mut runs = info.last_runs.into_iter();
-        let found = runs.find(|one| match run {
-            Some(start) => one.id.as_str().starts_with(start),
-            None => one.state != RunState::Skipped,
-        });
-        let run = found.ok_or_else(|| {
-            Trouble::text(format!(
-                "there is no such run. Look at: essorun runs {}",
-                quoted(&info.job.name)
-            ))
-        })?;
-        let short = run.id.short().to_owned();
-        let done = format!(
-            "The last step of the run {short} is tried again. See it with: essorun open {short}"
-        );
-        self.simply(Request::RetryRun { run: run.id }, &done).await
+        let info = self.matching_job(job).await?;
+        let request = match (info, run) {
+            (Some(info), None) => self.latest_retry(&info).await?,
+            (info, run) => Request::RetryRunByPrefix {
+                prefix: run.unwrap_or(job).into(),
+                job: info.map(|info| info.job.id),
+            },
+        };
+        let reply = self.line.ask(&request).await?;
+        if self.json {
+            screen::json(&reply);
+            return Ok(());
+        }
+        let Reply::Run(run) = reply else {
+            return Err(strange());
+        };
+        let short = run.id.short();
+        screen::line(&format!(
+            "The run {short} is tried again. See it with: essorun open {short}"
+        ));
+        Ok(())
+    }
+
+    async fn latest_retry(&self, info: &JobInfo) -> Result<Request> {
+        let mut before = None;
+        loop {
+            let request = Request::Runs { job: info.job.id.clone(), before, most: PAGE };
+            let Reply::Runs(runs) = self.line.ask(&request).await? else {
+                return Err(strange());
+            };
+            if let Some(run) = runs.iter().find(|run| run.state != RunState::Skipped) {
+                return Ok(Request::RetryRun { run: run.id.clone() });
+            }
+            before = runs.last().map(|run| run.id.clone());
+            if before.is_none() {
+                return Err(Trouble::text(format!(
+                    "there is no such run. Look at: essorun runs {}",
+                    quoted(&info.job.name)
+                )));
+            }
+        }
     }
 }
 
@@ -366,7 +392,7 @@ fn show_job(info: &JobInfo) {
         None if info.paused => "paused".into(),
         None => "its time is over".into(),
     };
-    let last = match info.last_runs.first() {
+    let last = match info.active_run.as_ref().or_else(|| info.last_runs.first()) {
         Some(run) => format!(
             "{}, {}",
             state_word(run.state),

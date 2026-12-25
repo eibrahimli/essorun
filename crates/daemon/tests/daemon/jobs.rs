@@ -30,11 +30,17 @@ const PULL: &str = "https://github.com/ada/my-app/pull/1";
 const GH: &str = r#"#!/bin/sh
 cd "$(dirname "$0")/.."
 echo "$@" >> gh.log
+[ "$1" = auth ] && {
+  [ -e gh-auth-fails ] && { cat gh-auth-fails >&2; exit 1; }
+  exit 0
+}
 [ -e gh-says ] && { cat gh-says >&2; exit 1; }
 for arg; do case "$arg" in --head=*) head=${arg#--head=};; esac; done
-case "$2" in
-  list) grep -qxF "$head" pulls.log 2>/dev/null && echo "https://github.com/ada/my-app/pull/1" ;;
-  create) cat > pull-text
+case "$1" in
+  pr) grep -qxF "$head" pulls.log 2>/dev/null && echo "https://github.com/ada/my-app/pull/1" ;;
+  api) cat > pull-text
+    head=$(sed -n 's/.*"head":"\([^"]*\)".*/\1/p' pull-text)
+    [ -n "$head" ] || exit 1
     if grep -qxF "$head" pulls.log 2>/dev/null; then
       echo "$head" >> refused.log; echo "a pull request already exists" >&2; exit 1
     fi
@@ -267,17 +273,15 @@ fn a_job_starts_at_its_time_and_commits_on_its_own_branch() {
     assert_eq!(run.pull_request.as_deref(), Some(PULL));
     assert_eq!(jobs.read("pulls.log"), format!("{branch}\n"));
     // In a block of code, "@ada" tells nobody anything.
-    let text = jobs.read("pull-text");
+    let payload: Value = serde_json::from_str(&jobs.read("pull-text")).unwrap();
     let block = "```text\nI wrote it for @ada\n```\n";
-    assert_eq!(text, format!("The last answer of the agent:\n\n{block}"));
+    assert_eq!(payload["body"], format!("The last answer of the agent:\n\n{block}"));
+    assert_eq!(payload["head"], branch);
+    assert_eq!(payload["base"], "main");
+    assert_eq!(payload["title"], "nightly: write new hello");
     let asked = jobs.read("gh.log");
     let create = asked.lines().last().unwrap();
-    for part in [
-        "--repo=github.com/ada/my-app",
-        &format!("--head={branch}"),
-        "--base=main",
-        "--title=nightly: write new hello",
-    ] {
+    for part in ["api repos/ada/my-app/pulls", "--hostname github.com", "--input -"] {
         assert!(create.contains(part), "{part} is not in {create}");
     }
     assert!(!ran.exists(), "{}", jobs.read("hooks-ran"));
@@ -553,6 +557,7 @@ fn a_push_that_fails_is_tried_again_by_the_user() {
     let mut job = job("write new x");
     job.result = JobResult::PullRequest;
     jobs.add(&job);
+    jobs.git(&["fetch", "--quiet", "origin"]);
     let remote = jobs.machine.home().join("remote.git");
     let away = jobs.machine.home().join("away.git");
     std::fs::rename(&remote, &away).unwrap();
@@ -612,9 +617,9 @@ fn the_work_goes_where_the_remote_was_before_the_agent_started() {
     assert!(asked.contains("--repo=github.com/ada/my-app") && !asked.contains("eve"));
 }
 
-/// The user can stop a run, talk to the agent, and then it goes on by itself.
+/// A chat leaves the run stopped. Continue lets it go on.
 #[test]
-fn an_interrupted_run_goes_on_after_a_message() {
+fn an_interrupted_run_goes_on_only_after_continue() {
     let jobs = Jobs::new(Some("sleep 0.3; test -e checked"), json!({}));
     let mut job = job("write new x\nwait 60000");
     job.check = true;
@@ -633,6 +638,13 @@ fn an_interrupted_run_goes_on_after_a_message() {
     jobs.machine.wait_for(&session, SessionState::Ready);
 
     jobs.machine.say(&session, "write more x");
+    jobs.machine.wait_for_word(&session, "more");
+    jobs.machine.wait_for(&session, SessionState::Ready);
+    let paused = jobs.last_run(&job).unwrap();
+    assert_eq!(paused.state, RunState::Interrupted);
+    assert!(paused.commit.is_none());
+    let go_on = || Request::Continue { session: session.clone() };
+    assert_eq!(jobs.machine.ask(go_on()), Reply::Done);
     jobs.wait_for(&job, RunState::Checking);
     let busy = jobs.machine.try_to_say(&session, "say no");
     assert_eq!(busy, Reply::Problem(Problem::Busy));
@@ -640,10 +652,7 @@ fn an_interrupted_run_goes_on_after_a_message() {
     jobs.wait_for(&job, RunState::Interrupted);
     // Only the check runs again, and the agent is not asked.
     std::fs::write(jobs.machine.info(&session).workspace.join("checked"), "").unwrap();
-    let go_on = Request::Continue {
-        session: session.clone(),
-    };
-    assert_eq!(jobs.machine.ask(go_on), Reply::Done);
+    assert_eq!(jobs.machine.ask(go_on()), Reply::Done);
     let run = jobs.wait_for(&job, RunState::Finished);
     assert_eq!(jobs.files(&run), ["checked", "more", "new"]);
     assert_eq!(jobs.machine.messages().len(), 2);
@@ -823,7 +832,7 @@ fn a_setup_that_fails_ends_the_run() {
     job.project = "broken".into();
     jobs.add(&job);
     jobs.set_clock(15);
-    let run = jobs.wait_for(&job, RunState::Failed);
+    let run = jobs.wait_for(&job, RunState::Interrupted);
     assert_eq!(reason(&run), "The setup command failed with the code 3.");
     assert!(jobs.machine.messages().is_empty());
 }

@@ -30,20 +30,40 @@ impl Remote {
 }
 
 /// The commit, and where it came from.
-pub async fn newest(project: &Project) -> Result<(String, Source)> {
-    newest_within(project, PATIENCE).await
+pub async fn newest(project: &Project, remote_only: bool) -> Result<(String, Source)> {
+    newest_within(project, PATIENCE, remote_only).await
 }
 
-async fn newest_within(project: &Project, patience: Duration) -> Result<(String, Source)> {
+async fn newest_within(
+    project: &Project,
+    patience: Duration,
+    remote_only: bool,
+) -> Result<(String, Source)> {
     let git = Git::new(&project.git_folder);
     let main = &project.main_branch;
     let missing = || Error::NoBranch(main.clone());
     let local = git.commit_of(&format!("refs/heads/{main}")).await?;
     let Some(remote) = remote_of(&git, main).await? else {
+        if remote_only {
+            return Err(Error::NotPublished("The run has no remote branch to start from.".into()));
+        }
         return Ok((local.ok_or_else(missing)?, Source::LocalNoRemote));
     };
+    if remote_only {
+        crate::publish::remote(project).await?;
+    }
     let fetched = fetch(project, &git, &remote, patience).await?;
     let theirs = git.commit_of(&remote.tracking()).await?;
+    if remote_only {
+        return match (fetched, theirs) {
+            (Ok(()), Some(commit)) => Ok((commit, Source::Remote)),
+            (Err(reason), Some(commit)) => Ok((commit, Source::CachedRemote(reason))),
+            _ => Err(Error::NotPublished(format!(
+                "Git has no saved version of the remote branch \"{}\". Run git fetch and then essorun continue for this run.",
+                remote.branch
+            ))),
+        };
+    }
     if let Err(reason) = fetched {
         let commit = local.or(theirs).ok_or_else(missing)?;
         return Ok((commit, Source::LocalAfterProblem(reason)));
@@ -251,7 +271,7 @@ mod tests {
         };
         let patience = Duration::from_secs(1);
         let started = std::time::Instant::now();
-        let (_, source) = newest_within(&project, patience).await.unwrap();
+        let (_, source) = newest_within(&project, patience, false).await.unwrap();
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(
             source,
