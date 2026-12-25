@@ -228,8 +228,14 @@ fn a_question_about_a_stopped_run_publishes_nothing() {
     jobs.machine.wait_for(&session, SessionState::Ready);
     let told = jobs.machine.story(&session).join("\n");
     jobs.machine.say(&session, "say I do not know why");
-    jobs.machine.wait_for_word(&session, "I do not know why");
-    std::thread::sleep(Duration::from_secs(2));
+    // The message itself holds these words too.
+    jobs.machine
+        .wait_for_word(&session, "text: I do not know why");
+    eventually("everything rests", || {
+        let over = jobs.last_run(&job)?.state.is_over();
+        let rests = jobs.machine.info(&session).state == SessionState::Ready;
+        (over && rests).then_some(())
+    });
     let pulls = jobs.read("pulls.log");
     assert!(
         pulls.is_empty() || told.contains("goes on"),
