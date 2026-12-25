@@ -88,6 +88,18 @@ Your devices, which machines are online, when messages are sent and how large th
 
 On a Mac, a project's setup command can ask a system service outside the sandbox to check HTTPS certificates.
 
+## Jobs that make a pull request
+
+A job with `--pull-request` publishes its work without a look by you. Everybody who can see the project on GitHub can read it.
+
+- The branch and the text of the pull request can hold everything that the agent could read in the workspace. This includes what stands in ignored files that you let Essorun copy there, such as `.env`. Today an agent can also [read most other files of your user](open-questions.md#safety).
+- The agent can change workflow files, and GitHub can run them as soon as the branch is there, with the rights and secrets that your project gives them.
+- Text that the agent reads, for example on a web page, can try to make it do such things.
+
+So use it only when all of this is fine for the project. Without `--pull-request`, the work stays on this machine until you push it.
+
+Essorun itself sends only the one commit of the run, and only to the remote of the project. The text is what the agent said during the run. What you talk about with it later is not in it.
+
 ## How we check it
 
 1. While a session runs, the server's database and logs contain no readable question, answer, code or project name.
