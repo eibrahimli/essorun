@@ -654,6 +654,23 @@ mod a_new_start {
         assert_eq!(place.open_again(at(12)).delete.len(), 2);
     }
 
+    /// What the user wants now is not too late, whatever the planned time was.
+    #[test]
+    fn never_skips_a_run_that_the_user_went_on_with() {
+        let (mut place, job) = Place::with_job("nightly");
+        let run = place.started(&job, at(15));
+        // Stopped before the agent got the task, and continued hours later.
+        let stopped = RunChange::because(RunState::Interrupted, "you stopped it");
+        place.set(&run, &step(SessionState::Ready, stopped));
+        let next = Change::to(SessionState::Preparing);
+        let said = place.store.go_on(&run, &next, "go on", at(300)).unwrap();
+        assert_eq!(said, Said::New);
+        let recovery = place.open_again(at(301));
+        assert_eq!(recovery.resume, std::slice::from_ref(&run));
+        assert!(recovery.delete.is_empty());
+        assert_eq!(place.send(&run).text, job.message);
+    }
+
     /// The message of the job is never sent again. The agent gets another one.
     #[test]
     fn asks_the_agent_to_finish_what_it_may_have_begun() {

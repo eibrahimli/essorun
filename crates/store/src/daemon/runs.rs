@@ -253,7 +253,7 @@ pub(super) fn change(db: &Connection, session: i64, next: &RunChange, at: Moment
     let sql = "UPDATE runs SET state = ?2, reason = ?3, ended = ?4, again = ?5,
             outcome = coalesce(?6, outcome), commit_id = coalesce(?7, commit_id),
             pull_request = coalesce(?8, pull_request), failed_checks = failed_checks + ?9,
-            restarts = 0
+            restarts = 0, wanted = wanted OR state = ?10
         WHERE session = ?1";
     db.prepare_cached(sql)?.execute(params![
         session,
@@ -265,6 +265,7 @@ pub(super) fn change(db: &Connection, session: i64, next: &RunChange, at: Moment
         next.commit,
         next.pull_request,
         next.failed_check,
+        to_word(RunState::Interrupted)?,
     ])?;
     if let Some(text) = &next.message {
         tell_agent(db, session, text, at)?;

@@ -36,6 +36,9 @@ CREATE TABLE runs (
     outcome TEXT,
     -- The step that is done next when the user wants to go on.
     again TEXT,
+    -- 1: It was interrupted, and the user went on with it. So it is never
+    -- skipped because it is late.
+    wanted INTEGER NOT NULL DEFAULT 0,
     failed_checks INTEGER NOT NULL DEFAULT 0,
     -- New starts of the daemon since the last step that was completed.
     restarts INTEGER NOT NULL DEFAULT 0,

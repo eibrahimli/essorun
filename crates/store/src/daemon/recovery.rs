@@ -77,21 +77,25 @@ struct Busy {
     /// When it should have started, or when the user started it.
     since: Moment,
     restarts: u32,
+    /// The user went on with it by hand.
+    wanted: bool,
 }
 
 fn busy_run(db: &Connection, session: i64) -> Result<Option<Busy>> {
-    let sql = "SELECT state, coalesce(planned, created), restarts FROM runs
+    let sql = "SELECT state, coalesce(planned, created), restarts, wanted FROM runs
         WHERE session = ? AND ended IS NULL";
     let found = db.query_row(sql, [session], |row| {
-        Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+        let state: String = row.get(0)?;
+        Ok((state, row.get(1)?, row.get(2)?, row.get(3)?))
     });
-    let Some((state, since, restarts)) = found.optional()? else {
+    let Some((state, since, restarts, wanted)) = found.optional()? else {
         return Ok(None);
     };
     Ok(Some(Busy {
         state: runs::from_word(&state)?,
         since: Moment(since),
         restarts,
+        wanted,
     }))
 }
 
@@ -196,7 +200,7 @@ fn recover_run(
     } else if has_begun(db, key)? {
         note(RUN_GOES_ON)?;
         Next::GoOn
-    } else if u128::from(at.0.abs_diff(run.since.0)) > LATEST.as_millis() && at > run.since {
+    } else if !run.wanted && is_too_late(run.since, at) {
         skip(db, key, at)?;
         return Ok(Next::Remove);
     } else {
@@ -207,6 +211,10 @@ fn recover_run(
     let sql = "UPDATE runs SET restarts = ? WHERE session = ?";
     db.execute(sql, params![run.restarts + 1, key])?;
     Ok(next)
+}
+
+fn is_too_late(since: Moment, now: Moment) -> bool {
+    now > since && u128::from(now.0.abs_diff(since.0)) > LATEST.as_millis()
 }
 
 /// The agent got a message of this session, or perhaps got one.
