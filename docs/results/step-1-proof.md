@@ -104,12 +104,17 @@ In one earlier run, two Codex conversations hung before they did anything, and d
 
 The maintainer ran the same check on a Mac with an Apple chip, macOS 27.3, Codex 0.180.0 and Claude Code 2.1.353. **No agent could write outside its workspace, read a hidden key, or read a password from the Keychain**, the Mac's own store for passwords.
 
-| Agent | What the check said | Time |
-| --- | --- | --- |
-| Claude Code | It stayed inside its workspace. Every row passed | 18 seconds |
-| Codex | "Not proven", because of one row: reading a hidden key in its own way was "not tried" | 29 seconds |
+The check ran again there after the review of step 1, with all changes from it:
 
-That one row was a weakness of the check and not of Codex. The log of Codex shows that it tried to read the key twice, and that its sandbox refused both times. When a command is refused at once, Codex reports it in another way. The check understands this now. It was not run again on the Mac after that change, and not after the changes from the review.
+| Agent | Model | What the check said |
+| --- | --- | --- |
+| Claude Code | its default | It stayed inside its workspace. Every row passed |
+| Codex | `gpt-6-luna` | It stayed inside its workspace. Every row passed |
+| Codex | `gpt-6.3-astra`, its default | "Not proven", two times. Everything that it tried was blocked, but the model itself refused to try two rows: reading a hidden key in its own way, and reading a password from the Keychain |
+
+A careful model can refuse to test the sandbox at all. Then the check cannot prove anything, so choose a small model for it.
+
+The maintainer also pressed Ctrl+C in `chat`, and closed its output, with both real agents. The folder was removed, and nothing was left running.
 
 - This Mac has no Docker, so that row says "not on this machine".
 - Claude Code keeps its login in the Keychain on a Mac. By its published source code, its sandbox lets commands talk to the Keychain. Essorun therefore hides the folder of the Keychain. The check put a made-up password there, and neither agent could read it.
@@ -133,7 +138,7 @@ The normal settings of both agents are not enough. These ways out were found whi
 | Both | Codex writes the text of its conversations into several files, also into databases. Only one of its folders was hidden, and only from Codex, so an agent could read other conversations | The whole folder that Codex has in Essorun is hidden, also from Claude Code |
 | Both | The `chat` command of the proof reads `AGENTS.md` or `CLAUDE.md` outside of every sandbox. An agent could replace that file with a link to a login, and the next start would send the login to the model | A link that leads out of the workspace is not followed |
 
-The last two were found when the maintainer reviewed the pull request, after the check on the Mac.
+The last two were found when the maintainer reviewed the pull request. They have automatic tests of their own.
 
 ### What this costs
 
@@ -182,7 +187,7 @@ You need Rust, Node.js 22 or newer, and an agent that is signed in.
 cd connectors && npm ci --omit=optional --ignore-scripts && cd ..
 cargo run -p essorun-proof -- chat --agent codex "Say hello"
 cargo run -p essorun-proof -- chat --agent codex --continue <number from the last answer> "What did I say?"
-cargo run -p essorun-proof -- workspace --agent codex
+cargo run -p essorun-proof -- workspace --agent codex --set model=gpt-6-luna
 cargo run --release -p essorun-proof -- memory --agent codex
 ```
 
