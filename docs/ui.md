@@ -19,7 +19,7 @@ This page describes how the apps look and work. The reasons are in the [decision
 
 ## Look
 
-The font is IBM Plex Sans. Code, commands and the terminal use IBM Plex Mono.
+The font is IBM Plex Sans. Code, commands, pairing codes and the terminal use IBM Plex Mono.
 
 | Size | Mac | Phone |
 | --- | --- | --- |
@@ -31,6 +31,14 @@ The font is IBM Plex Sans. Code, commands and the terminal use IBM Plex Mono.
 | Rounded corners | 6 to 14 | 6 to 20 |
 
 Small things such as buttons have the small corners, and large things such as a window on top of the page have the large ones.
+
+On the phone, the area that reacts to a finger is at least 48 high, also when a button looks smaller.
+
+**The same everywhere**
+
+- Each icon has one meaning. For example, a gear opens the settings of the app, and sliders open the settings of one project.
+- A button that cannot be used yet is grey.
+- The time next to a session says how long it has been working or waiting.
 
 ### Colours
 
@@ -71,7 +79,7 @@ A small mark made of three bands stands next to every session and run.
 | Skipped | Only outlines | None |
 | Nothing is running | All three, pale | None |
 
-A word or a heading says the same, so nobody has to rely on colour alone. The small rows of the last runs of a job show only marks. Each result has its own shape there, and the page of the job has the words.
+A word or a heading says the same, so nobody has to rely on colour alone. An interrupted job uses the mark of "Needs you". The small rows of the last runs of a job show only marks. Each result has its own shape there, and the page of the job has the words.
 
 ## The Mac app
 
@@ -127,7 +135,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. The sm
 | Part | How it works |
 | --- | --- |
 | Conversation | The steps of an agent are folded into one line, such as "Worked for 4 min". One tap opens them |
-| Questions and permissions | The question, the full command and the buttons are together. [**Allow** counts once](decisions/0041-allow-means-once.md) |
+| Questions and permissions | The question, the full command and the buttons are together. [**Allow** counts once](decisions/0041-allow-means-once.md), and the conversation has **More choices** |
 | New session | [One message box](decisions/0042-one-message-box.md), with the choices already filled in |
 | A machine that is asleep | [Nothing is sent to it](decisions/0043-no-work-for-a-sleeping-machine.md), and the VPS is offered |
 | Jobs | [One row for each job](decisions/0044-one-row-for-each-job.md). Its page shows all runs |
@@ -139,14 +147,14 @@ A word or a heading says the same, so nobody has to rely on colour alone. The sm
 
 ## Which screens are drawn
 
-There are 39 screens for the phone and 25 for the Mac.
+There are 44 screens for the phone and 27 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
 
 | Group | Phone | Mac |
 | --- | --- | --- |
-| Main | Home, conversation, new session, choose a machine, changed files, terminal, terminal with keyboard | Main window, two agents, new session, changed files, terminal |
+| Main | Home, home with a long question, conversation, more choices, a working agent, new session, choose a machine, changed files, comment on a line, terminal, terminal with keyboard | Main window, more choices, two agents, new session, changed files, terminal |
 | Projects | Projects, earlier sessions with a menu, delete a session, project settings | Project, project settings |
-| Jobs | Jobs, one job, a failed run, new job | Jobs, new job |
-| First start | Welcome, recovery key, check the words, add a machine with the camera, add a machine with a typed code, machine added | Welcome, recovery key, add a machine, connect this Mac |
+| Jobs | Jobs, one job, pause or delete a job, a failed run, new job | Jobs, new job |
+| First start | Welcome, recovery key, check the words, add a machine with the camera, add a machine with a typed code, machine added | Welcome, recovery key, check the words, add a machine, connect this Mac |
 | Getting back in | The three ways, type the 24 words | The three ways, type the 24 words |
 | Settings | Machines and settings, one machine, one device, add a device, recovery key, notifications, look | Machines, devices, add a phone, remove a device, recovery key, notifications, look |
 | Empty | No sessions, no jobs, nothing needs you | No projects |
