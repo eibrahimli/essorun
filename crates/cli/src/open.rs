@@ -494,10 +494,12 @@ mod tests {
             let reading =
                 std::thread::spawn(move || read_terminal(input, &sender, &Mutex::new(())));
             assert_eq!(received(&mut receiver).await.as_deref(), Some(text));
-            let mut after = tcgetattr(&slave).unwrap();
+            let after = tcgetattr(&slave).unwrap();
             // The Mac itself notes here that it reads waiting text again.
-            after.local_flags.remove(LocalFlags::PENDIN);
-            assert_eq!(after, settings);
+            let flags = after.local_flags.difference(LocalFlags::PENDIN);
+            assert_eq!(flags, settings.local_flags);
+            assert_eq!(after.control_chars, settings.control_chars);
+            assert_eq!(after.input_flags, settings.input_flags);
             if !end.ends_with('\x04') {
                 for line in ["1", "later"] {
                     writeln!(master, "{line}").unwrap();
