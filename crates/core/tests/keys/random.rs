@@ -10,13 +10,13 @@ use essorun_core::{
     devices::{DeviceList, Edit, Kind, Known},
     id::Id,
     keys::{DeviceKeys, Signer},
-    members::{Change, Members, ServerState, ServerView},
+    members::{Members, ServerState, ServerView},
     recovery::RecoveryKey,
 };
 
 use crate::{
     commands::runs,
-    forge::{Forged, Link, M, main_secret, private},
+    forge::{Forged, LETTER, Link, M, main_secret, private},
     sessions::Session,
     strange_bytes::Noise,
     world::{Person, World, somebody},
@@ -138,20 +138,21 @@ impl Game {
         self.bad.iter().any(|keys| keys.signing.signer() == signer)
     }
 
-    /// The server has a new change. What does the bad side learn from it?
-    fn learn(&mut self, change: &[u8], branch: usize) {
-        self.changes.push(change.to_vec());
-        let forged = Forged::of(&Change::from_bytes(change).unwrap());
-        for (member, letter) in forged.link.devices.iter().zip(&forged.letters) {
+    /// The server has something new. What does the bad side learn from it?
+    fn learn(&mut self, server: &ServerState) {
+        for member in server.head().devices() {
             let mut bad = self.bad.iter();
-            let who = bad.find(|keys| keys.id().receiver.to_bytes() == member.receiver);
-            let opened = who.and_then(|who| who.lock.open(crate::forge::LETTER, letter).ok());
+            let Some(who) = bad.find(|keys| keys.id().receiver == member.device.receiver) else {
+                continue;
+            };
+            let letter = server.view(member.device.signer, 0).letter.unwrap();
+            let opened = who.lock.open(LETTER, letter).ok();
             if let Some(Ok(main)) = opened.map(|main| main.as_slice().try_into()) {
                 self.secrets.insert(main);
             }
         }
         for words in &self.bad_words {
-            if let Ok(old) = self.branches[branch].restore(words) {
+            if let Ok(old) = server.restore(words) {
                 self.secrets.insert(main_secret(&old.list));
             }
         }
@@ -237,7 +238,8 @@ impl Game {
         self.count.honest += 1;
         self.branches[branch].apply(&change).unwrap();
         self.names.insert(pi.1.device.signer, "pi".to_owned());
-        self.learn(&change, branch);
+        self.changes.push(change);
+        self.learn(&self.branches[branch].clone());
         assert!(self.show(at, branch));
         assert!(self.good[at].person.list.has_main_key());
         // Some day somebody takes the small machine too.
@@ -271,7 +273,8 @@ impl Game {
         self.count.strange += 1;
         if self.branches[branch].apply(&change).is_ok() {
             self.count.accepted += 1;
-            self.learn(&change, branch);
+            self.changes.push(change);
+            self.learn(&self.branches[branch].clone());
         }
     }
 
@@ -451,7 +454,7 @@ impl Game {
         person.change(&mut server, edit);
         // The others come after it. Whoever saw something else is paired again.
         let mut everybody = vec![person];
-        for good in self.good {
+        for good in std::mem::take(&mut self.good) {
             let (mut who, first) = (good.person, &mut everybody[0]);
             let followed = who.follow(&server);
             if followed.is_err() {
@@ -485,6 +488,7 @@ impl Game {
         assert!(runs(&self.phone, vps).is_err());
         let old = server.restore(&words).unwrap();
         assert!(old.complete);
+        self.learn(&server);
         for list in [
             &everybody[0].list,
             &everybody[1].list,
