@@ -2,7 +2,7 @@
 
 Everything you send to an agent, and everything it answers, is locked before it leaves your device or the machine that runs the agent. This is called end-to-end encryption. The server passes messages along but cannot read them.
 
-The choices behind this page are [0008](decisions/0008-private-server.md), [0012](decisions/0012-workspace-permissions.md), [0013](decisions/0013-end-to-end-encryption.md) and [0014](decisions/0014-notifications-without-private-text.md).
+The choices behind this page are [0008](decisions/0008-private-server.md), [0013](decisions/0013-end-to-end-encryption.md), [0014](decisions/0014-notifications-without-private-text.md), [0051](decisions/0051-choose-the-permission-mode.md) and [0052](decisions/0052-permission-modes-for-jobs.md).
 
 ## What must be true
 
@@ -11,7 +11,7 @@ The choices behind this page are [0008](decisions/0008-private-server.md), [0012
 - Losing a phone does not mean losing your history.
 - A notification never shows private text.
 - We use [well-known, reviewed encryption libraries](decisions/0032-encryption-library.md) and never invent our own encryption.
-- An agent cannot read the daemon's keys, although both run as the same user ([decision 0030](decisions/0030-daemon-runs-as-the-user.md)).
+- An agent cannot read the daemon's keys, although both run as the same user ([decision 0030](decisions/0030-daemon-runs-as-the-user.md)). [YOLO](#yolo) is an exception, and the other permission modes still [have to be tested](open-questions.md#safety).
 
 ## Keys
 
@@ -34,7 +34,7 @@ A daemon accepts a command only when one of your devices signed it. So the serve
 4. To add a machine, run `essorun pair` on it and scan the QR code with a connected device.
 5. To add a phone or computer app, scan a QR code shown by a connected device.
 
-A QR code works once and expires after a few minutes. You can create a new recovery key at any time, and the old one then stops working. Until the apps exist, the command-line tool creates the main key and uses a one-time code instead of a QR code.
+A QR code works once and expires after a few minutes. Every pairing screen also shows a one-time code to type or paste, which follows the same rules ([decision 0046](decisions/0046-qr-code-and-one-time-code.md)). You can create a new recovery key at any time, and the old one then stops working. Until the apps exist, the command-line tool creates the main key and uses a one-time code instead of a QR code.
 
 When a device is not on the private network, Essorun says so instead of showing a general connection error.
 
@@ -87,6 +87,18 @@ Your devices, which machines are online, when messages are sent and how large th
 ## Setup commands
 
 On a Mac, a project's setup command can ask a system service outside the sandbox to check HTTPS certificates.
+
+## YOLO
+
+YOLO is a [permission mode](ui.md#permission-modes) that the user can choose for a session or a job. The agent never asks, and nothing keeps it inside its workspace. It can do everything that the user can do on that machine:
+
+- change or delete files in other projects,
+- use the internet,
+- read passwords and keys, also the keys of the daemon.
+
+Someone who gets the keys of the daemon can read the sessions of that machine, but not those of other machines. The main key is not on a VPS. On a computer with the desktop app, YOLO can also put the main key at risk.
+
+An agent can be tricked by a text that it reads, for example on a website. In YOLO, no question stops it then. So YOLO is safest on a machine that holds nothing important.
 
 ## How we check it
 

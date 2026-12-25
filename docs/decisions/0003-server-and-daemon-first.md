@@ -1,6 +1,6 @@
 # 0003: Server and daemon before the apps
 
-**Status:** accepted, 24 December 2026
+**Status:** replaced by [0034](0034-design-the-apps-now.md), 24 December 2026
 
 ## Decision
 

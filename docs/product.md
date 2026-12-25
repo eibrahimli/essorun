@@ -8,7 +8,7 @@ It is for people whose agents should keep working when their own computer is clo
 
 | Need | What it means |
 | --- | --- |
-| Choose where work runs | You pick the machine, project, agent and model for each session. Your own computer and a server can both run agents |
+| Choose where work runs | You pick the machine, project, agent, model, reasoning and [permission mode](ui.md#permission-modes) for each session. Your own computer and a server can both run agents |
 | Continue anywhere | You see running and earlier sessions on every device. You can continue, archive or delete them |
 | Keep work apart | Each session has its own copy of the project. Your original folder stays as it is |
 | Run on a schedule | Work starts by itself at the times you choose, and you can see its history, result and changes |
@@ -26,7 +26,7 @@ It is for people whose agents should keep working when their own computer is clo
 | Mac | Daemon, command-line tool and desktop app |
 | Android | Phone app |
 
-The agents are listed in the [README](../README.md#supported-agents). The order of work is in [decision 0003](decisions/0003-server-and-daemon-first.md).
+The agents are listed in the [README](../README.md#supported-agents). The order of work is in [decision 0034](decisions/0034-design-the-apps-now.md).
 
 **Later:** an iPhone app, moving a running session to another machine, and notifications that show the real text.
 
