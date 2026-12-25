@@ -61,17 +61,42 @@ fn is_over(jobs: &Jobs, job: &JobSettings) -> Option<RunState> {
     run.state.is_over().then_some(run.state)
 }
 
-/// One kill, exactly there. The run comes to its end by itself.
+/// How the daemon ends.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    Kill,
+    /// A fault in our own code. It still ends the agents and saves what it can.
+    Fault,
+}
+
 fn killed_at(points: &[&str]) {
+    ends_at(End::Kill, points);
+}
+
+/// The daemon ends once, exactly there. The run comes to its end by itself.
+fn ends_at(how: End, points: &[&str]) {
     for (number, point) in points.iter().enumerate() {
-        eprintln!("killed at {point}");
+        eprintln!("{how:?} at {point}");
         let mut jobs = Jobs::new(Some(CHECK), json!({}));
         let job = one_run(number);
         jobs.add(&job);
         jobs.machine.stop();
         jobs.set_clock(15);
-        jobs.machine.start_and_die_at(point);
-        jobs.machine.wait_until_dead();
+        match how {
+            End::Kill => {
+                jobs.machine.start_and_die_at(point);
+                jobs.machine.wait_until_dead();
+            }
+            End::Fault => {
+                jobs.machine.settings["fault_at"] = json!(point);
+                jobs.machine.spawn();
+                jobs.machine.settings["fault_at"] = json!(null);
+                let ended = jobs.machine.wait_until_ended();
+                assert_eq!(ended.code(), Some(1), "{point}: {}", jobs.machine.log());
+                let left = jobs.machine.programs();
+                assert!(left.is_empty(), "{point}: left running: {left:?}");
+            }
+        }
         jobs.machine.start();
         let end = eventually("it is over", || is_over(&jobs, &job));
         // Nobody knows whether the agent got its task. When it did not, it does
@@ -90,6 +115,7 @@ fn killed_at(points: &[&str]) {
 #[test]
 fn killed_before_the_agent_gets_its_task() {
     killed_at(&[
+        "time-came",
         "run-saved",
         "preparing",
         "workspace-made",
@@ -137,6 +163,56 @@ fn killed_while_the_pull_request_is_made() {
         "pull-request-made",
         "run-over",
     ]);
+}
+
+/// The question is gone with the agent, also when the user has just answered it. So
+/// the agent is asked to finish, and it can ask again.
+#[test]
+fn killed_while_the_run_waits_for_the_user() {
+    for point in ["question-saved", "answer-saved"] {
+        eprintln!("killed at {point}");
+        let mut jobs = Jobs::new(None, json!({}));
+        let job = job("ask Delete everything\nwrite new x");
+        jobs.add(&job);
+        jobs.machine.stop();
+        jobs.set_clock(15);
+        jobs.machine.start_and_die_at(point);
+        if point == "answer-saved" {
+            jobs.machine.wait_until_answers();
+            let session = jobs.wait_for(&job, RunState::NeedsYou).session.unwrap();
+            let answer = Request::Answer {
+                question: jobs.machine.wait_for_question(&session),
+                session,
+                choice: "yes".into(),
+            };
+            let line = serde_json::to_string(&answer).unwrap() + "\n";
+            jobs.machine.device().send(line.as_bytes());
+        }
+        jobs.machine.wait_until_dead();
+        jobs.machine.start();
+        // The agent did not hear the answer, so it did nothing.
+        jobs.wait_for(&job, RunState::NothingChanged);
+        let messages = jobs.machine.messages();
+        assert_eq!(messages.len(), 2, "{point}: {messages:#?}");
+        assert!(messages[1].contains("Do not repeat what is done"));
+        look(&jobs, &[job]);
+    }
+}
+
+/// The system starts the daemon again after a fault.
+#[test]
+fn a_fault_in_the_middle_of_a_run_does_nothing_twice() {
+    ends_at(
+        End::Fault,
+        &[
+            "run-saved",
+            "first-piece",
+            "check-ended",
+            "committed",
+            "pushed",
+            "pull-request-made",
+        ],
+    );
 }
 
 /// Several runs at the same time, and the daemon dies again and again at any

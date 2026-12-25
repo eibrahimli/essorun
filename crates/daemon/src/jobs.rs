@@ -77,6 +77,7 @@ impl Daemon {
             let full = hub.disk_warning();
             let (id, plan) = (Id::random(), self.plan());
             let run = id.clone();
+            point("time-came");
             let decided = hub.database.change(move |store| {
                 let plan = |job: &JobSettings, at| plan(&run, job, at);
                 store.decide(&job, &run, now, full.as_deref(), &plan, &why)

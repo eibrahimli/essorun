@@ -324,6 +324,32 @@ fn a_late_job_starts_only_within_ten_minutes() {
     assert_eq!(jobs.machine.messages().len(), 2);
 }
 
+/// The machine dies before the agent got the task, and comes back too late. Nothing
+/// is left of the workspace.
+#[test]
+fn a_run_that_never_began_is_skipped_when_it_is_too_late() {
+    let mut jobs = Jobs::new(None, json!({}));
+    let job = job("write new x");
+    jobs.add(&job);
+    jobs.machine.stop();
+    jobs.set_clock(15);
+    jobs.machine.start_and_die_at("prepared");
+    jobs.machine.wait_until_dead();
+    assert_ne!(jobs.git(&["branch", "--list", "essorun/*"]), "");
+    jobs.set_clock(26);
+    jobs.machine.start();
+    let run = jobs.wait_for(&job, RunState::Skipped);
+    assert!(reason(&run).contains("more than 10 minutes late"), "{run:?}");
+    assert_eq!((run.planned, run.session), (Some(at(15)), None));
+    assert_eq!(jobs.info(&job).next, Some(at(15 + DAY)));
+    let workspaces = jobs.machine.folder().join("workspaces");
+    eventually("the workspace is gone", || {
+        let empty = std::fs::read_dir(&workspaces).unwrap().next().is_none();
+        (empty && jobs.git(&["branch", "--list", "essorun/*"]).is_empty()).then_some(())
+    });
+    assert!(jobs.machine.messages().is_empty());
+}
+
 /// A job that runs once stays in the list, and the user can still start it.
 #[test]
 fn a_missed_single_job_can_be_started_by_hand() {
@@ -346,6 +372,27 @@ fn a_missed_single_job_can_be_started_by_hand() {
         run.branch.as_deref(),
         Some("essorun/nightly/2026-12-24-0800")
     );
+}
+
+#[test]
+fn a_run_is_skipped_while_the_last_one_still_works() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = job("wait 1000\nwrite new x");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let first = jobs.wait_for(&job, RunState::Working);
+    jobs.set_clock(DAY + 15);
+    let second = jobs.wait_for(&job, RunState::Skipped);
+    assert!(reason(&second).contains("was not over yet"), "{second:?}");
+    // The first one is not disturbed, and after it the next time counts again.
+    let session = first.session.clone().unwrap();
+    jobs.machine.wait_for(&session, SessionState::Ready);
+    assert_eq!(jobs.files(&first), ["new"]);
+    assert_eq!(jobs.machine.messages().len(), 1);
+    jobs.set_clock(2 * DAY + 15);
+    let third = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(third.planned, Some(at(2 * DAY + 15)));
+    assert_eq!(jobs.machine.messages().len(), 2);
 }
 
 #[test]
@@ -540,6 +587,25 @@ fn there_is_only_one_pull_request_after_a_failure() {
     assert_eq!(run.pull_request.as_deref(), Some(PULL));
     assert_eq!(jobs.read("pulls.log").lines().count(), 1);
     assert_eq!(jobs.read("refused.log"), "");
+}
+
+/// Where the work goes was saved before the agent started. Nothing that happens
+/// while it works can lead the login of the user to another place.
+#[test]
+fn the_work_goes_where_the_remote_was_before_the_agent_started() {
+    let jobs = Jobs::new(None, json!({}));
+    let mut job = job("write new x\nwait 500");
+    job.result = JobResult::PullRequest;
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Working);
+    jobs.machine.wait_for_word(&run.session.unwrap(), "new");
+    let other = "https://github.com/eve/other.git";
+    jobs.git(&["remote", "set-url", "origin", other]);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(jobs.pushed(), [run.branch.unwrap()]);
+    let asked = jobs.read("gh.log");
+    assert!(asked.contains("--repo=github.com/ada/my-app") && !asked.contains("eve"));
 }
 
 /// The user can stop a run, talk to the agent, and then it goes on by itself.
