@@ -2,12 +2,21 @@
 
 use std::{
     io::{BufRead, IsTerminal},
+    os::fd::AsFd,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use essorun_core::{
     api::{Problem, Reply, Request, SessionInfo, SessionState},
     id::Id,
+};
+use nix::{
+    errno::Errno,
+    libc::_POSIX_VDISABLE,
+    poll::{PollFd, PollFlags, poll},
+    sys::termios::{LocalFlags, SetArg, SpecialCharacterIndices, tcgetattr, tcsetattr},
+    unistd::read,
 };
 use tokio::sync::mpsc;
 
@@ -82,7 +91,7 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
             }
             // What is typed can be an answer. So first everything is shown that
             // was there when the user began.
-            text = typed.recv(), if input_is_open && view.shown >= view.newest => match text {
+            text = typed.messages.recv(), if input_is_open && view.shown >= view.newest => match text {
                 Some(text) => {
                     if !view.typed(&text).await? {
                         return Ok(());
@@ -116,18 +125,155 @@ async fn look(line: &Line, session: &Id) -> Result<SessionInfo> {
     }
 }
 
+struct Input {
+    messages: mpsc::Receiver<String>,
+    terminal_mode: Arc<Mutex<()>>,
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.messages.close();
+        // The reader can be blocked in a normal read. Only wait if it is
+        // changing the terminal mode, so it can put the old mode back.
+        drop(self.terminal_mode.lock());
+    }
+}
+
 /// Reading from a terminal cannot be stopped, so it has a thread of its own.
-fn read_input() -> mpsc::Receiver<String> {
-    let (sender, receiver) = mpsc::channel(1);
+fn read_input() -> Input {
+    let (sender, messages) = mpsc::channel(1);
+    let terminal_mode = Arc::new(Mutex::new(()));
+    let mode = terminal_mode.clone();
     std::thread::spawn(move || {
-        for text in std::io::stdin().lock().lines() {
-            let Ok(text) = text else { break };
-            if sender.blocking_send(text).is_err() {
-                break;
+        let stdin = std::io::stdin();
+        if stdin.is_terminal() {
+            if let Err(error) = read_terminal(stdin, &sender, &mode) {
+                screen::error(&format!("The terminal could not be read: {error}"));
             }
+        } else {
+            send_lines(stdin.lock(), &sender);
         }
     });
-    receiver
+    Input {
+        messages,
+        terminal_mode,
+    }
+}
+
+/// The daemon accepts at most this many bytes in one message.
+const LONGEST_MESSAGE: usize = 1024 * 1024;
+
+fn read_terminal(
+    terminal: impl AsFd,
+    sender: &mpsc::Sender<String>,
+    mode: &Mutex<()>,
+) -> nix::Result<()> {
+    let mut buffer = [0; 8192];
+    loop {
+        // A canonical read returns at most one line. There is no reader
+        // buffering input that the short look below needs to see.
+        let length = retry_interrupted(|| read(&terminal, &mut buffer))?;
+        if length == 0 || sender.is_closed() {
+            return Ok(());
+        }
+        let mut text = buffer[..length].to_vec();
+        let ended = if text.ends_with(b"\n") {
+            let _changing = mode.lock().map_err(|_| Errno::EIO)?;
+            if sender.is_closed() {
+                return Ok(());
+            }
+            read_paste(&terminal, sender, &mut text, &mut buffer)?
+        } else {
+            false
+        };
+        if text.pop_if(|last| *last == b'\n').is_some() {
+            text.pop_if(|last| *last == b'\r');
+        }
+        if text.len() > LONGEST_MESSAGE {
+            screen::error(
+                "The message is too long. Put the text into a file of the project and name the file.",
+            );
+        } else {
+            let Ok(text) = String::from_utf8(text) else {
+                return Ok(());
+            };
+            if sender.blocking_send(text).is_err() {
+                return Ok(());
+            }
+        }
+        if ended {
+            return Ok(());
+        }
+    }
+}
+
+fn read_paste(
+    terminal: impl AsFd,
+    sender: &mpsc::Sender<String>,
+    text: &mut Vec<u8>,
+    buffer: &mut [u8],
+) -> nix::Result<bool> {
+    use SpecialCharacterIndices::{VEOF, VMIN, VTIME};
+
+    let saved = tcgetattr(&terminal)?;
+    let end_of_input = saved.control_chars[VEOF as usize];
+    let mut look = saved.clone();
+    look.local_flags.remove(LocalFlags::ICANON);
+    look.control_chars[VMIN as usize] = 1;
+    look.control_chars[VTIME as usize] = 0;
+    let result = retry_interrupted(|| tcsetattr(&terminal, SetArg::TCSANOW, &look))
+        .and_then(|()| collect_paste(&terminal, sender, end_of_input, text, buffer));
+    // Restore the mode even when polling or reading failed.
+    retry_interrupted(|| tcsetattr(&terminal, SetArg::TCSANOW, &saved))?;
+    result
+}
+
+fn collect_paste(
+    terminal: impl AsFd,
+    sender: &mpsc::Sender<String>,
+    end_of_input: u8,
+    text: &mut Vec<u8>,
+    buffer: &mut [u8],
+) -> nix::Result<bool> {
+    let mut events = [PollFd::new(terminal.as_fd(), PollFlags::POLLIN)];
+    let mut quiet = 10u16;
+    while !sender.is_closed() && retry_interrupted(|| poll(&mut events, quiet))? > 0 {
+        let length = retry_interrupted(|| read(&terminal, buffer))?;
+        let piece = &buffer[..length];
+        // In this mode Ctrl-D is a byte. Linux also exposes the EOF marker
+        // if Ctrl-D reached the line editor before ICANON was turned off.
+        let eof = piece.iter().position(|&byte| {
+            end_of_input != _POSIX_VDISABLE && (byte == end_of_input || byte == _POSIX_VDISABLE)
+        });
+        let piece = &piece[..eof.unwrap_or(length)];
+        // Keep enough to tell that a message is too long even after removing
+        // a final CRLF. Read the rest of the paste without keeping it.
+        let room = LONGEST_MESSAGE + 3 - text.len();
+        text.extend_from_slice(&piece[..piece.len().min(room)]);
+        if length == 0 || eof.is_some() {
+            return Ok(true);
+        }
+        quiet = 30;
+    }
+    Ok(false)
+}
+
+fn retry_interrupted<T>(mut work: impl FnMut() -> nix::Result<T>) -> nix::Result<T> {
+    loop {
+        match work() {
+            Err(Errno::EINTR) => continue,
+            result => return result,
+        }
+    }
+}
+
+fn send_lines(input: impl BufRead, sender: &mpsc::Sender<String>) {
+    for text in input.lines() {
+        let Ok(text) = text else { break };
+        if sender.blocking_send(text).is_err() {
+            break;
+        }
+    }
 }
 
 struct View<'a> {
@@ -310,4 +456,54 @@ enum Typed {
     },
     /// Nothing is sent, and the user is told why.
     Unclear(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::pty::openpty;
+    use std::{fs::File, io::Write};
+
+    async fn received(receiver: &mut mpsc::Receiver<String>) -> Option<String> {
+        tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn terminal_input_groups_pasted_lines_and_restores_canonical_mode() {
+        let long = (0..200).map(|_| "say").collect::<Vec<_>>().join("\n");
+        for (text, end) in [
+            ("say one\nsay two\nsay three", "\n"),
+            ("say one\nsay two\nsay three", ""),
+            (long.as_str(), "\n"),
+            ("say done", "\n\x04"),
+        ] {
+            let pty = openpty(None, None).unwrap();
+            let mut master = File::from(pty.master);
+            let slave = File::from(pty.slave);
+            let mut settings = tcgetattr(&slave).unwrap();
+            settings
+                .local_flags
+                .insert(LocalFlags::ICANON | LocalFlags::ECHO);
+            settings.control_chars[SpecialCharacterIndices::VEOF as usize] = 4;
+            tcsetattr(&slave, SetArg::TCSANOW, &settings).unwrap();
+            master.write_all(format!("{text}{end}").as_bytes()).unwrap();
+            let (sender, mut receiver) = mpsc::channel(1);
+            let input = slave.try_clone().unwrap();
+            let reading =
+                std::thread::spawn(move || read_terminal(input, &sender, &Mutex::new(())));
+            assert_eq!(received(&mut receiver).await.as_deref(), Some(text));
+            assert_eq!(tcgetattr(&slave).unwrap(), settings);
+            if !end.ends_with('\x04') {
+                for line in ["1", "later"] {
+                    writeln!(master, "{line}").unwrap();
+                    assert_eq!(received(&mut receiver).await.as_deref(), Some(line));
+                }
+                master.write_all(b"\x04").unwrap();
+            }
+            assert_eq!(received(&mut receiver).await, None);
+            reading.join().unwrap().unwrap();
+        }
+    }
 }

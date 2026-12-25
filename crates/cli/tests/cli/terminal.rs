@@ -96,3 +96,108 @@ fn a_reader_that_goes_away_is_no_problem() {
         .unwrap();
     assert!(output.stderr.is_empty(), "{:?}", output.stderr);
 }
+
+struct Terminal {
+    master: std::fs::File,
+    slave: std::fs::File,
+    view: std::process::Child,
+}
+
+impl Terminal {
+    fn open(machine: &Machine, session: &str) -> Self {
+        use nix::sys::termios::{
+            LocalFlags, SetArg, SpecialCharacterIndices, tcgetattr, tcsetattr,
+        };
+        use std::{fs::File, process::Stdio};
+
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let master = File::from(pty.master.try_clone().unwrap());
+        let slave = File::from(pty.slave.try_clone().unwrap());
+        drop(pty);
+        let mut settings = tcgetattr(&slave).unwrap();
+        settings
+            .local_flags
+            .insert(LocalFlags::ICANON | LocalFlags::ECHO);
+        settings.control_chars[SpecialCharacterIndices::VEOF as usize] = 4;
+        tcsetattr(&slave, SetArg::TCSANOW, &settings).unwrap();
+        let view = machine
+            .command(&["open", session])
+            .stdin(slave.try_clone().unwrap())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        Self {
+            master,
+            slave,
+            view,
+        }
+    }
+
+    fn type_text(&mut self, text: &str) {
+        use std::io::Write;
+        self.master.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn close(mut self) {
+        use nix::sys::termios::{LocalFlags, tcgetattr};
+
+        let flags = tcgetattr(&self.slave).unwrap().local_flags;
+        assert!(flags.contains(LocalFlags::ICANON | LocalFlags::ECHO));
+        self.type_text("\x04");
+        let status =
+            crate::machine::eventually("Ctrl-D closes the view", || self.view.try_wait().unwrap());
+        assert!(status.success());
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.view.kill();
+        let _ = self.view.wait();
+    }
+}
+
+#[test]
+fn pasting_in_a_terminal_sends_one_agent_message() {
+    let machine = Machine::running();
+    let session = machine.session("say ready");
+    machine.settled(&session);
+    let mut terminal = Terminal::open(&machine, &session);
+    let long = (0..200).map(|_| "say").collect::<Vec<_>>().join("\n");
+    for (index, (text, end)) in [
+        ("say one\nsay two\nsay three", "\n"),
+        ("say four\nsay five\nsay six", ""),
+        (long.as_str(), "\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        terminal.type_text(&format!("{text}{end}"));
+        let messages = crate::machine::eventually("the agent gets the paste", || {
+            let messages = machine.messages();
+            (messages.len() >= index + 2).then_some(messages)
+        });
+        assert_eq!(messages[index + 1], text.replace('\n', " | "));
+        machine.settled(&session);
+    }
+    assert_eq!(machine.messages().len(), 4);
+    terminal.close();
+}
+
+#[test]
+fn separate_terminal_lines_reach_the_agent_separately() {
+    let machine = Machine::running();
+    let session = machine.session("say ready");
+    machine.settled(&session);
+    let mut terminal = Terminal::open(&machine, &session);
+    for (index, text) in ["say first", "say second"].into_iter().enumerate() {
+        terminal.type_text(&format!("{text}\n"));
+        crate::machine::eventually("the agent gets the line", || {
+            (machine.messages().len() >= index + 2).then_some(())
+        });
+        machine.settled(&session);
+    }
+    assert_eq!(machine.messages(), ["say ready", "say first", "say second"]);
+    terminal.close();
+}
