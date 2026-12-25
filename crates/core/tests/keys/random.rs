@@ -1,1 +1,524 @@
-//! Later.
+//! Games with random steps. The bad side has a phone of the user, a laptop that
+//! was removed before, everybody that these two add, and the server. It shows
+//! branches, goes back to backups, and signs strange links. After each step the
+//! goals must hold. The seeds are fixed, so a failed game fails again.
+
+use std::collections::{HashMap, HashSet};
+
+use essorun_core::{
+    CannotLock, Refused,
+    devices::{DeviceList, Edit, Kind, Known},
+    id::Id,
+    keys::{DeviceKeys, Signer},
+    members::{Change, Members, ServerState, ServerView},
+    recovery::RecoveryKey,
+};
+
+use crate::{
+    commands::runs,
+    forge::{Forged, Link, M, main_secret, private},
+    sessions::Session,
+    strange_bytes::Noise,
+    world::{Person, World, somebody},
+};
+
+const GAMES: u64 = 40;
+const STEPS: usize = 25;
+
+/// A device or machine that is not in the wrong hands.
+struct Good {
+    person: Person,
+    kind: Kind,
+    /// Everybody who was in the list once, and then not.
+    gone: HashSet<Signer>,
+    /// The sessions that it could open once.
+    opened: HashSet<usize>,
+}
+
+struct Game {
+    noise: Noise,
+    /// All that the server can show. The first one is what it goes on with.
+    branches: Vec<ServerState>,
+    good: Vec<Good>,
+    phone: Person,
+    bad: Vec<DeviceKeys>,
+    bad_words: Vec<RecoveryKey>,
+    /// Every main key that the bad side knows.
+    secrets: HashSet<[u8; 32]>,
+    changes: Vec<Vec<u8>>,
+    names: HashMap<Signer, String>,
+    sessions: Vec<Session>,
+}
+
+fn signers(list: &DeviceList) -> HashSet<Signer> {
+    let head = list.members();
+    let everybody = head.devices().iter().chain(head.machines());
+    everybody.map(|m| m.device.signer).collect()
+}
+
+/// A link that follows this one and changes nothing.
+fn after(head: &Members) -> Forged {
+    let link = Link::read(head.to_bytes());
+    Forged {
+        link: Link {
+            before: head.name().to_bytes(),
+            number: link.number + 1,
+            past: Vec::new(),
+            ..link
+        },
+        copy: vec![1; 50],
+        words_letter: vec![1; 50],
+        letters: Vec::new(),
+    }
+}
+
+impl Game {
+    fn new(seed: u64) -> Self {
+        let mut w = World::new();
+        let laptop = w.mac.pair(&mut w.server, Kind::Device, "laptop");
+        let backup = w.server.clone();
+        w.mac.remove(&mut w.server, laptop.signer());
+        let mut names = HashMap::new();
+        for person in [&w.mac, &w.phone, &w.tablet, &w.vps, &laptop] {
+            names.insert(person.signer(), person.known.name.as_str().to_owned());
+        }
+        let mut game = Self {
+            noise: Noise(10_000_000 * (seed + 1)),
+            secrets: HashSet::new(),
+            sessions: vec![Session::new(&w.vps, b"hello")],
+            bad: Vec::new(),
+            bad_words: Vec::new(),
+            branches: vec![w.server, backup],
+            changes: Vec::new(),
+            names,
+            good: Vec::new(),
+            phone: w.phone,
+        };
+        for (person, kind) in [
+            (w.mac, Kind::Device),
+            (w.tablet, Kind::Device),
+            (w.vps, Kind::Machine),
+        ] {
+            let (gone, opened) = (HashSet::new(), HashSet::new());
+            game.good.push(Good {
+                person,
+                kind,
+                gone,
+                opened,
+            });
+        }
+        let copy = DeviceKeys::from_secret_bytes(&game.phone.keys.to_secret_bytes());
+        game.steal(copy.unwrap(), &game.phone.list.clone());
+        game.steal(laptop.keys, &laptop.list);
+        for at in 0..game.good.len() {
+            game.show(at, 0);
+        }
+        game.check();
+        game
+    }
+
+    fn steal(&mut self, keys: DeviceKeys, list: &DeviceList) {
+        self.bad.push(keys);
+        let keys = private(list).keys.into_iter();
+        self.secrets.extend(keys.map(|(_, key)| key));
+    }
+
+    fn is_bad(&self, signer: Signer) -> bool {
+        self.bad.iter().any(|keys| keys.signing.signer() == signer)
+    }
+
+    /// The server has a new change. What does the bad side learn from it?
+    fn learn(&mut self, change: &[u8], branch: usize) {
+        self.changes.push(change.to_vec());
+        let forged = Forged::of(&Change::from_bytes(change).unwrap());
+        for (member, letter) in forged.link.devices.iter().zip(&forged.letters) {
+            let mut bad = self.bad.iter();
+            let who = bad.find(|keys| keys.id().receiver.to_bytes() == member.receiver);
+            let opened = who.and_then(|who| who.lock.open(crate::forge::LETTER, letter).ok());
+            if let Some(Ok(main)) = opened.map(|main| main.as_slice().try_into()) {
+                self.secrets.insert(main);
+            }
+        }
+        for words in &self.bad_words {
+            if let Ok(old) = self.branches[branch].restore(words) {
+                self.secrets.insert(main_secret(&old.list));
+            }
+        }
+    }
+
+    fn show(&mut self, at: usize, branch: usize) -> bool {
+        let view = self.branches[branch].clone();
+        let person = &self.good[at].person;
+        let view = view.view(person.signer(), self.noise.below(8) as u64);
+        self.show_view(at, &view)
+    }
+
+    fn show_view(&mut self, at: usize, view: &ServerView<'_>) -> bool {
+        let good = &mut self.good[at];
+        let before = signers(&good.person.list);
+        let mut everybody = before.clone();
+        // Everybody who was there for some links only.
+        for link in &view.links {
+            let link = Link::read(link);
+            let all = link.devices.iter().chain(&link.machines);
+            everybody.extend(all.map(|m| Signer::from_bytes(m.signer).unwrap()));
+        }
+        match good.person.follow_view(view) {
+            Ok(_) => {
+                let now = signers(&good.person.list);
+                let all = good.person.list.links();
+                let was = all.iter().flat_map(|link| {
+                    let link = Link::read(link);
+                    let all = [link.devices, link.machines].concat();
+                    all.into_iter()
+                        .map(|m| Signer::from_bytes(m.signer).unwrap())
+                });
+                good.gone.extend(before.difference(&now));
+                good.gone.extend(was.filter(|signer| !now.contains(signer)));
+                true
+            }
+            Err(Refused::Older | Refused::OtherMembers | Refused::Removed(_)) => false,
+            Err(other) => panic!("a branch of the server is not good: {other:?}"),
+        }
+    }
+
+    /// Everybody can always go on, with the newest list of this branch.
+    fn honest_change(&mut self) {
+        let at = self.noise.below(2);
+        let branch = self.noise.below(self.branches.len());
+        if !self.show(at, branch) {
+            return;
+        }
+        let person = &self.good[at].person;
+        let signing = &person.keys.signing;
+        let bad = signers(&person.list).into_iter();
+        let bad = bad
+            .filter(|signer| self.is_bad(*signer))
+            .collect::<Vec<_>>();
+        let words = RecoveryKey::random();
+        let pi = somebody("pi");
+        let edit = match self.noise.below(6) {
+            0 => Edit::NewMain,
+            1 => Edit::Refresh,
+            2 => Edit::NewWords(&words),
+            3 => Edit::Add(Kind::Machine, &pi.1),
+            _ if !bad.is_empty() => {
+                let one = self.noise.below(bad.len());
+                let signers = match self.noise.below(2) {
+                    0 => &bad[..],
+                    _ => &bad[one..=one],
+                };
+                Edit::Remove {
+                    signers,
+                    words: None,
+                }
+            }
+            _ => Edit::Refresh,
+        };
+        let change = match person.list.change(signing, edit) {
+            Err(CannotLock::WordsNeeded) => {
+                let (signers, words) = (&bad[..], Some(&words));
+                person.make(Edit::Remove { signers, words })
+            }
+            change => change.expect("an honest device can always make a change"),
+        };
+        let change = change.to_bytes();
+        self.branches[branch].apply(&change).unwrap();
+        self.names.insert(pi.1.device.signer, "pi".to_owned());
+        self.learn(&change, branch);
+        assert!(self.show(at, branch));
+        assert!(self.good[at].person.list.has_main_key());
+        // Some day somebody takes the small machine too.
+        if self.good[at].person.has(pi.1.device.signer) {
+            self.bad.push(pi.0);
+        }
+    }
+
+    fn strange_change(&mut self) {
+        let branch = self.noise.below(self.branches.len());
+        let mut forged = after(self.branches[branch].head());
+        let by = match self.noise.below(4) {
+            0 => self.noise.below(self.bad.len()),
+            _ => 0,
+        };
+        let mut words = None;
+        for _ in 0..=self.noise.below(2) {
+            self.spoil(&mut forged, by, &mut words);
+        }
+        if self.noise.below(4) != 0 {
+            let secret = self.noise.bytes(32).try_into().unwrap();
+            forged.set_main(forged.link.epoch + 1, &secret);
+            self.secrets.insert(secret);
+            if self.noise.below(4) == 0 {
+                let letter = self.noise.below(forged.letters.len());
+                forged.letters[letter] = self.noise.bytes(80);
+            }
+        }
+        let change = forged.sign(&self.bad[by].signing, words.as_ref());
+        self.bad_words.extend(words);
+        if self.branches[branch].apply(&change).is_ok() {
+            self.learn(&change, branch);
+        }
+    }
+
+    fn spoil(&mut self, forged: &mut Forged, by: usize, words: &mut Option<RecoveryKey>) {
+        let link = &mut forged.link;
+        let signer = self.bad[by].signing.signer().to_bytes();
+        let one = self.noise.below(link.devices.len());
+        let id = Id::random();
+        let old = self.noise.below(self.bad.len());
+        match self.noise.below(12) {
+            0 => {
+                // Its own lock key next to a good device.
+                let keys = DeviceKeys::random();
+                link.devices[one].receiver = keys.id().receiver.to_bytes();
+                if self.noise.below(2) == 0 {
+                    link.devices[one].added_by = signer;
+                }
+                self.bad.push(keys);
+            }
+            1 => {
+                let keys = DeviceKeys::random();
+                let new = M::new(id.as_str(), keys.id(), &self.bad[by].signing);
+                link.devices.push(new);
+                self.bad.push(keys);
+            }
+            // Somebody who was removed.
+            2 | 3 => {
+                let old = self.bad[old].id();
+                let new = M::new(id.as_str(), old, &self.bad[by].signing);
+                match self.noise.below(3) {
+                    0 => link.machines.push(new),
+                    _ => link.devices.push(new),
+                }
+            }
+            4 => drop(link.devices.remove(one)),
+            5 => link.machines.clear(),
+            6 => {
+                let new = RecoveryKey::random();
+                link.set_words(&new, &self.bad[by].signing);
+                *words = Some(new);
+            }
+            7 => {
+                // Another machine in the place of the VPS.
+                let keys = DeviceKeys::random();
+                if let Some(vps) = link.machines.first_mut() {
+                    let id = String::from_utf8(vps.id.to_vec()).unwrap();
+                    *vps = M::new(&id, keys.id(), &self.bad[by].signing);
+                    self.bad.push(keys);
+                }
+            }
+            8 => {
+                let other = self.noise.below(self.branches.len());
+                link.before = self.branches[other].head().name().to_bytes();
+            }
+            9 => link.number += 1,
+            10 => {
+                let device = link.devices.remove(one);
+                link.machines.push(device);
+            }
+            _ => link.devices[one].name = [1; 32],
+        }
+    }
+
+    fn step(&mut self) {
+        let branches = self.branches.len();
+        match self.noise.below(12) {
+            0..=2 => self.honest_change(),
+            3..=6 => self.strange_change(),
+            7 => {
+                // A backup, or a new branch.
+                let copy = self.branches[self.noise.below(branches)].clone();
+                match branches {
+                    4 => self.branches[self.noise.below(4)] = copy,
+                    _ => self.branches.push(copy),
+                }
+            }
+            8 => {
+                let session = Session::new(&self.good[2].person, b"hello");
+                self.sessions.push(session);
+            }
+            9 if !self.changes.is_empty() => {
+                // An older change once more, for any branch.
+                let old = self.noise.below(self.changes.len());
+                let _ = self.branches[self.noise.below(branches)].apply(&self.changes[old]);
+            }
+            _ => {
+                // Any links of all branches, in any order.
+                let all = self.branches.clone();
+                let links = all
+                    .iter()
+                    .flat_map(|one| one.view(self.phone.signer(), 0).links);
+                let links = links.collect::<Vec<_>>();
+                let some = (0..=self.noise.below(3)).map(|_| links[self.noise.below(links.len())]);
+                let links = some.collect();
+                let view = ServerView {
+                    links,
+                    ..Default::default()
+                };
+                let at = self.noise.below(3);
+                self.show_view(at, &view);
+            }
+        }
+        for at in 0..self.good.len() {
+            let branch = self.noise.below(self.branches.len());
+            self.show(at, branch);
+        }
+    }
+
+    /// The goals.
+    fn check(&mut self) {
+        for good in &mut self.good {
+            let (person, name) = (&good.person, good.person.known.name.as_str());
+            let now = signers(&person.list);
+            // Nobody comes back.
+            let back = now.intersection(&good.gone).count();
+            assert_eq!(back, 0, "somebody came back for {name}");
+            let bad = self.bad.iter().map(|keys| keys.signing.signer());
+            let no_bad = !bad.into_iter().any(|signer| now.contains(&signer));
+            // Nobody who was removed reads what comes now.
+            if no_bad && person.list.has_main_key() {
+                let main = main_secret(&person.list);
+                assert!(!self.secrets.contains(&main), "the bad side reads {name}");
+            }
+            if good.kind == Kind::Device {
+                // Nobody has the name of somebody else.
+                for signer in &now {
+                    let shown = person.name_of(*signer);
+                    let short = person.member(*signer).id.short();
+                    let known = self.names.get(signer);
+                    assert!(known == Some(&shown) || shown == short, "{shown}");
+                }
+                // Nothing is lost that could be opened once.
+                for (at, session) in self.sessions.iter().enumerate() {
+                    let opens = session.read(person).is_ok();
+                    assert!(opens || !good.opened.contains(&at), "{name} lost {at}");
+                    if opens {
+                        good.opened.insert(at);
+                    }
+                }
+            }
+            // Nobody who was removed gives an order.
+            if good.kind == Kind::Machine {
+                let taken = runs(&self.phone, person);
+                assert!(now.contains(&self.phone.signer()) || taken.is_err());
+            }
+        }
+    }
+
+    /// The user finds out, and takes any good device. After this everything
+    /// works, and everything that this device had is there.
+    fn finish(mut self) {
+        let can_act = |game: &mut Self, at| game.show(at, 0);
+        let fixer = match (can_act(&mut self, 0), can_act(&mut self, 1)) {
+            (true, _) => 0,
+            (_, true) => 1,
+            _ => {
+                self.start_again();
+                0
+            }
+        };
+        let mut server = self.branches[0].clone();
+        let words = RecoveryKey::random();
+        let mut person = self.good.remove(fixer).person;
+        let opened = |session: &&Session| session.read(&person).is_ok();
+        let had = self.sessions.iter().filter(opened).count();
+        assert!(had > 0);
+        let gone = signers(&person.list).into_iter();
+        let gone = gone.filter(|signer| self.is_bad(*signer));
+        let gone = gone.collect::<Vec<_>>();
+        let edit = match gone.is_empty() {
+            true => Edit::NewWords(&words),
+            false => Edit::Remove {
+                signers: &gone,
+                words: Some(&words),
+            },
+        };
+        person.change(&mut server, edit);
+        // The others come after it. Whoever saw something else is paired again.
+        let mut everybody = vec![person];
+        for good in self.good {
+            let (mut who, first) = (good.person, &mut everybody[0]);
+            let followed = who.follow(&server);
+            if followed.is_err() {
+                if first.has(who.signer()) {
+                    first.remove(&mut server, who.signer());
+                }
+                let (keys, mut known) = somebody(who.known.name.as_str());
+                if good.kind == Kind::Machine {
+                    known.id = who.known.id.clone();
+                    let there = first.list.present_signer(&known.id);
+                    if let Some(there) = there {
+                        first.remove(&mut server, there);
+                    }
+                }
+                who = first.pair_as(&mut server, good.kind, (keys, known));
+            } else if followed.is_ok_and(|news| news.refresh) {
+                who.change(&mut server, Edit::Refresh);
+            }
+            everybody.push(who);
+        }
+        for who in &mut everybody {
+            let news = who.follow(&server).unwrap();
+            assert!(!news.refresh);
+            assert_eq!(who.list.members(), server.head());
+        }
+        let watch = everybody[0].pair(&mut server, Kind::Device, "watch");
+        let vps = everybody.last_mut().unwrap();
+        vps.follow(&server).unwrap();
+        let new = Session::new(vps, b"new");
+        assert!(runs(&watch, vps).is_ok());
+        assert!(runs(&self.phone, vps).is_err());
+        let old = server.restore(&words).unwrap();
+        assert!(old.complete);
+        for list in [
+            &everybody[0].list,
+            &everybody[1].list,
+            &watch.list,
+            &old.list,
+        ] {
+            let main = main_secret(list);
+            assert!(!self.secrets.contains(&main));
+            assert_eq!(new.read_with(list), Ok(b"new".to_vec()));
+            let now = self.sessions.iter().filter(|s| s.read_with(list).is_ok());
+            assert!(now.count() >= had);
+            for bad in &self.bad {
+                assert!(!signers(list).contains(&bad.signing.signer()));
+            }
+        }
+    }
+
+    /// The bad side removed all good devices, or the server shows them something
+    /// else. The user starts again with the Mac.
+    fn start_again(&mut self) {
+        let mac = &mut self.good[0].person;
+        let keys = DeviceKeys::random();
+        let known = Known {
+            device: keys.id(),
+            ..mac.known.clone()
+        };
+        let words = RecoveryKey::random();
+        let change = mac.list.start_again(&known, &keys.signing, &words);
+        let change = change.unwrap();
+        let server = ServerState::start(&change.to_bytes()).unwrap();
+        let view = server.view(known.device.signer, 0);
+        let list = DeviceList::started(&change, Some(&mac.list), &keys, &view);
+        let list = list.unwrap().list;
+        *mac = Person { keys, known, list };
+        self.branches[0] = server;
+    }
+}
+
+#[test]
+fn nobody_who_was_removed_comes_back_in_random_games() {
+    for seed in 0..GAMES {
+        println!("game {seed}");
+        let mut game = Game::new(seed);
+        for step in 0..STEPS {
+            println!("step {step}");
+            game.step();
+            game.check();
+        }
+        game.finish();
+    }
+}
