@@ -487,6 +487,8 @@ fn small_disk_a_delete_that_fails_does_not_block_the_job() {
     });
     eprintln!("delete: {refused:?}");
     assert!(matches!(refused, Reply::Problem(_)), "the disk is not full");
+    // An open file still needs its space.
+    drop(file);
     std::fs::remove_file(fill).unwrap();
     std::thread::sleep(Duration::from_secs(3));
     let state = |jobs: &Jobs| jobs.last_run(&job).unwrap().state;
