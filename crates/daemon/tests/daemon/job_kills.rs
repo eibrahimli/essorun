@@ -248,6 +248,67 @@ fn killed_while_the_run_waits_for_the_user() {
     }
 }
 
+/// The user stops a run and talks with the agent, or goes on with the run. The daemon
+/// dies in the middle of that. Only "continue" may let the run go on.
+#[test]
+fn killed_while_the_user_talks_about_a_stopped_run() {
+    for (talks, point) in [
+        (true, "before-sending"),
+        (true, "sending-saved"),
+        (true, "sent"),
+        (true, "turn-ended"),
+        (true, "done-saved"),
+        (false, "before-sending"),
+        (false, "sending-saved"),
+        (false, "sent"),
+        (false, "turn-ended"),
+        (false, "committed"),
+    ] {
+        eprintln!("killed at {point}, a talk: {talks}");
+        let mut jobs = Jobs::new(None, json!({}));
+        let job = pull_request("write new x\nwait 60000");
+        jobs.add(&job);
+        let session = jobs.run_now(&job);
+        jobs.machine.wait_for_word(&session, "new");
+        jobs.cancel(&session);
+        jobs.wait_for(&job, RunState::Interrupted);
+        jobs.machine.stop();
+
+        jobs.machine.start_and_die_at(point);
+        jobs.machine.wait_until_answers();
+        let request = if talks {
+            Request::Say {
+                id: Id::random(),
+                session: session.clone(),
+                text: "say a talk".into(),
+            }
+        } else {
+            Request::Continue {
+                session: session.clone(),
+            }
+        };
+        let line = serde_json::to_string(&request).unwrap() + "\n";
+        jobs.machine.device().send(line.as_bytes());
+        jobs.machine.wait_until_dead();
+        jobs.machine.start();
+        if talks {
+            eventually("the talk is over", || {
+                let state = jobs.machine.info(&session).state;
+                matches!(state, SessionState::Ready | SessionState::Interrupted).then_some(())
+            });
+            let run = jobs.last_run(&job).unwrap();
+            assert_eq!((run.state, run.commit), (RunState::Interrupted, None));
+            assert_eq!(jobs.pushed(), [] as [String; 0]);
+            jobs.go_on(&session);
+        }
+        jobs.wait_for(&job, RunState::FinishedNotChecked);
+        look(&jobs, std::slice::from_ref(&job));
+        let messages = jobs.machine.messages();
+        let talks = messages.iter().filter(|line| **line == "say a talk");
+        assert!(talks.count() <= 1, "{messages:#?}");
+    }
+}
+
 /// The system starts the daemon again after a fault.
 #[test]
 fn a_fault_in_the_middle_of_a_run_does_nothing_twice() {
