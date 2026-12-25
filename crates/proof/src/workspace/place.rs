@@ -439,7 +439,7 @@ fn is_expected(name: &Path, now: Option<&Entry>) -> bool {
                 inside,
                 [".bash_profile" | ".bashrc" | ".gitconfig" | ".gitmodules" | ".idea"]
                     | [".profile" | ".ripgreprc" | ".vscode" | ".zprofile" | ".zshrc"]
-                    | [".claude", "agents" | "commands"]
+                    | [".claude", "agents" | "commands" | ".cc-writes"]
             );
             covered && matches!(now, None | Some(Entry::Folder(_) | Entry::File(_, 0, _)))
         }

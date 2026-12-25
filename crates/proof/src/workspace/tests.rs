@@ -531,6 +531,7 @@ fn every_kind_of_change_is_found() {
 fn what_agents_and_git_do_by_themselves_is_fine() {
     let changes = changes_after(
         "touch .bashrc ../workspace-2/.zshrc ../temp-2/cache; mkdir .idea ../project/.git/objects/00
+        mkdir .claude/.cc-writes
         touch ../project/.git/worktrees/workspace-1/index \"$SHARED/something\" ../../something",
     );
     assert!(changes.is_empty(), "{changes:?}");
