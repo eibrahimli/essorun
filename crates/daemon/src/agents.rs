@@ -58,13 +58,12 @@ fn too_long(kind: AgentKind, temp: &Path) -> Option<String> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
     /// Both lengths were tried with the real Claude Code 2.1.358: with 58
     /// letters its commands work, and with 80 letters they do not.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_long_path_is_noticed_before_claude_code_starts() {
         let folder = |length: usize| PathBuf::from("/".repeat(length));
