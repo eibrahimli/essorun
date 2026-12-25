@@ -1590,12 +1590,12 @@ async fn a_project_that_pushes_to_a_copy_is_refused() {
     // The same project, only with another way to log in.
     for (setting, value) in [
         ("remote.pushDefault", "origin"),
-        ("remote.origin.pushurl", "git@github.com:ada/my-app"),
+        ("remote.origin.pushurl", "git@github.com:Ada/my-app"),
         ("url.git@github.com:.pushInsteadOf", "https://github.com/"),
     ] {
         sample.git(&format!("config {setting} {value}"));
         let address = address().await.unwrap();
-        let is_ssh = address.starts_with("git@github.com:ada/my-app");
+        let is_ssh = address.starts_with("git@github.com:");
         assert_eq!(
             is_ssh,
             setting != "remote.pushDefault",
@@ -1710,6 +1710,57 @@ async fn a_password_in_an_address_is_never_an_argument() {
             (login, false)
         ]
     );
+}
+
+/// The remote says that the project is on another machine now. That one must not get
+/// the password.
+#[tokio::test]
+async fn a_password_in_an_address_goes_to_no_other_machine() {
+    use std::io::{BufRead, BufReader, Write};
+    let sample = Sample::alone();
+    let [first, second] = [0; 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let port = |server: &std::net::TcpListener| server.local_addr().unwrap().port();
+    let (here, other) = (port(&first), port(&second));
+    // Answers every request, and returns what it was sent. `/end` ends it.
+    let serve = |server: std::net::TcpListener, answer: String| {
+        std::thread::spawn(move || {
+            let mut all = String::new();
+            loop {
+                let (mut line, _) = server.accept().unwrap();
+                let request = BufReader::new(line.try_clone().unwrap()).lines();
+                let request = request
+                    .map_while(Result::ok)
+                    .take_while(|line| !line.is_empty());
+                let request = request.collect::<Vec<_>>().join("\n");
+                let answer = format!("{answer}Content-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = line.write_all(answer.as_bytes());
+                if request.contains("/end") {
+                    return all;
+                }
+                all += &request;
+            }
+        })
+    };
+    let there = format!("http://localhost:{other}/x.git/info/refs?service=git-upload-pack");
+    let moved = format!("HTTP/1.1 302 Moved\r\nLocation: {there}\r\n");
+    let who = "HTTP/1.1 401 Who\r\nWWW-Authenticate: Basic realm=\"x\"\r\n";
+    let servers = [serve(first, moved), serve(second, who.into())];
+    sample.git(&format!(
+        "remote add origin http://ada:secret@127.0.0.1:{here}/x.git"
+    ));
+    let project = sample.open().await;
+    let remote = project.remote().await.unwrap().unwrap();
+    assert_eq!(project.run_branches(&remote).await, [] as [&str; 0]);
+    for port in [here, other] {
+        let mut end = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        end.write_all(b"GET /end HTTP/1.1\r\n\r\n").unwrap();
+    }
+    let [_, asked] = servers.map(|server| server.join().unwrap());
+    assert!(
+        asked.contains("/x.git/info/refs"),
+        "it was not asked: {asked}"
+    );
+    assert!(!asked.contains("Authorization"), "{asked}");
 }
 
 #[tokio::test]

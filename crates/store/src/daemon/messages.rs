@@ -244,18 +244,18 @@ impl DaemonStore {
         key.map_or(Ok(Vec::new()), |key| from_user_waits(&self.db, key))
     }
 
+    /// The same, but only what goes to the agent now.
+    pub fn ready_messages(&self, session: &Id) -> Result<Vec<String>> {
+        let key = key(&self.db, session)?;
+        key.map_or(Ok(Vec::new()), |key| ready(&self.db, key))
+    }
+
     /// The agent did not get the first message of the session yet. In a run, this is
     /// the task.
     pub fn task_waits(&self, session: &Id) -> Result<bool> {
         let sql = "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ? AND state = 'waiting')";
         let waits = self.db.query_row(sql, [session.as_str()], |row| row.get(0));
         Ok(waits?)
-    }
-
-    /// The same, but only what goes to the agent now.
-    pub fn ready_messages(&self, session: &Id) -> Result<Vec<String>> {
-        let key = key(&self.db, session)?;
-        key.map_or(Ok(Vec::new()), |key| ready(&self.db, key))
     }
 }
 

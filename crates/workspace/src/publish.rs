@@ -76,7 +76,13 @@ pub async fn remote(project: &Project) -> Result<Option<Remote>> {
     let there = repository(&fetched).await;
     let mut address = None;
     for pushed in ask(&["remote", "get-url", "--push", "--all", name]).await? {
-        if pushed == fetched || (there.is_some() && repository(&pushed).await == there) {
+        let is_same = pushed == fetched
+            || match (&there, repository(&pushed).await) {
+                // GitHub does not look at large and small letters.
+                (Some(one), Some(other)) => one.eq_ignore_ascii_case(&other),
+                _ => false,
+            };
+        if is_same {
             address = Some(pushed);
             break;
         }

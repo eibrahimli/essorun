@@ -39,13 +39,17 @@ impl Way {
             (format!("url.{address}.insteadOf"), (&address).into()),
         ];
         let mut environment = Vec::new();
+        // The login is only for this machine: the remote can send Git to another one.
+        let machine = machine_of(&address);
         match login {
             Some((user, Some(password))) => {
                 settings.push(("credential.helper".into(), "".into()));
-                settings.push(("credential.helper".into(), HELPER.into()));
+                settings.push((format!("credential.{machine}.helper"), HELPER.into()));
                 environment = vec![(USER, user.into()), (PASSWORD, password.into())];
             }
-            Some((user, None)) => settings.push(("credential.username".into(), user.into())),
+            Some((user, None)) => {
+                settings.push((format!("credential.{machine}.username"), user.into()));
+            }
             None => {}
         }
         Self {
@@ -63,6 +67,13 @@ impl Way {
         command.envs(self.environment.iter().cloned());
         Ok(command)
     }
+}
+
+/// The beginning of an address, such as `https://example.org:8080`.
+fn machine_of(address: &str) -> &str {
+    let start = address.find("://").map_or(0, |at| at + 3);
+    let end = address[start..].find(['/', '?', '#']);
+    end.map_or(address, |end| &address[..start + end])
 }
 
 type Login = (String, Option<String>);
@@ -141,6 +152,12 @@ mod tests {
             ),
         ] {
             assert_eq!(without_login(address), (expected.to_owned(), found));
+        }
+        for (address, machine) in [
+            ("https://example.org:8080/x.git", "https://example.org:8080"),
+            ("http://example.org", "http://example.org"),
+        ] {
+            assert_eq!(machine_of(address), machine);
         }
         for address in [
             "https://example.org/a@b",
