@@ -227,6 +227,9 @@ impl Session {
         self.close_agent().await;
         // The last words of an idle agent. After a delete there are none.
         let _ = self.flush().await;
+        // A normal end of the daemon does not stop Git in the middle either. It
+        // does not wait for ever, see `Daemon::finish`.
+        let _git_is_done = self.git.lock().await;
     }
 
     /// Puts a step into the list of what has to be saved, behind everything that

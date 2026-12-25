@@ -704,6 +704,25 @@ fn a_run_goes_on_after_a_restart() {
     assert!(messages[1].contains("Do not repeat what is done"));
 }
 
+/// Git would leave its locks in the project of the user when it is killed. So the
+/// daemon ends only after the commit.
+#[test]
+fn a_normal_stop_waits_for_a_commit() {
+    let mut jobs = Jobs::new(None, json!({}));
+    let job = job("write .gitattributes new filter=slow\nwrite new x");
+    jobs.git(&["config", "filter.slow.clean", "sleep 1; cat"]);
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Committing);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(jobs.machine.stop().0.success());
+    assert_eq!(jobs.files(&run), [".gitattributes", "new"]);
+    let commit = jobs.git(&["rev-parse", run.branch.as_deref().unwrap()]);
+    jobs.machine.start();
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(run.commit, Some(commit));
+}
+
 /// The daemon dies just before the task leaves it. Nobody can know that, so the
 /// task is not sent again by itself. The user can do it.
 #[test]
