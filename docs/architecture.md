@@ -89,6 +89,6 @@ You can change these. The time in which an agent waits for you does not count ([
 | Limit | Starting value |
 | --- | --- |
 | Agents working at the same time on one machine | 3, the others wait |
-| Open agents on one machine, also those that wait for you | Comes from the memory measured in step 1 of the [plan](plans/server-and-daemon.md) |
+| Open agents on one machine, also those that wait for you | 6, from the [measured memory](results/step-1-proof.md#memory) |
 | Longest time for one job | 3 hours, then it is stopped and its work is kept |
 | Tries when a check fails | 3 |

@@ -9,7 +9,8 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 
 ## Safety
 
-- How well can each agent be kept inside its workspace on Linux and on the Mac? Step 1 of the [plan](plans/server-and-daemon.md) tests this.
+- Which private folders of the user may an agent not read? Today it can read almost everything, as agents normally can. The builder suggests hiding `.ssh`, `.aws`, `.gnupg`, the logins of other programs, and the user's own conversations with the agents.
+- May an agent use the user's own skills, hooks and servers again? They are [off](results/step-1-proof.md#what-this-costs), because they run outside the sandbox.
 
 ## Moving a running session
 

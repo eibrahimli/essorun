@@ -1,0 +1,24 @@
+[package]
+name = "essorun-proof"
+description = "Step 1 of the plan: talks to a real agent and measures the two risks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+essorun-agent.workspace = true
+clap.workspace = true
+nix = { workspace = true, features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std", "rt-multi-thread", "signal"] }
+
+[dev-dependencies]
+essorun-fake-agent.workspace = true
+tempfile.workspace = true

@@ -7,7 +7,7 @@
 
 Run coding agents on your own machines and control them from your computer or phone.
 
-> **Status:** planning. There is nothing to install yet. The [server and daemon](docs/plans/server-and-daemon.md) are built first.
+> **Status:** being built. There is nothing to install yet. The [server and daemon](docs/plans/server-and-daemon.md) come first, and the plan shows how far they are.
 
 ## What it will do
 
