@@ -339,7 +339,10 @@ fn a_run_that_never_began_is_skipped_when_it_is_too_late() {
     jobs.set_clock(26);
     jobs.machine.start();
     let run = jobs.wait_for(&job, RunState::Skipped);
-    assert!(reason(&run).contains("more than 10 minutes late"), "{run:?}");
+    assert!(
+        reason(&run).contains("more than 10 minutes late"),
+        "{run:?}"
+    );
     assert_eq!((run.planned, run.session), (Some(at(15)), None));
     assert_eq!(jobs.info(&job).next, Some(at(15 + DAY)));
     let workspaces = jobs.machine.folder().join("workspaces");

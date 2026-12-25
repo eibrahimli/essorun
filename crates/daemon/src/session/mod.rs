@@ -519,7 +519,7 @@ impl Session {
             .database
             .change(move |store| store.retry_run(&id, words::AGAIN, Moment::now()));
         let (is_new, answer) = match retried.await {
-            Ok(Retried::Yes(run)) => (true, Reply::Run(run)),
+            Ok(Retried::Yes(run)) => (true, Reply::Run(*run)),
             Ok(Retried::Busy) => (false, problem(Problem::Busy)),
             Ok(Retried::Nothing | Retried::NoRun) => (false, problem(Problem::NothingToRetry)),
             Err(error) => (false, problem(Problem::other(error))),

@@ -171,7 +171,7 @@ impl Daemon {
             .await;
         self.hub.jobs_changed.notify_one();
         match changed {
-            Ok(Changed::Done(job)) => Reply::Job(job),
+            Ok(Changed::Done(job)) => Reply::Job(*job),
             Ok(Changed::Missing) => not_found("job", id.as_str()),
             Ok(Changed::NameInUse) => name_in_use(name),
             Ok(Changed::NoProject) => not_found("project", &project),

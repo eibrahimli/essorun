@@ -36,7 +36,7 @@ pub enum Added {
 /// How [`DaemonStore::change_job`] ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Changed {
-    Done(JobInfo),
+    Done(Box<JobInfo>),
     Missing,
     NameInUse,
     NoProject,
@@ -225,7 +225,7 @@ impl DaemonStore {
             let sql = "UPDATE jobs SET name = ?, project = ?, settings = ?, next = ? WHERE id = ?";
             let (id, next) = (new.id.as_str(), job.next.map(|next| next.0));
             db.execute(sql, params![new.name, new.project, settings, next, id])?;
-            Ok(Changed::Done(job.info(db)?))
+            Ok(Changed::Done(Box::new(job.info(db)?)))
         })
     }
 

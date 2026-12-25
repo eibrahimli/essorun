@@ -190,7 +190,10 @@ fn a_planned_time_starts_one_run() {
     assert!(place.store.due_jobs(at(14)).unwrap().is_empty());
     assert_eq!(place.decide(&job, at(14)), Decided::Wait);
 
-    assert_eq!(place.store.due_jobs(at(15)).unwrap(), [job.id.clone()]);
+    assert_eq!(
+        place.store.due_jobs(at(15)).unwrap(),
+        std::slice::from_ref(&job.id)
+    );
     let run = place.started(&job, at(15));
     assert_eq!(place.decide(&job, at(15)), Decided::Wait);
     let info = place.job(&job);
@@ -641,7 +644,7 @@ mod a_new_start {
         let run = place.started(&job, at(15));
         place.set(&run, &Change::to(SessionState::Preparing));
         let recovery = place.open_again(at(24));
-        assert_eq!(recovery.resume, [run.clone()]);
+        assert_eq!(recovery.resume, std::slice::from_ref(&run));
         assert_eq!(place.send(&run).text, job.message);
     }
 
@@ -693,7 +696,7 @@ mod a_new_start {
         let _ = place.send(&run);
         // Much later. It is not skipped, because it has begun.
         let recovery = place.open_again(at(600));
-        assert_eq!(recovery.resume, [run.clone()]);
+        assert_eq!(recovery.resume, std::slice::from_ref(&run));
         assert_eq!(
             place.state(&run),
             (RunState::Working, SessionState::Working)

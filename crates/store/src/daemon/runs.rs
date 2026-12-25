@@ -95,7 +95,7 @@ impl RunChange {
 /// How [`DaemonStore::retry_run`] ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Retried {
-    Yes(RunInfo),
+    Yes(Box<RunInfo>),
     NoRun,
     /// It did not fail in its last step, or its session is gone.
     Nothing,
@@ -387,7 +387,7 @@ impl DaemonStore {
             db.execute("UPDATE sessions SET archived = 0 WHERE key = ?", [session])?;
             let next = Change::because(SessionState::Working, note);
             save_state(db, session, &next.with_run(RunChange::to(step)), at)?;
-            Ok(Retried::Yes(known(db, run)?))
+            Ok(Retried::Yes(Box::new(known(db, run)?)))
         })
     }
 }
