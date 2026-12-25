@@ -14,9 +14,8 @@
 //! | --- | --- |
 //! | [`DeviceKeys::to_secret_bytes`] | version (1), signing key (32), lock key (32) |
 //! | [`MainKey::to_secret_bytes`] | version (1), epoch (8), lock key (32) |
-//! | [`SessionKey::to_secret_bytes`] | version (1), epoch (8), receiver of the main key (32), key (32) |
 //!
-//! A [`KeyName`] has 16 bytes: the epoch (8), and 8 bytes that differ for each
+//! A [`KeyName`] has 24 bytes: the epoch (8), and 16 bytes that differ for each
 //! key. For a main key they are the start of the SHA-256 of the label
 //! `essorun/main-name/1`, with its length in front, and its receiver. For a
 //! session key they come from the key with HKDF-SHA256 and the label
@@ -32,16 +31,14 @@ use zeroize::Zeroizing;
 use crate::{
     Refused,
     bytes::{Reader, VERSION, Writer, from_letters, random, to_letters},
-    lock::{derive, hash},
+    lock::hash,
     sign::Label,
 };
 
-/// Far more than anybody can reach, even with a bad device that goes up as fast
-/// as it may (see [`crate::devices`]). So there is always a next epoch.
+/// Each change goes up by one at most, so nobody can ever reach this.
 const MOST_EPOCHS: u64 = u64::MAX / 2;
 
 const MAIN_NAME: Label = Label::new("essorun/main-name/1");
-const SESSION_NAME: Label = Label::new("essorun/session-key-name/1");
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("this is not a key")]
@@ -274,19 +271,11 @@ pub struct MainKey {
 secret!(MainKey);
 
 impl MainKey {
-    /// For the very first device. The epoch starts with 1.
-    pub fn random() -> Self {
+    /// The key after `epoch`. It is new, so the old keys say nothing about it.
+    /// Only [`crate::devices`] makes one, for everybody.
+    pub(crate) fn after(epoch: u64) -> Self {
         Self {
-            epoch: 1,
-            lock: LockKey::random(),
-        }
-    }
-
-    /// The key after this one and after `epoch`. It is new, so the old key says
-    /// nothing about it. Only [`crate::devices`] makes one, for everybody.
-    pub(crate) fn next_after(&self, epoch: u64) -> Self {
-        Self {
-            epoch: self.epoch.max(epoch).saturating_add(1),
+            epoch: epoch.saturating_add(1),
             lock: LockKey::random(),
         }
     }
@@ -299,7 +288,7 @@ impl MainKey {
         }
     }
 
-    /// Goes up by one each time a device is removed.
+    /// Starts with 1, and goes up by one with each new main key.
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -357,13 +346,9 @@ pub struct MainPublic {
 
 impl MainPublic {
     pub fn name(&self) -> KeyName {
-        let hash = hash(MAIN_NAME, &self.receiver.to_bytes());
-        let mut short = [0; 8];
-        short.copy_from_slice(&hash[..8]);
-        KeyName {
-            epoch: self.epoch,
-            short,
-        }
+        let mut short = [0; 16];
+        short.copy_from_slice(&hash(MAIN_NAME, &self.receiver.to_bytes())[..16]);
+        KeyName::new(self.epoch, short)
     }
 
     /// The epoch (8 bytes) and the receiver (32 bytes), inside other formats.
@@ -384,17 +369,21 @@ impl MainPublic {
 /// Names a main key or a session key, and says nothing about it. The server
 /// finds the right envelope and entries with it.
 ///
-/// The epoch alone is not enough. A user who lost every device starts again with
-/// epoch 1, and a daemon that comes back from a backup makes a new session key
-/// for the same main key.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// The epoch is there for people and for a rough order of main keys. It is not
+/// enough alone: a user who lost every device starts again with a new main key,
+/// and one main key has many session keys. So names have no order.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeyName {
     epoch: u64,
-    short: [u8; 8],
+    short: [u8; 16],
 }
 
 impl KeyName {
-    pub const LENGTH: usize = 16;
+    pub const LENGTH: usize = 24;
+
+    pub(crate) fn new(epoch: u64, short: [u8; 16]) -> Self {
+        Self { epoch, short }
+    }
 
     pub fn epoch(&self) -> u64 {
         self.epoch
@@ -415,7 +404,7 @@ impl KeyName {
     }
 }
 
-/// Such as `2-0h3jw8k5mz1pq`.
+/// Such as `2-0h3jw8k5mz1pq7v2d9e4tn6s8r`.
 impl fmt::Display for KeyName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}-{}", self.epoch, *to_letters(&self.short))
@@ -436,71 +425,6 @@ pub(crate) fn read_epoch(reader: &mut Reader<'_>) -> Result<u64, Refused> {
         .ok_or(Refused::NotReadable)
 }
 
-/// Locks the content of one session, as long as the user has one main key.
-///
-/// After a device was removed, every session that goes on needs a new session
-/// key. The removed device still knows the old one, and would read on. So the
-/// key remembers the main key that it was made for, and
-/// [`SealedEntry::lock`](crate::entry::SealedEntry::lock) refuses it for another.
-pub struct SessionKey {
-    main: MainPublic,
-    secret: Zeroizing<[u8; 32]>,
-}
-
-secret!(SessionKey);
-
-impl SessionKey {
-    /// For a new session, and for one that goes on with a new main key. Next,
-    /// make the [`SessionEnvelope`](crate::envelope::SessionEnvelope) for it.
-    pub fn random(main: &MainPublic) -> Self {
-        Self::new(main, random())
-    }
-
-    pub(crate) fn new(main: &MainPublic, secret: Zeroizing<[u8; 32]>) -> Self {
-        Self {
-            main: *main,
-            secret,
-        }
-    }
-
-    /// The entries that this key locks and its envelope have the same name.
-    pub fn name(&self) -> KeyName {
-        KeyName {
-            epoch: self.main.epoch,
-            short: *derive(self.secret.as_slice(), SESSION_NAME),
-        }
-    }
-
-    /// Can the daemon still use this key? When not, it makes a new one.
-    pub fn is_for(&self, main: &MainPublic) -> bool {
-        self.main == *main
-    }
-
-    /// To save it where only this program can read it.
-    pub fn to_secret_bytes(&self) -> Zeroizing<Vec<u8>> {
-        self.main
-            .write(Writer::with_space(73).add(&[VERSION]))
-            .add(self.secret.as_slice())
-            .finish()
-    }
-
-    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, Refused> {
-        let mut reader = Reader::new(bytes);
-        reader.version()?;
-        let key = Self::new(&MainPublic::read(&mut reader)?, reader.secret()?);
-        reader.end()?;
-        Ok(key)
-    }
-
-    pub(crate) fn main(&self) -> &MainPublic {
-        &self.main
-    }
-
-    pub(crate) fn secret(&self) -> &[u8; 32] {
-        &self.secret
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,7 +437,7 @@ mod tests {
         assert_eq!(read, keys);
         assert_eq!(read.id(), keys.id());
 
-        let main = MainKey::random().next_after(0);
+        let main = MainKey::after(1);
         let saved = main.to_secret_bytes();
         let read = MainKey::from_secret_bytes(&saved).unwrap();
         assert_eq!(read, main);
@@ -531,7 +455,7 @@ mod tests {
 
     #[test]
     fn saved_keys_are_read_strictly() {
-        let main = MainKey::random();
+        let main = MainKey::after(0);
         for saved in [
             DeviceKeys::random().to_secret_bytes(),
             main.to_secret_bytes(),
@@ -558,11 +482,11 @@ mod tests {
     fn two_keys_are_never_the_same() {
         assert_ne!(SigningKey::random(), SigningKey::random());
         assert_ne!(LockKey::random(), LockKey::random());
-        let main = MainKey::random();
+        let main = MainKey::after(0);
         let public = main.public();
         assert_ne!(SessionKey::random(&public), SessionKey::random(&public));
-        assert_ne!(main, main.next_after(0));
-        assert_ne!(main.public().receiver, main.next_after(0).public().receiver);
+        assert_ne!(main, MainKey::after(1));
+        assert_ne!(main.public().receiver, MainKey::after(1).public().receiver);
     }
 
     #[test]
@@ -605,7 +529,7 @@ mod tests {
 
     #[test]
     fn every_key_has_its_own_name() {
-        let (one, two) = (MainKey::random().public(), MainKey::random().public());
+        let (one, two) = (MainKey::after(0).public(), MainKey::after(0).public());
         assert_eq!(one.epoch, two.epoch);
         assert_ne!(one.name(), two.name());
         assert_eq!(one.name(), one.name());

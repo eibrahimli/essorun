@@ -33,6 +33,15 @@ pub enum Refused {
          automatic time on this machine and on your device, and send it again"
     )]
     FromTheFuture(Box<Sender>),
+    /// Both sides ask the server for the newest list, and then the device sends
+    /// the command again. When it stays like this, see [`Agreement::Different`].
+    ///
+    /// [`Agreement::Different`]: crate::devices::Agreement::Different
+    #[error(
+        "this device and this machine do not have the same list of devices, so the command does \
+         not run. Get the newest list first"
+    )]
+    OtherList(Box<Sender>),
     /// Send the saved answer again, because the first one may have been lost.
     #[error("this command was already received")]
     Repeated(Box<Sender>),
@@ -49,16 +58,31 @@ pub enum Refused {
     OtherPlace,
     #[error("this is older than what this device already knows")]
     Older,
-    #[error("two devices changed the list of devices at the same time. Repeat the last change")]
-    TwoLists,
-    #[error("this list of devices breaks a rule, so the old one stays")]
-    BadList,
-    /// Nothing of it was saved.
-    #[error("a part of this change is missing, so nothing was changed")]
-    NotComplete,
+    #[error("this session has two different continuations, and nobody can tell which one is right")]
+    TwoKeys,
+    #[error("a part of this session is missing")]
+    KeyMissing,
+    /// The server is wrong or bad, or somebody made two lists. The user pairs
+    /// this device or machine again.
+    #[error("the list of devices on the server does not follow the one on this device")]
+    OtherMembers,
+    #[error("this change of the list of devices breaks a rule")]
+    BadChange,
+    /// The list that belongs to a change is damaged or a lie. The change itself
+    /// is signed by this device, but the server could have damaged the list too.
+    /// See [`DeviceList::go_on`](crate::devices::DeviceList::go_on).
+    #[error("the newest list of devices cannot be opened, or does not fit")]
+    BadList(Box<Signer>),
+    #[error("this device was removed by another one")]
+    Removed,
     #[error("this is meant for a machine and not for a device, or the other way round")]
     OtherKind,
-    #[error("this answers somebody else, who also used your code. Start again with a new code")]
+    /// The code was used by two. The connected device has just added the other
+    /// one, so the user must act there.
+    #[error(
+        "somebody else also used your code. Remove the device or machine that was just added, and \
+         start again with a new code"
+    )]
     OtherOffer,
 }
 
@@ -77,6 +101,7 @@ impl Refused {
         match self {
             Self::TooOld(sender)
             | Self::FromTheFuture(sender)
+            | Self::OtherList(sender)
             | Self::Repeated(sender)
             | Self::NotSaved(sender)
             | Self::UnknownRequest(sender) => Some(sender),
@@ -94,15 +119,14 @@ pub enum CannotLock {
     NotText,
     #[error("this is signed by another device than the one it names")]
     OtherSigner,
-    /// A session key or an older main key that was made for another main key.
-    #[error("this key does not fit to the main key")]
+    /// A session key from before a new main key or before a new start.
+    #[error("this key does not count any more. Make a new one")]
     OtherKey,
     #[error("these are not the 24 words that belong to your devices")]
     OtherWords,
-    #[error("the new 24 words are needed for this")]
+    /// The 24 words were set by a device that leaves, so it knows them.
+    #[error("the device that you remove knows your 24 words. Take new ones in the same step")]
     WordsNeeded,
-    /// Get the newest list from the server. When nobody has it, see
-    /// [`DeviceList::go_on`](crate::devices::DeviceList::go_on).
     #[error("somebody changed the list of devices. Get the newest one first")]
     OldList,
     #[error("this device already has the newest list")]
@@ -113,6 +137,14 @@ pub enum CannotLock {
     NotInList,
     #[error("this device or machine is already in the list")]
     AlreadyKnown,
+    /// Ask the user, and then use [`Edit::Replace`](crate::devices::Edit::Replace).
+    #[error("a machine that you removed had the same id. Does this one replace it?")]
+    FormerMachine,
+    #[error("only one device or machine can be added at a time")]
+    OneAtATime,
     #[error("the last device cannot be removed")]
     LastDevice,
+    /// Should never happen. Nothing was changed.
+    #[error("this change breaks a rule")]
+    BadChange,
 }
