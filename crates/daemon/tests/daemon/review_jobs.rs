@@ -441,6 +441,66 @@ fn a_killed_daemon_leaves_no_gh_behind() {
     assert!(!still_there);
 }
 
+/// A folder `/tmp` that is small, as in `full_disk`.
+#[test]
+#[cfg(target_os = "linux")]
+fn on_a_small_disk() {
+    let small = ["--dev-bind", "/", "/", "--size", "40000000", "--tmpfs", "/tmp"];
+    let output = std::process::Command::new("bwrap")
+        .args(small)
+        .arg(std::env::current_exe().unwrap())
+        .args(["review_jobs::small_disk", "--ignored", "--nocapture"])
+        .output()
+        .unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
+}
+
+/// The user wants to make space and deletes a session while its check runs. The disk
+/// is so full that this cannot be saved.
+///
+/// FAULT: the check has ended, but the run is "checking" for ever. `cancel` answers
+/// "done" and does nothing, and every later run of the job is skipped.
+#[test]
+#[ignore = "the test before this one starts it with a small disk"]
+fn small_disk_a_delete_that_fails_does_not_block_the_job() {
+    let limits = json!({ "disk": 0 });
+    let machine = Machine::with_real_workspaces(false);
+    let jobs = Jobs::on(machine, Some("sleep 60"), limits);
+    let mut job = job("write new x");
+    job.check = true;
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Checking);
+    let session = run.session.unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let fill = jobs.machine.home().join("fill");
+    let mut file = std::fs::File::create(&fill).unwrap();
+    for size in [64 * 1024, 4096, 512, 1] {
+        while std::io::Write::write_all(&mut file, &vec![1; size]).is_ok() {}
+    }
+    let refused = jobs.machine.ask(Request::Delete {
+        session: session.clone(),
+        anyway: true,
+    });
+    eprintln!("delete: {refused:?}");
+    assert!(matches!(refused, Reply::Problem(_)), "the disk is not full");
+    std::fs::remove_file(fill).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let state = |jobs: &Jobs| jobs.last_run(&job).unwrap().state;
+    eprintln!("the run is {:?}", state(&jobs));
+    cancel(&jobs, &session);
+    std::thread::sleep(Duration::from_secs(1));
+    let after = state(&jobs);
+    jobs.set_clock(DAY + 15);
+    let next = eventually("the next one is decided", || {
+        jobs.last_run(&job).filter(|next| next.id != session)
+    });
+    assert!(after.is_over(), "{after:?}, and the next run: {next:?}");
+}
+
 /// The daemon dies twice in a row, at every pair of these points.
 #[test]
 #[ignore = "takes several minutes"]
@@ -530,6 +590,8 @@ fn runs_of(jobs: &Jobs, job: &JobSettings) -> Vec<RunInfo> {
 
 /// No task, message, commit or pull request came twice.
 fn nothing_twice(jobs: &Jobs, all: &[JobSettings], said: &BTreeSet<String>) {
+    // Before the pull requests are read, because a run can end in between.
+    let all_runs: Vec<_> = all.iter().map(|job| (job, runs_of(jobs, job))).collect();
     let mut messages = BTreeMap::new();
     for line in jobs.machine.messages() {
         *messages.entry(line).or_insert(0) += 1;
@@ -550,12 +612,13 @@ fn nothing_twice(jobs: &Jobs, all: &[JobSettings], said: &BTreeSet<String>) {
     assert!(pulls.values().all(|count| *count == 1), "{pulls:?}");
     assert_eq!(jobs.read("refused.log"), "");
     let remote = jobs.machine.home().join("remote.git");
-    for job in all {
-        let runs = runs_of(jobs, job);
-        let begun = runs.iter().filter(|run| run.state != RunState::Skipped);
+    for (job, runs) in all_runs {
+        // A new run can have started since the messages were read.
+        let now = runs_of(jobs, job);
+        let begun = now.iter().filter(|run| run.state != RunState::Skipped);
         let task = job.message.replace('\n', " | ");
         let sent = messages.get(&task).copied().unwrap_or(0);
-        assert!(sent <= begun.count(), "{task}: {sent} times, {runs:#?}");
+        assert!(sent <= begun.count(), "{task}: {sent} times, {now:#?}");
         let mut planned: Vec<_> = runs.iter().filter_map(|run| run.planned).collect();
         let number = planned.len();
         planned.sort_unstable();
