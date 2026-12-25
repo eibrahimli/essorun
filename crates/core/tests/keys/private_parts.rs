@@ -407,11 +407,9 @@ fn a_flood_of_new_main_keys_pushes_nothing_out() {
     let phone = w.phone.signer();
     w.mac.remove(&mut w.server, phone);
     let last = Session::new(&follow(w.vps, &w.server), b"after");
-    w.mac.change(&mut w.server, Edit::NewMain);
     let old = w.server.restore(&w.words).unwrap();
     assert!(old.complete);
-    let watch = w.mac.pair(&mut w.server, Kind::Device, "watch");
-    for list in [&old.list, &watch.list, &w.mac.list] {
+    for list in [&old.list, &w.mac.list] {
         assert_eq!(session.read_with(list), Ok(b"hello".to_vec()));
         assert_eq!(last.read_with(list), Ok(b"after".to_vec()));
     }

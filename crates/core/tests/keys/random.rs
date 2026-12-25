@@ -30,7 +30,7 @@ struct Good {
     person: Person,
     kind: Kind,
     /// Everybody who was in the list once, and then not.
-    gone: HashSet<Signer>,
+    gone: HashSet<[u8; 32]>,
     /// The sessions that it could open once.
     opened: HashSet<usize>,
 }
@@ -167,26 +167,18 @@ impl Game {
 
     fn show_view(&mut self, at: usize, view: &ServerView<'_>) -> bool {
         let good = &mut self.good[at];
-        let before = signers(&good.person.list);
-        let mut everybody = before.clone();
-        // Everybody who was there for some links only.
-        for link in &view.links {
-            let link = Link::read(link);
-            let all = link.devices.iter().chain(&link.machines);
-            everybody.extend(all.map(|m| Signer::from_bytes(m.signer).unwrap()));
-        }
         match good.person.follow_view(view) {
             Ok(_) => {
-                let now = signers(&good.person.list);
-                let all = good.person.list.links();
-                let was = all.iter().flat_map(|link| {
+                // Everybody who was ever in it, also for one link only.
+                let ever = good.person.list.links().into_iter().flat_map(|link| {
                     let link = Link::read(link);
                     let all = [link.devices, link.machines].concat();
-                    all.into_iter()
-                        .map(|m| Signer::from_bytes(m.signer).unwrap())
+                    all.into_iter().map(|m| m.signer)
                 });
-                good.gone.extend(before.difference(&now));
-                good.gone.extend(was.filter(|signer| !now.contains(signer)));
+                let now = signers(&good.person.list).into_iter();
+                let now = now.map(|signer| signer.to_bytes()).collect::<HashSet<_>>();
+                good.gone
+                    .extend(ever.filter(|signer| !now.contains(signer)));
                 true
             }
             Err(Refused::Older | Refused::OtherMembers | Refused::Removed(_)) => false,
@@ -389,7 +381,8 @@ impl Game {
             let (person, name) = (&good.person, good.person.known.name.as_str());
             let now = signers(&person.list);
             // Nobody comes back.
-            let back = now.intersection(&good.gone).count();
+            let back = |signer: &&Signer| good.gone.contains(&signer.to_bytes());
+            let back = now.iter().filter(back).count();
             assert_eq!(back, 0, "somebody came back for {name}");
             let bad = self.bad.iter().map(|keys| keys.signing.signer());
             let no_bad = !bad.into_iter().any(|signer| now.contains(&signer));
@@ -452,6 +445,9 @@ impl Game {
             },
         };
         person.change(&mut server, edit);
+        self.learn(&server);
+        let main = main_secret(&person.list);
+        assert!(!self.secrets.contains(&main), "the bad side reads on");
         // The others come after it. Whoever saw something else is paired again.
         let mut everybody = vec![person];
         for good in std::mem::take(&mut self.good) {
