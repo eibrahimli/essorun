@@ -33,7 +33,7 @@ use crate::{
     entry::{Kind, SealedEntry, Seen},
     id::Id,
     keys::{KeyName, SessionKey, Signer, SigningKey},
-    members::read_signer,
+    members::{Member, read_signer},
     sign::{Label, Signature},
 };
 
@@ -96,9 +96,9 @@ impl SessionEnvelope {
                     && last.machine == *machine
                     && first.entry >= last.first.entry
                     && first.info >= last.first.info
-                    && list.history_signers(machine).contains(&last.signer)
                     && last.check().is_ok();
-                if !fits {
+                let mut history = list.history_of(machine).into_iter();
+                if !fits || !history.any(|m| m.device.signer == last.signer) {
                     return Err(CannotLock::OtherKey);
                 }
                 (first, Some(last.key))
@@ -210,7 +210,7 @@ pub struct SessionKeys {
     keys: Vec<Interval>,
     /// Nothing counts from here on, because two keys say that they do.
     closed: Option<(Numbers, Option<KeyName>)>,
-    from_removed_machine: bool,
+    removed_machine: Option<Member>,
 }
 
 #[derive(Debug)]
@@ -229,13 +229,14 @@ impl SessionKeys {
         session: &Id,
         envelopes: &[SessionEnvelope],
     ) -> Result<Self, Refused> {
-        let signers = list.history_signers(machine);
+        let history = list.history_of(machine);
         let mut waiting: HashMap<_, Vec<(usize, &SessionEnvelope)>> = HashMap::new();
         for envelope in envelopes {
             if envelope.session != *session || envelope.machine != *machine {
                 return Err(Refused::OtherPlace);
             }
-            let turn = signers.iter().position(|s| *s == envelope.signer);
+            let mut machines = history.iter();
+            let turn = machines.position(|m| m.device.signer == envelope.signer);
             let turn = turn.ok_or(Refused::UnknownDevice)?;
             let same = waiting.entry(envelope.before).or_default();
             if !same.contains(&(turn, envelope)) {
@@ -247,7 +248,7 @@ impl SessionKeys {
             session: session.clone(),
             keys: Vec::new(),
             closed: None,
-            from_removed_machine: false,
+            removed_machine: None,
         };
         let (mut last, mut last_turn, mut begun) = (None, 0, Numbers::default());
         while let Some(mut next) = waiting.remove(&last) {
@@ -272,7 +273,8 @@ impl SessionKeys {
                 signer: envelope.signer,
                 key: envelope.open(list),
             });
-            read.from_removed_machine = list.present_signer(machine) != Some(envelope.signer);
+            let removed = list.present_signer(machine) != Some(envelope.signer);
+            read.removed_machine = removed.then(|| history[turn].clone());
             (last, last_turn, begun) = (Some(envelope.key), turn, first);
         }
         // Some envelope in the middle is not there. Nobody knows where it began.
@@ -283,11 +285,12 @@ impl SessionKeys {
             .ok_or(Refused::KeyMissing)
     }
 
-    /// The newest key comes from a machine that was removed or replaced. Say so
-    /// next to the session. Whoever took over this machine can still write such
-    /// a session, together with the server, and nobody sees when it was written.
-    pub fn from_removed_machine(&self) -> bool {
-        self.from_removed_machine
+    /// The machine that made the newest key, when it was removed or replaced. Say
+    /// so next to the session, and which device added this machine. Whoever has
+    /// the keys of a former machine can still write such a session, together with
+    /// the server, and nobody sees when it was written.
+    pub fn removed_machine(&self) -> Option<&Member> {
+        self.removed_machine.as_ref()
     }
 
     /// Opens entry `number`. `seen` is what this device saved about this entry,
@@ -403,7 +406,7 @@ mod tests {
         assert_eq!(read, envelope);
         let keys = t.read(&read).unwrap();
         assert_eq!(keys.keys[0].key, Ok(key));
-        assert!(!keys.from_removed_machine());
+        assert_eq!(keys.removed_machine(), None);
     }
 
     #[test]

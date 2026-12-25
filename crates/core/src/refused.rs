@@ -82,11 +82,11 @@ pub enum Refused {
     BadChange,
     /// It keeps its list, and everything that it could open.
     #[error("this device or machine was removed by one of your devices")]
-    Removed(Signer),
+    Removed(Box<Signer>),
     /// Remove this device, or make a change with another one. Then it works
     /// again.
     #[error("one of your devices wrote something that nobody can open")]
-    BadPartFrom(Signer),
+    BadPartFrom(Box<Signer>),
     #[error("this is meant for a machine and not for a device, or the other way round")]
     OtherKind,
     /// The code was used by two. The connected device has just added the other

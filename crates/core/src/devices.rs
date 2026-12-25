@@ -267,12 +267,14 @@ impl DeviceList {
     }
 
     /// Everybody who was this machine, oldest first, and then the present one.
-    pub(crate) fn history_signers(&self, machine: &Id) -> Vec<Signer> {
+    /// Each has its own signer.
+    pub(crate) fn history_of(&self, machine: &Id) -> Vec<&Member> {
         let former = self.chain.past().former.iter();
+        let former = former.filter(|(kind, _)| *kind == Kind::Machine);
         former
-            .filter(|(kind, m)| *kind == Kind::Machine && m.id == *machine)
-            .map(|(_, m)| m.device.signer)
-            .chain(self.present_signer(machine))
+            .map(|(_, m)| m)
+            .chain(self.members().machines())
+            .filter(|m| m.id == *machine)
             .collect()
     }
 
@@ -373,9 +375,8 @@ impl DeviceList {
         let new = &self.chain.links()[known..];
         if !has_me(head) {
             let without = new.iter().find(|link| !has_me(link));
-            return Err(Refused::Removed(
-                without.map_or(head.signer(), |l| l.signer()),
-            ));
+            let by = without.map_or(head.signer(), |link| link.signer());
+            return Err(Refused::Removed(Box::new(by)));
         }
         let let_in = server.let_in.map(|bytes| LetIn::open(&self.chain, bytes));
         let let_in = let_in.transpose()?;
@@ -442,16 +443,16 @@ impl DeviceList {
         let mut new_words = None;
         match edit {
             Edit::Add(kind, new) => {
+                self.add(&mut next, &mut own, me, kind, new)?;
                 if self.chain.past().former.iter().any(|(_, m)| m.id == new.id) {
                     return Err(CannotLock::FormerId);
                 }
-                self.add(&mut next, &mut own, me, kind, new)?;
             }
             Edit::Replace(new) => {
-                if self.history_signers(&new.id).is_empty() {
+                self.add(&mut next, &mut own, me, Kind::Machine, new)?;
+                if self.history_of(&new.id).is_empty() {
                     return Err(CannotLock::NotInList);
                 }
-                self.add(&mut next, &mut own, me, Kind::Machine, new)?;
             }
             Edit::Remove { signers, words } => {
                 if signers.contains(&me) {
