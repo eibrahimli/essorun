@@ -33,14 +33,14 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - Which terminal component does the desktop app use?
 - How are the apps signed and updated?
 - How do people who run their own server get phone notifications?
+- When a job is deleted, what happens to a run that is still working, and to the conversations of its earlier runs?
 
 The [drawings of the apps](ui.md) also contain these suggestions. Which of them do we want?
 
 - A phone cannot remove other devices, so someone who takes the phone cannot lock the user out. The Mac app and the command on the VPS can.
 - Making a new recovery key asks for the screen lock, fingerprint or password of the device first.
 - Each of the four [notifications](security.md#notifications) can be turned off, and the Mac shows them too.
-- A working agent can be stopped with a **Stop** button. The daemon has to support this.
-- Jobs have the buttons **Run now**, **Run again**, **Edit**, **Pause** and **Delete**. The daemon has to support them.
+- Jobs have the buttons **Run now**, **Run again** and **Edit**. The daemon has to support them.
 - When an agent cannot start, the app offers another agent.
 - The page of a machine shows its safety check, its free disk space and which agents are signed in. The daemon has to report this.
 - While the server does not answer, the app tries again every few seconds.

@@ -41,6 +41,8 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0046](0046-qr-code-and-one-time-code.md) | A QR code and a one-time code when pairing | For computers that cannot scan |
 | [0047](0047-type-three-words.md) | Setup asks for three words of the recovery key | Proof that the words are saved |
 | [0048](0048-show-what-was-not-sent.md) | Show what was not sent | A few automatic tries, then **Try again** |
+| [0049](0049-stop-a-working-agent.md) | A working agent can be stopped | On the Mac and on the phone, and nothing is deleted |
+| [0050](0050-pause-or-delete-a-job.md) | A job can be paused or deleted | Pause keeps the job, delete removes it |
 
 ## Adding a decision
 

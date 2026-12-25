@@ -136,9 +136,10 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 | --- | --- |
 | Conversation | The steps of an agent are folded into one line, such as "Worked for 4 min". One tap opens them |
 | Questions and permissions | The question, the full command and the buttons are together. [**Allow** counts once](decisions/0041-allow-means-once.md), and the conversation has **More choices** |
+| A working agent | You see what it is doing, and you can [stop it](decisions/0049-stop-a-working-agent.md) |
 | New session | [One message box](decisions/0042-one-message-box.md), with the choices already filled in |
 | A machine that is asleep | [Nothing is sent to it](decisions/0043-no-work-for-a-sleeping-machine.md), and the VPS is offered |
-| Jobs | [One row for each job](decisions/0044-one-row-for-each-job.md). Its page shows all runs |
+| Jobs | [One row for each job](decisions/0044-one-row-for-each-job.md). Its page shows all runs, and there you can [pause or delete the job](decisions/0050-pause-or-delete-a-job.md) |
 | Changed files | You can [comment on a line](decisions/0045-comment-on-a-line.md). There is no code editor |
 | Pairing | [A QR code and a one-time code](decisions/0046-qr-code-and-one-time-code.md) |
 | Recovery key | Setup [asks for three of the 24 words](decisions/0047-type-three-words.md) |
