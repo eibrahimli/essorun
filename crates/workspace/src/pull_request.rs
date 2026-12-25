@@ -4,13 +4,15 @@
 //! the daemon: the repository, both branches and the title. It runs in an empty
 //! place and not in a project, asks nothing, and has a time limit. Only the text
 //! comes from an agent, and [`quoted`] takes away everything that this text
-//! could do.
+//! could do. The title and the text are private, so they are never arguments.
 
-use std::{ffi::OsString, path::Path, process::ExitStatus, time::Duration};
+use std::{process::ExitStatus, time::Duration};
+
+use tokio::process::Command;
 
 use crate::{
     Error, Remote, Result,
-    git::{Input, clean_command, run_alone, status_alone},
+    git::{Input, clean_command, run_alone},
     program,
 };
 
@@ -24,59 +26,55 @@ const WIDTH: usize = 100;
 /// Which pull request it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequest {
-    /// Written as `github.com/owner/name`.
-    repository: String,
+    /// Such as `github.com`.
+    host: String,
+    /// `owner/name`
+    path: String,
     branch: String,
     base: String,
 }
 
-impl Remote {
-    pub async fn pull_request(&self, branch: &str) -> Option<PullRequest> {
-        // A local mirror can stand in for the repository that hosts pull requests.
-        let address = if Address::read(&self.endpoint).is_some() {
-            &self.endpoint
-        } else {
-            &self.address
-        };
-        PullRequest::new(address, branch, &self.main_branch).await
+/// The project on its Git host, such as `github.com/owner/name`. `None` when this is
+/// not the address of a Git host.
+pub async fn repository(address: &str) -> Option<String> {
+    let address = Address::read(address)?;
+    let mut host = address.host;
+    if address.by_ssh && host != "github.com" {
+        host = real_host(&host).await.unwrap_or(host);
     }
+    // GitHub also listens there, for networks that close the port of SSH.
+    if host == "ssh.github.com" {
+        host = "github.com".into();
+    }
+    Some(format!("{host}/{}", address.path))
 }
 
 impl PullRequest {
-    /// `address` is that of the remote. `None` when it is not one of a Git host.
-    pub async fn new(address: &str, branch: &str, base: &str) -> Option<Self> {
-        let address = Address::read(address)?;
-        let mut host = address.host;
-        if address.by_ssh && host != "github.com" {
-            host = real_host(&host).await.unwrap_or(host);
-        }
-        // GitHub also listens there, for networks that close the port of SSH.
-        if host == "ssh.github.com" {
-            host = "github.com".into();
-        }
+    /// `None` when no pull request can be made there.
+    pub fn new(remote: &Remote, branch: &str) -> Option<Self> {
+        let (host, path) = remote.repository.as_deref()?.split_once('/')?;
         Some(Self {
-            repository: format!("{host}/{}", address.path),
+            host: host.into(),
+            path: path.into(),
             branch: branch.into(),
-            base: base.into(),
+            base: remote.main_branch.clone(),
         })
     }
 
-    fn host_and_path(&self) -> (&str, &str) {
-        self.repository
-            .split_once('/')
-            .expect("a host and path were checked")
-    }
-
-    /// Checks the login for this host. Exit status is all that we read.
+    /// Can `gh` make pull requests there? It shows its login only with stars, and we
+    /// look only at how it ends.
     pub async fn check_login(&self) -> Result<()> {
-        let (host, _) = self.host_and_path();
-        let path = gh_path(host)?;
-        let args = ["auth", "status", "--hostname", host].map(OsString::from);
-        let status = status_alone(LONGEST, command(&path, &args)).await?;
-        if status.is_some_and(|status| status.success()) {
-            return Ok(());
+        let host = &self.host;
+        let args = ["auth", "status", "--hostname", host].map(String::from);
+        let answer = run_alone(LONGEST, self.command(&args)?, Input::Nothing).await?;
+        match answer {
+            Some(answer) if answer.status.success() => Ok(()),
+            _ => Err(Error::NotPublished(format!(
+                "GitHub's program gh cannot use {host}. Run gh auth status --hostname {host} to \
+                 see why, or gh auth login --hostname {host} to sign in. Pull requests work only \
+                 on GitHub"
+            ))),
         }
-        Err(Error::NotPublished(sign_in(host)))
     }
 
     /// The web address of the pull request, when somebody made it already. It
@@ -85,35 +83,36 @@ impl PullRequest {
         let args = [
             "pr".into(),
             "list".into(),
-            format!("--repo={}", self.repository),
+            format!("--repo={}/{}", self.host, self.path),
             format!("--head={}", self.branch),
             "--state=all".into(),
             // Somebody else can use the same name in a copy of the project.
             "--json=url,isCrossRepository".into(),
             "--jq=.[] | select(.isCrossRepository | not) | .url".into(),
         ];
-        let answer = gh(self.host_and_path().0, &args, Input::Nothing).await?;
+        let answer = self.gh(&args, Input::Nothing).await?;
         Ok(answer.lines().next().and_then(web_address))
     }
 
     /// Makes it and returns its web address. Look with [`Self::find`] first.
     pub async fn create(&self, title: &str, text: &str) -> Result<String> {
-        let (host, path) = self.host_and_path();
         let args = [
             "api".into(),
-            format!("repos/{path}/pulls"),
-            "--hostname".into(),
-            host.into(),
-            "--input".into(),
-            "-".into(),
-            "--jq".into(),
-            ".html_url".into(),
+            format!("repos/{}/pulls", self.path),
+            format!("--hostname={}", self.host),
+            "--method=POST".into(),
+            "--jq=.html_url".into(),
+            // The other users of this machine can see the arguments.
+            "--input=-".into(),
         ];
-        let input = serde_json::json!({
-            "head": self.branch, "base": self.base, "title": title, "body": text,
+        let new = serde_json::json!({
+            "title": title,
+            "body": text,
+            "head": self.branch,
+            "base": self.base,
         });
-        let input = Input::Text(input.to_string().into_bytes());
-        let answer = gh(host, &args, input).await?;
+        let input = Input::Text(new.to_string().into_bytes());
+        let answer = self.gh(&args, input).await?;
         let found = answer.lines().rev().find_map(web_address);
         found.ok_or_else(|| {
             Error::NotPublished(
@@ -122,6 +121,47 @@ impl PullRequest {
                     .into(),
             )
         })
+    }
+
+    async fn gh(&self, args: &[String], input: Input) -> Result<String> {
+        let answer = run_alone(LONGEST, self.command(args)?, input).await?;
+        let late = || Error::NotPublished("GitHub did not answer in time.".into());
+        let answer = answer.ok_or_else(late)?;
+        if answer.status.success() {
+            return Ok(String::from_utf8_lossy(&answer.output).into_owned());
+        }
+        let errors = String::from_utf8_lossy(&answer.errors).into_owned();
+        let reason = reason(&self.host, answer.status, &errors);
+        Err(Error::NotPublished(reason))
+    }
+
+    fn command(&self, args: &[String]) -> Result<Command> {
+        let Some(path) = program("gh") else {
+            return Err(Error::NotPublished(format!(
+                "GitHub's program gh is not installed on this machine. It is on cli.github.com. \
+                 Then run gh auth login --hostname {}",
+                self.host
+            )));
+        };
+        let mut command = clean_command(&path);
+        // These could lead it somewhere else, or make it write its login.
+        for name in ["GH_REPO", "GH_HOST", "GH_DEBUG", "DEBUG", "GH_FORCE_TTY"] {
+            command.env_remove(name);
+        }
+        for (name, value) in [
+            ("GH_PROMPT_DISABLED", "1"),
+            ("GH_NO_UPDATE_NOTIFIER", "1"),
+            ("GH_SPINNER_DISABLED", "1"),
+            ("GH_PAGER", "cat"),
+            ("GH_BROWSER", "false"),
+            ("GH_EDITOR", "false"),
+            ("NO_COLOR", "1"),
+        ] {
+            command.env(name, value);
+        }
+        // There is no project here from which it could guess something.
+        command.args(args).current_dir("/");
+        Ok(command)
     }
 }
 
@@ -184,61 +224,20 @@ fn web_address(line: &str) -> Option<String> {
     (good && line.bytes().all(|byte| byte.is_ascii_graphic())).then(|| line.to_owned())
 }
 
-fn gh_path(host: &str) -> Result<std::path::PathBuf> {
-    program("gh").ok_or_else(|| Error::NotPublished(format!(
-        "Install GitHub's program gh from cli.github.com and run gh auth login --hostname {host}."
-    )))
-}
-
-fn sign_in(host: &str) -> String {
-    format!(
-        "GitHub's program gh is not signed in on this machine. Run gh auth login --hostname {host}."
-    )
-}
-
-async fn gh(host: &str, args: &[String], input: Input) -> Result<String> {
-    let path = gh_path(host)?;
-    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let answer = run_alone(LONGEST, command(&path, &args), input).await?;
-    let answer =
-        answer.ok_or_else(|| Error::NotPublished("GitHub did not answer in time.".into()))?;
-    if answer.status.success() {
-        return Ok(String::from_utf8_lossy(&answer.output).into_owned());
-    }
-    let errors = String::from_utf8_lossy(&answer.errors).into_owned();
-    Err(Error::NotPublished(reason(host, answer.status, &errors)))
-}
-
-fn command(path: &Path, args: &[OsString]) -> tokio::process::Command {
-    let mut command = clean_command(path);
-    // These could lead it somewhere else, or make it write its login.
-    for name in ["GH_REPO", "GH_HOST", "GH_DEBUG", "DEBUG", "GH_FORCE_TTY"] {
-        command.env_remove(name);
-    }
-    for (name, value) in [
-        ("GH_PROMPT_DISABLED", "1"),
-        ("GH_NO_UPDATE_NOTIFIER", "1"),
-        ("GH_SPINNER_DISABLED", "1"),
-        ("GH_PAGER", "cat"),
-        ("GH_BROWSER", "false"),
-        ("GH_EDITOR", "false"),
-        ("NO_COLOR", "1"),
-    ] {
-        command.env(name, value);
-    }
-    // There is no project here from which it could guess something.
-    command.args(args).current_dir("/");
-    command
-}
-
 fn reason(host: &str, status: ExitStatus, errors: &str) -> String {
     // The number is in `gh help exit-codes`.
     if status.code() == Some(4) || errors.contains("gh auth login") {
-        return sign_in(host);
+        return format!(
+            "GitHub's program gh is not signed in on this machine. Run gh auth login --hostname \
+             {host}"
+        );
     }
-    let line = errors.lines().map(harmless).find(|line| !line.is_empty());
-    let line = line.unwrap_or_else(|| "it gave no reason".into());
-    let short: String = line.chars().take(300).collect();
+    // The first line is often only a number, and the next one says what is wrong.
+    let lines: Vec<String> = errors.lines().map(harmless).collect();
+    let short: String = match lines.join(" ").trim() {
+        "" => "it gave no reason".into(),
+        all => all.chars().take(300).collect(),
+    };
     format!("The pull request could not be made. GitHub's program gh says: {short}")
 }
 

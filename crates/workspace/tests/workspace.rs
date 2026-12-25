@@ -11,8 +11,8 @@ use std::{
     time::Duration,
 };
 
-use common::{again, folder, plain, quoted, sh};
-use essorun_workspace::{Error, Project, Source, Unmerged, Workspace};
+use common::{again, folder, plain, quoted, runs, sh};
+use essorun_workspace::{Error, Project, PullRequest, Remote, Source, Unmerged, Workspace};
 use tempfile::TempDir;
 
 const SETUP: &str = r#"
@@ -321,6 +321,40 @@ async fn the_newest_commit_can_be_the_local_one() {
     let made = project.create(&sample.place("d"), "d", &[]).await.unwrap();
     assert_eq!(made.0.start, sh(&colleague, "git rev-parse main"));
     assert_eq!(made.1, Source::Remote);
+}
+
+/// The work of a run with a pull request is published. So its branch never starts
+/// from commits that only this machine has.
+#[tokio::test]
+async fn a_start_for_a_pull_request_is_always_on_the_remote() {
+    needs_fence!();
+    let sample = Sample::with_remote();
+    let project = sample.open().await;
+    sample.git("commit -q --allow-empty -m private");
+    let make = async |name: &str| {
+        let place = sample.place(name);
+        let made = project.create_from(&place, name, &[], true).await;
+        made.map(|(workspace, source)| (workspace.start, source))
+    };
+    let theirs = sh(&sample.folder.join("colleague"), "git rev-parse HEAD");
+    assert_eq!(make("a").await.unwrap(), (theirs.clone(), Source::Remote));
+    sample.git("pull -q --no-rebase --no-edit");
+    assert_eq!(make("b").await.unwrap(), (theirs.clone(), Source::Remote));
+
+    // Without the remote, the last version that Git knows from there counts.
+    fs::rename(sample.folder.join("remote.git"), sample.folder.join("away")).unwrap();
+    let (start, source) = make("c").await.unwrap();
+    assert_eq!(start, theirs);
+    assert!(matches!(source, Source::LastKnownRemote(why) if why.contains("does not have")));
+
+    // Nobody knows one.
+    sample.git("update-ref -d refs/remotes/origin/main");
+    let why = reason(make("d").await);
+    assert!(why.contains("Try git fetch by hand"), "{why}");
+    assert!(!sample.place("d").exists());
+    sample.git("remote remove origin");
+    let why = reason(make("e").await);
+    assert!(why.contains("has no remote"), "{why}");
 }
 
 /// The project asks a fetch to overwrite the user's branches, and has a hook.
@@ -1451,6 +1485,7 @@ async fn only_the_commit_goes_to_the_remote_and_nothing_starts() {
     let remote = project.remote().await.unwrap().unwrap();
     assert_eq!(remote.main_branch, "main");
     assert_eq!(remote.address, "../remote.git");
+    assert_eq!(remote.repository, None);
     fs::write(workspace.folder.join("new"), "x").unwrap();
     // The traps work when somebody pushes in the usual way.
     sh(&sample.project, TRAPS);
@@ -1463,12 +1498,12 @@ async fn only_the_commit_goes_to_the_remote_and_nothing_starts() {
     sample.git("push -q origin :refs/tags/secret");
     let _ = fs::remove_file(&ran);
 
-    let commit = project.commit(&workspace, "one").await.unwrap().unwrap();
+    let commit = project.commit(&workspace, LINE).await.unwrap().unwrap();
+    assert_eq!(project.run_branches(&remote).await, [] as [&str; 0]);
     let before = there(&sample);
     let push = async |commit: &str| {
         let time = Duration::from_secs(30);
-        let branch = &workspace.branch;
-        project.push(&remote.address, branch, commit, time).await
+        project.push(&remote, &workspace, LINE, commit, time).await
     };
     push(&commit).await.unwrap();
     // It is there already, so this changes nothing.
@@ -1481,6 +1516,8 @@ async fn only_the_commit_goes_to_the_remote_and_nothing_starts() {
         .collect();
     assert_eq!(new, [line]);
     assert!(!ran.exists(), "{:?}", fs::read_to_string(&ran));
+    let branches = project.run_branches(&remote).await;
+    assert_eq!(branches, [workspace.branch.as_str()]);
 
     // Somebody else worked on the branch. Nothing is overwritten.
     fs::write(workspace.folder.join("more"), "x").unwrap();
@@ -1490,14 +1527,214 @@ async fn only_the_commit_goes_to_the_remote_and_nothing_starts() {
     assert!(there(&sample).contains(&commit));
 }
 
+/// Everybody can see what is pushed. So only the commit of the run goes out.
+#[tokio::test]
+async fn a_push_never_takes_other_commits_with_it() {
+    needs_fence!();
+    let sample = Sample::with_remote();
+    let (project, workspace) = sample.workspace(&[]).await;
+    let remote = project.remote().await.unwrap().unwrap();
+    let push = async |commit: &str| {
+        let time = Duration::from_secs(30);
+        project.push(&remote, &workspace, LINE, commit, time).await
+    };
+    let pushed = || sample.git("ls-remote origin").contains(&workspace.branch);
+    // A commit by hand, and then one of the run.
+    sh(&workspace.folder, "git commit -q --allow-empty -m private");
+    let by_hand = sh(&workspace.folder, "git rev-parse HEAD");
+    fs::write(workspace.folder.join("new"), "x").unwrap();
+    let commit = project.commit(&workspace, LINE).await.unwrap().unwrap();
+    for commit in [&by_hand, &commit] {
+        let why = reason(push(commit).await);
+        assert!(why.contains("this run did not make"), "{why}");
+        assert!(!pushed());
+    }
+
+    // The main branch of the remote has it now, and even more. Git here does not
+    // know that yet.
+    sample.git(&format!("push -q origin {by_hand}:refs/heads/for-all"));
+    sh(
+        &sample.folder.join("colleague"),
+        "git pull -q --no-rebase --no-edit origin for-all && git commit -q --allow-empty -m more &&
+         git push -q origin main && git push -q origin :for-all",
+    );
+    let before = sample.git("for-each-ref");
+    push(&commit).await.unwrap();
+    assert!(pushed());
+    assert_eq!(sample.git("for-each-ref"), before);
+}
+
+/// Who works with a copy of a project pushes there, and not to the project.
+#[tokio::test]
+async fn a_project_that_pushes_to_a_copy_is_refused() {
+    let sample = Sample::alone();
+    let project = sample.open().await;
+    sample.git("remote add origin https://github.com/ada/my-app.git");
+    sample.git("remote add copy https://github.com/me/my-app.git");
+    let address = async || project.remote().await.map(|remote| remote.unwrap().address);
+    assert!(address().await.is_ok());
+    for (setting, value) in [
+        ("remote.pushDefault", "copy"),
+        ("branch.main.pushRemote", "copy"),
+        ("remote.origin.pushurl", "git@github.com:me/my-app.git"),
+        (
+            "url.https://example.org/.pushInsteadOf",
+            "https://github.com/",
+        ),
+    ] {
+        sample.git(&format!("config {setting} {value}"));
+        let why = reason(address().await);
+        assert!(why.contains("without --pull-request"), "{setting}: {why}");
+        sample.git(&format!("config --unset {setting}"));
+    }
+    // The same project, only with another way to log in.
+    for (setting, value) in [
+        ("remote.pushDefault", "origin"),
+        ("remote.origin.pushurl", "git@github.com:ada/my-app"),
+        ("url.git@github.com:.pushInsteadOf", "https://github.com/"),
+    ] {
+        sample.git(&format!("config {setting} {value}"));
+        let address = address().await.unwrap();
+        let is_ssh = address.starts_with("git@github.com:ada/my-app");
+        assert_eq!(
+            is_ssh,
+            setting != "remote.pushDefault",
+            "{setting}: {address}"
+        );
+        sample.git(&format!("config --unset {setting}"));
+    }
+
+    // It can change after the job was added.
+    let remote = project.remote().await.unwrap().unwrap();
+    let workspace = Workspace {
+        folder: sample.place("a"),
+        branch: "a".into(),
+        start: sample.git("rev-parse HEAD"),
+    };
+    for setting in ["remote.pushDefault", "branch.a.pushRemote"] {
+        sample.git(&format!("config {setting} copy"));
+        let time = Duration::from_secs(1);
+        let pushed = project.push(&remote, &workspace, LINE, &workspace.start, time);
+        let why = reason(pushed.await);
+        assert!(why.contains(setting), "{why}");
+        sample.git(&format!("config --unset {setting}"));
+    }
+}
+
+/// Git's own manual shows how to shorten an address, such as `gh:owner/name`.
+#[tokio::test]
+async fn a_short_address_leads_to_the_right_repository() {
+    let sample = Sample::alone();
+    sample.git("remote add origin gh:ada/my-app");
+    sample.git("config url.https://github.com/.insteadOf gh:");
+    let remote = sample.open().await.remote().await.unwrap().unwrap();
+    assert_eq!(remote.address, "https://github.com/ada/my-app");
+    assert_eq!(remote.repository.as_deref(), Some("github.com/ada/my-app"));
+    assert!(PullRequest::new(&remote, "a").is_some());
+    // A copy on this machine stands in for the one on GitHub.
+    let copy = sample.folder.join("copy.git");
+    sample.git("config --unset url.https://github.com/.insteadOf");
+    sample.git("remote set-url origin https://github.com/ada/my-app.git");
+    let rule = format!("url.{}.insteadOf", copy.display());
+    sample.git(&format!("config {rule} https://github.com/ada/my-app.git"));
+    let remote = sample.open().await.remote().await.unwrap().unwrap();
+    assert_eq!(Path::new(&remote.address), copy);
+    assert_eq!(remote.repository.as_deref(), Some("github.com/ada/my-app"));
+}
+
+/// Takes one connection after the other until somebody logs in. Returns the login,
+/// and whether one of the words was in the arguments of a program at that moment.
+fn wait_for_login(server: &std::net::TcpListener, words: &[&str]) -> (String, bool) {
+    use std::io::{BufRead, BufReader, Write};
+    loop {
+        let (mut line, _) = server.accept().unwrap();
+        let request = BufReader::new(line.try_clone().unwrap()).lines();
+        let request = request
+            .map_while(Result::ok)
+            .take_while(|line| !line.is_empty());
+        let mut login = None;
+        for part in request {
+            if let Some(found) = part.strip_prefix("Authorization: Basic ") {
+                login = Some(found.to_owned());
+            }
+        }
+        let (status, seen) = match &login {
+            Some(_) => ("500 No", words.iter().any(|word| runs(word))),
+            None => ("401 Who", false),
+        };
+        let answer = format!(
+            "HTTP/1.1 {status}\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        );
+        line.write_all(answer.as_bytes()).unwrap();
+        if let Some(login) = login {
+            return (login, seen);
+        }
+    }
+}
+
+/// Every user of the machine can see the arguments of all programs, and Git gives
+/// the whole address of a remote to its own helpers.
+#[tokio::test]
+async fn a_password_in_an_address_is_never_an_argument() {
+    let sample = Sample::alone();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (written, meant) = (format!("pass%40{port}"), format!("pass@{port}"));
+    let address = format!("http://ada:{written}@127.0.0.1:{port}/x.git");
+    sample.git(&format!("remote add origin {address}"));
+    let login = sh(&sample.folder, &format!("printf 'ada:{meant}' | base64"));
+    let project = sample.open().await;
+    let remote = project.remote().await.unwrap().unwrap();
+    assert_eq!(remote.address, address);
+
+    let watch = std::thread::spawn(move || {
+        let words = [written.as_str(), meant.as_str()];
+        [0; 3].map(|_| wait_for_login(&server, &words))
+    });
+    // The trap works when somebody uses Git in the usual way.
+    let trap = plain(
+        &sample.project,
+        "GIT_TERMINAL_PROMPT=0 git ls-remote origin",
+    );
+    assert!(!trap.status.success());
+    assert_eq!(project.run_branches(&remote).await, [] as [&str; 0]);
+    let why = reason(project.remote_start().await);
+    assert!(!why.contains("pass"), "{why}");
+    let seen = watch.join().unwrap();
+    assert_eq!(
+        seen,
+        [
+            (login.clone(), true),
+            (login.clone(), false),
+            (login, false)
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_push_that_fails_is_explained_without_the_address() {
     let sample = Sample::alone();
     let project = sample.open().await;
     assert_eq!(project.remote().await.unwrap(), None);
     let time = Duration::from_secs(1);
-    let commit = sample.git("rev-parse HEAD");
-    let push = async |address: &str| reason(project.push(address, "a", &commit, time).await);
+    let workspace = Workspace {
+        folder: sample.place("a"),
+        branch: "a".into(),
+        start: sample.git("rev-parse HEAD"),
+    };
+    let push = async |address: &str| {
+        let remote = Remote {
+            address: address.into(),
+            main_branch: "main".into(),
+            repository: None,
+        };
+        reason(
+            project
+                .push(&remote, &workspace, LINE, &workspace.start, time)
+                .await,
+        )
+    };
     let gone = push("../secret-name.git").await;
     assert!(gone.contains("does not have this project"), "{gone}");
     // It takes the connection and then says nothing.

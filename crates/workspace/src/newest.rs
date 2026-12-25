@@ -5,11 +5,15 @@
 //! the remote has and more, the local one is newer, and nothing is missing in
 //! it. When both have commits of their own, neither is newer. Then the remote
 //! counts, because everybody works with that one.
+//!
+//! The work of a run with a pull request is published. So it never starts from the
+//! local branch: that could hold commits which nobody else may see yet.
 
 use std::{ffi::OsString, time::Duration};
 
 use crate::{
     Error, Project, Result, Source,
+    address::{TARGET, Way, without_login},
     git::{self, Git, Input, line, run_for},
 };
 
@@ -29,7 +33,8 @@ impl Remote {
     }
 }
 
-/// The commit, and where it came from.
+/// The commit, and where it came from. With `remote_only` it is certainly on the
+/// remote.
 pub async fn newest(project: &Project, remote_only: bool) -> Result<(String, Source)> {
     newest_within(project, PATIENCE, remote_only).await
 }
@@ -45,25 +50,20 @@ async fn newest_within(
     let local = git.commit_of(&format!("refs/heads/{main}")).await?;
     let Some(remote) = remote_of(&git, main).await? else {
         if remote_only {
-            return Err(Error::NotPublished(
-                "The run has no remote branch to start from.".into(),
-            ));
+            return Err(no_remote_branch(main, "the project has no remote"));
         }
         return Ok((local.ok_or_else(missing)?, Source::LocalNoRemote));
     };
-    if remote_only {
-        crate::publish::remote(project).await?;
-    }
     let fetched = fetch(project, &git, &remote, patience).await?;
     let theirs = git.commit_of(&remote.tracking()).await?;
     if remote_only {
-        return match (fetched, theirs) {
-            (Ok(()), Some(commit)) => Ok((commit, Source::Remote)),
-            (Err(reason), Some(commit)) => Ok((commit, Source::CachedRemote(reason))),
-            _ => Err(Error::NotPublished(format!(
-                "Git has no saved version of the remote branch \"{}\". Run git fetch and then essorun continue for this run.",
-                remote.branch
-            ))),
+        return match (theirs, fetched) {
+            (Some(commit), Ok(())) => Ok((commit, Source::Remote)),
+            (Some(commit), Err(reason)) => Ok((commit, Source::LastKnownRemote(reason))),
+            (None, fetched) => {
+                let reason = fetched.err().unwrap_or_else(|| "it is empty".into());
+                Err(no_remote_branch(&remote.branch, &reason))
+            }
         };
     }
     if let Err(reason) = fetched {
@@ -78,6 +78,13 @@ async fn newest_within(
         }
     }
     Ok((theirs, Source::Remote))
+}
+
+fn no_remote_branch(branch: &str, reason: &str) -> Error {
+    Error::NotPublished(format!(
+        "A run with a pull request starts from the branch \"{branch}\" of the remote, and Git does \
+         not have it: {reason}. Try git fetch by hand"
+    ))
 }
 
 /// The remote that the main branch belongs to, else `origin`, else the only one.
@@ -117,6 +124,11 @@ async fn fetch(
     patience: Duration,
 ) -> Result<Result<(), String>> {
     let what = format!("+refs/heads/{}:{}", remote.branch, remote.tracking());
+    // Only a remote with a login in its address goes another way.
+    let address = git.ask(&["remote", "get-url", &remote.name]).await?;
+    let address = address.map(|address| line(&address)).unwrap_or_default();
+    let hidden = without_login(&address).1.map(|_| Way::to(&address));
+    let name = hidden.as_ref().map_or(remote.name.as_str(), |_| TARGET);
     let args = [
         "fetch",
         "--quiet",
@@ -128,13 +140,16 @@ async fn fetch(
         // Without this, Git also updates what the project names for a fetch.
         "--refmap=",
         "--",
-        &remote.name,
+        name,
         &what,
     ];
     let ssh = ssh_command(git).await?;
     let end = tokio::time::Instant::now() + patience;
     loop {
-        let mut command = git.command(&args)?;
+        let mut command = match &hidden {
+            Some(way) => way.command(git, &args)?,
+            None => git.command(&args)?,
+        };
         // The address of the remote can be a folder next to the project.
         command.current_dir(&project.folder);
         if let Some(ssh) = &ssh {

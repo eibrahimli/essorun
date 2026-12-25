@@ -1,0 +1,155 @@
+//! How Git gets to a remote with the login of the user, without showing it.
+//!
+//! Every user of a machine can see the arguments of all programs. Git itself gives
+//! the address of a remote to its helpers as an argument, also when it holds a
+//! password: `https://me:secret@example.org/x.git`. So we take the login out of the
+//! address and give it to Git in the environment, which only the user can see.
+
+use std::ffi::{OsStr, OsString};
+
+use tokio::process::Command;
+
+use crate::{Result, git::Git};
+
+/// A name for an address. It stands in the arguments in place of the address.
+pub const TARGET: &str = "essorun-target";
+
+const USER: &str = "ESSORUN_GIT_USER";
+const PASSWORD: &str = "ESSORUN_GIT_PASSWORD";
+/// Git asks this for the login, and asks no other program then. It reads the
+/// variables itself, so nothing secret is in its own arguments either.
+const HELPER: &str = r#"!f() { test "$1" = get && printf 'username=%s\npassword=%s\n' "$ESSORUN_GIT_USER" "$ESSORUN_GIT_PASSWORD"; }; f"#;
+
+/// What Git has to know to use one address under the name [`TARGET`].
+pub struct Way {
+    settings: Vec<(String, OsString)>,
+    environment: Vec<(&'static str, OsString)>,
+}
+
+impl Way {
+    /// `address` is used exactly as it is: the rules of the user, such as
+    /// `insteadOf`, were followed before.
+    pub fn to(address: &str) -> Self {
+        let (address, login) = without_login(address);
+        let mut settings: Vec<(String, OsString)> = vec![
+            (format!("remote.{TARGET}.url"), (&address).into()),
+            // Without this one, the rules for pushing would count.
+            (format!("remote.{TARGET}.pushurl"), (&address).into()),
+            // The longest rule counts, and none is longer than the whole address.
+            (format!("url.{address}.insteadOf"), (&address).into()),
+        ];
+        let mut environment = Vec::new();
+        match login {
+            Some((user, Some(password))) => {
+                settings.push(("credential.helper".into(), "".into()));
+                settings.push(("credential.helper".into(), HELPER.into()));
+                environment = vec![(USER, user.into()), (PASSWORD, password.into())];
+            }
+            Some((user, None)) => settings.push(("credential.username".into(), user.into())),
+            None => {}
+        }
+        Self {
+            settings,
+            environment,
+        }
+    }
+
+    pub fn command<A: AsRef<OsStr>>(&self, git: &Git, args: &[A]) -> Result<Command> {
+        let settings = self.settings.iter();
+        let settings: Vec<(&str, &OsStr)> = settings
+            .map(|(name, value)| (name.as_str(), value.as_os_str()))
+            .collect();
+        let mut command = git.command_with(args, &settings)?;
+        command.envs(self.environment.iter().cloned());
+        Ok(command)
+    }
+}
+
+type Login = (String, Option<String>);
+
+/// The address without the login that it holds. Only addresses for the web can
+/// have a password.
+pub fn without_login(address: &str) -> (String, Option<Login>) {
+    let as_it_is = || (address.to_owned(), None);
+    let Some((scheme, rest)) = address.split_once("://") else {
+        return as_it_is();
+    };
+    let is_web = ["http", "https"].contains(&scheme.to_ascii_lowercase().as_str());
+    let (place, _) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let Some((login, _)) = place.rsplit_once('@').filter(|_| is_web) else {
+        return as_it_is();
+    };
+    let without = format!("{scheme}://{}", &rest[login.len() + 1..]);
+    let login = match login.split_once(':') {
+        Some((user, password)) => (decoded(user), Some(decoded(password))),
+        None => (decoded(login), None),
+    };
+    (without, Some(login))
+}
+
+/// Turns `%40` into `@`. Letters that would break the answer to Git are left out.
+fn decoded(text: &str) -> String {
+    let (bytes, mut at) = (text.as_bytes(), 0);
+    let mut found = Vec::new();
+    while at < bytes.len() {
+        let two = text.get(at + 1..at + 3).filter(|two| {
+            bytes[at] == b'%' && two.bytes().all(|letter| letter.is_ascii_hexdigit())
+        });
+        match two.and_then(|two| u8::from_str_radix(two, 16).ok()) {
+            Some(byte) => {
+                found.push(byte);
+                at += 3;
+            }
+            None => {
+                found.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&found).replace(char::is_control, "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_login_is_taken_out_of_an_address() {
+        let login = |user: &str, password: Option<&str>| {
+            Some((user.to_owned(), password.map(str::to_owned)))
+        };
+        for (address, expected, found) in [
+            (
+                "https://me:s%40cret@example.org/x.git",
+                "https://example.org/x.git",
+                login("me", Some("s@cret")),
+            ),
+            (
+                "HTTP://me:a@b:c@example.org:8080/x@y",
+                "HTTP://example.org:8080/x@y",
+                login("me", Some("a@b:c")),
+            ),
+            (
+                "https://me@example.org/x",
+                "https://example.org/x",
+                login("me", None),
+            ),
+            (
+                "https://me:100%@example.org",
+                "https://example.org",
+                login("me", Some("100%")),
+            ),
+        ] {
+            assert_eq!(without_login(address), (expected.to_owned(), found));
+        }
+        for address in [
+            "https://example.org/a@b",
+            "git@github.com:ada/x.git",
+            "ssh://git@github.com/ada/x.git",
+            "../remote.git",
+            "/home/ada/a@b",
+        ] {
+            assert_eq!(without_login(address), (address.to_owned(), None));
+        }
+    }
+}

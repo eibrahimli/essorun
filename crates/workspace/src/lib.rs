@@ -5,6 +5,7 @@
 //! it is trusted, not even its `.git` file, and code from it runs only in a
 //! [`fence`].
 
+mod address;
 mod copy;
 pub mod fence;
 mod git;
@@ -58,7 +59,9 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Gives the commands of one session its temporary folder.
+/// All programs that this work starts outside of the fence get this folder for
+/// temporary files. It is the one of a session. On Linux, a new daemon finds the
+/// programs of a killed one by it.
 pub async fn with_temp<T>(temp: PathBuf, work: impl Future<Output = T>) -> T {
     git::TEMP.scope(Some(temp), work).await
 }
@@ -76,8 +79,8 @@ pub struct Project {
     pub hidden: Vec<PathBuf>,
 }
 
-/// Where the newest version of the main branch came from. All except the first
-/// are the branch on this machine.
+/// Where the newest version of the main branch came from. Those with `Local` are the
+/// branch on this machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     Remote,
@@ -88,8 +91,9 @@ pub enum Source {
     LocalAhead,
     /// The fetch failed. The text says why, in words for the user.
     LocalAfterProblem(String),
-    /// The fetch failed. The run uses the last known version from the remote.
-    CachedRemote(String),
+    /// The fetch failed too, but only the remote counts. This is its last version
+    /// that Git knows.
+    LastKnownRemote(String),
 }
 
 /// A workspace that is ready.
@@ -104,12 +108,14 @@ pub struct Workspace {
 /// Where the work of a job goes. Ask for it before an agent works, and keep it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Remote {
-    /// It can hold a password, so it is never shown.
+    /// Where Git goes, after all rules of the user. It can hold a password, so it is
+    /// never shown.
     pub address: String,
     /// The name of the main branch there.
     pub main_branch: String,
-    /// Where Git goes after applying the user's URL rules.
-    pub endpoint: String,
+    /// The project on its Git host, such as `github.com/owner/name`. `None` when no
+    /// pull request can be made there.
+    pub repository: Option<String>,
 }
 
 impl std::fmt::Debug for Remote {
@@ -150,7 +156,8 @@ impl Project {
         self.create_from(folder, branch, copy, false).await
     }
 
-    /// For a pull request, use only a version of the remote branch.
+    /// The same. With `remote_only`, the branch starts from a commit that the main
+    /// branch of the remote has, and never from one of this machine.
     pub async fn create_from(
         &self,
         folder: &Path,
@@ -170,7 +177,7 @@ impl Project {
         waiting.await.map_err(|_| stopped())?
     }
 
-    /// The start commit for a pull request job.
+    /// The commit from which [`Self::create_from`] starts with `remote_only`.
     pub async fn remote_start(&self) -> Result<(String, Source)> {
         newest::newest(self, true).await
     }
@@ -216,39 +223,33 @@ impl Project {
         publish::has_branch(self, branch).await
     }
 
-    /// The remote of the main branch. `None` when there is none.
+    /// The remote of the main branch. `None` when there is none. An error when the
+    /// user pushes to another project than the one of the main branch.
     pub async fn remote(&self) -> Result<Option<Remote>> {
         publish::remote(self).await
     }
 
-    pub async fn remote_branches(&self, remote: &Remote, longest: Duration) -> Vec<String> {
-        publish::remote_branches(self, remote, longest).await
+    /// The branches of runs on the remote. Empty when it does not answer.
+    pub async fn run_branches(&self, remote: &Remote) -> Vec<String> {
+        publish::run_branches(self, remote).await
     }
 
-    /// Pushes only after checking that every new commit belongs to this run.
-    pub async fn push_run(
+    /// Sends the commit of a run to a branch of the remote, with the login of the
+    /// user. `line` is the one of [`Self::find_commit`].
+    ///
+    /// It runs outside of the fence, so nothing in it comes from a workspace: the
+    /// address was saved before, hooks are off, and nothing is ever overwritten.
+    /// Nothing is sent when the branch has other commits that the main branch of
+    /// the remote does not have. When the commit is there already, nothing happens.
+    pub async fn push(
         &self,
         remote: &Remote,
         workspace: &Workspace,
-        commit: &str,
-        run_line: &str,
-        longest: Duration,
-    ) -> Result<()> {
-        publish::push_run(self, remote, workspace, commit, run_line, longest).await
-    }
-
-    /// Sends this commit to a branch of the remote, with the login of the user.
-    /// It runs outside of the fence, so nothing in it comes from a workspace: the
-    /// address was saved before, hooks are off, and nothing is ever overwritten.
-    /// When the commit is there already, nothing happens.
-    pub async fn push(
-        &self,
-        address: &str,
-        branch: &str,
+        line: &str,
         commit: &str,
         longest: Duration,
     ) -> Result<()> {
-        publish::push(self, address, branch, commit, longest).await
+        publish::push(self, remote, workspace, line, commit, longest).await
     }
 
     /// Removes the workspace and its branch for good. Everything that ran in it

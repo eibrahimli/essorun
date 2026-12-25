@@ -28,9 +28,12 @@ use tokio::{
 use crate::{Error, Result, program};
 
 tokio::task_local! {
-    pub(crate) static TEMP: Option<PathBuf>;
+    /// The folder for temporary files that the programs get. By this folder, a new
+    /// daemon finds the programs that a killed one has left behind.
+    pub static TEMP: Option<PathBuf>;
 }
 
+/// Like `tokio::spawn`, and keeps [`TEMP`].
 pub fn spawn<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
@@ -105,11 +108,6 @@ pub fn path() -> Result<PathBuf> {
     if cfg!(target_os = "macos") && git == Path::new("/usr/bin/git") {
         let real = REAL.get_or_init(|| {
             let mut guide = std::process::Command::new("/usr/bin/xcrun");
-            let _ = TEMP.try_with(|temp| {
-                if let Some(temp) = temp {
-                    guide.env("TMPDIR", temp);
-                }
-            });
             let answer = guide.args(["--find", "git"]).output().ok()?;
             let real = PathBuf::from(line(&answer.stdout));
             (real.is_absolute() && real.is_file()).then_some(real)
@@ -263,7 +261,7 @@ pub async fn run(command: Command, input: Input) -> Result<Answer> {
 /// `None` when the time was over. Then the command and everything in its group
 /// was stopped.
 pub async fn run_for(longest: Duration, command: Command, input: Input) -> Result<Option<Answer>> {
-    start(longest, command, input, false, true).await
+    start(longest, command, input, false).await
 }
 
 /// The same for a command that goes to another machine with the login of the
@@ -273,13 +271,7 @@ pub async fn run_alone(
     command: Command,
     input: Input,
 ) -> Result<Option<Answer>> {
-    start(longest, command, input, true, true).await
-}
-
-/// Checks a command's exit status without reading anything it writes.
-pub async fn status_alone(longest: Duration, command: Command) -> Result<Option<ExitStatus>> {
-    let answer = start(longest, command, Input::Nothing, true, false).await?;
-    Ok(answer.map(|answer| answer.status))
+    start(longest, command, input, true).await
 }
 
 async fn start(
@@ -287,24 +279,16 @@ async fn start(
     mut command: Command,
     input: Input,
     end_all: bool,
-    capture: bool,
 ) -> Result<Option<Answer>> {
     let (stdin, text) = match input {
         Input::Nothing => (Stdio::null(), None),
         Input::File(file) => (file.into(), None),
         Input::Text(text) => (Stdio::piped(), Some(text)),
     };
-    let output = || {
-        if capture {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        }
-    };
     let mut child = command
         .stdin(stdin)
-        .stdout(output())
-        .stderr(output())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true)
         .spawn()?;
