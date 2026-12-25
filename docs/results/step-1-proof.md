@@ -128,18 +128,26 @@ The normal settings of both agents are not enough. These ways out were found whi
 | Claude Code | The agent could change branches of the original project | The Git folder of the project is read-only. Essorun makes the commits |
 | Claude Code | It opens the folder `~/.npm/_logs`, which belongs to all projects | The folder is read-only |
 | Both | All sessions share `/tmp` | Each session has its own folder for temporary files |
+| Both | Codex writes the text of its conversations into several files, also into databases. Only one of its folders was hidden, and only from Codex, so an agent could read other conversations | The whole folder that Codex has in Essorun is hidden, also from Claude Code |
+| Both | The `chat` command of the proof reads `AGENTS.md` or `CLAUDE.md` outside of every sandbox. An agent could replace that file with a link to a login, and the next start would send the login to the model | A link that leads out of the workspace is not followed |
+
+The last two were found when the maintainer reviewed the pull request, after the check on the Mac.
 
 ### What this costs
 
 - An agent does not find the user's own settings, skills, hooks and servers any more. Codex conversations of Essorun are kept apart from the user's own ones.
+- Commands of Codex cannot read the skills that come with Codex, because they are in its hidden folder.
 - The agents do not read `AGENTS.md` and `CLAUDE.md` by themselves. Essorun sends the text of that file. Files with rules in subfolders are not sent.
 - An agent cannot commit. Essorun does that.
 - "Always allow" is never offered, because some agents then write a lasting rule into the user's own settings.
 
 ### What an agent can still do
 
-- **Read** most files of the user outside the workspace. Only the folder of Essorun, the logins of Codex and Claude Code, and other Codex conversations are hidden. An agent could therefore read another private file and send it to its model. **Suggestion:** also hide folders such as `.ssh`. This is an [open question](../open-questions.md#safety).
-- Use memory and processor time without a limit of its own.
+- **Read** most files of the user outside the workspace. Only the folder of Essorun, the logins of Codex and Claude Code, and the Codex conversations of Essorun are hidden. An agent could therefore read another private file and send it to its model.
+- **Read other conversations** that are not in the folder of Essorun: the user's own ones with Codex, and all with Claude Code, because Claude Code keeps every conversation in the folder of the user.
+- **Use** memory and processor time without a limit of its own.
+
+**Suggestion:** also hide these conversations, and folders such as `.ssh`. This is an [open question](../open-questions.md#safety).
 
 ## Continuing a conversation
 
@@ -154,6 +162,7 @@ Each agent was told a random word. Then all of its programs were killed at once.
 - Codex ends its whole answer when a permission request is refused. Claude Code goes on.
 - Both connectors send a message that contains the email address of the account. Essorun ignores it and never saves it.
 - Programs that an agent starts can leave the process group of the connector. On Linux, Essorun puts each agent into a control group (cgroup) and stops everything in it at once. This needs systemd. Everywhere else, Essorun looks for the programs itself, and a program that hides on purpose can be missed.
+- The connector of Claude Code tells how a command ended (its exit code) only to a program that asks for it with `terminal_output_delta`. Essorun asks for it.
 - Claude Code leaves empty, read-only files such as `.bashrc` in the workspace when it is killed. They must not get into a commit.
 - On Ubuntu 24.04, AppArmor blocks bubblewrap until it gets a profile. The profile that Ubuntu ships works for Codex, but not for Claude Code, which makes a sandbox inside the sandbox. The profile from the [Claude Code page](https://code.claude.com/docs/en/sandbox-troubleshooting) works for both. Essorun checks this before it starts an agent, because Claude Code itself does not notice it.
 
