@@ -11,13 +11,18 @@ mod git;
 mod large;
 mod newest;
 mod place;
+mod publish;
+mod pull_request;
 mod stage;
+
+pub use pull_request::{PullRequest, harmless, quoted};
 
 use std::{
     fs::{self, Permissions},
     io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// What can go wrong. The texts are shown to the user.
@@ -43,6 +48,9 @@ pub enum Error {
     TooLarge(PathBuf),
     #[error("Git could not {what}: {reason}")]
     Git { what: &'static str, reason: String },
+    /// The branch or the pull request did not get to the Git host.
+    #[error("{0}")]
+    NotPublished(String),
     #[error("the sandbox for commands does not work on this machine: {0}")]
     NoFence(String),
     #[error(transparent)]
@@ -85,6 +93,21 @@ pub struct Workspace {
     pub branch: String,
     /// The commit from which the branch starts.
     pub start: String,
+}
+
+/// Where the work of a job goes. Ask for it before an agent works, and keep it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Remote {
+    /// It can hold a password, so it is never shown.
+    pub address: String,
+    /// The name of the main branch there.
+    pub main_branch: String,
+}
+
+impl std::fmt::Debug for Remote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Remote(\"{}\")", self.main_branch)
+    }
 }
 
 /// Work that would be lost if the workspace were removed.
@@ -146,6 +169,41 @@ impl Project {
         let (project, workspace) = (self.clone(), workspace.clone());
         let message = message.to_owned();
         to_the_end(async move { place::commit(&project, &workspace, &message).await }).await
+    }
+
+    /// The commit on the branch of the workspace whose message has exactly this
+    /// line. It tells whether a commit was already made.
+    pub async fn find_commit(&self, workspace: &Workspace, line: &str) -> Result<Option<String>> {
+        publish::find_commit(self, workspace, line).await
+    }
+
+    /// The last commit of the branch, when somebody made one since it started.
+    pub async fn new_commit(&self, workspace: &Workspace) -> Result<Option<String>> {
+        publish::new_commit(self, workspace).await
+    }
+
+    /// Is there a branch with this name on this machine?
+    pub async fn has_branch(&self, branch: &str) -> Result<bool> {
+        publish::has_branch(self, branch).await
+    }
+
+    /// The remote of the main branch. `None` when there is none.
+    pub async fn remote(&self) -> Result<Option<Remote>> {
+        publish::remote(self).await
+    }
+
+    /// Sends this commit to a branch of the remote, with the login of the user.
+    /// It runs outside of the fence, so nothing in it comes from a workspace: the
+    /// address was saved before, hooks are off, and nothing is ever overwritten.
+    /// When the commit is there already, nothing happens.
+    pub async fn push(
+        &self,
+        address: &str,
+        branch: &str,
+        commit: &str,
+        longest: Duration,
+    ) -> Result<()> {
+        publish::push(self, address, branch, commit, longest).await
     }
 
     /// Removes the workspace and its branch for good. Everything that ran in it

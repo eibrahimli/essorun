@@ -1365,3 +1365,99 @@ async fn how_long_a_session_waits() {
     lap("remove");
     common::say(&format!("TIMES: {}", times.join(", ")));
 }
+
+/// The hooks and settings that could start something or send more than wanted.
+const TRAPS: &str = "mkdir -p .git/hooks && for hook in pre-push pre-commit post-commit \
+     prepare-commit-msg commit-msg reference-transaction; do
+       printf '#!/bin/sh\\necho %s >> \"%s/hooks-ran\"\\n' $hook \"$PWD/..\" > .git/hooks/$hook
+       chmod +x .git/hooks/$hook; done
+     git config push.followTags true && git config push.recurseSubmodules on-demand &&
+     git config push.default matching && git tag -a -m secret secret";
+
+const LINE: &str = "Essorun-Run: 1";
+
+#[tokio::test]
+async fn the_commit_of_a_run_is_found_again() {
+    needs_fence!();
+    let sample = Sample::alone();
+    let (project, workspace) = sample.workspace(&[]).await;
+    let find = async |line| project.find_commit(&workspace, line).await.unwrap();
+    assert_eq!(find(LINE).await, None);
+    assert_eq!(project.new_commit(&workspace).await.unwrap(), None);
+
+    fs::write(workspace.folder.join("new"), "x").unwrap();
+    let message = format!("nightly\n\nSay {LINE} loudly\n\n{LINE}");
+    let made = project.commit(&workspace, &message).await.unwrap();
+    assert_eq!(find(LINE).await, made);
+    assert_eq!(project.new_commit(&workspace).await.unwrap(), made);
+    // Only the whole line counts.
+    assert_eq!(find("Essorun-Run: ").await, None);
+    assert_eq!(find("Essorun-Run: 12").await, None);
+    assert!(project.has_branch("essorun/job/a").await.unwrap());
+    assert!(!project.has_branch("essorun/job").await.unwrap());
+}
+
+#[tokio::test]
+async fn only_the_commit_goes_to_the_remote_and_nothing_starts() {
+    needs_fence!();
+    let sample = Sample::with_remote();
+    let (project, workspace) = sample.workspace(&[]).await;
+    let remote = project.remote().await.unwrap().unwrap();
+    assert_eq!(remote.main_branch, "main");
+    assert_eq!(remote.address, "../remote.git");
+    fs::write(workspace.folder.join("new"), "x").unwrap();
+    // The traps work when somebody pushes in the usual way.
+    sh(&sample.project, TRAPS);
+    sample.git("push -q origin main:refs/heads/by-hand");
+    let ran = sample.folder.join("hooks-ran");
+    assert!(fs::read_to_string(&ran).unwrap().contains("pre-push"));
+    let there = |sample: &Sample| sample.git("ls-remote origin");
+    assert!(there(&sample).contains("refs/tags/secret"));
+    fs::remove_file(&ran).unwrap();
+    sample.git("push -q origin :refs/tags/secret");
+    let _ = fs::remove_file(&ran);
+
+    let commit = project.commit(&workspace, "one").await.unwrap().unwrap();
+    let before = there(&sample);
+    let push = async |commit: &str| {
+        let time = Duration::from_secs(30);
+        let branch = &workspace.branch;
+        project.push(&remote.address, branch, commit, time).await
+    };
+    push(&commit).await.unwrap();
+    // It is there already, so this changes nothing.
+    push(&commit).await.unwrap();
+    let line = format!("{commit}\trefs/heads/{}", workspace.branch);
+    let new: Vec<String> = there(&sample)
+        .lines()
+        .filter(|line| !before.contains(line))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(new, [line]);
+    assert!(!ran.exists(), "{:?}", fs::read_to_string(&ran));
+
+    // Somebody else worked on the branch. Nothing is overwritten.
+    fs::write(workspace.folder.join("more"), "x").unwrap();
+    let next = project.commit(&workspace, "two").await.unwrap().unwrap();
+    let said = reason(push(&next).await);
+    assert!(said.contains("never overwrites"), "{said}");
+    assert!(there(&sample).contains(&commit));
+}
+
+#[tokio::test]
+async fn a_push_that_fails_is_explained_without_the_address() {
+    let sample = Sample::alone();
+    let project = sample.open().await;
+    assert_eq!(project.remote().await.unwrap(), None);
+    let time = Duration::from_secs(1);
+    let commit = sample.git("rev-parse HEAD");
+    let push = async |address: &str| reason(project.push(address, "a", &commit, time).await);
+    let gone = push("../secret-name.git").await;
+    assert!(gone.contains("does not have this project"), "{gone}");
+    // It takes the connection and then says nothing.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("git://{}/secret-name", silent.local_addr().unwrap());
+    let late = push(&address).await;
+    assert!(late.contains("within 1 seconds"), "{late}");
+    assert!(!gone.contains("secret-name") && !late.contains("secret-name"));
+}

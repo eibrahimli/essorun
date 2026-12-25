@@ -212,7 +212,7 @@ pub fn plain_command() -> Result<Command> {
     Ok(clean_command(&path()?))
 }
 
-fn clean_command(program: &Path) -> Command {
+pub fn clean_command(program: &Path) -> Command {
     let mut command = Command::new(program);
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"GIT_") {
@@ -233,10 +233,25 @@ pub async fn run(command: Command, input: Input) -> Result<Answer> {
 
 /// `None` when the time was over. Then the command and everything in its group
 /// was stopped.
-pub async fn run_for(
+pub async fn run_for(longest: Duration, command: Command, input: Input) -> Result<Option<Answer>> {
+    start(longest, command, input, false).await
+}
+
+/// The same for a command that goes to another machine with the login of the
+/// user. Nothing that it started may stay behind.
+pub async fn run_alone(
+    longest: Duration,
+    command: Command,
+    input: Input,
+) -> Result<Option<Answer>> {
+    start(longest, command, input, true).await
+}
+
+async fn start(
     longest: Duration,
     mut command: Command,
     input: Input,
+    end_all: bool,
 ) -> Result<Option<Answer>> {
     let (stdin, text) = match input {
         Input::Nothing => (Stdio::null(), None),
@@ -262,6 +277,11 @@ pub async fn run_for(
         let _ = timeout(Duration::from_secs(3), child.wait()).await;
         return Ok(None);
     };
+    if end_all {
+        // The system gives a number to somebody else only after it went through
+        // all others, so this can only reach what is left of the group.
+        group.signal(Signal::SIGKILL);
+    }
     // The number belongs to nobody any more.
     group.0 = None;
     Ok(Some(Answer {

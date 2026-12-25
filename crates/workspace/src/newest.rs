@@ -17,9 +17,9 @@ use crate::{
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Where the main branch is on the remote.
-struct Remote {
-    name: String,
-    branch: String,
+pub struct Remote {
+    pub name: String,
+    pub branch: String,
 }
 
 impl Remote {
@@ -59,7 +59,7 @@ async fn newest_within(project: &Project, patience: Duration) -> Result<(String,
 }
 
 /// The remote that the main branch belongs to, else `origin`, else the only one.
-async fn remote_of(git: &Git, main: &str) -> Result<Option<Remote>> {
+pub async fn remote_of(git: &Git, main: &str) -> Result<Option<Remote>> {
     let all = git.run("list the remotes", &["remote"]).await?;
     let all = String::from_utf8_lossy(&all).into_owned();
     let all: Vec<&str> = all.lines().collect();
@@ -138,7 +138,7 @@ async fn fetch(
 
 /// The SSH command of the user, which then never asks. `None` when the user has
 /// another program for it, because we do not know the options of that one.
-async fn ssh_command(git: &Git) -> Result<Option<OsString>> {
+pub async fn ssh_command(git: &Git) -> Result<Option<OsString>> {
     let own = match std::env::var_os("GIT_SSH_COMMAND") {
         Some(own) => Some(own),
         None => {
@@ -159,17 +159,26 @@ async fn ssh_command(git: &Git) -> Result<Option<OsString>> {
 /// Never shows the text of Git, because it can hold an address with a password.
 fn reason(errors: &[u8], branch: &str) -> String {
     let text = String::from_utf8_lossy(errors).to_lowercase();
+    if text.contains("couldn't find remote ref") {
+        return format!("the remote has no branch with the name \"{branch}\"");
+    }
+    not_reached(&text).unwrap_or_else(|| {
+        "Git could not fetch from the remote. Try \"git fetch\" by hand to see why".into()
+    })
+}
+
+/// Why Git could not talk to the remote. `None` when it is something else.
+/// `text` has only small letters.
+pub fn not_reached(text: &str) -> Option<String> {
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
-    if has(&["couldn't find remote ref"]) {
-        format!("the remote has no branch with the name \"{branch}\"")
-    } else if has(&[
+    let reason = if has(&[
         "could not resolve host",
         "name or service not known",
         "unable to look up",
     ]) {
-        "the address of the remote was not found. Is this machine online?".into()
+        "the address of the remote was not found. Is this machine online?"
     } else if has(&["host key verification failed"]) {
-        "SSH does not know the remote yet. Connect to it once by hand".into()
+        "SSH does not know the remote yet. Connect to it once by hand"
     } else if has(&[
         "authentication failed",
         "terminal prompts disabled",
@@ -179,13 +188,13 @@ fn reason(errors: &[u8], branch: &str) -> String {
         "error: 401",
         "error: 403",
     ]) {
-        "the remote did not accept the login of this machine".into()
+        "the remote did not accept the login of this machine"
     } else if has(&[
         "not found",
         "does not appear to be a git repository",
         "does not exist",
     ]) {
-        "the remote does not have this project, or this machine may not see it".into()
+        "the remote does not have this project, or this machine may not see it"
     } else if has(&[
         "timed out",
         "connection refused",
@@ -196,10 +205,11 @@ fn reason(errors: &[u8], branch: &str) -> String {
         "unreachable",
         "hung up",
     ]) {
-        "the remote could not be reached".into()
+        "the remote could not be reached"
     } else {
-        "Git could not fetch from the remote. Try \"git fetch\" by hand to see why".into()
-    }
+        return None;
+    };
+    Some(reason.into())
 }
 
 #[cfg(test)]
