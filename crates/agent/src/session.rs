@@ -1,0 +1,432 @@
+//! What an agent may do in a conversation, written the way each agent
+//! understands it.
+
+use std::{
+    ffi::OsString,
+    fs,
+    io::ErrorKind,
+    os::unix::fs::{DirBuilderExt, symlink},
+    path::{Path, PathBuf},
+};
+
+use agent_client_protocol::v1::schema::Meta;
+use serde_json::{Value, json};
+
+use crate::{AgentKind, Error, Result, Setting};
+
+/// The folders of one session, and what the agent may do with them.
+#[derive(Debug, Clone)]
+pub struct SessionLimits {
+    /// The agent may change files here and nowhere else.
+    pub workspace: PathBuf,
+    /// A folder for temporary files that belongs to this session only. The
+    /// shared `/tmp` stays closed, because other sessions use it too.
+    pub temp: PathBuf,
+    /// Folders that the agent may read but never change, although its own rules
+    /// would allow it. This is the Git folder of the project: with it, an agent
+    /// could change the user's own branches. Essorun makes the commits.
+    pub read_only: Vec<PathBuf>,
+    /// Folders that the agent may not read, such as the keys of the daemon.
+    pub hidden: Vec<PathBuf>,
+}
+
+impl SessionLimits {
+    /// Makes sure that every limit means what it says. A limit that an agent
+    /// understands in another way would be worse than none.
+    pub(crate) fn checked(&self, home: &Home) -> Result<Self> {
+        let all = |paths: &[PathBuf]| {
+            paths
+                .iter()
+                .map(|path| real(path))
+                .collect::<Result<Vec<_>>>()
+        };
+        let mut limits = Self {
+            workspace: real(&self.workspace)?,
+            temp: real(&self.temp)?,
+            read_only: all(&self.read_only)?,
+            hidden: all(&self.hidden)?,
+        };
+        if limits.hidden.is_empty() {
+            return Err(Error::Limits("there is no hidden folder".into()));
+        }
+        // Codex would let the agent write to these.
+        for closed in limits.read_only.iter().chain(&limits.hidden) {
+            for open in [&limits.workspace, &limits.temp] {
+                if closed.starts_with(open) || open.starts_with(closed) {
+                    return Err(wrong(closed, "this folder and the workspace are not apart"));
+                }
+            }
+        }
+        for path in &home.private {
+            limits.hidden.push(real(path)?);
+        }
+        Ok(limits)
+    }
+}
+
+/// The real path, without links, if every agent understands it.
+fn real(path: &Path) -> Result<PathBuf> {
+    let found = path.canonicalize();
+    let found = found.map_err(|_| wrong(path, "this folder does not exist"))?;
+    let text = found.to_str().ok_or_else(|| {
+        wrong(
+            path,
+            "the name of this folder has letters that are not valid",
+        )
+    })?;
+    // The agents read these as a pattern or as the end of the name.
+    if text.contains(['*', '?', '[', ']', '{', '}', '\\', '"', '\n', '\r']) {
+        return Err(wrong(path, "the name of this folder has a special sign"));
+    }
+    Ok(found)
+}
+
+fn wrong(path: &Path, reason: &str) -> Error {
+    Error::Limits(format!("{reason}: {}", path.display()))
+}
+
+/// A conversation that is ready for a message.
+#[derive(Debug, Clone)]
+pub struct OpenedSession {
+    /// The agent's own name for the conversation. It is needed to continue it.
+    pub id: String,
+    pub settings: Vec<Setting>,
+}
+
+/// Codex gets the rules in a variable, and Linux limits the size of those.
+const MOST_RULES: usize = 48 * 1024;
+
+/// The mode in which an agent works freely inside its workspace.
+pub(crate) fn mode(kind: AgentKind) -> &'static str {
+    match kind {
+        AgentKind::Codex => "workspace-write",
+        AgentKind::ClaudeCode => "acceptEdits",
+    }
+}
+
+/// Modes that an agent may choose by itself, for example to make a plan first.
+/// They allow less than [`mode`] and never more.
+pub(crate) fn narrower_modes(kind: AgentKind) -> &'static [&'static str] {
+    match kind {
+        AgentKind::Codex => &["read-only"],
+        AgentKind::ClaudeCode => &["default", "plan"],
+    }
+}
+
+/// Where an agent keeps what it needs for all of its sessions.
+pub(crate) struct Home {
+    env: Vec<(OsString, OsString)>,
+    /// Files and folders that commands of the agent may not read: its login and
+    /// the conversations of other sessions.
+    private: Vec<PathBuf>,
+}
+
+impl Home {
+    /// `env` is the environment that the agent gets.
+    pub fn prepare(kind: AgentKind, state: &Path, env: &[(OsString, OsString)]) -> Result<Self> {
+        let find = |name: &str| {
+            let mut all = env.iter().rev();
+            Some(PathBuf::from(&all.find(|(one, _)| one == name)?.1))
+        };
+        let user = find("HOME").ok_or_else(|| Error::Limits("there is no home folder".into()))?;
+        let theirs = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+        let codex_login = theirs.unwrap_or(user.join(".codex")).join("auth.json");
+        // An agent needs no login in its commands, neither its own nor another one.
+        // On a Mac, Claude Code keeps its login in the Keychain. Its sandbox lets
+        // commands ask for passwords there, so the files of it are hidden.
+        let logins = [
+            user.join(".claude/.credentials.json"),
+            user.join("Library/Keychains"),
+            codex_login.clone(),
+        ];
+        let logins = logins.iter().filter_map(|login| login.canonicalize().ok());
+        let mut private: Vec<PathBuf> = logins.collect();
+        // Codex writes the text of conversations into several files in its
+        // folder. Some are databases that come later, with a number in the name.
+        // So the whole folder is hidden, and from the other agents too. Codex
+        // itself runs outside of its sandbox and still reads it.
+        let ours = state.join("codex");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&ours)
+            .map_err(Error::Start)?;
+        let ours = real(&ours)?;
+        private.push(ours.clone());
+        let mut env = Vec::new();
+        if kind == AgentKind::Codex {
+            link_login(&codex_login, &ours.join("auth.json"))?;
+            env.push(("CODEX_HOME".into(), ours.into()));
+        }
+        Ok(Self { env, private })
+    }
+}
+
+/// Codex writes a new login through the link into the user's own file, and
+/// locks that file. Essorun never reads or copies it.
+fn link_login(login: &Path, link: &Path) -> Result<()> {
+    match fs::read_link(link) {
+        Ok(target) if target == login => return Ok(()),
+        // The user moved the settings folder of Codex.
+        Ok(_) => fs::remove_file(link).map_err(Error::Start)?,
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(Error::Limits(format!(
+                "there is a file where a link to the login of Codex should be: {}",
+                link.display()
+            )));
+        }
+    }
+    match symlink(login, link) {
+        // Another session was faster.
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        result => result.map_err(Error::Start),
+    }
+}
+
+/// Settings that an agent reads when it starts. They come on top of the clean
+/// environment.
+pub(crate) fn environment(
+    kind: AgentKind,
+    limits: &SessionLimits,
+    rules: Option<&str>,
+    home: &Home,
+) -> Vec<(OsString, OsString)> {
+    let mut environment = home.env.clone();
+    match kind {
+        AgentKind::Codex => {
+            let config = codex(limits, rules).to_string();
+            environment.push(("INITIAL_AGENT_MODE".into(), mode(kind).into()));
+            environment.push(("CODEX_CONFIG".into(), config.into()));
+        }
+        AgentKind::ClaudeCode => {
+            environment.push(("CLAUDE_CODE_TMPDIR".into(), limits.temp.clone().into()));
+            // Its own notes would be written outside the workspace.
+            environment.push(("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into()));
+        }
+    }
+    environment
+}
+
+/// Parts of Codex that start programs or act outside the sandbox.
+const CODEX_WITHOUT: [&str; 13] = [
+    "apps",
+    "browser_use",
+    "browser_use_external",
+    "browser_use_full_cdp_access",
+    "computer_use",
+    "hooks",
+    "in_app_browser",
+    "in_app_local_automation",
+    "plugins",
+    "remote_plugin",
+    "skill_mcp_dependency_install",
+    "tool_suggest",
+    "workspace_dependencies",
+];
+
+/// Codex itself allows more than we want, so every value that decides about the
+/// sandbox is set here:
+///
+/// - The settings of the user could open the sandbox and start programs outside
+///   of it: servers, hooks, rules that allow a command, and `notify`. Codex gets
+///   a settings folder of its own instead ([`Home`]).
+/// - `sandbox_workspace_write` is what the connector sends with every message.
+/// - The profile is only there to hide folders. The connector replaces the rest
+///   of it with the values above.
+/// - Its connector trusts every project. A `.codex` folder in the project could
+///   then start programs outside the sandbox. "untrusted" turns that off.
+/// - Everybody can use `/tmp`. The session gets a folder of its own instead.
+/// - Plugins and apps come with the account and not only with the settings.
+///
+/// Codex does not read `AGENTS.md` in an "untrusted" project, so Essorun sends
+/// the text of it.
+fn codex(limits: &SessionLimits, rules: Option<&str>) -> Value {
+    let table = |entries: Vec<(String, Value)>| Value::Object(entries.into_iter().collect());
+    let mut files = vec![(text(&limits.temp), json!("write"))];
+    files.extend(
+        limits
+            .read_only
+            .iter()
+            .map(|one| (text(one), json!("read"))),
+    );
+    files.extend(limits.hidden.iter().map(|one| (text(one), json!("deny"))));
+    let untrusted = json!({ "trust_level": "untrusted" });
+    let off = |name: &&str| ((*name).to_owned(), json!(false));
+    let mut config = json!({
+        "default_permissions": "essorun",
+        "permissions": {
+            "essorun": { "extends": ":workspace", "filesystem": table(files) },
+        },
+        "approval_policy": "on-request",
+        "approvals_reviewer": "user",
+        "sandbox_workspace_write": {
+            "writable_roots": [text(&limits.temp)],
+            "network_access": false,
+            "exclude_slash_tmp": true,
+            "exclude_tmpdir_env_var": true,
+        },
+        "projects": table(vec![(text(&limits.workspace), untrusted)]),
+        "features": table(CODEX_WITHOUT.iter().map(off).collect()),
+    });
+    if let Some(rules) = rules {
+        config["developer_instructions"] = json!(introduce(AgentKind::Codex, rules));
+    }
+    config
+}
+
+fn introduce(kind: AgentKind, rules: &str) -> String {
+    let file = kind.rules_file();
+    let mut end = rules.len().min(MOST_RULES);
+    while !rules.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "The rules of this project, from its {file}:\n\n{}",
+        &rules[..end]
+    )
+}
+
+/// Extra settings that go with opening and with continuing a conversation.
+pub(crate) fn meta(kind: AgentKind, limits: &SessionLimits, rules: Option<&str>) -> Option<Meta> {
+    let mut meta = match kind {
+        AgentKind::Codex => return None,
+        AgentKind::ClaudeCode => claude_code(limits),
+    };
+    if let Some(rules) = rules {
+        meta["systemPrompt"] = json!({ "append": introduce(kind, rules) });
+    }
+    meta.as_object().cloned()
+}
+
+/// Claude Code reads settings from the user and from the project. Both could
+/// open the sandbox or start programs outside of it. The agent can even write
+/// the file in the project itself, and it would count at the next start. So no
+/// settings file is read at all.
+///
+/// The price is that Claude Code does not find `CLAUDE.md` by itself any more.
+/// That is why Essorun sends the text of it.
+fn claude_code(limits: &SessionLimits) -> Value {
+    let hidden = limits.hidden.iter().map(|folder| text(folder));
+    let no_reading = limits
+        .hidden
+        .iter()
+        // Two slashes mean "from the root of the disk".
+        .flat_map(|path| {
+            [
+                format!("Read(/{})", text(path)),
+                format!("Read(/{}/**)", text(path)),
+            ]
+        });
+    let read_only = limits.read_only.iter().map(|folder| text(folder));
+    // Claude Code itself opens this folder, which belongs to all projects.
+    let read_only = read_only.chain(["~/.npm/_logs".into()]);
+    json!({
+        "claudeCode": { "options": {
+            "settingSources": [],
+            "strictMcpConfig": true,
+            "allowDangerouslySkipPermissions": false,
+            "settings": {
+                "disableAllHooks": true,
+                "sandbox": {
+                    "enabled": true,
+                    "autoAllowBashIfSandboxed": true,
+                    "allowUnsandboxedCommands": false,
+                    "failIfUnavailable": true,
+                    "filesystem": {
+                        "allowWrite": [text(&limits.temp)],
+                        "denyWrite": read_only.collect::<Vec<_>>(),
+                        "denyRead": hidden.collect::<Vec<_>>(),
+                    },
+                },
+                "permissions": {
+                    "blockWritesOutsideWorkingDirectories": true,
+                    "deny": no_reading.collect::<Vec<_>>(),
+                },
+            },
+        } },
+    })
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_that_would_mean_something_else_are_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let make = |name: &str| {
+            let folder = base.path().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            folder
+        };
+        let good = SessionLimits {
+            workspace: make("workspace"),
+            temp: make("temp"),
+            read_only: vec![make("project/.git")],
+            hidden: vec![make("keys")],
+        };
+        let home = Home {
+            env: Vec::new(),
+            private: vec![make("login")],
+        };
+        let checked = |limits: &SessionLimits| limits.checked(&home);
+        assert_eq!(checked(&good).unwrap().hidden.len(), 2);
+
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(base.path().join("keys"), &link).unwrap();
+        let through_link = SessionLimits {
+            hidden: vec![link],
+            ..good.clone()
+        };
+        assert_eq!(
+            checked(&through_link).unwrap().hidden,
+            checked(&good).unwrap().hidden
+        );
+
+        let bad = |change: &dyn Fn(&mut SessionLimits)| {
+            let mut limits = good.clone();
+            change(&mut limits);
+            assert!(
+                matches!(checked(&limits), Err(Error::Limits(_))),
+                "{limits:?}"
+            );
+        };
+        bad(&|limits| limits.hidden.clear());
+        bad(&|limits| limits.hidden = vec![base.path().join("nothing")]);
+        bad(&|limits| limits.hidden = vec![make("keys[1]")]);
+        bad(&|limits| limits.hidden = vec![make("workspace/keys")]);
+        bad(&|limits| limits.hidden = vec![base.path().into()]);
+        bad(&|limits| limits.read_only = vec![make("workspace/fixed")]);
+        bad(&|limits| limits.read_only = vec![make("temp/fixed")]);
+    }
+
+    #[test]
+    fn codex_gets_its_own_settings_and_only_a_link_to_the_login() {
+        let base = tempfile::tempdir().unwrap();
+        let user = base.path().join("user");
+        let state = base.path().join("state");
+        fs::create_dir_all(user.join(".codex")).unwrap();
+        let login = user.join(".codex/auth.json");
+        let env = [("HOME".into(), user.clone().into_os_string())];
+        let prepare = || Home::prepare(AgentKind::Codex, &state, &env);
+
+        // Without a login there is nothing to hide, and no error yet.
+        assert_eq!(prepare().unwrap().private.len(), 1);
+        fs::write(&login, "secret").unwrap();
+        let home = prepare().unwrap();
+        assert!(home.private.contains(&login.canonicalize().unwrap()));
+        let link = state.join("codex/auth.json");
+        assert_eq!(fs::read_link(&link).unwrap(), login);
+        assert_eq!(home.env[0].0, "CODEX_HOME");
+
+        // A real file there would be a copy of the login. That must not happen.
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, "copy").unwrap();
+        assert!(matches!(prepare(), Err(Error::Limits(_))));
+    }
+}

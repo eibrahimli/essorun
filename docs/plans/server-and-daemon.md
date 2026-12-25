@@ -1,6 +1,6 @@
 # Plan: server and daemon
 
-**Status:** approved on 24 December 2026. Not started.
+**Status:** approved on 24 December 2026, and started on the same day. The [last section](#progress) shows how far each step is.
 
 The server and the daemon do the real work of Essorun. The apps come later and show this work on a screen. Until then, a small command-line tool called `essorun` is used to run and test everything.
 
@@ -52,3 +52,18 @@ The Mac and Android apps, phone notifications, the terminal view, moving a runni
 - systemd on Linux and launchd on the Mac keep the daemon running.
 - Keep all database code in one place. Load only the part of a session that is shown, and write many small changes together, so that long sessions stay fast.
 - Left to the builder: package names, the encryption library, the message format, the async runtime and the table layout.
+
+## Progress
+
+Each step has its own pull request, and each one builds on the one before it.
+
+| Step | Status |
+| --- | --- |
+| 1. Proof | Built, and tested on Ubuntu and on the Mac ([results](../results/step-1-proof.md)) |
+| 2. Daemon | Not started |
+| 3. Jobs | Not started |
+| 4. Shared core | Not started |
+| 5. Server | Not started |
+| 6. Trouble test | Not started |
+| 7. More agents | Not started |
+| 8. Final check | Not started |

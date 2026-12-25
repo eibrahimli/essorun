@@ -4,3 +4,7 @@
 # Secrets
 .env
 .env.*
+
+# Build output and installed packages
+target/
+node_modules/

@@ -21,6 +21,22 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0015](0015-schedule-rules.md) | Rules for scheduled jobs | When jobs repeat, and what happens when one is missed |
 | [0016](0016-job-results.md) | What happens with a job's result | A commit on its own branch, or a pull request |
 | [0017](0017-keep-until-deleted.md) | Sessions stay until you delete them | Archive hides, delete removes for good |
+| [0018](0018-project-settings-on-the-machine.md) | Project settings stay on the machine | Commands and copied files are set by the user, never by a file in the project |
+| [0019](0019-commands-in-a-sandbox.md) | Setup and check commands run in a sandbox | Code that an agent wrote cannot leave the workspace through a check |
+| [0020](0020-projects-need-git.md) | Projects need Git | A folder without Git is refused, with a clear message |
+| [0021](0021-newest-main-branch.md) | Fetch before a workspace is made | Start from the newest code, or from the local branch when the network fails |
+| [0022](0022-one-branch-per-run.md) | Each run has its own branch | `essorun/<job>/<date-time>` |
+| [0023](0023-first-vps-offered.md) | The VPS that was paired first is offered first | Simple, and the user can choose another one |
+| [0024](0024-delete-the-agents-copy.md) | Delete also removes the agent's copy | Delete means deleted, or the user is told |
+| [0025](0025-clock-changes.md) | Jobs when the clocks change | A daily job runs exactly once on every day |
+| [0026](0026-ten-minutes-late.md) | A job may start up to 10 minutes late | Later than that, and the job is skipped |
+| [0027](0027-waiting-is-not-working.md) | Waiting for the user is not working | Waiting costs no time and no place, but open agents have a limit too |
+| [0028](0028-no-spending-limit-yet.md) | No spending limit for now | Only the longest time limits a job |
+| [0029](0029-normal-sessions-follow-the-job-rule.md) | Normal sessions follow the same rule as jobs | Free inside the workspace, ask outside |
+| [0030](0030-daemon-runs-as-the-user.md) | The daemon runs as the user, and its keys are hidden from agents | The server has a system user of its own, and agents cannot read the keys |
+| [0031](0031-where-the-main-key-is.md) | Where the main key is kept | Keychain on the Mac, a private file on Linux, never on a VPS |
+| [0032](0032-encryption-library.md) | Encryption libraries | `crypto_box`, `chacha20poly1305` and `ed25519-dalek` |
+| [0033](0033-passwords-in-output.md) | Passwords in an agent's output are not hidden for now | The text is locked anyway |
 
 ## The apps
 

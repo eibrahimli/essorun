@@ -10,13 +10,14 @@ The choices behind this page are [0008](decisions/0008-private-server.md), [0012
 - A break-in on one machine does not open the sessions of other machines.
 - Losing a phone does not mean losing your history.
 - A notification never shows private text.
-- We use a well-known, reviewed encryption library and never invent our own encryption.
+- We use [well-known, reviewed encryption libraries](decisions/0032-encryption-library.md) and never invent our own encryption.
+- An agent cannot read the daemon's keys, although both run as the same user ([decision 0030](decisions/0030-daemon-runs-as-the-user.md)).
 
 ## Keys
 
 | Key | Where it is | What it does |
 | --- | --- | --- |
-| Main key | On your devices, plus a locked backup on the server | Opens all your sessions |
+| Main key | On your devices ([where exactly](decisions/0031-where-the-main-key-is.md)), plus a locked backup on the server | Opens all your sessions |
 | Session key | One for each session: on the machine that runs it, and on the server, locked for your main key | Opens that one session |
 | Device key | One for each phone, computer app and daemon | Proves who sent a message |
 | Recovery key | Only with you, for example in a password manager | Opens the backup of your main key |

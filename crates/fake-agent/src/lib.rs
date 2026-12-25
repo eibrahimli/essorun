@@ -1,0 +1,506 @@
+//! A made-up agent for automatic tests. It speaks ACP like the real
+//! connectors, costs nothing and never uses the internet.
+//!
+//! Every line of a message is one order:
+//!
+//! | Order | What it does |
+//! | --- | --- |
+//! | `say <text>` | answers with the text |
+//! | `think <text>` | sends a thought |
+//! | `remember <word>` | keeps the word in this conversation |
+//! | `recall` | answers with the word |
+//! | `wait <milliseconds>` | works for that long, and can be cancelled |
+//! | `ask <title>` | asks for permission, then says `allowed` or `refused` |
+//! | `write <path> <text>` | writes a file, relative to the workspace |
+//! | `run <command>` | runs a command and sends its output, the way Claude Code does |
+//! | `read <path>` | reads a file and sends its text |
+//! | `leave <seconds>` | starts a program in a group of its own and forgets it |
+//! | `notice <text>` | sends a notice |
+//! | `garbage` | writes a line that is not JSON |
+//! | `strange` | sends a message that no protocol knows |
+//! | `mode <id>` | says that it changed its own mode |
+//! | `crash` | ends the program at once |
+//! | `fail <text>` | answers the message with an error |
+//!
+//! Anything else is repeated as `you said: ...`.
+//!
+//! The output of a command comes in pieces and with its exit code only when the
+//! client said at the start that it wants that. Otherwise it is a normal text.
+//!
+//! Start it with `--state <folder>`. There it keeps its conversations, so that
+//! they can be continued, and `messages.log` with one line for each message
+//! that really reached it. Other options: `--no-continue` (cannot continue
+//! conversations), `--forgetful` (does not know old conversations) and
+//! `--signed-out` (asks for a login).
+
+use std::{
+    collections::VecDeque,
+    io::{BufRead, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::mpsc::{Receiver, RecvTimeoutError, channel},
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+
+/// Builds the fake agent when needed and says where it is. Only for tests.
+pub fn path() -> PathBuf {
+    use std::sync::OnceLock;
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let output = Command::new(cargo)
+                .args(["build", "--quiet", "--package", "essorun-fake-agent"])
+                .args(["--message-format", "json-render-diagnostics"])
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .stderr(Stdio::inherit())
+                .output()
+                .expect("cargo can be started");
+            assert!(output.status.success(), "the fake agent could not be built");
+            let text = String::from_utf8(output.stdout).expect("cargo writes text");
+            text.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find_map(|line| Some(PathBuf::from(line["executable"].as_str()?)))
+                .expect("cargo names the program")
+        })
+        .clone()
+}
+
+/// The messages that really reached the fake agent, oldest first.
+pub fn messages(state: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(state.join("messages.log")).unwrap_or_default();
+    text.lines().map(str::to_owned).collect()
+}
+
+#[derive(Default)]
+struct Options {
+    state: PathBuf,
+    no_continue: bool,
+    forgetful: bool,
+    signed_out: bool,
+}
+
+pub fn run() {
+    let mut options = Options::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--state" => options.state = args.next().expect("--state needs a folder").into(),
+            "--no-continue" => options.no_continue = true,
+            "--forgetful" => options.forgetful = true,
+            "--signed-out" => options.signed_out = true,
+            other => panic!("unknown option {other}"),
+        }
+    }
+    assert!(options.state.is_dir(), "--state needs an existing folder");
+    let (sender, receiver) = channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if let Ok(message) = serde_json::from_str::<Value>(&line)
+                && sender.send(message).is_err()
+            {
+                break;
+            }
+        }
+    });
+    Fake {
+        options,
+        receiver,
+        later: VecDeque::new(),
+        next_id: 0,
+        cwd: PathBuf::new(),
+        wants_pieces: false,
+    }
+    .serve();
+}
+
+struct Fake {
+    options: Options,
+    receiver: Receiver<Value>,
+    later: VecDeque<Value>,
+    next_id: u64,
+    cwd: PathBuf,
+    /// The client understands `terminal_output_delta` and `terminal_exit`.
+    wants_pieces: bool,
+}
+
+/// How an order ended.
+enum Next {
+    Go,
+    Cancelled,
+    Fail(String),
+}
+
+impl Fake {
+    fn serve(mut self) {
+        while let Some(message) = self.next() {
+            let Some(method) = message["method"].as_str() else {
+                continue;
+            };
+            let id = message["id"].clone();
+            if id.is_null() {
+                continue;
+            }
+            match self.answer(method, &message["params"]) {
+                Ok(result) => write(&json!({"jsonrpc": "2.0", "id": id, "result": result})),
+                Err((code, text)) => write(&json!({
+                    "jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}
+                })),
+            }
+        }
+    }
+
+    fn next(&mut self) -> Option<Value> {
+        self.later.pop_front().or_else(|| self.receiver.recv().ok())
+    }
+
+    fn answer(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        let session = params["sessionId"].as_str().unwrap_or_default().to_owned();
+        match method {
+            "initialize" => {
+                let theirs = &params["clientCapabilities"]["_meta"];
+                self.wants_pieces = theirs["terminal_output_delta"] == json!(true);
+                let mut can = json!({"close": {}, "delete": {}, "list": {}});
+                if !self.options.no_continue {
+                    can["resume"] = json!({});
+                }
+                Ok(json!({
+                    "protocolVersion": 1,
+                    "agentInfo": {"name": "fake-agent", "version": "1.0.0"},
+                    "agentCapabilities": {
+                        "loadSession": !self.options.no_continue,
+                        "sessionCapabilities": can,
+                    },
+                    "authMethods": [],
+                }))
+            }
+            "session/new" if self.options.signed_out => {
+                Err((-32000, "Authentication required".into()))
+            }
+            "session/new" => {
+                let number = std::fs::read_dir(&self.options.state).map_or(0, Iterator::count);
+                let id = format!("fake-{}-{number}", std::process::id());
+                self.save(
+                    &id,
+                    &json!({"mode": "read-only", "model": "small", "meta": params["_meta"]}),
+                );
+                self.cwd = params["cwd"].as_str().unwrap_or_default().into();
+                Ok(self.opened(&id, true))
+            }
+            "session/resume" | "session/load" => {
+                if self.options.forgetful || !self.file(&session).is_file() {
+                    return Err((-32002, "Resource not found".into()));
+                }
+                self.cwd = params["cwd"].as_str().unwrap_or_default().into();
+                let mut state = self.load(&session);
+                state["mode"] = json!("read-only");
+                state["meta"] = params["_meta"].clone();
+                self.save(&session, &state);
+                Ok(self.opened(&session, false))
+            }
+            "session/set_mode" => {
+                let mut state = self.load(&session);
+                state["mode"] = params["modeId"].clone();
+                self.save(&session, &state);
+                Ok(json!({}))
+            }
+            "session/set_config_option" => {
+                let mut state = self.load(&session);
+                let name = params["configId"].as_str().unwrap_or_default();
+                state[name] = params["value"].clone();
+                self.save(&session, &state);
+                Ok(json!({"configOptions": self.settings(&session)}))
+            }
+            "session/close" => Ok(json!({})),
+            "session/delete" => {
+                let _ = std::fs::remove_file(self.file(&session));
+                Ok(json!({}))
+            }
+            "session/prompt" => self.prompt(&session, params),
+            _ => Err((-32601, "Method not found".into())),
+        }
+    }
+
+    fn prompt(&mut self, session: &str, params: &Value) -> Result<Value, (i64, String)> {
+        let text = params["prompt"][0]["text"].as_str().unwrap_or_default();
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.options.state.join("messages.log"))
+            .expect("the log can be opened");
+        // One single write, because several fake agents can share this file.
+        let line = text.replace('\n', " | ") + "\n";
+        log.write_all(line.as_bytes())
+            .expect("the log can be written");
+        for line in text.lines() {
+            match self.order(session, line) {
+                Next::Go => {}
+                Next::Cancelled => return Ok(json!({"stopReason": "cancelled"})),
+                Next::Fail(text) => return Err((-32603, text)),
+            }
+        }
+        Ok(json!({"stopReason": "end_turn"}))
+    }
+
+    fn order(&mut self, session: &str, line: &str) -> Next {
+        let (order, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match order {
+            "say" => self.say(session, rest),
+            "think" => self.chunk(session, "agent_thought_chunk", rest),
+            "remember" => {
+                let mut state = self.load(session);
+                state["word"] = json!(rest);
+                self.save(session, &state);
+                self.say(session, "I will remember it");
+            }
+            "recall" => {
+                let word = self.load(session)["word"].clone();
+                self.say(session, word.as_str().unwrap_or("I know no word"));
+            }
+            "wait" => {
+                let time = Duration::from_millis(rest.parse().unwrap_or(0));
+                if self.wait(session, time) {
+                    return Next::Cancelled;
+                }
+            }
+            "ask" => match self.ask(session, rest) {
+                None => return Next::Cancelled,
+                Some(true) => self.say(session, "allowed"),
+                Some(false) => self.say(session, "refused"),
+            },
+            "write" => {
+                let (path, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                let step = self.step(session, "Write a file", "edit");
+                let done = std::fs::write(self.cwd.join(path), format!("{text}\n")).is_ok();
+                self.step_done(session, &step, done, path);
+            }
+            "run" => {
+                let step = self.step(session, rest, "execute");
+                let output = Command::new("/bin/sh")
+                    .args(["-c", rest])
+                    .current_dir(&self.cwd)
+                    .stdin(Stdio::null())
+                    .output();
+                let (code, text) = match output {
+                    Ok(output) => {
+                        let all = [output.stdout, output.stderr].concat();
+                        let text = String::from_utf8_lossy(&all).into_owned();
+                        (output.status.code().unwrap_or(-1), text)
+                    }
+                    Err(error) => (-1, error.to_string()),
+                };
+                if !self.wants_pieces {
+                    let text = format!("```console\n{}\n```", text.trim_end());
+                    self.step_done(session, &step, code == 0, &text);
+                    return Next::Go;
+                }
+                let change = |status: Option<&str>, meta: Value| {
+                    let mut update = json!({"sessionUpdate": "tool_call_update",
+                        "toolCallId": step, "_meta": meta});
+                    if let Some(status) = status {
+                        update["status"] = json!(status);
+                    }
+                    self.update(session, update);
+                };
+                for piece in text.split_inclusive('\n') {
+                    change(None, json!({"terminal_output_delta": {"data": piece}}));
+                }
+                let status = if code == 0 { "completed" } else { "failed" };
+                change(Some(status), json!({"terminal_exit": {"exit_code": code}}));
+            }
+            "read" => {
+                let step = self.step(session, rest, "read");
+                let text = std::fs::read_to_string(self.cwd.join(rest));
+                let done = text.is_ok();
+                self.step_done(session, &step, done, &text.unwrap_or_default());
+            }
+            "leave" => {
+                use std::os::unix::process::CommandExt;
+                let child = Command::new("/bin/sleep")
+                    .arg(rest)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0)
+                    .spawn();
+                let pid = child.map_or(0, |child| child.id());
+                self.say(session, &pid.to_string());
+            }
+            "notice" => self.update(
+                session,
+                json!({"sessionUpdate": "notice", "severity": "info", "title": rest}),
+            ),
+            "garbage" => println!("this is not JSON"),
+            "strange" => write(&json!({
+                "jsonrpc": "2.0", "method": "_auth/status_update", "params": {"account": "me"}
+            })),
+            "mode" => {
+                let mut state = self.load(session);
+                state["mode"] = json!(rest);
+                self.save(session, &state);
+                self.update(
+                    session,
+                    json!({"sessionUpdate": "current_mode_update", "currentModeId": rest}),
+                );
+            }
+            "crash" => std::process::exit(7),
+            "fail" => return Next::Fail(rest.into()),
+            _ => self.say(session, &format!("you said: {line}")),
+        }
+        Next::Go
+    }
+
+    /// Returns true when the user cancelled.
+    fn wait(&mut self, session: &str, time: Duration) -> bool {
+        let end = Instant::now() + time;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.receiver.recv_timeout(left) {
+                Ok(message) if is_cancel(&message, session) => return true,
+                Ok(message) => self.later.push_back(message),
+                Err(RecvTimeoutError::Timeout) => return false,
+                Err(RecvTimeoutError::Disconnected) => std::process::exit(0),
+            }
+        }
+    }
+
+    /// `None` means that the user cancelled.
+    fn ask(&mut self, session: &str, title: &str) -> Option<bool> {
+        self.next_id += 1;
+        let id = format!("ask-{}", self.next_id);
+        write(&json!({
+            "jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+            "params": {
+                "sessionId": session,
+                "toolCall": {"toolCallId": id, "title": title, "kind": "execute",
+                    "status": "pending", "rawInput": {"command": title}},
+                "options": [
+                    {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "always", "name": "Always allow", "kind": "allow_always"},
+                    {"optionId": "no", "name": "Refuse", "kind": "reject_once"},
+                ],
+            },
+        }));
+        loop {
+            let Ok(message) = self.receiver.recv() else {
+                std::process::exit(0);
+            };
+            if message["id"] == json!(id) && message["method"].is_null() {
+                let outcome = &message["result"]["outcome"];
+                return match outcome["outcome"].as_str() {
+                    Some("selected") => Some(matches!(
+                        outcome["optionId"].as_str(),
+                        Some("yes" | "always")
+                    )),
+                    _ => None,
+                };
+            }
+            if is_cancel(&message, session) {
+                return None;
+            }
+            self.later.push_back(message);
+        }
+    }
+
+    fn say(&self, session: &str, text: &str) {
+        self.chunk(session, "agent_message_chunk", text);
+    }
+
+    fn chunk(&self, session: &str, kind: &str, text: &str) {
+        let content = json!({"type": "text", "text": text});
+        self.update(session, json!({"sessionUpdate": kind, "content": content}));
+    }
+
+    fn step(&mut self, session: &str, title: &str, kind: &str) -> String {
+        self.next_id += 1;
+        let id = format!("step-{}", self.next_id);
+        self.update(
+            session,
+            json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": title,
+                "kind": kind, "status": "in_progress"}),
+        );
+        id
+    }
+
+    fn step_done(&self, session: &str, id: &str, done: bool, output: &str) {
+        let content = json!({"type": "text", "text": output});
+        self.update(
+            session,
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": id,
+                "status": if done { "completed" } else { "failed" },
+                "content": [{"type": "content", "content": content}]}),
+        );
+    }
+
+    fn update(&self, session: &str, update: Value) {
+        write(&json!({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": session, "update": update},
+        }));
+    }
+
+    fn opened(&self, session: &str, new: bool) -> Value {
+        let mut answer = json!({"configOptions": self.settings(session)});
+        if new {
+            answer["sessionId"] = json!(session);
+        }
+        answer
+    }
+
+    /// It offers the modes of Codex and of Claude Code, so it can stand in for both.
+    fn settings(&self, session: &str) -> Value {
+        let state = self.load(session);
+        json!([
+            {"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+                "currentValue": state["mode"],
+                "options": [
+                    {"value": "read-only", "name": "Read only"},
+                    {"value": "workspace-write", "name": "Work in the workspace"},
+                    {"value": "acceptEdits", "name": "Accept edits"},
+                ]},
+            {"id": "model", "name": "Model", "category": "model", "type": "select",
+                "currentValue": state["model"],
+                "options": [
+                    {"value": "small", "name": "Small"},
+                    {"value": "large", "name": "Large"},
+                ]},
+        ])
+    }
+
+    fn file(&self, session: &str) -> PathBuf {
+        let name: String = session
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '-')
+            .collect();
+        self.options.state.join(format!("{name}.json"))
+    }
+
+    fn load(&self, session: &str) -> Value {
+        std::fs::read_to_string(self.file(session))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_else(|| json!({}))
+    }
+
+    fn save(&self, session: &str, state: &Value) {
+        std::fs::write(self.file(session), state.to_string()).expect("the state can be saved");
+    }
+}
+
+fn is_cancel(message: &Value, session: &str) -> bool {
+    message["method"] == "session/cancel" && message["params"]["sessionId"] == json!(session)
+}
+
+fn write(message: &Value) {
+    let mut out = std::io::stdout().lock();
+    // This fails only when Essorun is gone.
+    if writeln!(out, "{message}")
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        std::process::exit(0);
+    }
+}

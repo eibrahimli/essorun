@@ -4,24 +4,13 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 
 ## Workspaces
 
-- How does a project say which ignored files, such as `.env`, are copied into a new workspace?
-- How do projects without Git work?
-- Which machine is offered first for a new workspace, and which VPS when there are several?
-- When you delete a session, is the copy that the agent keeps on that machine deleted too?
 - How are sessions backed up?
-
-## Jobs
-
-- What happens when the clocks change and 02:30 comes twice, or not at all?
-- Can a job have a spending limit?
+- Which package cache does the setup command use? The builder [suggests](decisions/0019-commands-in-a-sandbox.md) one that belongs to Essorun.
 
 ## Safety
 
-- What may an agent do without asking in a normal session? For scheduled jobs this is [decided](decisions/0012-workspace-permissions.md).
-- How well can each agent be kept inside its workspace on Linux and on the Mac? Step 1 of the [plan](plans/server-and-daemon.md) tests this.
-- How is an agent kept away from the daemon's keys, which are on the same machine?
-- Which encryption library do we use? It must be well known and reviewed.
-- How are passwords and keys hidden when they appear in an agent's output?
+- Which private folders of the user may an agent not read? Today it can read almost everything, as agents normally can. The builder suggests hiding `.ssh`, `.aws`, `.gnupg`, the logins of other programs, and the user's own conversations with the agents.
+- May an agent use the user's own skills, hooks and servers again? They are [off](results/step-1-proof.md#what-this-costs), because they run outside the sandbox.
 
 ## Moving a running session
 
