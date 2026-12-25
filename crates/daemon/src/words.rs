@@ -277,8 +277,8 @@ pub fn clock_went_back(job: &JobSettings, next: Moment) -> String {
     let when = shown(&job.schedule.zone, next);
     let when = when.map(|when| format!("{} {}", when.date, when.time));
     format!(
-        "The clock of this machine went back, so the job \"{}\" runs only at {} again. Pause and \
-         resume it does not change that, so that nothing runs twice. Add it again to start earlier.",
+        "The clock of this machine went back. So that nothing runs twice, the job \"{}\" runs only \
+         on {}. When that is too late, remove the job and add it again.",
         harmless(&job.name),
         when.unwrap_or_else(|| "a later time".into())
     )
