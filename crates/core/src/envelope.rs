@@ -1,48 +1,24 @@
-//! The key of a session, kept on the server for the devices of the user.
+//! Session keys and their signed order within a session.
 //!
-//! [`SessionEnvelope`], always 293 bytes:
-//!
-//! | Bytes | Field |
-//! | --- | --- |
-//! | 1 | version, now 1 |
-//! | 16 | session |
-//! | 16 | machine |
-//! | 16 | name of the main key that opens it, see [`KeyName`] |
-//! | 16 | name of the session key inside |
-//! | 64 | signature of the daemon |
-//! | 164 | locked for the main key |
-//!
-//! Signed, after the label `essorun/envelope/1`: session, machine, both names and
-//! the locked part. Without the signature, the server could make up a session.
-//!
-//! Locked, after the same label: session, machine and both names again, and the
-//! session key (32). They are inside too, because otherwise a machine could sign
-//! the locked part of another machine as its own. A device would then show that
-//! session on the wrong machine, and send the next message there.
-//!
-//! A session can have several envelopes. The server keeps all of them, by the
-//! session and the name of the session key. An entry names the key that it needs
-//! (see [`crate::entry`]). The daemon makes a new session key and envelope for
-//! each session that goes on:
-//!
-//! - when there is a new main key, because a removed device knows the old one,
-//! - when it comes back from an old backup, so that no place has two texts.
-//!
-//! A user who lost all devices starts again with a new main key. Then the daemon
-//! locks **all** its sessions once more, with new session keys. The old envelopes
-//! stay on the server, and nobody can open them.
+//! A daemon creates a new key before the first write to an existing session
+//! after startup, and again after a main key change. Save the envelope before
+//! sending entries for its key. Keep all envelopes, including after a fork.
+
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     CannotLock, Refused,
     bytes::{ID, Reader, VERSION, Writer},
+    devices::DeviceList,
     id::Id,
     keys::{KeyName, MainKey, SessionKey, Signer, SigningKey},
+    members::Role,
     sign::{Label, Signature},
 };
 
 const ENVELOPE: Label = Label::new("essorun/envelope/1");
 /// Session, machine, and the names of both keys.
-const PLACE: usize = 2 * ID + 2 * KeyName::LENGTH;
+const PLACE: usize = 2 * ID + 3 * KeyName::LENGTH + 9;
 /// Version, one-time key, tag, label with its length, place and session key.
 const LOCKED: usize = 1 + 32 + 16 + 19 + PLACE + 32;
 
@@ -54,6 +30,8 @@ pub struct SessionEnvelope {
     pub main: KeyName,
     /// The session key inside.
     pub key: KeyName,
+    pub first_entry: u64,
+    pub before: Option<KeyName>,
     locked: Vec<u8>,
     signature: Signature,
 }
@@ -67,11 +45,27 @@ impl SessionEnvelope {
         machine: &Id,
         signing: &SigningKey,
     ) -> Result<Self, CannotLock> {
+        Self::lock_after(key, session, machine, signing, 0, None)
+    }
+
+    pub fn lock_after(
+        key: &SessionKey,
+        session: &Id,
+        machine: &Id,
+        signing: &SigningKey,
+        first_entry: u64,
+        before: Option<KeyName>,
+    ) -> Result<Self, CannotLock> {
+        if before == Some(key.name()) || (before.is_none() && first_entry != 0) {
+            return Err(CannotLock::OtherKey);
+        }
         let mut envelope = Self {
             session: session.clone(),
             machine: machine.clone(),
             main: key.main().name(),
             key: key.name(),
+            first_entry,
+            before,
             locked: Vec::new(),
             signature: Signature::from_bytes([0; Signature::LENGTH]),
         };
@@ -84,10 +78,59 @@ impl SessionEnvelope {
         Ok(envelope)
     }
 
-    /// `daemon` comes from [`DeviceList::signer_of`] for `machine`, never from
-    /// anything that the server says.
-    ///
-    /// [`DeviceList::signer_of`]: crate::devices::DeviceList::signer_of
+    /// Create a fresh key for the first write after startup or a main key change.
+    /// If this session already exists, pass the name of its last envelope's key.
+    pub fn new_key(
+        list: &DeviceList,
+        session: &Id,
+        machine: &Id,
+        signing: &SigningKey,
+        first_entry: u64,
+        before: Option<KeyName>,
+    ) -> Result<(SessionKey, Self), CannotLock> {
+        if !list.machine_ready()
+            || list.members()?.role(&signing.signer()) != Some(Role::Machine(machine))
+        {
+            return Err(CannotLock::NotInList);
+        }
+        let key = SessionKey::random(&list.main());
+        let envelope = Self::lock_after(&key, session, machine, signing, first_entry, before)?;
+        Ok((key, envelope))
+    }
+
+    /// Check a new session against the currently registered machine.
+    pub fn open_new(
+        &self,
+        list: &DeviceList,
+        machine: &Id,
+        session: &Id,
+    ) -> Result<SessionKey, Refused> {
+        list.members().map_err(|_| Refused::OtherMembers)?;
+        let signer = list.present_signer(machine).ok_or(Refused::UnknownDevice)?;
+        if self.session != *session || self.before.is_some() {
+            return Err(Refused::OtherPlace);
+        }
+        self.open(
+            list.main_key().map_err(|_| Refused::OtherKind)?,
+            machine,
+            &signer,
+        )
+    }
+
+    pub(crate) fn history_key(
+        &self,
+        list: &DeviceList,
+        machine: &Id,
+    ) -> Result<(SessionKey, Signer), Refused> {
+        let signer = list
+            .history_signers(machine)
+            .find(|signer| self.check(signer).is_ok())
+            .ok_or(Refused::BadSignature)?;
+        let main = list.main_for(self.main).ok_or(Refused::KeyMissing)?;
+        self.open(main, machine, &signer).map(|key| (key, signer))
+    }
+
+    /// Open with an authenticated signer of this machine.
     pub fn open(
         &self,
         main: &MainKey,
@@ -97,7 +140,7 @@ impl SessionEnvelope {
         if self.machine != *machine {
             return Err(Refused::OtherMachine);
         }
-        daemon.check(ENVELOPE, &self.signed(), &self.signature)?;
+        self.check(daemon)?;
         let main_public = main.public();
         if self.main != main_public.name() {
             return Err(Refused::OtherKey);
@@ -112,6 +155,53 @@ impl SessionEnvelope {
         (key.name() == self.key)
             .then_some(key)
             .ok_or(Refused::OtherKey)
+    }
+
+    /// Select only after verifying the whole supplied chain. A missing or
+    /// conflicting link is an error even if an earlier key could open the entry.
+    pub fn key_at<'a>(
+        envelopes: &'a [Self],
+        session: &Id,
+        machine: &Id,
+        signers: &[Signer],
+        number: u64,
+    ) -> Result<&'a Self, Refused> {
+        let mut next = HashMap::new();
+        let mut names = HashSet::new();
+        for envelope in envelopes {
+            if envelope.session != *session || envelope.machine != *machine {
+                return Err(Refused::OtherPlace);
+            }
+            if !signers.iter().any(|signer| envelope.check(signer).is_ok()) {
+                return Err(Refused::BadSignature);
+            }
+            if let Some(other) = next.insert(envelope.before, envelope) {
+                if other != envelope {
+                    return Err(Refused::TwoKeys(envelope.before));
+                }
+            } else if !names.insert(envelope.key) {
+                return Err(Refused::TwoKeys(envelope.before));
+            }
+        }
+        let mut current = next.remove(&None).ok_or(Refused::KeyMissing)?;
+        if current.first_entry != 0 {
+            return Err(Refused::KeyMissing);
+        }
+        let mut found = current;
+        while let Some(successor) = next.remove(&Some(current.key)) {
+            if successor.first_entry < current.first_entry {
+                return Err(Refused::OtherPlace);
+            }
+            current = successor;
+            if current.first_entry <= number {
+                found = current;
+            }
+        }
+        next.is_empty().then_some(found).ok_or(Refused::KeyMissing)
+    }
+
+    fn check(&self, signer: &Signer) -> Result<(), Refused> {
+        signer.check(ENVELOPE, &self.signed(), &self.signature)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -131,6 +221,12 @@ impl SessionEnvelope {
             machine: reader.id()?,
             main: KeyName::read(&mut reader)?,
             key: KeyName::read(&mut reader)?,
+            first_entry: u64::from_be_bytes(reader.array()?),
+            before: match reader.array()? {
+                [0] if reader.array::<{ KeyName::LENGTH }>()? == [0; KeyName::LENGTH] => None,
+                [1] => Some(KeyName::read(&mut reader)?),
+                _ => return Err(Refused::NotReadable),
+            },
             signature: Signature::from_bytes(reader.array()?),
             locked: reader.slice(LOCKED)?.to_vec(),
         };
@@ -139,12 +235,17 @@ impl SessionEnvelope {
     }
 
     fn place(&self) -> Vec<u8> {
-        Writer::with_space(PLACE)
+        let writer = Writer::with_space(PLACE)
             .id(&self.session)
             .id(&self.machine)
             .add(&self.main.to_bytes())
             .add(&self.key.to_bytes())
-            .finish_public()
+            .add(&self.first_entry.to_be_bytes());
+        match self.before {
+            Some(before) => writer.add(&[1]).add(&before.to_bytes()),
+            None => writer.add(&[0]).add(&[0; KeyName::LENGTH]),
+        }
+        .finish_public()
     }
 
     fn signed(&self) -> Vec<u8> {
@@ -170,7 +271,7 @@ mod tests {
 
     impl Try {
         fn new() -> Self {
-            let main = MainKey::random();
+            let main = MainKey::after(0);
             Self {
                 key: SessionKey::random(&main.public()),
                 main,
@@ -193,7 +294,7 @@ mod tests {
     fn a_device_gets_the_session_key_back() {
         let t = Try::new();
         let bytes = t.lock().to_bytes();
-        assert_eq!(bytes.len(), 293);
+        assert_eq!(bytes.len(), 391);
         let envelope = SessionEnvelope::from_bytes(&bytes).unwrap();
         assert_eq!(
             (&envelope.session, envelope.key),
@@ -253,8 +354,8 @@ mod tests {
     fn a_removed_device_cannot_open_new_envelopes() {
         let mut t = Try::new();
         let old = t.lock();
-        let lost_phone = std::mem::replace(&mut t.main, MainKey::random());
-        t.main = lost_phone.next_after(0);
+        let lost_phone = std::mem::replace(&mut t.main, MainKey::after(0));
+        t.main = MainKey::after(lost_phone.epoch());
         t.key = SessionKey::random(&t.main.public());
         let new = t.lock();
         assert_eq!(t.open(&new).as_ref(), Ok(&t.key));

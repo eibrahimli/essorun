@@ -31,7 +31,7 @@ use zeroize::Zeroizing;
 use crate::{
     Refused,
     bytes::{Reader, VERSION, Writer, from_letters, random, to_letters},
-    lock::hash,
+    lock::{derive, hash},
     sign::Label,
 };
 
@@ -39,6 +39,7 @@ use crate::{
 const MOST_EPOCHS: u64 = u64::MAX / 2;
 
 const MAIN_NAME: Label = Label::new("essorun/main-name/1");
+const SESSION_NAME: Label = Label::new("essorun/session-key-name/1");
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("this is not a key")]
@@ -423,6 +424,71 @@ pub(crate) fn read_epoch(reader: &mut Reader<'_>) -> Result<u64, Refused> {
         .contains(&epoch)
         .then_some(epoch)
         .ok_or(Refused::NotReadable)
+}
+
+/// Locks the content of one session, as long as the user has one main key.
+///
+/// After a device was removed, every session that goes on needs a new session
+/// key. The removed device still knows the old one, and would read on. So the
+/// key remembers the main key that it was made for, and
+/// [`SealedEntry::lock`](crate::entry::SealedEntry::lock) refuses it for another.
+pub struct SessionKey {
+    main: MainPublic,
+    secret: Zeroizing<[u8; 32]>,
+}
+
+secret!(SessionKey);
+
+impl SessionKey {
+    /// For a new session, and for one that goes on with a new main key. Next,
+    /// make the [`SessionEnvelope`](crate::envelope::SessionEnvelope) for it.
+    pub fn random(main: &MainPublic) -> Self {
+        Self::new(main, random())
+    }
+
+    pub(crate) fn new(main: &MainPublic, secret: Zeroizing<[u8; 32]>) -> Self {
+        Self {
+            main: *main,
+            secret,
+        }
+    }
+
+    /// The entries that this key locks and its envelope have the same name.
+    pub fn name(&self) -> KeyName {
+        KeyName::new(
+            self.main.epoch,
+            *derive(self.secret.as_slice(), SESSION_NAME),
+        )
+    }
+
+    /// Can the daemon still use this key? When not, it makes a new one.
+    pub fn is_for(&self, main: &MainPublic) -> bool {
+        self.main == *main
+    }
+
+    /// To save it where only this program can read it.
+    pub fn to_secret_bytes(&self) -> Zeroizing<Vec<u8>> {
+        self.main
+            .write(Writer::with_space(73).add(&[VERSION]))
+            .add(self.secret.as_slice())
+            .finish()
+    }
+
+    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, Refused> {
+        let mut reader = Reader::new(bytes);
+        reader.version()?;
+        let key = Self::new(&MainPublic::read(&mut reader)?, reader.secret()?);
+        reader.end()?;
+        Ok(key)
+    }
+
+    pub(crate) fn main(&self) -> &MainPublic {
+        &self.main
+    }
+
+    pub(crate) fn secret(&self) -> &[u8; 32] {
+        &self.secret
+    }
 }
 
 #[cfg(test)]

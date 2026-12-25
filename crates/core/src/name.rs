@@ -106,7 +106,15 @@ mod tests {
     #[test]
     fn good_names_of_many_languages_count() {
         let long = "Рабочий ноутбук Александры Константиновны Преображенской";
-        for name in ["a", "Büro VPS", long, "我的手机", "Anna's phone (2)", "7", "هاتف"] {
+        for name in [
+            "a",
+            "Büro VPS",
+            long,
+            "我的手机",
+            "Anna's phone (2)",
+            "7",
+            "هاتف",
+        ] {
             assert_eq!(Name::new(name).unwrap().as_str(), name);
         }
         assert!(Name::new(&"я".repeat(100)).is_ok());

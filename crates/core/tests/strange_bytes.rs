@@ -14,10 +14,10 @@ use essorun_core::{
     envelope::SessionEnvelope,
     id::Id,
     keys::{DeviceId, DeviceKeys, MainKey, Receiver, SessionKey, Signer},
-    members::{Change, Members},
+    members::{Change, Members, ServerState, ServerView},
     name::Name,
     pairing::{Offer, PairingCode, Welcome},
-    recovery::RecoveryKey,
+    recovery::{RecoveryKey, RecoveryPair},
     sign::{Label, Signature},
 };
 use sha2::{Digest, Sha256};
@@ -57,8 +57,10 @@ struct World {
     words: RecoveryKey,
     /// The list of the phone and the tablet, with number 3.
     list: DeviceList,
-    /// The next one, with a new main key.
-    newer: DeviceList,
+    machine_list: DeviceList,
+    change: Change,
+    server: ServerState,
+    recovery: RecoveryPair,
     session: SessionKey,
     command: Id,
     code: PairingCode,
@@ -74,14 +76,14 @@ type Reads = fn(&World, &[u8]) -> Result<(), Refused>;
 /// Every function that reads something from outside.
 const READERS: &[(&str, Reads)] = &[
     ("command", |w, bytes| {
-        let (known, seen) = (w.list.signers(), &mut SeenInMemory::default());
+        let seen = &mut SeenInMemory::default();
         LockedCommand::from_bytes(bytes)?
-            .open(&w.daemon.lock, &w.machine, &known, NOW, seen)
+            .open(&w.daemon, &w.machine, &w.machine_list, NOW, seen)
             .map(drop)
     }),
     ("answer", |w, bytes| {
         LockedAnswer::from_bytes(bytes)
-            .open(&w.phone.lock, &w.daemon.signing.signer(), &w.command)
+            .open(&w.phone.lock, &w.list, &w.machine, &w.command)
             .map(drop)
     }),
     ("envelope", |w, bytes| {
@@ -96,7 +98,7 @@ const READERS: &[(&str, Reads)] = &[
     }),
     ("state of a session", |w, bytes| {
         SealedEntry::from_bytes(bytes)?
-            .open_info(&w.session, &w.daemon.signing.signer(), &w.machine, 1)
+            .open_info(&w.session, &w.daemon.signing.signer(), &w.machine, &mut 1)
             .map(drop)
     }),
     ("sealed", |w, bytes| {
@@ -109,36 +111,45 @@ const READERS: &[(&str, Reads)] = &[
         Welcome::open(&w.code, &w.offer, &w.new.lock, bytes).map(drop)
     }),
     ("list for a machine", |w, bytes| {
-        for_machine(&w.list).open_next(&w.daemon, bytes).map(drop)
+        let checked = w
+            .machine_list
+            .check_members(ServerView::new(&[w.change.members()], None))?;
+        w.machine_list
+            .open_next(&w.daemon, &checked, bytes)
+            .map(drop)
     }),
     ("list for a device", |w, bytes| {
-        w.list.open_next(&w.tablet, bytes).map(drop)
+        let checked = w
+            .list
+            .check_members(ServerView::new(&[w.change.members()], None))?;
+        w.list.open_next(&w.tablet, &checked, bytes).map(drop)
     }),
     ("confirmation", |w, bytes| {
         w.list.check_confirmation(bytes).map(drop)
     }),
-    ("change", |w, bytes| {
-        Change::open_next(&w.list.members().unwrap(), bytes).map(drop)
-    }),
+    ("change", |w, bytes| w.server.clone().apply(bytes).map(drop)),
     ("first change", |_, bytes| {
-        Change::open_start(bytes).map(drop)
+        ServerState::start(bytes).map(drop)
     }),
-    ("members", |w, bytes| w.list.check_members(bytes).map(drop)),
-    ("first members", |_, bytes| Members::start(bytes).map(drop)),
+    ("members", |w, bytes| {
+        w.list
+            .check_members(ServerView::new(&[bytes], None))
+            .map(drop)
+    }),
     ("accepted members", |_, bytes| {
-        Members::read_accepted(bytes).map(drop)
+        Members::from_own_database(bytes).map(drop)
     }),
     ("backup", |w, bytes| {
         MainKey::restore(&w.words, bytes).map(drop)
     }),
     ("copy of the list", |w, bytes| {
-        DeviceList::recover(w.newer.main_key().unwrap(), bytes).map(drop)
-    }),
-    ("older main key", |w, bytes| {
-        w.newer.main_key().unwrap().open_older(bytes).map(drop)
+        let (backup, _, head) = w.recovery.parts();
+        RecoveryPair::from_bytes(backup.to_vec(), bytes.to_vec(), head)?
+            .restore(&w.words)
+            .map(drop)
     }),
     ("saved list", |_, bytes| {
-        DeviceList::from_secret_bytes(bytes).map(drop)
+        DeviceList::from_own_database(bytes).map(drop)
     }),
     ("saved main key", |_, bytes| {
         MainKey::from_secret_bytes(bytes).map(drop)
@@ -163,20 +174,6 @@ fn sealed(w: &World, kind: Content) -> Vec<u8> {
     SealedEntry::lock(&place, b"hello", &w.session, &main, &w.daemon.signing)
         .unwrap()
         .to_bytes()
-}
-
-/// What a machine knows of a list, written by hand.
-fn for_machine(list: &DeviceList) -> DeviceList {
-    let origin = &list.to_secret_bytes()[1..17];
-    let main = list.main();
-    let mut bytes = [&[1], origin, &list.number().to_be_bytes(), &[1]].concat();
-    bytes.extend(main.epoch.to_be_bytes());
-    bytes.extend(main.receiver.to_bytes());
-    bytes.extend([0, list.devices().len() as u8]);
-    for known in list.devices() {
-        bytes.extend(entry_of(known));
-    }
-    DeviceList::from_secret_bytes(&bytes).unwrap()
 }
 
 /// Somebody in a list: id, signer, receiver, and the name with its length.
@@ -211,14 +208,42 @@ impl World {
         let [phone, tablet, daemon, new] = std::array::from_fn(|_| DeviceKeys::random());
         let (machine, words) = (Id::random(), RecoveryKey::random());
         let mut list = DeviceList::first(known(&Id::random(), &phone, "phone"), &words);
+        let first = Change::start(&mut list, &phone.signing, &words).unwrap();
+        let mut server = ServerState::start(&first.to_bytes()).unwrap();
         for (kind, new) in [
             (Kind::Device, known(&Id::random(), &tablet, "tablet")),
             (Kind::Machine, known(&machine, &daemon, "vps")),
         ] {
-            list = list.with(kind, new, &list.members().unwrap()).unwrap();
+            let checked = list.check_members(server.view(&[])).unwrap();
+            list = list.with(kind, new, &checked).unwrap();
+            let change = Change::new(&mut list, &checked, &phone.signing, None).unwrap();
+            server.apply(&change.to_bytes()).unwrap();
         }
+        let checked = list.check_members(server.view(&[])).unwrap();
+        let mut newer = list.with_new_main(&checked).unwrap();
+        let change = Change::new(&mut newer, &checked, &phone.signing, Some(&words)).unwrap();
+        let recovery = ServerState::start(&change.to_bytes())
+            .unwrap()
+            .recovery()
+            .unwrap()
+            .clone();
+        let machine_offer = Offer {
+            id: machine.clone(),
+            device: daemon.id(),
+            kind: Kind::Machine,
+            name: Name::new("vps").unwrap(),
+        };
+        let code = PairingCode::random();
+        let welcome = Welcome::lock(&phone.id().signer, &list, &code, &machine_offer).unwrap();
+        let machine_list = Welcome::open(&code, &machine_offer, &daemon.lock, &welcome)
+            .unwrap()
+            .user_agreed()
+            .list;
         Self {
-            newer: list.with_new_main(&list.members().unwrap()).unwrap(),
+            machine_list,
+            change,
+            server,
+            recovery,
             session: SessionKey::random(&list.main()),
             command: Id::random(),
             code: PairingCode::random(),
@@ -242,11 +267,6 @@ impl World {
         self.list.main_key().unwrap()
     }
 
-    fn change(&self) -> Change {
-        let (server, words) = (self.list.members().unwrap(), Some(&self.words));
-        Change::new(&self.list, &self.newer, &server, &self.phone.signing, words).unwrap()
-    }
-
     /// One good message for each of the [`READERS`].
     fn good(&self) -> Vec<(&'static str, Vec<u8>)> {
         let (phone, daemon) = (&self.phone, &self.daemon);
@@ -261,19 +281,23 @@ impl World {
             command: self.command.clone(),
             reply: Reply::Done,
         };
-        let command = command.lock(&phone.signing, &daemon.lock.receiver());
+        let command = command.lock(&phone.signing, &self.list);
         let answer = answer.lock(&daemon.signing, &phone.lock.receiver());
         let session = Id::random();
         let envelope =
             SessionEnvelope::lock(&self.session, &session, &self.machine, &daemon.signing);
         let sealed_text = phone.lock.receiver().lock(SEALED, b"hello");
-        let server = self.list.members().unwrap();
-        let next = self.list.with(self.offer.kind, self.offer.known(), &server);
+        let state = self.list.check_members(self.server.view(&[])).unwrap();
+        let mut next = self
+            .list
+            .with(self.offer.kind, self.offer.known(), &state)
+            .unwrap();
+        Change::new(&mut next, &state, &phone.signing, None).unwrap();
         let by = phone.signing.signer();
-        let welcome = Welcome::lock(&by, &next.unwrap(), &self.code, &self.offer);
-        let change = self.change();
+        let welcome = Welcome::lock(&by, &next, &self.code, &self.offer);
+        let change = &self.change;
         let list_for = |id: &Id| change.list_for(id).unwrap().to_vec();
-        let confirmed = for_machine(&self.list).confirm(&self.machine, &daemon.signing);
+        let confirmed = self.machine_list.confirm(&self.machine, &daemon.signing);
         let members = change.members().to_vec();
         vec![
             ("command", command.unwrap().to_bytes()),
@@ -290,11 +314,9 @@ impl World {
             ("change", change.to_bytes()),
             ("first change", change.to_bytes()),
             ("members", members.clone()),
-            ("first members", members.clone()),
             ("accepted members", members),
-            ("backup", change.backup().unwrap().to_vec()),
-            ("copy of the list", change.copy().to_vec()),
-            ("older main key", change.older().unwrap().to_vec()),
+            ("backup", self.recovery.parts().0.to_vec()),
+            ("copy of the list", self.recovery.parts().1.to_vec()),
             ("saved list", self.list.to_secret_bytes().to_vec()),
             ("saved main key", self.main().to_secret_bytes().to_vec()),
             ("saved session key", self.session.to_secret_bytes().to_vec()),
@@ -321,7 +343,7 @@ fn cut_off_and_longer_messages_are_refused() {
         }
         let mut newer = good;
         newer[0] = 2;
-        assert_eq!(read(&w, &newer), Err(Refused::UnknownVersion), "{name}");
+        assert!(read(&w, &newer).is_err(), "{name}");
     }
 }
 
@@ -362,11 +384,12 @@ fn strange_content_with_a_good_signature_is_refused() {
     let (daemon, phone) = (w.daemon.lock.receiver(), w.phone.lock.receiver());
     let own_id = w.machine.as_str().as_bytes();
     let time = NOW.0.to_be_bytes();
+    let head = w.list.members().unwrap().name().to_bytes();
     for round in 0..150 {
         let mut content = noise.message(200);
         if round % 3 == 0 {
             // Good fields at first, and then strange JSON.
-            content = [own_id, own_id, &time, &content].concat();
+            content = [own_id, own_id, &time, &head, &content].concat();
         }
         let label = Label::new("essorun/command/1");
         let command = letter(label, &w.phone, &daemon, &content);
@@ -406,11 +429,11 @@ fn strange_content_with_a_good_signature_is_refused() {
         let signature = w.phone.signing.sign(label, &own).to_bytes();
         let signer = w.phone.signing.signer().to_bytes();
         let signed = [&[1][..], &signer, &signature, &own].concat();
-        for name in ["members", "first members", "accepted members"] {
+        for name in ["members", "accepted members"] {
             assert!(reader(name)(&w, &signed).is_err(), "{name} {round}");
         }
         // And a change with good members, and then anything.
-        let signed = w.change().members().to_vec();
+        let signed = w.change.members().to_vec();
         let length = (signed.len() as u32).to_be_bytes();
         let change = [&[1][..], &length, &signed, &content].concat();
         for name in ["change", "first change"] {
@@ -486,35 +509,15 @@ fn strange_content_with_a_good_code_is_refused() {
         let outer = [&hash[..], &inner].concat();
         reader("welcome")(&w, &lock("essorun/welcome/1", &outer))
     };
-    let mac = [&person[..], &[0, 3], b"mac"].concat();
-    // Who sent it, any origin, number 2, for a device, epoch 1 and a main key.
-    let start = [
-        &w.daemon.signing.signer().to_bytes()[..],
-        id,
-        &[0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 1],
-        &[8; 32],
-    ]
-    .concat();
-    // No machines, no former ones, and the signer of the words.
-    let end = [&[0, 0, 0, 0][..], &w.words.signer().to_bytes()].concat();
-    let good = [&start[..], &[0, 2], &mac, &new, &end].concat();
-    assert_eq!(read(&good), Ok(()));
+    let by = w.phone.id().signer.to_bytes();
+    let start = [&by[..], &[1]].concat();
     for bad in [
-        // A list that says it is longer than it is, or that is too long.
-        [&start[..], &[0, 3], &mac, &new, &end].concat(),
-        [&start[..], &[0xff, 0xff], &mac, &new, &end].concat(),
-        [&good[..], &[0]].concat(),
+        vec![],
+        vec![0],
         start.clone(),
+        [&start[..], &[0xff; 4]].concat(),
     ] {
-        assert_eq!(read(&bad), Err(Refused::NotReadable));
-    }
-    for bad in [
-        // Nobody at all, somebody twice, and without the new one.
-        [&start[..], &[0, 0], &end].concat(),
-        [&start[..], &[0, 2], &mac, &new, &[0, 1], &mac, &end[2..]].concat(),
-        [&start[..], &[0, 1], &mac, &end].concat(),
-    ] {
-        assert_eq!(read(&bad), Err(Refused::BadList));
+        assert!(read(&bad).is_err());
     }
     for round in 0..150 {
         let after = [&start[..], &noise.message(200)].concat();

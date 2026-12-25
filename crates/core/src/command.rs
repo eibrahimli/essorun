@@ -26,7 +26,7 @@
 //! | the rest, locked | the content |
 //!
 //! The content is the id of the command (16), the machine (16), the moment
-//! (8, milliseconds since 1970) and the request as JSON.
+//! (8, milliseconds since 1970), the signed membership name (32), and JSON.
 //!
 //! [`LockedAnswer`] is a letter for the device that asked, with the label
 //! `essorun/answer/1`. Its content is the id of the command (16) and the reply
@@ -41,9 +41,11 @@ use crate::{
     CannotLock, Refused, Sender,
     api::{Moment, Reply, Request},
     bytes::{ID, Reader, VERSION, Writer},
+    devices::{DeviceList, Kind},
     id::Id,
-    keys::{LockKey, Receiver, Signer, SigningKey},
+    keys::{DeviceKeys, LockKey, Receiver, Signer, SigningKey},
     letter,
+    members::{MembersName, Role},
     sign::Label,
 };
 
@@ -89,21 +91,39 @@ impl fmt::Debug for Command {
 }
 
 impl Command {
-    /// `signing` is the key of this device, and `daemon` belongs to the machine
-    /// in `to`.
+    /// Use the device list that was accepted before sending this command.
     pub fn lock(
         &self,
         signing: &SigningKey,
+        list: &DeviceList,
+    ) -> Result<LockedCommand, CannotLock> {
+        let head = list.members()?;
+        if !head.is_device(&self.from) {
+            return Err(CannotLock::NotInList);
+        }
+        let daemon = list
+            .machines()
+            .iter()
+            .find(|daemon| daemon.id == self.to)
+            .ok_or(CannotLock::NotInList)?;
+        self.seal(signing, &daemon.device.receiver, head.name())
+    }
+
+    fn seal(
+        &self,
+        signing: &SigningKey,
         daemon: &Receiver,
+        head: MembersName,
     ) -> Result<LockedCommand, CannotLock> {
         if signing.signer() != self.from {
             return Err(CannotLock::OtherSigner);
         }
         let request = to_json(&self.request)?;
-        let content = Writer::with_space(2 * ID + 8 + request.len())
+        let content = Writer::with_space(2 * ID + 40 + request.len())
             .id(&self.id)
             .id(&self.to)
             .add(&self.sent.0.to_be_bytes())
+            .add(&head.to_bytes())
             .add(&request)
             .finish();
         Ok(LockedCommand {
@@ -142,21 +162,49 @@ impl LockedCommand {
         })
     }
 
-    /// For the daemon. `known_devices` are the devices of the user, without the
-    /// removed ones and without other machines. `seen` remembers the command,
-    /// so a good one opens only once.
+    /// A daemon checks its installed membership before accepting commands.
+    /// After loading from disk, resume with a trusted head or pair again. See
+    /// [`DeviceList::resume_machine`].
     pub fn open(
         &self,
-        key: &LockKey,
+        keys: &DeviceKeys,
         machine: &Id,
-        known_devices: &[Signer],
+        list: &DeviceList,
         now: Moment,
         seen: &mut impl SeenCommands,
     ) -> Result<Command, Refused> {
+        let head = list.members().map_err(|_| Refused::OtherMembers)?;
+        if list.kind() != Kind::Machine
+            || head.role(&keys.signing.signer()) != Some(Role::Machine(machine))
+        {
+            return Err(Refused::OtherMachine);
+        }
+        if !list.machine_ready() {
+            return Err(Refused::SyncRequired);
+        }
+        self.open_inner(
+            &keys.lock,
+            machine,
+            (&list.signers(), Some(list)),
+            now,
+            seen,
+        )
+    }
+
+    fn open_inner(
+        &self,
+        key: &LockKey,
+        machine: &Id,
+        known: (&[Signer], Option<&DeviceList>),
+        now: Moment,
+        seen: &mut impl SeenCommands,
+    ) -> Result<Command, Refused> {
+        let (known_devices, list) = known;
         let (from, content) = letter::open(COMMAND, key, known_devices, &self.letter)?;
         let mut reader = Reader::new(&content);
         let (id, to) = (reader.id()?, reader.id()?);
         let sent = Moment(i64::from_be_bytes(reader.array()?));
+        let name = MembersName::read(&mut reader)?;
         if to != *machine || self.machine != *machine {
             return Err(Refused::OtherMachine);
         }
@@ -172,6 +220,10 @@ impl LockedCommand {
         }
         if age < -MOST_AHEAD {
             return Err(Refused::FromTheFuture(sender()));
+        }
+        if let Some(list) = list.filter(|list| !list.knows(name)) {
+            let head = list.members().map_err(|_| Refused::OtherMembers)?;
+            return Err(Refused::OtherList(sender(), head.name()));
         }
         let request =
             serde_json::from_slice(reader.rest()).map_err(|_| Refused::UnknownRequest(sender()))?;
@@ -287,8 +339,20 @@ impl LockedAnswer {
         Self(bytes.to_vec())
     }
 
-    /// For the device that sent `command` to the machine of `daemon`.
-    pub fn open(&self, key: &LockKey, daemon: &Signer, command: &Id) -> Result<Answer, Refused> {
+    /// Open only answers from the machine that is currently registered.
+    pub fn open(
+        &self,
+        key: &LockKey,
+        list: &DeviceList,
+        machine: &Id,
+        command: &Id,
+    ) -> Result<Answer, Refused> {
+        list.members().map_err(|_| Refused::OtherMembers)?;
+        let daemon = list.present_signer(machine).ok_or(Refused::UnknownDevice)?;
+        self.open_inner(key, &daemon, command)
+    }
+
+    fn open_inner(&self, key: &LockKey, daemon: &Signer, command: &Id) -> Result<Answer, Refused> {
         let (_, content) = letter::open(ANSWER, key, &[*daemon], &self.0)?;
         let mut reader = Reader::new(&content);
         let id = reader.id()?;
@@ -310,7 +374,7 @@ fn to_json(content: &impl Serialize) -> Result<Zeroizing<Vec<u8>>, CannotLock> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{keys::DeviceKeys, testing::with_a_changed_bit};
+    use crate::testing::with_a_changed_bit;
 
     /// A phone, a machine and a clock.
     struct Try {
@@ -355,14 +419,18 @@ mod tests {
 
         fn lock(&self, command: &Command) -> LockedCommand {
             command
-                .lock(&self.phone.signing, &self.daemon.lock.receiver())
+                .seal(
+                    &self.phone.signing,
+                    &self.daemon.lock.receiver(),
+                    MembersName::FIRST,
+                )
                 .unwrap()
         }
 
         fn open(&mut self, locked: &LockedCommand) -> Result<Command, Refused> {
             let known = [self.phone.signing.signer()];
             let (key, seen) = (&self.daemon.lock, &mut self.seen);
-            locked.open(key, &self.machine, &known, self.now, seen)
+            locked.open_inner(key, &self.machine, (&known, None), self.now, seen)
         }
     }
 
@@ -383,7 +451,9 @@ mod tests {
         let mut command = t.command();
         command.from = server.signing.signer();
         let receiver = t.daemon.lock.receiver();
-        let locked = command.lock(&server.signing, &receiver).unwrap();
+        let locked = command
+            .seal(&server.signing, &receiver, MembersName::FIRST)
+            .unwrap();
         assert_eq!(t.open(&locked), Err(Refused::UnknownDevice));
 
         // It names the phone as the signer, and signs with its own key.
@@ -440,7 +510,8 @@ mod tests {
         let locked = t.lock(&t.command());
         let (tablet, now) = (SigningKey::random().signer(), t.now);
         for known in [&[][..], &[tablet]] {
-            let refused = locked.open(&t.daemon.lock, &t.machine, known, now, &mut t.seen);
+            let refused =
+                locked.open_inner(&t.daemon.lock, &t.machine, (known, None), now, &mut t.seen);
             assert_eq!(refused, Err(Refused::UnknownDevice));
         }
     }
@@ -505,7 +576,13 @@ mod tests {
             let locked = t.lock(&command);
             let mut seen = ByClock::default();
             let open = |now: i64, seen: &mut ByClock| {
-                locked.open(&t.daemon.lock, &t.machine, &known, Moment(now), seen)
+                locked.open_inner(
+                    &t.daemon.lock,
+                    &t.machine,
+                    (&known, None),
+                    Moment(now),
+                    seen,
+                )
             };
             assert!(open(t.now.0, &mut seen).is_ok());
             for passed in 0..2 * 24 * 6 {
@@ -551,7 +628,13 @@ mod tests {
         let known = [t.phone.signing.signer()];
         let command = t.command();
         let locked = t.lock(&command);
-        let refused = locked.open(&t.daemon.lock, &t.machine, &known, t.now, &mut FullDisk);
+        let refused = locked.open_inner(
+            &t.daemon.lock,
+            &t.machine,
+            (&known, None),
+            t.now,
+            &mut FullDisk,
+        );
         assert_eq!(refused, Err(Refused::NotSaved(t.sender(&command))));
     }
 
@@ -563,6 +646,7 @@ mod tests {
             .id(&id)
             .id(&t.machine)
             .add(&t.now.0.to_be_bytes())
+            .add(&MembersName::FIRST.to_bytes())
             .add(br#"{"fly":{"to":"the moon"}}"#)
             .finish();
         let receiver = t.daemon.lock.receiver();
@@ -582,9 +666,11 @@ mod tests {
     #[test]
     fn a_command_is_signed_by_the_device_that_it_names() {
         let t = Try::new();
-        let refused = t
-            .command()
-            .lock(&SigningKey::random(), &t.daemon.lock.receiver());
+        let refused = t.command().seal(
+            &SigningKey::random(),
+            &t.daemon.lock.receiver(),
+            MembersName::FIRST,
+        );
         assert_eq!(refused, Err(CannotLock::OtherSigner));
     }
 
@@ -600,7 +686,8 @@ mod tests {
             .unwrap();
         let locked = LockedAnswer::from_bytes(&locked.to_bytes());
         let (key, daemon) = (&t.phone.lock, t.daemon.signing.signer());
-        let open = |key: &LockKey, daemon: &Signer, command: &Id| locked.open(key, daemon, command);
+        let open =
+            |key: &LockKey, daemon: &Signer, command: &Id| locked.open_inner(key, daemon, command);
         assert_eq!(open(key, &daemon, &answer.command), Ok(answer.clone()));
 
         let refused = open(key, &daemon, &Id::random());
@@ -612,7 +699,7 @@ mod tests {
         assert_eq!(refused, Err(Refused::CannotOpen));
 
         for bad in with_a_changed_bit(&locked.to_bytes()) {
-            let refused = LockedAnswer::from_bytes(&bad).open(key, &daemon, &answer.command);
+            let refused = LockedAnswer::from_bytes(&bad).open_inner(key, &daemon, &answer.command);
             assert!(refused.is_err());
         }
     }

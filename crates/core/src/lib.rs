@@ -50,11 +50,10 @@ pub use refused::{CannotLock, Refused, Sender};
 #[cfg(test)]
 mod testing {
     use crate::{
-        Refused,
         devices::{DeviceList, Kind, Known},
         id::Id,
-        keys::{DeviceKeys, Signer},
-        members::Members,
+        keys::DeviceKeys,
+        members::{Change, ServerView},
         name::Name,
         recovery::RecoveryKey,
     };
@@ -81,40 +80,8 @@ mod testing {
 
     /// Somebody with keys, and the list that this one has now.
     pub struct Person {
-        pub keys: DeviceKeys,
         pub known: Known,
         pub list: DeviceList,
-    }
-
-    impl Person {
-        pub fn signer(&self) -> Signer {
-            self.known.device.signer
-        }
-
-        /// What the server has when it is as new as this list.
-        pub fn server(&self) -> Members {
-            self.list.members().unwrap()
-        }
-
-        pub fn send(&self, list: &DeviceList, to: &Person) -> Vec<u8> {
-            list.lock(&self.keys.signing, &to.known).unwrap()
-        }
-
-        pub fn get(&mut self, locked: &[u8]) -> Result<Signer, Refused> {
-            let (list, by) = self.list.open_next(&self.keys, locked)?;
-            self.list = list;
-            Ok(by)
-        }
-
-        /// The next list with a new device in it.
-        pub fn adds(&self, name: &str) -> DeviceList {
-            let (_, new) = known(name);
-            self.list.with(Kind::Device, new, &self.server()).unwrap()
-        }
-
-        pub fn removes(&self, other: &Person) -> DeviceList {
-            self.list.without(&other.signer(), &self.server()).unwrap()
-        }
     }
 
     /// A Mac, a phone and a tablet, and one machine. All of them have list 4.
@@ -122,18 +89,19 @@ mod testing {
         let words = RecoveryKey::random();
         let [mac, phone, tablet, vps] = ["mac", "phone", "tablet", "vps"].map(known);
         let mut list = DeviceList::first(mac.1.clone(), &words);
+        Change::start(&mut list, &mac.0.signing, &words).unwrap();
         for (kind, new) in [
             (Kind::Device, &phone.1),
             (Kind::Device, &tablet.1),
             (Kind::Machine, &vps.1),
         ] {
-            let server = list.members().unwrap();
+            let server = list.check_members(ServerView::new(&[], None)).unwrap();
             list = list.with(kind, new.clone(), &server).unwrap();
+            Change::new(&mut list, &server, &mac.0.signing, None).unwrap();
         }
         assert_eq!(list.number(), 4);
-        let people = [mac, phone, tablet, vps].map(|(keys, known)| Person {
+        let people = [mac, phone, tablet, vps].map(|(_, known)| Person {
             list: list.view_for(&known).unwrap(),
-            keys,
             known,
         });
         (people, words)
