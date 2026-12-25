@@ -66,13 +66,19 @@ pub async fn remote(project: &Project) -> Result<Option<Remote>> {
         return Ok(None);
     };
     check_push_remote(&git, &project.main_branch, &remote.name).await?;
-    let endpoint = git.run("read the address of the remote", &[
-        "ls-remote", "--get-url", "--", &remote.name,
-    ]).await?;
+    let endpoint = git
+        .run(
+            "read the address of the remote",
+            &["ls-remote", "--get-url", "--", &remote.name],
+        )
+        .await?;
     let endpoint = line(&endpoint);
-    let push = git.run("read where Git pushes", &[
-        "remote", "get-url", "--push", "--all", &remote.name,
-    ]).await?;
+    let push = git
+        .run(
+            "read where Git pushes",
+            &["remote", "get-url", "--push", "--all", &remote.name],
+        )
+        .await?;
     if !line(&push).lines().eq([endpoint.as_str()]) {
         return Err(different_remote());
     }
@@ -104,7 +110,10 @@ fn different_remote() -> Error {
 fn safe_endpoint(endpoint: &str) -> Result<()> {
     if let Some((scheme, rest)) = endpoint.split_once("://")
         && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
-        && (rest.split('/').next().is_some_and(|host| host.contains('@'))
+        && (rest
+            .split('/')
+            .next()
+            .is_some_and(|host| host.contains('@'))
             || rest.contains(['?', '#']))
     {
         return Err(Error::NotPublished(
@@ -165,22 +174,46 @@ pub async fn push_run(
     if already_there(&found, &branch, commit)? {
         return Ok(());
     }
-    let missing = || Error::NotPublished(format!(
-        "Git could not check the remote branch \"{}\". Run git fetch and then essorun job retry.",
-        remote.main_branch
-    ));
+    let missing = || {
+        Error::NotPublished(format!(
+            "Git could not check the remote branch \"{}\". Run git fetch and then essorun job retry.",
+            remote.main_branch
+        ))
+    };
     let tip = branch_at(&found, &base).ok_or_else(missing)?;
-    if git.ask(&["cat-file", "-e", &format!("{tip}^{{commit}}")]).await?.is_none() {
+    if git
+        .ask(&["cat-file", "-e", &format!("{tip}^{{commit}}")])
+        .await?
+        .is_none()
+    {
         let fetch = [
-            "fetch", "--quiet", "--no-tags", "--no-prune", "--no-recurse-submodules",
-            "--no-write-fetch-head", "--no-auto-maintenance", "--refmap=", "--", TARGET, &base,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-prune",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--refmap=",
+            "--",
+            TARGET,
+            &base,
         ];
         talk(project, &remote.address, &fetch, end, longest).await?;
     }
-    let list = ["--no-replace-objects", "rev-list", "--max-count=2", commit, "--not", tip, "--"];
+    let list = [
+        "--no-replace-objects",
+        "rev-list",
+        "--max-count=2",
+        commit,
+        "--not",
+        tip,
+        "--",
+    ];
     let new = git.ask(&list).await?.ok_or_else(missing)?;
     if !new.is_empty()
-        && (line(&new) != commit || find_commit(project, workspace, run_line).await?.as_deref() != Some(commit))
+        && (line(&new) != commit
+            || find_commit(project, workspace, run_line).await?.as_deref() != Some(commit))
     {
         return Err(Error::NotPublished(
             "The branch contains commits from outside this run that are missing on the remote.              Use essorun where to find the workspace and check its Git history."
@@ -210,8 +243,10 @@ pub async fn push(
 fn branch_at<'a>(refs: &'a [u8], branch: &str) -> Option<&'a str> {
     std::str::from_utf8(refs).ok()?.lines().find_map(|line| {
         let (commit, name) = line.split_once('\t')?;
-        (name == branch && matches!(commit.len(), 40 | 64)
-            && commit.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(commit)
+        (name == branch
+            && matches!(commit.len(), 40 | 64)
+            && commit.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then_some(commit)
     })
 }
 
@@ -245,7 +280,9 @@ async fn send(
         TARGET,
         &what,
     ];
-    talk(project, address, &push, end, longest).await.map(|_| ())
+    talk(project, address, &push, end, longest)
+        .await
+        .map(|_| ())
 }
 
 const OTHER_COMMITS: &str = "The remote already has this branch with other commits, and Essorun \

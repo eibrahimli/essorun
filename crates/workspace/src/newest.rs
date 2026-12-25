@@ -45,7 +45,9 @@ async fn newest_within(
     let local = git.commit_of(&format!("refs/heads/{main}")).await?;
     let Some(remote) = remote_of(&git, main).await? else {
         if remote_only {
-            return Err(Error::NotPublished("The run has no remote branch to start from.".into()));
+            return Err(Error::NotPublished(
+                "The run has no remote branch to start from.".into(),
+            ));
         }
         return Ok((local.ok_or_else(missing)?, Source::LocalNoRemote));
     };

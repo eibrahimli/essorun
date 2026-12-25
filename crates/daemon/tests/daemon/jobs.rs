@@ -275,13 +275,20 @@ fn a_job_starts_at_its_time_and_commits_on_its_own_branch() {
     // In a block of code, "@ada" tells nobody anything.
     let payload: Value = serde_json::from_str(&jobs.read("pull-text")).unwrap();
     let block = "```text\nI wrote it for @ada\n```\n";
-    assert_eq!(payload["body"], format!("The last answer of the agent:\n\n{block}"));
+    assert_eq!(
+        payload["body"],
+        format!("The last answer of the agent:\n\n{block}")
+    );
     assert_eq!(payload["head"], branch);
     assert_eq!(payload["base"], "main");
     assert_eq!(payload["title"], "nightly: write new hello");
     let asked = jobs.read("gh.log");
     let create = asked.lines().last().unwrap();
-    for part in ["api repos/ada/my-app/pulls", "--hostname github.com", "--input -"] {
+    for part in [
+        "api repos/ada/my-app/pulls",
+        "--hostname github.com",
+        "--input -",
+    ] {
         assert!(create.contains(part), "{part} is not in {create}");
     }
     assert!(!ran.exists(), "{}", jobs.read("hooks-ran"));
@@ -643,7 +650,9 @@ fn an_interrupted_run_goes_on_only_after_continue() {
     let paused = jobs.last_run(&job).unwrap();
     assert_eq!(paused.state, RunState::Interrupted);
     assert!(paused.commit.is_none());
-    let go_on = || Request::Continue { session: session.clone() };
+    let go_on = || Request::Continue {
+        session: session.clone(),
+    };
     assert_eq!(jobs.machine.ask(go_on()), Reply::Done);
     jobs.wait_for(&job, RunState::Checking);
     let busy = jobs.machine.try_to_say(&session, "say no");

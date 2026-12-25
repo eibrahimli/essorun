@@ -154,9 +154,10 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
             again: again.map(|word| from_word(&word)).transpose()?,
             failed_checks,
             worked: u64::try_from(worked).unwrap_or(0),
-            remote: remote.zip(base).zip(endpoint).map(|((address, base), endpoint)| {
-                (address, base, endpoint)
-            }),
+            remote: remote
+                .zip(base)
+                .zip(endpoint)
+                .map(|((address, base), endpoint)| (address, base, endpoint)),
             pushed,
         })
     };
@@ -197,7 +198,10 @@ pub(super) fn active(db: &Connection, job: &Id) -> Result<Option<RunInfo>> {
          ORDER BY runs.key DESC LIMIT 1"
     );
     let mut find = db.prepare_cached(&sql)?;
-    let found = find.query_row([job.as_str()], read).optional()?.transpose()?;
+    let found = find
+        .query_row([job.as_str()], read)
+        .optional()?
+        .transpose()?;
     Ok(found.map(|run| run.info))
 }
 
@@ -328,7 +332,10 @@ pub(super) fn go_on(
     let sql = "SELECT again, check_prompt FROM runs WHERE session = ? AND state = ?";
     let interrupted = to_word(RunState::Interrupted)?;
     let found = db.query_row(sql, params![session, interrupted], |row| {
-        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+        ))
     });
     let Some((again, check_prompt)) = found.optional()? else {
         return Ok(false);

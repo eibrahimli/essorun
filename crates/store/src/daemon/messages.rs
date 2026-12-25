@@ -146,9 +146,10 @@ impl DaemonStore {
                 return Ok(None);
             };
             save_state(db, key, &Change::to(SessionState::Working), at)?;
-            let after = db.query_row("SELECT newest FROM sessions WHERE key = ?", [key], |row| {
-                row.get(0)
-            })?;
+            let after =
+                db.query_row("SELECT newest FROM sessions WHERE key = ?", [key], |row| {
+                    row.get(0)
+                })?;
             let receipt = Receipt {
                 id: to_id(id)?,
                 session: session.clone(),
@@ -181,7 +182,10 @@ impl DaemonStore {
             leave_sending(db, message, word)?;
             let key = known_key(db, &message.session)?;
             let through = history::append(db, key, items, at)?;
-            if matches!(runs::state_of(db, key)?, Some(RunState::Working | RunState::NeedsYou)) {
+            if matches!(
+                runs::state_of(db, key)?,
+                Some(RunState::Working | RunState::NeedsYou)
+            ) {
                 let sql = r#"UPDATE runs SET answer_start = ?2, answer_end = ?3 WHERE session = ?1
                     AND EXISTS (SELECT 1 FROM entries WHERE session = ?1 AND number > ?2
                                 AND number <= ?3 AND item GLOB '{"text"*')"#;
@@ -263,7 +267,9 @@ impl DaemonStore {
 
     pub fn task_waits(&self, session: &Id) -> Result<bool> {
         let sql = "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ? AND state = 'waiting')";
-        Ok(self.db.query_row(sql, [session.as_str()], |row| row.get(0))?)
+        Ok(self
+            .db
+            .query_row(sql, [session.as_str()], |row| row.get(0))?)
     }
 }
 

@@ -270,7 +270,10 @@ fn a_run_that_could_not_begin_is_carried_out_when_the_user_goes_on() {
     std::fs::write(network, "").unwrap();
     go_on(&jobs, &session);
     let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
-    assert!(run.commit.is_some() && run.pull_request.is_some(), "{run:?}");
+    assert!(
+        run.commit.is_some() && run.pull_request.is_some(),
+        "{run:?}"
+    );
 }
 
 /// Many people fetch from the project of somebody else and push to a copy of their

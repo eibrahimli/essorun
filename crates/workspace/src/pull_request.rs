@@ -62,7 +62,9 @@ impl PullRequest {
     }
 
     fn host_and_path(&self) -> (&str, &str) {
-        self.repository.split_once('/').expect("a host and path were checked")
+        self.repository
+            .split_once('/')
+            .expect("a host and path were checked")
     }
 
     /// Checks the login for this host. Exit status is all that we read.
@@ -198,7 +200,8 @@ async fn gh(host: &str, args: &[String], input: Input) -> Result<String> {
     let path = gh_path(host)?;
     let args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let answer = run_alone(LONGEST, command(&path, &args), input).await?;
-    let answer = answer.ok_or_else(|| Error::NotPublished("GitHub did not answer in time.".into()))?;
+    let answer =
+        answer.ok_or_else(|| Error::NotPublished("GitHub did not answer in time.".into()))?;
     if answer.status.success() {
         return Ok(String::from_utf8_lossy(&answer.output).into_owned());
     }

@@ -294,7 +294,13 @@ async fn start(
         Input::File(file) => (file.into(), None),
         Input::Text(text) => (Stdio::piped(), Some(text)),
     };
-    let output = || if capture { Stdio::piped() } else { Stdio::null() };
+    let output = || {
+        if capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        }
+    };
     let mut child = command
         .stdin(stdin)
         .stdout(output())

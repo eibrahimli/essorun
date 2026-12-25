@@ -95,13 +95,19 @@ impl Session {
         let failed = |error: Error| Break::Failed(error.to_string());
         let mut branches = Vec::new();
         if job.result == JobResult::PullRequest {
-            let remote = self.patiently(project.remote()).await?.map_err(failed)?
+            let remote = self
+                .patiently(project.remote())
+                .await?
+                .map_err(failed)?
                 .ok_or_else(|| Break::Failed(words::sentence(words::NO_REMOTE)))?;
-            branches = self.patiently(project.remote_branches(&remote, self.hub.limits.push)).await?;
+            branches = self
+                .patiently(project.remote_branches(&remote, self.hub.limits.push))
+                .await?;
             let id = self.id.clone();
             self.save(move |store| {
                 store.set_remote(&id, &remote.address, &remote.main_branch, &remote.endpoint)
-            }).await?;
+            })
+            .await?;
         }
         // The store has chosen a name that no other session has. But the user can
         // have a branch with this name.
@@ -176,18 +182,31 @@ impl Session {
         self.wait_for_place().await?;
         let details = self.details().await?;
         let (hub, name, workspace) = (
-            self.hub.clone(), details.info.project.clone(), workspace_of(&details),
+            self.hub.clone(),
+            details.info.project.clone(),
+            workspace_of(&details),
         );
-        let look = self.patiently(async move {
-            let project = open_project(&hub, &name, Needs::Nothing).await
-                .map_err(|error| error.to_string())?;
-            if project.new_commit(&workspace).await.map_err(|error| error.to_string())?.is_some() {
-                return Ok(true);
-            }
-            let work = hub.workspaces.unmerged(&project, &workspace).await
-                .map_err(|error| error.to_string())?;
-            Ok::<_, String>(work.files > 0)
-        }).await?;
+        let look = self
+            .patiently(async move {
+                let project = open_project(&hub, &name, Needs::Nothing)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if project
+                    .new_commit(&workspace)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_some()
+                {
+                    return Ok(true);
+                }
+                let work = hub
+                    .workspaces
+                    .unmerged(&project, &workspace)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok::<_, String>(work.files > 0)
+            })
+            .await?;
         match look {
             Ok(true) => {}
             Ok(false) => return self.step(Self::nothing_changed()).await,
@@ -300,7 +319,11 @@ impl Session {
                 log::session(&self.id, "the work could not be committed");
                 let reason = format!("The work could not be committed. {reason}");
                 let all = outcome.reason.iter().cloned().chain([reason]);
-                let again = if job.check { RunState::Checking } else { RunState::Committing };
+                let again = if job.check {
+                    RunState::Checking
+                } else {
+                    RunState::Committing
+                };
                 self.failed_at(again, all.collect::<Vec<_>>().join(" "))
             }
             Ok(Committed::NothingChanged) if is_good => Self::nothing_changed(),
@@ -377,7 +400,11 @@ impl Session {
                 .with_run(RunChange::because(RunState::Failed, &text));
             return self.step(next).await;
         };
-        let remote = Remote { address, main_branch, endpoint };
+        let remote = Remote {
+            address,
+            main_branch,
+            endpoint,
+        };
         if !run.pushed {
             let (hub, id, name) = (self.hub.clone(), self.id.clone(), details.info.project);
             let remote = remote.clone();

@@ -233,12 +233,18 @@ impl Tool {
     async fn latest_retry(&self, info: &JobInfo) -> Result<Request> {
         let mut before = None;
         loop {
-            let request = Request::Runs { job: info.job.id.clone(), before, most: PAGE };
+            let request = Request::Runs {
+                job: info.job.id.clone(),
+                before,
+                most: PAGE,
+            };
             let Reply::Runs(runs) = self.line.ask(&request).await? else {
                 return Err(strange());
             };
             if let Some(run) = runs.iter().find(|run| run.state != RunState::Skipped) {
-                return Ok(Request::RetryRun { run: run.id.clone() });
+                return Ok(Request::RetryRun {
+                    run: run.id.clone(),
+                });
             }
             before = runs.last().map(|run| run.id.clone());
             if before.is_none() {

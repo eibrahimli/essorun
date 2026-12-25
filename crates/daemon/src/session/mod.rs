@@ -500,17 +500,21 @@ impl Session {
         }
         let what = match state {
             Some(RunState::Checking) => format!(
-                "You stopped the check. Run essorun continue {} to run it again.", self.id
+                "You stopped the check. Run essorun continue {} to run it again.",
+                self.id
             ),
             Some(RunState::Pushing) => format!(
                 "You stopped the run. The branch or pull request may already be on the remote. \
-                 Run essorun job retry {} to finish this step.", self.id
+                 Run essorun job retry {} to finish this step.",
+                self.id
             ),
             Some(RunState::Committing) => format!(
-                "You stopped the run. Run essorun job retry {} to finish this step.", self.id
+                "You stopped the run. Run essorun job retry {} to finish this step.",
+                self.id
             ),
             Some(_) => format!(
-                "You stopped it before the message was sent. {}", words::continue_run(&self.id)
+                "You stopped it before the message was sent. {}",
+                words::continue_run(&self.id)
             ),
             None => "You stopped it before the message was sent.".into(),
         };
@@ -807,10 +811,11 @@ impl Session {
             self.patiently(step).await?.map_err(Break::Failed)?;
         }
         let run = self.look_up(|store, id| store.run(id)).await?;
-        let run = run.as_ref().filter(|run| {
-            !run.info.state.is_over() || run.info.state == RunState::Interrupted
-        });
-        let remote_only = run.and_then(|run| run.settings.as_ref())
+        let run = run
+            .as_ref()
+            .filter(|run| !run.info.state.is_over() || run.info.state == RunState::Interrupted);
+        let remote_only = run
+            .and_then(|run| run.settings.as_ref())
             .is_some_and(|job| job.result == JobResult::PullRequest);
         let details = match run {
             Some(run) => self.plan_run(details, run).await?,
@@ -935,7 +940,10 @@ impl Session {
                     let reason = "The session could not be deleted, so the run was stopped.";
                     let text = format!("{reason} {}", words::continue_run(&self.id));
                     let mut step = RunChange::because(RunState::Interrupted, reason);
-                    if matches!(run.info.state, RunState::Checking | RunState::Committing | RunState::Pushing) {
+                    if matches!(
+                        run.info.state,
+                        RunState::Checking | RunState::Committing | RunState::Pushing
+                    ) {
                         step.again = Some(run.info.state);
                     }
                     let next = Change::because(SessionState::Interrupted, text).with_run(step);
