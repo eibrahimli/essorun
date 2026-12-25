@@ -45,7 +45,7 @@ One file for each important choice: what was chosen, why, what else was possible
 ## Adding a decision
 
 1. Copy [the template](template.md) and give it the next number.
-2. Add a row to the right table above.
+2. Add a row to one of the tables above. Decisions about the apps go in the second one.
 3. Open a pull request, as described in [CONTRIBUTING.md](../../CONTRIBUTING.md).
 
 An accepted decision is not rewritten. When a choice changes, write a new decision and set the status of the old one to "replaced by" with a link.
