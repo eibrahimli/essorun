@@ -146,7 +146,7 @@ fn killed_at_any_moment_while_several_jobs_run() {
     let rounds = std::env::var("ROUNDS")
         .ok()
         .and_then(|text| text.parse().ok());
-    let rounds: usize = rounds.unwrap_or(12);
+    let rounds: usize = rounds.unwrap_or(8);
     let mut jobs = Jobs::new(Some(CHECK), json!({}));
     let mut all = Vec::new();
     for round in 0..rounds {

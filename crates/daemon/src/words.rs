@@ -345,6 +345,61 @@ mod tests {
         );
     }
 
+    fn job(name: &str, message: &str) -> JobSettings {
+        serde_json::from_value(serde_json::json!({
+            "id": Id::random(), "name": name, "project": "p", "agent": "codex",
+            "message": message, "result": "commit", "check": false,
+            "schedule": { "repeat": { "daily": { "time": "07:15" } }, "zone": "Asia/Tokyo" },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn every_name_of_a_job_makes_a_good_branch() {
+        // 24 December 2026, 07:15 in Tokyo.
+        let at = Moment(1_798_064_100_000);
+        for (name, expected) in [
+            ("nightly", "nightly"),
+            ("Update it, now!", "Update-it-now"),
+            ("../..@{-1}.lock", "1-lock"),
+            ("\u{e4}\u{f6}", "job"),
+            (&"x".repeat(64), &"x".repeat(40)),
+        ] {
+            let branch = run_branch(&job(name, "a"), at);
+            assert_eq!(branch, format!("essorun/{expected}/2026-12-24-0715"));
+        }
+    }
+
+    #[test]
+    fn a_run_is_named_after_its_job_and_its_task() {
+        let task = "\n  Fix the \u{202e}bug \nand more";
+        assert_eq!(run_title(&job("nightly", task)), "nightly: Fix the bug");
+        assert_eq!(run_title(&job("Fix", task)), "Fix the bug");
+        assert_eq!(
+            commit_message(&job("nightly", task), "Essorun-Run: 1"),
+            "nightly\n\nFix the bug\n\nEssorun-Run: 1\n"
+        );
+    }
+
+    #[test]
+    fn the_agent_gets_the_last_part_of_a_long_output() {
+        let long = format!("begin{}the reason", "\u{e4}".repeat(LONGEST_OUTPUT));
+        let text = check_failed("npm test", "It ended with the code 1.", &long);
+        assert!(text.contains("npm test") && text.contains("the code 1. The last part of its"));
+        assert!(text.contains("the reason") && !text.contains("begin"));
+        assert!(text.len() < LONGEST_OUTPUT + 300);
+        assert!(check_failed("a", "b", " ").contains("It wrote nothing."));
+    }
+
+    #[test]
+    fn a_time_is_written_in_the_largest_unit() {
+        let time = |seconds| time(Duration::from_secs(seconds));
+        assert_eq!(time(3 * 3600), "3 hours");
+        assert_eq!(time(30 * 60), "30 minutes");
+        assert_eq!(time(61), "61 seconds");
+        assert_eq!(time(0), "0 seconds");
+    }
+
     #[test]
     fn a_title_is_one_short_line() {
         assert_eq!(title("\n  Fix the bug  \nand more"), "Fix the bug");
