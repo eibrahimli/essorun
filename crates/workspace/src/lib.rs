@@ -248,7 +248,10 @@ fn open_up(parent: impl AsFd, name: &(impl nix::NixPath + ?Sized)) -> io::Result
     let folder = match openat(&parent, name, flags | OFlag::O_RDONLY, Mode::empty()) {
         Ok(folder) => folder,
         Err(Errno::ENOTDIR | Errno::ELOOP | Errno::ENOENT) => return Ok(()),
-        Err(Errno::EACCES) => reopen_directory(&parent, name, flags)?,
+        Err(Errno::EACCES) => {
+            make_readable(&parent, name)?;
+            openat(&parent, name, flags | OFlag::O_RDONLY, Mode::empty())?
+        }
         Err(error) => return Err(error.into()),
     };
     let mode = Mode::from_bits_truncate(fstat(&folder)?.st_mode);
@@ -265,49 +268,19 @@ fn open_up(parent: impl AsFd, name: &(impl nix::NixPath + ?Sized)) -> io::Result
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn reopen_directory(
-    parent: impl AsFd,
-    name: &(impl nix::NixPath + ?Sized),
-    flags: nix::fcntl::OFlag,
-) -> io::Result<std::os::fd::OwnedFd> {
+/// Nobody may read this folder, so it cannot be opened to change its rights.
+/// Changes them by name. A link in its place is never followed.
+fn make_readable(parent: impl AsFd, name: &(impl nix::NixPath + ?Sized)) -> io::Result<()> {
     use nix::{
-        fcntl::{OFlag, openat},
-        sys::stat::Mode,
-    };
-    use std::{fs::Permissions, os::fd::AsRawFd};
-
-    // O_PATH can open a directory without read permission. Proc gives access
-    // to that exact inode even if the original name has since changed.
-    let reference = openat(parent, name, flags | OFlag::O_PATH, Mode::empty())?;
-    let path = PathBuf::from(format!("/proc/self/fd/{}", reference.as_raw_fd()));
-    fs::set_permissions(&path, Permissions::from_mode(0o700))?;
-    Ok(nix::fcntl::open(
-        &path,
-        OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )?)
-}
-
-#[cfg(target_os = "macos")]
-fn reopen_directory(
-    parent: impl AsFd,
-    name: &(impl nix::NixPath + ?Sized),
-    flags: nix::fcntl::OFlag,
-) -> io::Result<std::os::fd::OwnedFd> {
-    use nix::{
-        fcntl::{OFlag, openat},
-        libc::O_EVTONLY,
-        sys::stat::Mode,
+        fcntl::AtFlags,
+        sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, fstatat},
     };
 
-    // An event-only descriptor can name the directory for fchmod.
-    Ok(openat(
-        parent,
-        name,
-        flags | OFlag::from_bits_retain(O_EVTONLY),
-        Mode::empty(),
-    )?)
+    let data = fstatat(&parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    if SFlag::from_bits_truncate(data.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFDIR {
+        fchmodat(&parent, name, Mode::S_IRWXU, FchmodatFlags::NoFollowSymlink)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
