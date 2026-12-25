@@ -81,7 +81,7 @@ essorun runs nightly
 
 - **When:** `--daily --time 02:30`, `--days mon-fri --time 07:15`, `--once 2026-12-24 --time 07:15` or `--every 6h`. `--zone Europe/Berlin` chooses a time zone. Without it, the one of this machine counts.
 - **What happens with the work:** Essorun commits it on the branch of the run. With `--pull-request` it also pushes this branch and opens a pull request. [Read first what this can publish](security.md#jobs-that-make-a-pull-request).
-- **`--pull-request`** needs [GitHub's program `gh`](https://cli.github.com), signed in on this machine with `gh auth login`. Essorun looks at this when you add the job. The run starts from the main branch of the remote, so commits that only this machine has are never in it. When the remote does not answer, it starts from the last version that Git has from there. It does not work when you fetch from one project and push to another one, such as your own copy.
+- **`--pull-request`** needs [GitHub's program `gh`](https://cli.github.com), signed in on this machine with `gh auth login`. Essorun looks at this when you add the job. The run starts from the main branch of the remote, so commits that only this machine has are never in it. When the remote does not answer, it starts from the last version that Git has from there. It does not work when you fetch from one project and push to another one, such as your own copy, or to several at once. When you change the remote while a run works, nothing is pushed.
 - **`--check`** runs the check command of the project when the agent is done. When it fails, the agent tries to repair its work. After three failed checks the run has failed, and its work is still committed.
 - When the agent changed nothing, there is no check, no commit and no pull request.
 - The agent can ask you something, as in every session. Then the run waits for your answer.
@@ -99,7 +99,7 @@ essorun runs nightly
 
 A run and its session have the same id. `essorun runs` and `essorun list` show its first letters.
 
-**After you stop a run, or when it could not go on, it waits for you.** You can write to the agent, but that is only a talk: nothing is checked, committed or published. Only `continue` lets the run go on to its end. When a message of yours still waits, `continue` sends this message first, and the run goes on when you continue once more.
+**After you stop a run, or when it could not go on, it waits for you.** You can write to the agent, but that is only a talk: nothing is checked, committed or published. Only `continue` lets the run go on to its end. When a message of yours still waits, `continue` sends this message first, and the run goes on when you continue once more. While a run works, such a message waits until the run is over, so the answer to it is never published.
 
 `job retry` repeats a failed commit, push or pull request. When the commit failed and the job has a check, it begins with the check. When you stopped a run during the push, the branch or the pull request may already be there. `job retry` looks for both and never makes a second one.
 
