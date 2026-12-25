@@ -18,9 +18,8 @@ mod stage;
 pub use pull_request::{PullRequest, harmless, quoted};
 
 use std::{
-    fs::{self, Permissions},
-    io,
-    os::unix::fs::PermissionsExt,
+    fs, io,
+    os::{fd::AsFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -157,6 +156,11 @@ impl Project {
         place::read(self, commit, file).await
     }
 
+    /// The submodule folders named by a commit of this project.
+    pub async fn submodules(&self, commit: &str) -> Result<Vec<PathBuf>> {
+        place::submodules(self, commit).await
+    }
+
     pub async fn unmerged(&self, workspace: &Workspace) -> Result<Unmerged> {
         place::unmerged(self, workspace).await
     }
@@ -258,27 +262,122 @@ fn program(name: &str) -> Option<PathBuf> {
         })
 }
 
-/// Deletes a folder. Links are deleted and never followed.
-fn delete(folder: &Path) -> io::Result<()> {
+/// Deletes a folder, including read-only directories. The parent must be
+/// trusted. Links within the tree, including a link in place of the folder
+/// itself, are unlinked.
+pub fn remove_tree(folder: &Path) -> io::Result<()> {
+    // Drop a trailing slash or dot, which could make a link get followed.
+    let folder = match (folder.parent(), folder.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a folder name",
+            ));
+        }
+    };
     for _ in 0..3 {
-        match fs::remove_dir_all(folder) {
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => open_up(folder)?,
+        match fs::remove_dir_all(&folder) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                open_up(nix::fcntl::AT_FDCWD, &folder)?;
+            }
             Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             done => return done,
         }
     }
-    fs::remove_dir_all(folder)
+    match fs::remove_dir_all(&folder) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
 }
 
-/// Some programs make read-only folders, and nothing in them can be deleted.
-fn open_up(folder: &Path) -> io::Result<()> {
-    let data = folder.symlink_metadata()?;
-    if data.is_dir() {
-        fs::set_permissions(folder, Permissions::from_mode(0o700))?;
-        for entry in fs::read_dir(folder)? {
-            open_up(&entry?.path())?;
+/// Open each directory relative to its already open parent. Chmod the
+/// descriptor, so replacing an entry with a link cannot redirect the change.
+fn open_up(parent: impl AsFd, name: &(impl nix::NixPath + ?Sized)) -> io::Result<()> {
+    use nix::{
+        dir::Dir,
+        errno::Errno,
+        fcntl::{OFlag, openat},
+        sys::stat::{Mode, fchmod, fstat},
+    };
+
+    let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let folder = match openat(&parent, name, flags | OFlag::O_RDONLY, Mode::empty()) {
+        Ok(folder) => folder,
+        Err(Errno::ENOTDIR | Errno::ELOOP | Errno::ENOENT) => return Ok(()),
+        Err(Errno::EACCES) => {
+            make_readable(&parent, name)?;
+            openat(&parent, name, flags | OFlag::O_RDONLY, Mode::empty())?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mode = Mode::from_bits_truncate(fstat(&folder)?.st_mode);
+    if !mode.contains(Mode::S_IRWXU) {
+        fchmod(&folder, mode | Mode::S_IRWXU)?;
+    }
+    for entry in Dir::openat(&folder, c".", flags | OFlag::O_RDONLY, Mode::empty())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name != c"." && name != c".." {
+            open_up(&folder, name)?;
         }
     }
     Ok(())
+}
+
+/// Nobody may read this folder, so it cannot be opened to change its rights.
+/// Changes them by name. A link in its place is never followed.
+fn make_readable(parent: impl AsFd, name: &(impl nix::NixPath + ?Sized)) -> io::Result<()> {
+    use nix::{
+        fcntl::AtFlags,
+        sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, fstatat},
+    };
+
+    let data = fstatat(&parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    if SFlag::from_bits_truncate(data.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFDIR {
+        fchmodat(&parent, name, Mode::S_IRWXU, FchmodatFlags::NoFollowSymlink)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs::Permissions, os::unix::fs::symlink};
+
+    #[test]
+    fn deleting_read_only_folders_leaves_link_targets_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = home.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let file = outside.join("keep");
+        fs::write(&file, "keep").unwrap();
+        fs::set_permissions(&outside, Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(&file, Permissions::from_mode(0o640)).unwrap();
+
+        let folder = home.path().join("delete");
+        let nested = folder.join("read-only");
+        fs::create_dir_all(&nested).unwrap();
+        symlink(&outside, nested.join("link")).unwrap();
+        fs::hard_link(&file, nested.join("hard-link")).unwrap();
+        fs::set_permissions(&nested, Permissions::from_mode(0o555)).unwrap();
+        let unreadable = folder.join("unreadable");
+        fs::create_dir(&unreadable).unwrap();
+        fs::write(unreadable.join("file"), "temporary").unwrap();
+        fs::set_permissions(&unreadable, Permissions::from_mode(0o000)).unwrap();
+        remove_tree(&folder).unwrap();
+        assert!(!folder.exists());
+
+        symlink(&outside, &folder).unwrap();
+        // A trailing slash must not turn a link into a directory to traverse.
+        remove_tree(&folder.join("")).unwrap();
+        assert!(!folder.is_symlink());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+        assert_eq!(
+            outside.metadata().unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+    }
 }

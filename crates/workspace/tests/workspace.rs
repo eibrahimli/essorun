@@ -23,6 +23,52 @@ const SETUP: &str = r#"
     printf 'gold\n' > .env && chmod 600 .env &&
     mkdir -p data/deep && echo x > data/deep/x && ln -s deep/x data/link && chmod 750 data/deep/x"#;
 
+const SUBMODULES: [&str; 2] = ["vendor/deep/library", "vendor/space here"];
+
+fn add_submodule_entries(folder: &Path) -> String {
+    let commit = sh(folder, "git rev-parse HEAD");
+    for path in SUBMODULES {
+        sh(
+            folder,
+            &format!("git update-index --add --cacheinfo '160000,{commit},{path}'"),
+        );
+    }
+    sh(folder, "git commit -q -m submodules && git rev-parse HEAD")
+}
+
+#[tokio::test]
+async fn submodule_paths_come_from_the_selected_commit() {
+    let folder = tempfile::tempdir().unwrap();
+    sh(folder.path(), SETUP);
+    let earlier = sh(folder.path(), "git rev-parse HEAD");
+    let linked = add_submodule_entries(folder.path());
+    let project = Project::open(folder.path(), None, &[]).await.unwrap();
+    assert!(project.submodules(&earlier).await.unwrap().is_empty());
+    assert_eq!(
+        project.submodules(&linked).await.unwrap(),
+        SUBMODULES.map(PathBuf::from)
+    );
+}
+
+#[tokio::test]
+async fn a_real_workspace_starts_with_empty_submodule_folders() {
+    needs_fence!();
+    let sample = Sample::alone();
+    let commit = add_submodule_entries(&sample.project);
+    let (project, workspace) = sample.workspace(&[]).await;
+    assert_eq!(workspace.start, commit);
+    let paths = project.submodules(&workspace.start).await.unwrap();
+    assert_eq!(paths, SUBMODULES.map(PathBuf::from));
+    for path in paths {
+        assert!(
+            fs::read_dir(workspace.folder.join(path))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+}
+
 struct Sample {
     _temp: TempDir,
     folder: PathBuf,

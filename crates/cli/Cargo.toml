@@ -20,6 +20,7 @@ clap.workspace = true
 essorun-core.workspace = true
 # Only to find the time zone of this machine.
 jiff.workspace = true
+nix = { workspace = true, features = ["poll", "term"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -29,5 +30,4 @@ tokio = { workspace = true, features = ["io-std", "net", "rt-multi-thread", "sig
 # The tests run it as a program of its own.
 essorun-daemon = { path = "../daemon" }
 essorun-fake-agent.workspace = true
-nix.workspace = true
 tempfile.workspace = true

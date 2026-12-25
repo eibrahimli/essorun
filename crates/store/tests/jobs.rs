@@ -77,7 +77,7 @@ impl Place {
             setup: None,
             check: None,
         };
-        assert!(store.add_project(&project).unwrap());
+        assert_eq!(store.add_project(&project).unwrap(), None);
         Self { folder, store }
     }
 

@@ -23,10 +23,9 @@ use std::{
 use crate::{
     Error, Project, Result,
     copy::copied,
-    delete,
     fence::{Ended, Fence, Inside},
     git::{self, Git, Input, line, parts, problem, readable},
-    large,
+    large, remove_tree,
 };
 
 /// Claude Code leaves these behind when it is killed: empty and read-only.
@@ -64,7 +63,7 @@ impl Scratch {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name.starts_with(Self::NAME) && !name.starts_with(&ours) {
-                let _ = delete(&entry.path());
+                let _ = remove_tree(&entry.path());
             }
         }
         let number = NUMBER.fetch_add(1, Ordering::Relaxed);
@@ -89,7 +88,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = delete(&self.0);
+        let _ = remove_tree(&self.0);
     }
 }
 

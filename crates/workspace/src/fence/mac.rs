@@ -44,6 +44,7 @@ const ALWAYS: &str = r#"(version 1)
 "#;
 
 /// Sockets of other programs stay closed, except the one for looking up names.
+/// HTTPS clients use TrustEvaluationAgent to check certificates.
 const INTERNET: &str = r#"(allow system-socket)
 (allow network-outbound (remote ip "*:*"))
 (allow network-bind (local ip "*:*"))
@@ -52,7 +53,8 @@ const INTERNET: &str = r#"(allow system-socket)
 (allow mach-lookup
   (global-name "com.apple.SystemConfiguration.configd")
   (global-name "com.apple.SystemConfiguration.DNSConfiguration")
-  (global-name "com.apple.trustd.agent"))
+  (global-name "com.apple.trustd.agent")
+  (global-name "com.apple.TrustEvaluationAgent"))
 "#;
 
 /// Line 5 is for the report of the first step.
@@ -134,6 +136,23 @@ fn profile(plan: &Plan) -> (String, Vec<(String, &OsStr)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_certificate_checks_are_allowed_only_with_internet() {
+        let mut plan = Plan {
+            workspace: "/a/work".into(),
+            git_file: None,
+            readable: vec!["/a/work".into()],
+            writable: vec!["/a/temp".into()],
+            hidden: Vec::new(),
+            internet: false,
+            own_sockets: false,
+        };
+        let service = r#"(global-name "com.apple.TrustEvaluationAgent")"#;
+        assert!(!profile(&plan).0.contains(service));
+        plan.internet = true;
+        assert_eq!(profile(&plan).0.matches(service).count(), 1);
+    }
 
     #[test]
     fn no_path_gets_into_the_profile() {

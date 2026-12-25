@@ -40,6 +40,8 @@ essorun project add ~/code/my-app --copy .env --setup "npm install" --check "npm
 
 These settings stay on this machine and are [never read from the project](decisions/0018-project-settings-on-the-machine.md).
 
+Git submodule folders stay empty in a new workspace. The setup command cannot fill them with `git submodule update`.
+
 ## Work with an agent
 
 ```

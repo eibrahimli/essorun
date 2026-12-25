@@ -104,9 +104,9 @@ async fn remove_folders(hub: &Hub, details: &Details) -> Result<(), String> {
 /// Removes a folder of Essorun. It may be large or not there at all.
 async fn remove(folder: &std::path::Path) -> Result<(), String> {
     let folder = folder.to_owned();
-    let removed = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(folder)).await;
-    match removed.unwrap_or_else(|_| Err(std::io::Error::other("it was not carried out"))) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
-        _ => Ok(()),
-    }
+    let removed =
+        tokio::task::spawn_blocking(move || essorun_workspace::remove_tree(&folder)).await;
+    removed
+        .map_err(|_| "it was not carried out".to_string())?
+        .map_err(|error| error.to_string())
 }

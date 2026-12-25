@@ -14,12 +14,25 @@ pub enum Removed {
 }
 
 impl DaemonStore {
-    /// `false` means that there is already a project with this name.
-    pub fn add_project(&mut self, project: &ProjectSettings) -> Result<bool> {
+    /// Returns the existing name when it matches, ignoring letter case.
+    pub fn add_project(&mut self, project: &ProjectSettings) -> Result<Option<String>> {
         let settings = to_json(project)?;
         self.change(Safety::OnDisk, |db| {
-            let sql = "INSERT OR IGNORE INTO projects (name, settings) VALUES (?, ?)";
-            Ok(db.execute(sql, params![project.name, settings])? == 1)
+            // The cache uses this name as a folder. Check in the same write
+            // transaction as the insert, so another writer cannot claim it.
+            let sql = "SELECT name FROM projects WHERE name = ?1 COLLATE NOCASE
+                       ORDER BY name = ?1 DESC, name LIMIT 1";
+            let taken = db
+                .query_row(sql, [&project.name], |row| row.get(0))
+                .optional()?;
+            if taken.is_some() {
+                return Ok(taken);
+            }
+            db.execute(
+                "INSERT INTO projects (name, settings) VALUES (?, ?)",
+                params![project.name, settings],
+            )?;
+            Ok(None)
         })
     }
 
