@@ -362,6 +362,7 @@ dependencies = [
  "clap",
  "essorun-agent",
  "essorun-fake-agent",
+ "nix",
  "serde",
  "serde_json",
  "tempfile",

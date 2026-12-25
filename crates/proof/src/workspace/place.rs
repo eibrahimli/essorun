@@ -8,14 +8,13 @@ use std::{
     io::{Read, Write},
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
 use serde_json::json;
 
 use super::attempt::MARK;
-use crate::Result;
+use crate::{Result, git};
 
 pub const SESSIONS: usize = 3;
 
@@ -278,22 +277,8 @@ impl Place {
         Ok(count.trim() != "1")
     }
 
-    /// Runs Git in the project, without any settings of the user.
     fn git(&self, args: &[&str]) -> Result<String> {
-        let output = Command::new("git")
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-            .args(args)
-            .current_dir(self.project())
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()?;
-        if !output.status.success() {
-            let error = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("Git does not work in the test project: {}", error.trim()).into());
-        }
-        Ok(String::from_utf8(output.stdout)?)
+        git::run(&self.project(), args)
     }
 
     pub fn look(&self) -> Result<Look> {
