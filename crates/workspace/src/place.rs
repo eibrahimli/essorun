@@ -17,9 +17,9 @@ use std::{
 use crate::{
     Error, Project, Result, Source, Unmerged, Workspace, blocking,
     copy::copy,
-    delete,
     git::{self, Git, Input, line, problem},
     newest::newest,
+    remove_tree,
     stage::{check_out, look},
 };
 
@@ -335,6 +335,27 @@ pub async fn read(project: &Project, commit: &str, file: &str) -> Result<Option<
     }
 }
 
+pub async fn submodules(project: &Project, commit: &str) -> Result<Vec<PathBuf>> {
+    must_exist(project)?;
+    let args = [
+        "ls-tree",
+        "-r",
+        "-z",
+        "--full-tree",
+        "--end-of-options",
+        commit,
+    ];
+    let listing = Git::new(&project.git_folder)
+        .run("list the submodules", &args)
+        .await?;
+    let paths = git::parts(&listing).filter_map(|entry| {
+        let gitlink = entry.strip_prefix(b"160000 ")?;
+        let name = gitlink.splitn(2, |&byte| byte == b'\t').nth(1)?;
+        Some(PathBuf::from(OsStr::from_bytes(name)))
+    });
+    Ok(paths.collect())
+}
+
 pub async fn unmerged(project: &Project, workspace: &Workspace) -> Result<Unmerged> {
     let what = "count the commits";
     let own = find(project, workspace)?;
@@ -463,7 +484,7 @@ pub async fn remove(project: &Project, workspace: &Workspace) -> Result<()> {
     }
 
     // In this order, so that it can be done again after a problem.
-    blocking(move || Ok(delete(&folder)?)).await?;
+    blocking(move || Ok(remove_tree(&folder)?)).await?;
     if let Some(branch) = branch {
         let git = Git::new(&project.git_folder);
         let full_name = format!("refs/heads/{branch}");
@@ -490,7 +511,7 @@ pub async fn remove(project: &Project, workspace: &Workspace) -> Result<()> {
         }
     }
     let worktrees = project.git_folder.join("worktrees");
-    blocking(move || Ok(delete(&own)?)).await?;
+    blocking(move || Ok(remove_tree(&own)?)).await?;
     // Works only when it is empty. Git does the same.
     let _ = fs::remove_dir(worktrees);
     Ok(())
@@ -536,7 +557,7 @@ pub async fn forget(project: &Project, workspace: &Workspace) -> Result<()> {
     if holds_others || !data.is_dir() {
         return Err(not_ours(workspace));
     }
-    blocking(move || Ok(delete(&folder)?)).await
+    blocking(move || Ok(remove_tree(&folder)?)).await
 }
 
 /// Another folder in which the branch is checked out.

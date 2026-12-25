@@ -1,6 +1,6 @@
 //! Projects and sessions, when nothing goes wrong.
 
-use std::{path::PathBuf, sync::Barrier};
+use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Barrier};
 
 use essorun_core::{
     api::{Item, Problem, ProjectSettings, Reply, Request, SessionState},
@@ -70,6 +70,78 @@ fn the_whole_life_of_a_session() {
     assert_eq!(left.count(), 0, "the agent has deleted its copy");
     assert!(machine.programs().is_empty());
     assert_eq!(machine.messages().len(), 3);
+}
+
+#[test]
+fn deleting_a_session_with_read_only_temp_files_erases_its_text() {
+    let machine = Machine::running();
+    let text = "read-only-temp-treasure";
+    let id = machine.start_session(&format!(
+        "say {text}\nrun mkdir \"$TMPDIR/stuck\" && touch \"$TMPDIR/stuck/file\" && chmod 555 \"$TMPDIR/stuck\""
+    ));
+    machine.wait_for(&id, SessionState::Ready);
+    let temp = machine.folder().join("temp").join(id.as_str());
+    let stuck = temp.join("stuck");
+    assert!(stuck.join("file").is_file());
+    assert_eq!(
+        stuck.metadata().unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+    let database_has_text = || {
+        std::fs::read_dir(machine.folder().join("private"))
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("daemon.db"))
+            .map(|entry| match std::fs::read(entry.path()) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => panic!("{error}"),
+            })
+            .any(|bytes| {
+                bytes
+                    .windows(text.len())
+                    .any(|part| part == text.as_bytes())
+            })
+    };
+    assert!(database_has_text());
+    assert_eq!(
+        machine.ask(Request::Delete {
+            session: id,
+            anyway: false
+        }),
+        Reply::Done
+    );
+    assert!(!temp.exists());
+    assert!(!database_has_text());
+}
+
+#[test]
+fn projects_refuse_names_that_differ_only_in_case() {
+    let machine = Machine::running();
+    let mut settings = machine.project_settings();
+    settings.name = "App".into();
+    assert_eq!(
+        machine.ask(Request::AddProject(settings.clone())),
+        Reply::Done
+    );
+    settings.name = "app".into();
+    assert_eq!(
+        machine.ask(Request::AddProject(settings)),
+        Reply::Problem(Problem::Exists {
+            what: "project".into(),
+            name: "App".into()
+        })
+    );
+    let remove = |name: &str| {
+        machine.ask(Request::RemoveProject {
+            project: name.into(),
+        })
+    };
+    assert!(matches!(
+        remove("app"),
+        Reply::Problem(Problem::NotFound { .. })
+    ));
+    assert_eq!(remove("App"), Reply::Done);
 }
 
 #[test]
@@ -351,6 +423,46 @@ fn requests_that_make_no_sense_have_a_clear_answer() {
         assert!(matches!(reply, Reply::Problem(_)), "{text}: {reply:?}");
     }
     assert!(machine.messages().is_empty());
+}
+
+#[test]
+fn the_session_has_one_notice_about_empty_submodules() {
+    let machine = Machine::running();
+    let project = machine.project();
+    let commit = git(&project, &["rev-parse", "HEAD"]);
+    let long = format!("vendor/ccc-{}", "x".repeat(90));
+    for path in ["vendor/aaa\tfirst", "vendor/bbb space", &long, "vendor/zzz"] {
+        let gitlink = format!("160000,{commit},{path}");
+        git(
+            &project,
+            &["update-index", "--add", "--cacheinfo", &gitlink],
+        );
+    }
+    git(&project, &["commit", "-qm", "add submodules"]);
+
+    let id = machine.start_session("say ready");
+    machine.wait_for(&id, SessionState::Ready);
+    let story = machine.story(&id);
+    let notices: Vec<_> = story
+        .iter()
+        .enumerate()
+        .filter(|(_, text)| text.contains("git submodule update"))
+        .collect();
+    assert_eq!(notices.len(), 1, "{story:?}");
+    let (index, notice) = notices[0];
+    assert!(story[index - 1].contains("no remote"), "{story:?}");
+    for expected in [
+        "vendor/aaafirst",
+        "vendor/bbb space",
+        "vendor/ccc-",
+        "…",
+        "1 more",
+        "setup command cannot fill",
+    ] {
+        assert!(notice.contains(expected), "{expected}: {notice}");
+    }
+    assert!(!notice.contains(&long) && !notice.contains("vendor/zzz"));
+    assert!(!notice.contains(char::is_control));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Making the workspace of a new session.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use essorun_agent::AgentKind;
 use essorun_core::api::Item;
@@ -63,13 +63,20 @@ async fn make(
         if is_new_try {
             remove_half_made(&**workspaces, &project, &plan).await?;
         }
-        let made = workspaces.create(&project, &plan.folder, &plan.branch, &copy);
-        made.await.map(|made| (made, project.main_branch))
+        let (workspace, source) = workspaces
+            .create(&project, &plan.folder, &plan.branch, &copy)
+            .await?;
+        let submodules = project
+            .submodules(&workspace.start)
+            .await
+            .unwrap_or_default();
+        Ok::<_, Error>((workspace, source, project.main_branch, submodules))
     });
     let made = made.await.map_err(|error| error.to_string())?;
-    let ((workspace, source), main_branch) = made.map_err(|error| error.to_string())?;
+    let (workspace, source, main_branch, submodules) = made.map_err(|error| error.to_string())?;
     point("workspace-made");
     notices.extend(where_from(&source, &main_branch).map(notice));
+    notices.extend(empty_submodules(&submodules).map(notice));
     if let Some(setup) = &settings.setup {
         run_setup(hub, details, setup, notices).await?;
     }
@@ -117,6 +124,30 @@ fn where_from(source: &Source, main_branch: &str) -> Option<String> {
              \"{main_branch}\" on this machine. The reason: {reason}"
         )),
     }
+}
+
+fn empty_submodules(paths: &[PathBuf]) -> Option<String> {
+    const MOST: usize = 3;
+    const LONGEST_NAME: usize = 80;
+    if paths.is_empty() {
+        return None;
+    }
+    let names = paths.iter().take(MOST).map(|path| {
+        let path = path.to_string_lossy();
+        let mut letters = path.chars().filter(|letter| !letter.is_control());
+        let mut name: String = letters.by_ref().take(LONGEST_NAME).collect();
+        if letters.next().is_some() {
+            name.push('…');
+        }
+        format!("{name:?}")
+    });
+    let mut list = names.collect::<Vec<_>>().join(", ");
+    if paths.len() > MOST {
+        list.push_str(&format!(" and {} more", paths.len() - MOST));
+    }
+    Some(format!(
+        "Submodule folders stay empty ({list}). The setup command cannot fill them with \"git submodule update\"."
+    ))
 }
 
 async fn run_setup(

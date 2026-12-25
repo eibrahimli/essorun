@@ -6,6 +6,7 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 
 - How are sessions backed up?
 - Which package cache does the setup command use? The builder [suggests](decisions/0019-commands-in-a-sandbox.md) one that belongs to Essorun. This is how it is built now.
+- Should Essorun fill Git submodules when it makes a workspace? Today it leaves their folders empty.
 - When the local main branch has commits that the remote one does not have, which one is the newest? Today a workspace starts from the local one, because nothing is missing in it. When both have their own commits, the remote one counts ([decision 0021](decisions/0021-newest-main-branch.md)).
 - How does the work of a normal session become a commit? A job [commits by itself](decisions/0016-job-results.md). In a normal session the user does it in the workspace for now. The builder suggests a command and a button for it.
 

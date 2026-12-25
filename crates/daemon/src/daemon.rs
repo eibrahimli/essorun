@@ -283,14 +283,13 @@ impl Daemon {
             }
             Err(error) => return other(error),
         }
-        let name = settings.name.clone();
         let added = self
             .hub
             .database
             .change(move |store| store.add_project(&settings));
         match added.await {
-            Ok(true) => Reply::Done,
-            Ok(false) => Reply::Problem(Problem::Exists {
+            Ok(None) => Reply::Done,
+            Ok(Some(name)) => Reply::Problem(Problem::Exists {
                 what: "project".into(),
                 name,
             }),
@@ -309,7 +308,8 @@ impl Daemon {
                 // Only packages that can be downloaded again. The name is a
                 // name of a project, so it was checked before.
                 let cache = self.hub.folders.cache(&project);
-                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(cache)).await;
+                let _ = tokio::task::spawn_blocking(move || essorun_workspace::remove_tree(&cache))
+                    .await;
                 Reply::Done
             }
             Ok(Removed::Missing) => not_found("project", &project),
@@ -484,7 +484,8 @@ pub async fn clean_temp(hub: &Hub) {
             hub.database.read(move |store| store.details(&id)).await;
         if matches!(found, Ok(None)) {
             let folder = entry.path();
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(folder)).await;
+            let _ =
+                tokio::task::spawn_blocking(move || essorun_workspace::remove_tree(&folder)).await;
         }
     }
 }
