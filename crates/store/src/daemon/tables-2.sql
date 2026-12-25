@@ -46,14 +46,18 @@ CREATE TABLE runs (
     restarts INTEGER NOT NULL DEFAULT 0,
     -- How long the agent worked, in milliseconds.
     worked INTEGER NOT NULL DEFAULT 0,
-    -- Where the branch goes, and the main branch there. Both are saved before
-    -- the agent starts.
+    -- Where the branch goes, the main branch there, and the name of the project
+    -- for a pull request. All are saved before the agent starts. The address can
+    -- hold a password, so it goes away with the session.
     remote TEXT,
     base TEXT,
-    endpoint TEXT,
-    -- The last answer from the work of the run, and where that work ended.
-    answer_start INTEGER,
-    answer_end INTEGER,
+    repository TEXT,
+    -- The entries of the history with the last answer that belongs to the work of
+    -- the run: those after the first number, up to the second one. What is said
+    -- later is never published.
+    answer_after INTEGER,
+    answer_through INTEGER,
+    -- What the agent was told about the last failed check.
     check_prompt TEXT,
     commit_id TEXT,
     pushed INTEGER NOT NULL DEFAULT 0,

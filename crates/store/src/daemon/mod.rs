@@ -44,7 +44,7 @@ pub use messages::{Message, MessageEnd, Receipt, Said};
 pub use programs::Program;
 pub use projects::Removed;
 pub use recovery::{Reason, Recovery};
-pub use runs::{Outcome, Retried, Run, RunChange};
+pub use runs::{Outcome, Retried, Run, RunChange, Target};
 pub use sessions::{Details, Planned, Started};
 
 /// Each step leads to the next version. A step that was once released is never
@@ -269,7 +269,7 @@ mod tests {
         assert_eq!(project.check.as_deref(), Some("npm test"));
 
         // The rules for messages are the same as before.
-        let recovery = store.recover(Moment(10), &|_, _| "why".into()).unwrap();
+        let recovery = store.recover(Moment(10), &|_, _, _| "why".into()).unwrap();
         assert_eq!(
             (recovery.resume, recovery.delete),
             (vec![id(2)], vec![id(4)])

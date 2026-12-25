@@ -33,7 +33,7 @@ use super::{
     Change, DaemonStore, RunChange, Safety, from_word,
     history::{append, close_questions},
     is_active,
-    messages::beginnings,
+    messages::{beginnings, from_user_waits, ready},
     runs, save_state, to_id,
 };
 use crate::Result;
@@ -48,8 +48,9 @@ pub struct Recovery {
 }
 
 /// Writes the text for the user from the beginning of the message that is unknown
-/// now, and from the beginnings of those that still wait.
-pub type Reason<'a> = &'a dyn Fn(&str, &[String]) -> String;
+/// now, and from the beginnings of those that the user can send now. The id is
+/// there when a run waits until the user goes on with it.
+pub type Reason<'a> = &'a dyn Fn(&str, &[String], Option<&Id>) -> String;
 
 const RESUMED: &str = "Essorun has started again. Your message had not reached the agent yet, so \
     it goes on by itself.";
@@ -68,6 +69,14 @@ const TOO_LATE: &str = "Essorun or this machine stopped before the agent got the
 
 const TOO_OFTEN: &str = "Essorun or this machine stopped four times in a row during this run, so \
     it does not go on by itself.";
+
+/// The same for the history, with the command that helps.
+fn stopped_too_often(command: &str, id: &Id) -> String {
+    format!(
+        "{TOO_OFTEN} Run essorun {command} {} to go on with it.",
+        id.short()
+    )
+}
 
 /// So many times in a row a run goes on by itself.
 const MOST_RESTARTS: u32 = 3;
@@ -143,13 +152,14 @@ impl DaemonStore {
                 }
                 close_questions(db, key, at)?;
                 if let Some(run) = busy_run(db, key)? {
-                    match recover_run(db, key, &run, reason, at)? {
+                    match recover_run(db, key, &id, &run, reason, at)? {
                         Next::GoOn => recovery.resume.push(id),
                         Next::Remove => recovery.delete.push(id),
                         Next::Wait => {}
                     }
                 } else if let Some(unknown) = forget_sending(db, key)? {
-                    let text = reason(&unknown, &beginnings(db, key, "waiting")?);
+                    let run = runs::waits_for_user(db, key)?.then_some(&id);
+                    let text = reason(&unknown, &ready(db, key)?, run);
                     let next = Change::because(SessionState::Interrupted, text);
                     save_state(db, key, &next, at)?;
                 } else if is_active(state) {
@@ -174,6 +184,7 @@ enum Next {
 fn recover_run(
     db: &Connection,
     key: i64,
+    id: &Id,
     run: &Busy,
     reason: Reason<'_>,
     at: Moment,
@@ -186,19 +197,19 @@ fn recover_run(
         RunState::Checking | RunState::Committing | RunState::Pushing
     ) {
         if too_often {
-            stop_at_step(db, key, run.state, at)?;
+            stop_at_step(db, key, id, run.state, at)?;
             return Ok(Next::Wait);
         }
         note(RUN_GOES_ON)?;
         Next::GoOn
     } else if let Some(unknown) = forget_sending(db, key)? {
-        let waiting = beginnings(db, key, "waiting")?;
+        let others_wait = !ready(db, key)?.is_empty();
         // What the user wrote before knowing this is not sent by itself.
-        if run.stopping || too_often || from_user || !waiting.is_empty() {
+        if run.stopping || too_often || from_user || others_wait {
             let text = if too_often {
-                TOO_OFTEN.into()
+                stopped_too_often("continue", id)
             } else {
-                reason(&unknown, &waiting)
+                reason(&unknown, &from_user_waits(db, key)?, Some(id))
             };
             interrupt(db, key, text, at)?;
             return Ok(Next::Wait);
@@ -209,7 +220,7 @@ fn recover_run(
         save_state(db, key, &next.with_run(step), at)?;
         Next::GoOn
     } else if too_often {
-        interrupt(db, key, TOO_OFTEN.into(), at)?;
+        interrupt(db, key, stopped_too_often("continue", id), at)?;
         return Ok(Next::Wait);
     } else if has_begun(db, key)? {
         note(RUN_GOES_ON)?;
@@ -247,15 +258,15 @@ fn interrupt(db: &Connection, key: i64, text: String, at: Moment) -> Result<()> 
 /// The text in the list of runs. It holds nothing from the session.
 const STOPPED: &str = "Essorun or this machine stopped in the middle. The run waits for you.";
 
-fn stop_at_step(db: &Connection, key: i64, state: RunState, at: Moment) -> Result<()> {
+fn stop_at_step(db: &Connection, key: i64, id: &Id, state: RunState, at: Moment) -> Result<()> {
     // After the work, there is no conversation that could go on.
-    let (end, session) = match state {
-        RunState::Checking => (RunState::Interrupted, SessionState::Interrupted),
-        _ => (RunState::Failed, SessionState::Failed),
+    let (end, session, command) = match state {
+        RunState::Checking => (RunState::Interrupted, SessionState::Interrupted, "continue"),
+        _ => (RunState::Failed, SessionState::Failed, "job retry"),
     };
     let mut step = RunChange::because(end, TOO_OFTEN);
     step.again = Some(state);
-    let next = Change::because(session, TOO_OFTEN);
+    let next = Change::because(session, stopped_too_often(command, id));
     save_state(db, key, &next.with_run(step), at)
 }
 

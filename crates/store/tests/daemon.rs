@@ -67,7 +67,7 @@ impl Place {
 }
 
 /// The daemon writes the real text.
-fn reason(unknown: &str, waiting: &[String]) -> String {
+fn reason(unknown: &str, waiting: &[String], _: Option<&Id>) -> String {
     format!("unknown: {unknown}, waiting: {waiting:?}")
 }
 

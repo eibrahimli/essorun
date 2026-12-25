@@ -12,7 +12,7 @@ use essorun_core::{
 };
 use essorun_store::daemon::{
     Added, Change, Changed, DaemonStore, Decided, MessageEnd, Outcome, Planned, Recovery, Removed,
-    Retried, RunChange, RunNow, Said, Started,
+    Retried, RunChange, RunNow, Said, Started, Target,
 };
 
 const MINUTE: i64 = 60_000;
@@ -38,8 +38,9 @@ fn why(skipped: Skipped) -> String {
     format!("{skipped:?}")
 }
 
-fn reason(unknown: &str, waiting: &[String]) -> String {
-    format!("unknown: {unknown}, waiting: {waiting:?}")
+fn reason(unknown: &str, waiting: &[String], run: Option<&Id>) -> String {
+    let run = if run.is_some() { ", the run waits" } else { "" };
+    format!("unknown: {unknown}, waiting: {waiting:?}{run}")
 }
 
 fn at(minutes: i64) -> Moment {
@@ -126,6 +127,27 @@ impl Place {
 
     fn set(&mut self, run: &Id, change: &Change) {
         self.store.set_state(run, change, &[], at(20)).unwrap();
+    }
+
+    /// The user writes something.
+    fn say(&mut self, run: &Id, text: &str) -> Said {
+        let working = Change::to(SessionState::Working);
+        let said = self.store.say(run, &Id::random(), text, &working, at(21));
+        said.unwrap()
+    }
+
+    /// The user goes on.
+    fn go_on(&mut self, run: &Id) -> Said {
+        let next = Change::to(SessionState::Working);
+        self.store.go_on(run, &next, "go on", at(17)).unwrap()
+    }
+
+    /// The agent has answered the message with these entries.
+    fn done(&mut self, message: &essorun_store::daemon::Message, items: &[Item], next: &Change) {
+        let (receipt, end) = (&message.receipt, MessageEnd::Done);
+        self.store
+            .finish(receipt, end, items, next, at(20))
+            .unwrap();
     }
 
     /// The agent gets the oldest message that waits.
@@ -267,6 +289,11 @@ fn only_the_newest_runs_come_with_the_job() {
     let info = place.job(&job);
     assert_eq!(info.last_runs.len(), 5);
     assert_eq!(info.last_runs[0].planned, Some(Moment(at(15).0 + 7 * DAY)));
+    // The first one still works, so all others were skipped.
+    let works = |place: &Place| place.job(&job).active_run.map(|run| run.id);
+    assert_eq!(works(&place).as_ref(), Some(&first));
+    place.set(&first, &Change::to(SessionState::Interrupted));
+    assert_eq!(works(&place), None);
 
     let page = place.store.runs(&job.id, None, 6).unwrap().unwrap();
     assert_eq!(page.len(), 6);
@@ -425,7 +452,9 @@ fn a_run_follows_its_session() {
         // The user answered, but there is no place at the moment.
         (S::Waiting, RunState::Working),
         (S::Interrupted, RunState::Interrupted),
-        (S::Working, RunState::Working),
+        // Only a talk. The run still waits for the user.
+        (S::Working, RunState::Interrupted),
+        (S::Ready, RunState::Interrupted),
     ] {
         place.set(&run, &Change::to(session));
         assert_eq!(place.state(&run), (expected, session));
@@ -466,10 +495,13 @@ fn a_message_to_a_finished_run_does_not_wake_it() {
 fn the_steps_after_the_work_are_kept() {
     let (mut place, job) = Place::with_job("nightly");
     let run = place.started(&job, at(15));
-    place
-        .store
-        .set_remote(&run, "the address", "main", "the target")
-        .unwrap();
+    let target = Target {
+        address: "https://me:secret@example.org/x".into(),
+        main_branch: "main".into(),
+        repository: "example.org/ada/x".into(),
+    };
+    assert!(!format!("{target:?}").contains("secret"));
+    place.store.set_target(&run, &target).unwrap();
     place.store.set_worked(&run, 5000).unwrap();
     let message = place.send(&run);
     let mut failed = RunChange::to(RunState::Working);
@@ -483,10 +515,7 @@ fn the_steps_after_the_work_are_kept() {
     place.set(&run, &step(SessionState::Working, failed));
     let found = place.store.run(&run).unwrap().unwrap();
     assert_eq!((found.failed_checks, found.worked), (1, 5000));
-    assert_eq!(
-        found.remote,
-        Some(("the address".into(), "main".into(), "the target".into()))
-    );
+    assert_eq!(found.target, Some(target));
     // Our own message is in the history, but not as a message of the user.
     let message = place.send(&run);
     assert_eq!(message.text, "fix it");
@@ -540,6 +569,99 @@ fn only_a_failed_last_step_can_be_repeated() {
     let failed = RunChange::because(RunState::Failed, "the check failed");
     place.set(&run, &step(SessionState::Failed, failed));
     assert_eq!(retry(&mut place, &run), Retried::Nothing);
+}
+
+/// Since the commit failed, somebody can have changed the work.
+#[test]
+fn a_failed_commit_is_repeated_from_the_check() {
+    for (check, end, expected) in [
+        (true, RunState::Finished, RunState::Checking),
+        (false, RunState::FinishedNotChecked, RunState::Committing),
+        // The agent worked too long. No check makes this a good run.
+        (true, RunState::Failed, RunState::Committing),
+    ] {
+        let mut place = Place::new();
+        let mut job = job("nightly");
+        job.check = check;
+        place.store.add_job(&job, at(0)).unwrap();
+        let run = place.started(&job, at(15));
+        let mut committing = RunChange::to(RunState::Committing);
+        committing.outcome = Some(Outcome {
+            state: end,
+            reason: None,
+        });
+        place.set(&run, &step(SessionState::Working, committing));
+        let mut failed = RunChange::because(RunState::Failed, "it did not work");
+        failed.again = Some(RunState::Committing);
+        place.set(&run, &step(SessionState::Failed, failed));
+        let retried = place.store.retry_run(&run, "again", at(30)).unwrap();
+        assert!(matches!(retried, Retried::Yes(_)));
+        assert_eq!(place.state(&run).0, expected, "{end:?}");
+    }
+}
+
+/// A message to a run that waits for the user is only a talk. It neither takes the
+/// task with it, nor does it let the run go on.
+#[test]
+fn a_talk_does_not_wake_a_run_that_waits() {
+    let (mut place, job) = Place::with_job("nightly");
+    let run = place.started(&job, at(15));
+    // The setup failed, so the agent has no task yet.
+    let stopped = RunChange::because(RunState::Interrupted, "no network");
+    place.set(&run, &step(SessionState::Failed, stopped));
+    assert_eq!(place.store.ready_messages(&run).unwrap(), [] as [&str; 0]);
+    assert_eq!(place.store.take_message(&run, at(16)).unwrap(), None);
+
+    assert_eq!(place.say(&run, "hello"), Said::New);
+    assert_eq!(place.store.ready_messages(&run).unwrap(), ["hello"]);
+    let talk = place.send(&run);
+    assert_eq!(talk.text, "hello");
+    assert_eq!(place.store.take_message(&run, at(16)).unwrap(), None);
+    place.done(&talk, &[], &Change::to(SessionState::Ready));
+    assert_eq!(place.state(&run).0, RunState::Interrupted);
+
+    // The next one could not be sent. To go on sends it, and only it.
+    assert_eq!(place.say(&run, "why?"), Said::New);
+    place.set(&run, &Change::to(SessionState::Failed));
+    assert_eq!(place.go_on(&run), Said::New);
+    assert_eq!(place.state(&run).0, RunState::Interrupted);
+    let talk = place.send(&run);
+    assert_eq!(talk.text, "why?");
+    place.done(&talk, &[], &Change::to(SessionState::Ready));
+
+    // Nobody wants the next one any more. The task still waits.
+    assert_eq!(place.say(&run, "never mind"), Said::New);
+    let ready = Change::to(SessionState::Ready);
+    assert_eq!(place.store.drop_waiting(&run, &ready, at(17)).unwrap(), 1);
+    assert_eq!(place.store.waiting(&run).unwrap(), [job.message.as_str()]);
+    assert_eq!(place.store.waiting_from_user(&run).unwrap().len(), 0);
+
+    assert_eq!(place.go_on(&run), Said::New);
+    assert_eq!(place.state(&run).0, RunState::Working);
+    assert_eq!(place.send(&run).text, job.message);
+    assert_eq!(place.store.take_message(&run, at(16)).unwrap(), None);
+}
+
+/// The agent was stopped while it repaired its work. It needs the output again,
+/// because it may not have seen it.
+#[test]
+fn the_agent_gets_the_failed_check_again() {
+    let (mut place, job) = Place::with_job("nightly");
+    let run = place.started(&job, at(15));
+    let task = place.send(&run);
+    place.done(&task, &[], &to(RunState::Checking));
+    let mut failed = RunChange::to(RunState::Working);
+    failed.failed_check = true;
+    failed.message = Some("the check says no".into());
+    place.set(&run, &step(SessionState::Working, failed));
+    let _ = place.send(&run);
+    let interrupted = Change::to(SessionState::Interrupted);
+    place.store.stop_run(&run).unwrap();
+    place.set(&run, &interrupted);
+    // As if the daemon had died now.
+    assert!(place.open_again(at(17)).resume.is_empty());
+    assert_eq!(place.go_on(&run), Said::New);
+    assert_eq!(place.send(&run).text, "go on\n\nthe check says no");
 }
 
 /// `Continue` in an interrupted run always leads on.
@@ -611,17 +733,41 @@ fn a_branch_belongs_to_one_session() {
     assert_eq!(branch, "essorun/a-2");
 }
 
+/// Only what the agent said while it worked on the run is published.
 #[test]
-fn the_last_answer_is_what_the_agent_wrote_at_the_end() {
+fn the_answer_of_a_run_ends_with_its_work() {
     let (mut place, job) = Place::with_job("nightly");
     let run = place.started(&job, at(15));
-    assert_eq!(place.store.last_answer(&run).unwrap(), "");
+    let answer = |place: &Place| place.store.run_answer(&run).unwrap();
+    assert_eq!(answer(&place), "");
     let text = |text: &str| Item::Text { text: text.into() };
     let tool = Item::Notice { text: "x".into() };
-    let items = [text("I look."), tool.clone(), text("All "), text("done.")];
+    let task = place.send(&run);
+    let items = [text("I look."), tool.clone(), text("All ")];
     place.store.add(&run, &items, at(16)).unwrap();
-    place.store.add(&run, &[tool], at(16)).unwrap();
-    assert_eq!(place.store.last_answer(&run).unwrap(), "All done.");
+    assert_eq!(answer(&place), "", "its work goes on");
+    let stopped = Change::to(SessionState::Interrupted);
+    place.done(&task, &[text("done."), tool.clone()], &stopped);
+    assert_eq!(answer(&place), "All done.");
+
+    // A talk in between is private.
+    assert_eq!(place.say(&run, "a question"), Said::New);
+    let talk = place.send(&run);
+    let ready = Change::to(SessionState::Ready);
+    place.done(&talk, &[text("a secret")], &ready);
+    assert_eq!(answer(&place), "All done.");
+    // It says nothing more, so its last words still count.
+    assert_eq!(place.go_on(&run), Said::New);
+    let last = place.send(&run);
+    place.done(&last, &[tool], &to(RunState::Pushing));
+    assert_eq!(answer(&place), "All done.");
+
+    let failed = RunChange::because(RunState::Failed, "no login");
+    place.set(&run, &step(SessionState::Failed, failed));
+    assert_eq!(place.say(&run, "another question"), Said::New);
+    let talk = place.send(&run);
+    place.done(&talk, &[text("another secret")], &ready);
+    assert_eq!(answer(&place), "All done.");
 }
 
 /// Deleting the session ends its run, and takes the message away.
@@ -629,6 +775,12 @@ fn the_last_answer_is_what_the_agent_wrote_at_the_end() {
 fn a_run_without_its_session_stays_in_the_list() {
     let (mut place, job) = Place::with_job("nightly");
     let run = place.started(&job, at(15));
+    let target = Target {
+        address: "https://me:secret@example.org/x".into(),
+        main_branch: "main".into(),
+        repository: "example.org/ada/x".into(),
+    };
+    place.store.set_target(&run, &target).unwrap();
     place.store.start_deleting(&run, true, at(20)).unwrap();
     let info = place.job(&job).last_runs.remove(0);
     assert_eq!((info.state, info.session), (RunState::Failed, None));
@@ -636,6 +788,7 @@ fn a_run_without_its_session_stays_in_the_list() {
     place.store.forget(&run).unwrap();
     let found = place.store.run(&run).unwrap().unwrap();
     assert_eq!((found.settings, found.info.branch), (None, None));
+    assert_eq!(found.target, None);
     // The same request again must not start it again.
     let again = place.run_now(&run, &job.id);
     assert!(matches!(again, RunNow::Exists(_)), "{again:?}");
@@ -765,7 +918,8 @@ mod a_new_start {
         assert_eq!(place.state(&run).0, RunState::Interrupted);
         let (_, entries) = place.store.read(&run, 0, 1000).unwrap().unwrap();
         let last = format!("{:?}", entries.last().unwrap());
-        assert!(last.contains("unknown: and more"), "{last}");
+        let expected = "unknown: and more, waiting: [], the run waits";
+        assert!(last.contains(expected), "{last}");
     }
 
     /// Something that kills the daemon every time must not go on for ever.
