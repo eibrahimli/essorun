@@ -16,7 +16,7 @@ use essorun_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::{DaemonStore, Planned, Safety, from_json, moment, runs, sessions, to_id, to_json};
-use crate::{Error, Result};
+use crate::{Error, Result, file::PATIENCE};
 
 /// So many runs come with a job in the list.
 const LAST_RUNS: u32 = 5;
@@ -260,7 +260,7 @@ impl DaemonStore {
             Ok(true)
         })?;
         if removed {
-            self.clear_deleted_text()?;
+            self.empty_log(PATIENCE)?;
         }
         Ok(removed)
     }

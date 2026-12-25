@@ -240,16 +240,23 @@ pub(super) fn forget_lost(db: &Connection) -> Result<()> {
 }
 
 /// The session is gone for good. The message of the job was a part of it, and the
-/// address of the remote can hold a password.
+/// address of the remote can hold a password. The reason of a failure can repeat what
+/// the agent or another program said.
 pub(super) fn forget_text(db: &Connection, session: &Id) -> Result<()> {
     let sql = "UPDATE runs SET settings = NULL, remote = NULL, base = NULL, repository = NULL,
-            answer_after = NULL, answer_through = NULL, check_prompt = NULL
-        WHERE id = ?";
-    db.execute(sql, [session.as_str()])?;
+            answer_after = NULL, answer_through = NULL, check_prompt = NULL, outcome = NULL,
+            reason = CASE WHEN state = ?2 AND reason != ?3 THEN ?4 ELSE reason END
+        WHERE id = ?1";
+    let failed = to_word(RunState::Failed)?;
+    db.execute(
+        sql,
+        params![session.as_str(), failed, DELETED, REASON_IS_GONE],
+    )?;
     forget_lost(db)
 }
 
 const DELETED: &str = "You deleted its session before it was done.";
+const REASON_IS_GONE: &str = "It failed. You deleted its session, and the reason with it.";
 
 /// The state of the run to which this session belongs.
 pub(super) fn state_of(db: &Connection, session: i64) -> Result<Option<RunState>> {

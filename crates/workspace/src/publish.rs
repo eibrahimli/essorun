@@ -12,8 +12,8 @@ use tokio::time::Instant;
 
 use crate::{
     Error, Project, Remote, Result, Workspace,
-    address::{TARGET, Way},
-    git::{Git, Input, line, run_alone},
+    address::{TARGET, Way, without_login},
+    git::{Git, Input, line, run, run_alone},
     newest::{not_reached, remote_of, ssh_command},
     pull_request::repository,
 };
@@ -72,24 +72,28 @@ pub async fn remote(project: &Project) -> Result<Option<Remote>> {
         return Ok(None);
     };
     pushes_to(&git, name, main).await?;
+    let mut pushed = ask(&["remote", "get-url", "--push", "--all", name]).await?;
+    pushed.sort();
+    pushed.dedup();
+    let [address] = &pushed[..] else {
+        return Err(Error::NotPublished(format!(
+            "Git pushes this project to {} places at once, and Essorun can push only to one. Run \
+             essorun schedule without --pull-request, or change remote.{name}.pushurl with git \
+             config",
+            pushed.len()
+        )));
+    };
     // Many fetch and push in different ways, but from and to the same project.
     let there = repository(&fetched).await;
-    let mut address = None;
-    for pushed in ask(&["remote", "get-url", "--push", "--all", name]).await? {
-        let is_same = pushed == fetched
-            || match (&there, repository(&pushed).await) {
-                // GitHub does not look at large and small letters.
-                (Some(one), Some(other)) => one.eq_ignore_ascii_case(&other),
-                _ => false,
-            };
-        if is_same {
-            address = Some(pushed);
-            break;
-        }
-    }
-    let Some(address) = address else {
+    let is_same = *address == fetched
+        || match (&there, repository(address).await) {
+            // GitHub does not look at large and small letters.
+            (Some(one), Some(other)) => one.eq_ignore_ascii_case(&other),
+            _ => false,
+        };
+    if !is_same {
         return Err(other_place("the push address of this remote"));
-    };
+    }
     // A copy on another machine can stand in for the one on the Git host.
     let there = match there {
         None => {
@@ -100,7 +104,7 @@ pub async fn remote(project: &Project) -> Result<Option<Remote>> {
         there => there,
     };
     Ok(Some(Remote {
-        address,
+        address: address.clone(),
         main_branch: remote.branch,
         repository: there,
     }))
@@ -129,16 +133,32 @@ fn other_place(setting: &str) -> Error {
 /// How long the remote may take to name its branches.
 const PATIENCE: Duration = Duration::from_secs(30);
 
-pub async fn run_branches(project: &Project, remote: &Remote) -> Vec<String> {
+/// Also those that Git knows from the last fetch. Without an answer of the remote,
+/// they are all that we can know.
+pub async fn run_branches(project: &Project, remote: &Remote) -> Result<Vec<String>> {
+    let git = Git::new(&project.git_folder);
+    let mut all = Vec::new();
+    if let Some(known) = remote_of(&git, &project.main_branch).await? {
+        let place = format!("refs/remotes/{}/", known.name);
+        let list = [
+            "for-each-ref",
+            "--format=%(refname)",
+            &format!("{place}essorun/"),
+        ];
+        let names = git.run("list the branches of the remote", &list).await?;
+        let names = String::from_utf8_lossy(&names).into_owned();
+        let names = names.lines().filter_map(|name| name.strip_prefix(&place));
+        all.extend(names.map(str::to_owned));
+    }
     let look = ["ls-remote", "--quiet", "--", TARGET, "refs/heads/essorun/*"];
     let end = Instant::now() + PATIENCE;
     let found = talk(project, remote, &look, end, PATIENCE).await;
     let found = found.unwrap_or_default();
     let names = String::from_utf8_lossy(&found).into_owned();
     let names = names.lines().filter_map(|line| line.split_once('\t'));
-    names
-        .filter_map(|(_, name)| Some(name.strip_prefix("refs/heads/")?.to_owned()))
-        .collect()
+    let names = names.filter_map(|(_, name)| name.strip_prefix("refs/heads/"));
+    all.extend(names.map(str::to_owned));
+    Ok(all)
 }
 
 pub async fn push(
@@ -150,12 +170,20 @@ pub async fn push(
     longest: Duration,
 ) -> Result<()> {
     let git = Git::new(&project.git_folder);
-    // The user can have changed this since the job was added.
+    // The user can have changed all of this since the run began. A new login for the
+    // same place is fine, and only the new one works.
     if let Some(now) = remote_of(&git, &project.main_branch).await? {
-        for branch in [&project.main_branch, &workspace.branch] {
-            pushes_to(&git, &now.name, branch).await?;
-        }
+        pushes_to(&git, &now.name, &workspace.branch).await?;
     }
+    let place = |remote: &Remote| without_login(&remote.address).0;
+    let now = self::remote(project).await?;
+    let Some(now) = now.filter(|now| place(now) == place(remote)) else {
+        return Err(Error::NotPublished(OTHER_REMOTE.into()));
+    };
+    let remote = &Remote {
+        address: now.address,
+        ..remote.clone()
+    };
     let end = Instant::now() + longest;
     let there = format!("refs/heads/{}", workspace.branch);
     let base = format!("refs/heads/{}", remote.main_branch);
@@ -253,6 +281,10 @@ fn branch_at<'a>(refs: &'a [u8], branch: &str) -> Option<&'a str> {
     })
 }
 
+const OTHER_REMOTE: &str = "The remote of this project is not the one with which the run began. So \
+    nothing was pushed, and the work is only on this machine. Set the old address again with git \
+    remote set-url, or push the branch by hand.";
+
 const OTHER_COMMITS: &str = "The remote already has this branch with other commits, and Essorun \
     never overwrites anything. Give that branch another name on the remote.";
 
@@ -265,7 +297,19 @@ async fn talk(
     longest: Duration,
 ) -> Result<Vec<u8>> {
     let git = Git::new(&project.git_folder);
-    let mut command = Way::to(&remote.address).command(&git, args)?;
+    let way = Way::to(&remote.address);
+    // The rules of the user can lead to this address, and from it to another one. Git
+    // follows only one of them, and that would be the second one now.
+    let ask = way.command(&git, &["ls-remote", "--get-url", TARGET])?;
+    let real = run(ask, Input::Nothing).await?;
+    if line(&real.output) != way.address {
+        return Err(Error::NotPublished(
+            "The insteadOf settings of Git lead from the address of this remote to another one. \
+             Nothing was pushed. Change them with git config."
+                .into(),
+        ));
+    }
+    let mut command = way.command(&git, args)?;
     // The address can be a folder next to the project.
     command.current_dir(&project.folder);
     if let Some(ssh) = ssh_command(&git).await? {

@@ -25,7 +25,7 @@ mod recovery;
 mod runs;
 mod sessions;
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use essorun_core::{
     api::{Moment, SessionState},
@@ -86,19 +86,24 @@ impl Change {
 
 pub struct DaemonStore {
     db: Connection,
+    /// A deleted text can still be in the write-ahead file.
+    text_left: bool,
 }
 
 impl DaemonStore {
     pub fn open(file: &Path) -> Result<Self> {
         let db = file::open(file, &STEPS)?;
-        Ok(Self { db })
+        // Perhaps the last daemon was killed before it could empty that file.
+        let text_left = true;
+        Ok(Self { db, text_left })
     }
 
     /// A second connection, so that reading a long history never waits for the
     /// disk. Changes are refused.
     pub fn open_to_read(file: &Path) -> Result<Self> {
         let db = file::open_to_read(file)?;
-        Ok(Self { db })
+        let text_left = false;
+        Ok(Self { db, text_left })
     }
 
     /// Lets a test see what happens when the disk is full.
@@ -117,6 +122,25 @@ impl DaemonStore {
         work: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         file::change(&mut self.db, safety, work)
+    }
+
+    /// Call this again and again: a deleted text stays in the write-ahead file when
+    /// somebody was just reading. Does nothing when there is none.
+    pub fn clear_deleted_text(&mut self) -> Result<()> {
+        if self.text_left {
+            self.empty_log(Duration::ZERO)?;
+        }
+        Ok(())
+    }
+
+    fn empty_log(&mut self, patience: Duration) -> Result<()> {
+        self.text_left = true;
+        self.db.busy_timeout(patience)?;
+        let empty = "PRAGMA wal_checkpoint(TRUNCATE)";
+        let somebody_reads = self.db.query_row(empty, [], |row| row.get(0));
+        self.db.busy_timeout(file::PATIENCE)?;
+        self.text_left = somebody_reads?;
+        Ok(())
     }
 }
 

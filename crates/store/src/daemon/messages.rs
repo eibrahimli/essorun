@@ -222,13 +222,15 @@ impl DaemonStore {
         let Some(key) = key(&self.db, session)? else {
             return Ok(false);
         };
+        let which = which_are_ready(&self.db, key)?;
         let sql = r#"SELECT NOT EXISTS (SELECT 1 FROM messages WHERE session = ?1 AND state = 'done')
             AND NOT EXISTS (SELECT 1 FROM entries WHERE session = ?1 AND (item GLOB '{"text"*'
                 OR item GLOB '{"thought"*' OR item GLOB '{"tool"*' OR item GLOB '{"plan"*'
                 OR item GLOB '{"question"*'))
             AND coalesce((SELECT NOT own FROM messages
-                WHERE session = ?1 AND state = 'waiting' ORDER BY number LIMIT 1), 0)"#;
-        Ok(self.db.query_row(sql, [key], |row| row.get(0))?)
+                WHERE session = ?1 AND state = 'waiting' AND"#;
+        let sql = format!("{sql} {which} ORDER BY number LIMIT 1), 0)");
+        Ok(self.db.query_row(&sql, [key], |row| row.get(0))?)
     }
 
     /// The beginnings of all messages that wait, in the order in which they go
@@ -264,12 +266,17 @@ const ALL: &str = "TRUE";
 /// The task of a run has the id of its session.
 const FROM_USER: &str = "NOT own AND NOT (id = (SELECT id FROM sessions WHERE key = ?1) \
      AND EXISTS (SELECT 1 FROM runs WHERE session = ?1))";
+const OF_THE_RUN: &str = "(own OR id = (SELECT id FROM sessions WHERE key = ?1))";
 
-/// While the run of a session waits for the user, a message is only a talk. The
-/// task still waits then, until the user goes on with the run.
+/// A talk and the work of a run never mix, because the work is published. What the
+/// user wrote waits as long as the run works. While the run waits for the user, it is
+/// the other way round, and the task waits.
 fn which_are_ready(db: &Connection, key: i64) -> Result<&'static str> {
-    let is_talk = runs::waits_for_user(db, key)?;
-    Ok(if is_talk { FROM_USER } else { ALL })
+    Ok(match runs::state_of(db, key)? {
+        Some(RunState::Interrupted) => FROM_USER,
+        Some(run) if !run.is_over() => OF_THE_RUN,
+        _ => ALL,
+    })
 }
 
 pub(super) fn from_user_waits(db: &Connection, key: i64) -> Result<Vec<String>> {

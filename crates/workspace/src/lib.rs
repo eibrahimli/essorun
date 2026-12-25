@@ -225,13 +225,14 @@ impl Project {
     }
 
     /// The remote of the main branch. `None` when there is none. An error when the
-    /// user pushes to another project than the one of the main branch.
+    /// user pushes to another project than the one of the main branch, or to several.
     pub async fn remote(&self) -> Result<Option<Remote>> {
         publish::remote(self).await
     }
 
-    /// The branches of runs on the remote. Empty when it does not answer.
-    pub async fn run_branches(&self, remote: &Remote) -> Vec<String> {
+    /// The branches of runs on the remote. Only those that Git knows from the last
+    /// fetch, when it does not answer.
+    pub async fn run_branches(&self, remote: &Remote) -> Result<Vec<String>> {
         publish::run_branches(self, remote).await
     }
 
@@ -240,6 +241,7 @@ impl Project {
     ///
     /// It runs outside of the fence, so nothing in it comes from a workspace: the
     /// address was saved before, hooks are off, and nothing is ever overwritten.
+    /// Nothing is sent when the remote of the project is another one now.
     /// Nothing is sent when the branch has other commits that the main branch of
     /// the remote does not have. When the commit is there already, nothing happens.
     pub async fn push(

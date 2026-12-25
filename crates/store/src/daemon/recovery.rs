@@ -123,15 +123,6 @@ fn forget_sending(db: &Connection, key: i64) -> Result<Option<String>> {
     Ok(sending)
 }
 
-/// The message that is being sent is neither the task of the job nor from
-/// Essorun. So somebody is there, and decides like in every other session.
-fn is_from_user(db: &Connection, key: i64) -> Result<bool> {
-    let sql = "SELECT EXISTS (SELECT 1 FROM messages
-        WHERE session = ?1 AND state = 'sending' AND NOT own
-            AND id != (SELECT id FROM sessions WHERE key = ?1))";
-    Ok(db.query_row(sql, [key], |row| row.get(0))?)
-}
-
 impl DaemonStore {
     /// What waits behind an unknown message still waits, but only the user may
     /// send it now, because it was written before anybody knew this. Running it a
@@ -190,7 +181,6 @@ fn recover_run(
     at: Moment,
 ) -> Result<Next> {
     let too_often = run.restarts >= MOST_RESTARTS;
-    let from_user = is_from_user(db, key)?;
     let note = |text: &str| append(db, key, &[Item::Notice { text: text.into() }], at);
     let next = if matches!(
         run.state,
@@ -203,9 +193,7 @@ fn recover_run(
         note(RUN_GOES_ON)?;
         Next::GoOn
     } else if let Some(unknown) = forget_sending(db, key)? {
-        let others_wait = !ready(db, key)?.is_empty();
-        // What the user wrote before knowing this is not sent by itself.
-        if run.stopping || too_often || from_user || others_wait {
+        if run.stopping || too_often {
             let text = if too_often {
                 stopped_too_often("continue", id)
             } else {

@@ -25,7 +25,7 @@ use essorun_core::{
     id::Id,
     schedule::Skipped,
 };
-use essorun_store::daemon::{Added, Changed, Decided, Planned, RunNow};
+use essorun_store::daemon::{Added, Changed, DaemonStore, Decided, Planned, RunNow};
 use essorun_workspace::PullRequest;
 use tokio::time::sleep;
 
@@ -58,6 +58,8 @@ pub async fn keep_time(daemon: Arc<Daemon>) {
                 PAUSE
             }
         };
+        // When it does not work now, it does the next time.
+        let _ = hub.database.change(DaemonStore::clear_deleted_text).await;
         tokio::select! {
             () = &mut stopped => return,
             () = sleep(wait) => {}

@@ -62,7 +62,8 @@
 //! is only a talk then: the run still waits, and also its task, if the agent did not
 //! get it yet. Only `Continue` goes on with the run, and so with everything that is
 //! published at its end. When a message of the user still waits, `Continue` sends
-//! this one and nothing else.
+//! this one and nothing else. And while the run works, such a message waits until the
+//! run is over.
 
 mod collector;
 mod delete;
@@ -538,16 +539,17 @@ impl Session {
     /// The end of the present step, when it does not come to its own end. `what` is
     /// for the history, and `short` for the list of runs.
     async fn stop_here(&self, what: &str, short: &str) -> Result<Change, Break> {
-        let how = self.what_now().await?;
-        Ok(match self.stopped_step(short) {
-            Some((step, None)) => {
-                Change::because(SessionState::Ready, format!("{what}{how}")).with_run(step)
+        let (step, retry) = self.stopped_step(short).unzip();
+        let how = match retry.flatten() {
+            Some(retry) => {
+                let waiting = self.waiting_from_user().await?;
+                format!(" {retry}{}", words::still_waiting(&waiting))
             }
-            Some((step, Some(how))) => {
-                Change::because(SessionState::Ready, format!("{what} {how}")).with_run(step)
-            }
-            None => Change::because(SessionState::Ready, format!("{what}{how}")),
-        })
+            None => self.what_now().await?,
+        };
+        let mut next = Change::because(SessionState::Ready, format!("{what}{how}"));
+        next.run = step.map(Box::new);
+        Ok(next)
     }
 
     /// `true` when there is something to do now.

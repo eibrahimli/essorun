@@ -1499,7 +1499,10 @@ async fn only_the_commit_goes_to_the_remote_and_nothing_starts() {
     let _ = fs::remove_file(&ran);
 
     let commit = project.commit(&workspace, LINE).await.unwrap().unwrap();
-    assert_eq!(project.run_branches(&remote).await, [] as [&str; 0]);
+    assert_eq!(
+        project.run_branches(&remote).await.unwrap(),
+        [] as [&str; 0]
+    );
     let before = there(&sample);
     let push = async |commit: &str| {
         let time = Duration::from_secs(30);
@@ -1516,7 +1519,7 @@ async fn only_the_commit_goes_to_the_remote_and_nothing_starts() {
         .collect();
     assert_eq!(new, [line]);
     assert!(!ran.exists(), "{:?}", fs::read_to_string(&ran));
-    let branches = project.run_branches(&remote).await;
+    let branches = project.run_branches(&remote).await.unwrap();
     assert_eq!(branches, [workspace.branch.as_str()]);
 
     // Somebody else worked on the branch. Nothing is overwritten.
@@ -1621,6 +1624,63 @@ async fn a_project_that_pushes_to_a_copy_is_refused() {
     }
 }
 
+/// A new login for the same place is no other place. The old one may not work any more.
+#[tokio::test]
+async fn a_push_needs_the_same_remote_as_at_the_start() {
+    let sample = Sample::alone();
+    let project = sample.open().await;
+    sample.git("remote add origin http://ada:old@127.0.0.1:1/x.git");
+    let remote = project.remote().await.unwrap().unwrap();
+    let workspace = Workspace {
+        folder: sample.place("a"),
+        branch: "a".into(),
+        start: sample.git("rev-parse HEAD"),
+    };
+    let time = Duration::from_secs(20);
+    for (address, expected) in [
+        ("http://ada:new@127.0.0.1:1/x.git", "could not be reached"),
+        ("http://ada:old@127.0.0.1:1/y.git", "git remote set-url"),
+        ("http://ada:old@127.0.0.1:2/x.git", "git remote set-url"),
+    ] {
+        sample.git(&format!("remote set-url origin {address}"));
+        let pushed = project.push(&remote, &workspace, LINE, &workspace.start, time);
+        let why = reason(pushed.await);
+        assert!(why.contains(expected), "{address}: {why}");
+    }
+    sample.git("remote remove origin");
+    let pushed = project.push(&remote, &workspace, LINE, &workspace.start, time);
+    let why = reason(pushed.await);
+    assert!(why.contains("git remote set-url"), "{why}");
+}
+
+/// Git follows only one rule for an address. We already followed the first one, and
+/// Git would follow the second one after that.
+#[tokio::test]
+async fn two_rules_for_an_address_do_not_lead_to_another_place() {
+    needs_fence!();
+    let sample = Sample::with_remote();
+    let other = sample.folder.join("other.git");
+    sh(&sample.folder, "git clone -q --bare project other.git");
+    let real = sample.folder.join("remote.git");
+    sample.git(&format!(
+        "config url.{}.insteadOf {}",
+        other.display(),
+        real.display()
+    ));
+    sample.git(&format!("config url.{}.insteadOf short:x", real.display()));
+    sample.git("remote set-url origin short:x");
+    let (project, workspace) = sample.workspace(&[]).await;
+    let remote = project.remote().await.unwrap().unwrap();
+    assert_eq!(Path::new(&remote.address), real);
+    fs::write(workspace.folder.join("new"), "x").unwrap();
+    let commit = project.commit(&workspace, LINE).await.unwrap().unwrap();
+    let time = Duration::from_secs(30);
+    let pushed = project.push(&remote, &workspace, LINE, &commit, time).await;
+    let why = reason(pushed);
+    assert!(why.contains("insteadOf"), "{why}");
+    assert_eq!(sh(&other, "git for-each-ref refs/heads/essorun"), "");
+}
+
 /// Git's own manual shows how to shorten an address, such as `gh:owner/name`.
 #[tokio::test]
 async fn a_short_address_leads_to_the_right_repository() {
@@ -1698,7 +1758,10 @@ async fn a_password_in_an_address_is_never_an_argument() {
         "GIT_TERMINAL_PROMPT=0 git ls-remote origin",
     );
     assert!(!trap.status.success());
-    assert_eq!(project.run_branches(&remote).await, [] as [&str; 0]);
+    assert_eq!(
+        project.run_branches(&remote).await.unwrap(),
+        [] as [&str; 0]
+    );
     let why = reason(project.remote_start().await);
     assert!(!why.contains("pass"), "{why}");
     let seen = watch.join().unwrap();
@@ -1750,7 +1813,10 @@ async fn a_password_in_an_address_goes_to_no_other_machine() {
     ));
     let project = sample.open().await;
     let remote = project.remote().await.unwrap().unwrap();
-    assert_eq!(project.run_branches(&remote).await, [] as [&str; 0]);
+    assert_eq!(
+        project.run_branches(&remote).await.unwrap(),
+        [] as [&str; 0]
+    );
     for port in [here, other] {
         let mut end = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         end.write_all(b"GET /end HTTP/1.1\r\n\r\n").unwrap();
@@ -1775,6 +1841,8 @@ async fn a_push_that_fails_is_explained_without_the_address() {
         start: sample.git("rev-parse HEAD"),
     };
     let push = async |address: &str| {
+        sample.git("remote remove origin || true");
+        sample.git(&format!("remote add origin {address}"));
         let remote = Remote {
             address: address.into(),
             main_branch: "main".into(),

@@ -976,3 +976,100 @@ mod a_new_start {
         }
     }
 }
+
+/// Everything that the file for the last changes holds.
+fn log_has(folder: &std::path::Path, word: &str) -> bool {
+    let log = std::fs::read(folder.join("daemon.db-wal")).unwrap_or_default();
+    log.windows(word.len()).any(|part| part == word.as_bytes())
+}
+
+/// SQLite cannot empty its file for the last changes while somebody reads. So it is
+/// done later, at the latest by the next daemon.
+#[test]
+fn a_reader_does_not_leave_deleted_text_in_the_log() {
+    for (removes_job, by_the_next_one) in
+        [(true, false), (true, true), (false, false), (false, true)]
+    {
+        let (mut place, job) = Place::with_job("nightly");
+        let folder = place.folder.path().to_owned();
+        let session = place.started(&job, at(15));
+        place.set(&session, &Change::to(SessionState::Ready));
+        assert_eq!(place.say(&session, "the private text"), Said::New);
+        let word = if removes_job {
+            &*job.message
+        } else {
+            "the private text"
+        };
+        assert!(log_has(&folder, word));
+        let mut reader = rusqlite::Connection::open(folder.join("daemon.db")).unwrap();
+        let reads = reader.transaction().unwrap();
+        let count = reads.query_row("SELECT count(*) FROM jobs", [], |row| row.get(0));
+        assert_eq!(count, Ok(1));
+        if removes_job {
+            assert!(place.store.remove_job(&job.id).unwrap());
+        } else {
+            place.store.start_deleting(&session, true, at(20)).unwrap();
+            place.store.forget(&session).unwrap();
+        }
+        // Nobody waits for the reader a second time.
+        let began = std::time::Instant::now();
+        place.store.clear_deleted_text().unwrap();
+        assert!(began.elapsed() < std::time::Duration::from_secs(1));
+        assert!(log_has(&folder, word));
+        drop(reads);
+        if by_the_next_one {
+            // A killed daemon does not close the file.
+            let next = DaemonStore::open(&folder.join("daemon.db")).unwrap();
+            std::mem::forget(std::mem::replace(&mut place.store, next));
+        }
+        place.store.clear_deleted_text().unwrap();
+        assert!(!log_has(&folder, word));
+    }
+}
+
+/// A talk that was not sent waits until the run is over. Otherwise the answer would
+/// be published with the work.
+#[test]
+fn a_waiting_talk_never_gets_into_a_run() {
+    let mut place = Place::new();
+    let mut job = job("nightly");
+    job.check = true;
+    place.store.add_job(&job, at(0)).unwrap();
+    let run = place.started(&job, at(15));
+    let task = place.send(&run);
+    let mut failed = RunChange::because(RunState::Failed, "it could not be committed");
+    failed.again = Some(RunState::Committing);
+    place.done(&task, &[], &step(SessionState::Failed, failed));
+    assert_eq!(place.say(&run, "a talk"), Said::New);
+    place.set(&run, &Change::to(SessionState::Failed));
+
+    let retried = place.store.retry_run(&run, "again", at(30)).unwrap();
+    assert!(matches!(retried, Retried::Yes(_)));
+    assert_eq!(place.store.take_message(&run, at(31)).unwrap(), None);
+    let mut repair = RunChange::to(RunState::Working);
+    repair.failed_check = true;
+    repair.message = Some("the check says no".into());
+    place.set(&run, &step(SessionState::Working, repair));
+    assert_eq!(
+        place.store.ready_messages(&run).unwrap(),
+        ["the check says no"]
+    );
+    // The user wrote the oldest one, but it is not the next one.
+    assert!(!place.store.may_begin_again(&run).unwrap());
+    let message = place.send(&run);
+    assert_eq!(message.text, "the check says no");
+
+    // The daemon dies. The run goes on by itself, and the talk still waits.
+    drop(message);
+    assert_eq!(place.open_again(at(32)).resume, [run.clone()]);
+    let message = place.send(&run);
+    assert_ne!(message.text, "a talk");
+    assert_eq!(place.store.take_message(&run, at(33)).unwrap(), None);
+    let end = step(SessionState::Ready, RunChange::to(RunState::Finished));
+    place.done(&message, &[], &end);
+
+    assert_eq!(place.store.waiting_from_user(&run).unwrap(), ["a talk"]);
+    assert_eq!(place.go_on(&run), Said::New);
+    assert_eq!(place.send(&run).text, "a talk");
+    assert_eq!(place.state(&run).0, RunState::Finished);
+}

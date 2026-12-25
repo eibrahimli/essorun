@@ -5,13 +5,16 @@
 //! password: `https://me:secret@example.org/x.git`. So we take the login out of the
 //! address and give it to Git in the environment, which only the user can see.
 
-use std::ffi::{OsStr, OsString};
+use std::{
+    ffi::{OsStr, OsString},
+    hash::{BuildHasher, Hasher, RandomState},
+};
 
 use tokio::process::Command;
 
 use crate::{Result, git::Git};
 
-/// A name for an address. It stands in the arguments in place of the address.
+/// Stands for the address in the arguments for [`Way::command`].
 pub const TARGET: &str = "essorun-target";
 
 const USER: &str = "ESSORUN_GIT_USER";
@@ -20,8 +23,13 @@ const PASSWORD: &str = "ESSORUN_GIT_PASSWORD";
 /// variables itself, so nothing secret is in its own arguments either.
 const HELPER: &str = r#"!f() { test "$1" = get && printf 'username=%s\npassword=%s\n' "$ESSORUN_GIT_USER" "$ESSORUN_GIT_PASSWORD"; }; f"#;
 
-/// What Git has to know to use one address under the name [`TARGET`].
+/// What Git has to know to use one address under a name.
 pub struct Way {
+    /// A new one each time. When a remote of the user had the same name, Git would
+    /// push to both.
+    name: String,
+    /// Without the login.
+    pub address: String,
     settings: Vec<(String, OsString)>,
     environment: Vec<(&'static str, OsString)>,
 }
@@ -31,10 +39,14 @@ impl Way {
     /// `insteadOf`, were followed before.
     pub fn to(address: &str) -> Self {
         let (address, login) = without_login(address);
+        let name = format!(
+            "essorun-{:016x}",
+            RandomState::new().build_hasher().finish()
+        );
         let mut settings: Vec<(String, OsString)> = vec![
-            (format!("remote.{TARGET}.url"), (&address).into()),
+            (format!("remote.{name}.url"), (&address).into()),
             // Without this one, the rules for pushing would count.
-            (format!("remote.{TARGET}.pushurl"), (&address).into()),
+            (format!("remote.{name}.pushurl"), (&address).into()),
             // The longest rule counts, and none is longer than the whole address.
             (format!("url.{address}.insteadOf"), (&address).into()),
         ];
@@ -53,6 +65,8 @@ impl Way {
             None => {}
         }
         Self {
+            name,
+            address,
             settings,
             environment,
         }
@@ -63,7 +77,14 @@ impl Way {
         let settings: Vec<(&str, &OsStr)> = settings
             .map(|(name, value)| (name.as_str(), value.as_os_str()))
             .collect();
-        let mut command = git.command_with(args, &settings)?;
+        let args: Vec<&OsStr> = args
+            .iter()
+            .map(|arg| match arg.as_ref() {
+                arg if arg == TARGET => self.name.as_ref(),
+                arg => arg,
+            })
+            .collect();
+        let mut command = git.command_with(&args, &settings)?;
         command.envs(self.environment.iter().cloned());
         Ok(command)
     }

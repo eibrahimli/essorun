@@ -132,7 +132,8 @@ impl Session {
             self.save(move |store| store.set_target(&id, &target))
                 .await?;
             // The same job on another machine chooses the same names.
-            taken = self.patiently(project.run_branches(&remote)).await?;
+            let known = self.patiently(project.run_branches(&remote)).await?;
+            taken = known.map_err(failed)?;
         }
         // The store has chosen a name that no other session has. But the user can
         // have a branch with this name.
@@ -154,9 +155,14 @@ impl Session {
     }
 
     /// Saves the next step together with everything before it.
-    pub(super) async fn step(&mut self, next: Change) -> Result<(), Break> {
+    pub(super) async fn step(&mut self, mut next: Change) -> Result<(), Break> {
         if let (Some(run), Some(step)) = (&mut self.run, &next.run) {
             run.info.state = step.state;
+            // A message of the user did not go to the agent during the run.
+            if let (true, Some(reason)) = (step.state.is_over(), &mut next.reason) {
+                let waiting = self.waiting_from_user().await?;
+                reason.push_str(&words::still_waiting(&waiting));
+            }
         }
         self.owe(|items| Owed::State { items, next });
         self.settle_patiently().await
@@ -184,18 +190,11 @@ impl Session {
         Change::because(SessionState::Working, for_user).with_run(step)
     }
 
-    /// The run is stopped in the step in which it is. Also says how the user can go
-    /// on, when that is not the usual way. `None` for a normal session.
+    /// The run is stopped in the step in which it is. The text is there when the user
+    /// cannot continue, but let the step be done again. `None` for a normal session.
     pub(super) fn stopped_step(&self, reason: &str) -> Option<(RunChange, Option<String>)> {
         let state = self.run.as_ref()?.info.state;
         let (end, how) = match state {
-            RunState::Checking => {
-                let how = format!(
-                    "Run the check again with: essorun continue {}",
-                    self.id.short()
-                );
-                (RunState::Interrupted, Some(how))
-            }
             RunState::Committing => (RunState::Failed, Some(words::retry(&self.id))),
             RunState::Pushing => {
                 let how = format!(
@@ -207,7 +206,9 @@ impl Session {
             _ => (RunState::Interrupted, None),
         };
         let mut step = RunChange::because(end, reason);
-        step.again = how.is_some().then_some(state);
+        // Before that, the agent has to finish its work.
+        let is_later = how.is_some() || state == RunState::Checking;
+        step.again = is_later.then_some(state);
         Some((step, how))
     }
 

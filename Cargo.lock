@@ -431,6 +431,7 @@ dependencies = [
  "essorun-store",
  "essorun-workspace",
  "nix",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

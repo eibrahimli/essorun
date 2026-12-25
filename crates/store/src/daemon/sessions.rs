@@ -10,7 +10,7 @@ use super::{
     DaemonStore, Safety, from_json, from_word, history, key, known_key, runs, to_id, to_json,
     to_number, to_word,
 };
-use crate::{Error, Result};
+use crate::{Error, Result, file::PATIENCE};
 
 /// What the daemon chooses for a new session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,14 +291,6 @@ impl DaemonStore {
             db.execute("DELETE FROM sessions WHERE id = ?", [session.as_str()])?;
             runs::forget_text(db, session)
         })?;
-        self.clear_deleted_text()
-    }
-
-    pub(super) fn clear_deleted_text(&self) -> Result<()> {
-        // The text is still in the write-ahead file. This empties it. It does
-        // not matter when somebody reads just now: the next time does it too.
-        let empty = "PRAGMA wal_checkpoint(TRUNCATE)";
-        self.db.query_row(empty, [], |_| Ok(()))?;
-        Ok(())
+        self.empty_log(PATIENCE)
     }
 }
