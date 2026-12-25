@@ -4,7 +4,7 @@
 
 ## Decision
 
-**Allow** gives permission for this one time. When an agent offers more, for example permission for the whole session, those choices are in the conversation and not on the card.
+**Allow** gives permission for this one time. Other choices, for example to deny and say why, are in the conversation and not on the card.
 
 ## Why
 
@@ -17,4 +17,5 @@ A quick tap on a phone must not allow more than what the user just read.
 ## What follows
 
 - The agent asks again when it wants to do the same thing later.
-- What an agent may do without asking is in [decision 0012](0012-workspace-permissions.md).
+- Essorun does not offer "always allow". Some agents would then write a [lasting rule](../results/step-1-proof.md#what-this-costs) into the user's own settings.
+- To be asked less often, the user chooses another [permission mode](0051-choose-the-permission-mode.md).

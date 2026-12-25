@@ -15,7 +15,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0009](0009-daemon-runs-jobs.md) | The daemon keeps the schedule | Jobs start even when the server is off |
 | [0010](0010-sqlite.md) | SQLite for storage | One file, no extra program |
 | [0011](0011-one-workspace-per-session.md) | Each session has its own workspace | Agents never touch the original folder |
-| [0012](0012-workspace-permissions.md) | Free inside the workspace, ask outside | Riskier actions wait for the user |
+| [0012](0012-workspace-permissions.md) | Free inside the workspace, ask outside | Replaced by [0052](0052-permission-modes-for-jobs.md) |
 | [0013](0013-end-to-end-encryption.md) | End-to-end encryption from the start | The server cannot read anything |
 | [0014](0014-notifications-without-private-text.md) | Notifications without private text | A short message, and the app shows the rest |
 | [0015](0015-schedule-rules.md) | Rules for scheduled jobs | When jobs repeat, and what happens when one is missed |
@@ -32,7 +32,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0026](0026-ten-minutes-late.md) | A job may start up to 10 minutes late | Later than that, and the job is skipped |
 | [0027](0027-waiting-is-not-working.md) | Waiting for the user is not working | Waiting costs no time and no place, but open agents have a limit too |
 | [0028](0028-no-spending-limit-yet.md) | No spending limit for now | Only the longest time limits a job |
-| [0029](0029-normal-sessions-follow-the-job-rule.md) | Normal sessions follow the same rule as jobs | Free inside the workspace, ask outside |
+| [0029](0029-normal-sessions-follow-the-job-rule.md) | Normal sessions follow the same rule as jobs | Replaced by [0051](0051-choose-the-permission-mode.md) |
 | [0030](0030-daemon-runs-as-the-user.md) | The daemon runs as the user, and its keys are hidden from agents | The server has a system user of its own, and agents cannot read the keys |
 | [0031](0031-where-the-main-key-is.md) | Where the main key is kept | Keychain on the Mac, a private file on Linux, never on a VPS |
 | [0032](0032-encryption-library.md) | Encryption libraries | `crypto_box`, `chacha20poly1305` and `ed25519-dalek` |
@@ -59,6 +59,8 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0048](0048-show-what-was-not-sent.md) | Show what was not sent | A few automatic tries, then **Try again** |
 | [0049](0049-stop-a-working-agent.md) | A working agent can be stopped | On the Mac and on the phone, and nothing is deleted |
 | [0050](0050-pause-or-delete-a-job.md) | A job can be paused or deleted | Pause keeps the job, delete removes it |
+| [0051](0051-choose-the-permission-mode.md) | The user chooses the permission mode | All modes of the five agents, YOLO too |
+| [0052](0052-permission-modes-for-jobs.md) | Jobs offer every permission mode too | A warning when saving, and an open lock for YOLO |
 
 ## Adding a decision
 

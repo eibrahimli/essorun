@@ -36,7 +36,7 @@ On the phone, the area that reacts to a finger is at least 48 high, also when a 
 
 **The same everywhere**
 
-- Each icon has one meaning. For example, a gear opens the settings of the app, and sliders open the settings of one project.
+- Each icon has one meaning. For example, a gear opens the settings of the app, and sliders open the [settings of one project](decisions/0018-project-settings-on-the-machine.md).
 - A button that cannot be used yet is grey.
 - The time next to a session says how long it has been working or waiting.
 
@@ -103,6 +103,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 
 - Each tab is a session, a project, the jobs or the settings.
 - The terminal takes the place of the conversation, and a button leads back to the chat.
+- The message box shows the machine, the permission mode, the model and the reasoning. It is the same on the phone, without the machine.
 
 ## The phone app
 
@@ -135,26 +136,48 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 | Part | How it works |
 | --- | --- |
 | Conversation | The steps of an agent are folded into one line, such as "Worked for 4 min". One tap opens them |
-| Questions and permissions | The question, the full command and the buttons are together. [**Allow** counts once](decisions/0041-allow-means-once.md), and the conversation has **More choices** |
+| Questions and permissions | The question, the full command and the buttons are together. [**Allow** counts once](decisions/0041-allow-means-once.md), and the conversation has **More choices**: deny and say why, or change the permission mode |
 | A working agent | You see what it is doing, and you can [stop it](decisions/0049-stop-a-working-agent.md) |
-| New session | [One message box](decisions/0042-one-message-box.md), with the choices already filled in |
+| New session | [One message box](decisions/0042-one-message-box.md), with buttons for the project, machine, agent, model, reasoning and [permission mode](#permission-modes). They are already filled in |
 | A machine that is asleep | [Nothing is sent to it](decisions/0043-no-work-for-a-sleeping-machine.md), and the VPS is offered |
-| Jobs | [One row for each job](decisions/0044-one-row-for-each-job.md). Its page shows all runs, and there you can [pause or delete the job](decisions/0050-pause-or-delete-a-job.md) |
+| Jobs | [One row for each job](decisions/0044-one-row-for-each-job.md). Its page shows all runs, and there you can [pause or delete the job](decisions/0050-pause-or-delete-a-job.md). An open lock marks a job [with YOLO](decisions/0052-permission-modes-for-jobs.md) |
 | Changed files | You can [comment on a line](decisions/0045-comment-on-a-line.md). There is no code editor |
 | Pairing | [A QR code and a one-time code](decisions/0046-qr-code-and-one-time-code.md) |
 | Recovery key | Setup [asks for three of the 24 words](decisions/0047-type-three-words.md) |
 | No connection | You see [that something was not sent](decisions/0048-show-what-was-not-sent.md). Everything already on the device can still be read |
 | Something is wrong | The screen says what happened and what to do next, for example the command to sign in to an agent |
 
+## Permission modes
+
+A permission mode says what the agent may do without asking. The user [chooses it before a session starts](decisions/0051-choose-the-permission-mode.md), and [also for each job](decisions/0052-permission-modes-for-jobs.md). The lists go from careful to free:
+
+| Agent | Modes |
+| --- | --- |
+| Codex | Read-only, Workspace access, Auto review, YOLO |
+| Claude Code | Plan, Manual, Accept edits, Auto, YOLO |
+| OpenCode | Plan, Ask, Build, YOLO |
+| Antigravity CLI | Plan, Default, Accept edits, Auto, YOLO |
+| Gemini CLI | Plan, Default, Auto Edit, YOLO |
+
+- The names are the agent's own, so they mean the same as in its terminal. Only two are different: "YOLO" is one word for the freest mode of every agent, which Codex calls "Full access" and Claude Code "Bypass permissions". "Ask" for OpenCode is a name from Essorun.
+- One short sentence below each name says what it means.
+- The mode is always visible in the conversation. A closed lock stands next to it, and an open lock next to YOLO.
+- It can be changed during a conversation when the agent allows that. Antigravity CLI can use YOLO only from the start of a session.
+- The app shows only what the agent offers on that machine. For example, Auto of Claude Code depends on the model and the account, and Claude Code refuses YOLO when it runs as the administrator.
+- The button for reasoning is there only when the model has levels to choose from.
+
+This list was checked on 25 December 2026. OpenCode and Antigravity CLI were asked directly. The modes of Codex and Claude Code come from the source code of their connectors. The modes of Gemini CLI come from its help and its source code, because it did not accept a personal account. No mode was tried in a real conversation yet. What YOLO means for your machine is on the [security page](security.md#yolo).
+
 ## Which screens are drawn
 
-There are 44 screens for the phone and 27 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
+There are 56 screens for the phone and 31 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
 
 | Group | Phone | Mac |
 | --- | --- | --- |
-| Main | Home, home with a long question, conversation, more choices, a working agent, new session, choose a machine, changed files, comment on a line, terminal, terminal with keyboard | Main window, more choices, two agents, new session, changed files, terminal |
+| Main | Home, home with a long question, conversation, more choices, a working agent, changed files, comment on a line, terminal, terminal with keyboard | Main window, more choices, two agents, changed files, terminal |
+| New session | New session, choose a machine, an agent, a model and the reasoning, permission modes of each of the five agents, warning before YOLO, new session with YOLO | New session with the list of models, choose the reasoning, choose the permission mode, warning before YOLO |
 | Projects | Projects, earlier sessions with a menu, delete a session, project settings | Project, project settings |
-| Jobs | Jobs, one job, pause or delete a job, a failed run, new job | Jobs, new job |
+| Jobs | Jobs, one job, pause or delete a job, a failed run, new job, permission mode of a job, save a job with YOLO | Jobs, new job, save a job with YOLO |
 | First start | Welcome, recovery key, check the words, add a machine with the camera, add a machine with a typed code, machine added | Welcome, recovery key, check the words, add a machine, connect this Mac |
 | Getting back in | The three ways, type the 24 words | The three ways, type the 24 words |
 | Settings | Machines and settings, one machine, one device, add a device, recovery key, notifications, look | Machines, devices, add a phone, remove a device, recovery key, notifications, look |

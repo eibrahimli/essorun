@@ -6,7 +6,7 @@
 
 The user writes the task and sends it. The project, machine, agent and model are small buttons below the text and are already filled in. The user taps one only to change it.
 
-The machine is always the default machine. The agent and the model are the ones used last time.
+The machine is always the [default machine](0023-first-vps-offered.md). The agent and the model are the ones used last time.
 
 ## Why
 
@@ -21,3 +21,4 @@ Most new sessions use the same choices as the last one. The machine is different
 
 - It works the same way on the Mac and on the phone.
 - The models still come from the agent on the chosen machine.
+- The reasoning and the [permission mode](0051-choose-the-permission-mode.md) are buttons in the same place.

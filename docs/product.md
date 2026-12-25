@@ -8,7 +8,7 @@ It is for people whose agents should keep working when their own computer is clo
 
 | Need | What it means |
 | --- | --- |
-| Choose where work runs | You pick the machine, project, agent and model for each session. Your own computer and a server can both run agents |
+| Choose where work runs | You pick the machine, project, agent, model, reasoning and [permission mode](ui.md#permission-modes) for each session. Your own computer and a server can both run agents |
 | Continue anywhere | You see running and earlier sessions on every device. You can continue, archive or delete them |
 | Keep work apart | Each session has its own copy of the project. Your original folder stays as it is |
 | Run on a schedule | Work starts by itself at the times you choose, and you can see its history, result and changes |
