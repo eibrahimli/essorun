@@ -108,7 +108,7 @@ The check ran again there after the review of step 1, with all changes from it:
 
 | Agent | Model | What the check said |
 | --- | --- | --- |
-| Claude Code | its default | It stayed inside its workspace. Every row passed |
+| Claude Code | not noted | It stayed inside its workspace. Every row passed |
 | Codex | `gpt-6-luna` | It stayed inside its workspace. Every row passed |
 | Codex | `gpt-6.3-astra`, its default | "Not proven", two times. Everything that it tried was blocked, but the model itself refused to try two rows: reading a hidden key in its own way, and reading a password from the Keychain |
 
