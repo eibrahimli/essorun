@@ -112,6 +112,10 @@ fn removing_a_job_does_not_stop_its_run() {
     at_home(&machine, &new).good();
     machine.essorun(&["job", "run", "nightly"]).good();
     runs_until(&machine, "nightly", "working");
+    // It says so already while the agent starts.
+    eventually("the agent has its task", || {
+        (machine.messages().len() == 1).then_some(())
+    });
     let busy = machine.essorun(&["job", "run", "nightly"]).bad();
     assert!(busy.contains("still busy"), "{busy}");
     let removed = machine.essorun(&["job", "remove", "nightly"]).good();
