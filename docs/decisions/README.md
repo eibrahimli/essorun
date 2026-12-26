@@ -61,7 +61,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0050](0050-pause-or-delete-a-job.md) | A job can be paused or deleted | Pause keeps the job, delete removes it |
 | [0051](0051-choose-the-permission-mode.md) | The user chooses the permission mode | All modes of the five agents, YOLO too |
 | [0052](0052-permission-modes-for-jobs.md) | Jobs offer every permission mode too | A warning when saving, and an open lock for YOLO |
-| [0053](0053-pictures-in-a-message.md) | A message can contain pictures | With **+**, and on the Mac also by dragging or pasting |
+| [0053](0053-pictures-and-files-in-a-message.md) | A message can contain pictures and files | At most 10, and 20 MB together |
 
 ## Adding a decision
 
