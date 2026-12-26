@@ -20,6 +20,7 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - Is it enough how Codex deletes a conversation? Its files are gone at once, but old text can stay in unused parts of two of its database files until Codex writes over them. Only deleting these databases would be stricter, and they belong to all conversations of Codex in Essorun.
 - May an agent use the user's own skills, hooks and servers again? They are [off](results/step-1-proof.md#what-this-costs), because they run outside the sandbox.
 - Should a run whose work changes workflow files wait for the user before it is pushed? Today it does not wait, and GitHub can [run these files](security.md#jobs-that-make-a-pull-request) as soon as the branch is there.
+- What may an unlocked phone order on the user's own computers and on the machine of the server? With YOLO, and maybe by allowing a command there, it can [go around its limit](security.md#protecting-the-server) and remove devices after all. The builder suggests two things. A computer that is one of the user's devices starts YOLO only when a computer asks for it. And a new start always needs the administrator's password.
 - Can the daemon's keys be protected while an agent runs in [YOLO](security.md#yolo)?
 - Can the daemon's keys be protected from an agent in [its own terminal](security.md#terminals)?
 - Do the walls of Essorun stay in every other [permission mode](ui.md#permission-modes)? Step 1 tested only one mode of Codex and one of Claude Code.
@@ -41,7 +42,6 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 
 The [drawings of the apps](ui.md) also contain these suggestions. Which of them do we want?
 
-- A phone cannot remove other devices, so someone who takes the phone cannot lock the user out. The Mac app can. A command on the VPS [cannot remove a lost phone completely on its own](decisions/0064-the-vps-alone-cannot-remove-a-phone.md). The keys as they are built today do not have this limit yet: an [unlocked phone can remove other devices](security.md#if-the-lost-phone-was-faster-than-you).
 - You [get new words after getting back in with the old ones](decisions/0063-new-words-after-getting-back-in.md). Should setup ask for three of the new words there? The drawings have no screen for this yet.
 - Making a new recovery key asks for the screen lock, fingerprint or password of the device first.
 - Each of the four [notifications](security.md#notifications) can be turned off, and the Mac shows them too.

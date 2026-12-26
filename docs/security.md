@@ -2,13 +2,14 @@
 
 Everything you send to an agent, and everything it answers, is locked before it leaves your device or the machine that runs the agent. This is called end-to-end encryption. The server passes messages along but cannot read them.
 
-The choices behind this page are [0008](decisions/0008-private-server.md), [0013](decisions/0013-end-to-end-encryption.md), [0014](decisions/0014-notifications-without-private-text.md), [0051](decisions/0051-choose-the-permission-mode.md), [0052](decisions/0052-permission-modes-for-jobs.md) and [0056](decisions/0056-chat-or-terminal.md).
+The choices behind this page are [0008](decisions/0008-private-server.md), [0013](decisions/0013-end-to-end-encryption.md), [0014](decisions/0014-notifications-without-private-text.md), [0051](decisions/0051-choose-the-permission-mode.md), [0052](decisions/0052-permission-modes-for-jobs.md), [0056](decisions/0056-chat-or-terminal.md) and [0067](decisions/0067-a-phone-cannot-remove-devices.md).
 
 ## What must be true
 
 - The server stores and passes on only locked content.
 - A break-in on one machine does not open the sessions of other machines.
 - Losing a phone does not mean losing your history.
+- Somebody with your unlocked phone cannot remove your other devices. One [way around this](#protecting-the-server) is still open.
 - A notification never shows private text.
 - We use [well-known, reviewed encryption libraries](decisions/0032-encryption-library.md) and never invent our own encryption.
 - An agent cannot read the daemon's keys, although both run as the same user ([decision 0030](decisions/0030-daemon-runs-as-the-user.md)). [YOLO](#yolo) and [terminals](#terminals) are exceptions, and the other permission modes still [have to be tested](open-questions.md#safety).
@@ -34,11 +35,13 @@ A daemon also signs everything that it writes. So the server cannot make up an a
 2. Your first device creates the main key and shows the recovery key as 24 words.
 3. Setup ends only after you confirm that you saved the words.
 4. To add a machine, run `essorun pair` on it and scan the QR code with a connected device.
-5. To add a phone or computer app, scan a QR code shown by a connected device.
+5. To add a phone, scan a QR code shown by a connected device. To add a computer app, the connected device must be a computer too. [What to do with only a phone](#when-you-have-only-a-phone).
+
+Here, a *computer* is a device with the Mac app or the command-line tool.
 
 A QR code works once and expires after a few minutes. Every pairing screen also shows a one-time code to type or paste, which follows the same rules ([decision 0046](decisions/0046-qr-code-and-one-time-code.md)). Both screens then show the same 6 words, once before the new one is added and once at the end. When somebody else may have seen the code, compare them both times. If they differ, stop and start again with a new code.
 
-You can create a new recovery key at any time. It always comes with a new main key, so the old words open nothing that is written later. Until the apps exist, the command-line tool creates the main key and uses a one-time code instead of a QR code.
+With a computer, you can create a new recovery key at any time. It always comes with a new main key, so the old words open nothing that is written later. Until the apps exist, the command-line tool creates the main key and uses a one-time code instead of a QR code.
 
 When a device is not on the private network, Essorun says so instead of showing a general connection error.
 
@@ -56,18 +59,25 @@ When all three are gone, old chats stay locked. Your code is still in your folde
 
 ### Removing the lost phone
 
-Remove it with another device. The server cuts it off at once, and your other devices switch to a new main key, so it cannot read new messages. Old messages that it already downloaded may still be on it, protected by the phone's own screen lock.
+Remove it with a computer. The server cuts it off at once, and your other devices switch to a new main key, so it cannot read new messages. Old messages that it already downloaded may still be on it, protected by the phone's own screen lock.
 
 - Each machine confirms that it knows about the removal. Essorun shows which machines have not confirmed yet. Until then, the phone still counts there.
 - If Essorun says "Pair this machine again", do it soon. Somebody else may still have access to that machine.
 - Your 24 words still open everything. You need new words only when the lost phone was the device that set them. Essorun tells you.
 - Look at the devices and machines that the lost phone added. Essorun shows them, so that you can remove them too.
 
-The VPS alone cannot remove a phone completely, because it never has your main key. When you have no other device, get back in with one of the three ways first.
+The VPS alone cannot remove a phone completely, because it never has your main key. When you have no computer, make a new start, as described next. The lost phone is not in the new list.
 
-### If the lost phone was faster than you
+### When you have only a phone
 
-Somebody with your unlocked phone can remove your other devices or set new words before you act. Then log in to the machine of the server and allow a new start there. You can make it with any good device, also with one that was removed, or with your 24 words when the phone did not replace them. Everything that this device or the words could open stays open. You get new words, or keep the last ones that this device set itself. Pair your other devices and machines again. Your machines then send their sessions again.
+A phone can add phones and machines. But it cannot remove a device or machine, add a computer or take new words. Otherwise somebody with your unlocked phone could [lock you out](decisions/0067-a-phone-cannot-remove-devices.md). When a phone pairs a machine again, the old entry stays in the list until a computer removes it. A phone cannot undo a pairing either. So compare the 6 words before you add somebody with it.
+
+- **To add a computer,** type your 24 words on the computer, and allow a new start on the machine of the server. All history is there. You get new words. Pair your phone and your machines again.
+- **To remove somebody or to get new words** without a computer, make the new start with your phone. Pair everybody who should stay again.
+
+### If a lost computer was faster than you
+
+Somebody with your unlocked computer can remove your other devices or set new words before you act. Then log in to the machine of the server and allow a new start there. You can make it with any good device, also with one that was removed, or with your 24 words when the lost computer did not replace them. Everything that this device or the words could open stays open. You get new words, or keep the last ones that this device set itself. Pair your other devices and machines again. Your machines then send their sessions again.
 
 ### If somebody finds your 24 words
 
@@ -90,7 +100,7 @@ They also need your private network. Then they can read all your sessions until 
 
 ## What the server can still see
 
-How many devices and machines you have, their public keys, who added or removed them and when, which machines are online, how many sessions each has, how many messages are in them, when they are sent and how large they are, the kind of event, the agent's name, when your main key changes, and when somebody uses the 24 words. Project names, machine names, file names and all text are locked.
+How many devices and machines you have, which of the devices are phones, their public keys, who added or removed them and when, which machines are online, how many sessions each has, how many messages are in them, when they are sent and how large they are, the kind of event, the agent's name, when your main key changes, and when somebody uses the 24 words. Project names, machine names, file names and all text are locked.
 
 ## Protecting the server
 
@@ -107,12 +117,14 @@ How many devices and machines you have, their public keys, who added or removed 
 
 **What stays possible:**
 
-- Somebody with your unlocked phone can do everything that you can, until you remove it.
+- Somebody with your unlocked phone can read everything, give orders to your machines, and add phones and machines, until you remove it.
+- An order from your unlocked phone can go around its limit. An agent in [YOLO](#yolo) can reach the keys of the machine where it runs, and maybe also a command that somebody allows. When this machine is one of your computers, they can remove your devices with its keys. On the machine of the server, they can allow a new start when your user there needs no password for that. How to prevent this is an [open question](open-questions.md#safety).
+- Somebody with your unlocked phone can fill your list, so that you cannot add anything. A computer removes all of it in one step.
 - Somebody who controls the server **and** has a phone that you removed can still use a machine that has not heard of the removal. Essorun notices this only when the confirmation of that machine arrives.
 - The server can hold messages back. A new device cannot tell whether the newest ones are missing.
 - A device or machine that comes back from an old backup is like one that has not heard of a removal yet, until the server shows it the newest list. A bad server can hide it, also when a machine confirmed the removal before.
 - Somebody with your unlocked phone can add a machine with the name of yours. Essorun shows this on your other devices. It cannot write into the sessions of your machine.
-- Somebody with your unlocked phone can spoil what your 24 words open. The next change from another device repairs it. What a machine wrote in that time may open only after the machine sends it again.
+- Somebody with your unlocked phone can spoil what your 24 words open. The next change from another device repairs it. When you have no other device, nothing repairs it. Then only the sessions that your machines still have come back. What a machine wrote in that time may open only after the machine sends it again.
 - After the server comes back from a backup, connect the device that you used last first. It gives the server what is missing. When another device connects first, everything since the backup is undone. A device that you removed can be back, and old 24 words can count again. Look at the list, remove the lost device again, and take new words. When the removed device itself was first, you must make a new start.
 - When a machine comes back from an old backup and the server hides its newest messages, one message can have two texts.
 - Somebody who takes over a machine can read and change the sessions of that machine, also after you removed it.
@@ -174,3 +186,4 @@ The way in which Essorun puts them together was not reviewed by an outside exper
 5. A notification contains no private text.
 6. The server does not answer from the public internet, and refuses to start on a public address.
 7. A device that was never added is refused, and repeated attempts are blocked.
+8. A phone with a changed app cannot remove a device or machine, add a computer or take new words. The server, the other devices and the machines all refuse it.
