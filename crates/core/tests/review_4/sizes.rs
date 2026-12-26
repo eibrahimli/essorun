@@ -94,25 +94,34 @@ fn flood_the_server(count: usize) -> (World, f64) {
     let mut w = World::new();
     let signing = SigningKey::from_secret_bytes(&w.phone.keys.signing.to_secret_bytes());
     let own = Forged::of(&w.phone.make(Edit::Refresh)).link;
-    let (links, change) = flood(&w.phone, count, |forged, _| {
+    let flood = flood(&w.phone, count, |forged, _| {
         forged.link.devices = [&own.devices[..], &new_members(&signing, 97)].concat();
         forged.link.machines = new_members(&signing, 99);
         forged.link.epoch += 1;
         forged.link.main = DeviceKeys::random().id().receiver.to_bytes();
     });
+    let time = catch_up(&mut w, flood);
+    (w, time)
+}
+
+fn catch_up(w: &mut World, (links, change): (Vec<Vec<u8>>, Vec<u8>)) -> f64 {
     let links = links.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let start = Instant::now();
     w.server.catch_up(&links, &change).unwrap();
-    (w, start.elapsed().as_secs_f64())
+    start.elapsed().as_secs_f64()
 }
 
-/// 4 times as many links may take 4 times as long, and not 16 times. The app,
-/// the daemon and the server check all links again at each start.
+/// The app, the daemon and the server check all links again at each start, also
+/// long after the phone was removed. An honest link has at most one new member.
 #[test]
-fn the_time_for_a_link_does_not_grow_with_the_number_of_links() {
-    let [few, many] = [12, 48].map(|count| flood_the_server(count).1);
-    println!("12 links: {few:.1} s, 48 links: {many:.1} s");
-    assert!(many < few * 6.0, "{:.1} times as long", many / few);
+fn a_link_of_a_bad_device_costs_not_much_more_than_an_honest_one() {
+    let mut w = World::new();
+    let honest = flood(&w.phone, 20, |_, _| {});
+    let honest = catch_up(&mut w, honest) / 20.0;
+    let bad = flood_the_server(20).1 / 20.0;
+    let times = bad / honest;
+    println!("an honest link: {honest:.4} s, a bad one: {bad:.4} s, {times:.0} times");
+    assert!(times < 20.0, "{times:.0} times as much");
 }
 
 /// The removal of the phone does not make the list of the Mac smaller. Only

@@ -1,8 +1,9 @@
 //! Attacks and accidents that did no harm.
 
 use essorun_core::{
-    Refused,
+    CannotLock, Refused,
     devices::{DeviceList, Edit, Kind as Who, Parts},
+    envelope::SessionEnvelope,
     keys::{DeviceKeys, MainPublic, Signer},
     members::{Role, ServerState, ServerView},
     recovery::RecoveryKey,
@@ -357,6 +358,49 @@ fn after_a_backup_a_removed_phone_can_only_force_a_new_start() {
     let new = DeviceList::started(&start, Some(old), keys, &view).unwrap();
     assert_eq!(session.read(&new.list).unwrap(), ["after the removal"]);
     assert_eq!(server.role(phone), None);
+}
+
+/// The phone removes the Mac, and then the tablet makes the newest link. The Mac
+/// must not blame the tablet. No test of the builder notices this.
+#[test]
+fn a_removed_device_hears_who_removed_it_and_not_who_came_later() {
+    let mut w = World::new();
+    let (mac, words) = (w.mac.signer(), RecoveryKey::random());
+    let edit = Edit::Remove {
+        signers: &[mac],
+        words: Some(&words),
+    };
+    w.phone.change(&mut w.server, edit);
+    w.tablet.follow(&w.server).unwrap();
+    w.tablet.change(&mut w.server, Edit::NewMain);
+    let by = Refused::Removed(Box::new(w.phone.signer()));
+    assert_eq!(w.mac.follow(&w.server), Err(by));
+}
+
+/// The server gives the daemon a wrong "newest envelope" after a start. No test
+/// of the builder notices when one of these four checks is gone.
+#[test]
+fn a_daemon_does_not_go_on_after_a_wrong_envelope() {
+    let mut w = World::new();
+    let mut pi = w.mac.pair(&mut w.server, Who::Machine, "pi");
+    w.vps.follow(&w.server).unwrap();
+    pi.follow(&w.server).unwrap();
+    let session = Session::new(&w.vps, &["one"]);
+    let refused = Err(CannotLock::OtherKey);
+    let next = |last: &SessionEnvelope| session.next(&w.vps, last, 1).map(drop);
+    assert_eq!(next(&session.envelopes[0]), Ok(()));
+    // Another session, and another machine.
+    assert_eq!(next(&Session::new(&w.vps, &[]).envelopes[0]), refused);
+    assert_eq!(next(&Session::new(&pi, &[]).envelopes[0]), refused);
+    // The server signs one itself, or changes a good one.
+    let own = World::new().vps;
+    let mut made_up = Session::new(&own, &[]).envelopes.remove(0);
+    made_up.session = session.id.clone();
+    made_up.machine = w.vps.id().clone();
+    assert_eq!(next(&made_up), refused);
+    let mut changed = session.envelopes[0].clone();
+    changed.key = Session::new(&w.vps, &[]).envelopes[0].key;
+    assert_eq!(next(&changed), refused);
 }
 
 /// The name of a main key says nothing about the secret, and differs for the
