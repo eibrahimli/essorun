@@ -27,7 +27,7 @@ With the app, a user can:
 3. **Writing.** Can the message box handle all letters, different keyboards and a pasted picture?
 4. **Resources.** How much memory does the app use, how fast does it open, and how long does a build take?
 
-Step M1 answers these questions with a small program, the crate `crates/desktop-proof`. It is removed when M3 has replaced it. The answers go into `docs/results/mac-app-proof.md`, and its numbers for speed and memory are the limits for the later steps. If one answer is bad, the work stops and the maintainer decides how to go on.
+Step M1 answers these questions with a small program, the crate `crates/desktop-proof`. It is removed when M3 has replaced it. The answers go into `docs/results/mac-app-proof.md`, and the [limits](#how-each-step-is-checked) for the later steps come from its numbers. If one answer is bad, the work stops and the maintainer decides how to go on.
 
 ## How the app is built
 
@@ -138,7 +138,7 @@ They are in the [open questions](../open-questions.md). A step starts when the m
 | M4 | When an agent cannot start, does the app offer another one? |
 | M5 | How does the work of a normal session become a commit? |
 | M6 | When does a job leave "Needs you"? Does a job have the buttons **Run now**, **Run again** and **Edit**? |
-| M7 | Which terminal component? How long does a terminal stay open? Is **Open a copy** there only for agents that can do it? |
+| M7 | How long does a terminal stay open? Is **Open a copy** there only for agents that can do it? |
 | M8 | What does the page of a machine show? Does a new recovery key ask for the fingerprint first? Does the app try again by itself while the server does not answer? |
 | M9 | In which mode does a new session start? Does YOLO count for one session only, and which warning comes before it? |
 | M10 | Which notifications does the Mac show? How is the app signed and updated? Does it bring the daemon with it? Which Macs can use it? |
@@ -152,6 +152,14 @@ For M10: an app that opens on other Macs without a warning needs [Apple's paid a
 3. The app takes a picture of every page, in dark and light and in the size of the drawings (1440 × 900). It is laid next to the drawing. Each difference is repaired, or explained in the pull request.
 4. Everything can be reached with the keyboard, and has a name for the screen reader.
 5. From M4 on, every step is also tried with the real Codex and Claude Code.
+6. The optimised build stays within these limits on the maintainer's Mac:
+
+| What | Limit |
+| --- | --- |
+| The work of the processor for one new picture, also while a long conversation moves | 8.3 ms |
+| From a key in the terminal to its finished picture, in the app itself | 5 ms |
+| Until the window is there | 0.5 s |
+| Memory with four long conversations | 200 MB |
 
 ## Not in this plan
 
@@ -160,20 +168,22 @@ The phone apps, versions for Windows and Linux, moving a running session between
 ## Notes for the builder
 
 - The work is done on the maintainer's own Mac. Only one build or test runs at a time, with at most 4 processor cores and a low priority.
-- These libraries are suggestions. M1 tries them, and the maintainer decides. Both have the Apache-2.0 licence:
+- M1 tried these libraries, and the maintainer [chose them](../decisions/0065-gpui-kit-and-alacritty-terminal.md). Both have the Apache-2.0 licence:
   - [GPUI Kit](https://github.com/longbridge/gpui-kit) 1.1, without its ready-made look. It brings GPUI 0.3, the text box, long lists, tabs and splitting, Markdown, and tools that click through a window and take pictures.
-  - [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) 0.26. It understands what a program writes into a terminal, and Essorun draws it. The other choice, [`libghostty-vt`](https://github.com/uzaaft/libghostty-rs), needs one more compiler.
+  - [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) 0.26. It understands what a program writes into a terminal, and Essorun draws it. The other option, [`libghostty-vt`](https://github.com/uzaaft/libghostty-rs), needs one more compiler.
+- Dictation starts only in a real Mac app (`.app`), as the [proof](../results/mac-app-proof.md#tried-by-hand) showed. A test by hand that needs dictation has to use an `.app`.
 - The tools that click through the app are never in the installed version. With them, another program on the Mac could control the app.
 - The app never writes the text of a conversation into a log.
 - The libraries of the app are only for the Mac, so builds on Linux leave them out. On GitHub, the app gets a check of its own, which runs only when the app or a crate that it uses has changed. The general check leaves the app out.
 - The maintainer gives the drawings to the builder. Icons and status marks are used as SVG files from Figma. Pictures of the screens stay out of the repository, except the four on the UI page.
+- GPUI Kit has no smallest size that the app can choose for a part, and no double click on the line between two parts. The builder of M3 writes both in Essorun. The maintainer did not want to wait for GPUI Kit.
 - Left to the builder: the names of modules, how the state is stored, and how the example daemon is written.
 
 ## Progress
 
 | Step | Status |
 | --- | --- |
-| M1. Proof | Not started |
+| M1. Proof | Built. The [results](../results/mac-app-proof.md) are written, and the libraries are [decided](../decisions/0065-gpui-kit-and-alacritty-terminal.md) |
 | M2. Building blocks | Not started |
 | M3. Window | Not started |
 | M4. Sessions | Not started |
