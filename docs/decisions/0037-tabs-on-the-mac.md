@@ -1,6 +1,6 @@
 # 0037: Tabs on the Mac, and at most two agents side by side
 
-**Status:** accepted, 24 December 2026
+**Status:** replaced by [0055](0055-split-the-window-freely.md), 26 December 2026
 
 ## Decision
 

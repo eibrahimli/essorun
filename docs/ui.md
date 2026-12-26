@@ -13,7 +13,7 @@ This page describes how the apps look and work. The reasons are in the [decision
 | Own character | [The three bands of the logo](decisions/0038-bands-show-the-status.md) show the status |
 | Sessions | An agent is shown as a chat. One button opens its terminal |
 | Phone | Made for [quick answers](decisions/0035-phone-for-quick-answers.md). It opens with the "Needs you" list, then the sessions that are still running |
-| Mac | [Tabs, and at most two agents side by side](decisions/0037-tabs-on-the-mac.md). It opens with the last session |
+| Mac | [Tabs, in a window that can be split freely](decisions/0055-split-the-window-freely.md). It opens with the last session |
 
 "Needs you" lists agents that wait for an answer, failed jobs and finished jobs.
 
@@ -91,19 +91,20 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 
 ```
 ┌───────────────┬──────────────────────────────┬ ─ ─ ─ ─ ─ ─ ┐
-│ New session   │ tab │ tab │ tab │ +          │               
-├───────────────┼──────────────────────────────┤ Changed       
-│ Needs you     │ project, branch              │ files, or a   
-│ Jobs          │                              │ second agent  
-├───────────────┤  Conversation                │               
-│ Projects      │                              │ (hidden until 
-│  └ sessions   │                              │  opened)      
-├───────────────┤  [ Message                 ] │               
-│ Machines    ⚙ │                              │               
+│ New session   │ tab │ tab │ tab │ +          │ tab │ +
+├───────────────┼──────────────────────────────┤
+│ Needs you     │ project, branch              │ Another part:
+│ Jobs          │                              │ a session or
+├───────────────┤  Conversation                │ changed files
+│ Projects      │                              │
+│  └ sessions   │                              │ (only when
+├───────────────┤  [ Message                 ] │  split)
+│ Machines    ⚙ │                              │
 └───────────────┴──────────────────────────────┴ ─ ─ ─ ─ ─ ─ ┘
 ```
 
-- Each tab is a session, a project, the jobs or the settings.
+- Each tab is a session, the changed files of a session, a project, the jobs or the settings.
+- Dragging a tab, or a session from the list, [splits the window](decisions/0055-split-the-window-freely.md). An outline shows where it will land.
 - The terminal takes the place of the conversation, and a button leads back to the chat.
 - The message box shows the machine, the permission mode, the model and the reasoning. It is the same on the phone, without the machine.
 
@@ -174,11 +175,11 @@ This list was checked on 25 December 2026. OpenCode and Antigravity CLI were ask
 
 ## Which screens are drawn
 
-There are 59 screens for the phone and 34 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
+There are 59 screens for the phone and 37 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
 
 | Group | Phone | Mac |
 | --- | --- | --- |
-| Main | Home, home with a long question, conversation, more choices, add a picture or file, a message with pictures and a file, a working agent, changed files, comment on a line, terminal, terminal with keyboard | Main window, more choices, a message with pictures and a file, two agents, changed files, terminal |
+| Main | Home, home with a long question, conversation, more choices, add a picture or file, a message with pictures and a file, a working agent, changed files, comment on a line, terminal, terminal with keyboard | Main window, more choices, a message with pictures and a file, two agents, four parts, drag a session to split, menu of a tab, changed files, terminal |
 | New session | New session, choose a machine, an agent, a model and the reasoning, permission modes of each of the five agents, warning before YOLO, new session with YOLO | New session with the list of models, choose the reasoning, choose the permission mode, warning before YOLO |
 | Projects | Projects, menu of a session, rename a session, delete a session, project settings | Project, project settings, menu of a session, rename a session |
 | Jobs | Jobs, one job, pause or delete a job, a failed run, new job, permission mode of a job, save a job with YOLO | Jobs, new job, save a job with YOLO |
@@ -193,4 +194,4 @@ The names, texts, codes and models in the drawings are examples. Buttons, colour
 ## Not decided or not drawn
 
 - Some buttons and settings in the drawings are only suggestions. They are listed in the [open questions](open-questions.md#apps).
-- Not drawn: messages for a wrong code or a wrong word, the small menus for choosing a number, dragging a file into the window, the message about a file that is too large, and how the bands move.
+- Not drawn: messages for a wrong code or a wrong word, the small menus for choosing a number, dragging a file into the window, dragging a session into the middle of a part or onto a row of tabs, an empty part, the message about a file that is too large, and how the bands move.
