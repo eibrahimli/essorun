@@ -273,7 +273,7 @@ fn a_job_starts_at_its_time_and_commits_on_its_own_branch() {
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
         std::fs::set_permissions(&hook, mode).unwrap();
     }
-    let home = jobs.machine.home().display().to_string();
+    let home = std::env::home_dir().unwrap().display().to_string();
     let mut job = job(&format!(
         "write new hello\nsay I wrote it for @ada, see {home}/x"
     ));
