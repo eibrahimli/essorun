@@ -28,7 +28,7 @@ Step M1 of the [plan](../plans/mac-app.md) asks [four questions](../plans/mac-ap
 - **Licences.** No library has a GPL or AGPL licence. One small library, `option-ext`, has the MPL-2.0. It may be used in an MIT program, but changes to its own files must stay open.
 - **Nothing else changed.** The libraries of the server and the daemon kept their versions.
 
-**Suggestion:** use these libraries. [The decision](#what-the-maintainer-decides) is the maintainer's.
+The maintainer [chose these libraries](../decisions/0065-gpui-kit-and-alacritty-terminal.md) after this proof.
 
 ## Look and speed
 
@@ -136,10 +136,10 @@ Four points are open. They come from reading the source of the libraries, and no
 
 ## What the maintainer decides
 
-1. Do we use GPUI Kit 1.1 without its ready-made look, and `alacritty_terminal` 0.26?
-2. Is a newer Rust only for the Mac app all right?
-3. Are the suggested limits right?
-4. Decision 0055 wants a smallest size for a part, and a double click on the line. Do we ask GPUI Kit for them, or build them ourselves in M3?
+The libraries and the newer Rust are [decided](../decisions/0065-gpui-kit-and-alacritty-terminal.md). Two questions are open:
+
+1. Are the suggested limits right?
+2. Decision 0055 wants a smallest size for a part, and a double click on the line. Do we ask GPUI Kit for them, or build them ourselves in M3?
 
 ## Try it yourself
 

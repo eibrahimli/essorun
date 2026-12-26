@@ -31,7 +31,6 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 
 ## Apps
 
-- Which terminal component does the desktop app use?
 - How are the apps signed and updated?
 - How do people who run their own server get phone notifications?
 - Does the phone get the same choice of [chat or terminal](decisions/0056-chat-or-terminal.md) as the Mac? Its drawings still show the first idea: the agent's terminal takes the place of the chat.

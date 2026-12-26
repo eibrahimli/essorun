@@ -138,7 +138,7 @@ They are in the [open questions](../open-questions.md). A step starts when the m
 | M4 | When an agent cannot start, does the app offer another one? |
 | M5 | How does the work of a normal session become a commit? |
 | M6 | When does a job leave "Needs you"? Does a job have the buttons **Run now**, **Run again** and **Edit**? |
-| M7 | Which terminal component? How long does a terminal stay open? Is **Open a copy** there only for agents that can do it? |
+| M7 | How long does a terminal stay open? Is **Open a copy** there only for agents that can do it? |
 | M8 | What does the page of a machine show? Does a new recovery key ask for the fingerprint first? Does the app try again by itself while the server does not answer? |
 | M9 | In which mode does a new session start? Does YOLO count for one session only, and which warning comes before it? |
 | M10 | Which notifications does the Mac show? How is the app signed and updated? Does it bring the daemon with it? Which Macs can use it? |
@@ -160,9 +160,9 @@ The phone apps, versions for Windows and Linux, moving a running session between
 ## Notes for the builder
 
 - The work is done on the maintainer's own Mac. Only one build or test runs at a time, with at most 4 processor cores and a low priority.
-- These libraries are suggestions. M1 tries them, and the maintainer decides. Both have the Apache-2.0 licence:
+- M1 tried these libraries, and the maintainer [chose them](../decisions/0065-gpui-kit-and-alacritty-terminal.md). Both have the Apache-2.0 licence:
   - [GPUI Kit](https://github.com/longbridge/gpui-kit) 1.1, without its ready-made look. It brings GPUI 0.3, the text box, long lists, tabs and splitting, Markdown, and tools that click through a window and take pictures.
-  - [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) 0.26. It understands what a program writes into a terminal, and Essorun draws it. The other choice, [`libghostty-vt`](https://github.com/uzaaft/libghostty-rs), needs one more compiler.
+  - [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) 0.26. It understands what a program writes into a terminal, and Essorun draws it. The other option, [`libghostty-vt`](https://github.com/uzaaft/libghostty-rs), needs one more compiler.
 - The tools that click through the app are never in the installed version. With them, another program on the Mac could control the app.
 - The app never writes the text of a conversation into a log.
 - The libraries of the app are only for the Mac, so builds on Linux leave them out. On GitHub, the app gets a check of its own, which runs only when the app or a crate that it uses has changed. The general check leaves the app out.
@@ -173,7 +173,7 @@ The phone apps, versions for Windows and Linux, moving a running session between
 
 | Step | Status |
 | --- | --- |
-| M1. Proof | Built. The [results](../results/mac-app-proof.md) wait for the decision of the maintainer |
+| M1. Proof | Built. The [results](../results/mac-app-proof.md) are written, and the libraries are [decided](../decisions/0065-gpui-kit-and-alacritty-terminal.md) |
 | M2. Building blocks | Not started |
 | M3. Window | Not started |
 | M4. Sessions | Not started |

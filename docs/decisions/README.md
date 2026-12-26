@@ -71,6 +71,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0057](0057-new-worktree-checkbox.md) | The user can turn off the separate worktree | A checkbox in a new session, on at first |
 | [0058](0058-buttons-below-the-message-box.md) | On the Mac, the buttons are below the message box | Only the text, **+** and send stay inside |
 | [0059](0059-start-the-mac-app-now.md) | Start the Mac app before the server is finished | Its first three steps need neither the server nor the daemon |
+| [0065](0065-gpui-kit-and-alacritty-terminal.md) | GPUI Kit and `alacritty_terminal` for the Mac app | Both worked in the proof, and only the Mac app needs a newer Rust |
 
 ## Adding a decision
 
