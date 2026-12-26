@@ -25,6 +25,7 @@ const HOURS: RangeInclusive<u8> = 1..=24;
 
 /// When a job runs, in the time zone that the user chose.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Schedule {
     pub repeat: Repeat,
     /// A name such as `Europe/Berlin`. An offset such as `+01:00` is refused,
@@ -34,6 +35,7 @@ pub struct Schedule {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+#[serde(deny_unknown_fields)]
 pub enum Repeat {
     /// `date` is written as `2026-12-24`.
     Once {

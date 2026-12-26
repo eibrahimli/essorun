@@ -22,4 +22,4 @@ The user can remove a job and keep its work. The two choices let the user decide
 ## What follows
 
 - Both choices are built.
-- [Decision 0065](0065-removing-a-job-stops-its-run.md) says what happens to a run that is still working.
+- [Decision 0066](0066-removing-a-job-stops-its-run.md) says what happens to a run that is still working.

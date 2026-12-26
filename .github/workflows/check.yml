@@ -1,13 +1,14 @@
 # Builds and tests every change of the code on Linux and on the Mac.
-# A change that touches only documents starts nothing.
+# A change that touches only documents starts nothing. The Mac app has a check
+# of its own, in mac-app.yml.
 name: Check
 
 on:
   pull_request:
-    paths-ignore: ["docs/**", "**/*.md"]
+    paths-ignore: ["docs/**", "**/*.md", "crates/desktop-proof/**", ".github/workflows/mac-app.yml"]
   push:
     branches: [main]
-    paths-ignore: ["docs/**", "**/*.md"]
+    paths-ignore: ["docs/**", "**/*.md", "crates/desktop-proof/**", ".github/workflows/mac-app.yml"]
 
 permissions:
   contents: read
@@ -61,8 +62,8 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: Lint
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --exclude essorun-desktop-proof --all-targets --locked -- -D warnings
       - name: Test
         # Also when the lint finds something, so that one run shows everything.
         if: ${{ !cancelled() }}
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo test --workspace --exclude essorun-desktop-proof --locked --no-fail-fast

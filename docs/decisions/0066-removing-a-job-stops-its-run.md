@@ -1,4 +1,4 @@
-# 0065: Removing a job stops its run
+# 0066: Removing a job stops its run
 
 **Status:** accepted, 26 December 2026
 

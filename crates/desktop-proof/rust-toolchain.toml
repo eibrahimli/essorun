@@ -1,0 +1,6 @@
+# GPUI needs a newer Rust than the rest of Essorun. Commands that start in this
+# folder use this version, and all other folders keep their own.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
