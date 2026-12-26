@@ -100,7 +100,7 @@ essorun runs nightly
 | Also delete its sessions, workspaces and branches here | `essorun job remove nightly --delete-here` |
 | Also delete its unchanged branches that Essorun pushed | `essorun job remove nightly --delete-on-github` |
 
-Removal keeps the work by default. In a terminal, Essorun asks about each available deletion choice. Scripts and `--json` use the flags. You can use both flags together. Essorun warns about work that may be lost and pull requests that would close. Use `--anyway` to skip the warnings. If removal fails after pausing the job, repeat the same command once the problem is fixed.
+Removal keeps the work by default. In a terminal, Essorun asks about each available deletion choice. Scripts and `--json` use the flags. You can use both flags together. Essorun warns about work that may be lost and pull requests that would close. If a new warning comes up after you confirm, Essorun asks again. Use `--anyway` to skip the questions and use your flags. If removal fails after pausing the job, repeat the same command once the problem is fixed.
 
 A run and its session have the same id. `essorun runs` and `essorun list` show its first letters.
 

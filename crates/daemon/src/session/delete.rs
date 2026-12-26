@@ -58,11 +58,6 @@ pub async fn go_on(hub: &Hub, details: &Details) -> Reply {
         (Some(conversation), Some(kind)) => short_visit::delete(hub, kind, conversation).await,
         _ => true,
     };
-    if details.delete_with_job && !copy_is_gone {
-        return Reply::Problem(Problem::other(
-            "The agent could not delete its copy of the session.",
-        ));
-    }
     point("copy-deleted");
     let removed =
         essorun_workspace::with_temp(hub.folders.temp(&info.id), remove_folders(hub, details));

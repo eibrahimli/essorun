@@ -340,12 +340,16 @@ fn letters_that_fit_several_runs_do_nothing() {
 fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
     use std::{fs::File, io::Read, os::unix::net::UnixListener, process::Stdio};
 
-    for (json_mode, answers, delete, confirm) in [
-        (false, "\n\n", false, false),
-        (false, "y\ny\n\n", true, false),
-        (false, "y\ny\ny\n", true, true),
-        (true, "", false, false),
+    for (json_mode, answers, delete, prompts, anyway) in [
+        (false, "\n\n", false, 0, false),
+        (false, "y\ny\n\n", true, 1, false),
+        (false, "y\ny\ny\n", true, 1, false),
+        (false, "y\ny\ny\ny\n", true, 2, false),
+        (false, "", false, 0, true),
+        (false, "", true, 0, true),
+        (true, "", false, 0, false),
     ] {
+        let confirm = answers.ends_with("y\n");
         let machine = Machine::new();
         let private = machine.folder().join("private");
         std::fs::create_dir_all(&private).unwrap();
@@ -375,7 +379,7 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
                     "paused": false, "next": null, "last_runs": []
                 }]}),
             );
-            if !json_mode {
+            if !json_mode && !anyway {
                 talk(
                     json!({"runs": {"job": job, "before": null, "most": 200}}),
                     json!({"runs": [{
@@ -388,28 +392,32 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
                     json!({"runs": []}),
                 );
             }
-            let request = |anyway| {
+            let request = |agreed: &[&str]| {
                 json!({"remove-job": {
                     "job": job, "delete-here": delete, "delete-pushed": delete, "anyway": anyway,
+                    "agreed": agreed,
                 }})
             };
             let removed = json!({"job-removed": {
                 "stopped": null, "push-may-have-finished": false,
                 "deleted-here": usize::from(delete), "kept-here": usize::from(!delete),
+                "kept-agent-copy": if delete { vec![&id] } else { vec![] },
                 "deleted-pushed": [], "kept-pushed": [], "unverified-pushed": [],
             }});
-            if delete {
+            let warnings = [
+                "The branch has work that is not merged yet.",
+                "Deleting another branch on GitHub will close its pull request.",
+            ];
+            for count in 0..prompts {
                 talk(
-                    request(false),
-                    json!({"problem": {"job-removal-warning": {
-                        "warnings": ["The branch has work that is not merged yet."]
-                    }}}),
+                    request(&warnings[..count]),
+                    json!({
+                        "problem": {"job-removal-warning": {"warnings": &warnings[..=count]}}
+                    }),
                 );
-                if confirm {
-                    talk(request(true), removed);
-                }
-            } else {
-                talk(request(false), removed);
+            }
+            if prompts == 0 || confirm {
+                talk(request(&warnings[..prompts]), removed);
             }
         });
 
@@ -418,6 +426,12 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
         let mut args = vec!["job", "remove", "nightly"];
         if json_mode {
             args.push("--json");
+        }
+        if anyway {
+            args.push("--anyway");
+            if delete {
+                args.extend(["--delete-here", "--delete-on-github"]);
+            }
         }
         let child = machine
             .command(&args)
@@ -433,22 +447,34 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
         let mut shown = String::new();
         // On Linux the master ends with EIO when the slave closes.
         let _ = master.read_to_string(&mut shown);
-        assert_eq!(result.status.success(), !delete || confirm);
+        assert_eq!(result.status.success(), prompts == 0 || confirm);
         if json_mode {
             assert!(
                 shown.contains("job-removed") && !shown.contains("[y/N]"),
                 "{shown}"
             );
+        } else if anyway {
+            assert!(!shown.contains("[y/N]"), "{shown}");
         } else {
             assert!(shown.contains("branches on this machine? [y/N]"), "{shown}");
             assert!(
                 shown.contains("pushed to GitHub for this job? [y/N]"),
                 "{shown}"
             );
-            assert_eq!(shown.contains("Remove it anyway? [y/N]"), delete, "{shown}");
+            assert_eq!(
+                shown.matches("Remove it anyway? [y/N]").count(),
+                prompts,
+                "{shown}"
+            );
+            if prompts == 2 {
+                assert!(shown.contains("will close its pull request"), "{shown}");
+            }
             if delete && !confirm {
                 assert!(String::from_utf8_lossy(&result.stderr).contains("The job stays."));
             }
+        }
+        if delete && (confirm || anyway) {
+            assert!(shown.contains("The agent's copy of session"), "{shown}");
         }
     }
 }

@@ -444,12 +444,13 @@ impl DaemonStore {
         })
     }
 
-    /// Essorun created the branch. Older rows with 1 recorded that the branch
-    /// was on the remote, including when somebody else had already pushed it.
-    pub fn set_pushed(&mut self, session: &Id) -> Result<()> {
+    /// The branch is on the remote. A 2 records that Essorun created it.
+    pub fn set_pushed(&mut self, session: &Id, created: bool) -> Result<()> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
-            db.execute("UPDATE runs SET pushed = 2 WHERE session = ?", [key])?;
+            let pushed = if created { 2 } else { 1 };
+            let sql = "UPDATE runs SET pushed = max(pushed, ?) WHERE session = ?";
+            db.execute(sql, params![pushed, key])?;
             Ok(())
         })
     }

@@ -530,6 +530,7 @@ fn a_removed_job_leaves_no_text_in_the_database() {
         delete_here: false,
         delete_pushed: false,
         anyway: false,
+        agreed: vec![],
     };
     assert!(matches!(jobs.machine.ask(remove), Reply::JobRemoved(_)));
     assert!(!database_has(&jobs, "secret-customer"));
@@ -574,6 +575,7 @@ fn a_reader_does_not_keep_the_text_of_a_removed_job() {
         delete_here: false,
         delete_pushed: false,
         anyway: false,
+        agreed: vec![],
     };
     assert!(matches!(jobs.machine.ask(remove), Reply::JobRemoved(_)));
     assert!(database_has(&jobs, "secret-customer"));

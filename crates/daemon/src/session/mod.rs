@@ -152,6 +152,7 @@ pub enum Command {
         reply: Answer,
     },
     DeleteWithJob {
+        anyway: bool,
         reply: Answer,
     },
 }
@@ -174,11 +175,7 @@ enum Break {
 enum Next {
     Rest,
     Work,
-    Delete {
-        anyway: bool,
-        with_job: bool,
-        reply: Answer,
-    },
+    Delete { anyway: bool, reply: Answer },
     End,
 }
 
@@ -266,12 +263,8 @@ impl Session {
             next = match next {
                 Next::Rest => self.rest().await,
                 Next::Work => self.work().await,
-                Next::Delete {
-                    anyway,
-                    with_job,
-                    reply,
-                } => {
-                    if self.delete(anyway, with_job, reply).await {
+                Next::Delete { anyway, reply } => {
+                    if self.delete(anyway, reply).await {
                         return;
                     }
                     Next::Rest
@@ -524,19 +517,8 @@ impl Session {
                     return Some(Next::Work);
                 }
             }
-            Command::Delete { anyway, reply } => {
-                return Some(Next::Delete {
-                    anyway,
-                    with_job: false,
-                    reply,
-                });
-            }
-            Command::DeleteWithJob { reply } => {
-                return Some(Next::Delete {
-                    anyway: true,
-                    with_job: true,
-                    reply,
-                });
+            Command::Delete { anyway, reply } | Command::DeleteWithJob { anyway, reply } => {
+                return Some(Next::Delete { anyway, reply });
             }
             Command::Answer { reply, .. } => tell(reply, problem(Problem::QuestionGone)),
             Command::Cancel { wait, reply, .. } => match self.cancel_at_rest(wait).await {
@@ -807,7 +789,7 @@ impl Session {
                 archived: true,
                 reply,
             }
-            | Command::DeleteWithJob { reply }
+            | Command::DeleteWithJob { reply, .. }
             | Command::Delete {
                 anyway: false,
                 reply,
@@ -885,7 +867,6 @@ impl Session {
             Err(Break::Delete(reply)) => {
                 return Next::Delete {
                     anyway: true,
-                    with_job: false,
                     reply,
                 };
             }
@@ -1098,7 +1079,7 @@ impl Session {
     }
 
     /// Asks before it deletes. True when the session is gone.
-    async fn delete(&mut self, anyway: bool, with_job: bool, reply: Answer) -> bool {
+    async fn delete(&mut self, anyway: bool, reply: Answer) -> bool {
         // A program that the agent left running could still write something. So
         // look for work only when everything has ended.
         self.close_agent().await;
@@ -1124,12 +1105,7 @@ impl Session {
         }
         let id = self.id.clone();
         let marked = self.hub.database.change(move |store| {
-            let now = Moment::now();
-            if with_job {
-                store.start_deleting_with_job(&id, now)?;
-            } else {
-                store.start_deleting(&id, anyway, now)?;
-            }
+            store.start_deleting(&id, anyway, Moment::now())?;
             store.details(&id)
         });
         let details = match marked.await {

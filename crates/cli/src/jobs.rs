@@ -184,7 +184,7 @@ impl Tool {
         let info = self.find_job(name).await?;
         let job = info.job.id;
         let interactive = !self.json && can_confirm();
-        if interactive && (!delete_here || !delete_pushed) {
+        if interactive && !anyway && (!delete_here || !delete_pushed) {
             let runs = self.all_runs(&job).await?;
             if !delete_here && runs.iter().any(|run| run.session.is_some()) {
                 delete_here = confirm(
@@ -196,28 +196,31 @@ impl Tool {
                     confirm("Delete the branches Essorun pushed to GitHub for this job? [y/N] ");
             }
         }
-        let remove = |anyway| Request::RemoveJob {
-            job: job.clone(),
-            delete_here,
-            delete_pushed,
-            anyway,
-        };
-        let reply = match self.line.ask(&remove(anyway)).await {
-            Err(Trouble::Problem(Problem::JobRemovalWarning { warnings })) => {
-                if interactive {
+        let mut agreed = Vec::new();
+        let reply = loop {
+            let remove = Request::RemoveJob {
+                job: job.clone(),
+                delete_here,
+                delete_pushed,
+                anyway,
+                agreed,
+            };
+            match self.line.ask(&remove).await {
+                Err(Trouble::Problem(Problem::JobRemovalWarning { warnings })) => {
+                    if !interactive || anyway {
+                        return Err(Trouble::text(format!(
+                            "{}\nThe job stays. To remove it anyway, repeat the command with --anyway.",
+                            warnings.join("\n")
+                        )));
+                    }
                     screen::line(&warnings.join("\n"));
                     if !confirm("Remove it anyway? [y/N] ") {
                         return Err(Trouble::text("The job stays. Nothing was deleted."));
                     }
-                    self.line.ask(&remove(true)).await
-                } else {
-                    return Err(Trouble::text(format!(
-                        "{}\nThe job stays. To remove it anyway, repeat the command with --anyway.",
-                        warnings.join("\n")
-                    )));
+                    agreed = warnings;
                 }
+                reply => break reply,
             }
-            reply => reply,
         };
         if let Err(Trouble::Problem(Problem::JobRemovalIncomplete { removal, .. })) = &reply
             && !self.json
@@ -333,6 +336,12 @@ fn show_removal(removal: &JobRemoval, delete_here: bool, delete_pushed: bool) {
         0 => {}
         1 => screen::line("One session was kept on this machine."),
         count => screen::line(&format!("{count} sessions were kept on this machine.")),
+    }
+    for session in &removal.kept_agent_copy {
+        screen::line(&format!(
+            "The agent's copy of session {} stays here.",
+            session.short()
+        ));
     }
     for branch in &removal.deleted_pushed {
         screen::line(&format!("Deleted the branch {branch} on GitHub."));

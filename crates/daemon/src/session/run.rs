@@ -699,13 +699,17 @@ impl Session {
                 pushed.map_err(|error| error.to_string())
             });
             match pushed.await? {
-                Ok(true) => {
-                    point("pushed");
+                Ok(created) => {
+                    if created {
+                        point("pushed");
+                    }
                     let id = self.id.clone();
-                    self.save(move |store| store.set_pushed(&id)).await?;
-                    point("push-saved");
+                    self.save(move |store| store.set_pushed(&id, created))
+                        .await?;
+                    if created {
+                        point("push-saved");
+                    }
                 }
-                Ok(false) => {}
                 Err(reason) => {
                     log::session(&self.id, "the branch could not be pushed");
                     let reason = format!(

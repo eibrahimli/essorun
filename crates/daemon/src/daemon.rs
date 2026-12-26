@@ -286,8 +286,9 @@ impl Daemon {
                 delete_here,
                 delete_pushed,
                 anyway,
+                agreed,
             } => {
-                self.remove_job(job, delete_here, delete_pushed, anyway)
+                self.remove_job(job, delete_here, delete_pushed, anyway, &agreed)
                     .await
             }
             Request::RunJob { id, job } => self.run_job(id, job).await,

@@ -414,14 +414,19 @@ pub async fn remove_pushed(
     let Err(error) = talk(project, address, &push, end, longest).await else {
         return Ok(RemovedBranch::Deleted);
     };
+    if matches!(error, Error::RemoteTimeout(_)) {
+        return Err(error);
+    }
     // A concurrent push can win after the first look, or the answer can get lost.
     // The lease above is the only permission to delete the branch.
-    if let Ok(refs) = talk(project, address, &look, end, longest).await {
-        match branch_at(&refs, &there) {
+    match talk(project, address, &look, end, longest).await {
+        Ok(refs) => match branch_at(&refs, &there) {
             None => return Ok(RemovedBranch::Gone),
             Some(at) if at != commit => return Ok(RemovedBranch::Changed),
             Some(_) => {}
-        }
+        },
+        Err(timeout @ Error::RemoteTimeout(_)) => return Err(timeout),
+        Err(_) => {}
     }
     Err(error)
 }
@@ -517,11 +522,11 @@ async fn talk(
         command.env("GIT_SSH_COMMAND", ssh);
     }
     let left = end.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(Error::RemoteTimeout(longest));
+    }
     let Some(answer) = run_alone(left, command, Input::Nothing).await? else {
-        return Err(Error::NotPublished(format!(
-            "The remote did not answer within {} seconds.",
-            longest.as_secs()
-        )));
+        return Err(Error::RemoteTimeout(longest));
     };
     if !answer.status.success() {
         return Err(Error::NotPublished(reason(&answer.errors)));

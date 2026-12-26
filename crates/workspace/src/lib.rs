@@ -82,6 +82,8 @@ pub enum Error {
     /// The branch or the pull request did not get to the Git host.
     #[error("{0}")]
     NotPublished(String),
+    #[error("The remote did not answer within {} seconds.", .0.as_secs())]
+    RemoteTimeout(std::time::Duration),
     #[error("the sandbox for commands does not work on this machine: {0}")]
     NoFence(String),
     #[error(transparent)]
@@ -330,7 +332,6 @@ impl Project {
         publish::push(self, remote, workspace, line, commit, longest).await
     }
 
-    /// Checks the head of the run's branch before opening a pull request.
     pub async fn look_at_pushed(
         &self,
         remote: &Remote,
@@ -351,6 +352,7 @@ impl Project {
         publish::remove_pushed(self, remote, branch, commit, longest).await
     }
 
+    /// Checks the head of the run's branch before opening a pull request.
     pub async fn check_pushed(
         &self,
         remote: &Remote,

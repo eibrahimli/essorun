@@ -124,6 +124,9 @@ pub enum Request {
         delete_pushed: bool,
         #[serde(default)]
         anyway: bool,
+        /// Warnings the user saw and agreed to.
+        #[serde(default)]
+        agreed: Vec<String>,
     },
     /// Starts the job now, whatever its schedule says. The device makes the id
     /// of the run, so the same request starts only one.
@@ -365,6 +368,8 @@ pub struct JobRemoval {
     pub push_may_have_finished: bool,
     pub deleted_here: usize,
     pub kept_here: usize,
+    #[serde(default)]
+    pub kept_agent_copy: Vec<Id>,
     pub deleted_pushed: Vec<String>,
     pub kept_pushed: Vec<String>,
     pub unverified_pushed: Vec<String>,

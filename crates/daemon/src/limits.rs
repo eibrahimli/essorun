@@ -26,6 +26,8 @@ pub struct Limits {
     pub check: Duration,
     /// The longest time to send a branch to the remote.
     pub push: Duration,
+    /// The longest time to look for all GitHub warnings before removing a job.
+    pub removal_look: Duration,
     /// The clock is looked at after this time at the latest. So a computer that
     /// slept, or a clock that was changed, is noticed.
     pub clock: Duration,
@@ -53,6 +55,7 @@ impl Default for Limits {
             work: Duration::from_secs(3 * 60 * 60),
             check: Duration::from_secs(30 * 60),
             push: Duration::from_secs(5 * 60),
+            removal_look: Duration::from_secs(60),
             clock: Duration::from_secs(30),
             disk: 1024 * 1024 * 1024,
             disk_percent: 2,
