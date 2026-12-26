@@ -7,7 +7,7 @@ Step M1 of the [plan](../plans/mac-app.md) asks [four questions](../plans/mac-ap
 | Question | Answer |
 | --- | --- |
 | **Look and speed.** Can GPUI draw the screens as they are in Figma, and does a long conversation move smoothly? | Yes. The main window is almost the same as its drawing. With four parts, 10,000 entries in each and four writing agents, the processor needs less than 8.3 ms for every picture, which is enough for 120 pictures a second |
-| **Terminals.** Do the agents' own terminals look right and react without a delay? | Yes. Codex and Claude Code both worked in it. A key is on its way to the screen in about half a millisecond |
+| **Terminals.** Do the agents' own terminals look right and react without a delay? | Yes. Codex and Claude Code both worked in it. The program itself adds about half a millisecond between a key and the finished picture |
 | **Writing.** Can the message box handle all letters, different keyboards and a pasted picture? | Letters and pictures: yes. Keyboards: the tests pass, but nobody has tried a real one yet. [Four points](#writing) are open |
 | **Resources.** Memory, opening and building? | Good. The window opens in about 0.1 s and the app needs 54 to 91 MB, both measured with a hidden window. A small change is built in 2 seconds |
 
@@ -42,11 +42,12 @@ What still looks different:
 - Code inside a sentence stands about 1 point higher.
 - A closing backtick in IBM Plex Sans lands on the letter before it. This comes from the font or the text system of macOS.
 
-Splitting works with the docking part of GPUI Kit: a tab or a session from the list can be dragged to an edge or between two tabs, and Esc stops it. Three things from [decision 0055](../decisions/0055-split-the-window-freely.md) are not possible with it as it is:
+Splitting works with the docking part of GPUI Kit: a tab or a session from the list can be dragged to an edge or between two tabs, and Esc stops it. Two things from [decision 0055](../decisions/0055-split-the-window-freely.md) are not possible with it as it is:
 
 - The smallest size of a part is always 100 points. So the outline also appears when there is too little room.
 - A double click on the line between two parts cannot make both sides equal.
-- The very last tab of the window cannot be closed.
+
+The very last tab of the window stays open, because an [empty part is not drawn](../ui.md#not-decided-or-not-drawn) yet. GPUI Kit can close it.
 
 ### Speed
 
