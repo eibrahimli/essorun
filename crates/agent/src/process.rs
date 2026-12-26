@@ -266,7 +266,11 @@ impl Running {
         if let Some(cage) = &self.cage {
             cage.kill();
         }
-        self.look_for_orphans();
+        let end = Instant::now() + Duration::from_secs(1);
+        while self.look_for_orphans() && Instant::now() < end {
+            sleep(Duration::from_millis(5).min(end.saturating_duration_since(Instant::now())))
+                .await;
+        }
         if !self.alive().is_empty() {
             self.signal(Signal::SIGKILL);
             self.wait_until_gone(Duration::from_secs(1)).await;
@@ -277,12 +281,16 @@ impl Running {
     }
 
     /// Finds programs that belong to us, although nothing leads to them any more.
-    fn look_for_orphans(&mut self) {
-        if self.cage.is_none() {
-            for process in system::with_mark(&self.mark) {
-                self.seen.insert(process.pid, process.started);
-            }
+    /// True when another look could find a program that is still starting.
+    fn look_for_orphans(&mut self) -> bool {
+        if self.cage.is_some() {
+            return false;
         }
+        let (marked, pending) = system::with_mark(&self.mark);
+        for process in marked {
+            self.seen.insert(process.pid, process.started);
+        }
+        pending
     }
 
     /// Waits until everything has ended. When the program itself has ended,
@@ -321,7 +329,10 @@ impl Drop for Running {
     fn drop(&mut self) {
         if !self.stopped {
             self.look();
-            self.look_for_orphans();
+            if self.look_for_orphans() {
+                std::thread::sleep(Duration::from_millis(2));
+                self.look_for_orphans();
+            }
             self.signal(Signal::SIGKILL);
         }
     }
@@ -455,6 +466,24 @@ impl Tail {
 #[cfg(target_os = "linux")]
 mod system {
     use super::Process;
+    use std::{fs, os::unix::fs::MetadataExt};
+
+    #[cfg(test)]
+    thread_local! {
+        pub(super) static DURING_EXEC: std::cell::Cell<(i32, u8)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    #[cfg(test)]
+    fn during_exec(pid: i32) -> bool {
+        DURING_EXEC.with(|test| {
+            let (orphan, reads) = test.get();
+            if pid != orphan || reads == 0 {
+                return false;
+            }
+            test.set((orphan, reads - 1));
+            true
+        })
+    }
 
     pub fn list() -> Vec<Process> {
         let Ok(folder) = std::fs::read_dir("/proc") else {
@@ -469,15 +498,54 @@ mod system {
 
     /// The programs of this user that have `mark` in their environment. The
     /// environment can hold secrets, so nothing of it is kept.
-    pub fn with_mark(mark: &str) -> Vec<Process> {
-        let marked = |process: &Process| {
-            let environment = std::fs::read(format!("/proc/{}/environ", process.pid));
-            environment.is_ok_and(|all| {
-                all.split(|byte| *byte == 0)
-                    .any(|one| one == mark.as_bytes())
-            })
+    pub fn with_mark(mark: &str) -> (Vec<Process>, bool) {
+        let Ok(ours) = fs::metadata("/proc/self") else {
+            return (Vec::new(), false);
         };
-        list().into_iter().filter(marked).collect()
+        let user = ours.uid();
+        let mut pending = false;
+        let marked = |process: &Process| {
+            #[cfg(test)]
+            if during_exec(process.pid) {
+                pending = true;
+                return false;
+            }
+            let folder = format!("/proc/{}", process.pid);
+            if !fs::metadata(&folder).is_ok_and(|data| data.uid() == user) {
+                return false;
+            }
+            let Ok(environment) = fs::read(format!("{folder}/environ")) else {
+                return false;
+            };
+            if environment.is_empty() {
+                pending |= fs::read_to_string(format!("{folder}/stat"))
+                    .is_ok_and(|stat| waiting_for_environment(&stat));
+            }
+            environment
+                .split(|byte| *byte == 0)
+                .any(|one| one == mark.as_bytes())
+        };
+        (list().into_iter().filter(marked).collect(), pending)
+    }
+
+    pub(super) fn waiting_for_environment(stat: &str) -> bool {
+        let Some(fields) = fields(stat) else {
+            return false;
+        };
+        // PF_KTHREAD and PF_EXITING: neither has a new environment on its way.
+        let inactive = 0x0020_0004;
+        let Some(flags) = fields.get(6).and_then(|word| word.parse::<u32>().ok()) else {
+            return false;
+        };
+        // Field 28 is the start of the stack, and 50 and 51 bound the environment.
+        // During exec those can still be zero. After env -i the bounds are equal
+        // and nonzero. Unequal bounds mean exec finished since the empty read.
+        match (fields.get(25), fields.get(47), fields.get(48)) {
+            (Some(stack), Some(start), Some(end)) => {
+                flags & inactive == 0 && (*stack == "0" || *end == "0" || start != end)
+            }
+            _ => false,
+        }
     }
 
     fn read(pid: i32) -> Option<Process> {
@@ -487,19 +555,21 @@ mod system {
         )
     }
 
-    /// The name of a program can hold spaces and brackets, so everything is
-    /// read after the last closing bracket.
     pub(super) fn parse(pid: i32, stat: &str) -> Option<Process> {
-        let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
-        if matches!(*fields.first()?, "Z" | "X") {
-            return None;
-        }
+        let fields = fields(stat)?;
         Some(Process {
             pid,
             parent: fields.get(1)?.parse().ok()?,
             group: fields.get(2)?.parse().ok()?,
             started: fields.get(19)?.parse().ok()?,
         })
+    }
+
+    /// The name can hold spaces and brackets. Fields after it start at 3.
+    fn fields(stat: &str) -> Option<Vec<&str>> {
+        let (_, rest) = stat.rsplit_once(')')?;
+        let fields: Vec<_> = rest.split_whitespace().collect();
+        (!matches!(*fields.first()?, "Z" | "X")).then_some(fields)
     }
 }
 
@@ -522,12 +592,12 @@ mod system {
 
     /// The programs of this user that have `mark` in their environment. The Mac
     /// does not show the environment of its own programs, such as `/bin/sh`.
-    pub fn with_mark(mark: &str) -> Vec<Process> {
+    pub fn with_mark(mark: &str) -> (Vec<Process>, bool) {
         let output = std::process::Command::new("/bin/ps")
             .args(["-xEww", "-o", "pid=,command="])
             .output();
         let Ok(output) = output else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let text = String::from_utf8_lossy(&output.stdout);
         let marked: Vec<i32> = text
@@ -536,8 +606,11 @@ mod system {
             .filter_map(|line| line.split_whitespace().next()?.parse().ok())
             .collect();
         let all = list().into_iter();
-        all.filter(|process| marked.contains(&process.pid))
-            .collect()
+        (
+            all.filter(|process| marked.contains(&process.pid))
+                .collect(),
+            false,
+        )
     }
 
     pub(super) fn parse(line: &str) -> Option<Process> {
@@ -612,25 +685,49 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn an_orphan_is_found_without_a_control_group() {
-        let temp = tempfile::tempdir().unwrap();
         let command = AgentCommand {
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
-                "setsid sleep 300 & echo $! > \"$TMPDIR/pid\"".into(),
+                "setsid sleep 15 & echo $! > \"$TMPDIR/pid\"".into(),
             ],
             env: Vec::new(),
         };
-        let started = Running::start(&command, temp.path(), temp.path(), &[]);
-        let (mut running, _stdin, _stdout) = started.unwrap();
-        running.cage = None;
-        running.child.wait().await.unwrap();
-        let orphan = std::fs::read_to_string(temp.path().join("pid")).unwrap();
-        let orphan: i32 = orphan.trim().parse().unwrap();
-        let alive = || list().iter().any(|process| process.pid == orphan);
-        assert!(alive());
-        let report = running.stop(Duration::from_millis(100)).await;
-        assert!(report.left_running.is_empty() && !alive());
+        for attempt in 0..50 {
+            let temp = tempfile::tempdir().unwrap();
+            let started = Running::start(&command, temp.path(), temp.path(), &[]);
+            let (mut running, _stdin, _stdout) = started.unwrap();
+            running.cage = None;
+            running.child.wait().await.unwrap();
+            let orphan = std::fs::read_to_string(temp.path().join("pid")).unwrap();
+            let orphan: i32 = orphan.trim().parse().unwrap();
+            let started = started_in(&list(), orphan).unwrap();
+            if attempt == 0 {
+                // Make sure the first two looks miss the mark, even on a fast
+                // machine. The other starts race with the real exec.
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !list()
+                        .iter()
+                        .any(|process| process.pid == orphan && process.group == orphan)
+                    {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                system::DURING_EXEC.set((orphan, 2));
+            }
+            let report = running.stop(Duration::ZERO).await;
+            system::DURING_EXEC.set((0, 0));
+            let left = started_in(&list(), orphan) == Some(started);
+            if left {
+                let _ = kill(Pid::from_raw(orphan), Signal::SIGKILL);
+            }
+            assert!(
+                !left && report.left_running.is_empty(),
+                "start {attempt}: {report:?}"
+            );
+        }
     }
 
     /// The first look at the list of programs can fail. The other program has a
@@ -679,5 +776,27 @@ mod tests {
         let found = system::parse(7, stat).unwrap();
         assert_eq!((found.parent, found.group, found.started), (3, 5, 4242));
         assert_eq!(system::parse(7, "7 (a) Z 3 5 5 0"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_empty_environment_is_distinguished_from_exec() {
+        let output = std::process::Command::new("/bin/cat")
+            .arg("/proc/self/stat")
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stat = String::from_utf8(output.stdout).unwrap();
+        assert!(!system::waiting_for_environment(&stat));
+        let (name, rest) = stat.rsplit_once(')').unwrap();
+        let mut fields: Vec<_> = rest.split_whitespace().collect();
+        assert_eq!(fields[47], fields[48]); // env_start and env_end
+        assert_ne!(fields[48], "0");
+        fields[48] = "0";
+        assert!(system::waiting_for_environment(&format!(
+            "{name}) {}",
+            fields.join(" ")
+        )));
     }
 }
