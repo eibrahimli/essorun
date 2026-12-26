@@ -340,17 +340,18 @@ fn letters_that_fit_several_runs_do_nothing() {
 fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
     use std::{fs::File, io::Read, os::unix::net::UnixListener, process::Stdio};
 
-    for (json_mode, answers, delete, prompts, anyway, unverified, finishing) in [
-        (false, "\n\n", false, 0, false, false, false),
-        (false, "y\ny\n\n", true, 1, false, false, false),
-        (false, "y\ny\ny\n", true, 1, false, false, false),
-        (false, "y\ny\ny\ny\n", true, 2, false, false, false),
-        (false, "", false, 0, true, false, false),
-        (false, "", true, 0, true, false, false),
-        (true, "", false, 0, false, false, false),
-        (false, "\n", false, 0, false, true, false),
-        (false, "y\n", true, 0, false, true, false),
-        (false, "", false, 0, false, false, true),
+    for (json_mode, answers, delete, prompts, anyway, unverified, finishing, pending) in [
+        (false, "\n\n", false, 0, false, false, false, false),
+        (false, "y\ny\n\n", true, 1, false, false, false, false),
+        (false, "y\ny\ny\n", true, 1, false, false, false, false),
+        (false, "y\ny\ny\ny\n", true, 2, false, false, false, false),
+        (false, "", false, 0, true, false, false, false),
+        (false, "", true, 0, true, false, false, false),
+        (true, "", false, 0, false, false, false, false),
+        (false, "\n", false, 0, false, true, false, false),
+        (false, "y\n", true, 0, false, true, false, false),
+        (false, "", false, 0, false, false, true, false),
+        (false, "", false, 0, false, false, false, true),
     ] {
         let confirm = answers.ends_with("y\n");
         let machine = Machine::new();
@@ -358,6 +359,8 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
         std::fs::create_dir_all(&private).unwrap();
         let listener = UnixListener::bind(private.join("daemon.sock")).unwrap();
         listener.set_nonblocking(true).unwrap();
+        let id = Id::random();
+        let session = id.clone();
         let server = std::thread::spawn(move || {
             let talk = |request: Value, reply: Value| {
                 let mut stream = eventually("the CLI connects", || listener.accept().ok()).0;
@@ -370,7 +373,6 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
                 stream.write_all(format!("{reply}\n").as_bytes()).unwrap();
             };
             let job = Id::random();
-            let id = Id::random();
             talk(
                 json!("jobs"),
                 json!({"jobs": [{
@@ -385,7 +387,7 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
             if !json_mode && !anyway {
                 talk(
                     json!({"runs": {"job": job, "before": null, "most": 200}}),
-                    json!({"runs": [if finishing { json!({
+                    json!({"runs": [if finishing || pending { json!({
                         "id": id, "job": job, "created": 0, "ended": 1, "state": "finished"
                     }) } else { json!({
                         "id": id, "job": job, "created": 0, "ended": 1, "state": "finished",
@@ -403,10 +405,10 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
                     "agreed": agreed,
                 }})
             };
-            let removed = json!({"job-removed": {
+            let mut removed = json!({"job-removed": {
                 "stopped": null,
                 "deleted-here": usize::from(delete || finishing),
-                "kept-here": usize::from(!delete && !finishing),
+                "kept-here": usize::from(!delete && !finishing && !pending),
                 "kept-agent-copy": if delete { vec![&id] } else { vec![] },
                 "deleted-pushed": [], "kept-pushed": [],
                 "unverified-pushed": if unverified { vec![json!({
@@ -414,6 +416,11 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
                     "pull-request": "https://github.com/ada/my-app/pull/1",
                 })] } else { vec![] },
             }});
+            if pending {
+                removed["job-removed"]["pending-here"] = json!([{
+                    "session": id, "folder": "/workspaces/old session", "reason": "Permission denied"
+                }]);
+            }
             let warnings = [
                 "The branch has work that is not merged yet.",
                 "Deleting another branch on GitHub will close its pull request.",
@@ -473,7 +480,7 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
                 shown.contains("job-removed") && !shown.contains("[y/N]"),
                 "{shown}"
             );
-        } else if anyway || finishing {
+        } else if anyway || finishing || pending {
             assert!(!shown.contains("[y/N]"), "{shown}");
         } else {
             assert!(shown.contains("branches on this machine? [y/N]"), "{shown}");
@@ -503,6 +510,19 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
                 !shown.contains("The sessions and branches of its runs stay."),
                 "{shown}"
             );
+        }
+        if pending {
+            let words = format!(
+                "Session {} could not be deleted completely. Its workspace path is \
+                 /workspaces/old session. Essorun tries again when it starts the next time.",
+                session.short()
+            );
+            assert!(shown.contains(&words), "{shown}");
+            assert!(
+                !shown.contains("The sessions and branches of its runs stay."),
+                "{shown}"
+            );
+            assert!(!shown.contains("session was kept"), "{shown}");
         }
         if unverified {
             assert!(

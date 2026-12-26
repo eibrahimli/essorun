@@ -323,7 +323,10 @@ async fn start(
     let Ok(status) = timeout(longest, child.wait()).await else {
         // Git removes its locks and temporary files when it is asked to end.
         group.signal(Signal::SIGTERM);
-        let _ = timeout(Duration::from_secs(3), child.wait()).await;
+        if timeout(Duration::from_secs(3), child.wait()).await.is_err() {
+            group.signal(Signal::SIGKILL);
+            child.wait().await?;
+        }
         return Ok(None);
     };
     if end_all {

@@ -373,10 +373,20 @@ pub struct JobRemoval {
     pub deleted_here: usize,
     pub kept_here: usize,
     #[serde(default)]
+    pub pending_here: Vec<PendingSessionDeletion>,
+    #[serde(default)]
     pub kept_agent_copy: Vec<Id>,
     pub deleted_pushed: Vec<String>,
     pub kept_pushed: Vec<String>,
     pub unverified_pushed: Vec<UnverifiedBranch>,
+}
+
+/// A session whose earlier deletion will be retried when the daemon starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSessionDeletion {
+    pub session: Id,
+    pub folder: PathBuf,
+    pub reason: String,
 }
 
 /// A branch that a run may have left on GitHub.

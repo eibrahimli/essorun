@@ -27,8 +27,8 @@ use std::{
 use essorun_agent::AgentKind;
 use essorun_core::{
     api::{
-        JobInfo, JobRemoval, JobResult, JobSettings, Moment, Problem, Reply, RunState,
-        UnverifiedBranch,
+        JobInfo, JobRemoval, JobResult, JobSettings, Moment, PendingSessionDeletion, Problem,
+        Reply, RunState, UnverifiedBranch,
     },
     id::Id,
     schedule::Skipped,
@@ -524,7 +524,7 @@ impl Daemon {
 
         for run in local.filter(|run| delete_here || run.deleting) {
             let id = &run.info.id;
-            if keep_here.contains(&id) {
+            if delete_here && keep_here.contains(id) {
                 remaining.push(format!(
                     "Session {} stays here for the next try.",
                     id.short()
@@ -535,34 +535,50 @@ impl Daemon {
             let deleted = self
                 .send_to_session(id, |reply| Command::DeleteWithJob { anyway, reply })
                 .await;
-            let gone = match deleted {
-                Reply::Done => true,
+            let failure = match deleted {
+                Reply::Done => None,
                 Reply::DeletedExceptAgentCopy => {
                     removal.kept_agent_copy.push(id.clone());
-                    true
+                    None
                 }
                 Reply::Problem(Problem::NotFound { .. }) => {
                     let find = id.clone();
-                    matches!(
+                    (!matches!(
                         database.read(move |store| store.details(&find)).await,
                         Ok(None)
-                    )
+                    ))
+                    .then(|| format!("Session {} could not be deleted.", id.short()))
                 }
-                Reply::Problem(problem) => {
-                    remaining.push(format!(
-                        "Could not finish deleting session {}. {problem}",
-                        id.short()
-                    ));
+                Reply::Problem(problem) => Some(format!(
+                    "Could not finish deleting session {}. {problem}",
+                    id.short()
+                )),
+                _ => Some(format!("Session {} could not be deleted.", id.short())),
+            };
+            if let Some(reason) = failure {
+                if delete_here {
+                    remaining.push(reason);
                     continue;
                 }
-                _ => false,
-            };
-            if gone {
-                removal.kept_here -= 1;
-                removal.deleted_here += 1;
+                let find = id.clone();
+                let folder = match database.read(move |store| store.details(&find)).await {
+                    Ok(Some(details)) => details.info.workspace,
+                    Ok(None) => {
+                        removal.kept_here -= 1;
+                        removal.deleted_here += 1;
+                        continue;
+                    }
+                    Err(_) => self.hub.folders.workspace(id),
+                };
+                removal.pending_here.push(PendingSessionDeletion {
+                    session: id.clone(),
+                    folder,
+                    reason,
+                });
             } else {
-                remaining.push(format!("Session {} could not be deleted.", id.short()));
+                removal.deleted_here += 1;
             }
+            removal.kept_here -= 1;
         }
         point("job-removal-local");
         if !remaining.is_empty() {
