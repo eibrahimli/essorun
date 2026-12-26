@@ -7,7 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const QUIET: Duration = Duration::from_millis(100);
+const QUIET: Duration = Duration::from_millis(500);
+const OVERLAP_GRACE: Duration = Duration::from_millis(100);
 const RESPONSE_WINDOW: Duration = Duration::from_secs(2);
 
 /// How long a frame spent in the terminal's prepaint and paint callbacks.
@@ -130,15 +131,15 @@ impl Timing {
         let mut log = self.samples.0.borrow_mut();
         let mut busy = output.is_some_and(|output| start.saturating_duration_since(output) < QUIET);
         if let Some(waiting) = self.waiting.take() {
-            let overlapping = sent - waiting.sent <= RESPONSE_WINDOW;
+            let elapsed = sent - waiting.sent;
             if let Some(index) = waiting.sample {
-                log.keys[index].1 = if overlapping {
+                log.keys[index].1 = if elapsed <= OVERLAP_GRACE {
                     KeySample::Skipped
                 } else {
                     KeySample::Unanswered
                 };
             }
-            busy |= overlapping;
+            busy |= elapsed <= RESPONSE_WINDOW;
         }
 
         let sample = log.keys.len();
@@ -197,29 +198,29 @@ mod tests {
         let frame = FrameTime::default();
         let samples = Samples::default();
         let mut timing = Timing::register(samples.clone());
-        timing.key(at(100), at(101), Some(zero));
-        timing.painted(at(105), frame, None);
-        timing.painted(at(106), frame, Some(at(100))); // Earlier output reached paint late.
-        assert_eq!(samples.read(None, at(106)).pending, 1);
-        timing.painted(at(108), frame, Some(at(107)));
+        timing.key(at(500), at(501), Some(zero));
+        timing.painted(at(505), frame, None);
+        timing.painted(at(506), frame, Some(at(500))); // Earlier output reached paint late.
+        assert_eq!(samples.read(None, at(506)).pending, 1);
+        timing.painted(at(508), frame, Some(at(507)));
 
-        timing.key(at(160), at(160), Some(at(107))); // Recent output.
-        timing.painted(at(162), frame, Some(at(161)));
-        timing.key(at(300), at(300), Some(at(161)));
-        timing.key(at(301), at(301), Some(at(161))); // Two keys waiting.
-        timing.painted(at(302), frame, Some(at(301)));
+        timing.key(at(1006), at(1006), Some(at(507))); // Output 499 ms ago.
+        timing.painted(at(1008), frame, Some(at(1007)));
+        timing.key(at(1507), at(1507), Some(at(1007)));
+        timing.key(at(1508), at(1508), Some(at(1007))); // Two keys waiting.
+        timing.painted(at(1509), frame, Some(at(1508)));
 
-        timing.key(at(450), at(450), Some(at(301)));
-        assert_eq!(samples.read(None, at(2500)).unanswered, 1);
-        timing.painted(at(2501), frame, Some(at(2500)));
-        timing.key(at(2700), at(2700), Some(at(2500)));
-        timing.key(at(4800), at(4800), Some(at(2500)));
+        timing.key(at(2008), at(2008), Some(at(1508)));
+        assert_eq!(samples.read(None, at(4058)).unanswered, 1);
+        timing.painted(at(4059), frame, Some(at(4058)));
+        timing.key(at(4558), at(4558), Some(at(4058)));
+        timing.key(at(6658), at(6658), Some(at(4058)));
         drop(timing);
 
         let mut another = Timing::register(samples.clone());
-        another.key(at(5000), at(5000), None);
-        another.painted(at(5004), frame, Some(at(5003)));
-        let totals = samples.read(None, at(5004));
+        another.key(at(7000), at(7000), None);
+        another.painted(at(7004), frame, Some(at(7003)));
+        let totals = samples.read(None, at(7004));
         assert_eq!(
             totals.keys,
             [
@@ -235,5 +236,24 @@ mod tests {
         assert_eq!(totals.skipped, 3);
         assert_eq!(totals.pending, 0);
         assert_eq!(totals.frames.len(), 7);
+    }
+
+    #[test]
+    fn an_overlapping_key_keeps_a_slow_missing_reply_in_the_totals() {
+        let first = Instant::now();
+        for (elapsed, unanswered, skipped) in [(100, 0, 2), (101, 1, 1)] {
+            let second = first + Duration::from_millis(elapsed);
+            let samples = Samples::default();
+            let mut timing = Timing::register(samples.clone());
+            timing.key(first, first, None);
+            timing.key(second, second, None);
+            timing.painted(second, FrameTime::default(), Some(second));
+
+            let totals = samples.read(None, second);
+            assert_eq!(totals.unanswered, unanswered);
+            assert_eq!(totals.skipped, skipped);
+            assert_eq!(totals.keys, vec![None; unanswered]);
+            assert_eq!(totals.pending, 0);
+        }
     }
 }

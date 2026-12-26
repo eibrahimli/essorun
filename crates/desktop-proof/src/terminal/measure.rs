@@ -17,18 +17,27 @@ const AT_ONCE: Duration = Duration::from_micros(200);
 const SCREEN_120: Duration = Duration::from_micros(8_333);
 
 #[test]
-#[ignore = "takes about 60 seconds and reports real-time measurements"]
+#[ignore = "takes about 80 seconds and reports real-time measurements"]
 fn measure_keys() {
+    let quiet_interval = Duration::from_millis(600);
+    let quiet_keys = 60;
+    let quiet_duration = quiet_interval * quiet_keys;
     let (mut hidden, terminal) = open(
         Theme::Dark,
         "/bin/stty raw -echo; printf 'ready'; exec /bin/cat",
     );
     wait(&mut hidden, |cx| output(&terminal, cx).contains("ready"));
-    thread::sleep(Duration::from_millis(120));
-    let seconds = Duration::from_secs(24);
-    let quiet = measure(&mut hidden, &terminal, seconds, 200, AT_ONCE);
+    thread::sleep(quiet_interval);
+    let quiet = measure(
+        &mut hidden,
+        &terminal,
+        quiet_duration,
+        quiet_keys as usize,
+        quiet_interval,
+        AT_ONCE,
+    );
     report_measurement("cat, drawn at once", &quiet);
-    assert_eq!(quiet.sent, 200);
+    assert_eq!(quiet.sent, quiet_keys as usize);
     assert!(quiet.delays.keys.iter().any(Option::is_some));
     drop(terminal);
     drop(hidden);
@@ -38,9 +47,17 @@ fn measure_keys() {
         "/bin/stty raw -echo; printf 'ready'; exec /bin/cat",
     );
     wait(&mut hidden, |cx| output(&terminal, cx).contains("ready"));
-    thread::sleep(Duration::from_millis(120));
-    let paced = measure(&mut hidden, &terminal, seconds, 200, SCREEN_120);
+    thread::sleep(quiet_interval);
+    let paced = measure(
+        &mut hidden,
+        &terminal,
+        quiet_duration,
+        quiet_keys as usize,
+        quiet_interval,
+        SCREEN_120,
+    );
     report_measurement("cat, drawn 120 times a second", &paced);
+    assert_eq!(paced.sent, quiet_keys as usize);
     assert!(paced.delays.keys.iter().any(Option::is_some));
     drop(terminal);
     drop(hidden);
@@ -78,9 +95,11 @@ fn measure_keys() {
         &terminal,
         Duration::from_secs(5),
         42,
+        Duration::from_millis(120),
         SCREEN_120,
     );
-    report_measurement("scrolling output", &busy);
+    println!("scrolling output");
+    report_pictures(&busy);
     assert!(busy.pictures > 0);
 }
 
@@ -97,9 +116,9 @@ fn measure(
     terminal: &Entity<Terminal>,
     duration: Duration,
     keys: usize,
+    key_interval: Duration,
     frame_interval: Duration,
 ) -> Measurement {
-    const KEY_INTERVAL: Duration = Duration::from_millis(120);
     let start = Instant::now();
     let deadline = start + duration;
     let mut next_key = start;
@@ -113,7 +132,7 @@ fn measure(
             if sent < keys && tick >= next_key {
                 assert!(window.dispatch_keystroke(Keystroke::parse("x").unwrap(), cx));
                 sent += 1;
-                next_key += KEY_INTERVAL;
+                next_key += key_interval;
             }
             window.render_frame(cx);
             terminal.read(cx).timing.last_picture
@@ -142,32 +161,30 @@ fn measure(
     }
 }
 
-fn report_measurement(name: &str, measurement: &Measurement) {
-    fn percentiles(label: &str, durations: impl Iterator<Item = Duration>) {
-        let mut ms: Vec<_> = durations.map(|value| value.as_secs_f64() * 1000.).collect();
-        ms.sort_by(f64::total_cmp);
-        if ms.is_empty() {
-            println!("  {label}: no samples");
-            return;
-        }
-        let rank = |percent: usize| ms[(ms.len() * percent).div_ceil(100) - 1];
-        let median = f64::midpoint(ms[(ms.len() - 1) / 2], ms[ms.len() / 2]);
-        println!(
-            "  {label} (n={}): median {:.3}, p95 {:.3}, p99 {:.3}, worst {:.3} ms",
-            ms.len(),
-            median,
-            rank(95),
-            rank(99),
-            rank(100),
-        );
+fn percentiles(label: &str, durations: impl Iterator<Item = Duration>) {
+    let mut ms: Vec<_> = durations.map(|value| value.as_secs_f64() * 1000.).collect();
+    ms.sort_by(f64::total_cmp);
+    if ms.is_empty() {
+        println!("  {label}: no samples");
+        return;
     }
+    let rank = |percent: usize| ms[(ms.len() * percent).div_ceil(100) - 1];
+    let median = f64::midpoint(ms[(ms.len() - 1) / 2], ms[ms.len() / 2]);
+    println!(
+        "  {label} (n={}): median {:.3}, p95 {:.3}, p99 {:.3}, worst {:.3} ms",
+        ms.len(),
+        median,
+        rank(95),
+        rank(99),
+        rank(100),
+    );
+}
 
+fn report_measurement(name: &str, measurement: &Measurement) {
     let delays = &measurement.delays;
     println!(
-        "{name}: {} keys in {:.2}s, {} changed pictures, {} skipped, {} late, {} unanswered, {} pending",
+        "{name}: {} keys, {} skipped, {} late, {} unanswered, {} pending",
         measurement.sent,
-        measurement.duration.as_secs_f64(),
-        measurement.pictures,
         delays.skipped,
         delays.late.len(),
         delays.unanswered,
@@ -182,20 +199,27 @@ fn report_measurement(name: &str, measurement: &Measurement) {
             .flatten()
             .chain(delays.late.iter().copied()),
     );
+    report_pictures(measurement);
+}
+
+fn report_pictures(measurement: &Measurement) {
+    println!(
+        "  {} changed pictures in {:.2}s",
+        measurement.pictures,
+        measurement.duration.as_secs_f64()
+    );
+    let frames = &measurement.delays.frames;
     percentiles(
         "prepare changed picture",
-        delays.frames.iter().map(|frame| frame.prepare),
+        frames.iter().map(|frame| frame.prepare),
     );
     percentiles(
         "paint changed picture",
-        delays.frames.iter().map(|frame| frame.paint),
+        frames.iter().map(|frame| frame.paint),
     );
     percentiles(
         "prepare plus paint",
-        delays
-            .frames
-            .iter()
-            .map(|frame| frame.prepare + frame.paint),
+        frames.iter().map(|frame| frame.prepare + frame.paint),
     );
     println!(
         "  longest gap between changed pictures: {:.3} ms",

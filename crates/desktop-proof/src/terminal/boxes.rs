@@ -211,7 +211,7 @@ fn blocks(c: char, bounds: Bounds<Pixels>, scale: f32, mut paint: impl FnMut(Bou
         21 => rect(7, 0, 1, 8, 1.),
         _ => {
             // Bits are upper left, upper right, lower left and lower right.
-            let quadrants = [4, 8, 1, 13, 9, 7, 11, 6, 2, 14][usize::from(index - 22)];
+            let quadrants = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14][usize::from(index - 22)];
             for quadrant in 0..4 {
                 if quadrants & (1 << quadrant) != 0 {
                     rect(quadrant % 2 * 4, quadrant / 2 * 4, 4, 4, 1.);
@@ -301,7 +301,7 @@ mod tests {
         let area = Bounds::new(point(px(0.), px(0.)), size(px(8.), px(8.)));
         let coverage = [
             32, 8, 16, 24, 32, 40, 48, 56, 64, 56, 48, 40, 32, 24, 16, 8, 32, 64, 64, 64, 8, 8, 16,
-            16, 16, 48, 32, 48, 48, 32, 16, 48,
+            16, 16, 48, 32, 48, 48, 16, 32, 48,
         ];
         for (c, area_covered) in ('\u{2580}'..='\u{259f}').zip(coverage) {
             assert!(is_box(c));

@@ -272,10 +272,8 @@ impl Terminal {
         let started = Instant::now();
         window.handle_input(&self.focus, NativeInput(cx.entity()), cx);
         let palette = prepared.palette;
-        window.paint_quad(fill(
-            bounds,
-            palette::background(&palette, &self.screen.overrides),
-        ));
+        let background = palette::background(&palette, &self.screen.overrides);
+        window.paint_quad(fill(bounds, background));
         if let Some(area) = self.area {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 self.screen
@@ -284,10 +282,9 @@ impl Terminal {
                     && let Some(caret) = self.caret_bounds()
                 {
                     let width = line.width().max(caret.size.width);
-                    window.paint_quad(fill(
-                        Bounds::new(caret.origin, size(width, ROW_HEIGHT)),
-                        palette.selection,
-                    ));
+                    let backing = Bounds::new(caret.origin, size(width, ROW_HEIGHT));
+                    window.paint_quad(fill(backing, background));
+                    window.paint_quad(fill(backing, palette.selection));
                     let _ = line.paint(caret.origin, ROW_HEIGHT, TextAlign::Left, None, window, cx);
                     let bar = caret.origin + point(px(0.), ROW_HEIGHT - px(2.));
                     window.paint_quad(fill(

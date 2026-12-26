@@ -192,6 +192,37 @@ fn block_elements_fill_cells_and_rounded_corners_join_straight_lines() {
 }
 
 #[test]
+fn composition_covers_the_terminal_content_under_it() {
+    let pixels = |script, name| {
+        let (mut hidden, terminal) = open(Theme::Dark, script);
+        wait(&mut hidden, |cx| output(&terminal, cx).contains("ready"));
+        let before = *hidden.picture(&format!("{name}-before")).get_pixel(50, 38);
+        hidden.update(|window, cx| {
+            NativeInput(terminal.clone()).replace_and_mark_text_in_range(
+                None,
+                "ni",
+                Some(2..2),
+                window,
+                cx,
+            );
+        });
+        let marked = *hidden.picture(name).get_pixel(50, 38);
+        (before, marked)
+    };
+    let (blank, marked_blank) = pixels(
+        r"printf '\033[6 q ready\r'; exec /bin/cat",
+        "terminal-composition-blank",
+    );
+    let (block, marked_block) = pixels(
+        r"printf '\033[6 q█ready\r'; exec /bin/cat",
+        "terminal-composition-block",
+    );
+    assert_ne!(blank, block);
+    assert_ne!(blank, marked_blank);
+    assert_eq!(marked_blank, marked_block);
+}
+
+#[test]
 fn tab_stays_in_the_terminal_and_native_text_is_committed_once() {
     let (mut hidden, terminal) = open(
         Theme::Dark,
@@ -295,7 +326,7 @@ fn samples_typed_input_but_skips_release_and_paste() {
         "#,
     );
     wait(&mut hidden, |cx| output(&terminal, cx).contains("ready"));
-    thread::sleep(Duration::from_millis(110));
+    thread::sleep(Duration::from_millis(600));
     hidden.update(|window, cx| {
         assert!(window.dispatch_keystroke(Keystroke::parse("x").unwrap(), cx));
     });
