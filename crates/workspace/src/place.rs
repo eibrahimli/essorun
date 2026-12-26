@@ -5,6 +5,7 @@
 //! what we remember about a workspace is there too.
 
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs, io,
     os::unix::{
@@ -12,10 +13,10 @@ use std::{
         fs::{DirBuilderExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
     Error, Project, Result, Source, Unmerged, Workspace, blocking,
@@ -24,6 +25,7 @@ use crate::{
     newest::{Start, newest},
     remove_tree,
     stage::{check_out, look},
+    to_the_end,
     work::Work,
 };
 
@@ -32,6 +34,24 @@ const BRANCH: &str = "essorun-branch";
 /// Keeps Git from forgetting a workspace whose `.git` file is gone. It is
 /// written together with the worktree, so it also marks one that is not ready.
 const LOCK: &str = "Essorun uses this workspace";
+
+/// Adding a worktree reads the other worktrees while writing its own.
+async fn lock_worktrees(common: &Path) -> OwnedMutexGuard<()> {
+    static LOCKS: Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>> = Mutex::const_new(BTreeMap::new());
+    let lock = {
+        let mut locks = LOCKS.lock().await;
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        match locks.get(common).and_then(Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(Mutex::new(()));
+                locks.insert(common.to_owned(), Arc::downgrade(&lock));
+                lock
+            }
+        }
+    };
+    lock.lock_owned().await
+}
 
 pub async fn open(folder: &Path, main_branch: Option<&str>, hidden: &[PathBuf]) -> Result<Project> {
     let folder = folder.canonicalize()?;
@@ -90,7 +110,11 @@ pub async fn open(folder: &Path, main_branch: Option<&str>, hidden: &[PathBuf]) 
                 }
             }
             let Some(found) = found else {
-                let some = git.ask(&["rev-list", "--all", "--max-count=1"]).await?;
+                let some = to_the_end(async move {
+                    let _worktrees = lock_worktrees(&git_folder).await;
+                    git.ask(&["rev-list", "--all", "--max-count=1"]).await
+                })
+                .await?;
                 return Err(cannot(
                     match some.is_some_and(|commit| !commit.is_empty()) {
                         true => "it is not clear which branch is the main branch. Name it",
@@ -168,7 +192,11 @@ pub async fn create(
         .into();
     args.extend(["--lock", "--reason", LOCK, "--"].map(OsString::from));
     args.extend([folder.clone().into(), OsString::from(&start)]);
-    git.run(what, &args).await?;
+    // Project::create_workspace keeps this task alive if the caller leaves.
+    {
+        let _worktrees = lock_worktrees(&project.git_folder).await;
+        git.run(what, &args).await?;
+    }
 
     let workspace = Workspace {
         folder,
@@ -199,15 +227,18 @@ async fn fill(
     // Git made it with the rights that it uses in the project.
     fs::set_permissions(&workspace.folder, fs::Permissions::from_mode(0o700))?;
     fs::write(own.join(BRANCH), &workspace.branch)?;
-    // An empty old value means that the branch must not exist.
-    let args = ["update-ref", full_name, &workspace.start, ""];
-    if let Err(error) = Git::new(&project.git_folder).run(what, &args).await {
-        // So it is not ours, and must not be removed.
-        fs::remove_file(own.join(BRANCH))?;
-        return Err(error);
+    {
+        let _worktrees = lock_worktrees(&project.git_folder).await;
+        // An empty old value means that the branch must not exist.
+        let args = ["update-ref", full_name, &workspace.start, ""];
+        if let Err(error) = Git::new(&project.git_folder).run(what, &args).await {
+            // So it is not ours, and must not be removed.
+            fs::remove_file(own.join(BRANCH))?;
+            return Err(error);
+        }
+        let head = ["symbolic-ref", "HEAD", full_name];
+        Git::new(&own).run(what, &head).await?;
     }
-    let head = ["symbolic-ref", "HEAD", full_name];
-    Git::new(&own).run(what, &head).await?;
     check_out(project, &workspace.folder, &own, &workspace.start).await?;
     let (project, folder) = (project.clone(), workspace.folder.clone());
     blocking(move || copy(&project, &folder, &own, &files)).await
@@ -557,6 +588,7 @@ pub async fn remove(project: &Project, workspace: &Workspace) -> Result<()> {
     let cannot = |reason: String| Error::Git { what, reason };
     let folder = maybe_gone(workspace)?;
     let there = folder.symlink_metadata().ok();
+    let worktrees = lock_worktrees(&project.git_folder).await;
     let Some(own) = own_folder(project, &folder)? else {
         // It was removed before.
         return match there {
@@ -581,9 +613,11 @@ pub async fn remove(project: &Project, workspace: &Workspace) -> Result<()> {
             )));
         }
     }
+    drop(worktrees);
 
     // In this order, so that it can be done again after a problem.
     blocking(move || Ok(remove_tree(&folder)?)).await?;
+    let _worktrees = lock_worktrees(&project.git_folder).await;
     if let Some(branch) = branch {
         let git = Git::new(&project.git_folder);
         let full_name = format!("refs/heads/{branch}");

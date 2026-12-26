@@ -611,6 +611,108 @@ impl Sample {
     }
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn worktree_adds_share_a_lock_until_git_ends() {
+    let tools = tempfile::tempdir().unwrap();
+    if std::env::var_os("ESSORUN_TEST_AGAIN").is_none() {
+        let git = tools.path().join("git");
+        fs::write(
+            &git,
+            r#"#!/bin/sh
+if [ "$1 $2" = "worktree add" ]; then
+    case "$*" in
+        */workspaces/first\ *)
+            touch "$GIT_DIR/adding-worktree"
+            attempt=0
+            while [ ! -f "$GIT_DIR/finish-worktree" ] && [ "$attempt" -lt 1500 ]; do
+                attempt=$((attempt + 1))
+                sleep 0.01
+            done
+            "$REAL_GIT" "$@"
+            status=$?
+            rm "$GIT_DIR/adding-worktree"
+            exit "$status"
+            ;;
+        *)
+            if [ -f "$GIT_DIR/adding-worktree" ]; then
+                echo "worktree add overlapped another add" >&2
+                exit 1
+            fi
+            ;;
+    esac
+fi
+exec "$REAL_GIT" "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(git, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::join_paths(
+            [tools.path().to_owned()]
+                .into_iter()
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        again(
+            "worktree_adds_share_a_lock_until_git_ends",
+            &[
+                ("PATH", Path::new(&path)),
+                ("REAL_GIT", Path::new(&sh(tools.path(), "command -v git"))),
+            ],
+        );
+        return;
+    }
+
+    let sample = Sample::in_temp();
+    sample.git("worktree add -q --detach ../linked");
+    let project = sample.open().await;
+    let linked = Project::open(&sample.folder.join("linked"), None, &[])
+        .await
+        .unwrap();
+    let other = Sample::in_temp();
+    let independent = other.open().await;
+    let git = sample.project.join(".git");
+    let first_folder = sample.place("first");
+    let first = tokio::spawn(essorun_workspace::testing::without_fence(async move {
+        project.create(&first_folder, "first", &[]).await
+    }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !git.join("adding-worktree").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let second_folder = sample.place("second");
+    let mut second = tokio::spawn(essorun_workspace::testing::without_fence(async move {
+        linked.create(&second_folder, "second", &[]).await
+    }));
+    let outcome = tokio::time::timeout(Duration::from_millis(500), &mut second).await;
+    let separate = tokio::time::timeout(
+        Duration::from_secs(5),
+        essorun_workspace::testing::without_fence(independent.create(
+            &other.place("other"),
+            "other",
+            &[],
+        )),
+    )
+    .await;
+    fs::write(git.join("finish-worktree"), "").unwrap();
+    assert!(outcome.is_err(), "{outcome:?}");
+    separate.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sample.place("first").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 /// Names only what is different.
 fn same(now: &BTreeMap<PathBuf, String>, before: &BTreeMap<PathBuf, String>) {
     let all = now.keys().chain(before.keys());
