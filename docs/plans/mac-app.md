@@ -27,7 +27,7 @@ With the app, a user can:
 3. **Writing.** Can the message box handle all letters, different keyboards and a pasted picture?
 4. **Resources.** How much memory does the app use, how fast does it open, and how long does a build take?
 
-Step M1 answers these questions with a small program, the crate `crates/desktop-proof`. It is removed when M3 has replaced it. The answers go into `docs/results/mac-app-proof.md`, and its numbers for speed and memory are the limits for the later steps. If one answer is bad, the work stops and the maintainer decides how to go on.
+Step M1 answers these questions with a small program, the crate `crates/desktop-proof`. It is removed when M3 has replaced it. The answers go into `docs/results/mac-app-proof.md`, and the [limits](#how-each-step-is-checked) for the later steps come from its numbers. If one answer is bad, the work stops and the maintainer decides how to go on.
 
 ## How the app is built
 
@@ -152,6 +152,14 @@ For M10: an app that opens on other Macs without a warning needs [Apple's paid a
 3. The app takes a picture of every page, in dark and light and in the size of the drawings (1440 × 900). It is laid next to the drawing. Each difference is repaired, or explained in the pull request.
 4. Everything can be reached with the keyboard, and has a name for the screen reader.
 5. From M4 on, every step is also tried with the real Codex and Claude Code.
+6. The optimised build stays within these limits on the maintainer's Mac:
+
+| What | Limit |
+| --- | --- |
+| The work of the processor for one new picture, also while a long conversation moves | 8.3 ms |
+| From a key in the terminal to its finished picture, in the app itself | 5 ms |
+| Until the window is there | 0.5 s |
+| Memory with four long conversations | 200 MB |
 
 ## Not in this plan
 
@@ -168,6 +176,7 @@ The phone apps, versions for Windows and Linux, moving a running session between
 - The app never writes the text of a conversation into a log.
 - The libraries of the app are only for the Mac, so builds on Linux leave them out. On GitHub, the app gets a check of its own, which runs only when the app or a crate that it uses has changed. The general check leaves the app out.
 - The maintainer gives the drawings to the builder. Icons and status marks are used as SVG files from Figma. Pictures of the screens stay out of the repository, except the four on the UI page.
+- GPUI Kit has no smallest size that the app can choose for a part, and no double click on the line between two parts. The builder of M3 writes both in Essorun. The maintainer did not want to wait for GPUI Kit.
 - Left to the builder: the names of modules, how the state is stored, and how the example daemon is written.
 
 ## Progress

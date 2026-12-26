@@ -18,4 +18,4 @@ The [proof of step M1](../results/mac-app-proof.md) worked with both. The window
 
 - GPUI Kit brings GPUI 0.3, which needs Rust 1.100. Only the Mac app and its check on GitHub use Rust 1.100.1. Everything else stays on 1.99.
 - Essorun draws the terminal itself. `alacritty_terminal` only understands what a program writes into it.
-- Two things from [decision 0055](0055-split-the-window-freely.md) are not possible with GPUI Kit as it is: a smallest size chosen by Essorun, and a double click on the line between two parts. How they are built is [not decided](../results/mac-app-proof.md#what-the-maintainer-decides) yet.
+- Two things from [decision 0055](0055-split-the-window-freely.md) are not possible with GPUI Kit as it is: a smallest size chosen by Essorun, and a double click on the line between two parts. Essorun builds both itself, in step M3 of the [plan](../plans/mac-app.md).

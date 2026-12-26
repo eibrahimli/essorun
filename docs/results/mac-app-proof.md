@@ -122,7 +122,7 @@ Four points are open. They come from reading the source of the libraries, and no
 - All builds used 4 of the 18 processor cores with a low priority. The libraries were already downloaded.
 - Apple's compiler for graphics programs is not needed. GPUI translates them when the app starts, which is part of the time above.
 
-**Suggested limits for the later steps**, all for the optimised build: 8.3 ms for a picture, 5 ms from a key to the finished picture in the program itself, 0.5 s until the window is there, and 200 MB with four long conversations. They leave room for the real pages.
+From these numbers come the [limits for the later steps](../plans/mac-app.md#how-each-step-is-checked). They leave room for the real pages.
 
 ## Tried by hand
 
@@ -156,12 +156,13 @@ The maintainer tried the optimised build in a visible window, with four parts an
 - **Long work** of an agent in the terminal, and four terminals at once.
 - **Pages with real sessions.** Everything in the window is an example.
 
-## What the maintainer decides
+## What the maintainer decided
 
-The libraries and the newer Rust are [decided](../decisions/0065-gpui-kit-and-alacritty-terminal.md). Two questions are open:
+All questions of this proof are answered:
 
-1. Are the suggested limits right?
-2. Decision 0055 wants a smallest size for a part, and a double click on the line. Do we ask GPUI Kit for them, or build them ourselves in M3?
+- The libraries and the newer Rust are [decided](../decisions/0065-gpui-kit-and-alacritty-terminal.md).
+- The [limits](../plans/mac-app.md#how-each-step-is-checked) for speed and memory are part of the plan.
+- Essorun builds the smallest size of a part and the double click on the line itself, in M3. It does not wait for GPUI Kit.
 
 ## Try it yourself
 
