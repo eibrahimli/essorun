@@ -266,8 +266,7 @@ fn an_honest_repair_gets_to_the_end_with_the_largest_links() {
     assert_eq!(w.mac.follow(&next).unwrap().parts, Parts::Missing);
     assert_eq!(w.tablet.follow(&next).unwrap().parts, Parts::Missing);
     assert_eq!(w.vps.follow(&next).unwrap().parts, Parts::Good);
-    let phone = Box::new(w.phone.signer());
-    assert_eq!(next.restore(&w.words), Err(Refused::BadPartFrom(phone)));
+    assert_eq!(next.restore(&w.words), Err(Refused::PartMissing));
     let saved = next.to_bytes();
     assert_eq!(ServerState::from_bytes(&saved).unwrap(), next);
     w.mac.change(&mut next, Edit::Refresh);

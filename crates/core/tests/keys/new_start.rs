@@ -90,7 +90,7 @@ fn a_removed_good_device_starts_again_with_everything() {
     assert!(theirs.iter().all(|(_, key)| *key != new));
 }
 
-/// The same with the words, after all devices were lost. Attacks h02 and h03.
+/// The same with the words, after all devices were lost.
 #[test]
 fn a_new_start_with_the_words_keeps_everything() {
     let mut w = World::new();

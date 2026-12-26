@@ -206,8 +206,9 @@ impl Workspaces for PlainWorkspaces {
                 let start = git(&project.folder, &["rev-parse", &project.main_branch]).await?;
                 (start, Source::LocalNoRemote)
             };
-            let add = ["worktree", "add", "-b", branch, text(folder), &start];
-            // Several sessions can start at the same time, and Git locks its files.
+            // Several sessions can start at the same time, and Git locks its files. A
+            // try that failed can leave the branch behind, and "-B" takes it over.
+            let add = ["worktree", "add", "-B", branch, text(folder), &start];
             let mut tries = 0;
             while let Err(error) = git(&project.folder, &add).await {
                 tries += 1;

@@ -268,7 +268,6 @@ fn an_order_with_an_older_list_counts() {
     assert!(matches!(refused, Err(Refused::OtherList(..))));
 }
 
-/// Attack h08.
 #[test]
 fn unknown_or_incomplete_requests_are_refused() {
     for json in [

@@ -211,7 +211,7 @@ fn a_removed_device_hears_who_removed_it_and_not_who_came_later() {
     assert_eq!(news.changes[0].removed, [w.mac.known.clone()]);
 }
 
-/// Attack h06. The device was off for a long time, and some of the changes had
+/// The device was off for a long time, and some of the changes had
 /// no good letter for it.
 #[test]
 fn a_device_that_was_off_goes_over_many_links() {
