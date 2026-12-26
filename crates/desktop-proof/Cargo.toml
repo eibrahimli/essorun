@@ -1,0 +1,32 @@
+[package]
+name = "essorun-desktop-proof"
+description = "Step M1 of the plan for the Mac app: a small program that answers four questions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Lets a test or an agent click through the running app. Never in an installed version.
+driver = ["gpui-kit/driver"]
+
+# The libraries are only for the Mac. On Linux this crate is an empty program.
+[target.'cfg(target_os = "macos")'.dependencies]
+alacritty_terminal = { version = "=0.26.0", default-features = false }
+anyhow = "1"
+futures.workspace = true
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rust-embed = { version = "8", features = ["debug-embed", "include-exclude"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["test-support"] }
+tempfile.workspace = true
+# Real fonts for the hidden windows of the tests. The normal way to them needs
+# the main thread, which tests do not have.
+gpui_platform_apple = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
