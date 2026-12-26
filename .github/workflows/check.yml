@@ -24,13 +24,28 @@ env:
 
 jobs:
   test:
-    name: Test on ${{ matrix.system }}
+    name: Test on ${{ matrix.system }}${{ matrix.part }}
     runs-on: ${{ matrix.system }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        system: [ubuntu-24.04, macos-latest]
+        # The Mac is slower, so three of them share the tests. A new test is
+        # always in one of the parts, because the last one takes what is left.
+        include:
+          - system: ubuntu-24.04
+            packages: --workspace --exclude essorun-desktop-proof --exclude essorun-blocks
+          - system: macos-latest
+            part: ", all but the daemon"
+            packages: --workspace --exclude essorun-desktop-proof --exclude essorun-blocks --exclude essorun-daemon
+          - system: macos-latest
+            part: ", daemon 1"
+            packages: --package essorun-daemon
+            tests: "pull_requests:: job_kills::"
+          - system: macos-latest
+            part: ", daemon 2"
+            packages: --package essorun-daemon
+            tests: "--skip pull_requests:: --skip job_kills::"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,11 +74,16 @@ jobs:
           rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt
           rustup default "$RUST"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.part }}
+      # Once for each system is enough.
       - name: Format
+        if: ${{ !matrix.tests }}
         run: cargo fmt --all --check
       - name: Lint
+        if: ${{ !matrix.tests }}
         run: cargo clippy --workspace --exclude essorun-desktop-proof --exclude essorun-blocks --all-targets --locked -- -D warnings
       - name: Test
         # Also when the lint finds something, so that one run shows everything.
         if: ${{ !cancelled() }}
-        run: cargo test --workspace --exclude essorun-desktop-proof --exclude essorun-blocks --locked --no-fail-fast
+        run: cargo test ${{ matrix.packages }} --locked --no-fail-fast -- ${{ matrix.tests }}
