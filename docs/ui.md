@@ -91,15 +91,15 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 
 ```
 ┌───────────────┬──────────────────────────────┬ ─ ─ ─ ─ ─ ─ ┐
-│ New session   │ tab │ tab │ tab │ +          │ tab │ +       
-├───────────────┼──────────────────────────────┤               
-│ Needs you     │ project, branch              │ Another part: 
-│ Jobs          │                              │ a session or  
-├───────────────┤  Conversation                │ changed files 
-│ Projects      │                              │               
-│  └ sessions   │                              │ (only when    
-├───────────────┤  [ Message                 ] │  split)       
-│ Machines    ⚙ │                              │               
+│ New session   │ tab │ tab │ tab │ +          │ tab │ +
+├───────────────┼──────────────────────────────┤
+│ Needs you     │ project, branch              │ Another part:
+│ Jobs          │                              │ a session or
+├───────────────┤  Conversation                │ changed files
+│ Projects      │                              │
+│  └ sessions   │                              │ (only when
+├───────────────┤  [ Message                 ] │  split)
+│ Machines    ⚙ │                              │
 └───────────────┴──────────────────────────────┴ ─ ─ ─ ─ ─ ─ ┘
 ```
 
