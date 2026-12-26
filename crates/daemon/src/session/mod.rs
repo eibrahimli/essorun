@@ -77,7 +77,7 @@ use std::{pin::pin, sync::Arc};
 
 use essorun_agent::{AgentEvent, TurnEnd};
 use essorun_core::{
-    api::{Item, JobResult, Moment, Problem, Reply, RunState, SessionState},
+    api::{Item, Moment, Problem, Reply, RunState, SessionState},
     id::Id,
 };
 use essorun_store::{
@@ -825,13 +825,11 @@ impl Session {
             true => self.look_up(|store, id| store.run(id)).await?,
             false => None,
         };
-        let job = run.as_ref().and_then(|run| run.settings.as_ref());
-        let remote_only = job.is_some_and(|job| job.result == JobResult::PullRequest);
-        let details = match &run {
+        let (details, remote) = match &run {
             Some(run) => self.plan_run(details, run).await?,
-            None => details,
+            None => (details, None),
         };
-        let step = prepare::workspace(self.hub.clone(), self.git.clone(), details, remote_only);
+        let step = prepare::workspace(self.hub.clone(), self.git.clone(), details, remote);
         let prepared = self.patiently(step).await?;
         prepared
             .notices

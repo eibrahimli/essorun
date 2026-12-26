@@ -12,7 +12,10 @@ use std::{
 
 use tokio::process::Command;
 
-use crate::{Result, git::Git};
+use crate::{
+    Error, Result,
+    git::{Git, Input, line, run},
+};
 
 /// Stands for the address in the arguments for [`Way::command`].
 pub const TARGET: &str = "essorun-target";
@@ -29,7 +32,7 @@ pub struct Way {
     /// push to both.
     name: String,
     /// Without the login.
-    pub address: String,
+    address: String,
     settings: Vec<(String, OsString)>,
     environment: Vec<(&'static str, OsString)>,
 }
@@ -72,16 +75,30 @@ impl Way {
         }
     }
 
-    pub fn command<A: AsRef<OsStr>>(&self, git: &Git, args: &[A]) -> Result<Command> {
+    /// Git can apply a second insteadOf rule to the address we already resolved.
+    pub async fn checked_command(&self, git: &Git, args: &[&str]) -> Result<Command> {
+        let ask = self.command(git, &["ls-remote", "--get-url", TARGET])?;
+        let real = run(ask, Input::Nothing).await?;
+        if !real.status.success() || line(&real.output) != self.address {
+            return Err(Error::NotPublished(
+                "The insteadOf settings of Git lead from the address of this remote to another one. \
+                 Change them with git config."
+                    .into(),
+            ));
+        }
+        self.command(git, args)
+    }
+
+    fn command(&self, git: &Git, args: &[&str]) -> Result<Command> {
         let settings = self.settings.iter();
         let settings: Vec<(&str, &OsStr)> = settings
             .map(|(name, value)| (name.as_str(), value.as_os_str()))
             .collect();
         let args: Vec<&OsStr> = args
             .iter()
-            .map(|arg| match arg.as_ref() {
-                arg if arg == TARGET => self.name.as_ref(),
-                arg => arg,
+            .map(|&arg| match arg {
+                TARGET => self.name.as_ref(),
+                arg => OsStr::new(arg),
             })
             .collect();
         let mut command = git.command_with(&args, &settings)?;

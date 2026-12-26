@@ -154,23 +154,34 @@ impl Project {
         branch: &str,
         copy: &[PathBuf],
     ) -> Result<(Workspace, Source)> {
-        self.create_from(folder, branch, copy, false).await
+        self.create_workspace(folder, branch, copy, newest::Start::Newest)
+            .await
     }
 
-    /// The same. With `remote_only`, the branch starts from a commit that the main
-    /// branch of the remote has, and never from one of this machine.
-    pub async fn create_from(
+    /// Makes the workspace from the remote and branch saved for this run.
+    pub async fn create_for_run(
         &self,
         folder: &Path,
         branch: &str,
         copy: &[PathBuf],
-        remote_only: bool,
+        remote: &Remote,
+    ) -> Result<(Workspace, Source)> {
+        self.create_workspace(folder, branch, copy, newest::Start::Saved(remote.clone()))
+            .await
+    }
+
+    async fn create_workspace(
+        &self,
+        folder: &Path,
+        branch: &str,
+        copy: &[PathBuf],
+        start: newest::Start,
     ) -> Result<(Workspace, Source)> {
         let (answer, waiting) = tokio::sync::oneshot::channel();
         let (project, folder) = (self.clone(), folder.to_owned());
         let (branch, copy) = (branch.to_owned(), copy.to_owned());
         git::spawn(async move {
-            let done = place::create(&project, &folder, &branch, copy, remote_only).await;
+            let done = place::create(&project, &folder, &branch, copy, start).await;
             if let Err(Ok((workspace, _))) = answer.send(done) {
                 let _ = place::remove(&project, &workspace).await;
             }
@@ -178,9 +189,9 @@ impl Project {
         waiting.await.map_err(|_| stopped())?
     }
 
-    /// The commit from which [`Self::create_from`] starts with `remote_only`.
-    pub async fn remote_start(&self) -> Result<(String, Source)> {
-        newest::newest(self, true).await
+    /// The commit from which [`Self::create_for_run`] starts.
+    pub async fn run_start(&self, remote: &Remote) -> Result<(String, Source)> {
+        newest::newest(self, newest::Start::Saved(remote.clone())).await
     }
 
     /// The text of a file in a commit, or `None` when it is not there. It never
@@ -253,6 +264,17 @@ impl Project {
         longest: Duration,
     ) -> Result<()> {
         publish::push(self, remote, workspace, line, commit, longest).await
+    }
+
+    /// Checks the head of the run's branch before opening a pull request.
+    pub async fn check_pushed(
+        &self,
+        remote: &Remote,
+        branch: &str,
+        commit: &str,
+        longest: Duration,
+    ) -> Result<()> {
+        publish::check_pushed(self, remote, branch, commit, longest).await
     }
 
     /// Removes the workspace and its branch for good. Everything that ran in it

@@ -15,6 +15,7 @@ use crate::{
     Error, Project, Result, Source,
     address::{TARGET, Way, without_login},
     git::{self, Git, Input, line, run_for},
+    publish::saved_destination,
 };
 
 /// How long the remote may take.
@@ -33,28 +34,38 @@ impl Remote {
     }
 }
 
-/// The commit, and where it came from. With `remote_only` it is certainly on the
-/// remote.
-pub async fn newest(project: &Project, remote_only: bool) -> Result<(String, Source)> {
-    newest_within(project, PATIENCE, remote_only).await
+pub(super) enum Start {
+    Newest,
+    Saved(crate::Remote),
+}
+
+/// The commit, and where it came from.
+pub async fn newest(project: &Project, start: Start) -> Result<(String, Source)> {
+    newest_within(project, PATIENCE, start).await
 }
 
 async fn newest_within(
     project: &Project,
     patience: Duration,
-    remote_only: bool,
+    start: Start,
 ) -> Result<(String, Source)> {
     let git = Git::new(&project.git_folder);
     let main = &project.main_branch;
     let missing = || Error::NoBranch(main.clone());
     let local = git.commit_of(&format!("refs/heads/{main}")).await?;
-    let Some(remote) = remote_of(&git, main).await? else {
-        if remote_only {
-            return Err(no_remote_branch(main, "the project has no remote"));
+    let remote_only = !matches!(start, Start::Newest);
+    let (remote, address) = match start {
+        Start::Saved(saved) => {
+            let mut found = saved_destination(project, &saved).await?;
+            found.tracking.branch = saved.main_branch;
+            (Some(found.tracking), Some(found.fetched))
         }
+        Start::Newest => (remote_of(&git, main).await?, None),
+    };
+    let Some(remote) = remote else {
         return Ok((local.ok_or_else(missing)?, Source::LocalNoRemote));
     };
-    let fetched = fetch(project, &git, &remote, patience).await?;
+    let fetched = fetch(project, &git, &remote, address.as_deref(), patience).await?;
     let theirs = git.commit_of(&remote.tracking()).await?;
     if remote_only {
         return match (theirs, fetched) {
@@ -83,8 +94,14 @@ async fn newest_within(
 fn no_remote_branch(branch: &str, reason: &str) -> Error {
     Error::NotPublished(format!(
         "A run with a pull request starts from the branch \"{branch}\" of the remote, and Git does \
-         not have it: {reason}. Try git fetch by hand"
+         not have it: {reason}"
     ))
+}
+
+pub(super) fn missing_remote_branch(branch: &str) -> String {
+    format!(
+        "The remote has no branch named \"{branch}\". Push that branch to the remote, then try again."
+    )
 }
 
 /// The remote that the main branch belongs to, else `origin`, else the only one.
@@ -121,14 +138,19 @@ async fn fetch(
     project: &Project,
     git: &Git,
     remote: &Remote,
+    saved_address: Option<&str>,
     patience: Duration,
 ) -> Result<Result<(), String>> {
     let what = format!("+refs/heads/{}:{}", remote.branch, remote.tracking());
-    // Only a remote with a login in its address goes another way.
-    let address = git.ask(&["remote", "get-url", &remote.name]).await?;
-    let address = address.map(|address| line(&address)).unwrap_or_default();
-    let hidden = without_login(&address).1.map(|_| Way::to(&address));
-    let name = hidden.as_ref().map_or(remote.name.as_str(), |_| TARGET);
+    let way = match saved_address {
+        Some(address) => Some(Way::to(address)),
+        None => {
+            let address = git.ask(&["remote", "get-url", &remote.name]).await?;
+            let address = address.map(|address| line(&address)).unwrap_or_default();
+            without_login(&address).1.map(|_| Way::to(&address))
+        }
+    };
+    let name = way.as_ref().map_or(remote.name.as_str(), |_| TARGET);
     let args = [
         "fetch",
         "--quiet",
@@ -146,8 +168,8 @@ async fn fetch(
     let ssh = ssh_command(git).await?;
     let end = tokio::time::Instant::now() + patience;
     loop {
-        let mut command = match &hidden {
-            Some(way) => way.command(git, &args)?,
+        let mut command = match &way {
+            Some(way) => way.checked_command(git, &args).await?,
             None => git.command(&args)?,
         };
         // The address of the remote can be a folder next to the project.
@@ -197,11 +219,10 @@ pub async fn ssh_command(git: &Git) -> Result<Option<OsString>> {
 fn reason(errors: &[u8], branch: &str) -> String {
     let text = String::from_utf8_lossy(errors).to_lowercase();
     if text.contains("couldn't find remote ref") {
-        return format!("the remote has no branch with the name \"{branch}\"");
+        return missing_remote_branch(branch);
     }
-    not_reached(&text).unwrap_or_else(|| {
-        "Git could not fetch from the remote. Try \"git fetch\" by hand to see why".into()
-    })
+    let why = not_reached(&text).unwrap_or_else(|| "Git could not fetch from the remote".into());
+    format!("{why}. Try git fetch by hand to see why")
 }
 
 /// Why Git could not talk to the remote. `None` when it is something else.
@@ -288,7 +309,9 @@ mod tests {
         };
         let patience = Duration::from_secs(1);
         let started = std::time::Instant::now();
-        let (_, source) = newest_within(&project, patience, false).await.unwrap();
+        let (_, source) = newest_within(&project, patience, Start::Newest)
+            .await
+            .unwrap();
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(
             source,

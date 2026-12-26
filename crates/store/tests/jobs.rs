@@ -502,6 +502,12 @@ fn the_steps_after_the_work_are_kept() {
     };
     assert!(!format!("{target:?}").contains("secret"));
     place.store.set_target(&run, &target).unwrap();
+    let other = Target {
+        address: "https://example.org/ada/other".into(),
+        main_branch: "other".into(),
+        repository: "example.org/ada/other".into(),
+    };
+    place.store.set_target(&run, &other).unwrap();
     place.store.set_worked(&run, 5000).unwrap();
     let message = place.send(&run);
     let mut failed = RunChange::to(RunState::Working);
@@ -640,6 +646,28 @@ fn a_talk_does_not_wake_a_run_that_waits() {
     assert_eq!(place.state(&run).0, RunState::Working);
     assert_eq!(place.send(&run).text, job.message);
     assert_eq!(place.store.take_message(&run, at(16)).unwrap(), None);
+}
+
+#[test]
+fn after_a_restart_the_agent_still_gets_the_failed_check_output() {
+    let (mut place, job) = Place::with_job("nightly");
+    let run = place.started(&job, at(15));
+    let task = place.send(&run);
+    place.done(&task, &[], &to(RunState::Checking));
+    let mut failed = RunChange::to(RunState::Working);
+    failed.failed_check = true;
+    failed.message = Some("the check says no".into());
+    place.set(&run, &step(SessionState::Working, failed));
+    // The daemon dies after it records the message as sending, before the agent
+    // can read it. The next message has to make sense in either case.
+    assert_eq!(place.send(&run).text, "the check says no");
+    assert_eq!(place.open_again(at(17)).resume, std::slice::from_ref(&run));
+    let resumed = place.send(&run);
+    assert!(
+        resumed.text.contains("the check says no"),
+        "{}",
+        resumed.text
+    );
 }
 
 /// The agent was stopped while it repaired its work. It needs the output again,

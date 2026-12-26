@@ -9,7 +9,7 @@ use std::{
 };
 
 use essorun_workspace::{
-    Project, Result, Source, Unmerged, Workspace,
+    Project, Remote, Result, Source, Unmerged, Workspace,
     fence::{Fence, Outcome},
 };
 
@@ -31,7 +31,7 @@ pub trait Workspaces: Send + Sync {
         folder: &'a Path,
         branch: &'a str,
         copy: &'a [PathBuf],
-        remote_only: bool,
+        remote: Option<&'a Remote>,
     ) -> Later<'a, (Workspace, Source)>;
 
     fn read<'a>(
@@ -83,9 +83,12 @@ impl Workspaces for RealWorkspaces {
         folder: &'a Path,
         branch: &'a str,
         copy: &'a [PathBuf],
-        remote_only: bool,
+        remote: Option<&'a Remote>,
     ) -> Later<'a, (Workspace, Source)> {
-        Box::pin(project.create_from(folder, branch, copy, remote_only))
+        match remote {
+            Some(remote) => Box::pin(project.create_for_run(folder, branch, copy, remote)),
+            None => Box::pin(project.create(folder, branch, copy)),
+        }
     }
 
     fn read<'a>(

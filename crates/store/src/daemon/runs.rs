@@ -360,22 +360,30 @@ pub(super) fn go_on(db: &Connection, session: i64, text: &str, at: Moment) -> Re
     if !waits_for_user(db, session)? {
         return Ok(false);
     }
-    let sql = "SELECT again, check_prompt FROM runs WHERE session = ?";
-    let (again, check_prompt): (Option<String>, Option<String>) =
-        db.query_row(sql, [session], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let sql = "SELECT again FROM runs WHERE session = ?";
+    let again: Option<String> = db.query_row(sql, [session], |row| row.get(0))?;
     let step = match again {
         // The agent was done already.
         Some(step) => RunChange::to(from_word(&step)?),
         None => RunChange {
-            message: (count(db, session, "waiting")? == 0).then(|| match check_prompt {
-                Some(check) => format!("{text}\n\n{check}"),
-                None => text.into(),
-            }),
+            message: (count(db, session, "waiting")? == 0)
+                .then(|| with_check(db, session, text))
+                .transpose()?,
             ..RunChange::to(RunState::Working)
         },
     };
     change(db, session, &step, at)?;
     Ok(true)
+}
+
+/// A repair message may never have reached the agent.
+pub(super) fn with_check(db: &Connection, session: i64, text: &str) -> Result<String> {
+    let sql = "SELECT check_prompt FROM runs WHERE session = ?";
+    let check: Option<String> = db.query_row(sql, [session], |row| row.get(0))?;
+    Ok(match check {
+        Some(check) => format!("{text}\n\n{check}"),
+        None => text.into(),
+    })
 }
 
 /// Where a failed run begins again. The user can have worked with the agent since
@@ -401,12 +409,12 @@ impl DaemonStore {
         find(&self.db, run)
     }
 
-    /// Where the branch will go. It is saved before the agent can change
-    /// anything.
+    /// Where the branch will go. A second try keeps the first target.
     pub fn set_target(&mut self, session: &Id, target: &Target) -> Result<()> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
-            let sql = "UPDATE runs SET remote = ?, base = ?, repository = ? WHERE session = ?";
+            let sql = "UPDATE runs SET remote = ?, base = ?, repository = ? WHERE session = ?
+                AND (remote IS NULL OR base IS NULL OR repository IS NULL)";
             let (address, base) = (&target.address, &target.main_branch);
             db.execute(sql, params![address, base, target.repository, key])?;
             Ok(())

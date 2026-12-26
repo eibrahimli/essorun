@@ -19,7 +19,7 @@ use std::{
 use essorun_agent::{AgentCommand, AgentKind};
 use essorun_core::api::Moment;
 use essorun_workspace::{
-    Error, Project, Result, Source, Unmerged, Workspace,
+    Error, Project, Remote, Result, Source, Unmerged, Workspace,
     fence::{Ended, Fence, Outcome},
 };
 use serde::Deserialize;
@@ -197,11 +197,11 @@ impl Workspaces for PlainWorkspaces {
         folder: &'a Path,
         branch: &'a str,
         copy: &'a [PathBuf],
-        remote_only: bool,
+        remote: Option<&'a Remote>,
     ) -> Later<'a, (Workspace, Source)> {
         Box::pin(async move {
-            let (start, source) = if remote_only {
-                project.remote_start().await?
+            let (start, source) = if let Some(remote) = remote {
+                project.run_start(remote).await?
             } else {
                 let start = git(&project.folder, &["rev-parse", &project.main_branch]).await?;
                 (start, Source::LocalNoRemote)

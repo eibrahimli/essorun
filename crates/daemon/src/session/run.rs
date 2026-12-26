@@ -74,6 +74,14 @@ enum Work {
     Committed,
 }
 
+fn saved_remote(target: Target) -> Remote {
+    Remote {
+        address: target.address,
+        main_branch: target.main_branch,
+        repository: Some(target.repository),
+    }
+}
+
 impl Session {
     /// Sends what waits, and then takes all steps of the run, if this session
     /// belongs to one that is not over.
@@ -105,9 +113,12 @@ impl Session {
     }
 
     /// Before the workspace of a run is made: chooses a branch that nobody has,
-    /// and remembers where it will go. After this, an agent works, and nothing
-    /// that comes later may change where the branch goes.
-    pub(super) async fn plan_run(&mut self, details: Details, run: &Run) -> Result<Details, Break> {
+    /// and remembers where it will go. A second try keeps that destination.
+    pub(super) async fn plan_run(
+        &mut self,
+        details: Details,
+        run: &Run,
+    ) -> Result<(Details, Option<Remote>), Break> {
         let job = run.settings.as_ref().ok_or(Break::Broken)?;
         let wanted = words::run_branch(job, run.info.planned.unwrap_or(run.info.created));
         let (hub, name) = (self.hub.clone(), details.info.project.clone());
@@ -117,24 +128,35 @@ impl Session {
         });
         let project = opened.await?.map_err(Break::Failed)?;
         let failed = |error: Error| Break::Failed(error.to_string());
-        let mut taken = Vec::new();
-        if job.result == JobResult::PullRequest {
+        let target = if let Some(target) = &run.target {
+            Some(saved_remote(target.clone()))
+        } else if job.result == JobResult::PullRequest {
             let cannot = |text| Break::Failed(words::sentence(text));
             let remote = self.patiently(project.remote()).await?.map_err(failed)?;
             let remote = remote.ok_or_else(|| cannot(words::NO_REMOTE))?;
-            let repository = remote.repository.clone();
             let target = Target {
                 address: remote.address.clone(),
                 main_branch: remote.main_branch.clone(),
-                repository: repository.ok_or_else(|| cannot(words::NO_HOST))?,
+                repository: remote
+                    .repository
+                    .clone()
+                    .ok_or_else(|| cannot(words::NO_HOST))?,
             };
             let id = self.id.clone();
             self.save(move |store| store.set_target(&id, &target))
                 .await?;
+            Some(remote)
+        } else {
+            None
+        };
+        let taken = if let Some(remote) = &target {
             // The same job on another machine chooses the same names.
-            let known = self.patiently(project.run_branches(&remote)).await?;
-            taken = known.map_err(failed)?;
-        }
+            self.patiently(project.run_branches(remote))
+                .await?
+                .map_err(failed)?
+        } else {
+            Vec::new()
+        };
         // The store has chosen a name that no other session has. But the user can
         // have a branch with this name.
         let (mut branch, mut number) = (details.info.branch.clone(), 1);
@@ -151,7 +173,7 @@ impl Session {
                 break;
             }
         }
-        self.details().await
+        Ok((self.details().await?, target))
     }
 
     /// Saves the next step together with everything before it.
@@ -441,16 +463,16 @@ impl Session {
             return Err(Break::Broken);
         };
         // It was saved before the agent started, so a run without it cannot be here.
-        let target = run.target.clone().ok_or(Break::Broken)?;
-        let remote = Remote {
-            address: target.address,
-            main_branch: target.main_branch,
-            repository: Some(target.repository),
-        };
+        let remote = saved_remote(run.target.clone().ok_or(Break::Broken)?);
         let request = PullRequest::new(&remote, &branch).ok_or(Break::Broken)?;
         if !run.pushed {
-            let (hub, id, name) = (self.hub.clone(), self.id.clone(), details.info.project);
+            let (hub, id, name) = (
+                self.hub.clone(),
+                self.id.clone(),
+                details.info.project.clone(),
+            );
             let commit = commit.clone();
+            let remote = remote.clone();
             let pushed = self.patiently(async move {
                 let project = open_project(&hub, &name, Needs::Nothing).await;
                 let project = project.map_err(|error| error.to_string())?;
@@ -461,7 +483,10 @@ impl Session {
             });
             if let Err(reason) = pushed.await? {
                 log::session(&self.id, "the branch could not be pushed");
-                let reason = words::sentence(&reason);
+                let reason = format!(
+                    "The branch could not be pushed. {}",
+                    words::sentence(&reason)
+                );
                 return self.step(self.failed_at(RunState::Pushing, reason)).await;
             }
             point("pushed");
@@ -474,11 +499,17 @@ impl Session {
         let text = words::pull_request(&answer, &details.info.workspace, home.as_deref());
         let title = words::run_title(job);
         let (hub, id) = (self.hub.clone(), self.id.clone());
+        let (name, commit) = (details.info.project, commit.clone());
         let made = self.patiently(async move {
             let make = async {
                 if let Some(known) = request.find().await? {
                     return Ok(known);
                 }
+                let project = open_project(&hub, &name, Needs::Nothing).await;
+                let project = project.map_err(|error| Error::NotPublished(error.to_string()))?;
+                project
+                    .check_pushed(&remote, &branch, &commit, hub.limits.push)
+                    .await?;
                 match request.create(&title, &text).await {
                     // Perhaps it was made all the same: the answer got lost, or
                     // the `gh` of a killed daemon was faster.

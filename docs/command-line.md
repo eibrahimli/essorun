@@ -100,13 +100,13 @@ essorun runs nightly
 
 A run and its session have the same id. `essorun runs` and `essorun list` show its first letters.
 
-**After you stop a run, or when it could not go on, it waits for you.** You can write to the agent, but that is only a talk: nothing is checked, committed or published. Only `continue` lets the run go on to its end. When a message of yours still waits, `continue` sends this message first, and the run goes on when you continue once more. While a run works, such a message waits until the run is over, so the answer to it is never published.
+**After you stop a run, or when it could not go on, it waits for you.** You can talk to the agent in the run's workspace. The agent's changes to files stay there and go into the commit when you let the run go on. Only `continue` lets the run go on to its end. When a message of yours still waits, `continue` sends this message first, and the run goes on when you continue once more. While a run works, such a message waits until the run is over, so the answer to it is never published.
 
 `job retry` repeats a failed commit, push or pull request. When the commit failed and the job has a check, it begins with the check. When you stopped a run during the push, the branch or the pull request may already be there. `job retry` looks for both and never makes a second one.
 
 Essorun pushes only the commit that it made itself. When you committed something by hand in the workspace of the run, push the branch yourself, and then use `job retry`.
 
-A run is skipped when the one before still works or waits for you, when it would start more than 10 minutes late, or when the disk is almost full. `essorun runs` says why.
+A run is skipped when the one before still works or waits for an answer to a question, when it would start more than 10 minutes late, or when the disk is almost full. A stopped or interrupted run lets later runs start. `essorun runs` says why a run was skipped.
 
 A run never starts twice. When the machine or the daemon stops in the middle, Essorun looks at what is already done before it goes on.
 

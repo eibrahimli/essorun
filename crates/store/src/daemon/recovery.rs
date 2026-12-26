@@ -203,7 +203,7 @@ fn recover_run(
             return Ok(Next::Wait);
         }
         let mut step = RunChange::to(RunState::Working);
-        step.message = Some(FINISH.into());
+        step.message = Some(runs::with_check(db, key, FINISH)?);
         let next = Change::because(SessionState::Working, RUN_GOES_ON);
         save_state(db, key, &next.with_run(step), at)?;
         Next::GoOn

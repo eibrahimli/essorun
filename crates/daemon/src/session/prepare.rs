@@ -6,7 +6,7 @@ use essorun_agent::AgentKind;
 use essorun_core::api::Item;
 use essorun_store::daemon::Details;
 use essorun_workspace::{
-    Error, Project, Source, Workspace,
+    Error, Project, Remote, Source, Workspace,
     fence::{Cache, Ended, Fence},
 };
 
@@ -42,11 +42,16 @@ pub async fn remove_old_try(hub: Arc<Hub>, git: Git, details: Details) -> Result
     removed.map_err(|error| error.to_string())
 }
 
-/// Makes the workspace and runs the setup command in it. With `remote_only`, the
-/// work starts from what the remote has, because it is published later.
-pub async fn workspace(hub: Arc<Hub>, git: Git, details: Details, remote_only: bool) -> Prepared {
+/// Makes the workspace and runs the setup command in it. A run that publishes
+/// starts from the remote saved for it.
+pub async fn workspace(
+    hub: Arc<Hub>,
+    git: Git,
+    details: Details,
+    remote: Option<Remote>,
+) -> Prepared {
     let mut notices = Vec::new();
-    let step = make(&hub, git, &details, &mut notices, remote_only);
+    let step = make(&hub, git, &details, &mut notices, remote);
     let start_commit = hub.watched(&details.info.id, step).await;
     Prepared {
         notices,
@@ -59,7 +64,7 @@ async fn make(
     git: Git,
     details: &Details,
     notices: &mut Vec<Item>,
-    remote_only: bool,
+    remote: Option<Remote>,
 ) -> Result<String, String> {
     let info = &details.info;
     let _place = hub.preparing.acquire().await;
@@ -77,13 +82,14 @@ async fn make(
         let _until_it_is_done = git;
         let workspaces = &hub_too.workspaces;
         let (workspace, source) = workspaces
-            .create(&project, &plan.folder, &plan.branch, &copy, remote_only)
+            .create(&project, &plan.folder, &plan.branch, &copy, remote.as_ref())
             .await?;
         let submodules = project
             .submodules(&workspace.start)
             .await
             .unwrap_or_default();
-        Ok::<_, Error>((workspace, source, project.main_branch, submodules))
+        let main_branch = remote.map_or(project.main_branch, |remote| remote.main_branch);
+        Ok::<_, Error>((workspace, source, main_branch, submodules))
     });
     let made = made.await.map_err(|error| error.to_string())?;
     let (workspace, source, main_branch, submodules) = made.map_err(|error| error.to_string())?;

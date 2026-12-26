@@ -385,6 +385,128 @@ fn a_pull_request_holds_nothing_that_was_said_after_the_run() {
     assert!(text.contains("I wrote new"), "{text}");
 }
 
+/// A successful push does not prove that the branch still points to the run.
+#[test]
+fn a_retried_pull_request_uses_only_the_pushed_run_commit() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let unavailable = jobs.write("gh-says", "GitHub is temporarily unavailable\n");
+    jobs.run_now(&job);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    let branch = failed.branch.as_deref().unwrap();
+    assert_eq!(jobs.pushed(), [branch]);
+    let remote = jobs.machine.home().join("remote.git");
+    let other = jobs.git(&[
+        "commit-tree",
+        "main^{tree}",
+        "-p",
+        "main",
+        "-m",
+        "someone else's work",
+    ]);
+    jobs.git(&[
+        "push",
+        "-q",
+        "--force",
+        remote.to_str().unwrap(),
+        &format!("{other}:refs/heads/{branch}"),
+    ]);
+    std::fs::remove_file(unavailable).unwrap();
+
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    let run = jobs.over(&job);
+    assert!(run.pull_request.is_none(), "{run:?}");
+    assert!(reason(&run).contains("another commit"), "{run:?}");
+    assert!(jobs.read("pulls.log").is_empty());
+
+    git(
+        &remote,
+        &["update-ref", "-d", &format!("refs/heads/{branch}")],
+    );
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    let run = jobs.over(&job);
+    assert!(reason(&run).contains("is gone"), "{run:?}");
+    assert!(jobs.pushed().is_empty());
+    assert!(jobs.read("pulls.log").is_empty());
+}
+
+/// A lost acknowledgement and a changed configuration do not undo a push.
+#[test]
+fn a_changed_remote_after_a_crash_does_not_claim_the_work_is_local_only() {
+    let mut jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    jobs.machine.stop();
+    jobs.set_clock(15);
+    jobs.machine.start_and_die_at("pushed");
+    jobs.machine.wait_until_dead();
+    assert_eq!(jobs.pushed().len(), 1);
+
+    jobs.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/ada/other.git",
+    ]);
+    jobs.machine.start();
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    let why = reason(&failed);
+    assert!(
+        why.contains("This try sent nothing") && why.contains("may already be"),
+        "{why}"
+    );
+}
+
+/// Preparing the workspace again must keep the destination that was saved before
+/// the daemon died.
+#[test]
+fn a_restart_during_preparation_keeps_the_original_push_destination() {
+    let mut jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    jobs.machine.stop();
+    jobs.set_clock(15);
+    jobs.machine.start_and_die_at("workspace-made");
+    jobs.machine.wait_until_dead();
+
+    let home = jobs.machine.home();
+    git(home, &["clone", "-q", "--bare", "remote.git", "other.git"]);
+    let other = home.join("other.git");
+    let address = "https://github.com/ada/other.git";
+    jobs.git(&[
+        "config",
+        &format!("url.{}.insteadOf", other.display()),
+        address,
+    ]);
+    jobs.git(&["remote", "set-url", "origin", address]);
+    jobs.machine.start();
+    let run = jobs.over(&job);
+
+    let branches = git(&other, &["for-each-ref", "refs/heads/essorun"]);
+    assert!(branches.is_empty(), "{run:?}\n{branches}");
+    assert_eq!(run.state, RunState::Interrupted);
+    assert!(reason(&run).contains("git remote set-url"), "{run:?}");
+    assert!(jobs.machine.messages().is_empty());
+
+    let session = run.session.unwrap();
+    let story = jobs.machine.story(&session).join("\n");
+    assert!(
+        story.contains(&format!("essorun continue {}", session.short())),
+        "{story}"
+    );
+    jobs.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/ada/my-app.git",
+    ]);
+    jobs.go_on(&session);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(run.pull_request.as_deref(), Some(PULL));
+    assert_eq!(jobs.pushed(), [run.branch.unwrap()]);
+}
+
 /// Every user of a machine can see the arguments of all programs.
 #[test]
 fn the_task_is_in_no_argument_of_a_program() {

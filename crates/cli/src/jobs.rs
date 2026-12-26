@@ -93,11 +93,7 @@ impl Tool {
 
     /// Finds a job by its name, or by the first letters of its id.
     async fn find_job(&self, name: &str) -> Result<JobInfo> {
-        self.matching_job(name).await?.ok_or_else(|| {
-            Trouble::text(format!(
-                "there is no job with the name \"{name}\". Look at \"essorun jobs\""
-            ))
-        })
+        self.matching_job(name).await?.ok_or_else(|| no_job(name))
     }
 
     async fn matching_job(&self, name: &str) -> Result<Option<JobInfo>> {
@@ -224,9 +220,10 @@ impl Tool {
                 let ids = runs.map(|run| run.id);
                 ids.filter(|id| id.as_str().starts_with(start)).collect()
             }
+            (None, Some(_)) => return Err(no_job(name)),
             // A run and its session have the same id.
-            (None, run) => {
-                let sessions = self.beginning_with(run.unwrap_or(name)).await?;
+            (None, None) => {
+                let sessions = self.beginning_with(name).await?;
                 let runs = sessions.into_iter().filter_map(|session| session.run);
                 runs.collect::<Vec<_>>()
             }
@@ -252,6 +249,12 @@ impl Tool {
         let done = format!("The run {short} tries it again. See it with: essorun open {short}");
         self.simply(Request::RetryRun { run }, &done).await
     }
+}
+
+fn no_job(name: &str) -> Trouble {
+    Trouble::text(format!(
+        "there is no job with the name \"{name}\". Look at \"essorun jobs\""
+    ))
 }
 
 /// For a command that the user can copy.

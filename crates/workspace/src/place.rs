@@ -18,7 +18,7 @@ use crate::{
     Error, Project, Result, Source, Unmerged, Workspace, blocking,
     copy::copy,
     git::{self, Git, Input, line, problem},
-    newest::newest,
+    newest::{Start, newest},
     remove_tree,
     stage::{check_out, look},
 };
@@ -126,7 +126,7 @@ pub async fn create(
     folder: &Path,
     branch: &str,
     files: Vec<PathBuf>,
-    remote_only: bool,
+    start: Start,
 ) -> Result<(Workspace, Source)> {
     let what = "make the workspace";
     let cannot = |reason: String| Error::Git { what, reason };
@@ -155,7 +155,7 @@ pub async fn create(
     if folder.symlink_metadata().is_ok() {
         return Err(cannot(format!("{} exists already", folder.display())));
     }
-    let (start, source) = newest(project, remote_only).await?;
+    let (start, source) = newest(project, start).await?;
 
     // The branch comes later. So a workspace that is not ready never owns a
     // branch without saying so.
