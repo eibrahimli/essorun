@@ -105,7 +105,7 @@ An agent can be tricked by a text that it reads, for example on a website. In YO
 The user can open a [terminal](decisions/0056-chat-or-terminal.md) in the Mac app. What is typed and shown there is private text, so it is locked like a message.
 
 - **A plain terminal** can do everything that the user can do on that machine, like a login over SSH. It can also read the keys of the daemon.
-- **An agent in its own terminal** follows its own settings, not the permission mode of Essorun. Whether the daemon's keys can stay hidden from it is an [open question](open-questions.md#safety). Until that is answered, treat it like YOLO.
+- **An agent in its own terminal** starts in the [permission mode](ui.md#permission-modes) that the user chose. After that it follows its own settings, and Essorun cannot check them. Whether the daemon's keys can stay hidden from it is an [open question](open-questions.md#safety). Until that is answered, treat it like YOLO.
 
 So whoever can use one of your connected computers can also use your machines. [Remove a lost device](#getting-back-in-after-losing-a-phone) quickly.
 
