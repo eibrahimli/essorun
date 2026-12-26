@@ -11,6 +11,469 @@ use crate::{
     machine::{Machine, alive, eventually, git},
 };
 
+fn remove_job(
+    jobs: &Jobs,
+    job: &essorun_core::api::JobSettings,
+    here: bool,
+    github: bool,
+    anyway: bool,
+) -> Option<Reply> {
+    let request = Request::RemoveJob {
+        job: job.id.clone(),
+        delete_here: here,
+        delete_pushed: github,
+        anyway,
+        agreed: vec![],
+    };
+    let request = serde_json::to_string(&request).unwrap();
+    let mut device = jobs.machine.device();
+    device.send(format!("{request}\n").as_bytes());
+    device.next()
+}
+
+#[test]
+fn removing_a_job_warns_before_changing_anything() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    // Keep an active run open while an earlier run has work on both machines.
+    let mut changed = job.clone();
+    changed.message = "write other x\nask Shall I go on?".into();
+    assert!(matches!(
+        jobs.machine.ask(Request::ChangeJob(changed)),
+        Reply::Job(_)
+    ));
+    let active = jobs.run_now(&job);
+    let question = jobs.machine.wait_for_question(&active);
+    let before = jobs.info(&job);
+    let warning = remove_job(&jobs, &job, true, true, false).unwrap();
+    let Reply::Problem(problem) = warning else {
+        panic!("{warning:?}")
+    };
+    let text = problem.to_string();
+    for word in [PULL, "not merged", "will stop", session.short()] {
+        assert!(text.contains(word), "{text}");
+    }
+    assert_eq!(jobs.info(&job), before);
+    assert_eq!(jobs.pushed(), [run.branch.unwrap()]);
+    assert!(jobs.machine.info(&session).workspace.join("new").exists());
+    assert_eq!(jobs.machine.answer(&active, question, "yes"), Reply::Done);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+}
+
+#[test]
+fn removing_a_job_only_deletes_its_unchanged_pushed_branches() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    let other = super::jobs::pull_request("write other x");
+    let other = essorun_core::api::JobSettings {
+        name: "other".into(),
+        ..other
+    };
+    jobs.add(&job);
+    jobs.add(&other);
+    let session = jobs.run_now(&job);
+    let first = jobs
+        .wait_for(&job, RunState::FinishedNotChecked)
+        .branch
+        .unwrap();
+    jobs.run_now(&job);
+    let second = jobs
+        .wait_for(&job, RunState::FinishedNotChecked)
+        .branch
+        .unwrap();
+    jobs.run_now(&other);
+    let unrelated = jobs
+        .wait_for(&other, RunState::FinishedNotChecked)
+        .branch
+        .unwrap();
+    let remote = jobs.machine.home().join("remote.git");
+    let main = git(&remote, &["rev-parse", "main"]);
+    let outside = format!("{first}-another-machine");
+    git(&remote, &["branch", &outside, &first]);
+    let second_ref = format!("refs/heads/{second}");
+    let more = git(
+        &remote,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit-tree",
+            &format!("{second}^{{tree}}"),
+            "-p",
+            &second,
+            "-m",
+            "Someone else's work",
+        ],
+    );
+    git(&remote, &["update-ref", &second_ref, &more]);
+
+    let reply = remove_job(&jobs, &job, false, true, true).unwrap();
+    let text = serde_json::to_string(&reply).unwrap();
+    assert!(!matches!(reply, Reply::Problem(_)), "{reply:?}");
+    assert!(text.contains(&second), "{text}");
+    let mut kept = vec![second, outside, unrelated];
+    kept.sort();
+    assert_eq!(jobs.pushed(), kept);
+    assert_eq!(git(&remote, &["rev-parse", "main"]), main);
+    assert_eq!(git(&remote, &["rev-parse", &second_ref]), more);
+    assert!(jobs.machine.info(&session).workspace.exists());
+}
+
+#[test]
+fn the_lease_keeps_a_branch_that_changes_during_job_removal() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    jobs.run_now(&job);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let branch = run.branch.unwrap();
+    let real_git = std::process::Command::new("which")
+        .arg("git")
+        .output()
+        .unwrap();
+    let real_git = String::from_utf8(real_git.stdout).unwrap();
+    let home = jobs.machine.home();
+    let script = format!(
+        r#"#!/bin/sh
+home=$(dirname "$0")/..
+for arg; do
+    case "$arg" in
+      --force-with-lease=refs/heads/{branch}:*)
+        "{real_git}" --git-dir="$home/remote.git" update-ref refs/heads/{branch} refs/heads/main
+        ;;
+    esac
+done
+exec "{real_git}" "$@"
+"#,
+        real_git = real_git.trim(),
+    );
+    let shim = jobs.machine.programs_first().join("git");
+    std::fs::write(&shim, script).unwrap();
+    std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let line = serde_json::to_string(&Request::RemoveJob {
+        job: job.id,
+        delete_here: false,
+        delete_pushed: true,
+        anyway: true,
+        agreed: vec![],
+    })
+    .unwrap()
+        + "\n";
+    let mut first = jobs.machine.device();
+    let mut second = jobs.machine.device();
+    first.send(line.as_bytes());
+    second.send(line.as_bytes());
+    let replies = [first.next(), second.next()];
+    let mut kept = Vec::new();
+    for reply in replies {
+        let Some(Reply::JobRemoved(result)) = reply else {
+            panic!("{reply:?}")
+        };
+        kept.extend(result.kept_pushed);
+    }
+    assert_eq!(kept, [branch.as_str()]);
+    let remote = home.join("remote.git");
+    assert_eq!(
+        git(&remote, &["rev-parse", &branch]),
+        git(&remote, &["rev-parse", "main"])
+    );
+}
+
+#[test]
+fn removing_a_job_can_retry_when_the_remote_is_unavailable() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let workspace = jobs.machine.info(&session).workspace;
+    let remote = jobs.machine.home().join("remote.git");
+    let away = remote.with_extension("away");
+    std::fs::rename(&remote, &away).unwrap();
+    let warning = remove_job(&jobs, &job, true, true, false).unwrap();
+    assert!(matches!(warning, Reply::Problem(_)), "{warning:?}");
+    assert!(!jobs.info(&job).paused);
+    let failed = remove_job(&jobs, &job, true, true, true).unwrap();
+    let Reply::Problem(problem) = failed else {
+        panic!("{failed:?}")
+    };
+    assert!(
+        problem.to_string().contains("Repeat the same command"),
+        "{problem}"
+    );
+    assert!(jobs.info(&job).paused);
+    assert!(workspace.exists());
+
+    std::fs::rename(&away, &remote).unwrap();
+    let reply = remove_job(&jobs, &job, true, true, true).unwrap();
+    assert!(!matches!(reply, Reply::Problem(_)), "{reply:?}");
+    assert!(!workspace.exists());
+    assert!(jobs.pushed().is_empty());
+}
+
+#[test]
+fn removal_does_not_name_branches_it_already_deleted() {
+    removal_after_one_branch_was_refused(false);
+}
+
+#[test]
+fn removal_does_not_name_a_branch_somebody_else_deleted() {
+    removal_after_one_branch_was_refused(true);
+}
+
+fn removal_after_one_branch_was_refused(already_gone: bool) {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let mut branches = Vec::new();
+    for _ in 0..3 {
+        jobs.run_now(&job);
+        let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+        branches.push(run.branch.unwrap());
+    }
+    let remote = jobs.machine.home().join("remote.git");
+    if already_gone {
+        git(&remote, &["branch", "-D", &branches[0]]);
+    }
+    let refused = &branches[2];
+    let hook = remote.join("hooks/update");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntest \"$1\" != 'refs/heads/{refused}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let first = remove_job(&jobs, &job, true, true, true).unwrap();
+    let Reply::Problem(Problem::JobRemovalIncomplete { removal, remaining }) = first else {
+        panic!("{first:?}");
+    };
+    assert!(remaining.iter().any(|reason| reason.contains(refused)));
+    assert_eq!((removal.deleted_here, removal.kept_here), (2, 1));
+    assert_eq!(
+        removal.deleted_pushed,
+        if already_gone {
+            vec![branches[1].clone()]
+        } else {
+            vec![branches[1].clone(), branches[0].clone()]
+        }
+    );
+    assert_eq!(jobs.pushed(), std::slice::from_ref(refused));
+
+    std::fs::remove_file(hook).unwrap();
+    let second = remove_job(&jobs, &job, true, true, true).unwrap();
+    let Reply::JobRemoved(removal) = second else {
+        panic!("{second:?}");
+    };
+    assert_eq!((removal.deleted_here, removal.kept_here), (1, 0));
+    assert_eq!(removal.deleted_pushed, std::slice::from_ref(refused));
+    assert!(jobs.pushed().is_empty());
+    assert!(removal.unverified_pushed.is_empty(), "{removal:?}");
+}
+
+#[test]
+fn removing_a_job_can_be_repeated_after_each_saved_step() {
+    for point in [
+        "job-removal-paused",
+        "job-removal-stopped",
+        "job-removal-remote",
+        "deleting-saved",
+        "job-removal-local",
+        "job-removal-done",
+    ] {
+        let mut jobs = Jobs::new(None, json!({}));
+        let job = pull_request("write new x");
+        jobs.add(&job);
+        let session = jobs.run_now(&job);
+        jobs.wait_for(&job, RunState::FinishedNotChecked);
+        let workspace = jobs.machine.info(&session).workspace;
+        jobs.machine.stop();
+        jobs.machine.start_and_die_at(point);
+        jobs.machine.wait_until_answers();
+        assert_eq!(remove_job(&jobs, &job, true, true, true), None, "{point}");
+        jobs.machine.wait_until_dead();
+        jobs.machine.start();
+        let reply = remove_job(&jobs, &job, true, true, true).unwrap();
+        assert!(!matches!(reply, Reply::Problem(_)), "{point}: {reply:?}");
+        assert!(!workspace.exists(), "{point}");
+        assert!(jobs.pushed().is_empty(), "{point}");
+    }
+}
+
+#[test]
+fn removing_a_job_here_keeps_its_pushed_branch_and_accepts_a_missing_session() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let old = jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    jobs.delete(&old);
+    let session = jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let workspace = jobs.machine.info(&session).workspace;
+    let branches = jobs.pushed();
+    let reply = remove_job(&jobs, &job, true, false, true).unwrap();
+    assert!(!matches!(reply, Reply::Problem(_)), "{reply:?}");
+    assert!(!workspace.exists());
+    assert_eq!(jobs.pushed(), branches);
+}
+
+#[test]
+fn removing_a_job_waits_for_a_push_to_stop() {
+    let jobs = Jobs::new(None, json!({}));
+    silent_gh(&jobs);
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    let gh = gh_pid(&jobs);
+    let before = jobs.pushed();
+    let reply = remove_job(&jobs, &job, false, false, false).unwrap();
+    let Reply::JobRemoved(result) = reply else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(result.stopped.as_ref(), Some(&session));
+    assert_eq!(result.kept_pushed, before);
+    assert!(result.unverified_pushed.is_empty());
+    eventually("gh has ended", || (!alive(gh)).then_some(()));
+    assert_eq!(jobs.pushed(), before);
+    assert!(jobs.machine.info(&session).workspace.join("new").exists());
+    assert!(jobs.read("pulls.log").is_empty());
+}
+
+#[test]
+fn removing_a_job_stops_preparing_checking_and_a_question() {
+    for state in [RunState::Preparing, RunState::Checking, RunState::NeedsYou] {
+        let machine = Machine::new();
+        let mut project = machine.project_settings();
+        let mut job = pull_request("write new x");
+        match state {
+            RunState::Preparing => project.setup = Some("touch preparing; sleep 60".into()),
+            RunState::Checking => {
+                job.check = true;
+                project.check = Some("touch checking; sleep 60".into());
+            }
+            RunState::NeedsYou => job.message.push_str("\nask Go on?"),
+            _ => unreachable!(),
+        }
+        let jobs = Jobs::with_project(machine, project, json!({}));
+        jobs.add(&job);
+        let id = jobs.run_now(&job);
+        let run = jobs.wait_for(&job, state);
+        let folder = jobs.machine.info(&id).workspace;
+        match state {
+            RunState::Preparing => eventually("setup is running", || {
+                folder.join("preparing").exists().then_some(())
+            }),
+            RunState::Checking => eventually("the check is running", || {
+                folder.join("checking").exists().then_some(())
+            }),
+            RunState::NeedsYou => {
+                jobs.machine.wait_for_question(&id);
+            }
+            _ => unreachable!(),
+        }
+        let reply = remove_job(&jobs, &job, false, false, false).unwrap();
+        let Reply::JobRemoved(result) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(result.stopped.as_ref(), Some(&id));
+        assert_eq!(jobs.machine.info(&id).state, SessionState::Ready);
+        assert!(jobs.files(&run).is_empty());
+        assert!(jobs.pushed().is_empty());
+        assert!(jobs.read("pulls.log").is_empty());
+    }
+}
+
+#[test]
+fn removing_a_job_waits_for_git_in_the_commit_step() {
+    let jobs = Jobs::new(None, json!({}));
+    let real_git = std::process::Command::new("which")
+        .arg("git")
+        .output()
+        .unwrap();
+    let real_git = String::from_utf8(real_git.stdout).unwrap();
+    let shim = jobs.machine.programs_first().join("git");
+    let script = format!(
+        r#"#!/bin/sh
+for arg; do
+    if test "$arg" = GIT_AUTHOR_IDENT; then
+        home=$(dirname "$0")/..
+        touch "$home/committing"
+        while test ! -e "$home/finish-commit"; do sleep 0.05; done
+    fi
+done
+exec "{}" "$@"
+"#,
+        real_git.trim()
+    );
+    std::fs::write(&shim, script).unwrap();
+    std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let started = jobs.machine.home().join("committing");
+    eventually("Git is about to commit", || started.exists().then_some(()));
+    let run = jobs.wait_for(&job, RunState::Committing);
+
+    let mut device = send(
+        &jobs,
+        &Request::RemoveJob {
+            job: job.id.clone(),
+            delete_here: false,
+            delete_pushed: false,
+            anyway: false,
+            agreed: vec![],
+        },
+    );
+    jobs.wait_for(&job, RunState::Failed);
+    jobs.write("finish-commit", "");
+    let reply = device.next().unwrap();
+    let Reply::JobRemoved(result) = reply else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(result.stopped.as_ref(), Some(&id));
+    assert!(jobs.files(&run).is_empty());
+    assert!(jobs.pushed().is_empty());
+    assert!(jobs.read("pulls.log").is_empty());
+    assert!(jobs.machine.info(&id).workspace.join("new").exists());
+}
+
+#[test]
+fn removing_a_job_does_not_delete_a_branch_pushed_by_hand() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x\nask Ready?");
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let question = jobs.machine.wait_for_question(&id);
+    let remote = jobs.machine.home().join("remote.git");
+    let away = remote.with_extension("away");
+    std::fs::rename(&remote, &away).unwrap();
+    assert_eq!(jobs.machine.answer(&id, question, "yes"), Reply::Done);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    let branch = failed.branch.as_deref().unwrap();
+    std::fs::rename(&away, &remote).unwrap();
+    jobs.git(&["push", "origin", branch]);
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+
+    let reply = remove_job(&jobs, &job, false, true, true).unwrap();
+    let Reply::JobRemoved(result) = reply else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(result.unverified_pushed.len(), 1);
+    assert_eq!(result.unverified_pushed[0].branch.as_deref(), Some(branch));
+    assert_eq!(
+        result.unverified_pushed[0].pull_request.as_deref(),
+        Some(PULL)
+    );
+    assert_eq!(jobs.pushed(), [branch]);
+}
+
 #[test]
 fn a_push_that_fails_is_tried_again_by_the_user() {
     let jobs = Jobs::new(None, json!({}));
@@ -1040,4 +1503,678 @@ fn the_user_can_talk_to_the_agent_after_a_failed_picture() {
     });
     assert_eq!(info.state, SessionState::Ready);
     assert!(folder.join("fixed").exists());
+}
+
+/// Git waits before a command with these words, until the file `go` is there.
+fn git_waits_at(jobs: &Jobs, word: &str) {
+    let real = std::process::Command::new("which").arg("git").output();
+    let real = String::from_utf8(real.unwrap().stdout).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+case "$*" in *"{word}"*)
+    home=$(dirname "$0")/..
+    echo wait >> "$home/git-waits"
+    while test ! -e "$home/go"; do sleep 0.05; done ;;
+esac
+exec "{}" "$@"
+"#,
+        real.trim()
+    );
+    let shim = jobs.machine.programs_first().join("git");
+    std::fs::write(&shim, script).unwrap();
+    std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn removal_request(
+    job: &essorun_core::api::JobSettings,
+    agreed: Vec<String>,
+    anyway: bool,
+) -> Request {
+    Request::RemoveJob {
+        job: job.id.clone(),
+        delete_here: true,
+        delete_pushed: true,
+        anyway,
+        agreed,
+    }
+}
+
+/// The user reads the warning, and the run goes on in the meantime.
+#[test]
+fn a_pull_request_made_after_the_warning_is_not_closed_without_naming_it() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("ask Ready?\nwrite new x");
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let question = jobs.machine.wait_for_question(&id);
+    let warning = remove_job(&jobs, &job, true, true, false).unwrap();
+    let Reply::Problem(Problem::JobRemovalWarning { warnings }) = warning else {
+        panic!("{warning:?}")
+    };
+    let text = warnings.join("\n");
+    for words in [id.short(), "work here", "branch on GitHub", "pull request"] {
+        assert!(text.contains(words), "{text}");
+    }
+    assert_eq!(jobs.machine.answer(&id, question, "yes"), Reply::Done);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(run.pull_request.as_deref(), Some(PULL));
+
+    // The user says yes to "Remove it anyway?".
+    let reply = jobs.machine.ask(removal_request(&job, warnings, false));
+    let Reply::Problem(Problem::JobRemovalWarning { warnings }) = reply else {
+        panic!("{reply:?}");
+    };
+    assert!(
+        warnings.iter().any(|text| text.contains(PULL)),
+        "{warnings:?}"
+    );
+    assert_eq!(jobs.pushed(), [run.branch.unwrap()]);
+    assert!(matches!(
+        jobs.machine.ask(removal_request(&job, warnings, false)),
+        Reply::JobRemoved(_)
+    ));
+    assert!(jobs.pushed().is_empty());
+}
+
+/// Nothing had to be warned about, and then the user talks to the agent.
+#[test]
+fn work_made_while_a_job_is_removed_is_not_deleted_without_a_warning() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let branch = run.branch.unwrap();
+    let remote = jobs.machine.home().join("remote.git");
+    git(&remote, &["update-ref", "refs/heads/main", &branch]);
+    jobs.git(&["merge", "-q", &branch]);
+    jobs.write("pulls.log", "");
+    let folder = jobs.machine.info(&id).workspace;
+
+    git_waits_at(&jobs, "HEAD refs/heads/essorun/");
+    let mut device = send(&jobs, &removal_request(&job, vec![], false));
+    eventually("the branch is being removed", || {
+        jobs.machine.home().join("git-waits").exists().then_some(())
+    });
+    jobs.machine.say(&id, "write more y");
+    eventually("the agent wrote more", || {
+        folder.join("more").exists().then_some(())
+    });
+    jobs.machine.wait_for(&id, SessionState::Ready);
+    jobs.write("go", "");
+    let reply = device.next().unwrap();
+    assert!(matches!(
+        reply,
+        Reply::Problem(Problem::JobRemovalIncomplete { .. })
+    ));
+    assert!(jobs.info(&job).paused);
+    assert!(folder.join("more").exists(), "{reply:?}");
+}
+
+#[test]
+fn only_the_session_whose_work_the_user_agreed_to_lose_is_deleted() {
+    let jobs = Jobs::new(None, json!({}));
+    let mut job = pull_request("write new x");
+    jobs.add(&job);
+    let kept = jobs.run_now(&job);
+    let first = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let branch = first.branch.unwrap();
+    let remote = jobs.machine.home().join("remote.git");
+    git(&remote, &["update-ref", "refs/heads/main", &branch]);
+    jobs.git(&["merge", "-q", &branch]);
+    jobs.write("pulls.log", "");
+    let kept_workspace = jobs.machine.info(&kept).workspace;
+
+    job.message = "write second x".into();
+    assert!(matches!(
+        jobs.machine.ask(Request::ChangeJob(job.clone())),
+        Reply::Job(_)
+    ));
+    let deleted = jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let deleted_workspace = jobs.machine.info(&deleted).workspace;
+    let Some(Reply::Problem(Problem::JobRemovalWarning { warnings })) =
+        remove_job(&jobs, &job, true, true, false)
+    else {
+        panic!("expected a warning");
+    };
+    assert!(warnings.iter().any(|text| text.contains(deleted.short())));
+    assert!(!warnings.iter().any(|text| text.contains(kept.short())));
+
+    git_waits_at(&jobs, "HEAD refs/heads/essorun/");
+    let mut device = send(&jobs, &removal_request(&job, warnings, false));
+    eventually("the branch is being removed", || {
+        jobs.machine.home().join("git-waits").exists().then_some(())
+    });
+    jobs.machine.say(&kept, "write more y");
+    eventually("the agent wrote more", || {
+        kept_workspace.join("more").exists().then_some(())
+    });
+    jobs.machine.wait_for(&kept, SessionState::Ready);
+    jobs.write("go", "");
+    let reply = device.next().unwrap();
+    let Reply::Problem(Problem::JobRemovalIncomplete { remaining, removal }) = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!((removal.deleted_here, removal.kept_here), (1, 1));
+    assert!(remaining.iter().any(|text| text.contains(kept.short())));
+    assert!(!deleted_workspace.exists());
+    assert!(kept_workspace.join("more").exists());
+    assert!(jobs.info(&job).paused);
+    let next = remove_job(&jobs, &job, true, true, false).unwrap();
+    assert!(
+        matches!(next, Reply::Problem(Problem::JobRemovalWarning { warnings })
+        if warnings.iter().any(|text| text.contains(kept.short())))
+    );
+}
+
+#[test]
+fn a_job_can_be_removed_when_the_agent_keeps_its_copy() {
+    let mut machine = Machine::new();
+    machine.set_agent_behind(
+        r#""$@" | while IFS= read -r line; do printf '%s\n' "$line" | sed 's/"delete":{},//'; done"#,
+    );
+    let jobs = Jobs::on(machine, None, json!({}));
+    let job = super::jobs::job("write new x");
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let folder = jobs.machine.info(&id).workspace;
+    let first = remove_job(&jobs, &job, true, false, true).unwrap();
+    let Reply::JobRemoved(result) = first else {
+        panic!("{first:?}");
+    };
+    assert!(!folder.exists());
+    assert_eq!(result.deleted_here, 1);
+    assert_eq!(result.kept_agent_copy, [id]);
+}
+
+#[test]
+fn removal_finishes_a_started_session_deletion_without_delete_here() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = super::jobs::job("write new x");
+    jobs.add(&job);
+    let stuck = jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let stuck_workspace = jobs.machine.info(&stuck).workspace;
+    // Deletion can fix permissions inside the workspace, but cannot enter it
+    // without search permission on its parent.
+    let parent = stuck_workspace.parent().unwrap();
+    let permissions = parent.metadata().unwrap().permissions();
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let first = remove_job(&jobs, &job, true, false, true);
+    std::fs::set_permissions(parent, permissions).unwrap();
+
+    let first = first.unwrap();
+    let Reply::Problem(Problem::JobRemovalIncomplete { removal, remaining }) = first else {
+        panic!("{first:?}");
+    };
+    assert!(remaining.iter().any(|reason| {
+        reason.contains("Could not finish deleting session") && reason.contains(stuck.short())
+    }));
+    assert_eq!((removal.deleted_here, removal.kept_here), (0, 1));
+    assert!(stuck_workspace.join("new").exists());
+    assert!(jobs.info(&job).paused);
+    assert!(jobs.last_run(&job).unwrap().session.is_none());
+
+    let kept = jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let kept_workspace = jobs.machine.info(&kept).workspace;
+    let second = remove_job(&jobs, &job, false, false, false).unwrap();
+    let Reply::JobRemoved(removal) = second else {
+        panic!("{second:?}");
+    };
+    assert_eq!((removal.deleted_here, removal.kept_here), (1, 1));
+    assert!(!stuck_workspace.exists());
+    assert!(matches!(
+        jobs.machine.ask(Request::Read {
+            session: stuck,
+            after: 0,
+            most: 1,
+        }),
+        Reply::Problem(Problem::NotFound { .. })
+    ));
+    assert!(kept_workspace.exists());
+    assert_eq!(jobs.machine.info(&kept).workspace, kept_workspace);
+    assert_eq!(jobs.machine.ask(Request::Jobs), Reply::Jobs(vec![]));
+}
+
+/// Only the warnings are looked for, so the job stays as it was.
+#[test]
+fn a_job_does_not_miss_its_time_while_the_remote_is_asked_for_warnings() {
+    let jobs = Jobs::new(None, json!({ "removal_look": 2500 }));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    git_waits_at(&jobs, "ls-remote --symref");
+    let mut device = send(&jobs, &removal_request(&job, vec![], false));
+    eventually("the remote is asked", || {
+        jobs.machine.home().join("git-waits").exists().then_some(())
+    });
+    jobs.set_clock(15);
+    // The remote never answers, but the look has an end.
+    let reply = device.next().unwrap();
+    assert!(matches!(reply, Reply::Problem(_)), "{reply:?}");
+    jobs.write("go", "");
+    let run = eventually("the planned time is decided", || {
+        jobs.last_run(&job).filter(|run| run.planned.is_some())
+    });
+    assert_ne!(run.state, RunState::Skipped, "{:?}", run.reason);
+}
+
+#[test]
+fn a_remote_that_does_not_answer_costs_its_time_only_once() {
+    let mut jobs = Jobs::new(None, json!({ "removal_look": 2500 }));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    for _ in 0..4 {
+        jobs.run_now(&job);
+        jobs.wait_for(&job, RunState::FinishedNotChecked);
+    }
+    // The short push limit is for removal, after publication has finished.
+    jobs.machine.settings["limits"]["push"] = json!(4000);
+    jobs.machine.restart();
+    git_waits_at(&jobs, "ls-remote --symref");
+    let reply = jobs.machine.ask(removal_request(&job, vec![], false));
+    let Reply::Problem(Problem::JobRemovalWarning { warnings }) = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(jobs.read("git-waits").lines().count(), 1);
+    let unchecked: Vec<_> = warnings
+        .iter()
+        .filter(|text| text.contains("Could not check"))
+        .collect();
+    assert_eq!(unchecked.len(), 1, "{warnings:?}");
+    let pushed = jobs.pushed();
+    let names = unchecked[0]
+        .strip_prefix("Could not check 4 branches on GitHub. ")
+        .and_then(|names| names.split_once(". ").map(|(names, _)| names))
+        .unwrap()
+        .split(", ")
+        .collect::<Vec<_>>();
+    assert_eq!(names.len(), 3, "{unchecked:?}");
+    assert!(
+        names
+            .iter()
+            .all(|name| pushed.iter().any(|branch| branch == name))
+    );
+    assert!(!jobs.info(&job).paused);
+
+    jobs.write("git-waits", "");
+    git_waits_at(&jobs, "ls-remote --symref");
+    let reply = jobs.machine.ask(removal_request(&job, vec![], true));
+    let Reply::Problem(Problem::JobRemovalIncomplete { remaining, removal }) = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(jobs.read("git-waits").lines().count(), 1);
+    assert!(pushed.iter().all(|branch| {
+        remaining
+            .iter()
+            .any(|text| text.contains(&format!("{branch} on GitHub")))
+    }));
+    assert_eq!(jobs.pushed(), pushed);
+    assert_eq!((removal.deleted_here, removal.kept_here), (0, 4));
+    jobs.write("go", "");
+    assert!(matches!(
+        jobs.machine.ask(removal_request(&job, vec![], true)),
+        Reply::JobRemoved(_)
+    ));
+    assert!(jobs.pushed().is_empty());
+}
+
+/// The daemon is killed right after the push, and then nobody can make the pull
+/// request.
+#[test]
+fn a_branch_that_stays_on_github_is_named() {
+    let mut jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    jobs.machine.stop();
+    jobs.machine.start_and_die_at("pushed");
+    jobs.machine.wait_until_answers();
+    jobs.write("gh-says", "HTTP 500");
+    jobs.run_now(&job);
+    jobs.machine.wait_until_dead();
+    jobs.machine.start();
+    jobs.wait_for(&job, RunState::Failed);
+    let pushed = jobs.pushed();
+    assert_eq!(pushed.len(), 1);
+    let reply = remove_job(&jobs, &job, true, true, true).unwrap();
+    let Reply::JobRemoved(result) = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(result.unverified_pushed.len(), 1);
+    assert_eq!(result.unverified_pushed[0].branch.as_ref(), pushed.first());
+    assert_eq!(jobs.pushed(), pushed);
+}
+
+#[test]
+fn removal_skips_gone_branches_in_one_remote_look() {
+    let jobs = Jobs::new(None, json!({ "removal_look": 5000 }));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let mut branches = Vec::new();
+    for _ in 0..13 {
+        jobs.run_now(&job);
+        branches.push(
+            jobs.wait_for(&job, RunState::FinishedNotChecked)
+                .branch
+                .unwrap(),
+        );
+    }
+    let remote = jobs.machine.home().join("remote.git");
+    for branch in &branches[5..] {
+        git(&remote, &["branch", "-D", branch]);
+    }
+    let real = std::process::Command::new("which")
+        .arg("git")
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let shim = jobs.machine.programs_first().join("git");
+    std::fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+home=$(dirname "$0")/..
+case "$*" in *"ls-remote --get-url "*) ;;
+  *"ls-remote "*)
+    printf '%s\n' "$*" >> "$home/looks"
+    case "$*" in *"refs/heads/essorun/*"*) ;;
+        *) for arg; do
+               case "$arg" in refs/heads/essorun/*)
+                   if ! "{}" --git-dir="$home/remote.git" show-ref --verify --quiet "$arg"; then
+                       sleep 30
+                   fi ;;
+               esac
+           done ;;
+    esac ;;
+esac
+exec "{}" "$@"
+"#,
+            real.trim(),
+            real.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    jobs.write("gh-says", "Run gh auth login");
+    let mut request = Request::RemoveJob {
+        job: job.id.clone(),
+        delete_here: false,
+        delete_pushed: true,
+        anyway: false,
+        agreed: vec![],
+    };
+    for (before, deleted) in [(5, 3), (2, 2)] {
+        jobs.write("looks", "");
+        jobs.write("gh.log", "");
+        let reply = jobs.machine.ask(request.clone());
+        let Reply::Problem(Problem::JobRemovalWarning { warnings }) = reply else {
+            panic!("{reply:?}");
+        };
+        let looks = jobs.read("looks");
+        assert_eq!(looks.lines().count(), 1, "{looks}\n{warnings:?}");
+        assert!(
+            looks.contains("HEAD") && looks.contains("refs/heads/essorun/*"),
+            "{looks}"
+        );
+        assert!(
+            warnings[0].starts_with(&format!("Could not check {before} branches")),
+            "{warnings:?}"
+        );
+        assert_eq!(jobs.read("gh.log").lines().count(), before);
+        if let Request::RemoveJob { agreed, .. } = &mut request {
+            *agreed = warnings;
+        }
+        jobs.write("looks", "");
+        let reply = jobs.machine.ask(request.clone());
+        let result = match reply {
+            Reply::JobRemoved(result) if before == deleted => result,
+            Reply::Problem(Problem::JobRemovalIncomplete { removal, .. }) if before > deleted => {
+                *removal
+            }
+            _ => panic!("{reply:?}"),
+        };
+        assert_eq!(result.kept_here, 13);
+        assert_eq!(result.deleted_pushed.len(), deleted);
+        assert_eq!(jobs.pushed().len(), before - deleted);
+        let looks = jobs.read("looks");
+        assert_eq!(looks.lines().count(), deleted + 2, "{looks}");
+        assert_eq!(looks.matches("refs/heads/essorun/*").count(), 2, "{looks}");
+    }
+    assert!(jobs.pushed().is_empty());
+}
+
+#[test]
+fn removal_leaves_the_old_remote_alone() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let old = jobs.run_now(&job);
+    let first = jobs
+        .wait_for(&job, RunState::FinishedNotChecked)
+        .branch
+        .unwrap();
+
+    let home = jobs.machine.home();
+    git(home, &["clone", "-q", "--bare", "my-app", "other.git"]);
+    let url = "https://github.com/ada/other.git";
+    jobs.git(&["remote", "set-url", "origin", url]);
+    let instead = format!("url.{}.insteadOf", home.join("other.git").display());
+    jobs.git(&["config", &instead, url]);
+    let current = jobs.run_now(&job);
+    let second = jobs
+        .wait_for(&job, RunState::FinishedNotChecked)
+        .branch
+        .unwrap();
+
+    jobs.write("go", "");
+    git_waits_at(&jobs, "ls-remote --symref");
+    let reply = remove_job(&jobs, &job, true, true, true).unwrap();
+    let Reply::JobRemoved(result) = reply else {
+        panic!("{reply:?}");
+    };
+    // One listing and one fresh look at the current remote.
+    assert_eq!(jobs.read("git-waits").lines().count(), 2, "{result:?}");
+    assert_eq!(result.deleted_pushed, std::slice::from_ref(&second));
+    assert_eq!(result.unverified_pushed.len(), 1);
+    let unverified = &result.unverified_pushed[0];
+    assert_eq!(unverified.run, old);
+    assert_eq!(unverified.branch.as_deref(), Some(first.as_str()));
+    assert_eq!(unverified.pull_request.as_deref(), Some(PULL));
+    assert_eq!((result.deleted_here, result.kept_here), (2, 0));
+    assert!(matches!(jobs.machine.ask(Request::Jobs), Reply::Jobs(all) if all.is_empty()));
+    for session in [old, current] {
+        assert!(matches!(
+            jobs.machine.ask(Request::Read {
+                session,
+                after: 0,
+                most: 1,
+            }),
+            Reply::Problem(Problem::NotFound { .. })
+        ));
+    }
+    assert_eq!(jobs.pushed(), std::slice::from_ref(&first));
+    assert!(git(&home.join("other.git"), &["branch", "--list", &second]).is_empty());
+    assert_eq!(
+        git(&home.join("other.git"), &["branch", "--list", &first]),
+        first
+    );
+}
+
+#[test]
+fn removal_names_the_run_and_pull_request_of_a_deleted_session() {
+    for (here, github) in [(false, false), (true, false), (true, true), (false, true)] {
+        let jobs = Jobs::new(None, json!({}));
+        let job = pull_request("write new x");
+        jobs.add(&job);
+        let id = jobs.run_now(&job);
+        let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+        let branch = run.branch.unwrap();
+        jobs.delete(&id);
+        // A run that never pushed should not be named.
+        let mut local = job.clone();
+        local.result = essorun_core::api::JobResult::Commit;
+        assert!(matches!(
+            jobs.machine.ask(Request::ChangeJob(local)),
+            Reply::Job(_)
+        ));
+        jobs.run_now(&job);
+        let local = jobs
+            .wait_for(&job, RunState::FinishedNotChecked)
+            .branch
+            .unwrap();
+        let reply = remove_job(&jobs, &job, here, github, true).unwrap();
+        let Reply::JobRemoved(result) = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(result.unverified_pushed.len(), 1, "{local}");
+        let unverified = &result.unverified_pushed[0];
+        assert_eq!(unverified.run, id);
+        assert_eq!(unverified.branch, None);
+        assert_eq!(unverified.pull_request.as_deref(), Some(PULL));
+        assert_eq!(result.kept_here, usize::from(!here));
+        assert_eq!(jobs.pushed(), [branch]);
+    }
+}
+
+#[test]
+fn removal_names_a_push_that_stopped_before_it_was_saved() {
+    for cancel_first in [true, false] {
+        let jobs = Jobs::new(None, json!({}));
+        let job = pull_request("write new x");
+        jobs.add(&job);
+        let real = std::process::Command::new("which")
+            .arg("git")
+            .output()
+            .unwrap();
+        let real = String::from_utf8(real.stdout).unwrap();
+        let shim = jobs.machine.programs_first().join("git");
+        std::fs::write(
+            &shim,
+            format!(
+                r#"#!/bin/sh
+case "$*" in *"push --porcelain"*)
+    "{}" "$@" || exit
+    while :; do sleep 0.05; done ;;
+esac
+exec "{}" "$@"
+"#,
+                real.trim(),
+                real.trim()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let id = jobs.run_now(&job);
+        let branch = jobs.wait_for(&job, RunState::Pushing).branch.unwrap();
+        eventually("the branch has arrived", || {
+            (jobs.pushed() == [branch.clone()]).then_some(())
+        });
+        if cancel_first {
+            jobs.cancel(&id);
+            jobs.wait_for(&job, RunState::Failed);
+        }
+        let reply = remove_job(&jobs, &job, false, true, true).unwrap();
+        let Reply::JobRemoved(result) = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(result.unverified_pushed.len(), 1);
+        assert_eq!(result.unverified_pushed[0].branch.as_ref(), Some(&branch));
+        assert_eq!(jobs.pushed(), [branch]);
+    }
+}
+
+#[test]
+fn removal_names_a_stopped_push_only_once_when_the_branch_is_deleted() {
+    let jobs = Jobs::new(None, json!({}));
+    silent_gh(&jobs);
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    jobs.run_now(&job);
+    gh_pid(&jobs);
+    let pushed = jobs.pushed();
+    let reply = remove_job(&jobs, &job, false, true, true).unwrap();
+    let Reply::JobRemoved(result) = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(result.deleted_pushed, pushed);
+    assert!(result.unverified_pushed.is_empty());
+    let result = serde_json::to_value(result).unwrap();
+    assert!(result.get("push-may-have-finished").is_none(), "{result}");
+}
+
+#[test]
+fn removal_warning_explains_why_github_could_not_be_checked() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    for (error, reason) in [
+        (
+            "Run gh auth login for https://me:secret@example.com/x",
+            "not signed in",
+        ),
+        ("HTTP 500 for https://me:secret@example.com/x", "HTTP 500"),
+    ] {
+        jobs.write("gh-says", error);
+        let reply = remove_job(&jobs, &job, false, true, false).unwrap();
+        let Reply::Problem(Problem::JobRemovalWarning { warnings }) = reply else {
+            panic!("{reply:?}");
+        };
+        let warning = warnings.join("\n");
+        assert!(warning.contains(reason), "{warning}");
+        assert!(
+            !warning.contains("example.com") && !warning.contains("secret"),
+            "{warning}"
+        );
+    }
+}
+
+#[test]
+fn cancel_does_not_wait_for_a_fetch_but_removal_does() {
+    use std::{sync::mpsc, time::Duration};
+
+    for removing in [false, true] {
+        let jobs = Jobs::new(None, json!({}));
+        let job = pull_request("write new x");
+        jobs.add(&job);
+        git_waits_at(&jobs, "fetch --quiet");
+        let id = jobs.run_now(&job);
+        eventually("fetch is running", || {
+            (!jobs.read("git-waits").is_empty()).then_some(())
+        });
+        let request = if removing {
+            Request::RemoveJob {
+                job: job.id.clone(),
+                delete_here: false,
+                delete_pushed: false,
+                anyway: false,
+                agreed: vec![],
+            }
+        } else {
+            Request::Cancel { session: id }
+        };
+        std::thread::scope(|scope| {
+            let (done, answer) = mpsc::channel();
+            let jobs = &jobs;
+            scope.spawn(move || {
+                let _ = done.send(jobs.machine.ask(request));
+            });
+            let early = answer.recv_timeout(Duration::from_secs(2));
+            jobs.write("go", "");
+            if removing {
+                assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+                assert!(matches!(
+                    answer.recv_timeout(Duration::from_secs(8)),
+                    Ok(Reply::JobRemoved(_))
+                ));
+            } else {
+                assert_eq!(early, Ok(Reply::Done));
+            }
+        });
+    }
 }

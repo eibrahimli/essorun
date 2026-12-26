@@ -48,7 +48,7 @@ fn a_full_disk() {
         return;
     }
     assert!(output.status.success(), "{text}");
-    assert!(text.contains("5 passed"), "{text}");
+    assert!(text.contains("6 passed"), "{text}");
 }
 
 /// False when this is the normal disk. Then nothing is filled.
@@ -232,13 +232,16 @@ fn a_delete_that_fails_does_not_block_the_job() {
     }
     let limits = json!({ "disk": 0 });
     let machine = Machine::with_real_workspaces(false);
-    let jobs = Jobs::on(machine, Some("sleep 60"), limits);
+    let jobs = Jobs::on(machine, Some("touch began; sleep 60"), limits);
     let mut job = job("write new x");
     job.check = true;
     jobs.add(&job);
     jobs.set_clock(15);
     let run = jobs.wait_for(&job, RunState::Checking);
     let session = run.session.unwrap();
+    // Before the check begins, Essorun still has to save what the agent changed.
+    let began = jobs.machine.info(&session).workspace.join("began");
+    eventually("the check runs", || began.exists().then_some(()));
     let filled = fill(&jobs.machine);
     let refused = jobs.machine.ask(Request::Delete {
         session: session.clone(),
@@ -262,4 +265,68 @@ fn a_delete_that_fails_does_not_block_the_job() {
         let first = runs.find(|run| run.id == session)?;
         (first.state == RunState::Checking).then_some(())
     });
+}
+
+#[test]
+#[ignore = "the first test starts this with a small disk"]
+fn removal_answers_when_a_concurrent_delete_cannot_be_saved() {
+    if !is_small() {
+        return;
+    }
+    let mut machine = Machine::with_real_workspaces(false);
+    let saw_cancel = machine.home().join("saw-cancel");
+    // Let the agent keep working after the removal has sent its cancel. This
+    // leaves time for a delete to reach the same turn.
+    machine.set_agent_behind(&format!(
+        r#"while IFS= read -r line; do
+               case "$line" in *'"session/cancel"'*) touch "{}" ;;
+                   *) printf '%s\n' "$line" ;;
+               esac
+           done | "$@""#,
+        saw_cancel.display()
+    ));
+    let jobs = Jobs::on(machine, None, json!({ "disk": 0, "cancel": 30000 }));
+    let job = job("say begin\nwait 60000");
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    jobs.machine.wait_for_word(&session, "text: begin");
+    std::thread::scope(|scope| {
+        let removal = scope.spawn(|| {
+            ask_for(
+                &jobs.machine,
+                &Request::RemoveJob {
+                    job: job.id.clone(),
+                    delete_here: false,
+                    delete_pushed: false,
+                    anyway: false,
+                    agreed: vec![],
+                },
+                Duration::from_secs(8),
+            )
+        });
+        eventually("the agent saw the removal's cancel", || {
+            saw_cancel.exists().then_some(())
+        });
+        let filled = fill(&jobs.machine);
+        let refused = jobs.machine.ask(Request::Delete {
+            session: session.clone(),
+            anyway: true,
+        });
+        let answer = removal.join().unwrap();
+        std::fs::remove_file(filled).unwrap();
+        assert!(
+            matches!(refused, Reply::Problem(problem) if problem.to_string().contains("disk is full"))
+        );
+        assert!(
+            matches!(
+                answer,
+                Some(Reply::Problem(
+                    essorun_core::api::Problem::JobRemovalIncomplete { .. }
+                ))
+            ),
+            "{answer:?}"
+        );
+    });
+    jobs.wait_for(&job, RunState::Interrupted);
+    assert!(jobs.pause(&job, true).paused);
 }

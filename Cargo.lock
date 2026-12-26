@@ -2040,6 +2040,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "essorun-blocks"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+ "gpui_platform_apple",
+ "image",
+ "rust-embed",
+]
+
+[[package]]
 name = "essorun-cli"
 version = "0.1.0"
 dependencies = [

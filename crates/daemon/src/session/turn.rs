@@ -33,7 +33,7 @@ impl From<Break> for Over {
         match end {
             Break::Stopping => Over::Stopping,
             Break::Delete(reply) => Over::Deleted(reply),
-            Break::Failed(_) | Break::Cancelled(_) | Break::Broken => Over::Broken,
+            Break::Failed(_) | Break::Cancelled { .. } | Break::Broken => Over::Broken,
         }
     }
 }
@@ -409,12 +409,16 @@ impl Session {
                 choice,
                 reply,
             } => self.decide(turn, question, choice, reply).await,
-            Command::Cancel { reply, .. } => {
+            Command::Cancel { wait, reply, .. } => {
                 if self.run.is_some() {
                     self.save_stop().await;
                 }
                 self.cancel(turn);
-                tell(reply, Reply::Done);
+                if wait {
+                    self.stop_answers.push(reply);
+                } else {
+                    tell(reply, Reply::Done);
+                }
                 Ok(())
             }
             other => match self.answer_while_busy(other).await {

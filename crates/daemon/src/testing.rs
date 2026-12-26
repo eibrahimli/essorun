@@ -104,6 +104,7 @@ impl TestSettings {
                 "work" => limits.work = time,
                 "check" => limits.check = time,
                 "push" => limits.push = time,
+                "removal_look" => limits.removal_look = time,
                 "clock" => limits.clock = time,
                 "disk" => limits.disk = value,
                 "disk_percent" => limits.disk_percent = value,

@@ -412,7 +412,7 @@ fn a_change_does_not_touch_a_run_that_works() {
     assert_eq!(change(&mut place, &changed).unwrap(), Changed::Missing);
 }
 
-/// The sessions of a removed job stay, and its run goes on.
+/// The store removes the job row after the daemon has stopped its run.
 #[test]
 fn a_removed_job_does_not_come_back() {
     let (mut place, job) = Place::with_job("nightly");
@@ -435,6 +435,20 @@ fn a_removed_job_does_not_come_back() {
     let same_name = self::job("nightly");
     let added = place.store.add_job(&same_name, at(0)).unwrap();
     assert!(matches!(added, Added::New(_)));
+}
+
+#[test]
+fn the_pause_saved_for_removal_stops_a_planned_run_after_a_crash() {
+    let (mut place, job) = Place::with_job("nightly");
+    let run = place.started(&job, at(15));
+    assert_eq!(place.state(&run).0, RunState::Planned);
+    let paused = place.store.pause_for_removal(&job.id).unwrap().unwrap();
+    assert!(paused.paused && paused.next.is_none());
+    assert!(place.open_again(at(16)).resume.is_empty());
+    assert_eq!(place.state(&run).0, RunState::Interrupted);
+    let next = Change::to(SessionState::Working);
+    place.store.go_on(&run, &next, "go on", at(17)).unwrap();
+    assert_eq!(place.send(&run).text, job.message);
 }
 
 /// While the agent works, the run says the same as its session.
@@ -542,17 +556,77 @@ fn the_steps_after_the_work_are_kept() {
     let mut pushing = RunChange::to(RunState::Pushing);
     pushing.commit = Some("abc".into());
     place.set(&run, &step(SessionState::Working, pushing));
-    place.store.set_pushed(&run).unwrap();
+    place.store.set_pushed(&run, false).unwrap();
+    let found = place.store.run(&run).unwrap().unwrap();
+    assert!(found.pushed && !found.info.pushed);
+    place.store.set_pushed(&run, true).unwrap();
+    place.store.set_pushed(&run, false).unwrap();
     let mut end = RunChange::because(RunState::Failed, "too long");
     end.pull_request = Some("https://example.org/1".into());
     place.set(&run, &step(SessionState::Ready, end));
     let found = place.store.run(&run).unwrap().unwrap();
     assert_eq!(found.outcome, committing.outcome);
-    assert!(found.pushed);
+    assert!(found.info.pushed);
     let info = found.info;
     assert_eq!(info.commit.as_deref(), Some("abc"));
     assert_eq!(info.pull_request.as_deref(), Some("https://example.org/1"));
     assert_eq!(info.reason.as_deref(), Some("too long"));
+}
+
+#[test]
+fn a_gone_branch_leaves_its_pull_request_in_the_run_history() {
+    let (mut place, job) = Place::with_job("nightly");
+    let run = place.started(&job, at(15));
+    place.store.set_pushed(&run, true).unwrap();
+    let mut end = RunChange::to(RunState::Finished);
+    end.pull_request = Some("https://example.org/1".into());
+    place.set(&run, &step(SessionState::Ready, end));
+    place.store.set_branch_gone(&run).unwrap();
+
+    let found = place.store.run(&run).unwrap().unwrap();
+    assert!(found.branch_gone);
+    assert!(!found.pushed && !found.info.pushed, "{found:?}");
+    assert_eq!(
+        found.info.pull_request.as_deref(),
+        Some("https://example.org/1")
+    );
+    place.store.start_deleting(&run, true, at(21)).unwrap();
+    place.store.forget(&run).unwrap();
+    assert!(place.store.runs_to_remove(&job.id).unwrap().is_empty());
+    let history = place.store.runs(&job.id, None, 1).unwrap().unwrap();
+    assert_eq!(history[0].pull_request, found.info.pull_request);
+}
+
+#[test]
+fn a_new_push_can_leave_a_branch_again_before_it_is_saved() {
+    for stopped in [RunState::Failed, RunState::Interrupted] {
+        let (mut place, job) = Place::with_job("nightly");
+        let run = place.started(&job, at(15));
+        place.store.set_pushed(&run, true).unwrap();
+        let mut stop = RunChange::because(stopped, "it stopped");
+        stop.again = Some(RunState::Pushing);
+        place.set(&run, &step(SessionState::Ready, stop.clone()));
+        place.store.set_branch_gone(&run).unwrap();
+
+        if stopped == RunState::Failed {
+            assert!(matches!(
+                place.store.retry_run(&run, "again", at(21)).unwrap(),
+                Retried::Yes(_)
+            ));
+        } else {
+            assert_eq!(place.go_on(&run), Said::New);
+        }
+        let found = place.store.run(&run).unwrap().unwrap();
+        assert_eq!(found.info.state, RunState::Pushing);
+        assert!(!found.branch_gone, "{stopped:?}");
+        assert!(!found.pushed && !found.info.pushed, "{found:?}");
+        place.set(&run, &step(SessionState::Ready, stop));
+        place.store.start_deleting(&run, true, at(22)).unwrap();
+        place.store.forget(&run).unwrap();
+        let runs = place.store.runs_to_remove(&job.id).unwrap();
+        assert_eq!(runs[0].info.id, run);
+        assert_eq!(runs[0].again, Some(RunState::Pushing));
+    }
 }
 
 #[test]
@@ -1115,4 +1189,24 @@ fn a_waiting_talk_never_gets_into_a_run() {
     assert_eq!(place.go_on(&run), Said::New);
     assert_eq!(place.send(&run).text, "a talk");
     assert_eq!(place.state(&run).0, RunState::Finished);
+}
+
+/// The branch may be on the remote, and only the run can still say so.
+#[test]
+fn a_stopped_push_is_remembered_when_the_session_is_deleted() {
+    for state in [RunState::Pushing, RunState::Interrupted, RunState::Failed] {
+        let (mut place, job) = Place::with_job("nightly");
+        let run = place.started(&job, at(15));
+        let mut change = RunChange::to(state);
+        if state != RunState::Pushing {
+            change = RunChange::because(state, "it stopped");
+            change.again = Some(RunState::Pushing);
+        }
+        place.set(&run, &step(SessionState::Ready, change));
+        place.store.start_deleting(&run, true, at(20)).unwrap();
+        place.store.forget(&run).unwrap();
+        let runs = place.store.runs_to_remove(&job.id).unwrap();
+        assert_eq!(runs.len(), 1, "{state:?}");
+        assert_eq!(runs[0].again, Some(RunState::Pushing), "{state:?}");
+    }
 }

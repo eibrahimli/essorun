@@ -1,7 +1,10 @@
 //! The commands for jobs, which start agents by themselves.
 
 use essorun_core::{
-    api::{JobInfo, JobResult, JobSettings, Moment, Problem, Reply, Request, RunInfo, RunState},
+    api::{
+        JobInfo, JobRemoval, JobResult, JobSettings, Moment, Problem, Reply, Request, RunInfo,
+        RunState,
+    },
     id::Id,
     schedule::{Clock, Day, Repeat, Schedule, shown},
 };
@@ -9,7 +12,7 @@ use essorun_core::{
 use crate::{
     arguments::{JobCommand, When},
     clean,
-    commands::{Tool, strange},
+    commands::{Tool, can_confirm, confirm, strange},
     line::{Result, Trouble},
     screen,
 };
@@ -158,26 +161,86 @@ impl Tool {
             }
             JobCommand::Pause { job } => self.pause(&job, true).await,
             JobCommand::Resume { job } => self.pause(&job, false).await,
-            JobCommand::Remove { job } => {
-                let info = self.find_job(&job).await?;
-                let run = info.active_run.as_ref().map(|run| {
-                    let id = run.id.short();
-                    format!(
-                        " The run {id} still works and goes on to its end. Stop it with: essorun \
-                         cancel {id}"
-                    )
-                });
-                let done = format!(
-                    "The job \"{}\" is removed and never runs again. The sessions and branches of \
-                     its runs stay.{}",
-                    info.job.name,
-                    run.unwrap_or_default()
-                );
-                let job = info.job.id;
-                self.simply(Request::RemoveJob { job }, &done).await
+            JobCommand::Remove {
+                job,
+                delete_here,
+                delete_on_github,
+                anyway,
+            } => {
+                self.remove_job(&job, delete_here, delete_on_github, anyway)
+                    .await
             }
             JobCommand::Retry { job, run } => self.retry(&job, run.as_deref()).await,
         }
+    }
+
+    async fn remove_job(
+        &self,
+        name: &str,
+        mut delete_here: bool,
+        mut delete_pushed: bool,
+        anyway: bool,
+    ) -> Result<()> {
+        let info = self.find_job(name).await?;
+        let job = info.job.id;
+        let interactive = !self.json && can_confirm();
+        if interactive && !anyway && (!delete_here || !delete_pushed) {
+            let runs = self.all_runs(&job).await?;
+            if !delete_here && runs.iter().any(|run| run.session.is_some()) {
+                delete_here = confirm(
+                    "Delete the job's sessions, workspaces and branches on this machine? [y/N] ",
+                );
+            }
+            if !delete_pushed && runs.iter().any(|run| run.pushed && run.session.is_some()) {
+                delete_pushed =
+                    confirm("Delete the branches Essorun pushed to GitHub for this job? [y/N] ");
+            }
+        }
+        let mut agreed = Vec::new();
+        let reply = loop {
+            let remove = Request::RemoveJob {
+                job: job.clone(),
+                delete_here,
+                delete_pushed,
+                anyway,
+                agreed,
+            };
+            match self.line.ask(&remove).await {
+                Err(Trouble::Problem(Problem::JobRemovalWarning { warnings })) => {
+                    if !interactive || anyway {
+                        return Err(Trouble::text(format!(
+                            "{}\nThe job stays. To remove it anyway, repeat the command with --anyway.",
+                            warnings.join("\n")
+                        )));
+                    }
+                    screen::line(&warnings.join("\n"));
+                    if !confirm("Remove it anyway? [y/N] ") {
+                        return Err(Trouble::text("The job stays. Nothing was deleted."));
+                    }
+                    agreed = warnings;
+                }
+                reply => break reply,
+            }
+        };
+        if let Err(Trouble::Problem(Problem::JobRemovalIncomplete { removal, .. })) = &reply
+            && !self.json
+        {
+            show_removal(removal, delete_here, delete_pushed);
+        }
+        let reply = reply?;
+        let Reply::JobRemoved(removal) = &reply else {
+            return Err(strange());
+        };
+        if self.json {
+            screen::json(&reply);
+        } else {
+            screen::line(&format!(
+                "The job \"{}\" is removed and never runs again.",
+                info.job.name
+            ));
+            show_removal(removal, delete_here, delete_pushed);
+        }
+        Ok(())
     }
 
     async fn pause(&self, job: &str, paused: bool) -> Result<()> {
@@ -248,6 +311,58 @@ impl Tool {
         let short = run.short().to_owned();
         let done = format!("The run {short} tries it again. See it with: essorun open {short}");
         self.simply(Request::RetryRun { run }, &done).await
+    }
+}
+
+fn show_removal(removal: &JobRemoval, delete_here: bool, delete_pushed: bool) {
+    if let Some(run) = &removal.stopped {
+        screen::line(&format!("The run {} was stopped.", run.short()));
+    }
+    for branch in &removal.unverified_pushed {
+        let name = match &branch.branch {
+            Some(name) => format!("The branch {name}"),
+            None => format!("The branch of run {}", branch.run.short()),
+        };
+        screen::line(&format!(
+            "{name} may still be on GitHub. Essorun could not verify it and left it alone."
+        ));
+        if let Some(url) = &branch.pull_request {
+            screen::line(&format!("Pull request {url}"));
+        }
+    }
+    if !delete_here && !delete_pushed && removal.deleted_here == 0 {
+        screen::line("The sessions and branches of its runs stay.");
+        return;
+    }
+    match removal.deleted_here {
+        0 => {}
+        1 => screen::line("One session was deleted here, along with its workspace and branch."),
+        count => screen::line(&format!(
+            "{count} sessions were deleted here, along with their workspaces and branches."
+        )),
+    }
+    match removal.kept_here {
+        0 => {}
+        1 => screen::line("One session was kept on this machine."),
+        count => screen::line(&format!("{count} sessions were kept on this machine.")),
+    }
+    for session in &removal.kept_agent_copy {
+        screen::line(&format!(
+            "The agent's copy of session {} stays here.",
+            session.short()
+        ));
+    }
+    for branch in &removal.deleted_pushed {
+        screen::line(&format!("Deleted the branch {branch} on GitHub."));
+    }
+    if delete_pushed {
+        for branch in &removal.kept_pushed {
+            screen::line(&format!(
+                "The branch {branch} changed on GitHub and stays there."
+            ));
+        }
+    } else if !removal.kept_pushed.is_empty() {
+        screen::line("The branches on GitHub stay.");
     }
 }
 

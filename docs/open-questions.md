@@ -38,7 +38,6 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - Can every agent open a copy of a conversation? Codex, Claude Code and OpenCode have a command for it. The help of Gemini CLI and Antigravity CLI names none. The suggestion is to show **Open a copy** only where it works. It was not tried with any agent yet.
 - How does each agent get the model, the reasoning and the permission mode when its [terminal](decisions/0056-chat-or-terminal.md) starts? According to their help, Claude Code and Antigravity CLI accept all three. Codex has no option for the reasoning, only a setting. For Gemini CLI, no option for the reasoning was found. For OpenCode, only the model was found. None of this was tried yet.
 - Can Essorun see that an agent in its own terminal waits for the user? Some agents can send a signal for this. It was not tried yet.
-- When a job is deleted, what happens to a run that is still working? Today it goes on to its end.
 
 The [drawings of the apps](ui.md) also contain these suggestions. Which of them do we want?
 
@@ -55,6 +54,16 @@ The [drawings of the apps](ui.md) also contain these suggestions. Which of them 
 - Choosing YOLO for a session shows a warning first. The texts of both warnings, for a session and for a job, are suggestions too.
 - A part of the [split Mac window](decisions/0055-split-the-window-freely.md) is never smaller than about 280 × 160.
 - The Mac app opens with the same parts and tabs as last time.
+
+The [building blocks](plans/mac-app.md#progress) of the Mac app needed some things that nobody has drawn or decided. The builder made them like this. Which of them do we want?
+
+- A new question cannot be answered in its first half second. The same is true for a question that has just moved, and for the click that brings the window to the front. So a click or key that was meant for something else allows nothing.
+- When a command does not fit into its card, **Allow** works only after the user has scrolled to its end.
+- Letters that nobody can see, or that change the order of a line, are shown as a code, for example `⟨U+202E⟩`. This is so in commands, in code and in the output of a check.
+- After **Send**, the text stays in the box and cannot be changed until it is really sent. When sending fails, the user can change it again.
+- A window on top of a page does not react to Return, Space or Esc in its first 0.3 seconds.
+- While an agent works, the three grey tones of the bands change places four times in a second. They stand still when the Mac is set to reduce motion.
+- With the keyboard, the chosen control gets a line of one point in the colour of the text. Under the mouse, a row or a button gets one of the two grey tones that exist already. Something that cannot be used is grey.
 
 These questions came up in the [plan for the Mac app](plans/mac-app.md), which says before which step each one needs an answer:
 

@@ -94,6 +94,60 @@ impl PullRequest {
         Ok(answer.lines().next().and_then(web_address))
     }
 
+    /// Open pull requests from this branch, and whether its commit was merged.
+    pub async fn before_removal(&self, commit: &str) -> Result<(Vec<String>, bool)> {
+        let args = [
+            "pr".into(),
+            "list".into(),
+            format!("--repo={}/{}", self.host, self.path),
+            format!("--head={}", self.branch),
+            "--state=all".into(),
+            "--limit=1000".into(),
+            "--json=url,state,headRefOid,isCrossRepository".into(),
+            "--jq=map(select(.isCrossRepository | not))".into(),
+        ];
+        let answer = self.gh_for_removal(&args).await?;
+        let pulls: Vec<serde_json::Value> = serde_json::from_str(&answer)
+            .map_err(|_| Error::NotPublished("GitHub did not list the pull requests.".into()))?;
+        let mut open = Vec::new();
+        let mut merged = false;
+        for pull in pulls {
+            match pull["state"].as_str() {
+                Some("OPEN") => {
+                    let url = pull["url"].as_str().and_then(web_address).ok_or_else(|| {
+                        Error::NotPublished("GitHub did not say where a pull request is.".into())
+                    })?;
+                    open.push(url);
+                }
+                Some("MERGED") => merged |= pull["headRefOid"].as_str() == Some(commit),
+                Some("CLOSED") => {}
+                _ => {
+                    return Err(Error::NotPublished(
+                        "GitHub did not say if a pull request is open.".into(),
+                    ));
+                }
+            }
+        }
+        Ok((open, merged))
+    }
+
+    /// The main commit might be too new to be in the local repository.
+    pub async fn is_on_main(&self, main: &str, commit: &str) -> Result<bool> {
+        let args = [
+            "api".into(),
+            format!("repos/{}/compare/{main}...{commit}", self.path),
+            format!("--hostname={}", self.host),
+            "--jq=.status".into(),
+        ];
+        match self.gh_for_removal(&args).await?.trim() {
+            "identical" | "behind" => Ok(true),
+            "ahead" | "diverged" => Ok(false),
+            _ => Err(Error::NotPublished(
+                "GitHub did not compare the commits.".into(),
+            )),
+        }
+    }
+
     /// Makes it and returns its web address. Look with [`Self::find`] first.
     pub async fn create(&self, title: &str, text: &str) -> Result<String> {
         let args = [
@@ -124,15 +178,17 @@ impl PullRequest {
     }
 
     async fn gh(&self, args: &[String], input: Input) -> Result<String> {
-        let answer = run_alone(LONGEST, self.command(args)?, input).await?;
-        let late = || Error::NotPublished("GitHub did not answer in time.".into());
-        let answer = answer.ok_or_else(late)?;
-        if answer.status.success() {
-            return Ok(String::from_utf8_lossy(&answer.output).into_owned());
-        }
-        let errors = String::from_utf8_lossy(&answer.errors).into_owned();
-        let reason = reason(&self.host, answer.status, &errors);
-        Err(Error::NotPublished(reason))
+        run_gh(self.command(args)?, input, |status, errors| {
+            reason(&self.host, status, errors)
+        })
+        .await
+    }
+
+    async fn gh_for_removal(&self, args: &[String]) -> Result<String> {
+        let command = self.command(args).map_err(|_| {
+            Error::NotPublished("GitHub's program gh is not installed on this machine.".into())
+        })?;
+        run_gh(command, Input::Nothing, removal_reason).await
     }
 
     fn command(&self, args: &[String]) -> Result<Command> {
@@ -163,6 +219,21 @@ impl PullRequest {
         command.args(args).current_dir("/");
         Ok(command)
     }
+}
+
+async fn run_gh(
+    command: Command,
+    input: Input,
+    reason: impl FnOnce(ExitStatus, &str) -> String,
+) -> Result<String> {
+    let answer = run_alone(LONGEST, command, input).await?;
+    let late = || Error::NotPublished("GitHub did not answer in time.".into());
+    let answer = answer.ok_or_else(late)?;
+    if answer.status.success() {
+        return Ok(String::from_utf8_lossy(&answer.output).into_owned());
+    }
+    let errors = String::from_utf8_lossy(&answer.errors);
+    Err(Error::NotPublished(reason(answer.status, &errors)))
 }
 
 /// Where a remote is, as far as `gh` needs it.
@@ -239,6 +310,23 @@ fn reason(host: &str, status: ExitStatus, errors: &str) -> String {
         all => all.chars().take(300).collect(),
     };
     format!("The pull request could not be made. GitHub's program gh says: {short}")
+}
+
+/// The program can repeat an address or password. Show only known reasons.
+fn removal_reason(status: ExitStatus, errors: &str) -> String {
+    if status.code() == Some(4) || errors.contains("gh auth login") {
+        return "GitHub's program gh is not signed in on this machine. Run gh auth login.".into();
+    }
+    let http = errors.split_once("HTTP ").and_then(|(_, rest)| {
+        rest.split(|letter: char| !letter.is_ascii_digit())
+            .next()?
+            .parse::<u16>()
+            .ok()
+    });
+    match http.filter(|code| (100..=599).contains(code)) {
+        Some(code) => format!("GitHub replied with HTTP {code}."),
+        None => "GitHub's program gh could not check the branch.".into(),
+    }
 }
 
 /// Letters that change how the others look, or that nobody can see.

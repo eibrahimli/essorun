@@ -5,10 +5,10 @@ name: Check
 
 on:
   pull_request:
-    paths-ignore: ["docs/**", "**/*.md", "crates/desktop-proof/**", ".github/workflows/mac-app.yml"]
+    paths-ignore: ["docs/**", "**/*.md", "crates/desktop-proof/**", "crates/blocks/**", ".github/workflows/mac-app.yml"]
   push:
     branches: [main]
-    paths-ignore: ["docs/**", "**/*.md", "crates/desktop-proof/**", ".github/workflows/mac-app.yml"]
+    paths-ignore: ["docs/**", "**/*.md", "crates/desktop-proof/**", "crates/blocks/**", ".github/workflows/mac-app.yml"]
 
 permissions:
   contents: read
@@ -34,10 +34,10 @@ jobs:
         # always in one of the parts, because the last one takes what is left.
         include:
           - system: ubuntu-24.04
-            packages: --workspace --exclude essorun-desktop-proof
+            packages: --workspace --exclude essorun-desktop-proof --exclude essorun-blocks
           - system: macos-latest
             part: ", all but the daemon"
-            packages: --workspace --exclude essorun-desktop-proof --exclude essorun-daemon
+            packages: --workspace --exclude essorun-desktop-proof --exclude essorun-blocks --exclude essorun-daemon
           - system: macos-latest
             part: ", daemon 1"
             packages: --package essorun-daemon
@@ -82,7 +82,7 @@ jobs:
         run: cargo fmt --all --check
       - name: Lint
         if: ${{ !matrix.tests }}
-        run: cargo clippy --workspace --exclude essorun-desktop-proof --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --exclude essorun-desktop-proof --exclude essorun-blocks --all-targets --locked -- -D warnings
       - name: Test
         # Also when the lint finds something, so that one run shows everything.
         if: ${{ !cancelled() }}

@@ -114,9 +114,8 @@ fn a_job_from_the_first_day_to_the_last() {
     assert!(machine.essorun(&["list"]).good().contains(run));
 }
 
-/// When a job is removed, its run goes on, and the user hears how to stop it.
 #[test]
-fn removing_a_job_does_not_stop_its_run() {
+fn removing_a_job_stops_its_run() {
     let machine = Machine::running();
     let new = [&NIGHTLY[..], &["--time", "07:15", "wait 60000"]].concat();
     at_home(&machine, &new).good();
@@ -129,9 +128,16 @@ fn removing_a_job_does_not_stop_its_run() {
     let busy = machine.essorun(&["job", "run", "nightly"]).bad();
     assert!(busy.contains("still busy"), "{busy}");
     let removed = machine.essorun(&["job", "remove", "nightly"]).good();
-    let cancel = removed.split("essorun cancel ").nth(1).unwrap().trim();
-    machine.essorun(&["cancel", cancel]).good();
-    let open = machine.settled(cancel);
+    assert!(removed.contains("was stopped"), "{removed}");
+    assert!(!removed.contains("[y/N]"), "{removed}");
+    let run = removed
+        .split("The run ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let open = machine.settled(run);
     assert!(open.contains("You stopped the agent"), "{open}");
 }
 
@@ -270,9 +276,9 @@ fn commits_work(machine: &Machine, work: bool) {
 fn the_last_step_can_be_tried_again_after_the_job_is_removed() {
     let machine = Machine::running();
     let run = run_without_a_commit(&machine, "nightly", 0);
-    let removed = machine.essorun(&["job", "remove", "nightly"]).good();
-    assert!(removed.contains("goes on to its end"), "{removed}");
     let open = machine.settled(&run);
+    let removed = machine.essorun(&["job", "remove", "nightly"]).good();
+    assert!(removed.contains("sessions and branches"), "{removed}");
     let retry = format!("essorun job retry {run}");
     assert!(open.contains(&retry), "{open}");
 
@@ -328,4 +334,186 @@ fn letters_that_fit_several_runs_do_nothing() {
     assert!(several.contains("Write more letters"), "{several}");
     assert_eq!(states(), before);
     assert!(!before.contains("finished"), "{before}");
+}
+
+#[test]
+fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
+    use std::{fs::File, io::Read, os::unix::net::UnixListener, process::Stdio};
+
+    for (json_mode, answers, delete, prompts, anyway, unverified, finishing) in [
+        (false, "\n\n", false, 0, false, false, false),
+        (false, "y\ny\n\n", true, 1, false, false, false),
+        (false, "y\ny\ny\n", true, 1, false, false, false),
+        (false, "y\ny\ny\ny\n", true, 2, false, false, false),
+        (false, "", false, 0, true, false, false),
+        (false, "", true, 0, true, false, false),
+        (true, "", false, 0, false, false, false),
+        (false, "\n", false, 0, false, true, false),
+        (false, "y\n", true, 0, false, true, false),
+        (false, "", false, 0, false, false, true),
+    ] {
+        let confirm = answers.ends_with("y\n");
+        let machine = Machine::new();
+        let private = machine.folder().join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        let listener = UnixListener::bind(private.join("daemon.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let talk = |request: Value, reply: Value| {
+                let mut stream = eventually("the CLI connects", || listener.accept().ok()).0;
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), request);
+                stream.write_all(format!("{reply}\n").as_bytes()).unwrap();
+            };
+            let job = Id::random();
+            let id = Id::random();
+            talk(
+                json!("jobs"),
+                json!({"jobs": [{
+                    "job": {
+                        "id": job, "name": "nightly", "project": "my-app", "agent": "codex",
+                        "message": "Do work", "result": "pull-request", "check": false,
+                        "schedule": {"repeat": {"hours": {"every": 1, "start": 0}}, "zone": "Europe/Berlin"}
+                    },
+                    "paused": false, "next": null, "last_runs": []
+                }]}),
+            );
+            if !json_mode && !anyway {
+                talk(
+                    json!({"runs": {"job": job, "before": null, "most": 200}}),
+                    json!({"runs": [if finishing { json!({
+                        "id": id, "job": job, "created": 0, "ended": 1, "state": "finished"
+                    }) } else { json!({
+                        "id": id, "job": job, "created": 0, "ended": 1, "state": "finished",
+                        "session": id, "branch": "essorun/nightly/one", "pushed": !unverified
+                    }) }]}),
+                );
+                talk(
+                    json!({"runs": {"job": job, "before": id, "most": 200}}),
+                    json!({"runs": []}),
+                );
+            }
+            let request = |agreed: &[&str]| {
+                json!({"remove-job": {
+                    "job": job, "delete-here": delete, "delete-pushed": delete && !unverified, "anyway": anyway,
+                    "agreed": agreed,
+                }})
+            };
+            let removed = json!({"job-removed": {
+                "stopped": null,
+                "deleted-here": usize::from(delete || finishing),
+                "kept-here": usize::from(!delete && !finishing),
+                "kept-agent-copy": if delete { vec![&id] } else { vec![] },
+                "deleted-pushed": [], "kept-pushed": [],
+                "unverified-pushed": if unverified { vec![json!({
+                    "run": id, "branch": "essorun/nightly/one",
+                    "pull-request": "https://github.com/ada/my-app/pull/1",
+                })] } else { vec![] },
+            }});
+            let warnings = [
+                "The branch has work that is not merged yet.",
+                "Deleting another branch on GitHub will close its pull request.",
+            ];
+            for count in 0..prompts {
+                talk(
+                    request(&warnings[..count]),
+                    json!({
+                        "problem": {"job-removal-warning": {"warnings": &warnings[..=count]}}
+                    }),
+                );
+            }
+            if prompts == 0 || confirm {
+                talk(request(&warnings[..prompts]), removed);
+            }
+        });
+
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let (mut master, mut slave) = (File::from(pty.master), File::from(pty.slave));
+        let mut args = vec!["job", "remove", "nightly"];
+        if json_mode {
+            args.push("--json");
+        }
+        if anyway {
+            args.push("--anyway");
+            if delete {
+                args.extend(["--delete-here", "--delete-on-github"]);
+            }
+        }
+        let child = machine
+            .command(&args)
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        master.write_all(answers.as_bytes()).unwrap();
+        // A Mac forgets what nobody has read when the terminal closes. So it stays
+        // open here, and a last word says that everything was read.
+        let screen = std::thread::spawn(move || {
+            let mut shown = Vec::new();
+            let mut part = [0; 1024];
+            while !shown.ends_with(b"THE END") {
+                let size = master.read(&mut part).unwrap();
+                assert_ne!(size, 0, "{}", String::from_utf8_lossy(&shown));
+                shown.extend_from_slice(&part[..size]);
+            }
+            String::from_utf8(shown).unwrap()
+        });
+        let result = child.wait_with_output().unwrap();
+        slave.write_all(b"THE END").unwrap();
+        let shown = screen.join().unwrap();
+        server.join().unwrap();
+        assert_eq!(result.status.success(), prompts == 0 || confirm);
+        if json_mode {
+            assert!(
+                shown.contains("job-removed") && !shown.contains("[y/N]"),
+                "{shown}"
+            );
+        } else if anyway || finishing {
+            assert!(!shown.contains("[y/N]"), "{shown}");
+        } else {
+            assert!(shown.contains("branches on this machine? [y/N]"), "{shown}");
+            assert_eq!(
+                shown.contains("pushed to GitHub for this job? [y/N]"),
+                !unverified,
+                "{shown}"
+            );
+            assert_eq!(
+                shown.matches("Remove it anyway? [y/N]").count(),
+                prompts,
+                "{shown}"
+            );
+            if prompts == 2 {
+                assert!(shown.contains("will close its pull request"), "{shown}");
+            }
+            if delete && !confirm {
+                assert!(String::from_utf8_lossy(&result.stderr).contains("The job stays."));
+            }
+        }
+        if delete && (confirm || anyway) {
+            assert!(shown.contains("The agent's copy of session"), "{shown}");
+        }
+        if finishing {
+            assert!(shown.contains("One session was deleted here"), "{shown}");
+            assert!(
+                !shown.contains("The sessions and branches of its runs stay."),
+                "{shown}"
+            );
+        }
+        if unverified {
+            assert!(
+                shown.contains("essorun/nightly/one") && shown.contains("may still be on GitHub"),
+                "{shown}"
+            );
+            assert!(shown.contains("could not verify"), "{shown}");
+            assert!(
+                shown.contains("https://github.com/ada/my-app/pull/1"),
+                "{shown}"
+            );
+        }
+    }
 }

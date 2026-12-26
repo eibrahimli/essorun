@@ -428,7 +428,7 @@ fn killed_at_any_moment_while_several_jobs_run() {
             let session = run.session.unwrap();
             assert_eq!(jobs.machine.ask(Request::Continue { session }), Reply::Done);
             // An agent that never got its task cannot go on.
-            eventually("it is over again", || is_over(&jobs, job));
+            eventually_within(patience, "it is over again", || is_over(&jobs, job));
         }
     }
     look(&jobs, &all);

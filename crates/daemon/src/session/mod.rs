@@ -103,8 +103,9 @@ use crate::{
 };
 
 pub use self::{
-    delete::go_on as go_on_deleting,
+    delete::reason_against as deletion_warning,
     open::{Needs, open_project},
+    run::saved_remote,
 };
 
 pub type Answer = oneshot::Sender<Reply>;
@@ -131,6 +132,7 @@ pub enum Command {
     },
     Cancel {
         requested: Instant,
+        wait: bool,
         reply: Answer,
     },
     /// Send what still waits, or go on with an interrupted run.
@@ -149,6 +151,10 @@ pub enum Command {
         anyway: bool,
         reply: Answer,
     },
+    DeleteWithJob {
+        anyway: bool,
+        reply: Answer,
+    },
 }
 
 /// Why the work on a message does not go on.
@@ -157,7 +163,10 @@ enum Break {
     /// The message was not sent. The text is for the user.
     Failed(String),
     /// The user stopped it before the message was sent.
-    Cancelled(Answer),
+    Cancelled {
+        wait: bool,
+        reply: Answer,
+    },
     Delete(Answer),
     /// The daemon ends.
     Stopping,
@@ -178,6 +187,7 @@ pub struct Session {
     hub: Arc<Hub>,
     inbox: mpsc::Receiver<Command>,
     cancel_finished: Option<Instant>,
+    stop_answers: Vec<Answer>,
     git: Git,
     /// What the agent said and what is not in `debts` yet.
     collector: Collector,
@@ -209,9 +219,9 @@ async fn next_command(
     loop {
         match inbox.recv().await? {
             // A second cancel during reopening belongs to the same stop.
-            Command::Cancel { requested, reply }
-                if cancel_finished.is_some_and(|finished| requested <= finished) =>
-            {
+            Command::Cancel {
+                requested, reply, ..
+            } if cancel_finished.is_some_and(|finished| requested <= finished) => {
                 tell(reply, Reply::Done);
             }
             command => {
@@ -233,6 +243,7 @@ impl Session {
             hub,
             inbox,
             cancel_finished: None,
+            stop_answers: Vec::new(),
             git: Git::default(),
             collector: Collector::default(),
             debts: Debts::default(),
@@ -256,7 +267,9 @@ impl Session {
                 Next::Rest => self.rest().await,
                 Next::Work => self.work().await,
                 Next::Delete { anyway, reply } => {
-                    if self.delete(anyway, reply).await {
+                    let gone = self.delete(anyway, reply).await;
+                    self.answer_stops().await;
+                    if gone {
                         return;
                     }
                     Next::Rest
@@ -509,9 +522,11 @@ impl Session {
                     return Some(Next::Work);
                 }
             }
-            Command::Delete { anyway, reply } => return Some(Next::Delete { anyway, reply }),
+            Command::Delete { anyway, reply } | Command::DeleteWithJob { anyway, reply } => {
+                return Some(Next::Delete { anyway, reply });
+            }
             Command::Answer { reply, .. } => tell(reply, problem(Problem::QuestionGone)),
-            Command::Cancel { reply, .. } => match self.cancel_at_rest().await {
+            Command::Cancel { wait, reply, .. } => match self.cancel_at_rest(wait).await {
                 Ok(answer) => tell(reply, answer),
                 Err(_) => return Some(Next::End),
             },
@@ -542,7 +557,27 @@ impl Session {
 
     /// Nothing is done now, so this drops the messages that wait. When only the task
     /// of a run waits, the run is over with it.
-    async fn cancel_at_rest(&mut self) -> Result<Reply, Break> {
+    async fn cancel_at_rest(&mut self, wait: bool) -> Result<Reply, Break> {
+        if wait {
+            self.run = self
+                .look_up(|store, id| store.run(id))
+                .await?
+                .filter(|run| !run.info.state.is_over());
+            let stopped = if self.run.is_some() {
+                self.goes_on = false;
+                let stopped = self.stopped_before_sending().await?;
+                if stopped {
+                    self.reopen_after_cancel().await;
+                }
+                stopped
+            } else {
+                true
+            };
+            self.run = None;
+            self.close_agent().await;
+            let _git_is_done = self.git.lock().await;
+            return Ok(stop_reply(stopped));
+        }
         let waiting = self.look_up(|store, id| store.waiting(id)).await?;
         if waiting.is_empty() {
             return Ok(Reply::Done);
@@ -596,6 +631,7 @@ impl Session {
 
     async fn save_cancel(
         &mut self,
+        wait: bool,
         reply: Answer,
         finish_check: impl Future<Output = ()> + Send,
     ) -> Result<(), Break> {
@@ -603,6 +639,9 @@ impl Session {
             Ok(true) => {
                 finish_check.await;
                 self.reopen_after_cancel().await;
+                if wait {
+                    let _git_is_done = self.git.lock().await;
+                }
                 tell(reply, Reply::Done);
                 Ok(())
             }
@@ -753,11 +792,12 @@ impl Session {
                     _ => tell(reply, self.choose(setting, value).await),
                 }
             }
-            Command::Cancel { reply, .. } => return Some(Break::Cancelled(reply)),
+            Command::Cancel { wait, reply, .. } => return Some(Break::Cancelled { wait, reply }),
             Command::Archive {
                 archived: true,
                 reply,
             }
+            | Command::DeleteWithJob { reply, .. }
             | Command::Delete {
                 anyway: false,
                 reply,
@@ -831,7 +871,7 @@ impl Session {
                 log::session(&self.id, "a message could not be sent");
                 self.not_sent(&reason).await
             }
-            Err(Break::Cancelled(reply)) => self.save_cancel(reply, async {}).await,
+            Err(Break::Cancelled { wait, reply }) => self.save_cancel(wait, reply, async {}).await,
             Err(Break::Delete(reply)) => {
                 return Next::Delete {
                     anyway: true,
@@ -842,9 +882,29 @@ impl Session {
             Err(end) => Err(end),
         };
         self.run = None;
+        self.answer_stops().await;
         match done {
             Ok(()) => Next::Rest,
             Err(_) => Next::End,
+        }
+    }
+
+    /// A removal can go on only after the end of the run is on disk.
+    async fn answer_stops(&mut self) {
+        if self.stop_answers.is_empty() {
+            return;
+        }
+        self.close_agent().await;
+        let _git_is_done = self.git.lock().await;
+        let id = self.id.clone();
+        let state = self.hub.database.read(move |store| store.run(&id)).await;
+        let answer = match state {
+            Ok(run) if run.as_ref().is_none_or(|run| run.info.state.is_over()) => Reply::Done,
+            Ok(_) => problem(Problem::other("The run's stop could not be saved.")),
+            Err(error) => problem(Problem::other(error)),
+        };
+        for reply in self.stop_answers.drain(..) {
+            tell(reply, answer.clone());
         }
     }
 
@@ -1037,10 +1097,22 @@ impl Session {
         // A program that the agent left running could still write something. So
         // look for work only when everything has ended.
         self.close_agent().await;
-        let Ok(details) = self.details().await else {
-            tell(reply, stopping());
-            return false;
+        let details = match self.look_up(|store, id| store.details(id)).await {
+            Ok(Some(details)) => details,
+            Ok(None) => {
+                tell(reply, no_session(&self.id));
+                return true;
+            }
+            Err(_) => {
+                tell(reply, stopping());
+                return false;
+            }
         };
+        if details.deleting {
+            let _git_is_done = self.git.clone().lock_owned().await;
+            tell(reply, delete::go_on(&self.hub, &details).await);
+            return true;
+        }
         if !anyway && let Some(why_not) = delete::reason_against(&self.hub, &details).await {
             tell(reply, problem(why_not));
             return false;
@@ -1160,15 +1232,20 @@ mod tests {
         let (reply, duplicate) = oneshot::channel();
         send.send(Command::Cancel {
             requested: finished,
+            wait: false,
             reply,
         })
         .await
         .unwrap();
         let (reply, later) = oneshot::channel();
         let requested = finished + Duration::from_secs(1);
-        send.send(Command::Cancel { requested, reply })
-            .await
-            .unwrap();
+        send.send(Command::Cancel {
+            requested,
+            wait: false,
+            reply,
+        })
+        .await
+        .unwrap();
 
         let command = next_command(&mut inbox, &mut Some(finished)).await;
         assert_eq!(duplicate.await.unwrap(), Reply::Done);
