@@ -362,11 +362,13 @@ fn prepares_and_reads_mode_while_the_grid_is_busy() {
 
 #[test]
 fn view_bounds_resize_the_grid() {
+    use alacritty_terminal::grid::Dimensions as _;
+
     let (mut hidden, terminal) = open(Theme::Dark, "printf 'ready\\n'; exec /bin/cat");
     wait(&mut hidden, |cx| output(&terminal, cx).contains("ready"));
     hidden.update(|window, cx| {
         terminal.update(cx, |terminal, cx| {
-            let bounds = Bounds::new(point(px(0.), px(0.)), gpui_kit::size(px(480.), px(234.)));
+            let bounds = Bounds::new(point(px(0.), px(0.)), gpui_kit::size(px(480.), px(236.)));
             terminal.prepare(bounds, window, cx);
             assert_eq!(
                 terminal.area.unwrap().size,
@@ -375,6 +377,9 @@ fn view_bounds_resize_the_grid() {
                     lines: 10
                 }
             );
+            let grid = terminal.session.as_ref().unwrap().grid.clone();
+            let grid = grid.lock();
+            assert_eq!((grid.columns(), grid.screen_lines()), (60, 10));
         });
     });
 }

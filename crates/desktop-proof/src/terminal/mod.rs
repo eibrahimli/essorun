@@ -48,7 +48,6 @@ pub fn init(cx: &mut App) {
 }
 
 /// Key and frame timings from all terminals, including closed ones.
-#[allow(dead_code, reason = "Exposed to the proof's quit report")]
 pub fn delays(cx: &App) -> Delays {
     cx.try_global::<Samples>()
         .map_or_else(Delays::default, Samples::all)

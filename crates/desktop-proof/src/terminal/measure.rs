@@ -11,8 +11,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Looks for something to draw so often that the pace hides no delay.
+const AT_ONCE: Duration = Duration::from_micros(200);
+/// The pace of the screen in the maintainer's Mac.
+const SCREEN_120: Duration = Duration::from_micros(8_333);
+
 #[test]
-#[ignore = "takes about 30 seconds and reports real-time measurements"]
+#[ignore = "takes about 60 seconds and reports real-time measurements"]
 fn measure_keys() {
     let (mut hidden, terminal) = open(
         Theme::Dark,
@@ -20,10 +25,23 @@ fn measure_keys() {
     );
     wait(&mut hidden, |cx| output(&terminal, cx).contains("ready"));
     thread::sleep(Duration::from_millis(120));
-    let quiet = measure(&mut hidden, &terminal, Duration::from_secs(24), 200);
-    report_measurement("cat", &quiet);
+    let seconds = Duration::from_secs(24);
+    let quiet = measure(&mut hidden, &terminal, seconds, 200, AT_ONCE);
+    report_measurement("cat, drawn at once", &quiet);
     assert_eq!(quiet.sent, 200);
     assert!(quiet.delays.keys.iter().any(Option::is_some));
+    drop(terminal);
+    drop(hidden);
+
+    let (mut hidden, terminal) = open(
+        Theme::Dark,
+        "/bin/stty raw -echo; printf 'ready'; exec /bin/cat",
+    );
+    wait(&mut hidden, |cx| output(&terminal, cx).contains("ready"));
+    thread::sleep(Duration::from_millis(120));
+    let paced = measure(&mut hidden, &terminal, seconds, 200, SCREEN_120);
+    report_measurement("cat, drawn 120 times a second", &paced);
+    assert!(paced.delays.keys.iter().any(Option::is_some));
     drop(terminal);
     drop(hidden);
 
@@ -55,7 +73,13 @@ fn measure_keys() {
     wait(&mut hidden, |cx| {
         output(&terminal, cx).contains("Scrolling")
     });
-    let busy = measure(&mut hidden, &terminal, Duration::from_secs(5), 42);
+    let busy = measure(
+        &mut hidden,
+        &terminal,
+        Duration::from_secs(5),
+        42,
+        SCREEN_120,
+    );
     report_measurement("scrolling output", &busy);
     assert!(busy.pictures > 0);
 }
@@ -73,9 +97,9 @@ fn measure(
     terminal: &Entity<Terminal>,
     duration: Duration,
     keys: usize,
+    frame_interval: Duration,
 ) -> Measurement {
     const KEY_INTERVAL: Duration = Duration::from_millis(120);
-    const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
     let start = Instant::now();
     let deadline = start + duration;
     let mut next_key = start;
@@ -100,9 +124,9 @@ fn measure(
             frames.push(frame);
         }
         let next = if sent < keys {
-            (tick + FRAME_INTERVAL).min(next_key)
+            (tick + frame_interval).min(next_key)
         } else {
-            tick + FRAME_INTERVAL
+            tick + frame_interval
         };
         thread::sleep(next.min(deadline).saturating_duration_since(Instant::now()));
     }

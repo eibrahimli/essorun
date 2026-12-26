@@ -1,6 +1,7 @@
 //! Numbers from the running app, for the option `--report`: when the window
 //! was there, and how regularly the screen got a new picture.
 
+use crate::terminal;
 use gpui_kit::{App, Global, Window};
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,23 @@ pub fn print(cx: &App) {
     match Summary::of(&report.gaps) {
         Some(summary) => println!("Time between two pictures: {summary}"),
         None => println!("The screen asked for no pictures, because the window was hidden."),
+    }
+    print_keys(cx);
+}
+
+/// Prints how long the terminals needed to show a typed letter.
+fn print_keys(cx: &App) {
+    let delays = terminal::delays(cx);
+    let answered: Vec<_> = delays.keys.iter().copied().flatten().collect();
+    if let Some(summary) = Summary::of(&answered) {
+        println!("From a key in the terminal to its picture: {summary}");
+        println!(
+            "Not counted, because other keys or output came at the same time: {}. \
+             Over 2 seconds: {}. Without an answer: {}",
+            delays.skipped,
+            delays.late.len(),
+            delays.unanswered
+        );
     }
 }
 
