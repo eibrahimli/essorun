@@ -561,7 +561,21 @@ impl Session {
             };
             hub.watched(&id, list).await
         });
-        let paths = self.patiently(listing).await?.unwrap_or_default();
+        let is_over = self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.info.state.is_over());
+        let paths = if is_over {
+            // What the user asks for now is for the time after the run. It waits in the
+            // inbox, because this step would answer it and then forget it.
+            tokio::select! {
+                paths = listing => paths,
+                () = self.hub.stopped() => return Err(Break::Stopping),
+            }
+        } else {
+            self.patiently(listing).await?
+        };
+        let paths = paths.unwrap_or_default();
         if !paths.is_empty() {
             let list = named_paths(&paths);
             self.collector.push(notice(format!(
