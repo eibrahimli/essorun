@@ -171,6 +171,8 @@ The phone apps, versions for Windows and Linux, moving a running session between
 - M1 tried these libraries, and the maintainer [chose them](../decisions/0065-gpui-kit-and-alacritty-terminal.md). Both have the Apache-2.0 licence:
   - [GPUI Kit](https://github.com/longbridge/gpui-kit) 1.1, without its ready-made look. It brings GPUI 0.3, the text box, long lists, tabs and splitting, Markdown, and tools that click through a window and take pictures.
   - [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) 0.26. It understands what a program writes into a terminal, and Essorun draws it. The other option, [`libghostty-vt`](https://github.com/uzaaft/libghostty-rs), needs one more compiler.
+- This command opens the window with all building blocks: `cargo run -p essorun-blocks --features testing --example gallery`. It has to run in the folder `crates/blocks`, because the Mac app needs a newer Rust than the rest. After `--`, it accepts `--light`, `--group cards` for one group, and `--drawings <folder>` to show the drawings next to the blocks.
+- The tests that make pictures need the graphics card, so they run only with `-- --include-ignored`. The check on GitHub leaves them out. With the variable `ESSORUN_PICTURES`, they save their pictures in that folder.
 - Dictation starts only in a real Mac app (`.app`), as the [proof](../results/mac-app-proof.md#tried-by-hand) showed. A test by hand that needs dictation has to use an `.app`.
 - The tools that click through the app are never in the installed version. With them, another program on the Mac could control the app.
 - The app never writes the text of a conversation into a log.
@@ -183,8 +185,8 @@ The phone apps, versions for Windows and Linux, moving a running session between
 
 | Step | Status |
 | --- | --- |
-| M1. Proof | Built. The [results](../results/mac-app-proof.md) are written, and the libraries are [decided](../decisions/0065-gpui-kit-and-alacritty-terminal.md) |
-| M2. Building blocks | Not started |
+| M1. Proof | Done. The [results](../results/mac-app-proof.md) are written, and the libraries are [decided](../decisions/0065-gpui-kit-and-alacritty-terminal.md) |
+| M2. Building blocks | Built, and waits for the maintainer. What was not drawn is a [suggestion](../open-questions.md#apps) |
 | M3. Window | Not started |
 | M4. Sessions | Not started |
 | M5. Changed files | Not started |

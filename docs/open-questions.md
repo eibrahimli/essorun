@@ -56,6 +56,16 @@ The [drawings of the apps](ui.md) also contain these suggestions. Which of them 
 - A part of the [split Mac window](decisions/0055-split-the-window-freely.md) is never smaller than about 280 × 160.
 - The Mac app opens with the same parts and tabs as last time.
 
+The [building blocks](plans/mac-app.md#progress) of the Mac app needed some things that nobody has drawn or decided. The builder made them like this. Which of them do we want?
+
+- A new question cannot be answered in its first half second. The same is true for a question that has just moved, and for the click that brings the window to the front. So a click or key that was meant for something else allows nothing.
+- When a command does not fit into its card, **Allow** works only after the user has scrolled to its end.
+- Letters that nobody can see, or that change the order of a line, are shown as a code, for example `⟨U+202E⟩`. This is so in commands, in code and in the output of a check.
+- After **Send**, the text stays in the box and cannot be changed until it is really sent. When sending fails, the user can change it again.
+- A window on top of a page does not react to Return, Space or Esc in its first 0.3 seconds.
+- While an agent works, the three grey tones of the bands change places four times in a second. They stand still when the Mac is set to reduce motion.
+- With the keyboard, the chosen control gets a line of one point in the colour of the text. Under the mouse, a row or a button gets one of the two grey tones that exist already. Something that cannot be used is grey.
+
 These questions came up in the [plan for the Mac app](plans/mac-app.md), which says before which step each one needs an answer:
 
 - Which earlier sessions does the list on the left show? The drawings show only the newest one of a project. The suggestion is every session that changed in the last 24 hours. The project page shows all of them.
