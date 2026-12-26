@@ -1,6 +1,6 @@
 # 0011: Each session has its own workspace
 
-**Status:** accepted, 24 December 2026
+**Status:** replaced by [0057](0057-new-worktree-checkbox.md), 26 December 2026
 
 ## Decision
 

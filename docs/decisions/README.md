@@ -14,7 +14,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0008](0008-private-server.md) | Your own server, on a private network | No public address and no hosted service |
 | [0009](0009-daemon-runs-jobs.md) | The daemon keeps the schedule | Jobs start even when the server is off |
 | [0010](0010-sqlite.md) | SQLite for storage | One file, no extra program |
-| [0011](0011-one-workspace-per-session.md) | Each session has its own workspace | Agents never touch the original folder |
+| [0011](0011-one-workspace-per-session.md) | Each session has its own workspace | Replaced by [0057](0057-new-worktree-checkbox.md) |
 | [0012](0012-workspace-permissions.md) | Free inside the workspace, ask outside | Replaced by [0052](0052-permission-modes-for-jobs.md) |
 | [0013](0013-end-to-end-encryption.md) | End-to-end encryption from the start | The server cannot read anything |
 | [0014](0014-notifications-without-private-text.md) | Notifications without private text | A short message, and the app shows the rest |
@@ -65,6 +65,8 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0054](0054-rename-a-session.md) | A session can be renamed from its menu | A right click on the Mac, holding a finger on the phone |
 | [0055](0055-split-the-window-freely.md) | The Mac window can be split freely | Drag a tab or a session, and an outline shows where it lands |
 | [0056](0056-chat-or-terminal.md) | A new session is a chat or a terminal | An agent in its own terminal, or a plain one |
+| [0057](0057-new-worktree-checkbox.md) | The user can turn off the separate worktree | A checkbox in a new session, on at first |
+| [0058](0058-buttons-below-the-message-box.md) | On the Mac, the buttons are below the message box | Only the text, **+** and send stay inside |
 
 ## Adding a decision
 

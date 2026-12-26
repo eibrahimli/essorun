@@ -17,7 +17,7 @@ From the command line on the Mac, with the work running on the VPS, a user can:
 5. **Survive a restart:** the VPS restarts in the middle of a job. Nothing runs twice, and the user can see what happened.
 6. **Stay private:** the server's database contains no readable text from the chats.
 
-**It has failed if** a job runs twice, an agent changes files outside its workspace unless the user chose [YOLO](../security.md#yolo), finished work is lost, or the server can read the user's text.
+**It has failed if** a job runs twice, an agent changes files outside the folder it was given unless the user chose [YOLO](../security.md#yolo), finished work is lost, or the server can read the user's text.
 
 ## Two risks, checked first
 
@@ -34,7 +34,7 @@ Each step ends with something you can try.
 | **2. Daemon** | Projects, workspaces and saved sessions. Runs in the background. Start, list, open, archive and delete | Start a session, close the terminal, come back and continue |
 | **3. Jobs** | The schedule, skipped jobs, commit or pull request, optional check | A job starts at a chosen time and commits on its own branch |
 | **4. Shared core** | Keys, locking, signatures and the recovery key | A made-up command is refused |
-| **5. Server** | First, the daemon learns to send [pictures and files](../decisions/0053-pictures-and-files-in-a-message.md) to an agent, and to [rename a session](../decisions/0054-rename-a-session.md). Then pairing over the private network, passing messages, locked copies | Control the VPS from the Mac |
+| **5. Server** | First, the daemon learns to send [pictures and files](../decisions/0053-pictures-and-files-in-a-message.md) to an agent, to [rename a session](../decisions/0054-rename-a-session.md), and to work [without a new worktree](../decisions/0057-new-worktree-checkbox.md). Then pairing over the private network, passing messages, locked copies | Control the VPS from the Mac |
 | **6. Trouble test** | Restarts, lost connections and repeated messages | Restart the VPS in the middle of a job |
 | **7. More agents and permission modes** | OpenCode, Antigravity CLI and Gemini CLI. The [permission modes](../ui.md#permission-modes) of all five agents, for sessions and jobs | The same commands with each agent, in each of its modes |
 | **8. Final check** | The six points above, with a real project | The maintainer decides whether it is finished |
