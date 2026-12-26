@@ -455,12 +455,13 @@ fn killed_twice_in_a_row() {
     let mut jobs = Jobs::new(None, json!({}));
     let mut all = Vec::new();
     let mut day = 0;
-    // `FROM` leaves out the pairs before this one.
-    let from = std::env::var("FROM").ok();
-    let from: usize = from.and_then(|from| from.parse().ok()).unwrap_or(0);
+    // With `FROM` and `UNTIL`, several can share the work.
+    let number_in = |name| std::env::var(name).ok()?.parse().ok();
+    let from: usize = number_in("FROM").unwrap_or(0);
+    let until: usize = number_in("UNTIL").unwrap_or(usize::MAX);
     for (number, first) in points.iter().enumerate() {
         for (place, second) in points.iter().enumerate() {
-            if number * points.len() + place < from {
+            if !(from..until).contains(&(number * points.len() + place)) {
                 continue;
             }
             let mut job = pull_request(&format!("write new x\nsay run {}", all.len()));
