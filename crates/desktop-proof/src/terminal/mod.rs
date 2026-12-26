@@ -20,7 +20,8 @@ use gpui_kit::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, FocusHandle,
     InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, KeyUpEvent, MouseButton,
     NoAction, ParentElement as _, Pixels, Render, Styled as _, StyledText, Task, TextAlign, Window,
-    actions, canvas, div, fill, point, px, size,
+    base::input::{Copy, Paste, SelectAll},
+    canvas, div, fill, point, px, size,
 };
 use input::{Composition, NativeInput};
 use keys::Kind;
@@ -35,8 +36,6 @@ use std::{
 pub use timing::{Delays, FrameTime};
 use timing::{Samples, Timing};
 
-actions!(terminal, [Copy, Paste]);
-
 pub fn init(cx: &mut App) {
     cx.set_global(Samples::default());
     cx.bind_keys([
@@ -44,6 +43,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-tab", NoAction, Some("Terminal")),
         KeyBinding::new("cmd-c", Copy, Some("Terminal")),
         KeyBinding::new("cmd-v", Paste, Some("Terminal")),
+        KeyBinding::new("cmd-a", SelectAll, Some("Terminal")),
     ]);
 }
 
@@ -63,6 +63,7 @@ pub struct Start {
 }
 
 pub struct Terminal {
+    titlebar: bool,
     start: Option<Start>,
     session: Option<Session>,
     focus: FocusHandle,
@@ -94,6 +95,7 @@ impl Terminal {
         let focus = cx.focus_handle().tab_stop(true);
         focus.focus(window, cx);
         Self {
+            titlebar: false,
             start: Some(start),
             session: None,
             focus,
@@ -120,6 +122,11 @@ impl Terminal {
             copy_pending: false,
             timing: Timing::new(cx),
         }
+    }
+
+    pub fn with_titlebar(mut self) -> Self {
+        self.titlebar = true;
+        self
     }
 
     /// The next painted output change is a proxy for the program's key response.
@@ -390,6 +397,12 @@ impl Terminal {
         cx.notify();
     }
 
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.paste_text(&text, cx);
+        }
+    }
+
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.send_input(keys::paste(text, self.mode()).into_bytes(), cx);
     }
@@ -417,10 +430,11 @@ impl Render for Terminal {
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_action(cx.listener(|terminal, _: &Copy, _, cx| terminal.copy(cx)))
-            .on_action(cx.listener(|terminal, _: &Paste, _, cx| {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    terminal.paste_text(&text, cx);
-                }
+            .on_action(cx.listener(|terminal, _: &Paste, _, cx| terminal.paste(cx)))
+            .on_action(cx.listener(|terminal, _: &SelectAll, _, cx| {
+                terminal.selection_edits.push(SelectionEdit::All);
+                terminal.needs_grid = true;
+                cx.notify();
             }))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_scroll(cx.listener(Self::scroll))
@@ -457,6 +471,15 @@ impl Render for Terminal {
                     .text_size(FONT_SIZE)
                     .text_color(palette.quiet)
                     .child(StyledText::new(end.clone())),
+            );
+        }
+        if self.titlebar {
+            terminal = terminal.child(
+                crate::app::titlebar_space()
+                    .absolute()
+                    .top_0()
+                    .w_full()
+                    .h(screen::PADDING_Y),
             );
         }
         terminal

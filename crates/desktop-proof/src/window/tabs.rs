@@ -5,7 +5,7 @@ use super::MainWindow;
 use super::blocks::{Mark, icon, text};
 use super::drag::{self, Preview};
 use super::part::{self, SessionPart};
-use crate::look::colours;
+use crate::{app::titlebar_space, look::colours};
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Div, Entity, FontWeight, IntoElement, ParentElement,
     Stateful, Styled, TestSupportExt as _, WeakEntity, Window,
@@ -112,13 +112,15 @@ impl TabGroupRenderer for Tabs {
                     .flex()
                     .flex_1()
                     .items_center()
-                    .justify_between()
-                    .pl(px(9.5))
-                    .pr(px(14.))
+                    .child(titlebar_space().w(px(9.5)).h_full().flex_none())
                     .child(
                         div()
                             .id("new-tab")
                             .test_support()
+                            .flex()
+                            .flex_none()
+                            .h_full()
+                            .items_center()
                             .cursor_pointer()
                             .child(icon("plus-small", 14., colours.text_quiet))
                             .on_click(move |_, window, cx| {
@@ -127,10 +129,15 @@ impl TabGroupRenderer for Tabs {
                                 });
                             }),
                     )
+                    .child(titlebar_space().flex_1().h_full())
                     .child(
                         div()
                             .id("split")
                             .test_support()
+                            .flex()
+                            .flex_none()
+                            .h_full()
+                            .items_center()
                             .cursor_pointer()
                             .child(icon("split", 16., colours.text_quiet))
                             .when_some(shown.filter(|_| count > 1), |button, shown| {
@@ -145,7 +152,8 @@ impl TabGroupRenderer for Tabs {
                                     });
                                 })
                             }),
-                    ),
+                    )
+                    .child(titlebar_space().w(px(14.)).h_full().flex_none()),
             )
             .into_any_element()
     }

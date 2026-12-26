@@ -105,11 +105,13 @@ impl Sidebar {
             .child(
                 // macOS draws its three buttons to the left of this icon.
                 div()
+                    .relative()
                     .h(px(34.))
                     .flex()
                     .items_center()
                     .justify_end()
                     .pr(px(14.))
+                    .child(crate::app::titlebar_space().absolute().inset_0())
                     .child(icon("list-panel", 16., colours.text_quiet)),
             )
             .child(

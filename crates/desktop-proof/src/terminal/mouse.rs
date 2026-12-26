@@ -7,10 +7,10 @@ use super::{
     pty::Listener,
 };
 use alacritty_terminal::{
-    grid::Scroll,
-    index::{Column, Point, Side},
+    grid::{Dimensions as _, Scroll},
+    index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
-    term::{Term, TermMode, viewport_to_point},
+    term::{Term, TermMode, cell::LineLength as _, viewport_to_point},
 };
 use gpui_kit::{
     Context, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
@@ -96,6 +96,7 @@ fn button_code(button: MouseButton) -> Option<u8> {
 pub(super) enum SelectionEdit {
     Start(SelectionType, Point<usize>, Side),
     Move(Point<usize>, Side),
+    All,
     Reset,
 }
 
@@ -110,6 +111,20 @@ impl SelectionEdit {
                 if let Some(selection) = &mut term.selection {
                     selection.update(viewport_to_point(offset, at), side);
                 }
+            }
+            Self::All => {
+                let top = term.topmost_line();
+                let last = (top.0..=term.bottommost_line().0)
+                    .rev()
+                    .map(Line)
+                    .find(|&line| term.grid()[line].line_length().0 > 0);
+                term.selection = last.map(|line| {
+                    let first = Point::new(top, Column(0));
+                    let last = Point::new(line, term.last_column());
+                    let mut selection = Selection::new(SelectionType::Simple, first, Side::Left);
+                    selection.update(last, Side::Right);
+                    selection
+                });
             }
             Self::Reset => {
                 term.scroll_display(Scroll::Bottom);

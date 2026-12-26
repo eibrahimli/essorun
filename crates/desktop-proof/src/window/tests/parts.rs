@@ -1,6 +1,67 @@
 //! Tabs, splitting and dragging.
 
 use super::*;
+use crate::testing::press_titlebar;
+
+#[test]
+fn only_empty_space_on_the_top_rows_claims_a_window_drag() {
+    let mut window = Opened::layout(4);
+    window.draw();
+    let mut gaps = window.places("after-tabs");
+    gaps.sort_by_key(|gap| (gap.top(), gap.left()));
+    assert_eq!(gaps.len(), 4);
+    for (index, gap) in gaps.into_iter().enumerate() {
+        let at = gap.center();
+        window.update(|window, cx| {
+            assert_eq!(press_titlebar(window, at, cx), index < 2);
+            window.pointer_up(at, MouseButton::Left, cx);
+        });
+    }
+    let at = point(px(150.), px(12.));
+    window.update(|window, cx| {
+        assert!(press_titlebar(window, at, cx));
+        window.pointer_up(at, MouseButton::Left, cx);
+    });
+    let before = window.tabs();
+    window.update(|window, cx| {
+        let new_tab = window.find_all("new-tab")[0].bounds().center();
+        window.pointer_down(new_tab, MouseButton::Left, cx);
+        window.pointer_up(new_tab, MouseButton::Left, cx);
+    });
+    assert_ne!(window.tabs(), before);
+}
+
+#[test]
+fn the_top_strip_responds_across_the_icon_columns() {
+    let mut window = Opened::layout(1);
+    window.draw();
+    window.update(|window, cx| {
+        for y in [1., 17., 33.] {
+            let at = point(px(242.), px(y));
+            assert!(press_titlebar(window, at, cx));
+            window.pointer_up(at, MouseButton::Left, cx);
+        }
+    });
+    for (button, y, part_count) in [("new-tab", 1., 1), ("split", 33., 2)] {
+        let gap = window.place("after-tabs");
+        let bounds = window.place(button);
+        if button == "new-tab" {
+            assert_eq!(bounds.left() - gap.left(), px(9.5));
+        } else {
+            assert_eq!(gap.right() - bounds.right(), px(14.));
+        }
+        let at = point(bounds.center().x, px(y));
+        let before = window.tabs();
+        window.update(|window, cx| {
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.pointer_up(at, MouseButton::Left, cx);
+        });
+        window.draw();
+        let after = window.tabs();
+        assert_ne!(after, before, "{button}");
+        assert_eq!(after.len(), part_count, "{button}");
+    }
+}
 
 #[test]
 fn a_click_in_the_list_shows_the_session() {

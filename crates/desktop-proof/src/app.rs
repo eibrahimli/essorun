@@ -6,8 +6,12 @@ use crate::terminal::{self, Start, Terminal};
 use crate::window::{self, Example, MainWindow};
 use crate::writing::{self, MessageBox};
 use gpui_kit::{
-    AnyView, App, AppContext as _, Bounds, TaskExt as _, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, WindowingRequest, point, px, size,
+    AnyView, App, AppContext as _, Bounds, Context, Entity, HitboxBehavior, IntoElement,
+    KeyBinding, Menu, MenuItem, MouseButton, MouseDownEvent, OsAction, ParentElement as _, Render,
+    Styled, TaskExt as _, TitlebarOptions, Window, WindowBounds, WindowOptions, WindowingRequest,
+    actions,
+    base::input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
+    canvas, div, point, px, size,
 };
 use std::time::{Duration, Instant};
 
@@ -100,6 +104,70 @@ pub fn prepare(theme: Theme, cx: &mut App) {
     window::init(cx);
     terminal::init(cx);
     writing::init(cx);
+    menus(cx);
+}
+
+actions!(essorun, [Quit]);
+
+fn menus(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.set_menus([
+        Menu::new("Essorun").items([MenuItem::action("Quit", Quit)]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::separator(),
+            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+        ]),
+    ]);
+}
+
+pub fn titlebar_space() -> impl IntoElement + Styled {
+    canvas(
+        |bounds, window, _| {
+            (bounds.top() == px(0.)).then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal))
+        },
+        |_, hitbox, window, _| {
+            let Some(hitbox) = hitbox else { return };
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase.bubble()
+                    && event.button == MouseButton::Left
+                    && hitbox.is_hovered_at(event.position, window)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    // The test window cannot move.
+                    if !cfg!(test) {
+                        if event.click_count == 2 {
+                            window.titlebar_double_click();
+                        } else {
+                            // AppKit needs the original mouse-down to track the drag.
+                            window.start_window_move();
+                        }
+                    }
+                }
+            });
+        },
+    )
+}
+
+struct WritingPage(Entity<MessageBox>);
+
+impl Render for WritingPage {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .items_start()
+            .child(titlebar_space().flex_1().h(px(34.)))
+            .child(self.0.clone())
+            .child(titlebar_space().flex_1().h(px(34.)))
+    }
 }
 
 /// Makes the page that fills the window.
@@ -109,11 +177,12 @@ pub fn page(options: &Options, window: &mut Window, cx: &mut App) -> AnyView {
             .new(|cx| MainWindow::new(options.example.clone(), window, cx))
             .into(),
         Page::Terminal => cx
-            .new(|cx| Terminal::new(options.start.clone(), window, cx))
+            .new(|cx| Terminal::new(options.start.clone(), window, cx).with_titlebar())
             .into(),
-        Page::Writing => cx
-            .new(|cx| MessageBox::new("Write to Codex", window, cx))
-            .into(),
+        Page::Writing => {
+            let message = cx.new(|cx| MessageBox::new("Write to Codex", window, cx));
+            cx.new(|_| WritingPage(message)).into()
+        }
     }
 }
 
@@ -130,6 +199,7 @@ fn window_options(hidden: bool, cx: &App) -> WindowOptions {
             traffic_light_position: Some(point(px(14.), px(11.))),
         }),
         window_min_size: Some(size(px(800.), px(500.))),
+        app_owns_titlebar_drag: true,
         show: !hidden,
         focus: !hidden,
         ..Default::default()
@@ -192,6 +262,8 @@ pub fn run(options: Options, start: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::{HeadlessAppContext, Keystroke, OsAction, OwnedMenuItem};
+    use std::sync::Arc;
 
     fn read(arguments: &[&str]) -> Result<Options, String> {
         Options::read(arguments.iter().map(|argument| argument.to_string()))
@@ -223,5 +295,66 @@ mod tests {
         assert_eq!(options.start.folder, Some("/tmp".into()));
         assert_eq!(options.start.program, ["ls", "--light"]);
         assert_eq!(options.theme, Theme::Dark);
+    }
+
+    #[test]
+    fn the_app_owns_titlebar_dragging() {
+        let mut cx = HeadlessAppContext::new(Arc::new(gpui_platform_apple::AppleTextSystem::new()));
+        cx.update(|cx| assert!(window_options(true, cx).app_owns_titlebar_drag));
+    }
+
+    #[test]
+    fn the_app_has_quit_and_standard_edit_menus() {
+        let mut cx = HeadlessAppContext::new(Arc::new(gpui_platform_apple::AppleTextSystem::new()));
+        cx.update(|cx| {
+            prepare(Theme::Dark, cx);
+            let menus = cx.get_menus().unwrap();
+            assert_eq!(menus.len(), 2);
+            assert_eq!(menus[0].name, "Essorun");
+            let [
+                OwnedMenuItem::Action {
+                    name,
+                    action,
+                    os_action: None,
+                    ..
+                },
+            ] = menus[0].items.as_slice()
+            else {
+                panic!("expected a Quit menu item");
+            };
+            assert_eq!(name, "Quit");
+            assert!(cx.is_action_available(action.as_ref()));
+            let quit_key = Keystroke::parse("cmd-q").unwrap();
+            assert!(
+                cx.all_bindings_for_input(&[quit_key])
+                    .iter()
+                    .any(|binding| { binding.action().partial_eq(action.as_ref()) })
+            );
+
+            assert_eq!(menus[1].name, "Edit");
+            let expected = [
+                ("Undo", OsAction::Undo),
+                ("Redo", OsAction::Redo),
+                ("Cut", OsAction::Cut),
+                ("Copy", OsAction::Copy),
+                ("Paste", OsAction::Paste),
+                ("Select All", OsAction::SelectAll),
+            ];
+            let items = menus[1]
+                .items
+                .iter()
+                .filter(|item| !matches!(item, OwnedMenuItem::Separator));
+            assert_eq!(items.clone().count(), expected.len());
+            for (item, (label, os)) in items.zip(expected) {
+                assert!(
+                    matches!(
+                        item,
+                        OwnedMenuItem::Action { name, os_action: Some(action), .. }
+                            if name == label && *action == os
+                    ),
+                    "{label}"
+                );
+            }
+        });
     }
 }

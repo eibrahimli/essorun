@@ -20,12 +20,32 @@ struct Opened {
 
 impl Opened {
     fn new(example: Example, theme: Theme) -> Self {
+        Self::open(example, theme, true)
+    }
+
+    fn layout(parts: usize) -> Self {
+        Self::open(
+            Example {
+                parts,
+                ..Example::default()
+            },
+            Theme::Dark,
+            false,
+        )
+    }
+
+    fn open(example: Example, theme: Theme, renderer: bool) -> Self {
         let mut main = None;
-        let hidden = Hidden::open(
+        let open = if renderer {
+            Hidden::open
+        } else {
+            Hidden::layout
+        };
+        let hidden = open(
             theme,
             crate::app::WIDTH,
             crate::app::HEIGHT,
-            |window, cx| {
+            |window: &mut Window, cx: &mut App| {
                 let view = cx.new(|cx| MainWindow::new(example, window, cx));
                 main = Some(view.clone());
                 view.into()

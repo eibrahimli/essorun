@@ -1,5 +1,9 @@
 use super::*;
-use crate::{app, look::Assets, testing::Hidden};
+use crate::{
+    app,
+    look::Assets,
+    testing::{Hidden, choose_edit},
+};
 use attachments::Preview;
 use gpui_kit::{
     App, ClipboardItem, ElementInputHandler, ExternalPaths, HeadlessAppContext, ImageFormat,
@@ -100,6 +104,47 @@ impl Fixture {
 
     fn input<'a>(&self, window: &'a mut Window, cx: &App) -> TestInput<'a> {
         TestInput::new(self.handler(cx), window)
+    }
+}
+
+#[test]
+fn edit_menu_commands_and_shortcuts_edit_the_message() {
+    let test = Fixture::new();
+    test.in_window(|window, cx| {
+        test.text
+            .update(cx, |state, cx| state.set_value("Draft", window, cx));
+    });
+    for by_menu in [true, false] {
+        let run = |name, key| {
+            test.in_window(|window, cx| {
+                if by_menu {
+                    choose_edit(name, window, cx);
+                } else {
+                    assert!(
+                        window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx)
+                    );
+                }
+            });
+        };
+        run("Select All", "cmd-a");
+        test.in_window(|_, cx| assert_eq!(test.text.read(cx).selected_value(), "Draft"));
+        run("Copy", "cmd-c");
+        test.in_window(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("Draft")
+            );
+        });
+        run("Cut", "cmd-x");
+        test.in_window(|_, cx| assert_eq!(test.value(cx), ""));
+        run("Undo", "cmd-z");
+        test.in_window(|_, cx| assert_eq!(test.value(cx), "Draft"));
+        run("Redo", "cmd-shift-z");
+        test.in_window(|_, cx| assert_eq!(test.value(cx), ""));
+        run("Paste", "cmd-v");
+        test.in_window(|_, cx| assert_eq!(test.value(cx), "Draft"));
     }
 }
 

@@ -3,9 +3,42 @@
 use crate::app::{self, HEIGHT, Options, WIDTH};
 use crate::look::{Assets, Surface, Theme};
 use gpui_kit::{
-    AnyView, AnyWindowHandle, App, AppContext as _, HeadlessAppContext, Window, px, size,
+    AnyView, AnyWindowHandle, App, AppContext as _, HeadlessAppContext, MouseButton,
+    MouseDownEvent, OwnedMenuItem, Pixels, PlatformInput, Point, Window, px, size,
 };
 use std::{path::PathBuf, sync::Arc};
+
+pub fn press_titlebar(window: &mut Window, at: Point<Pixels>, cx: &mut App) -> bool {
+    let result = window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            click_count: 1,
+            ..MouseDownEvent::default()
+        }),
+        cx,
+    );
+    result.default_prevented && !result.propagate
+}
+
+pub fn choose_edit(name: &str, window: &mut Window, cx: &mut App) {
+    let menus = cx.get_menus().unwrap();
+    let edit = menus.iter().find(|menu| menu.name == "Edit").unwrap();
+    let action = edit
+        .items
+        .iter()
+        .find_map(|item| match item {
+            OwnedMenuItem::Action {
+                name: label,
+                action,
+                ..
+            } if label == name => Some(action.boxed_clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(window.is_action_available(action.as_ref(), cx), "{name}");
+    window.dispatch_action(action, cx);
+}
 
 /// A page of the app in a hidden window with the size of the drawings.
 pub struct Hidden {
@@ -26,11 +59,34 @@ impl Hidden {
         height: f32,
         build: impl FnOnce(&mut Window, &mut App) -> AnyView,
     ) -> Self {
-        let mut cx = HeadlessAppContext::with_platform(
+        let cx = HeadlessAppContext::with_platform(
             Arc::new(gpui_platform_apple::AppleTextSystem::new()),
             Arc::new(Assets),
             gpui_kit::platform::current_headless_renderer,
         );
+        Self::open_with(cx, theme, width, height, build)
+    }
+
+    pub fn layout(
+        theme: Theme,
+        width: f32,
+        height: f32,
+        build: impl FnOnce(&mut Window, &mut App) -> AnyView,
+    ) -> Self {
+        let cx = HeadlessAppContext::with_asset_source(
+            Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+            Arc::new(Assets),
+        );
+        Self::open_with(cx, theme, width, height, build)
+    }
+
+    fn open_with(
+        mut cx: HeadlessAppContext,
+        theme: Theme,
+        width: f32,
+        height: f32,
+        build: impl FnOnce(&mut Window, &mut App) -> AnyView,
+    ) -> Self {
         cx.update(|cx| app::prepare(theme, cx));
         let window = cx
             .open_window(size(px(width), px(height)), |window, cx| {
@@ -75,6 +131,31 @@ impl Hidden {
 mod tests {
     use super::*;
     use crate::app::Page;
+    use gpui_kit::{point, test::TestWindowExt as _};
+
+    #[test]
+    fn standalone_pages_leave_empty_room_for_window_dragging() {
+        for page in [Page::Terminal, Page::Writing] {
+            let options = Options {
+                page,
+                ..Options::default()
+            };
+            let mut hidden = Hidden::layout(options.theme, WIDTH, HEIGHT, |window, cx| {
+                app::page(&options, window, cx)
+            });
+            hidden.update(|window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    press_titlebar(window, point(px(150.), px(12.)), cx),
+                    "{page:?}"
+                );
+                assert!(
+                    !press_titlebar(window, point(px(150.), px(60.)), cx),
+                    "{page:?}"
+                );
+            });
+        }
+    }
 
     #[test]
     fn every_page_is_drawn_in_a_hidden_window() {

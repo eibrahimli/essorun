@@ -416,6 +416,64 @@ fn view_bounds_resize_the_grid() {
 }
 
 #[test]
+fn edit_menu_commands_and_shortcuts_reach_the_terminal() {
+    use crate::testing::choose_edit;
+    use gpui_kit::ClipboardItem;
+
+    let mut terminal = None;
+    let mut hidden = Hidden::layout(Theme::Dark, WIDTH, HEIGHT, |window, cx| {
+        let start = Start {
+            program: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "/bin/stty raw -echo; printf 'ready'; exec /bin/cat".into(),
+            ],
+            folder: Some("/tmp".into()),
+        };
+        let entity = cx.new(|cx| Terminal::new(start, window, cx));
+        terminal = Some(entity.clone());
+        entity.into()
+    });
+    let terminal = terminal.unwrap();
+    wait(&mut hidden, |cx| output(&terminal, cx).contains("ready"));
+    hidden.update(|window, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("menu paste".into()));
+        choose_edit("Paste", window, cx);
+    });
+    wait(&mut hidden, |cx| {
+        output(&terminal, cx).contains("menu paste")
+    });
+    hidden.update(|window, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(" key paste".into()));
+        assert!(window.dispatch_keystroke(Keystroke::parse("cmd-v").unwrap(), cx));
+    });
+    wait(&mut hidden, |cx| {
+        output(&terminal, cx).contains("key paste")
+    });
+    for by_menu in [true, false] {
+        hidden.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("old clipboard".into()));
+            if by_menu {
+                choose_edit("Select All", window, cx);
+                choose_edit("Copy", window, cx);
+            } else {
+                for key in ["cmd-a", "cmd-c"] {
+                    assert!(window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx));
+                }
+            }
+        });
+        hidden.update(|window, cx| {
+            window.render_frame(cx);
+            let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+            assert_eq!(copied, "readymenu paste key paste");
+            // Clear the selection before trying the other route.
+            terminal.update(cx, |terminal, cx| terminal.scroll_to_input(cx));
+            window.render_frame(cx);
+        });
+    }
+}
+
+#[test]
 fn copies_a_drag_selection_from_scrollback() {
     use gpui_kit::{
         MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta,
