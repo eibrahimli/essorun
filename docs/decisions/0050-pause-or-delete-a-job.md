@@ -20,4 +20,4 @@ A job is not always needed, for example during a holiday. Pausing keeps its sett
 ## What follows
 
 - The daemon has to support both, because [it keeps the schedule](0009-daemon-runs-jobs.md).
-- [Decision 0055](0055-what-stays-when-a-job-is-removed.md) says what is kept when a job is removed.
+- [Decision 0062](0062-what-stays-when-a-job-is-removed.md) says what is kept when a job is removed.
