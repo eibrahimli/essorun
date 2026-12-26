@@ -173,7 +173,7 @@ The phone apps, versions for Windows and Linux, moving a running session between
 
 | Step | Status |
 | --- | --- |
-| M1. Proof | Not started |
+| M1. Proof | Built. The [results](../results/mac-app-proof.md) wait for the decision of the maintainer |
 | M2. Building blocks | Not started |
 | M3. Window | Not started |
 | M4. Sessions | Not started |
