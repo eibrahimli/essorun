@@ -13,8 +13,8 @@ use tokio::time::Instant;
 use crate::{
     Error, Project, Remote, Result, Workspace,
     address::{TARGET, Way, without_login},
-    git::{Git, Input, line, run, run_alone},
-    newest::{not_reached, remote_of, ssh_command},
+    git::{Git, Input, line, run_alone},
+    newest::{self, missing_remote_branch, not_reached, remote_of, ssh_command},
     pull_request::repository,
 };
 
@@ -56,6 +56,16 @@ pub async fn new_commit(project: &Project, workspace: &Workspace) -> Result<Opti
 }
 
 pub async fn remote(project: &Project) -> Result<Option<Remote>> {
+    Ok(destination(project).await?.map(|found| found.remote))
+}
+
+pub(super) struct Destination {
+    pub remote: Remote,
+    pub tracking: newest::Remote,
+    pub fetched: String,
+}
+
+async fn destination(project: &Project) -> Result<Option<Destination>> {
     let git = Git::new(&project.git_folder);
     let main = &project.main_branch;
     let Some(remote) = remote_of(&git, main).await? else {
@@ -98,16 +108,40 @@ pub async fn remote(project: &Project) -> Result<Option<Remote>> {
     let there = match there {
         None => {
             let key = format!("remote.{name}.url");
-            let written = ask(&["config", "--get", &key]).await?;
-            repository(&written.concat()).await
+            let written = ask(&["config", "--get-all", &key]).await?;
+            match written.first() {
+                Some(first) => repository(first).await,
+                None => None,
+            }
         }
         there => there,
     };
-    Ok(Some(Remote {
-        address: address.clone(),
-        main_branch: remote.branch,
-        repository: there,
+    Ok(Some(Destination {
+        remote: Remote {
+            address: address.clone(),
+            main_branch: remote.branch.clone(),
+            repository: there,
+        },
+        tracking: remote,
+        fetched,
     }))
+}
+
+/// A new login for the same place is fine, and only the new one may work.
+pub(super) async fn saved_destination(project: &Project, saved: &Remote) -> Result<Destination> {
+    let place = |remote: &Remote| without_login(&remote.address).0;
+    let same = |now: &Destination| {
+        place(&now.remote) == place(saved)
+            && match (&now.remote.repository, &saved.repository) {
+                (Some(now), Some(saved)) => now.eq_ignore_ascii_case(saved),
+                (None, None) => true,
+                _ => false,
+            }
+    };
+    destination(project)
+        .await?
+        .filter(same)
+        .ok_or_else(|| Error::NotPublished(OTHER_REMOTE.into()))
 }
 
 /// Who works with a copy of a project fetches from the project and pushes to the
@@ -137,22 +171,20 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// they are all that we can know.
 pub async fn run_branches(project: &Project, remote: &Remote) -> Result<Vec<String>> {
     let git = Git::new(&project.git_folder);
-    let mut all = Vec::new();
-    if let Some(known) = remote_of(&git, &project.main_branch).await? {
-        let place = format!("refs/remotes/{}/", known.name);
-        let list = [
-            "for-each-ref",
-            "--format=%(refname)",
-            &format!("{place}essorun/"),
-        ];
-        let names = git.run("list the branches of the remote", &list).await?;
-        let names = String::from_utf8_lossy(&names).into_owned();
-        let names = names.lines().filter_map(|name| name.strip_prefix(&place));
-        all.extend(names.map(str::to_owned));
-    }
+    let now = saved_destination(project, remote).await?;
+    let place = format!("refs/remotes/{}/", now.tracking.name);
+    let list = [
+        "for-each-ref",
+        "--format=%(refname)",
+        &format!("{place}essorun/"),
+    ];
+    let names = git.run("list the branches of the remote", &list).await?;
+    let names = String::from_utf8_lossy(&names);
+    let names = names.lines().filter_map(|name| name.strip_prefix(&place));
+    let mut all: Vec<_> = names.map(str::to_owned).collect();
     let look = ["ls-remote", "--quiet", "--", TARGET, "refs/heads/essorun/*"];
     let end = Instant::now() + PATIENCE;
-    let found = talk(project, remote, &look, end, PATIENCE).await;
+    let found = talk(project, &now.remote.address, &look, end, PATIENCE).await;
     let found = found.unwrap_or_default();
     let names = String::from_utf8_lossy(&found).into_owned();
     let names = names.lines().filter_map(|line| line.split_once('\t'));
@@ -170,34 +202,22 @@ pub async fn push(
     longest: Duration,
 ) -> Result<()> {
     let git = Git::new(&project.git_folder);
-    // The user can have changed all of this since the run began. A new login for the
-    // same place is fine, and only the new one works.
-    if let Some(now) = remote_of(&git, &project.main_branch).await? {
-        pushes_to(&git, &now.name, &workspace.branch).await?;
-    }
-    let place = |remote: &Remote| without_login(&remote.address).0;
-    let now = self::remote(project).await?;
-    let Some(now) = now.filter(|now| place(now) == place(remote)) else {
-        return Err(Error::NotPublished(OTHER_REMOTE.into()));
-    };
-    let remote = &Remote {
-        address: now.address,
-        ..remote.clone()
-    };
+    let now = saved_destination(project, remote).await?;
+    pushes_to(&git, &now.tracking.name, &workspace.branch).await?;
+    let address = &now.remote.address;
     let end = Instant::now() + longest;
     let there = format!("refs/heads/{}", workspace.branch);
     let base = format!("refs/heads/{}", remote.main_branch);
     let look = ["ls-remote", "--quiet", "--", TARGET, &there, &base];
-    let found = talk(project, remote, &look, end, longest).await?;
+    let found = talk(project, address, &look, end, longest).await?;
     match branch_at(&found, &there) {
         Some(known) if known == commit => return Ok(()),
         Some(_) => return Err(Error::NotPublished(OTHER_COMMITS.into())),
         None => {}
     }
     let Some(base_at) = branch_at(&found, &base) else {
-        return Err(Error::NotPublished(format!(
-            "The remote has no branch \"{}\" any more, so there is no place for a pull request.",
-            remote.main_branch
+        return Err(Error::NotPublished(missing_remote_branch(
+            &remote.main_branch,
         )));
     };
     let known = format!("{base_at}^{{commit}}");
@@ -216,10 +236,11 @@ pub async fn push(
             TARGET,
             &base,
         ];
-        talk(project, remote, &fetch, end, longest).await?;
+        talk(project, address, &fetch, end, longest).await?;
     }
     only_the_run(&git, project, workspace, text, commit, base_at).await?;
     let what = format!("{commit}:{there}");
+    let lease = format!("--force-with-lease={there}:");
     let push = [
         "-c",
         "push.recurseSubmodules=no",
@@ -229,12 +250,36 @@ pub async fn push(
         "--no-follow-tags",
         "--no-signed",
         "--recurse-submodules=no",
+        &lease,
         "--",
         TARGET,
         &what,
     ];
-    talk(project, remote, &push, end, longest).await?;
+    talk(project, address, &push, end, longest).await?;
     Ok(())
+}
+
+pub async fn check_pushed(
+    project: &Project,
+    remote: &Remote,
+    branch: &str,
+    commit: &str,
+    longest: Duration,
+) -> Result<()> {
+    let now = saved_destination(project, remote).await?;
+    let there = format!("refs/heads/{branch}");
+    let look = ["ls-remote", "--quiet", "--", TARGET, &there];
+    let end = Instant::now() + longest;
+    let found = talk(project, &now.remote.address, &look, end, longest).await?;
+    let why = match branch_at(&found, &there) {
+        Some(known) if known == commit => return Ok(()),
+        Some(_) => "points to another commit",
+        None => "is gone",
+    };
+    Err(Error::NotPublished(format!(
+        "The branch \"{branch}\" on the remote {why}. Restore it to the run's commit {commit}, then \
+         try again."
+    )))
 }
 
 /// Everything that a push sends is either on the main branch of the remote, or it is
@@ -281,9 +326,9 @@ fn branch_at<'a>(refs: &'a [u8], branch: &str) -> Option<&'a str> {
     })
 }
 
-const OTHER_REMOTE: &str = "The remote of this project is not the one with which the run began. So \
-    nothing was pushed, and the work is only on this machine. Set the old address again with git \
-    remote set-url, or push the branch by hand.";
+const OTHER_REMOTE: &str = "The remote of this project is not the one with which the run began. \
+    This try sent nothing. An earlier push may already be on the original remote. Set the old \
+    address again with git remote set-url.";
 
 const OTHER_COMMITS: &str = "The remote already has this branch with other commits, and Essorun \
     never overwrites anything. Give that branch another name on the remote.";
@@ -291,25 +336,13 @@ const OTHER_COMMITS: &str = "The remote already has this branch with other commi
 /// Runs a Git command that goes to the remote.
 async fn talk(
     project: &Project,
-    remote: &Remote,
+    address: &str,
     args: &[&str],
     end: Instant,
     longest: Duration,
 ) -> Result<Vec<u8>> {
     let git = Git::new(&project.git_folder);
-    let way = Way::to(&remote.address);
-    // The rules of the user can lead to this address, and from it to another one. Git
-    // follows only one of them, and that would be the second one now.
-    let ask = way.command(&git, &["ls-remote", "--get-url", TARGET])?;
-    let real = run(ask, Input::Nothing).await?;
-    if line(&real.output) != way.address {
-        return Err(Error::NotPublished(
-            "The insteadOf settings of Git lead from the address of this remote to another one. \
-             Nothing was pushed. Change them with git config."
-                .into(),
-        ));
-    }
-    let mut command = way.command(&git, args)?;
+    let mut command = Way::to(address).checked_command(&git, args).await?;
     // The address can be a folder next to the project.
     command.current_dir(&project.folder);
     if let Some(ssh) = ssh_command(&git).await? {
@@ -318,7 +351,7 @@ async fn talk(
     let left = end.saturating_duration_since(Instant::now());
     let Some(answer) = run_alone(left, command, Input::Nothing).await? else {
         return Err(Error::NotPublished(format!(
-            "The branch could not be pushed within {} seconds.",
+            "The remote did not answer within {} seconds.",
             longest.as_secs()
         )));
     };
@@ -332,7 +365,7 @@ async fn talk(
 fn reason(errors: &[u8]) -> String {
     let text = String::from_utf8_lossy(errors).to_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
-    if has(&["non-fast-forward", "fetch first"]) {
+    if has(&["non-fast-forward", "fetch first", "stale info"]) {
         return OTHER_COMMITS.into();
     }
     if has(&["lfs"]) {
@@ -346,7 +379,7 @@ fn reason(errors: &[u8]) -> String {
             .into();
     }
     let why = not_reached(&text).unwrap_or_else(|| "try it by hand to see why".into());
-    format!("The branch could not be pushed: {why}.")
+    format!("Git could not talk to the remote: {why}.")
 }
 
 #[cfg(test)]

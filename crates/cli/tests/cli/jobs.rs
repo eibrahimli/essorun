@@ -291,6 +291,18 @@ fn the_last_step_can_be_tried_again_after_the_job_is_removed() {
     );
 }
 
+#[test]
+fn retry_with_a_run_option_requires_the_named_job() {
+    let machine = Machine::running();
+    let run = run_without_a_commit(&machine, "nightly", 0);
+    machine.settled(&run);
+    commits_work(&machine, true);
+
+    let reply = machine.essorun(&["job", "retry", "typo", "--run", &run]);
+    assert!(!reply.worked, "{}", reply.out);
+    assert!(reply.error.contains("typo"), "{}", reply.error);
+}
+
 /// When the letters fit several runs, nobody knows which one is meant.
 #[test]
 fn letters_that_fit_several_runs_do_nothing() {

@@ -79,6 +79,17 @@ impl Sample {
     /// A project without a remote.
     fn alone() -> Self {
         let (temp, folder) = folder();
+        Self::in_folder(temp, folder)
+    }
+
+    /// Git commands that do not need the fence can also use a temporary folder.
+    fn in_temp() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        Self::in_folder(temp, folder)
+    }
+
+    fn in_folder(temp: TempDir, folder: PathBuf) -> Self {
         let project = folder.join("project");
         fs::create_dir(&project).unwrap();
         sh(&project, SETUP);
@@ -91,9 +102,12 @@ impl Sample {
 
     /// A project that was pushed to a remote, in which there is a newer commit.
     fn with_remote() -> Self {
-        let sample = Self::alone();
+        Self::alone().add_remote()
+    }
+
+    fn add_remote(self) -> Self {
         sh(
-            &sample.folder,
+            &self.folder,
             "git clone -q --bare project remote.git && cd project &&
              git remote add origin ../remote.git && git fetch -q &&
              git branch -q --set-upstream-to=origin/main main && git remote set-head origin main &&
@@ -101,7 +115,7 @@ impl Sample {
              git config user.name Bob && git config user.email bob@example.org &&
              echo new > newer && git add newer && git commit -q -m newer && git push -q origin main",
         );
-        sample
+        self
     }
 
     async fn open(&self) -> Project {
@@ -330,10 +344,11 @@ async fn a_start_for_a_pull_request_is_always_on_the_remote() {
     needs_fence!();
     let sample = Sample::with_remote();
     let project = sample.open().await;
+    let remote = project.remote().await.unwrap().unwrap();
     sample.git("commit -q --allow-empty -m private");
     let make = async |name: &str| {
         let place = sample.place(name);
-        let made = project.create_from(&place, name, &[], true).await;
+        let made = project.create_for_run(&place, name, &[], &remote).await;
         made.map(|(workspace, source)| (workspace.start, source))
     };
     let theirs = sh(&sample.folder.join("colleague"), "git rev-parse HEAD");
@@ -353,8 +368,22 @@ async fn a_start_for_a_pull_request_is_always_on_the_remote() {
     assert!(why.contains("Try git fetch by hand"), "{why}");
     assert!(!sample.place("d").exists());
     sample.git("remote remove origin");
+    assert_eq!(project.remote().await.unwrap(), None);
     let why = reason(make("e").await);
-    assert!(why.contains("has no remote"), "{why}");
+    assert!(why.contains("git remote set-url"), "{why}");
+    assert!(!sample.place("e").exists());
+}
+
+#[tokio::test]
+async fn an_empty_remote_explains_how_to_make_the_first_pull_request_possible() {
+    let sample = Sample::in_temp();
+    sh(&sample.folder, "git init -q --bare -b main empty.git");
+    sample.git("remote add origin ../empty.git");
+
+    let project = sample.open().await;
+    let remote = project.remote().await.unwrap().unwrap();
+    let why = reason(project.run_start(&remote).await);
+    assert!(why.contains("Push") && why.contains("main"), "{why}");
 }
 
 /// The project asks a fetch to overwrite the user's branches, and has a hook.
@@ -1624,6 +1653,74 @@ async fn a_project_that_pushes_to_a_copy_is_refused() {
     }
 }
 
+/// A new run branch has no override for the default push remote.
+#[tokio::test]
+async fn a_fork_as_push_default_is_refused_even_when_main_pushes_to_origin() {
+    let sample = Sample::in_temp().add_remote();
+    sample.git("remote add fork ../fork.git");
+    sample.git("config remote.pushDefault fork");
+    sample.git("config branch.main.pushRemote origin");
+    assert_eq!(
+        sample.git("rev-parse --symbolic-full-name '@{push}'"),
+        "refs/remotes/origin/main"
+    );
+
+    let project = sample.open().await;
+    let why = reason(project.remote().await);
+    assert!(why.contains("remote.pushDefault"), "{why}");
+}
+
+/// The remote can get a branch between listing it and sending the commit.
+#[tokio::test]
+async fn a_push_never_updates_a_branch_created_after_the_remote_check() {
+    let sample = Sample::in_temp().add_remote();
+    let project = sample.open().await;
+    let workspace = Workspace {
+        folder: sample.project.clone(),
+        branch: "essorun/job/a".into(),
+        start: sample.git("fetch -q origin && git rev-parse origin/main"),
+    };
+    sample.git(&format!("switch -q -c {} origin/main", workspace.branch));
+    fs::write(workspace.folder.join("new"), "x").unwrap();
+    let commit = sample.git(&format!(
+        "add new && git commit -q -m '{LINE}' && git rev-parse HEAD"
+    ));
+    let remote_folder = sample.folder.join("remote.git");
+    let ssh = sample.folder.join("ssh");
+    fs::write(
+        &ssh,
+        format!(
+            r#"#!/bin/sh
+cd {} || exit 1
+case "$2" in
+  git-receive-pack*)
+    git --git-dir=remote.git update-ref refs/heads/{} refs/heads/main || exit 1
+    ;;
+esac
+exec sh -c "$2"
+"#,
+            quoted(&sample.folder),
+            workspace.branch,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    sample.git("config ssh.variant simple");
+    sample.git(&format!("config core.sshCommand {}", quoted(&ssh)));
+    sample.git("remote set-url origin test:remote.git");
+    let remote = project.remote().await.unwrap().unwrap();
+    let result = project
+        .push(&remote, &workspace, LINE, &commit, Duration::from_secs(10))
+        .await;
+    let base = sh(&remote_folder, "git rev-parse main");
+    let there = sh(
+        &remote_folder,
+        &format!("git rev-parse {}", workspace.branch),
+    );
+    assert_eq!(there, base, "push returned {result:?}");
+    assert!(result.is_err(), "push returned {result:?}");
+}
+
 /// A new login for the same place is no other place. The old one may not work any more.
 #[tokio::test]
 async fn a_push_needs_the_same_remote_as_at_the_start() {
@@ -1681,6 +1778,28 @@ async fn two_rules_for_an_address_do_not_lead_to_another_place() {
     assert_eq!(sh(&other, "git for-each-ref refs/heads/essorun"), "");
 }
 
+/// A rule for another address must not take effect when the login is stripped.
+#[tokio::test]
+async fn stripping_a_username_does_not_change_the_fetch_destination() {
+    let sample = Sample::in_temp().add_remote();
+    let cached = sample.git("rev-parse origin/main");
+    let other = sample.folder.join("remote.git");
+    assert_ne!(sh(&other, "git rev-parse main"), cached);
+    sample.git("remote set-url origin http://ada@127.0.0.1:1/my-app.git");
+    sample.git(&format!(
+        "config url.{}.insteadOf http://127.0.0.1:1/my-app.git",
+        other.display()
+    ));
+
+    let project = sample.open().await;
+    let remote = project.remote().await.unwrap().unwrap();
+    let started = project.run_start(&remote).await;
+    assert_eq!(sample.git("rev-parse origin/main"), cached, "{started:?}");
+    if let Ok((commit, source)) = started {
+        assert_eq!(commit, cached, "{source:?}");
+    }
+}
+
 /// Git's own manual shows how to shorten an address, such as `gh:owner/name`.
 #[tokio::test]
 async fn a_short_address_leads_to_the_right_repository() {
@@ -1699,6 +1818,25 @@ async fn a_short_address_leads_to_the_right_repository() {
     sample.git(&format!("config {rule} https://github.com/ada/my-app.git"));
     let remote = sample.open().await.remote().await.unwrap().unwrap();
     assert_eq!(Path::new(&remote.address), copy);
+    assert_eq!(remote.repository.as_deref(), Some("github.com/ada/my-app"));
+}
+
+/// With several fetch URLs, Git uses the first one and the mirror stands in for
+/// that repository when Essorun makes the pull request.
+#[tokio::test]
+async fn a_mirrored_remote_uses_its_first_fetch_url_for_the_pull_request() {
+    let sample = Sample::in_temp().add_remote();
+    let first = "https://github.com/ada/my-app.git";
+    let other = "https://github.com/bob/other.git";
+    sample.git(&format!("remote set-url origin {first}"));
+    sample.git(&format!("remote set-url --add origin {other}"));
+    sample.git(&format!(
+        "config url.{}.insteadOf {first}",
+        sample.folder.join("remote.git").display()
+    ));
+    sample.git(&format!("config remote.origin.pushurl {first}"));
+
+    let remote = sample.open().await.remote().await.unwrap().unwrap();
     assert_eq!(remote.repository.as_deref(), Some("github.com/ada/my-app"));
 }
 
@@ -1762,7 +1900,7 @@ async fn a_password_in_an_address_is_never_an_argument() {
         project.run_branches(&remote).await.unwrap(),
         [] as [&str; 0]
     );
-    let why = reason(project.remote_start().await);
+    let why = reason(project.run_start(&remote).await);
     assert!(!why.contains("pass"), "{why}");
     let seen = watch.join().unwrap();
     assert_eq!(
