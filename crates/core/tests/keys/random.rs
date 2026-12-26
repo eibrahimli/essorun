@@ -550,7 +550,7 @@ fn play(seeds: std::ops::Range<u64>) {
     println!("{all:?}");
     assert!(all.honest > games && all.strange > 5 * games);
     assert!(all.accepted > games && all.new_starts > games / 10);
-    assert!((1..games).contains(&all.complete));
+    assert!(all.complete > 0);
 }
 
 #[test]

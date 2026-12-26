@@ -445,8 +445,8 @@ impl DeviceList {
     }
 
     /// One for each link after this number, oldest first. Show them to the user,
-    /// and save the last number after that. Somebody new begins with the number
-    /// of its first list.
+    /// and save the last number after that. After a pairing and after a new start,
+    /// begin with the number of the first list, because each chain has its own.
     pub fn changes_since(&self, number: u64) -> Vec<ListChanges> {
         let links = self.chain.links();
         let known = usize::try_from(number).unwrap_or(usize::MAX);
