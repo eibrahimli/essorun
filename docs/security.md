@@ -2,7 +2,7 @@
 
 Everything you send to an agent, and everything it answers, is locked before it leaves your device or the machine that runs the agent. This is called end-to-end encryption. The server passes messages along but cannot read them.
 
-The choices behind this page are [0008](decisions/0008-private-server.md), [0013](decisions/0013-end-to-end-encryption.md), [0014](decisions/0014-notifications-without-private-text.md), [0051](decisions/0051-choose-the-permission-mode.md) and [0052](decisions/0052-permission-modes-for-jobs.md).
+The choices behind this page are [0008](decisions/0008-private-server.md), [0013](decisions/0013-end-to-end-encryption.md), [0014](decisions/0014-notifications-without-private-text.md), [0051](decisions/0051-choose-the-permission-mode.md), [0052](decisions/0052-permission-modes-for-jobs.md) and [0056](decisions/0056-chat-or-terminal.md).
 
 ## What must be true
 
@@ -11,7 +11,7 @@ The choices behind this page are [0008](decisions/0008-private-server.md), [0013
 - Losing a phone does not mean losing your history.
 - A notification never shows private text.
 - We use [well-known, reviewed encryption libraries](decisions/0032-encryption-library.md) and never invent our own encryption.
-- An agent cannot read the daemon's keys, although both run as the same user ([decision 0030](decisions/0030-daemon-runs-as-the-user.md)). [YOLO](#yolo) is an exception, and the other permission modes still [have to be tested](open-questions.md#safety).
+- An agent cannot read the daemon's keys, although both run as the same user ([decision 0030](decisions/0030-daemon-runs-as-the-user.md)). [YOLO](#yolo) and [terminals](#terminals) are exceptions, and the other permission modes still [have to be tested](open-questions.md#safety).
 
 ## Keys
 
@@ -111,6 +111,15 @@ YOLO is a [permission mode](ui.md#permission-modes) that the user can choose for
 Someone who gets the keys of the daemon can read the sessions of that machine, but not those of other machines. The main key is not on a VPS. On a computer with the desktop app, YOLO can also put the main key at risk.
 
 An agent can be tricked by a text that it reads, for example on a website. In YOLO, no question stops it then. So YOLO is safest on a machine that holds nothing important.
+
+## Terminals
+
+The user can open a [terminal](decisions/0056-chat-or-terminal.md) in the Mac app. What is typed and shown there is private text, so it is locked like a message.
+
+- **A plain terminal** can do everything that the user can do on that machine, like a login over SSH. It can also read the keys of the daemon.
+- **An agent in its own terminal** starts in the [permission mode](ui.md#permission-modes) that the user chose. After that it follows its own settings, and Essorun cannot check them. Whether the daemon's keys can stay hidden from it is an [open question](open-questions.md#safety). Until that is answered, treat it like YOLO.
+
+So whoever can use one of your connected computers can also use your machines. [Remove a lost device](#getting-back-in-after-losing-a-phone) quickly.
 
 ## How we check it
 

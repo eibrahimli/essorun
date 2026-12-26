@@ -10,7 +10,7 @@ It is for people whose agents should keep working when their own computer is clo
 | --- | --- |
 | Choose where work runs | You pick the machine, project, agent, model, reasoning and [permission mode](ui.md#permission-modes) for each session. Your own computer and a server can both run agents |
 | Continue anywhere | You see running and earlier sessions on every device. You can continue, archive or delete them |
-| Keep work apart | Each session has its own copy of the project. Your original folder stays as it is |
+| Keep work apart | Each session has its own copy of the project, and your original folder stays as it is. On the Mac, you can [turn this off](decisions/0057-new-worktree-checkbox.md) for a session |
 | Run on a schedule | Work starts by itself at the times you choose, and you can see its history, result and changes |
 | Ask at the right moment | You are told when work is finished, has failed, or needs an answer or permission |
 | Show real choices | The models and settings come from the installed agent, not from a fixed list |
@@ -26,7 +26,7 @@ It is for people whose agents should keep working when their own computer is clo
 | Mac | Daemon, command-line tool and desktop app |
 | Android | Phone app |
 
-The agents are listed in the [README](../README.md#supported-agents). The order of work is in [decision 0034](decisions/0034-design-the-apps-now.md).
+The agents are listed in the [README](../README.md#supported-agents). The order of work is in [decision 0059](decisions/0059-start-the-mac-app-now.md).
 
 **Later:** an iPhone app, moving a running session to another machine, and notifications that show the real text.
 
@@ -44,6 +44,6 @@ The agents are listed in the [README](../README.md#supported-agents). The order 
 | Workspace | A separate working copy of a project on one machine |
 | Agent | The coding agent that does the work |
 | Model | The AI model that the agent uses |
-| Session | One conversation with an agent, in its own workspace |
+| Session | One conversation with an agent, usually in its own workspace |
 | Job | Work that starts by itself at the times you choose |
 | Run | One time that a job was carried out, with its own history and result |

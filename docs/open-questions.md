@@ -7,6 +7,7 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - How are sessions backed up?
 - Which package cache does the setup command use? The builder [suggests](decisions/0019-commands-in-a-sandbox.md) one that belongs to Essorun. This is how it is built now.
 - Should Essorun fill Git submodules when it makes a workspace? Today it leaves their folders empty.
+- A session without a [worktree of its own](decisions/0057-new-worktree-checkbox.md) works next to the user's own changes. How does the list of changed files show only what the agent changed?
 - When the local main branch has commits that the remote one does not have, which one is the newest? Today a workspace starts from the local one, because nothing is missing in it. When both have their own commits, the remote one counts ([decision 0021](decisions/0021-newest-main-branch.md)).
 - How does the work of a normal session become a commit? A job [commits by itself](decisions/0016-job-results.md). In a normal session the user does it in the workspace for now. The builder suggests a command and a button for it.
 
@@ -20,6 +21,7 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - May an agent use the user's own skills, hooks and servers again? They are [off](results/step-1-proof.md#what-this-costs), because they run outside the sandbox.
 - Should a run whose work changes workflow files wait for the user before it is pushed? Today it does not wait, and GitHub can [run these files](security.md#jobs-that-make-a-pull-request) as soon as the branch is there.
 - Can the daemon's keys be protected while an agent runs in [YOLO](security.md#yolo)?
+- Can the daemon's keys be protected from an agent in [its own terminal](security.md#terminals)?
 - Do the walls of Essorun stay in every other [permission mode](ui.md#permission-modes)? Step 1 tested only one mode of Codex and one of Claude Code.
 
 ## Moving a running session
@@ -32,6 +34,11 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - Which terminal component does the desktop app use?
 - How are the apps signed and updated?
 - How do people who run their own server get phone notifications?
+- Does the phone get the same choice of [chat or terminal](decisions/0056-chat-or-terminal.md) as the Mac? Its drawings still show the first idea: the agent's terminal takes the place of the chat.
+- Does the phone get the checkbox for a [new worktree](decisions/0057-new-worktree-checkbox.md) and the [buttons below the box](decisions/0058-buttons-below-the-message-box.md)?
+- Can every agent open a copy of a conversation? Codex, Claude Code and OpenCode have a command for it. The help of Gemini CLI and Antigravity CLI names none. The suggestion is to show **Open a copy** only where it works. It was not tried with any agent yet.
+- How does each agent get the model, the reasoning and the permission mode when its [terminal](decisions/0056-chat-or-terminal.md) starts? According to their help, Claude Code and Antigravity CLI accept all three. Codex has no option for the reasoning, only a setting. For Gemini CLI, no option for the reasoning was found. For OpenCode, only the model was found. None of this was tried yet.
+- Can Essorun see that an agent in its own terminal waits for the user? Some agents can send a signal for this. It was not tried yet.
 - When a job is deleted, what happens to a run that is still working? Today it goes on to its end.
 
 The [drawings of the apps](ui.md) also contain these suggestions. Which of them do we want?
@@ -46,6 +53,16 @@ The [drawings of the apps](ui.md) also contain these suggestions. Which of them 
 - A new session starts in a mode that asks before risky steps: Workspace access for Codex, Accept edits for Claude Code and Antigravity CLI, Auto Edit for Gemini CLI, and Ask for OpenCode. The normal mode of OpenCode, Build, asks almost nothing.
 - YOLO counts for one session only. The next one starts in the normal way again.
 - Choosing YOLO for a session shows a warning first. The texts of both warnings, for a session and for a job, are suggestions too.
+- A part of the [split Mac window](decisions/0055-split-the-window-freely.md) is never smaller than about 280 × 160.
+- The Mac app opens with the same parts and tabs as last time.
+
+These questions came up in the [plan for the Mac app](plans/mac-app.md), which says before which step each one needs an answer:
+
+- Which earlier sessions does the list on the left show? The drawings show only the newest one of a project. The suggestion is every session that changed in the last 24 hours. The project page shows all of them.
+- When does a finished or failed job leave "Needs you"? The suggestion is when the user has opened the run, on any device. The daemon has to remember this.
+- How long does a terminal stay open? The suggestion is until the user closes it, its program ends, or the daemon stops. Closing the app does not end it.
+- Does the Mac app bring the daemon and the command-line tool with it? The suggestion is yes, because all three must have the same version.
+- Which Macs can use the app? The suggestion is macOS 15 or newer, because that is the oldest one that GitHub offers for tests, and only Apple chips at first.
 
 ## Logo and name
 
