@@ -86,8 +86,13 @@ pub fn open_shared(key: &[u8; 32], place: &str, locked: &[u8]) -> Vec<u8> {
         .unwrap()
 }
 
+pub const MACHINE: u8 = 1;
+pub const COMPUTER: u8 = 2;
+pub const PHONE: u8 = 3;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct M {
+    pub kind: u8,
     pub id: [u8; 16],
     pub signer: [u8; 32],
     pub receiver: [u8; 32],
@@ -97,8 +102,9 @@ pub struct M {
 
 impl M {
     /// Somebody new with this device keys.
-    pub fn new(id: &str, device: DeviceId, added_by: &SigningKey) -> Self {
+    pub fn new(kind: u8, id: &str, device: DeviceId, added_by: &SigningKey) -> Self {
         Self {
+            kind,
             id: id.as_bytes().try_into().unwrap(),
             signer: device.signer.to_bytes(),
             receiver: device.receiver.to_bytes(),
@@ -109,6 +115,7 @@ impl M {
 
     fn read(cut: &mut Cut<'_>) -> Self {
         Self {
+            kind: cut.array::<1>()[0],
             id: cut.array(),
             signer: cut.array(),
             receiver: cut.array(),
@@ -119,7 +126,7 @@ impl M {
 
     pub fn write(&self) -> Vec<u8> {
         let keys = [self.signer, self.receiver, self.added_by, self.name];
-        [&self.id[..], &keys.concat()].concat()
+        [&[self.kind], &self.id[..], &keys.concat()].concat()
     }
 }
 

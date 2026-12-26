@@ -61,7 +61,7 @@ fn f01_a_machine_of_a_bad_computer_spoils_no_session_of_another_machine() {
     }
     let gone = [fake.signer(), w.office.signer(), w.vps.signer()];
     remove_all(&mut w.mac, &mut w.server, &gone, None);
-    let watch = w.mac.pair(&mut w.server, Who::Device, "watch");
+    let watch = w.mac.pair(&mut w.server, Who::Phone, "watch");
     let old = w.server.restore(&w.words).unwrap();
     for list in [&w.mac.list, &watch.list, &old] {
         assert_eq!(heaps[0].read(list).unwrap(), ["sold"]);
@@ -155,14 +155,14 @@ fn f04_a_new_start_takes_no_words_that_somebody_else_set() {
         }
         // Also somebody who only typed them, on a new device.
         let old = w.server.restore(&second).unwrap();
-        let (keys, new) = somebody(Who::Device, "new");
+        let (keys, new) = somebody(Who::Computer, "new");
         let start = old.start_again(&new, &keys.signing, words).map(drop);
         assert_eq!(start, Err(CannotLock::WordsNeeded));
     }
     // The first device of all made the words, and is gone since then.
     let words = RecoveryKey::random();
-    let (mut office, mut server) = start("office", &words);
-    let mut mac = office.pair(&mut server, Who::Device, "mac");
+    let (mut office, mut server) = start(Who::Computer, "office", &words);
+    let mut mac = office.pair(&mut server, Who::Computer, "mac");
     let own = RecoveryKey::random();
     remove_all(&mut mac, &mut server, &[office.signer()], Some(&own));
     let again = mac.start_again(&words).map(drop);
@@ -262,7 +262,7 @@ fn f09_the_user_sees_every_link_once_also_with_crashes() {
     let mut shown = w.mac.list.number();
     let mut seen = Vec::new();
     for round in 0..6 {
-        let new = somebody(Who::Device, "thief").1;
+        let new = somebody(Who::Phone, "thief").1;
         w.phone.change(&mut w.server, Edit::Add(&new));
         w.mac.follow(&w.server).unwrap();
         restart(&mut w.mac);
@@ -284,7 +284,7 @@ fn f09_the_user_sees_every_link_once_also_with_crashes() {
 #[test]
 fn f10_a_device_that_was_off_hears_that_somebody_used_the_words() {
     let mut w = World::new();
-    let (id, signer) = (Id::random(), somebody(Who::Device, "x").1.device.signer);
+    let (id, signer) = (Id::random(), somebody(Who::Computer, "x").1.device.signer);
     let let_in = w.server.ask_to_be_let_in(&w.words, &id, signer).unwrap();
     w.server.let_in(&let_in).unwrap();
     let number = w.server.head().number();
@@ -416,7 +416,7 @@ fn f16_an_offer_of_a_machine_never_gets_the_main_key() {
     let (keys, pi) = somebody(Who::Machine, "pi");
     let code = PairingCode::random();
     let offer = pi.offer(&code).unwrap();
-    let as_device = UnconfirmedOffer::open(&code, Who::Device, &offer);
+    let as_device = UnconfirmedOffer::open(&code, Who::Computer, &offer);
     assert_eq!(as_device, Err(Refused::OtherKind));
     let known = UnconfirmedOffer::open(&code, Who::Machine, &offer).unwrap();
     let change = w.mac.make(Edit::Add(&known.user_agreed()));
@@ -436,7 +436,7 @@ fn f17_a_removed_device_is_no_stranger_also_after_a_new_start() {
     for signer in gone.into_iter().chain([w.office.signer()]) {
         assert_eq!(server.role(signer), Some(Role::Removed));
     }
-    let nobody = somebody(Who::Device, "x").1.device.signer;
+    let nobody = somebody(Who::Computer, "x").1.device.signer;
     assert_eq!(server.role(nobody), None);
 }
 
@@ -450,10 +450,10 @@ fn f18_no_log_shows_a_name() {
         RecoveryKey::random().public().signer,
     );
     w.server.let_in(&let_in.unwrap()).unwrap();
-    let (_, new) = somebody(Who::Device, "secretname");
+    let (_, new) = somebody(Who::Computer, "secretname");
     let code = PairingCode::random();
     let offer = new.offer(&code).unwrap();
-    let offer = UnconfirmedOffer::open(&code, Who::Device, &offer);
+    let offer = UnconfirmedOffer::open(&code, Who::Computer, &offer);
     let change = w.mac.make(Edit::Add(&new));
     w.mac.change(&mut w.server, Edit::Add(&new));
     let view = w.office.view(&w.server);
@@ -479,7 +479,7 @@ fn f18_no_log_shows_a_name() {
 #[test]
 fn f19_a_first_link_names_nothing_before_it() {
     let words = RecoveryKey::random();
-    let (keys, known) = somebody(Who::Device, "mac");
+    let (keys, known) = somebody(Who::Computer, "mac");
     let start = DeviceList::start(&known, &keys.signing, &words).unwrap();
     let mut forged = Forged::of(&start);
     assert!(ServerState::start(&forged.sign(&keys.signing, Some(&words))).is_ok());

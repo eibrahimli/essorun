@@ -49,7 +49,7 @@ fn a_device_knows_after_a_crash_what_became_of_its_change() {
 fn of_two_changes_at_the_same_time_only_the_first_counts() {
     let mut w = World::new();
     let first = w.office.make(Edit::NewMain);
-    let watch = somebody(Kind::Device, "watch").1;
+    let watch = somebody(Kind::Phone, "watch").1;
     let second = w.mac.make(Edit::Add(&watch));
     assert_eq!(first.link().number(), second.link().number());
     w.server.apply(&first.to_bytes()).unwrap();
@@ -147,7 +147,7 @@ fn every_older_server_can_be_repaired() {
 fn a_change_is_still_shown_after_a_crash() {
     let mut w = World::new();
     let shown = w.mac.list.number();
-    let thief = somebody(Kind::Device, "thief").1;
+    let thief = somebody(Kind::Phone, "thief").1;
     w.phone.change(&mut w.server, Edit::Add(&thief));
     w.phone.change(&mut w.server, Edit::NewMain);
     w.mac.follow(&w.server).unwrap();
@@ -249,7 +249,7 @@ fn a_device_says_who_did_what() {
     let words = RecoveryKey::random();
     w.office.change(&mut w.server, Edit::NewWords(&words));
     w.mac.follow(&w.server).unwrap();
-    let watch = somebody(Kind::Device, "watch").1;
+    let watch = somebody(Kind::Phone, "watch").1;
     w.mac.change(&mut w.server, Edit::Add(&watch));
     let office = w.office.signer();
     let news = w.phone.follow(&w.server).unwrap();

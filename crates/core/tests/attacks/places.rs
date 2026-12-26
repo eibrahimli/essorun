@@ -279,7 +279,7 @@ fn a_link_without_its_parts_does_no_lasting_harm() {
         assert_eq!((news.parts, news.refresh), (Parts::Missing, false));
         assert!(!who.list.has_main_key());
     }
-    let watch = somebody(Who::Device, "watch").1;
+    let watch = somebody(Who::Phone, "watch").1;
     w.mac.change(&mut w.server, Edit::Add(&watch));
     let news = w.office.follow(&w.server).unwrap();
     assert_eq!(news.parts, Parts::Good);
@@ -319,7 +319,7 @@ fn a_forgotten_command_of_a_removed_device_does_not_run() {
 fn a_device_that_came_after_the_backup_can_repair_the_server() {
     let mut w = World::new();
     let backup = w.server.to_bytes();
-    let mut laptop = w.mac.pair(&mut w.server, Who::Device, "laptop");
+    let mut laptop = w.mac.pair(&mut w.server, Who::Computer, "laptop");
     let words = RecoveryKey::random();
     let gone = [w.mac.signer(), w.phone.signer(), w.office.signer()];
     remove_all(&mut laptop, &mut w.server, &gone, Some(&words));

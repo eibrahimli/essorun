@@ -13,13 +13,13 @@ use essorun_core::{
 };
 
 use crate::{
-    forge::{Copy, Forged, M, hash, link_of, main_secret, name_of},
+    forge::{COMPUTER, Copy, Forged, M, MACHINE, hash, link_of, main_secret, name_of},
     sessions::Session,
     world::{Person, World, somebody},
 };
 
-pub fn new_member(by: &SigningKey) -> M {
-    M::new(Id::random().as_str(), DeviceKeys::random().id(), by)
+pub fn new_member(kind: u8, by: &SigningKey) -> M {
+    M::new(kind, Id::random().as_str(), DeviceKeys::random().id(), by)
 }
 
 /// Links of the phone, one after the other. The last one is a whole change.
@@ -104,7 +104,7 @@ fn a_flood_of_main_keys_pushes_out_only_what_is_in_the_middle() {
     let after = Session::new(&w.vps, &["after"]);
 
     let old = w.server.restore(&w.words).unwrap();
-    let watch = w.mac.pair(&mut w.server, Kind::Device, "watch");
+    let watch = w.mac.pair(&mut w.server, Kind::Phone, "watch");
     for list in [&old, &watch.list] {
         assert!(before.read(list).is_ok() && after.read(list).is_ok());
         assert_eq!(middle.read(list), Err(Refused::KeyMissing));
@@ -151,7 +151,7 @@ fn a_flood_of_members_pushes_nothing_out_of_a_new_start() {
     let links = flood(&w.office, 300, |forged, number| {
         let keep = usize::from(number < 150);
         forged.link.machines.truncate(keep);
-        forged.link.machines.push(new_member(signing));
+        forged.link.machines.push(new_member(MACHINE, signing));
     });
     give(&mut w.server, links);
     w.office.follow(&w.server).unwrap();
@@ -180,10 +180,10 @@ fn time_of(w: &mut World, count: usize, each: impl FnMut(&mut Forged, usize)) ->
 fn fill(w: &mut World) {
     let signing = SigningKey::from_secret_bytes(&w.office.keys.signing.to_secret_bytes());
     time_of(w, 99 + 97, |forged, number| {
-        let new = new_member(&signing);
+        let new = |kind| new_member(kind, &signing);
         match number < 99 {
-            true => forged.link.machines.push(new),
-            false => forged.link.devices.push(new),
+            true => forged.link.machines.push(new(MACHINE)),
+            false => forged.link.devices.push(new(COMPUTER)),
         }
     });
 }
@@ -194,7 +194,7 @@ fn spoil(w: &mut World, count: usize) -> f64 {
     let signing = SigningKey::from_secret_bytes(&w.office.keys.signing.to_secret_bytes());
     time_of(w, count, |forged, _| {
         forged.link.machines.remove(0);
-        forged.link.machines.push(new_member(&signing));
+        forged.link.machines.push(new_member(MACHINE, &signing));
         forged.link.epoch += 1;
         forged.link.main = DeviceKeys::random().id().receiver.to_bytes();
     })
@@ -297,12 +297,12 @@ fn a_call_takes_a_limited_number_of_links_and_bytes() {
 /// A new start with so many older main keys and former members.
 fn first_link(older: usize, former: usize) -> Vec<u8> {
     let words = RecoveryKey::random();
-    let (keys, known) = somebody(Kind::Device, "mac");
+    let (keys, known) = somebody(Kind::Computer, "mac");
     let start = DeviceList::start(&known, &keys.signing, &words).unwrap();
     let mut forged = Forged::of(&start);
     assert_eq!(forged.link.past, [0; 8]);
     let key = [&1u64.to_be_bytes()[..], &[7; 16]].concat();
-    let member = [vec![1], new_member(&keys.signing).write()].concat();
+    let member = new_member(MACHINE, &keys.signing).write();
     let count = |count: usize| (count as u32).to_be_bytes();
     let keys_part = [&count(older)[..], &key.repeat(older)].concat();
     forged.link.past = [&keys_part[..], &count(former), &member.repeat(former)].concat();

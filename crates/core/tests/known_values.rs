@@ -226,10 +226,10 @@ fn known(kind: Kind, id: Id, keys: &DeviceKeys, name: &str) -> Known {
 }
 
 fn known_mac() -> Known {
-    known(Kind::Device, id("mac0000000000001"), &mac(), "Mac")
+    known(Kind::Computer, id("mac0000000000001"), &mac(), "Mac")
 }
 fn known_phone() -> Known {
-    known(Kind::Device, id("phne000000000001"), &phone(), "Phone")
+    known(Kind::Phone, id("phne000000000001"), &phone(), "Phone")
 }
 fn known_vps() -> Known {
     known(Kind::Machine, machine(), &vps(), "Büro")

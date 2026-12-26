@@ -46,7 +46,7 @@ fn a_crash_between_any_two_saves_loses_nothing() {
 fn crash(kind: usize, stop: Stop, office_is: &str) {
     let mut w = World::new();
     let copy = Copy::new(&w.vps, &["one"]);
-    let (new_words, watch) = (RecoveryKey::random(), somebody(Who::Device, "watch").1);
+    let (new_words, watch) = (RecoveryKey::random(), somebody(Who::Phone, "watch").1);
     let phone = [w.phone.signer()];
     let make = |mac: &Person| {
         mac.make(match kind {
@@ -165,9 +165,9 @@ fn a_computer_that_was_off_for_a_year_gets_everything() {
             w.words = words;
         }
     }
-    let mut watch = w.mac.pair(&mut w.server, Who::Device, "watch");
+    let mut laptop = w.mac.pair(&mut w.server, Who::Computer, "laptop");
     let other = RecoveryKey::random();
-    remove_all(&mut watch, &mut w.server, &[w.mac.signer()], Some(&other));
+    remove_all(&mut laptop, &mut w.server, &[w.mac.signer()], Some(&other));
     vps.follow(&w.server).unwrap();
     // It gives an order before it hears of anything. The machine that it knows
     // is gone, so it cannot do harm.
@@ -176,7 +176,7 @@ fn a_computer_that_was_off_for_a_year_gets_everything() {
     let news = w.office.follow(&w.server).unwrap();
     assert_eq!((news.parts, news.refresh), (Parts::Good, false));
     assert!(w.office.list.is_complete());
-    assert_eq!(w.office.list, watch.list);
+    assert_eq!(w.office.list, laptop.list);
     for copy in &copies {
         assert!(copy.read(&w.office.list).is_ok());
     }
@@ -196,7 +196,7 @@ fn a_removed_phone_opens_nothing_that_comes_later() {
     let mut later = Vec::new();
     for round in 0..4 {
         let words = RecoveryKey::random();
-        let new = somebody(Who::Device, "new").1;
+        let new = somebody(Who::Computer, "new").1;
         let edit = match round {
             0 => Edit::Refresh,
             1 => Edit::Add(&new),
@@ -266,7 +266,7 @@ fn an_old_device_brings_back_what_the_words_did_not_have() {
     assert!(!old.is_complete());
     assert_eq!(copy.read(&old), Err(Refused::KeyMissing));
 
-    let (keys, known) = somebody(Who::Device, "new mac");
+    let (keys, known) = somebody(Who::Computer, "new mac");
     let mut mac = Person {
         keys,
         known,
@@ -357,7 +357,7 @@ fn a_removed_phone_does_not_see_later_changes_of_the_list() {
     let phone = [w.phone.signer()];
     remove_all(&mut w.mac, &mut w.server, &phone, None);
     let removed = w.server.head().number();
-    w.mac.pair(&mut w.server, Who::Device, "new phone");
+    w.mac.pair(&mut w.server, Who::Phone, "new phone");
     let view = w.server.view(w.phone.signer(), w.phone.list.number());
     let last = view.links.last().unwrap();
     let newest = crate::forge::Link::read(last).number;
@@ -370,7 +370,7 @@ fn a_removed_phone_does_not_see_later_changes_of_the_list() {
 #[test]
 fn a_first_link_cannot_make_every_later_change_impossible() {
     let words = RecoveryKey::random();
-    let (keys, known) = somebody(Who::Device, "phone");
+    let (keys, known) = somebody(Who::Computer, "office");
     let first = DeviceList::start(&known, &keys.signing, &words).unwrap();
     let mut forged = Forged::of(&first);
     forged.set_main(u64::MAX / 2, &[3; 32]);
@@ -383,15 +383,15 @@ fn a_first_link_cannot_make_every_later_change_impossible() {
     let list = DeviceList::started(&start, None, &keys, &view)
         .unwrap()
         .list;
-    let mut phone = Person {
+    let mut office = Person {
         keys,
         known,
         list,
         own: None,
     };
-    let mac = phone.pair(&mut server, Who::Device, "mac");
+    let mac = office.pair(&mut server, Who::Computer, "mac");
     let own = RecoveryKey::random();
-    let (signers, own_words) = (&[phone.signer()][..], Some(&own));
+    let (signers, own_words) = (&[office.signer()][..], Some(&own));
     let edit = Edit::Remove {
         signers,
         words: own_words,
@@ -411,7 +411,7 @@ fn a_first_link_cannot_make_every_later_change_impossible() {
 fn nothing_that_the_server_sees_has_a_name_a_text_or_a_key() {
     let mut w = World::new();
     let code = PairingCode::random();
-    let (keys, new) = somebody(Who::Device, "Secretname");
+    let (keys, new) = somebody(Who::Computer, "Secretname");
     let offer = new.offer(&code).unwrap();
     w.mac.change(&mut w.server, Edit::Add(&new));
     let welcome = Welcome::lock(&w.mac.list, &code, &new).unwrap();

@@ -88,7 +88,10 @@ pub enum Refused {
     /// device that is still in the list.
     #[error("the server does not have everything. Connect one of your devices first")]
     PartMissing,
-    #[error("this is meant for a machine and not for a device, or the other way round")]
+    #[error(
+        "this is another kind than the one that was chosen: a machine, a computer or a phone. \
+         Start the pairing again, and choose the right one"
+    )]
     OtherKind,
     /// The code was used by two. The connected device has just added the other
     /// one, so the user must act there.
@@ -145,6 +148,9 @@ pub enum CannotLock {
     Itself,
     #[error("a machine cannot do this, only a device")]
     OtherKind,
+    /// It would remove somebody, add a computer or take new words.
+    #[error("a phone cannot do this. Do it with the Mac app or the command-line tool")]
+    NeedsComputer,
     #[error("this device or machine is not in the list")]
     NotInList,
     /// An id and keys count only once, because somebody who left still has them.

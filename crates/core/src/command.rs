@@ -486,7 +486,7 @@ mod tests {
     #[test]
     fn unknown_and_removed_devices_are_refused() {
         let mut t = Try::new();
-        let (tablet, known) = t.phone.add(Kind::Device, "tablet");
+        let (tablet, known) = t.phone.add(Kind::Computer, "tablet");
         let command = Command {
             from: tablet.signing.signer(),
             ..t.command()

@@ -15,7 +15,26 @@
 //! **Only the chain says who belongs to the user.** The private copy fills in
 //! what the chain names already: the names of members, and older main keys.
 //!
-//! What no rule here can prevent: a device in the wrong hands can remove all
+//! **A phone takes nothing away.** Whoever has the unlocked phone of the user must
+//! not lock the user out (decision 0067). So a link of a phone removes nobody and
+//! sets no new words. It adds phones and machines, but no computer, which could do
+//! all this for it. Everybody checks this ([`Kind`], `Chain::add`), and nobody has
+//! to trust the app of the phone or the server.
+//!
+//! What a phone in the wrong hands can still do, until a computer removes it:
+//!
+//! - Fill the list, so that there is no place for anybody else. A computer removes
+//!   all of them in one link.
+//! - Make a main key that nobody else gets, or write rubbish into the letters and
+//!   the copy. The next link of another device makes it good again. When the user
+//!   has no other device, nobody does, and then the 24 words may open nothing.
+//! - Make one link after the other. See [`ServerState`] for what the server does.
+//!
+//! A phone also adds no computer when somebody types the 24 words on it. They are
+//! often in the same phone. A user who has no computer in the list types them on
+//! the new computer, and starts again with it.
+//!
+//! What no rule here can prevent: a computer in the wrong hands can remove all
 //! others or set new words, before the user acts. The way out is a new start
 //! ([`ServerState::start`]), which the user allows on the machine of the
 //! server. It can be made with any good device, also with one that was removed,
@@ -36,16 +55,17 @@
 //! | 8 | number, 1 for the first link |
 //! | 8 + 32 | public main key: epoch and receiver |
 //! | 32 + 32 + 32 | the 24 words: signer, receiver, and the device that set them |
-//! | 2 + 144 each | the devices, in the order in which they came |
-//! | 2 + 144 each | the machines, in the same way |
+//! | 2 + 145 each | the devices, in the order in which they came |
+//! | 2 + 145 each | the machines, in the same way |
 //! | 32 | hash of the private copy |
 //! | 32 | hash of the letter for the words |
 //! | 32 each | hashes of the letters, one for each device in the same order |
 //! | 4 + 24 each | only in the first link: names of older main keys |
-//! | 4 + 145 each | only in the first link: former members, with their [`Kind`] in front |
+//! | 4 + 145 each | only in the first link: former members |
 //!
 //! | Member, bytes | Field |
 //! | --- | --- |
+//! | 1 | [`Kind`]: 1 is a machine, 2 a computer, 3 a phone |
 //! | 16 | id |
 //! | 32 + 32 | signer and receiver |
 //! | 32 | the device that added it |
@@ -133,6 +153,8 @@ impl fmt::Debug for MembersName {
 /// A device or a machine. All of it stays the same as long as it is a member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
+    /// The new one and the device that added it agreed on this.
+    pub kind: Kind,
     pub id: Id,
     pub device: DeviceId,
     pub added_by: Signer,
@@ -141,10 +163,10 @@ pub struct Member {
 }
 
 impl Member {
-    const LENGTH: usize = ID + 128;
+    const LENGTH: usize = 1 + ID + 128;
 
     fn write(&self, out: Writer) -> Writer {
-        write_device(out.id(&self.id), &self.device)
+        write_device(out.add(&[self.kind as u8]).id(&self.id), &self.device)
             .add(&self.added_by.to_bytes())
             .add(&self.name)
     }
@@ -156,6 +178,7 @@ impl Member {
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, Refused> {
         Ok(Self {
+            kind: Kind::read(reader)?,
             id: reader.id()?,
             device: read_device(reader)?,
             added_by: read_signer(reader)?,
@@ -190,7 +213,7 @@ pub(crate) struct Past {
     /// The main keys before the present one, oldest first.
     pub keys: Vec<KeyName>,
     /// In the order in which they left.
-    pub former: Vec<(Kind, Arc<Member>)>,
+    pub former: Vec<Arc<Member>>,
 }
 
 impl Past {
@@ -199,8 +222,7 @@ impl Past {
             self.keys.push(old.main.name());
         }
         let [left, _] = old.compare(new);
-        let left = left.into_iter();
-        self.former.extend(left.map(|(kind, m)| (kind, m.clone())));
+        self.former.extend(left.into_iter().cloned());
     }
 
     /// The part that fits into a copy and a first link.
@@ -217,16 +239,14 @@ impl Past {
 
     fn write(&self, out: Writer) -> Writer {
         let out = write_many(out, &self.keys, |out, key| out.add(&key.to_bytes()));
-        write_many(out, &self.former, |out, (kind, member)| {
-            member.write(out.add(&[*kind as u8]))
-        })
+        write_many(out, &self.former, |out, member| member.write(out))
     }
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, Refused> {
         Ok(Self {
             keys: read_many(reader, 2 * SHARED, KeyName::read)?,
             former: read_many(reader, 2 * SHARED, |reader| {
-                Ok((Kind::read(reader)?, Arc::new(Member::read(reader)?)))
+                Member::read(reader).map(Arc::new)
             })?,
         })
     }
@@ -253,29 +273,21 @@ pub(crate) struct Roster {
 }
 
 impl Roster {
-    pub fn of(&self, kind: Kind) -> &[Arc<Member>] {
-        match kind {
-            Kind::Device => &self.devices,
-            Kind::Machine => &self.machines,
-        }
-    }
-
     pub fn everybody(&self) -> impl Iterator<Item = &Arc<Member>> {
         self.devices.iter().chain(&self.machines)
     }
 
     /// Who left, and who came. Everybody else keeps the place, so this is quick
     /// also for a full list. Whoever has another place counts as both.
-    pub fn compare<'a>(&'a self, new: &'a Self) -> [Vec<(Kind, &'a Arc<Member>)>; 2] {
+    pub fn compare<'a>(&'a self, new: &'a Self) -> [Vec<&'a Arc<Member>>; 2] {
         let (mut left, mut came) = (Vec::new(), Vec::new());
-        for kind in Kind::BOTH {
-            let mut new = new.of(kind).iter().peekable();
-            let gone = self.of(kind).iter();
-            left.extend(
-                gone.filter(|m| new.next_if_eq(m).is_none())
-                    .map(|m| (kind, m)),
-            );
-            came.extend(new.map(|m| (kind, m)));
+        for (old, new) in [
+            (&self.devices, &new.devices),
+            (&self.machines, &new.machines),
+        ] {
+            let mut new = new.iter().peekable();
+            left.extend(old.iter().filter(|m| new.next_if_eq(m).is_none()));
+            came.extend(new);
         }
         [left, came]
     }
@@ -367,12 +379,12 @@ impl Members {
         let main = MainPublic::read(&mut reader)?;
         let words = read_device(&mut reader)?;
         let words_by = read_signer(&mut reader)?;
-        let mut people = |kind| {
+        let mut people = |old: &[Arc<Member>]| {
             let count = usize::from(u16::from_be_bytes(reader.array()?));
             if count > MOST_MEMBERS {
                 return Err(Refused::NotReadable);
             }
-            let mut old = old.map_or(&[][..], |old| old.roster.of(kind)).iter();
+            let mut old = old.iter();
             let one = |_| {
                 let bytes = reader.slice(Member::LENGTH)?;
                 let same = old.find(|m| m.is(bytes)).cloned();
@@ -381,7 +393,8 @@ impl Members {
             };
             (0..count).map(one).collect::<Result<Vec<_>, _>>()
         };
-        let (devices, machines) = (people(Kind::Device)?, people(Kind::Machine)?);
+        let devices = people(old.map_or(&[], Self::devices))?;
+        let machines = people(old.map_or(&[], Self::machines))?;
         let copy = reader.array()?;
         let words_letter = reader.array()?;
         let letters = devices.iter().map(|_| reader.array());
@@ -407,9 +420,12 @@ impl Members {
             machines,
             past,
         };
-        // The device that signs a link stays in it, and so does the one that set
-        // the words, until there are new ones.
-        if !roster.is_device(by) || !roster.is_device(roster.words_by) {
+        // Everybody is in the list for their kind. The device that signs a link
+        // stays in it, and so does the one that set the words, until there are new
+        // ones.
+        let kinds_fit = roster.devices.iter().all(|m| m.kind.is_device())
+            && !roster.machines.iter().any(|m| m.kind.is_device());
+        if !(kinds_fit && roster.is_device(by) && roster.is_device(roster.words_by)) {
             return Err(Refused::BadChange);
         }
         Ok(Self {
@@ -464,7 +480,7 @@ impl Chain {
             ids: HashMap::new(),
             signers: HashSet::from([roster.words.signer]),
         };
-        let former = roster.past.former.iter().map(|(_, m)| m);
+        let former = roster.past.former.iter();
         let people_fit = former.chain(roster.everybody()).all(|m| {
             let fits = chain.can_start(&m.id, m.device.signer);
             chain.remember(m);
@@ -487,9 +503,9 @@ impl Chain {
         if new.before != self.head().name || new.number != old.number + 1 {
             return Err(Refused::OtherMembers);
         }
-        if !old.is_device(by) {
+        let Some(signer) = self.head().device(by) else {
             return Err(Refused::UnknownDevice);
-        }
+        };
         // Whoever is not the same as before is new. The device that signs says
         // that it added this one. Nobody gets another receiver or id, and nobody
         // is two things at once. There is at most one, so that a link of a bad
@@ -497,7 +513,7 @@ impl Chain {
         // for ever.
         let [left, came] = old.compare(new);
         let people_fit = came.len() <= 1
-            && came.iter().all(|(_, m)| {
+            && came.iter().all(|m| {
                 let signer = m.device.signer;
                 let is_new = self.is_new(&m.id, signer) && signer != new.words.signer;
                 is_new && m.added_by == by
@@ -509,20 +525,23 @@ impl Chain {
         let words_fit = new.words_by == words_by
             && next.with_words == new_words
             && !(new_words && self.knows_signer(new.words.signer));
+        // A phone takes away nobody and no words, and adds nobody who could do it
+        // later. So whoever has it unlocked cannot lock the user out.
+        let phone_fits =
+            left.is_empty() && !new_words && came.iter().all(|m| m.kind != Kind::Computer);
+        let signer_fits = signer.kind != Kind::Phone || phone_fits;
         // Whoever leaves knows the main key, and old words can open it.
-        let removed = left.iter().any(|(kind, _)| *kind == Kind::Device);
+        let removed = left.iter().any(|m| m.kind.is_device());
         let main_fits = if new.main == old.main {
             !removed && !new_words
         } else {
             new.main.epoch == old.main.epoch + 1
         };
-        if !(people_fit && words_fit && main_fits) {
+        if !(people_fit && words_fit && signer_fits && main_fits) {
             return Err(Refused::BadChange);
         }
-        let came = came.into_iter().map(|(_, m)| m.clone());
-        for m in came.collect::<Vec<_>>() {
-            self.remember(&m);
-        }
+        let came = came.into_iter().cloned().collect::<Vec<_>>();
+        came.iter().for_each(|m| self.remember(m));
         self.signers.insert(next.roster.words.signer);
         let old = self.links.last().expect("a chain has a first link");
         self.past.step(&old.roster, &next.roster);
@@ -964,7 +983,7 @@ impl ServerState {
     pub fn role(&self, signer: Signer) -> Option<Role<'_>> {
         let is_former = || {
             let mut former = self.chain.past().former.iter();
-            former.any(|(_, m)| m.device.signer == signer)
+            former.any(|m| m.device.signer == signer)
         };
         let let_in = self
             .let_ins

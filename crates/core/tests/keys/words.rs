@@ -51,7 +51,7 @@ fn the_server_cannot_make_up_a_chain_for_the_words() {
     let w = World::new();
     // It starts a chain with its own words, and puts the ones of the user in.
     let own = RecoveryKey::random();
-    let (server_device, _) = start("mac", &own);
+    let (server_device, _) = start(Kind::Computer, "mac", &own);
     let signing = &server_device.keys.signing;
     let known = &server_device.known;
     let change = DeviceList::start(known, signing, &own).unwrap();
@@ -144,7 +144,7 @@ fn new_words_end_the_old_ones() {
 #[test]
 fn a_server_never_starts_without_the_letter_for_the_words() {
     let words = RecoveryKey::random();
-    let (keys, known) = somebody(Kind::Device, "mac");
+    let (keys, known) = somebody(Kind::Computer, "mac");
     let change = DeviceList::start(&known, &keys.signing, &words).unwrap();
     let server = ServerState::start(&change.to_bytes()).unwrap();
     assert!(server.restore(&words).is_ok());

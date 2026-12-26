@@ -90,7 +90,7 @@ mod testing {
 
     impl Mac {
         pub fn new() -> Self {
-            let (keys, mac) = known(Kind::Device, "mac");
+            let (keys, mac) = known(Kind::Computer, "mac");
             let start = DeviceList::start(&mac, &keys.signing, &RecoveryKey::random()).unwrap();
             let server = ServerState::start(&start.to_bytes()).unwrap();
             let view = server.view(keys.id().signer, 0);

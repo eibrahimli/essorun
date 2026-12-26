@@ -190,7 +190,7 @@ fn a_machine_that_is_paired_again_sends_its_sessions_again() {
     assert_ne!(vps.id(), w.vps.id());
     let mut new = Session::with_id(&vps, &old.id, &["one", "two"]);
     new.write(&vps, &["three"]);
-    let watch = w.mac.pair(&mut w.server, Who::Device, "watch");
+    let watch = w.mac.pair(&mut w.server, Who::Phone, "watch");
     for who in [&w.mac, &watch] {
         assert_eq!(old.read(&who.list).unwrap(), ["one", "two"]);
         assert_eq!(new.read(&who.list).unwrap(), ["one", "two", "three"]);

@@ -24,6 +24,8 @@
 //! - It keeps the old list when the device is paired again or starts again, and
 //!   gives it to the new one. Then nothing is lost that this device could open.
 //! - A name belongs to a member for ever. For another name, pair it again.
+//! - A phone removes nobody. So when it pairs something again, the one from before
+//!   stays in the list until a computer removes it. The app says so.
 //!
 //! A device gets two private parts with the newest link:
 //!
@@ -85,19 +87,30 @@ const COPY: Label = Label::new("essorun/list-copy/1");
 const NAME: Label = Label::new("essorun/member-name/1");
 const CONFIRMED: Label = Label::new("essorun/list-confirmed/1");
 
+/// What somebody in the list is. The user chooses it at the pairing, both sides
+/// agree on it, and it never changes. There is no other proof of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    /// It runs agents, and never gets the main key.
     Machine = 1,
-    Device = 2,
+    /// A device with the Mac app or the command-line tool. It may change everything.
+    Computer = 2,
+    /// A device with the app for phones. It takes nothing away: see
+    /// [`members`](crate::members).
+    Phone = 3,
 }
 
 impl Kind {
-    pub(crate) const BOTH: [Self; 2] = [Self::Device, Self::Machine];
+    /// Devices get the main key, and give orders.
+    pub fn is_device(self) -> bool {
+        self != Self::Machine
+    }
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Refused> {
         match reader.array()? {
             [1] => Ok(Self::Machine),
-            [2] => Ok(Self::Device),
+            [2] => Ok(Self::Computer),
+            [3] => Ok(Self::Phone),
             _ => Err(Refused::NotReadable),
         }
     }
@@ -198,17 +211,18 @@ pub enum Agreement {
 /// One change of the list.
 #[derive(Debug)]
 pub enum Edit<'a> {
-    /// Somebody who is paired again is somebody new. Remove the old one too.
+    /// Somebody who is paired again is somebody new. Remove the old one too. A
+    /// phone adds no computer.
     Add(&'a Known),
     /// Any number of devices and machines in one step. See also
     /// [`DeviceList::added_by`]. New words are needed when one of them set the
-    /// present ones.
+    /// present ones. Not for a phone.
     Remove {
         signers: &'a [Signer],
         words: Option<&'a RecoveryKey>,
     },
     NewMain,
-    /// The user has to write them down before the change is sent.
+    /// The user has to write them down before the change is sent. Not for a phone.
     NewWords(&'a RecoveryKey),
     /// Writes the copy and all letters again.
     Refresh,
@@ -250,13 +264,6 @@ impl DeviceList {
         self.private.as_ref()?.keys.get(&name).map(Arc::as_ref)
     }
 
-    pub(crate) fn kind(&self) -> Kind {
-        match self.private {
-            Some(_) => Kind::Device,
-            None => Kind::Machine,
-        }
-    }
-
     pub(crate) fn knows(&self, name: MembersName) -> bool {
         self.chain.knows(name)
     }
@@ -273,11 +280,11 @@ impl DeviceList {
         )
     }
 
-    fn known(&self, kind: Kind, member: &Member) -> Known {
+    fn known(&self, member: &Member) -> Known {
         Known {
             id: member.id.clone(),
             device: member.device,
-            kind,
+            kind: member.kind,
             name: self.name_of(member),
         }
     }
@@ -309,9 +316,7 @@ impl DeviceList {
     /// with the server, and nobody sees when it was written.
     pub fn removed_machine(&self, machine: &Id) -> Option<&Arc<Member>> {
         let mut former = self.chain.past().former.iter();
-        former
-            .find(|(kind, m)| *kind == Kind::Machine && m.id == *machine)
-            .map(|(_, m)| m)
+        former.find(|m| m.kind == Kind::Machine && m.id == *machine)
     }
 
     /// The only signer that this machine ever had.
@@ -336,6 +341,9 @@ impl DeviceList {
     /// after [`restore`](crate::members::ServerState::restore) with the 24 words,
     /// there are always new ones.
     ///
+    /// This is also the way for a user who has only a phone: to a computer, which
+    /// types the words and starts again, and to new words on the phone itself.
+    ///
     /// [`ServerState::start`]: crate::members::ServerState::start
     pub fn start_again(
         &self,
@@ -355,7 +363,9 @@ impl DeviceList {
         keys: &DeviceKeys,
         server: &ServerView<'_>,
     ) -> Result<Followed, Refused> {
-        Self::join(Kind::Device, start.link().name(), old, keys, server)
+        let link = start.link();
+        let this = link.device(keys.signing.signer()).ok_or(Refused::Removed)?;
+        Self::join(this.kind, link.name(), old, keys, server)
     }
 
     /// For somebody who knows the name of one link from somebody that it trusts.
@@ -377,17 +387,19 @@ impl DeviceList {
         let private = old.and_then(|old| old.private.clone());
         let list = Self {
             chain,
-            private: (kind == Kind::Device).then(|| private.unwrap_or_default()),
+            private: kind.is_device().then(|| private.unwrap_or_default()),
         };
-        match list.has(keys.id()) {
-            true => Ok(list.arrive(true, keys, server)),
-            false => Err(Refused::Removed),
+        match list.find(keys.id()) {
+            // Whoever added this one said something else about it.
+            Some(me) if me.kind != kind => Err(Refused::OtherKind),
+            Some(_) => Ok(list.arrive(true, keys, server)),
+            None => Err(Refused::Removed),
         }
     }
 
-    fn has(&self, me: DeviceId) -> bool {
-        let mut own = self.members().roster.of(self.kind()).iter();
-        own.any(|m| m.device == me)
+    fn find(&self, me: DeviceId) -> Option<&Arc<Member>> {
+        let mut everybody = self.members().roster.everybody();
+        everybody.find(|m| m.device == me)
     }
 
     /// Goes to the newest list of the server. This is the only way to a newer
@@ -412,7 +424,7 @@ impl DeviceList {
         }
         let (mut next, me) = (self.clone(), keys.id());
         for link in &server.links {
-            if !next.has(me) {
+            if next.find(me).is_none() {
                 break;
             }
             next.chain.take(link)?;
@@ -426,7 +438,7 @@ impl DeviceList {
         {
             private.keep(main);
         }
-        let there = next.has(me);
+        let there = next.find(me).is_some();
         Ok(next.arrive(there, keys, server))
     }
 
@@ -461,13 +473,13 @@ impl DeviceList {
 
     fn changes(&self, old: &Members, new: &Members) -> ListChanges {
         let by = old.device(new.signer()).expect("the chain is checked");
-        let [removed, added] = old.roster.compare(&new.roster).map(|people| {
-            let people = people.into_iter();
-            people.map(|(kind, m)| self.known(kind, m)).collect()
-        });
+        let [removed, added] = old
+            .roster
+            .compare(&new.roster)
+            .map(|people| people.into_iter().map(|m| self.known(m)).collect());
         ListChanges {
             number: new.number(),
-            by: self.known(Kind::Device, by),
+            by: self.known(by),
             added,
             removed,
             new_main: new.main() != old.main(),
@@ -491,8 +503,14 @@ impl DeviceList {
         let mut own = self.private.clone().ok_or(CannotLock::OtherKind)?;
         let head = self.members();
         let me = by.signer();
-        if head.device(me).is_none() {
-            return Err(CannotLock::OtherSigner);
+        let this = head.device(me).ok_or(CannotLock::OtherSigner)?;
+        let needs_a_computer = match &edit {
+            Edit::Add(new) => new.kind == Kind::Computer,
+            Edit::Remove { .. } | Edit::NewWords(_) => true,
+            Edit::NewMain | Edit::Refresh => false,
+        };
+        if this.kind == Kind::Phone && needs_a_computer {
+            return Err(CannotLock::NeedsComputer);
         }
         let mut next = Roster {
             before: head.name(),
@@ -507,9 +525,9 @@ impl DeviceList {
                 if !self.chain.is_new(&new.id, new.device.signer) {
                     return Err(CannotLock::AlreadyKnown);
                 }
-                let people = match new.kind {
-                    Kind::Device => &mut next.devices,
-                    Kind::Machine => &mut next.machines,
+                let people = match new.kind.is_device() {
+                    true => &mut next.devices,
+                    false => &mut next.machines,
                 };
                 if people.len() == MOST_MEMBERS {
                     return Err(CannotLock::TooLarge);
@@ -666,7 +684,7 @@ impl Private {
         if this.device.signer != signer {
             return Err(CannotLock::OtherSigner);
         }
-        if this.kind != Kind::Device {
+        if !this.kind.is_device() {
             return Err(CannotLock::OtherKind);
         }
         if let Some(old) = old {
@@ -714,6 +732,7 @@ impl Private {
         let name = named.hash();
         self.names.insert(name, named);
         Arc::new(Member {
+            kind: new.kind,
             id: new.id.clone(),
             device: new.device,
             added_by,
@@ -731,8 +750,7 @@ impl Private {
     /// device has.
     fn shared<'a>(&'a self, roster: &Roster, past: &Past) -> Shared<'a> {
         let past = past.shared();
-        let former = past.former.iter().map(|(_, m)| m);
-        let names = roster.everybody().chain(former);
+        let names = roster.everybody().chain(&past.former);
         (
             names.filter_map(|m| self.names.get(&m.name)).collect(),
             past.keys
@@ -793,8 +811,7 @@ impl Private {
         let (names, keys) = read_private(&mut reader, 2 * (SHARED + MOST_MEMBERS))?;
         reader.end()?;
 
-        let former = past.former.iter().map(|(_, m)| m);
-        let everybody = head.roster.everybody().chain(former);
+        let everybody = head.roster.everybody().chain(&past.former);
         let named = everybody.map(|m| m.name).collect::<HashSet<_>>();
         let older = past.keys.iter().collect::<HashSet<_>>();
         let (mut good_names, mut good_keys) = (HashSet::new(), HashSet::new());

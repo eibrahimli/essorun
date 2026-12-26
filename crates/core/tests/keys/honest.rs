@@ -1,11 +1,11 @@
-//! Games with random steps in which everybody is honest: three devices and a VPS
-//! that is paired again now and then. Answers of the server get lost, everybody
+//! Games with random steps in which everybody is honest: two computers, a phone and
+//! a VPS that is paired again now and then. Answers of the server get lost, everybody
 //! stops at any time, two change the list at the same moment, and the server
 //! comes back from backups. At the end all of them read everything, and so do
 //! the 24 words.
 
 use essorun_core::{
-    Refused,
+    CannotLock, Refused,
     devices::{DeviceList, Edit, Kind},
     keys::Signer,
     members::{Change, ChangeStatus, ServerState},
@@ -27,7 +27,8 @@ struct Game {
     server: ServerState,
     backup: Vec<u8>,
     sessions: Vec<Session>,
-    /// Devices that came later. Nobody uses them.
+    /// Devices that came later, and VPSs that a phone could not remove. Nobody uses
+    /// them.
     added: Vec<Signer>,
     counts: Counts,
 }
@@ -87,6 +88,7 @@ impl Game {
             }
             8 => {
                 self.counts.new_machines += 1;
+                self.added.push(self.vps.signer());
                 self.people[at].follow(&self.server).unwrap();
                 self.vps = self.people[at].pair_again(&mut self.server, &self.vps);
             }
@@ -100,7 +102,7 @@ impl Game {
         self.people[at].follow(&self.server).unwrap();
         let who = &self.people[at];
         let words = RecoveryKey::random();
-        let new = somebody(Kind::Device, "new").1;
+        let new = somebody(who.known.kind, "new").1;
         let there = self.added.iter().filter(|signer| who.has(**signer));
         let there = there.copied().collect::<Vec<_>>();
         let edit = match self.dice.below(6) {
@@ -113,8 +115,15 @@ impl Game {
             },
             _ => Edit::Refresh,
         };
-        let new_words = matches!(edit, Edit::NewWords(_));
-        let change = who.make(edit);
+        let mut new_words = matches!(edit, Edit::NewWords(_));
+        let change = match who.list.change(&who.keys.signing, edit) {
+            Err(CannotLock::NeedsComputer) => {
+                assert_eq!(who.known.kind, Kind::Phone);
+                new_words = false;
+                who.make(Edit::Refresh)
+            }
+            change => change.unwrap(),
+        };
         self.people[at].own = Some(change.clone());
         let bytes = change.to_bytes();
         if self.dice.below(4) == 0 {

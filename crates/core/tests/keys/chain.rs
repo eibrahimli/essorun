@@ -14,7 +14,7 @@ use essorun_core::{
 
 use crate::{
     floods::{flood, give, new_member},
-    forge::{Cut, Forged, Link, M, link_of, name_of, part},
+    forge::{COMPUTER, Cut, Forged, Link, M, MACHINE, PHONE, link_of, name_of, part},
     world::{Person, World, somebody, start},
 };
 
@@ -68,7 +68,7 @@ fn a_link_that_somebody_builds_from_the_tables_counts() {
     accepted(&w, next(&w, Edit::Remove { signers, words }), None);
     accepted(
         &w,
-        next(&w, Edit::Add(&somebody(Kind::Device, "watch").1)),
+        next(&w, Edit::Add(&somebody(Kind::Phone, "watch").1)),
         None,
     );
 }
@@ -90,7 +90,7 @@ fn a_link_follows_exactly_one_link() {
 #[test]
 fn only_a_device_of_the_link_before_signs() {
     let mut w = World::new();
-    let thief = somebody(Kind::Device, "thief");
+    let thief = somebody(Kind::Computer, "thief");
     // The thief is in the new list, but not in the one before it.
     let add = Edit::Add(&thief.1);
     let mut forged = Forged::of(&w.mac.make(add));
@@ -115,7 +115,10 @@ fn only_a_device_of_the_link_before_signs() {
     assert_eq!(verdict(&w, &change), Err(Refused::UnknownDevice));
     // The machine makes itself a device.
     let mut forged = next(&w, Edit::NewMain);
-    let me = forged.link.machines.remove(0);
+    let me = M {
+        kind: COMPUTER,
+        ..forged.link.machines.remove(0)
+    };
     forged.link.devices.push(me);
     let change = forged.sign(&w.vps.keys.signing, None);
     assert_eq!(verdict(&w, &change), Err(Refused::UnknownDevice));
@@ -130,6 +133,7 @@ fn only_a_device_of_the_link_before_signs() {
     assert!(verdict(&w, &change).is_err());
     let link = forged.link.devices[0].clone();
     let own = M::new(
+        COMPUTER,
         w.office.id().as_str(),
         w.office.known.device,
         &w.office.keys.signing,
@@ -165,13 +169,13 @@ fn the_device_that_set_the_words_leaves_only_with_new_words() {
         signers,
         words: None,
     };
-    let honest = w.phone.list.change(&w.phone.keys.signing, edit);
+    let honest = w.office.list.change(&w.office.keys.signing, edit);
     assert_eq!(honest, Err(CannotLock::WordsNeeded));
     let words = Some(&w.words);
     let honest = w
-        .phone
+        .office
         .list
-        .change(&w.phone.keys.signing, Edit::Remove { signers, words });
+        .change(&w.office.keys.signing, Edit::Remove { signers, words });
     assert_eq!(honest, Err(CannotLock::OtherWords));
 }
 
@@ -183,10 +187,10 @@ fn nobody_is_two_members() {
     // The same id.
     for (id, as_machine) in [(w.vps.id(), false), (w.phone.id(), true)] {
         let mut forged = next(&w, Edit::NewMain);
-        let member = M::new(id.as_str(), new(), office);
+        let member = |kind| M::new(kind, id.as_str(), new(), office);
         match as_machine {
-            true => forged.link.machines.push(member),
-            false => forged.link.devices.push(member),
+            true => forged.link.machines.push(member(MACHINE)),
+            false => forged.link.devices.push(member(PHONE)),
         }
         refused(&w, forged, None, BAD);
     }
@@ -196,7 +200,7 @@ fn nobody_is_two_members() {
         signer: w.words.public().signer,
         ..new()
     };
-    let member = M::new(Id::random().as_str(), device, office);
+    let member = M::new(MACHINE, Id::random().as_str(), device, office);
     forged.link.machines.push(member);
     refused(&w, forged, None, BAD);
     // New words, and a new member with the same signer.
@@ -206,7 +210,7 @@ fn nobody_is_two_members() {
         signer: words.public().signer,
         ..new()
     };
-    let member = M::new(Id::random().as_str(), device, office);
+    let member = M::new(PHONE, Id::random().as_str(), device, office);
     forged.link.devices.push(member);
     refused(&w, forged, Some(&words), BAD);
 }
@@ -217,7 +221,7 @@ fn a_new_member_names_who_added_it() {
     for (added_by, good) in [(&w.mac.keys, false), (&w.office.keys, true)] {
         let mut forged = next(&w, Edit::NewMain);
         let new = DeviceKeys::random().id();
-        let new = M::new(Id::random().as_str(), new, &added_by.signing);
+        let new = M::new(PHONE, Id::random().as_str(), new, &added_by.signing);
         forged.link.devices.push(new);
         match good {
             true => accepted(&w, forged, None),
@@ -233,7 +237,8 @@ fn a_member_never_changes() {
     let w = World::new();
     let second = DeviceKeys::random().id();
     let office = w.office.signer().to_bytes();
-    let changes: [&dyn Fn(&mut M); 4] = [
+    let changes: [&dyn Fn(&mut M); 5] = [
+        &|m| m.kind = COMPUTER,
         &|m| m.receiver = second.receiver.to_bytes(),
         &|m| m.id = *b"0123456789abcdef",
         &|m| m.name = [3; 32],
@@ -258,6 +263,8 @@ fn a_member_never_changes() {
     forged.link.devices.retain(|m| *m != phone);
     forged.link.machines.push(phone);
     refused(&w, forged.clone(), None, BAD);
+    forged.link.machines.last_mut().unwrap().kind = MACHINE;
+    refused(&w, forged.clone(), None, BAD);
     forged.link.machines.last_mut().unwrap().added_by = office;
     refused(&w, forged, None, BAD);
 }
@@ -275,7 +282,7 @@ fn main_again(edit: &Edit<'_>) -> Edit<'static> {
 #[test]
 fn an_id_and_keys_count_only_once() {
     let mut w = World::new();
-    let laptop = w.mac.pair(&mut w.server, Kind::Device, "laptop");
+    let laptop = w.mac.pair(&mut w.server, Kind::Computer, "laptop");
     let pi = w.mac.pair(&mut w.server, Kind::Machine, "pi");
     let gone = [laptop.signer(), pi.signer()];
     let (signers, words) = (&gone[..], None);
@@ -298,12 +305,12 @@ fn an_id_and_keys_count_only_once() {
             for as_machine in [false, true] {
                 // The one from before goes in the same link, when it is there.
                 let mut forged = next(&w, Edit::NewMain);
-                let new = M::new(id, device, office);
-                forged.link.devices.retain(|m| m.id != new.id);
-                forged.link.machines.retain(|m| m.id != new.id);
+                let new = |kind| M::new(kind, id, device, office);
+                forged.link.devices.retain(|m| m.id != id.as_bytes());
+                forged.link.machines.retain(|m| m.id != id.as_bytes());
                 match as_machine {
-                    true => forged.link.machines.push(new),
-                    false => forged.link.devices.push(new),
+                    true => forged.link.machines.push(new(MACHINE)),
+                    false => forged.link.devices.push(new(COMPUTER)),
                 }
                 match good {
                     true => accepted(&w, forged, None),
@@ -329,7 +336,7 @@ fn an_id_and_keys_count_only_once() {
     // Also after the server and everybody else started again.
     w.server = ServerState::from_bytes(&w.server.to_bytes()).unwrap();
     let mut forged = next(&w, Edit::Refresh);
-    let new = M::new(pi.id().as_str(), DeviceKeys::random().id(), office);
+    let new = M::new(MACHINE, pi.id().as_str(), DeviceKeys::random().id(), office);
     forged.link.machines.push(new);
     refused(&w, forged, None, BAD);
 }
@@ -342,9 +349,9 @@ fn a_link_brings_at_most_one_new_member() {
     let office = &w.office.keys.signing;
     for (devices, machines, good) in [(0, 1, true), (1, 0, true), (1, 1, false), (0, 2, false)] {
         let mut forged = next(&w, Edit::NewMain);
-        let mut new = |_| new_member(office);
-        forged.link.devices.extend((0..devices).map(&mut new));
-        forged.link.machines.extend((0..machines).map(&mut new));
+        let new = |kind| move |_| new_member(kind, office);
+        forged.link.devices.extend((0..devices).map(new(PHONE)));
+        forged.link.machines.extend((0..machines).map(new(MACHINE)));
         match good {
             true => accepted(&w, forged, None),
             false => refused(&w, forged, None, BAD),
@@ -355,13 +362,13 @@ fn a_link_brings_at_most_one_new_member() {
     forged.link.devices.swap(1, 2);
     refused(&w, forged, None, BAD);
     let mut forged = next(&w, Edit::NewMain);
-    forged.link.machines.insert(0, new_member(office));
+    forged.link.machines.insert(0, new_member(MACHINE, office));
     refused(&w, forged, None, BAD);
     // Any number can leave, and one can come in the same link.
     let mut forged = next(&w, Edit::NewMain);
     let me = w.office.signer().to_bytes();
     forged.link.devices.retain(|m| m.signer == me);
-    forged.link.machines = vec![new_member(office)];
+    forged.link.machines = vec![new_member(MACHINE, office)];
     let words = RecoveryKey::random();
     forged.link.set_words(&words, office);
     accepted(&w, forged, Some(&words));
@@ -394,7 +401,7 @@ fn new_words_are_signed_with_the_words() {
 #[test]
 fn words_that_counted_once_never_come_back() {
     let mut w = World::new();
-    let laptop = w.mac.pair(&mut w.server, Kind::Device, "laptop");
+    let laptop = w.mac.pair(&mut w.server, Kind::Computer, "laptop");
     w.mac.remove(&mut w.server, laptop.signer());
     let second = RecoveryKey::random();
     w.mac.change(&mut w.server, Edit::NewWords(&second));
@@ -502,7 +509,7 @@ fn a_chain_begins_with_link_1() {
 #[test]
 fn the_first_link_has_rules_too() {
     let mut w = World::new();
-    let laptop = w.mac.pair(&mut w.server, Kind::Device, "laptop");
+    let laptop = w.mac.pair(&mut w.server, Kind::Computer, "laptop");
     w.mac.remove(&mut w.server, laptop.signer());
     let signing = &w.mac.keys.signing;
     let words = RecoveryKey::random();
@@ -519,11 +526,17 @@ fn the_first_link_has_rules_too() {
     assert_eq!(try_it(&|link| link.before = [5; 32], words), Err(BAD));
     let second = |link: &mut Link| (link.number, link.past) = (2, Vec::new());
     assert_eq!(try_it(&second, words), Err(BAD));
-    let more = || new_member(signing);
-    assert_eq!(try_it(&|link| link.machines.push(more()), words), Err(BAD));
-    assert_eq!(try_it(&|link| link.devices.push(more()), words), Err(BAD));
+    let more = |kind| new_member(kind, signing);
+    assert_eq!(
+        try_it(&|link| link.machines.push(more(MACHINE)), words),
+        Err(BAD)
+    );
+    assert_eq!(
+        try_it(&|link| link.devices.push(more(PHONE)), words),
+        Err(BAD)
+    );
     // The Mac was there before. With a new id or new keys, it is only half new.
-    let id = more().id;
+    let id = more(COMPUTER).id;
     assert_eq!(try_it(&|link| link.devices[0].id = id, words), Err(BAD));
     let id = laptop.id().as_str().as_bytes().try_into().unwrap();
     assert_eq!(try_it(&|link| link.devices[0].id = id, words), Err(BAD));
@@ -536,7 +549,7 @@ fn the_first_link_has_rules_too() {
         w.mac.list.start_again(this, by, &words).map(drop)
     };
     assert_eq!(start(&half, signing), Err(CannotLock::AlreadyKnown));
-    let (keys, new) = somebody(Kind::Device, "mac");
+    let (keys, new) = somebody(Kind::Computer, "mac");
     assert_eq!(start(&new, &keys.signing), Ok(()));
     let half = Known {
         id: w.mac.id().clone(),
@@ -577,7 +590,7 @@ fn a_removed_computer_does_not_come_back_through_a_device_that_was_off() {
     // The phone sees only what the office computer did.
     w.office.change(&mut other, Edit::NewMain);
     w.phone.follow(&other).unwrap();
-    let watch = somebody(Kind::Device, "watch").1;
+    let watch = somebody(Kind::Phone, "watch").1;
     w.phone.change(&mut other, Edit::Add(&watch));
     let view = other.view(w.mac.signer(), 4);
     let [of_office, of_phone] = view.links[..] else {
@@ -603,7 +616,7 @@ fn a_new_member_cannot_be_shown_a_branch_with_a_removed_computer() {
     let mut other = w.server.clone();
     let office = w.office.signer();
     w.mac.remove(&mut w.server, office);
-    for kind in [Kind::Device, Kind::Machine] {
+    for kind in [Kind::Computer, Kind::Machine] {
         let (keys, new) = somebody(kind, "new");
         w.office.follow(&other).unwrap();
         for (who, server) in [(&mut w.mac, &mut w.server), (&mut w.office, &mut other)] {
@@ -635,8 +648,8 @@ fn the_server_alone_cannot_undo_a_removal() {
     let vps = w.vps.signer();
     w.mac.remove(&mut w.server, vps);
     for name in ["watch", "laptop"] {
-        let new = somebody(Kind::Device, name).1;
-        w.phone.change(&mut other, Edit::Add(&new));
+        let new = somebody(Kind::Computer, name).1;
+        w.office.change(&mut other, Edit::Add(&new));
         let read = w.mac.follow(&other);
         assert_eq!(read, Err(Refused::OtherMembers));
     }
@@ -655,18 +668,17 @@ fn a_bad_computer_cannot_make_a_removal_impossible() {
         if number <= many - places {
             forged.link.machines.truncate(1);
         }
-        let people = match forged.link.machines.len() < 100 {
-            true => &mut forged.link.machines,
-            false => &mut forged.link.devices,
-        };
-        people.push(new_member(signing));
+        match forged.link.machines.len() < 100 {
+            true => forged.link.machines.push(new_member(MACHINE, signing)),
+            false => forged.link.devices.push(new_member(COMPUTER, signing)),
+        }
     });
     give(&mut w.server, links);
     let head = w.server.head();
     assert_eq!((head.devices().len(), head.machines().len()), (100, 100));
     let news = w.mac.follow(&w.server).unwrap();
     assert_eq!(news.changes.len(), many);
-    for kind in [Kind::Device, Kind::Machine] {
+    for kind in [Kind::Computer, Kind::Machine] {
         let new = somebody(kind, "new").1;
         let full = w.mac.list.change(&w.mac.keys.signing, Edit::Add(&new));
         assert_eq!(full.map(drop), Err(CannotLock::TooLarge));
@@ -685,10 +697,34 @@ fn a_bad_computer_cannot_make_a_removal_impossible() {
     w.mac.pair(&mut w.server, Kind::Machine, "vps");
     let old = w.server.restore(&w.words).unwrap();
     assert!(old.is_complete());
-    let (keys, known) = somebody(Kind::Device, "new mac");
+    let (keys, known) = somebody(Kind::Computer, "new mac");
     let words = RecoveryKey::random();
     let again = old.start_again(&known, &keys.signing, &words).unwrap();
     assert!(ServerState::start(&again.to_bytes()).is_ok());
+}
+
+#[test]
+fn everybody_is_in_the_list_for_their_kind() {
+    let w = World::new();
+    let signing = &w.office.keys.signing;
+    for kind in [MACHINE, COMPUTER, PHONE] {
+        for as_machine in [false, true] {
+            let mut forged = next(&w, Edit::Refresh);
+            match as_machine {
+                true => forged.link.machines.push(new_member(kind, signing)),
+                false => forged.link.devices.push(new_member(kind, signing)),
+            }
+            match as_machine == (kind == MACHINE) {
+                true => accepted(&w, forged, None),
+                false => refused(&w, forged, None, BAD),
+            }
+        }
+    }
+    for kind in [0, 4, 0xff] {
+        let mut forged = next(&w, Edit::Refresh);
+        forged.link.devices.push(new_member(kind, signing));
+        refused(&w, forged, None, Refused::NotReadable);
+    }
 }
 
 /// More members than the limit are not even read.
@@ -698,9 +734,9 @@ fn a_link_has_at_most_100_devices_and_100_machines() {
     let signing = &w.office.keys.signing;
     for (devices, machines) in [(98, 0), (0, 100)] {
         let mut forged = next(&w, Edit::Refresh);
-        let new = |_| new_member(signing);
-        forged.link.devices.extend((0..devices).map(new));
-        forged.link.machines.extend((0..machines).map(new));
+        let new = |kind| move |_| new_member(kind, signing);
+        forged.link.devices.extend((0..devices).map(new(PHONE)));
+        forged.link.machines.extend((0..machines).map(new(MACHINE)));
         refused(&w, forged, None, Refused::NotReadable);
     }
 }
@@ -710,8 +746,8 @@ fn a_link_has_at_most_100_devices_and_100_machines() {
 #[test]
 fn an_app_can_ask_who_is_there_because_of_a_device() {
     let mut w = World::new();
-    let mut b = w.office.pair(&mut w.server, Kind::Device, "b");
-    let mut c = b.pair(&mut w.server, Kind::Device, "c");
+    let mut b = w.office.pair(&mut w.server, Kind::Computer, "b");
+    let mut c = b.pair(&mut w.server, Kind::Computer, "c");
     let (b, office) = (b.signer(), w.office.signer());
     c.remove(&mut w.server, b);
     w.mac.follow(&w.server).unwrap();
@@ -735,7 +771,7 @@ fn an_honest_device_is_told_what_does_not_work() {
     };
     let words = None;
     let remove = |signers| Edit::Remove { signers, words };
-    let new = somebody(Kind::Device, "new").1;
+    let new = somebody(Kind::Computer, "new").1;
     assert_eq!(try_it(&w.vps, Edit::NewMain), CannotLock::OtherKind);
     assert_eq!(try_it(&w.mac, remove(&[])), CannotLock::NotInList);
     let stranger = [new.device.signer];
@@ -762,7 +798,7 @@ fn an_honest_device_is_told_what_does_not_work() {
 #[test]
 fn a_new_start_is_another_chain() {
     let mut w = World::new();
-    let mut new = start("other mac", &w.words).0;
+    let mut new = start(Kind::Computer, "other mac", &w.words).0;
     let mut mac = Person {
         keys: DeviceKeys::from_secret_bytes(&w.mac.keys.to_secret_bytes()).unwrap(),
         known: w.mac.known.clone(),
@@ -777,7 +813,13 @@ fn a_new_start_is_another_chain() {
     w.mac.change(&mut w.server, Edit::NewMain);
     assert_eq!(mac.follow(&w.server), Err(Refused::OtherMembers));
     // Two starts never have the same name.
-    let names = [(); 2].map(|()| start("mac", &w.words).0.list.members().name());
+    let names = [(); 2].map(|()| {
+        start(Kind::Computer, "mac", &w.words)
+            .0
+            .list
+            .members()
+            .name()
+    });
     assert_ne!(names[0], names[1]);
 }
 
@@ -788,5 +830,5 @@ fn the_name_of_a_link_covers_all_of_it() {
     assert_eq!(name_of(head.to_bytes()), head.name().to_bytes());
     let link = Link::read(head.to_bytes());
     assert_eq!((link.number, link.devices.len()), (4, 3));
-    assert_eq!(head.to_bytes().len(), 161 + 176 + 4 + 144 * 4 + 32 * 5);
+    assert_eq!(head.to_bytes().len(), 161 + 176 + 4 + 145 * 4 + 32 * 5);
 }

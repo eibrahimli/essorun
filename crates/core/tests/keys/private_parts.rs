@@ -9,7 +9,7 @@ use essorun_core::{
 
 use crate::{
     floods::new_member,
-    forge::{Copy, Forged, LETTER, hash, main_secret, private},
+    forge::{Copy, Forged, LETTER, MACHINE, hash, main_secret, private},
     sessions::Session,
     world::{Person, World, somebody},
 };
@@ -60,7 +60,7 @@ fn a_removed_phone_cannot_open_the_new_main_key() {
 fn a_bad_phone_cannot_swap_names() {
     let mut w = World::new();
     // The Mac adds two new ones. The office computer did not see them yet.
-    let [watch, laptop] = ["watch", "laptop"].map(|name| somebody(Kind::Device, name));
+    let [watch, laptop] = ["watch", "laptop"].map(|name| somebody(Kind::Computer, name));
     for new in [&watch.1, &laptop.1] {
         w.mac.change(&mut w.server, Edit::Add(new));
     }
@@ -144,7 +144,7 @@ fn nobody_can_take_older_main_keys_away() {
     assert_eq!(session.read(&w.mac.list).unwrap(), ["hello"]);
     // Whoever did not have it gets it with the next change.
     w.mac.change(&mut w.server, Edit::Refresh);
-    let watch = w.mac.pair(&mut w.server, Kind::Device, "watch");
+    let watch = w.mac.pair(&mut w.server, Kind::Phone, "watch");
     assert_eq!(session.read(&watch.list).unwrap(), ["hello"]);
 }
 
@@ -155,7 +155,7 @@ fn a_device_takes_only_what_the_chain_names() {
     let session = Session::new(&w.vps, &["hello"]);
     w.mac.change(&mut w.server, Edit::NewMain);
     w.phone.follow(&w.server).unwrap();
-    let watch = somebody(Kind::Device, "watch");
+    let watch = somebody(Kind::Phone, "watch");
     let change = w.phone.make(Edit::Add(&watch.1));
     let mut forged = Forged::of(&change);
     let main = main_secret(&w.phone.list);
@@ -234,7 +234,7 @@ fn a_device_goes_on_without_its_letter_and_nobody_loses_a_key() {
 
     // It can make every change, and takes a new main key for it.
     let old = w.mac.list.main();
-    let watch = somebody(Kind::Device, "watch").1;
+    let watch = somebody(Kind::Phone, "watch").1;
     w.mac.change(&mut w.server, Edit::Add(&watch));
     assert!(w.mac.list.has_main_key() && w.mac.list.main() != old);
     // The office computer still has the key, and knows that the copy lacks it now.
@@ -392,7 +392,10 @@ fn a_machine_never_gets_anything_private() {
     assert_eq!(w.vps.name_of(w.phone.signer()), w.phone.id().short());
     // A member that has a made-up hash for its name.
     let mut forged = Forged::of(&w.phone.make(Edit::Refresh));
-    forged.link.machines.push(new_member(&w.phone.keys.signing));
+    forged
+        .link
+        .machines
+        .push(new_member(MACHINE, &w.phone.keys.signing));
     send(&mut w, forged);
     let news = w.mac.follow(&w.server).unwrap();
     let added = &news.changes[0].added[0];
@@ -442,7 +445,7 @@ fn keys_that_are_spread_over_devices_come_together() {
 #[test]
 fn an_older_main_key_that_comes_back_goes_with_the_phone() {
     let mut w = World::new();
-    let laptop = w.mac.pair(&mut w.server, Kind::Device, "laptop");
+    let laptop = w.mac.pair(&mut w.server, Kind::Computer, "laptop");
     let old = main_secret(&laptop.list);
     w.mac.remove(&mut w.server, laptop.signer());
     w.phone.follow(&w.server).unwrap();

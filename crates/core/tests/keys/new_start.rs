@@ -9,16 +9,16 @@ use essorun_core::{
 };
 
 use crate::{
-    commands::obeys,
-    forge::{Copy, Forged, main_secret, private},
+    commands::{obeys, runs},
+    forge::{Copy, Forged, M, MACHINE, main_secret, private},
     sessions::Session,
     world::{Person, World, somebody, start},
 };
 
 /// A new device after everything was lost: the user types the words, allows a
 /// new start on the machine of the server, and pairs the rest again.
-fn start_with(old: &DeviceList, words: &RecoveryKey) -> (Person, ServerState) {
-    let (keys, known) = somebody(Kind::Device, "new mac");
+fn start_with(kind: Kind, old: &DeviceList, words: &RecoveryKey) -> (Person, ServerState) {
+    let (keys, known) = somebody(kind, "new one");
     let list = old.clone();
     let own = None;
     let mut person = Person {
@@ -99,10 +99,11 @@ fn a_new_start_with_the_words_keeps_everything() {
     let second = Session::new(&vps, &["second"]);
     let old = w.server.restore(&w.words).unwrap();
     let new = [(); 2].map(|()| RecoveryKey::random());
-    let (_, server) = start_with(&old, &new[0]);
+    let (_, server) = start_with(Kind::Computer, &old, &new[0]);
     // And once more.
-    let (mut mac, mut server) = start_with(&server.restore(&new[0]).unwrap(), &new[1]);
-    let watch = mac.pair(&mut server, Kind::Device, "watch");
+    let old = server.restore(&new[0]).unwrap();
+    let (mut mac, mut server) = start_with(Kind::Computer, &old, &new[1]);
+    let watch = mac.pair(&mut server, Kind::Phone, "watch");
     for list in [&mac.list, &watch.list] {
         assert!(list.is_complete());
         for (session, text, machine) in [(&first, "first", &w.vps), (&second, "second", &vps)] {
@@ -127,9 +128,9 @@ fn a_new_start_with_the_words_keeps_everything() {
 #[test]
 fn a_new_start_does_not_take_words_that_somebody_outside_knows() {
     let words = RecoveryKey::random();
-    let (mut office, mut server) = start("office", &words);
-    let mut mac = office.pair(&mut server, Kind::Device, "mac");
-    let mut phone = office.pair(&mut server, Kind::Device, "phone");
+    let (mut office, mut server) = start(Kind::Computer, "office", &words);
+    let mut mac = office.pair(&mut server, Kind::Computer, "mac");
+    let mut phone = office.pair(&mut server, Kind::Phone, "phone");
     let refused = Err(CannotLock::WordsNeeded);
     assert_eq!(mac.start_again(&words).map(drop), refused);
     // The Mac takes new ones. Then the phone cannot start with them, and
@@ -149,10 +150,64 @@ fn a_new_start_does_not_take_words_that_somebody_outside_knows() {
         list: server.restore(&second).unwrap(),
         ..office
     };
-    (thief.keys, thief.known) = somebody(Kind::Device, "new mac");
+    (thief.keys, thief.known) = somebody(Kind::Computer, "new mac");
     assert_eq!(thief.start_again(&second).map(drop), refused);
     assert!(thief.start_again(&RecoveryKey::random()).is_ok());
     assert!(mac.start_again(&second).is_ok());
+}
+
+/// The user began with a phone, or has only the phone left, and buys a Mac. The
+/// phone cannot add it. So the Mac takes the words and starts again, and nothing is
+/// lost.
+#[test]
+fn a_user_with_only_a_phone_gets_a_computer_with_the_words() {
+    let words = RecoveryKey::random();
+    let (mut phone, mut server) = start(Kind::Phone, "phone", &words);
+    let vps = phone.pair(&mut server, Kind::Machine, "vps");
+    let session = Session::new(&vps, &["one"]);
+    let new = somebody(Kind::Computer, "mac").1;
+    let refused = phone.list.change(&phone.keys.signing, Edit::Add(&new));
+    assert_eq!(refused, Err(CannotLock::NeedsComputer));
+
+    let (old, new) = (server.restore(&words).unwrap(), RecoveryKey::random());
+    let (mut mac, mut server) = start_with(Kind::Computer, &old, &new);
+    let mut phone = mac.pair_again(&mut server, &phone);
+    let vps = mac.pair_again(&mut server, &vps);
+    phone.follow(&server).unwrap();
+    for who in [&mac, &phone] {
+        assert!(who.list.is_complete() && runs(who, &vps).is_ok());
+        assert_eq!(session.read(&who.list).unwrap(), ["one"]);
+    }
+    mac.remove(&mut server, phone.signer());
+}
+
+/// All devices are gone, and the user types the words on a new phone. Later this
+/// phone wants other words, or somebody to leave. It starts again for that. And a
+/// computer can come at any time.
+#[test]
+fn a_phone_that_started_again_is_not_stuck() {
+    let mut w = World::new();
+    let session = Session::new(&w.vps, &["one"]);
+    w.mac.change(&mut w.server, Edit::NewMain);
+    let words = [(); 3].map(|()| RecoveryKey::random());
+    let old = w.server.restore(&w.words).unwrap();
+    let (mut phone, mut server) = start_with(Kind::Phone, &old, &words[0]);
+    let vps = phone.pair_again(&mut server, &w.vps);
+    phone.pair(&mut server, Kind::Phone, "watch");
+    assert!(runs(&phone, &vps).is_ok());
+
+    let mut server = phone.start_again(&words[1]).unwrap();
+    assert_eq!(server.restore(&words[0]), Err(Refused::OtherKey));
+    assert_eq!(server.head().devices().len(), 1);
+    let vps = phone.pair_again(&mut server, &vps);
+    assert!(runs(&phone, &vps).is_ok());
+
+    let old = server.restore(&words[1]).unwrap();
+    let (mac, _) = start_with(Kind::Computer, &old, &words[2]);
+    for list in [&phone.list, &mac.list] {
+        assert!(list.is_complete());
+        assert_eq!(session.read(list).unwrap(), ["one"]);
+    }
 }
 
 /// Everybody is honest. The Mac was off when the office computer set
@@ -181,7 +236,7 @@ fn a_new_start_keeps_a_session_that_a_later_machine_has_too() {
     assert_eq!(heap.read(&w.mac.list).unwrap(), ["one", "two"]);
     let again = w.mac.pair_again(&mut server, &vps);
     let session = Session::with_id(&again, &old.id, &["one", "two", "three"]);
-    let watch = w.mac.pair(&mut server, Kind::Device, "watch");
+    let watch = w.mac.pair(&mut server, Kind::Phone, "watch");
     assert_eq!(session.read(&watch.list).unwrap().len(), 3);
     assert_eq!(old.read(&watch.list).unwrap(), ["one", "two"]);
 }
@@ -197,7 +252,12 @@ fn a_new_start_after_a_bad_computer_opens_the_old_sessions() {
     let words = Some(&theirs);
     let mut forged = Forged::of(&w.office.make(Edit::Remove { signers, words }));
     let (keys, known) = somebody(Kind::Machine, "vps");
-    let new = crate::forge::M::new(known.id.as_str(), keys.id(), &w.office.keys.signing);
+    let new = M::new(
+        MACHINE,
+        known.id.as_str(),
+        keys.id(),
+        &w.office.keys.signing,
+    );
     forged.link.machines.push(new);
     let change = forged.sign(&w.office.keys.signing, words);
     w.server.apply(&change).unwrap();
@@ -290,7 +350,7 @@ fn a_strange_old_list_gives_nothing_to_others() {
 }
 
 fn somebody_with(like: &Person) -> Person {
-    let (keys, known) = somebody(Kind::Device, "office");
+    let (keys, known) = somebody(Kind::Computer, "office");
     let (list, own) = (like.list.clone(), None);
     Person {
         keys,

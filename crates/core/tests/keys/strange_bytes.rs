@@ -387,7 +387,7 @@ fn strange_content_with_a_good_signature_is_refused() {
             CONTENT + 40,
             CONTENT + 176,
             CONTENT + 178,
-            CONTENT + 612,
+            CONTENT + 615,
         ];
         let start = &good[97..start[round % 6].max(97)];
         let own = [start, &noise].concat();
@@ -514,8 +514,13 @@ fn strange_content_with_a_good_code_is_refused() {
     let good = [&person[..], &[2, 0, 3], b"mac"].concat();
     let read = |plain: &[u8]| reader("offer")(&t, &lock("essorun/offer/1", plain));
     assert_eq!(read(&good), Ok(()));
+    for other in [1, 3] {
+        let other = [&person[..], &[other, 0, 3], b"mac"].concat();
+        assert_eq!(read(&other), Err(Refused::OtherKind));
+    }
     for bad in [
         [&person[..], &[0, 0, 3], b"mac"].concat(),
+        [&person[..], &[4, 0, 3], b"mac"].concat(),
         [&person[..], &[2, 0, 4], b"mac"].concat(),
         [&person[..], &[2, 0, 3], b"mac!"].concat(),
         [&person[..], &[2, 0, 2], &[0xff, 0xfe]].concat(),

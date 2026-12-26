@@ -14,7 +14,7 @@ use essorun_core::{
 };
 
 use crate::{
-    forge::{Forged, M, link_of, name_of},
+    forge::{Forged, M, MACHINE, link_of, name_of},
     world::{Person, World},
 };
 
@@ -164,9 +164,10 @@ pub fn flood(w: &mut World, count: usize, mut each: impl FnMut(&mut Forged, usiz
     w.office.follow(&w.server).unwrap();
 }
 
+/// A new machine.
 pub fn stranger(by: &Person) -> M {
     let device = DeviceKeys::random().id();
-    M::new(Id::random().as_str(), device, &by.keys.signing)
+    M::new(MACHINE, Id::random().as_str(), device, &by.keys.signing)
 }
 
 pub fn remove_all(
