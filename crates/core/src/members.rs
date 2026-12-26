@@ -406,14 +406,9 @@ impl Members {
             machines,
             past,
         };
-        // Nobody is two things at once. The device that signs a link stays in
-        // it, and so does the one that set the words, until there are new ones.
-        let mut ids = HashSet::new();
-        let mut signers = HashSet::from([roster.words.signer]);
-        let alone = roster
-            .everybody()
-            .all(|m| ids.insert(&m.id) && signers.insert(m.device.signer));
-        if !alone || !roster.is_device(by) || !roster.is_device(roster.words_by) {
+        // The device that signs a link stays in it, and so does the one that set
+        // the words, until there are new ones.
+        if !roster.is_device(by) || !roster.is_device(roster.words_by) {
             return Err(Refused::BadChange);
         }
         Ok(Self {
@@ -495,15 +490,17 @@ impl Chain {
             return Err(Refused::UnknownDevice);
         }
         // Whoever is not the same as before is new. The device that signs says
-        // that it added this one. Nobody gets another receiver or id. There is
-        // at most one, so that a link of a bad device does not cost much more
-        // than an honest one, for everybody and for ever.
+        // that it added this one. Nobody gets another receiver or id, and nobody
+        // is two things at once. There is at most one, so that a link of a bad
+        // device does not cost much more than an honest one, for everybody and
+        // for ever.
         let [left, came] = old.compare(new);
         let people_fit = came.len() <= 1
-            && came.iter().all(|(_, m)| m.added_by == by)
-            && came
-                .iter()
-                .all(|(_, m)| self.is_new(&m.id, m.device.signer));
+            && came.iter().all(|(_, m)| {
+                let signer = m.device.signer;
+                let is_new = self.is_new(&m.id, signer) && signer != new.words.signer;
+                is_new && m.added_by == by
+            });
         // New words prove that the one who set them has them. Without this, the
         // server alone could make up a chain with the public half of the words.
         let new_words = new.words != old.words;
