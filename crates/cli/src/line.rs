@@ -25,6 +25,11 @@ pub enum Trouble {
          again"
     )]
     Ended,
+    #[error(
+        "the line to Essorun ended before it answered, so it may have been done. Look at \
+         \"essorun jobs\" before you try it again"
+    )]
+    JobMayBeDone,
     /// `repeat` is the command that sends it again, with the same id.
     #[error(
         "the line to Essorun ended before it answered, so your message may have arrived. Look at \
@@ -94,7 +99,7 @@ impl Line {
     pub async fn ask(&self, request: &Request) -> Result<Reply> {
         let mut answer = self.ask_once(request).await;
         // Without an id, asking again could do something twice.
-        let Some(repeat) = how_to_repeat(request) else {
+        let Some(trouble) = when_cut_off(request) else {
             return answer;
         };
         let mut tries = 0;
@@ -107,9 +112,7 @@ impl Line {
         }
         match answer {
             // The first try may have done its work, although nobody answers now.
-            Err(Trouble::Ended | Trouble::NotRunning) if tries > 0 => {
-                Err(Trouble::MayHaveArrived { repeat })
-            }
+            Err(Trouble::Ended | Trouble::NotRunning) if tries > 0 => Err(trouble),
             answer => answer,
         }
     }
@@ -151,20 +154,24 @@ impl Follow {
     }
 }
 
-/// The command that repeats a request with the same id. The daemon knows the id,
-/// so the work is done only once.
-fn how_to_repeat(request: &Request) -> Option<String> {
-    match request {
-        Request::Say { id, session, .. } => Some(format!(
-            "essorun say {} --repeat {id} \"...\"",
-            session.short()
-        )),
-        Request::Start(new) => Some(format!(
+/// What the user hears when nobody answers a request that can be repeated: the
+/// daemon knows its id, so the work is done only once.
+fn when_cut_off(request: &Request) -> Option<Trouble> {
+    let repeat = match request {
+        Request::Say { id, session, .. } => {
+            format!("essorun say {} --repeat {id} \"...\"", session.short())
+        }
+        Request::Start(new) => format!(
             "essorun start --project {} --agent {} --repeat {} \"...\"",
             new.project, new.agent, new.id
-        )),
-        _ => None,
-    }
+        ),
+        Request::AddJob(_)
+        | Request::RunJob { .. }
+        | Request::PauseJob { .. }
+        | Request::RemoveJob { .. } => return Some(Trouble::JobMayBeDone),
+        _ => return None,
+    };
+    Some(Trouble::MayHaveArrived { repeat })
 }
 
 async fn send(stream: &mut BufReader<UnixStream>, request: &Request) -> Result<()> {

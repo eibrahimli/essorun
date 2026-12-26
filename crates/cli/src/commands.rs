@@ -53,10 +53,7 @@ pub async fn run(arguments: Arguments) -> Result<()> {
         }
         Command::Continue { session } => {
             let session = tool.find(&session).await?.id;
-            let done = format!(
-                "Sent. See the answer with: essorun open {}",
-                session.short()
-            );
+            let done = format!("It goes on. See it with: essorun open {}", session.short());
             tool.simply(Request::Continue { session }, &done).await
         }
         Command::Answer {
@@ -101,6 +98,10 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             .await
         }
         Command::Delete { session, anyway } => tool.delete(&session, anyway).await,
+        Command::Schedule(new) => tool.schedule(new).await,
+        Command::Jobs => tool.jobs().await,
+        Command::Runs { job } => tool.runs(&job).await,
+        Command::Job(command) => tool.job(command).await,
         Command::Agents => tool.agents().await,
         Command::Status => tool.status().await,
         Command::Connectors(ConnectorsCommand::Install) => connectors::install(&tool.line).await,
@@ -108,18 +109,18 @@ pub async fn run(arguments: Arguments) -> Result<()> {
     }
 }
 
-fn strange() -> Trouble {
+pub fn strange() -> Trouble {
     Trouble::text("the daemon gave a strange answer")
 }
 
-struct Tool {
-    line: Line,
-    json: bool,
+pub struct Tool {
+    pub line: Line,
+    pub json: bool,
 }
 
 impl Tool {
     /// Asks something that needs no more than "done".
-    async fn simply(&self, request: Request, done: &str) -> Result<()> {
+    pub async fn simply(&self, request: Request, done: &str) -> Result<()> {
         let reply = self.line.ask(&request).await?;
         if self.json {
             screen::json(&reply);
@@ -137,13 +138,19 @@ impl Tool {
         }
     }
 
-    /// Finds a session by the first letters of its id.
-    async fn find(&self, start: &str) -> Result<SessionInfo> {
+    /// All sessions whose id begins with these letters.
+    pub async fn beginning_with(&self, start: &str) -> Result<Vec<SessionInfo>> {
         let mut found = Vec::new();
         for archived in [false, true] {
             let sessions = self.sessions(archived).await?.into_iter();
             found.extend(sessions.filter(|session| session.id.as_str().starts_with(start)));
         }
+        Ok(found)
+    }
+
+    /// Finds a session by the first letters of its id.
+    async fn find(&self, start: &str) -> Result<SessionInfo> {
+        let mut found = self.beginning_with(start).await?;
         match found.len() {
             1 => Ok(found.remove(0)),
             0 => Err(Trouble::text(format!(

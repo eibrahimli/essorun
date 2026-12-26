@@ -12,15 +12,19 @@ use std::{
         fs::{DirBuilderExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
+
+use tokio::sync::Mutex;
 
 use crate::{
     Error, Project, Result, Source, Unmerged, Workspace, blocking,
     copy::copy,
     git::{self, Git, Input, line, problem},
-    newest::newest,
+    newest::{Start, newest},
     remove_tree,
     stage::{check_out, look},
+    work::Work,
 };
 
 /// Holds the name of the branch that was made for the workspace.
@@ -126,6 +130,7 @@ pub async fn create(
     folder: &Path,
     branch: &str,
     files: Vec<PathBuf>,
+    start: Start,
 ) -> Result<(Workspace, Source)> {
     let what = "make the workspace";
     let cannot = |reason: String| Error::Git { what, reason };
@@ -154,7 +159,7 @@ pub async fn create(
     if folder.symlink_metadata().is_ok() {
         return Err(cannot(format!("{} exists already", folder.display())));
     }
-    let (start, source) = newest(project).await?;
+    let (start, source) = newest(project, start).await?;
 
     // The branch comes later. So a workspace that is not ready never owns a
     // branch without saying so.
@@ -393,6 +398,7 @@ pub async fn commit(
     project: &Project,
     workspace: &Workspace,
     message: &str,
+    may_commit: Arc<Mutex<bool>>,
 ) -> Result<Option<String>> {
     let what = "commit";
     let cannot = |reason: String| Error::Git { what, reason };
@@ -415,28 +421,44 @@ pub async fn commit(
     }
 
     let full_name = format!("refs/heads/{}", workspace.branch);
-    let head = fs::read(own.join("HEAD"))?;
-    let parent = git.commit_of(&full_name).await?;
-    let Some(parent) = parent.filter(|_| line(&head) == format!("ref: {full_name}")) else {
-        return Err(cannot(format!(
-            "the workspace is not on its branch \"{}\" any more",
-            workspace.branch
-        )));
+    must_be_settled(&own, workspace)?;
+    let work = work(project, workspace, &own);
+    let saved = match work.load()? {
+        Some(state) => Some(work.end(Some(state)).await?),
+        None => None,
     };
-    let look = look(project, &folder, &own, &parent).await?;
-    let staged = look.stage(project).await?;
-    if !staged.changed {
-        // A problem here only makes the next look slower.
-        let _ = staged.finish(project, &parent).await;
+    let Some(parent) = git.commit_of(&full_name).await? else {
+        return Err(not_on_branch(workspace));
+    };
+    let (tree, staged) = match saved {
+        Some(mut state) => (work.on_parent(&mut state, &parent).await?, None),
+        None => {
+            let staged = look(project, &folder, &own, &parent).await?.stage().await?;
+            if !staged.changed {
+                let _ = staged.finish(project, &parent).await;
+                return Ok(None);
+            }
+            staged.keep(project).await?;
+            (staged.tree.clone(), Some(staged))
+        }
+    };
+    if staged.is_none() {
+        if tree == work.tree_of(&parent).await? {
+            return Ok(None);
+        }
+        work.keep_tree(&tree, &parent).await?;
+    }
+
+    // Saving a stop and writing the commit cannot overlap.
+    let may_commit = may_commit.lock().await;
+    if !*may_commit {
         return Ok(None);
     }
-    staged.keep(project).await?;
-
     let mut message = message.replace('\0', "");
     if !message.ends_with('\n') {
         message.push('\n');
     }
-    let args = ["commit-tree", "--no-gpg-sign", &staged.tree, "-p", &parent];
+    let args = ["commit-tree", "--no-gpg-sign", &tree, "-p", &parent];
     let new = git
         .feed(what, &args, Input::Text(message.into_bytes()))
         .await?;
@@ -447,10 +469,87 @@ pub async fn commit(
         &["update-ref", "-m", "commit", &full_name, &new, &parent],
     )
     .await?;
+    drop(may_commit);
     // The commit is done, and the next one does not need this. So a problem here
     // does not matter.
-    let _ = staged.finish(project, &new).await;
+    match staged {
+        Some(staged) => {
+            let _ = staged.finish(project, &new).await;
+        }
+        None => {
+            let _ = Git::new(&own)
+                .run("update the index", &["read-tree", "-i", "--reset", &new])
+                .await;
+        }
+    }
     Ok(Some(new))
+}
+
+fn not_on_branch(workspace: &Workspace) -> Error {
+    let branch = &workspace.branch;
+    Error::Git {
+        what: "commit",
+        reason: format!("the workspace is not on its branch \"{branch}\" any more"),
+    }
+}
+
+/// In the middle of a merge or a rebase by hand, files can hold both versions of a
+/// conflict. Nothing of that may count as work.
+pub fn must_be_settled(own: &Path, workspace: &Workspace) -> Result<()> {
+    const UNFINISHED: [&str; 5] = [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+    ];
+    if UNFINISHED.iter().any(|name| own.join(name).exists()) {
+        return Err(Error::Git {
+            what: "commit",
+            reason: "a merge or a rebase is not finished in the workspace. Finish it there or \
+                     take it back, and try again"
+                .into(),
+        });
+    }
+    let head = fs::read(own.join("HEAD"))?;
+    if line(&head) != format!("ref: refs/heads/{}", workspace.branch) {
+        return Err(not_on_branch(workspace));
+    }
+    Ok(())
+}
+
+fn work<'a>(project: &'a Project, workspace: &'a Workspace, own: &'a Path) -> Work<'a> {
+    Work {
+        project,
+        workspace,
+        own,
+    }
+}
+
+pub async fn begin_work(project: &Project, workspace: &Workspace, after_setup: bool) -> Result<()> {
+    let own = find(project, workspace)?;
+    work(project, workspace, &own).begin(after_setup).await
+}
+
+pub async fn resume_work(project: &Project, workspace: &Workspace) -> Result<bool> {
+    let own = find(project, workspace)?;
+    work(project, workspace, &own).resume().await
+}
+
+pub async fn end_work(project: &Project, workspace: &Workspace) -> Result<bool> {
+    let own = find(project, workspace)?;
+    let work = work(project, workspace, &own);
+    let state = work.end(work.load()?).await?;
+    Ok(state.tree != work.start_tree().await?)
+}
+
+pub async fn left_out(
+    project: &Project,
+    workspace: &Workspace,
+    commit: &str,
+) -> Result<Vec<PathBuf>> {
+    let own = find(project, workspace)?;
+    work(project, workspace, &own).left_out(commit).await
 }
 
 pub async fn remove(project: &Project, workspace: &Workspace) -> Result<()> {

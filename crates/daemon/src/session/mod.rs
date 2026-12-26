@@ -55,24 +55,34 @@
 //! after an interruption, a cancel, a refusal, a limit or an error, nothing is
 //! sent by itself any more: the user wrote the next message before knowing this.
 //! The history then names what waits.
+//!
+//! # A talk is no order
+//!
+//! A run that was stopped or interrupted waits for the user. A message to its agent
+//! is only a talk then: the run still waits, and also its task, if the agent did not
+//! get it yet. Only `Continue` goes on with the run, and so with everything that is
+//! published at its end. When a message of the user still waits, `Continue` sends
+//! this one and nothing else. And while the run works, such a message waits until the
+//! run is over.
 
 mod collector;
 mod delete;
 mod open;
 mod owed;
 mod prepare;
+mod run;
 mod turn;
 
 use std::{pin::pin, sync::Arc};
 
 use essorun_agent::{AgentEvent, TurnEnd};
 use essorun_core::{
-    api::{Item, Moment, Problem, Reply, SessionState},
+    api::{Item, Moment, Problem, Reply, RunState, SessionState},
     id::Id,
 };
 use essorun_store::{
     Result,
-    daemon::{Change, DaemonStore, Details, Said},
+    daemon::{Change, DaemonStore, Details, Retried, Run, RunChange, Said},
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -92,7 +102,10 @@ use crate::{
     point, words,
 };
 
-pub use self::delete::go_on as go_on_deleting;
+pub use self::{
+    delete::go_on as go_on_deleting,
+    open::{Needs, open_project},
+};
 
 pub type Answer = oneshot::Sender<Reply>;
 
@@ -117,10 +130,15 @@ pub enum Command {
         reply: Answer,
     },
     Cancel {
+        requested: Instant,
         reply: Answer,
     },
-    /// Send what still waits.
+    /// Send what still waits, or go on with an interrupted run.
     Continue {
+        reply: Answer,
+    },
+    /// Do the failed last step of a run again.
+    Retry {
         reply: Answer,
     },
     Archive {
@@ -159,6 +177,7 @@ pub struct Session {
     id: Id,
     hub: Arc<Hub>,
     inbox: mpsc::Receiver<Command>,
+    cancel_finished: Option<Instant>,
     git: Git,
     /// What the agent said and what is not in `debts` yet.
     collector: Collector,
@@ -167,6 +186,12 @@ pub struct Session {
     /// The agent is done, and the user wants the next message to be sent. That
     /// happens as soon as everything is saved.
     goes_on: bool,
+    /// The run to which this session belongs, while the session works on it.
+    /// `None` when there is none or when it is over.
+    run: Option<Run>,
+    /// There is a run, and it waits until the user goes on with it. What the user
+    /// and the agent say now is only a talk.
+    run_waits: bool,
     // The order counts: the agent is dropped before its seat.
     live: Option<Live>,
     seat: Option<Arc<Seat>>,
@@ -175,6 +200,26 @@ pub struct Session {
 fn tell(reply: Answer, what: Reply) {
     // The device may be gone. The work is done anyway.
     let _ = reply.send(what);
+}
+
+async fn next_command(
+    inbox: &mut mpsc::Receiver<Command>,
+    cancel_finished: &mut Option<Instant>,
+) -> Option<Command> {
+    loop {
+        match inbox.recv().await? {
+            // A second cancel during reopening belongs to the same stop.
+            Command::Cancel { requested, reply }
+                if cancel_finished.is_some_and(|finished| requested <= finished) =>
+            {
+                tell(reply, Reply::Done);
+            }
+            command => {
+                *cancel_finished = None;
+                return Some(command);
+            }
+        }
+    }
 }
 
 fn problem(problem: Problem) -> Reply {
@@ -187,18 +232,25 @@ impl Session {
             id,
             hub,
             inbox,
+            cancel_finished: None,
             git: Git::default(),
             collector: Collector::default(),
             debts: Debts::default(),
             goes_on: false,
+            run: None,
+            run_waits: false,
             live: None,
             seat: None,
         }
     }
 
     /// Runs until the session is deleted or the daemon ends.
-    pub async fn run(mut self) {
-        let mut next = Next::Rest;
+    pub async fn run(mut self, reopen_work: bool) {
+        let mut next = if reopen_work {
+            self.finish_recovering_work().await
+        } else {
+            Next::Rest
+        };
         loop {
             next = match next {
                 Next::Rest => self.rest().await,
@@ -215,6 +267,27 @@ impl Session {
         self.close_agent().await;
         // The last words of an idle agent. After a delete there are none.
         let _ = self.flush().await;
+        // A normal end of the daemon does not stop Git in the middle either. It
+        // does not wait for ever, see `Daemon::finish`.
+        let _git_is_done = self.git.lock().await;
+    }
+
+    async fn finish_recovering_work(&mut self) -> Next {
+        point("before-reopening-recovered-work");
+        self.reopen_stopped_work().await;
+        point("recovered-work-opened");
+        self.owe(|items| Owed::Recovered { items });
+        let mut stop = pin!(self.hub.stopped());
+        loop {
+            match self.settle().await {
+                Ok(true) => return Next::Rest,
+                Err(_) => return Next::End,
+                Ok(false) => tokio::select! {
+                    () = &mut stop => return Next::End,
+                    () = sleep(owed::PAUSE) => {}
+                },
+            }
+        }
     }
 
     /// Puts a step into the list of what has to be saved, behind everything that
@@ -311,9 +384,28 @@ impl Session {
         details.ok_or(Break::Broken)
     }
 
-    /// The beginnings of the messages that were not sent yet.
-    async fn waiting(&self) -> Result<Vec<String>, Break> {
-        self.look_up(|store, id| store.waiting(id)).await
+    /// The beginnings of the messages that go to the agent now. While the run waits
+    /// for the user, its task is not one of them.
+    async fn ready_messages(&self) -> Result<Vec<String>, Break> {
+        self.look_up(|store, id| store.ready_messages(id)).await
+    }
+
+    /// The same for what the user wrote. The task of a run and the messages of
+    /// Essorun itself are not there.
+    async fn waiting_from_user(&self) -> Result<Vec<String>, Break> {
+        self.look_up(|store, id| store.waiting_from_user(id)).await
+    }
+
+    /// The agent did not get the task of the run yet.
+    async fn task_waits(&self) -> Result<bool, Break> {
+        self.look_up(|store, id| store.task_waits(id)).await
+    }
+
+    /// What the user can do when the work stops here. It is the end of a text.
+    async fn what_now(&self) -> Result<String, Break> {
+        let waits = self.run.is_some() || self.run_waits;
+        let waiting = self.waiting_from_user().await?;
+        Ok(words::what_now(&waiting, waits.then_some(&self.id)))
     }
 
     /// Nothing is to do. The agent may still be open, for the next message.
@@ -329,7 +421,7 @@ impl Session {
             let is_open = self.live.is_some();
             tokio::select! {
                 () = &mut stopped => return Next::End,
-                command = self.inbox.recv() => {
+                command = next_command(&mut self.inbox, &mut self.cancel_finished) => {
                     let Some(command) = command else { return Next::End };
                     if let Some(next) = self.answer_at_rest(command).await {
                         return next;
@@ -398,15 +490,28 @@ impl Session {
                     .await;
             }
             Command::Continue { reply } => {
+                if let Err(reason) = self.resume_work_on_request(RunState::Interrupted).await {
+                    tell(reply, problem(Problem::other(reason)));
+                    return None;
+                }
                 return self
                     .start_work(reply, |store, session, next, now| {
-                        store.go_on(session, next, now)
+                        store.go_on(session, next, words::GO_ON, now)
                     })
                     .await;
             }
+            Command::Retry { reply } => {
+                if let Err(reason) = self.resume_work_on_request(RunState::Failed).await {
+                    tell(reply, problem(Problem::other(reason)));
+                    return None;
+                }
+                if self.retry(reply).await {
+                    return Some(Next::Work);
+                }
+            }
             Command::Delete { anyway, reply } => return Some(Next::Delete { anyway, reply }),
             Command::Answer { reply, .. } => tell(reply, problem(Problem::QuestionGone)),
-            Command::Cancel { reply } => match self.cancel_at_rest().await {
+            Command::Cancel { reply, .. } => match self.cancel_at_rest().await {
                 Ok(answer) => tell(reply, answer),
                 Err(_) => return Some(Next::End),
             },
@@ -435,34 +540,137 @@ impl Session {
         None
     }
 
-    /// Nothing is done now, so this drops the messages that wait.
+    /// Nothing is done now, so this drops the messages that wait. When only the task
+    /// of a run waits, the run is over with it.
     async fn cancel_at_rest(&mut self) -> Result<Reply, Break> {
-        let waiting = self.waiting().await?;
+        let waiting = self.look_up(|store, id| store.waiting(id)).await?;
         if waiting.is_empty() {
             return Ok(Reply::Done);
         }
+        let run = self.look_up(|store, id| store.run(id)).await?;
         if std::mem::take(&mut self.goes_on) {
             // The agent was done, but the disk was full, so the next message
             // was not sent yet. This is still the time before sending.
-            self.stopped_before_sending(&waiting).await?;
-            return Ok(Reply::Done);
+            self.run = run.filter(|run| !run.info.state.is_over());
+            let stopped = self.stopped_before_sending().await;
+            if matches!(stopped, Ok(true)) {
+                self.reopen_after_cancel().await;
+            }
+            self.run = None;
+            return stopped.map(stop_reply);
         }
-        let next = Change::because(SessionState::Ready, words::dropped(&waiting));
+        let run_waits = run.is_some_and(|run| run.info.state == RunState::Interrupted);
+        let from_user = self.waiting_from_user().await?;
+        let next = if run_waits && from_user.is_empty() {
+            let text = "You stopped it before the agent got its task.";
+            Change::because(SessionState::Ready, words::dropped(&waiting))
+                .with_run(RunChange::because(RunState::Failed, text))
+        } else {
+            Change::because(SessionState::Ready, words::dropped(&from_user))
+        };
         let id = self.id.clone();
         Ok(self
             .short_change(move |store| store.drop_waiting(&id, &next, Moment::now()).map(|_| ()))
             .await)
     }
 
-    async fn stopped_before_sending(&mut self, waiting: &[String]) -> Result<(), Break> {
-        let reason = format!(
-            "You stopped it before the message was sent.{}",
-            words::still_waiting(waiting)
-        );
-        let next = Change::because(SessionState::Ready, reason);
+    async fn stopped_before_sending(&mut self) -> Result<bool, Break> {
+        let state = self.run.as_ref().map(|run| run.info.state);
+        if state.is_some_and(RunState::is_over) {
+            // It was at its end already, and only the disk was full.
+            return self.settle().await;
+        }
+        let what = match state {
+            Some(RunState::Checking) => "You stopped the check.",
+            Some(RunState::Committing | RunState::Pushing) => "You stopped the run.",
+            _ => "You stopped it before the message was sent.",
+        };
+        let committed = self.commit_before_stop().await;
+        if let (Some(run), Some(commit)) = (&mut self.run, &committed) {
+            run.info.commit = Some(commit.clone());
+        }
+        let next = self.stop_here(what, words::YOU_STOPPED_IT).await?;
         self.owe(|items| Owed::State { items, next });
-        self.settle().await?;
-        Ok(())
+        self.settle().await
+    }
+
+    async fn save_cancel(
+        &mut self,
+        reply: Answer,
+        finish_check: impl Future<Output = ()> + Send,
+    ) -> Result<(), Break> {
+        match self.stopped_before_sending().await {
+            Ok(true) => {
+                finish_check.await;
+                self.reopen_after_cancel().await;
+                tell(reply, Reply::Done);
+                Ok(())
+            }
+            saved => {
+                tell(
+                    reply,
+                    saved
+                        .as_ref()
+                        .map_or_else(|_| stopping(), |saved| stop_reply(*saved)),
+                );
+                finish_check.await;
+                saved.map(|_| ())
+            }
+        }
+    }
+
+    async fn reopen_after_cancel(&mut self) {
+        if self.run.as_ref().is_some_and(|run| {
+            run.info.commit.is_none()
+                && matches!(run.info.state, RunState::Checking | RunState::Committing)
+        }) {
+            self.reopen_stopped_work().await;
+            let _ = self.flush().await;
+            self.cancel_finished = Some(Instant::now());
+        }
+    }
+
+    /// The end of the present step, when it does not come to its own end. `what` is
+    /// for the history, and `short` for the list of runs.
+    async fn stop_here(&mut self, what: &str, short: &str) -> Result<Change, Break> {
+        let (step, retry) = self.stopped_step(short).unzip();
+        let how = match retry.flatten() {
+            Some(retry) => {
+                let waiting = self.waiting_from_user().await?;
+                format!(" {retry}{}", words::still_waiting(&waiting))
+            }
+            None => self.what_now().await?,
+        };
+        let committed = if self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.info.commit.is_some())
+        {
+            " The work was already committed, and later changes are not in that commit."
+        } else {
+            ""
+        };
+        let mut next = Change::because(SessionState::Ready, format!("{what}{committed}{how}"));
+        next.run = step.map(Box::new);
+        Ok(next)
+    }
+
+    /// `true` when there is something to do now.
+    async fn retry(&mut self, reply: Answer) -> bool {
+        let id = self.id.clone();
+        let retried = self
+            .hub
+            .database
+            .change(move |store| store.retry_run(&id, words::AGAIN, Moment::now()));
+        let (is_new, answer) = match retried.await {
+            Ok(Retried::Yes(run)) => (true, Reply::Run(*run)),
+            Ok(Retried::Busy) => (false, problem(Problem::Busy)),
+            Ok(Retried::Nothing | Retried::NoRun) => (false, problem(Problem::NothingToRetry)),
+            Err(error) => (false, problem(Problem::other(error))),
+        };
+        self.hub.news.tell(&self.id);
+        tell(reply, answer);
+        is_new
     }
 
     /// Lets the store decide whether there is something to send, and tells it
@@ -518,6 +726,10 @@ impl Session {
             Command::Go => {}
             // It does that already.
             Command::Continue { reply } => tell(reply, Reply::Done),
+            Command::Retry { reply } => {
+                // The store refuses it, because the session is busy.
+                self.retry(reply).await;
+            }
             Command::Say { id, text, reply } => {
                 let session = self.id.clone();
                 let next = Change::to(SessionState::Working);
@@ -541,7 +753,7 @@ impl Session {
                     _ => tell(reply, self.choose(setting, value).await),
                 }
             }
-            Command::Cancel { reply } => return Some(Break::Cancelled(reply)),
+            Command::Cancel { reply, .. } => return Some(Break::Cancelled(reply)),
             Command::Archive {
                 archived: true,
                 reply,
@@ -598,7 +810,9 @@ impl Session {
             let command = tokio::select! {
                 done = &mut step => return Ok(done),
                 () = &mut stopped => return Err(Break::Stopping),
-                command = self.inbox.recv() => command.ok_or(Break::Stopping)?,
+                command = next_command(&mut self.inbox, &mut self.cancel_finished) => {
+                    command.ok_or(Break::Stopping)?
+                }
             };
             if let Some(end) = self.answer_while_busy(command).await {
                 return Err(end);
@@ -606,9 +820,10 @@ impl Session {
         }
     }
 
-    /// Sends the waiting messages, one after the other.
+    /// Sends the waiting messages, one after the other, and takes the later
+    /// steps of a run.
     async fn work(&mut self) -> Next {
-        let ended = self.send_waiting().await;
+        let ended = self.carry_out().await;
         self.leave_seat();
         let done = match ended {
             Ok(()) => Ok(()),
@@ -616,14 +831,7 @@ impl Session {
                 log::session(&self.id, "a message could not be sent");
                 self.not_sent(&reason).await
             }
-            Err(Break::Cancelled(reply)) => {
-                let stopped = match self.waiting().await {
-                    Ok(waiting) => self.stopped_before_sending(&waiting).await,
-                    Err(end) => Err(end),
-                };
-                tell(reply, Reply::Done);
-                stopped
-            }
+            Err(Break::Cancelled(reply)) => self.save_cancel(reply, async {}).await,
             Err(Break::Delete(reply)) => {
                 return Next::Delete {
                     anyway: true,
@@ -633,6 +841,7 @@ impl Session {
             // The state on the disk is right for the next start.
             Err(end) => Err(end),
         };
+        self.run = None;
         match done {
             Ok(()) => Next::Rest,
             Err(_) => Next::End,
@@ -640,19 +849,26 @@ impl Session {
     }
 
     async fn not_sent(&mut self, reason: &str) -> Result<(), Break> {
-        let waiting = words::still_waiting(&self.waiting().await?);
-        let reason = format!("{}{waiting}", words::sentence(reason));
-        let next = Change::because(SessionState::Failed, reason);
+        let short = words::sentence(reason);
+        let next = match &self.run {
+            Some(_) if self.task_waits().await? => words::task_waits(&self.id),
+            _ => self.what_now().await?,
+        };
+        let mut next = Change::because(SessionState::Failed, format!("{short}{next}"));
+        if self.run.is_some() {
+            // Whatever it was, the user can go on with the run.
+            next = next.with_run(RunChange::because(RunState::Interrupted, short));
+        }
         self.owe(|items| Owed::State { items, next });
         self.settle().await?;
         Ok(())
     }
 
-    async fn send_waiting(&mut self) -> Result<(), Break> {
+    async fn send_waiting(&mut self, reopens_work: bool) -> Result<(), Break> {
         let mut is_second_try = false;
         loop {
             self.settle_patiently().await?;
-            let Some(beginning) = self.waiting().await?.into_iter().next() else {
+            let Some(beginning) = self.ready_messages().await?.into_iter().next() else {
                 // The state could still say that something waits.
                 return self.set_state(Change::to(SessionState::Ready)).await;
             };
@@ -661,8 +877,12 @@ impl Session {
                 self.prepare(details).await?;
                 continue;
             }
+            // The user may have stopped a run in the middle of its commit. Git goes on
+            // then, and the agent must not change what it still reads.
+            let git_is_done = self.git.clone().lock_owned();
+            drop(self.patiently(git_is_done).await?);
             self.wait_for_place().await?;
-            self.make_agent_ready(details).await?;
+            self.make_agent_ready(details, reopens_work).await?;
             point("before-sending");
             let id = self.id.clone();
             let taken = self.save(move |store| store.take_message(&id, Moment::now()));
@@ -697,7 +917,26 @@ impl Session {
         let id = self.id.clone();
         let is_new_try = self.save(move |store| store.start_preparing(&id)).await?;
         point("preparing");
-        let step = prepare::workspace(self.hub.clone(), self.git.clone(), details, is_new_try);
+        if is_new_try {
+            let step = prepare::remove_old_try(self.hub.clone(), self.git.clone(), details.clone());
+            self.patiently(step).await?.map_err(Break::Failed)?;
+        }
+        // Also a talk in a run that waits needs the workspace of the run.
+        let run = match self.run.is_some() || self.run_waits {
+            true => self.look_up(|store, id| store.run(id)).await?,
+            false => None,
+        };
+        let (details, remote) = match &run {
+            Some(run) => self.plan_run(details, run).await?,
+            None => (details, None),
+        };
+        let step = prepare::workspace(
+            self.hub.clone(),
+            self.git.clone(),
+            details,
+            remote,
+            run.is_some(),
+        );
         let prepared = self.patiently(step).await?;
         prepared
             .notices
@@ -738,11 +977,26 @@ impl Session {
     }
 
     /// Opens the agent if needed, and sets what the user chose since then.
-    async fn make_agent_ready(&mut self, details: Details) -> Result<(), Break> {
+    async fn make_agent_ready(
+        &mut self,
+        details: Details,
+        reopens_work: bool,
+    ) -> Result<(), Break> {
         if self.live.is_none() {
+            if reopens_work {
+                let step = self.resume_work(&details);
+                let reused = self.patiently(step).await?.map_err(Break::Failed)?;
+                self.note_last_picture(reused);
+            }
             let step = open::agent(self.hub.clone(), details.clone());
-            let live = self.patiently(step).await?;
-            self.live = Some(live.map_err(Break::Failed)?);
+            let live = self.patiently(step).await?.map_err(Break::Failed)?;
+            if live.began_again {
+                self.collector.push(notice(
+                    "The agent does not know anything about what you wrote before, so this is a \
+                     new conversation.",
+                ));
+            }
+            self.live = Some(live);
         }
         let live = self.live.as_mut().ok_or(Break::Broken)?;
         let Err(refused) = live.set_all(&details.info.settings).await else {
@@ -793,7 +1047,7 @@ impl Session {
         }
         let id = self.id.clone();
         let marked = self.hub.database.change(move |store| {
-            store.start_deleting(&id, anyway)?;
+            store.start_deleting(&id, anyway, Moment::now())?;
             store.details(&id)
         });
         let details = match marked.await {
@@ -804,6 +1058,19 @@ impl Session {
             }
             Err(error) => {
                 log::store("a session could not be deleted", &error);
+                // What ran has ended, so the run must not wait for it.
+                if self
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| !run.info.state.is_over())
+                {
+                    let what = "You wanted to delete the session, and that could not be saved.";
+                    if let Ok(next) = self.stop_here(what, what).await {
+                        self.owe(|items| Owed::State { items, next });
+                        let _ = self.settle().await;
+                    }
+                }
+                self.run = None;
                 tell(reply, problem(Problem::other(error)));
                 return false;
             }
@@ -818,6 +1085,14 @@ impl Session {
 fn broken(error: &essorun_store::Error) -> Break {
     log::store("something could not be saved", error);
     Break::Broken
+}
+
+fn stop_reply(saved: bool) -> Reply {
+    if saved {
+        Reply::Done
+    } else {
+        problem(Problem::other(essorun_store::Error::Full))
+    }
 }
 
 fn reply_to_say(said: Result<Said>, session: &Id) -> Reply {
@@ -869,5 +1144,38 @@ async fn at(moment: Option<Instant>) {
     match moment {
         Some(moment) => sleep_until(moment).await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn another_cancel_during_reopening_stops_nothing_else() {
+        let finished = Instant::now();
+        let (send, mut inbox) = mpsc::channel(2);
+        let (reply, duplicate) = oneshot::channel();
+        send.send(Command::Cancel {
+            requested: finished,
+            reply,
+        })
+        .await
+        .unwrap();
+        let (reply, later) = oneshot::channel();
+        let requested = finished + Duration::from_secs(1);
+        send.send(Command::Cancel { requested, reply })
+            .await
+            .unwrap();
+
+        let command = next_command(&mut inbox, &mut Some(finished)).await;
+        assert_eq!(duplicate.await.unwrap(), Reply::Done);
+        let Some(Command::Cancel { reply, .. }) = command else {
+            panic!("the later cancel must still be carried out");
+        };
+        tell(reply, Reply::Done);
+        assert_eq!(later.await.unwrap(), Reply::Done);
     }
 }

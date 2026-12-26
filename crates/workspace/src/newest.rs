@@ -5,21 +5,26 @@
 //! the remote has and more, the local one is newer, and nothing is missing in
 //! it. When both have commits of their own, neither is newer. Then the remote
 //! counts, because everybody works with that one.
+//!
+//! The work of a run with a pull request is published. So it never starts from the
+//! local branch: that could hold commits which nobody else may see yet.
 
 use std::{ffi::OsString, time::Duration};
 
 use crate::{
     Error, Project, Result, Source,
+    address::{TARGET, Way, without_login},
     git::{self, Git, Input, line, run_for},
+    publish::saved_destination,
 };
 
 /// How long the remote may take.
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Where the main branch is on the remote.
-struct Remote {
-    name: String,
-    branch: String,
+pub struct Remote {
+    pub name: String,
+    pub branch: String,
 }
 
 impl Remote {
@@ -29,21 +34,53 @@ impl Remote {
     }
 }
 
-/// The commit, and where it came from.
-pub async fn newest(project: &Project) -> Result<(String, Source)> {
-    newest_within(project, PATIENCE).await
+pub(super) enum Start {
+    Newest,
+    Saved(crate::Remote),
+    #[cfg(debug_assertions)]
+    Local,
 }
 
-async fn newest_within(project: &Project, patience: Duration) -> Result<(String, Source)> {
+/// The commit, and where it came from.
+pub async fn newest(project: &Project, start: Start) -> Result<(String, Source)> {
+    newest_within(project, PATIENCE, start).await
+}
+
+async fn newest_within(
+    project: &Project,
+    patience: Duration,
+    start: Start,
+) -> Result<(String, Source)> {
     let git = Git::new(&project.git_folder);
     let main = &project.main_branch;
     let missing = || Error::NoBranch(main.clone());
     let local = git.commit_of(&format!("refs/heads/{main}")).await?;
-    let Some(remote) = remote_of(&git, main).await? else {
+    let remote_only = !matches!(start, Start::Newest);
+    let (remote, address) = match start {
+        Start::Saved(saved) => {
+            let mut found = saved_destination(project, &saved).await?;
+            found.tracking.branch = saved.main_branch;
+            (Some(found.tracking), Some(found.fetched))
+        }
+        Start::Newest => (remote_of(&git, main).await?, None),
+        #[cfg(debug_assertions)]
+        Start::Local => (None, None),
+    };
+    let Some(remote) = remote else {
         return Ok((local.ok_or_else(missing)?, Source::LocalNoRemote));
     };
-    let fetched = fetch(project, &git, &remote, patience).await?;
+    let fetched = fetch(project, &git, &remote, address.as_deref(), patience).await?;
     let theirs = git.commit_of(&remote.tracking()).await?;
+    if remote_only {
+        return match (theirs, fetched) {
+            (Some(commit), Ok(())) => Ok((commit, Source::Remote)),
+            (Some(commit), Err(reason)) => Ok((commit, Source::LastKnownRemote(reason))),
+            (None, fetched) => {
+                let reason = fetched.err().unwrap_or_else(|| "it is empty".into());
+                Err(no_remote_branch(&remote.branch, &reason))
+            }
+        };
+    }
     if let Err(reason) = fetched {
         let commit = local.or(theirs).ok_or_else(missing)?;
         return Ok((commit, Source::LocalAfterProblem(reason)));
@@ -58,8 +95,21 @@ async fn newest_within(project: &Project, patience: Duration) -> Result<(String,
     Ok((theirs, Source::Remote))
 }
 
+fn no_remote_branch(branch: &str, reason: &str) -> Error {
+    Error::NotPublished(format!(
+        "A run with a pull request starts from the branch \"{branch}\" of the remote, and Git does \
+         not have it: {reason}"
+    ))
+}
+
+pub(super) fn missing_remote_branch(branch: &str) -> String {
+    format!(
+        "The remote has no branch named \"{branch}\". Push that branch to the remote, then try again."
+    )
+}
+
 /// The remote that the main branch belongs to, else `origin`, else the only one.
-async fn remote_of(git: &Git, main: &str) -> Result<Option<Remote>> {
+pub async fn remote_of(git: &Git, main: &str) -> Result<Option<Remote>> {
     let all = git.run("list the remotes", &["remote"]).await?;
     let all = String::from_utf8_lossy(&all).into_owned();
     let all: Vec<&str> = all.lines().collect();
@@ -92,9 +142,19 @@ async fn fetch(
     project: &Project,
     git: &Git,
     remote: &Remote,
+    saved_address: Option<&str>,
     patience: Duration,
 ) -> Result<Result<(), String>> {
     let what = format!("+refs/heads/{}:{}", remote.branch, remote.tracking());
+    let way = match saved_address {
+        Some(address) => Some(Way::to(address)),
+        None => {
+            let address = git.ask(&["remote", "get-url", &remote.name]).await?;
+            let address = address.map(|address| line(&address)).unwrap_or_default();
+            without_login(&address).1.map(|_| Way::to(&address))
+        }
+    };
+    let name = way.as_ref().map_or(remote.name.as_str(), |_| TARGET);
     let args = [
         "fetch",
         "--quiet",
@@ -106,13 +166,16 @@ async fn fetch(
         // Without this, Git also updates what the project names for a fetch.
         "--refmap=",
         "--",
-        &remote.name,
+        name,
         &what,
     ];
     let ssh = ssh_command(git).await?;
     let end = tokio::time::Instant::now() + patience;
     loop {
-        let mut command = git.command(&args)?;
+        let mut command = match &way {
+            Some(way) => way.checked_command(git, &args).await?,
+            None => git.command(&args)?,
+        };
         // The address of the remote can be a folder next to the project.
         command.current_dir(&project.folder);
         if let Some(ssh) = &ssh {
@@ -138,7 +201,7 @@ async fn fetch(
 
 /// The SSH command of the user, which then never asks. `None` when the user has
 /// another program for it, because we do not know the options of that one.
-async fn ssh_command(git: &Git) -> Result<Option<OsString>> {
+pub async fn ssh_command(git: &Git) -> Result<Option<OsString>> {
     let own = match std::env::var_os("GIT_SSH_COMMAND") {
         Some(own) => Some(own),
         None => {
@@ -159,17 +222,25 @@ async fn ssh_command(git: &Git) -> Result<Option<OsString>> {
 /// Never shows the text of Git, because it can hold an address with a password.
 fn reason(errors: &[u8], branch: &str) -> String {
     let text = String::from_utf8_lossy(errors).to_lowercase();
+    if text.contains("couldn't find remote ref") {
+        return missing_remote_branch(branch);
+    }
+    let why = not_reached(&text).unwrap_or_else(|| "Git could not fetch from the remote".into());
+    format!("{why}. Try git fetch by hand to see why")
+}
+
+/// Why Git could not talk to the remote. `None` when it is something else.
+/// `text` has only small letters.
+pub fn not_reached(text: &str) -> Option<String> {
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
-    if has(&["couldn't find remote ref"]) {
-        format!("the remote has no branch with the name \"{branch}\"")
-    } else if has(&[
+    let reason = if has(&[
         "could not resolve host",
         "name or service not known",
         "unable to look up",
     ]) {
-        "the address of the remote was not found. Is this machine online?".into()
+        "the address of the remote was not found. Is this machine online?"
     } else if has(&["host key verification failed"]) {
-        "SSH does not know the remote yet. Connect to it once by hand".into()
+        "SSH does not know the remote yet. Connect to it once by hand"
     } else if has(&[
         "authentication failed",
         "terminal prompts disabled",
@@ -179,13 +250,13 @@ fn reason(errors: &[u8], branch: &str) -> String {
         "error: 401",
         "error: 403",
     ]) {
-        "the remote did not accept the login of this machine".into()
+        "the remote did not accept the login of this machine"
     } else if has(&[
         "not found",
         "does not appear to be a git repository",
         "does not exist",
     ]) {
-        "the remote does not have this project, or this machine may not see it".into()
+        "the remote does not have this project, or this machine may not see it"
     } else if has(&[
         "timed out",
         "connection refused",
@@ -196,10 +267,11 @@ fn reason(errors: &[u8], branch: &str) -> String {
         "unreachable",
         "hung up",
     ]) {
-        "the remote could not be reached".into()
+        "the remote could not be reached"
     } else {
-        "Git could not fetch from the remote. Try \"git fetch\" by hand to see why".into()
-    }
+        return None;
+    };
+    Some(reason.into())
 }
 
 #[cfg(test)]
@@ -241,7 +313,9 @@ mod tests {
         };
         let patience = Duration::from_secs(1);
         let started = std::time::Instant::now();
-        let (_, source) = newest_within(&project, patience).await.unwrap();
+        let (_, source) = newest_within(&project, patience, Start::Newest)
+            .await
+            .unwrap();
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(
             source,

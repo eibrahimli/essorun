@@ -4,11 +4,14 @@ mod agents;
 mod faults;
 #[cfg(target_os = "linux")]
 mod full_disk;
+mod job_kills;
+mod jobs;
 mod limits;
 mod long;
 mod machine;
 mod never_twice;
 mod private;
+mod pull_requests;
 mod sessions;
 mod stress;
 #[cfg(target_os = "linux")]

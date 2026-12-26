@@ -37,6 +37,9 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0031](0031-where-the-main-key-is.md) | Where the main key is kept | Keychain on the Mac, a private file on Linux, never on a VPS |
 | [0032](0032-encryption-library.md) | Encryption libraries | `crypto_box`, `chacha20poly1305` and `ed25519-dalek` |
 | [0033](0033-passwords-in-output.md) | Passwords in an agent's output are not hidden for now | The text is locked anyway |
+| [0060](0060-only-continue-goes-on.md) | Only `essorun continue` lets a stopped run go on | A message to the agent is only a conversation |
+| [0061](0061-pull-requests-start-from-the-remote.md) | Runs with a pull request start from the remote | They always use the remote's main branch |
+| [0062](0062-what-stays-when-a-job-is-removed.md) | What stays when a job is removed | Keep everything by default, with separate choices to delete local work or GitHub branches |
 
 ## The apps
 

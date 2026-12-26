@@ -29,7 +29,8 @@
 //!
 //! Start it with `--state <folder>`. There it keeps its conversations, so that
 //! they can be continued, and `messages.log` with one line for each message
-//! that really reached it. Other options: `--no-continue` (cannot continue
+//! that really reached it. A conversation without a message is not kept, as with
+//! the real agents. Other options: `--no-continue` (cannot continue
 //! conversations), `--forgetful` (does not know old conversations) and
 //! `--signed-out` (asks for a login).
 
@@ -194,8 +195,12 @@ impl Fake {
                 if self.options.forgetful || !self.file(&session).is_file() {
                     return Err((-32002, "Resource not found".into()));
                 }
-                self.cwd = params["cwd"].as_str().unwrap_or_default().into();
                 let mut state = self.load(&session);
+                // The real agents do not keep a conversation without a message.
+                if state["talked"].is_null() {
+                    return Err((-32002, "Resource not found".into()));
+                }
+                self.cwd = params["cwd"].as_str().unwrap_or_default().into();
                 state["mode"] = json!("read-only");
                 state["meta"] = params["_meta"].clone();
                 self.save(&session, &state);
@@ -235,6 +240,9 @@ impl Fake {
         let line = text.replace('\n', " | ") + "\n";
         log.write_all(line.as_bytes())
             .expect("the log can be written");
+        let mut state = self.load(session);
+        state["talked"] = json!(true);
+        self.save(session, &state);
         for line in text.lines() {
             match self.order(session, line) {
                 Next::Go => {}

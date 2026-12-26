@@ -3,11 +3,14 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use essorun_agent::{AgentEvent, PermissionAsk, TurnEnd};
-use essorun_core::api::{Moment, Problem, Reply, SessionState};
-use essorun_store::daemon::{Change, MessageEnd, Receipt};
-use tokio::time::{Instant, MissedTickBehavior, interval};
+use essorun_core::api::{Moment, Problem, Reply, RunState, SessionState};
+use essorun_store::daemon::{Change, MessageEnd, Receipt, RunChange};
+use tokio::time::{Duration, Instant, MissedTickBehavior, interval};
 
-use super::{Answer, Break, Command, Session, at, broken, next_event, owed::Owed, problem, tell};
+use super::{
+    Answer, Break, Command, Session, at, broken, next_command, next_event, owed::Owed, problem,
+    tell,
+};
 use crate::{log, places::Rest, point, words};
 
 /// Why the answer is over.
@@ -38,6 +41,9 @@ impl From<Break> for Over {
 /// The most text that is kept in memory while the disk is full, in bytes.
 const TOO_MUCH: usize = 16 * 1024 * 1024;
 
+/// So often the time of a run is saved.
+const SAVE_WORKED: Duration = Duration::from_secs(60);
+
 /// What happens while the agent works on one message.
 #[derive(Default)]
 struct Turn {
@@ -47,8 +53,42 @@ struct Turn {
     questions: BTreeMap<u64, PermissionAsk>,
     /// Answers that wait until the agent has a place to work again.
     answered: Vec<(PermissionAsk, String)>,
-    /// The user stopped it. The agent has to react before this moment.
+    /// The user stopped it, or the time of the run is over. The agent has to
+    /// react before this moment.
     cancelled_until: Option<Instant>,
+    /// It was not the user, but the longest time for a run.
+    too_long: bool,
+    worked: Stopwatch,
+}
+
+/// How long the agent has worked on this message. Waiting for the user or for a
+/// place does not count (decision 0027).
+#[derive(Default)]
+struct Stopwatch {
+    before: Duration,
+    since: Option<Instant>,
+}
+
+impl Stopwatch {
+    fn run(&mut self, works: bool) {
+        match (works, self.since) {
+            (true, None) => self.since = Some(Instant::now()),
+            (false, Some(since)) => {
+                self.before += since.elapsed();
+                self.since = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn total(&self) -> Duration {
+        self.before + self.since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    /// When this much is reached. `None` while it stands still.
+    fn reaches(&self, time: Duration) -> Option<Instant> {
+        Some(self.since? + time.saturating_sub(self.before))
+    }
 }
 
 impl Session {
@@ -56,11 +96,17 @@ impl Session {
     /// message, to name it. Returns `true` when the next message may be sent.
     pub(super) async fn turn(&mut self, message: Receipt, beginning: &str) -> Result<bool, Break> {
         let mut turn = Turn::default();
-        let over = self.listen(&mut turn).await;
+        let before = self.worked();
+        let over = self.listen(&mut turn, before).await;
         let was_cancelled = turn.cancelled_until.is_some();
+        let too_long = turn.too_long;
+        self.save_worked(before + turn.worked.total()).await;
         // Nobody answers the open questions any more.
         drop(turn);
         self.look().await;
+        if too_long && !matches!(over, Over::Deleted(_) | Over::Stopping | Over::Broken) {
+            return self.took_too_long(message, over).await;
+        }
         let why = match over {
             Over::Ended(end) => {
                 point("turn-ended");
@@ -87,7 +133,15 @@ impl Session {
             Over::Deleted(reply) => {
                 let why = "The agent was ended, because you wanted to delete the session.";
                 self.give_up(message, why, beginning).await?;
+                // This was the end of the run, also when the delete fails.
+                self.run = None;
                 return Err(Break::Delete(reply));
+            }
+            Over::Stopping if self.run.is_some() && (too_long || !was_cancelled) => {
+                // The message stays `sending`, as after a crash. So the next
+                // daemon asks the agent to finish the work.
+                self.flush().await?;
+                return Err(Break::Stopping);
             }
             Over::Stopping => {
                 // First save, because there may not be much time.
@@ -100,6 +154,30 @@ impl Session {
         Ok(false)
     }
 
+    /// The time of the run is over, and the agent was stopped. What it did is
+    /// kept and committed.
+    async fn took_too_long(&mut self, message: Receipt, over: Over) -> Result<bool, Break> {
+        let end = match over {
+            Over::Ended(end) => Some(end),
+            _ => self.close_agent().await,
+        };
+        if end == Some(TurnEnd::Done) {
+            // It was done just before that.
+            return self.ended(message, TurnEnd::Done, false).await;
+        }
+        log::session(&self.id, "the agent worked too long and is stopped");
+        let time = words::time(self.hub.limits.work);
+        let reason = format!("The agent worked for {time}, which is the longest time for a run.");
+        let text = format!("{reason} What it did is committed now.");
+        let next = Self::commit_and_end(RunState::Failed, Some(reason), text);
+        let how = match end {
+            Some(_) => MessageEnd::Done,
+            None => MessageEnd::Unknown,
+        };
+        self.finish(message, how, next).await?;
+        Ok(false)
+    }
+
     /// The agent answered. This is the only place where a message is `done`.
     async fn ended(
         &mut self,
@@ -107,35 +185,39 @@ impl Session {
         end: TurnEnd,
         was_cancelled: bool,
     ) -> Result<bool, Break> {
-        let waiting = self.waiting().await?;
+        let waiting = self.ready_messages().await?;
         // Only after a good end is the next message still what the user wants.
-        let goes_on = end == TurnEnd::Done && !was_cancelled && !waiting.is_empty();
-        let because = |state, reason: &str| {
-            let waiting = words::still_waiting(&waiting);
-            Change::because(state, format!("{reason}{waiting}"))
+        let is_good = end == TurnEnd::Done && !was_cancelled;
+        let goes_on = is_good && !waiting.is_empty();
+        let what = match end {
+            TurnEnd::Done => "The agent was done before you stopped it.",
+            TurnEnd::Cancelled if was_cancelled => "You stopped the agent.",
+            TurnEnd::Cancelled => "The agent stopped before it was done.",
+            TurnEnd::LimitReached => "The agent reached one of its own limits.",
+            TurnEnd::Refused => "The model refused to go on.",
+            TurnEnd::Failed => "The agent answered with an error.",
         };
-        let next = match end {
+        let state = match end {
+            TurnEnd::Failed => SessionState::Failed,
+            _ => SessionState::Ready,
+        };
+        let how = self.what_now().await?;
+        let next = match &self.run {
             // Without this line, the two answers would run together.
-            TurnEnd::Done if goes_on => {
-                Change::because(SessionState::Working, words::is_next(&waiting[0]))
+            _ if goes_on => Change::because(SessionState::Working, words::is_next(&waiting[0])),
+            Some(run) if is_good => Self::after_work(run),
+            Some(_) => {
+                let why = match end {
+                    TurnEnd::Done => words::YOU_STOPPED_IT,
+                    TurnEnd::Cancelled if was_cancelled => words::YOU_STOPPED_IT,
+                    _ => what,
+                };
+                Change::because(state, format!("{what}{how}"))
+                    .with_run(RunChange::because(RunState::Interrupted, why))
             }
-            TurnEnd::Done if waiting.is_empty() => Change::to(SessionState::Ready),
-            TurnEnd::Done => because(
-                SessionState::Ready,
-                "The agent was done before you stopped it.",
-            ),
-            TurnEnd::Cancelled if was_cancelled => {
-                because(SessionState::Ready, "You stopped the agent.")
-            }
-            TurnEnd::Cancelled => {
-                because(SessionState::Ready, "The agent stopped before it was done.")
-            }
-            TurnEnd::LimitReached => because(
-                SessionState::Ready,
-                "The agent reached one of its own limits.",
-            ),
-            TurnEnd::Refused => because(SessionState::Ready, "The model refused to go on."),
-            TurnEnd::Failed => because(SessionState::Failed, "The agent answered with an error."),
+            None if is_good && self.run_waits => Change::because(state, how.trim_start()),
+            None if end == TurnEnd::Done && how.is_empty() => Change::to(state),
+            None => Change::because(state, format!("{what}{how}")),
         };
         self.finish(message, MessageEnd::Done, next).await?;
         if !self.debts.is_empty() {
@@ -149,9 +231,13 @@ impl Session {
 
     /// Nobody knows how much of the message was carried out.
     async fn give_up(&mut self, message: Receipt, why: &str, beginning: &str) -> Result<(), Break> {
-        let waiting = self.waiting().await?;
-        let reason = words::interrupted(why, beginning, &waiting);
-        let next = Change::because(SessionState::Interrupted, reason);
+        let waits = self.run.is_some() || self.run_waits;
+        let waiting = self.waiting_from_user().await?;
+        let reason = words::interrupted(why, beginning, &waiting, waits.then_some(&self.id));
+        let mut next = Change::because(SessionState::Interrupted, reason);
+        if self.run.is_some() {
+            next = next.with_run(RunChange::because(RunState::Interrupted, why));
+        }
         self.finish(message, MessageEnd::Unknown, next).await
     }
 
@@ -171,9 +257,17 @@ impl Session {
         Ok(())
     }
 
-    /// Reads what the agent says and answers the devices, until it is over.
-    async fn listen(&mut self, turn: &mut Turn) -> Over {
+    /// How long the agent has worked in this run before this message.
+    fn worked(&self) -> Duration {
+        let worked = self.run.as_ref().map(|run| run.worked);
+        Duration::from_millis(worked.unwrap_or(0))
+    }
+
+    /// Reads what the agent says and answers the devices, until it is over. For
+    /// a run, `worked` is the time from before.
+    async fn listen(&mut self, turn: &mut Turn, worked: Duration) -> Over {
         let mut stopped = std::pin::pin!(self.hub.stopped());
+        let mut save_worked_at = Instant::now() + SAVE_WORKED;
         let mut look = interval(self.hub.limits.look);
         look.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -182,6 +276,17 @@ impl Session {
                 .since()
                 .map(|since| since + self.hub.limits.collect);
             let again_at = self.debts.again_at();
+            // Everything in these lists waits for something else.
+            let works =
+                turn.unsaved.is_empty() && turn.questions.is_empty() && turn.answered.is_empty();
+            turn.worked.run(works);
+            let too_long_at = match &self.run {
+                Some(_) if turn.cancelled_until.is_none() => {
+                    let left = self.hub.limits.work.saturating_sub(worked);
+                    turn.worked.reaches(left)
+                }
+                _ => None,
+            };
             let seat = self.seat.clone();
             let has_place = async move {
                 match seat {
@@ -208,7 +313,7 @@ impl Session {
                         }
                     }
                 },
-                command = self.inbox.recv() => match command {
+                command = next_command(&mut self.inbox, &mut self.cancel_finished) => match command {
                     Some(command) => self.answer_during_turn(turn, command).await,
                     None => return Over::Stopping,
                 },
@@ -216,8 +321,17 @@ impl Session {
                 () = at(again_at) => self.save_questions(turn).await,
                 () = has_place, if !turn.answered.is_empty() => self.pass_on(turn).await,
                 () = at(turn.cancelled_until) => return Over::Hangs,
+                () = at(too_long_at) => {
+                    turn.too_long = true;
+                    self.cancel(turn);
+                    Ok(())
+                }
                 _ = look.tick() => {
                     self.look().await;
+                    if save_worked_at <= Instant::now() {
+                        save_worked_at = Instant::now() + SAVE_WORKED;
+                        self.save_worked(worked + turn.worked.total()).await;
+                    }
                     Ok(())
                 }
             };
@@ -229,7 +343,10 @@ impl Session {
 
     /// Remembers what the agent has started, so that it can always be ended.
     async fn look(&mut self) {
-        if let Some(programs) = self.live.as_mut().and_then(|live| live.look()) {
+        // The scan needs the live agent. Let another worker run while it reads.
+        let programs =
+            tokio::task::block_in_place(|| self.live.as_mut().and_then(|live| live.look()));
+        if let Some(programs) = programs {
             self.hub.remember_programs(&self.id, programs).await;
         }
     }
@@ -292,7 +409,10 @@ impl Session {
                 choice,
                 reply,
             } => self.decide(turn, question, choice, reply).await,
-            Command::Cancel { reply } => {
+            Command::Cancel { reply, .. } => {
+                if self.run.is_some() {
+                    self.save_stop().await;
+                }
                 self.cancel(turn);
                 tell(reply, Reply::Done);
                 Ok(())

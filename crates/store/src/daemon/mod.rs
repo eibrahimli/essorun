@@ -9,18 +9,23 @@
 //! - `history`: the entries that a user sees, and the open questions.
 //! - `recovery`: what is put right when the daemon starts.
 //! - `programs`: which programs a daemon must end when the last one could not.
+//! - `jobs`: work that starts by itself. This is where a planned time is
+//!   protected from running twice.
+//! - `runs`: the steps of one time that a job is carried out.
 //!
 //! Every function needs only a moment, but it waits for the disk, so call it
 //! from a thread that may wait.
 
 mod history;
+mod jobs;
 mod messages;
 mod programs;
 mod projects;
 mod recovery;
+mod runs;
 mod sessions;
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use essorun_core::{
     api::{Moment, SessionState},
@@ -34,15 +39,17 @@ use crate::{
     file::{self, Safety},
 };
 
+pub use jobs::{Added, Changed, Decided, Plan, RunNow};
 pub use messages::{Message, MessageEnd, Receipt, Said};
 pub use programs::Program;
 pub use projects::Removed;
 pub use recovery::{Reason, Recovery};
+pub use runs::{Outcome, Retried, Run, RunChange, Target};
 pub use sessions::{Details, Planned, Started};
 
 /// Each step leads to the next version. A step that was once released is never
 /// changed.
-const STEPS: [&str; 1] = [include_str!("tables-1.sql")];
+const STEPS: [&str; 2] = [include_str!("tables-1.sql"), include_str!("tables-2.sql")];
 
 /// The new state of a session, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +57,9 @@ pub struct Change {
     pub state: SessionState,
     /// For the user. It is shown in the history.
     pub reason: Option<String>,
+    /// The step that the run of this session takes at the same moment. Without
+    /// it, the run follows the session.
+    pub run: Option<Box<RunChange>>,
 }
 
 impl Change {
@@ -57,32 +67,43 @@ impl Change {
         Self {
             state,
             reason: None,
+            run: None,
         }
     }
 
     pub fn because(state: SessionState, reason: impl Into<String>) -> Self {
         Self {
-            state,
             reason: Some(reason.into()),
+            ..Self::to(state)
         }
+    }
+
+    pub fn with_run(mut self, run: RunChange) -> Self {
+        self.run = Some(Box::new(run));
+        self
     }
 }
 
 pub struct DaemonStore {
     db: Connection,
+    /// A deleted text can still be in the write-ahead file.
+    text_left: bool,
 }
 
 impl DaemonStore {
     pub fn open(file: &Path) -> Result<Self> {
         let db = file::open(file, &STEPS)?;
-        Ok(Self { db })
+        // Perhaps the last daemon was killed before it could empty that file.
+        let text_left = true;
+        Ok(Self { db, text_left })
     }
 
     /// A second connection, so that reading a long history never waits for the
     /// disk. Changes are refused.
     pub fn open_to_read(file: &Path) -> Result<Self> {
         let db = file::open_to_read(file)?;
-        Ok(Self { db })
+        let text_left = false;
+        Ok(Self { db, text_left })
     }
 
     /// Lets a test see what happens when the disk is full.
@@ -101,6 +122,25 @@ impl DaemonStore {
         work: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         file::change(&mut self.db, safety, work)
+    }
+
+    /// Call this again and again: a deleted text stays in the write-ahead file when
+    /// somebody was just reading. Does nothing when there is none.
+    pub fn clear_deleted_text(&mut self) -> Result<()> {
+        if self.text_left {
+            self.empty_log(Duration::ZERO)?;
+        }
+        Ok(())
+    }
+
+    fn empty_log(&mut self, patience: Duration) -> Result<()> {
+        self.text_left = true;
+        self.db.busy_timeout(patience)?;
+        let empty = "PRAGMA wal_checkpoint(TRUNCATE)";
+        let somebody_reads = self.db.query_row(empty, [], |row| row.get(0));
+        self.db.busy_timeout(file::PATIENCE)?;
+        self.text_left = somebody_reads?;
+        Ok(())
     }
 }
 
@@ -134,8 +174,13 @@ fn is_active(state: SessionState) -> bool {
     }
 }
 
-/// Saves the state. An entry in the history is made only when it is new.
+/// Saves the state, and what it means for the run of this session. An entry in
+/// the history is made only when it is new.
 fn save_state(db: &Connection, key: i64, change: &Change, at: Moment) -> Result<()> {
+    match &change.run {
+        Some(run) => runs::change(db, key, run, at)?,
+        None => runs::follow(db, key, change.state, at)?,
+    }
     if state(db, key)? == change.state && change.reason.is_none() {
         return Ok(());
     }
@@ -170,6 +215,11 @@ fn from_word(word: &str) -> Result<SessionState> {
     serde_json::from_value(word.into()).map_err(|_| Error::Unreadable)
 }
 
+/// Empty when the column is.
+fn moment(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<Moment>> {
+    Ok(row.get::<_, Option<i64>>(column)?.map(Moment))
+}
+
 fn to_id(text: String) -> Result<Id> {
     Id::try_from(text).map_err(|_| Error::Unreadable)
 }
@@ -181,4 +231,96 @@ fn to_number(number: i64) -> u64 {
 
 fn from_number(number: u64) -> i64 {
     i64::try_from(number).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use essorun_core::api::{Entry, JobResult, JobSettings, ProjectSettings};
+
+    use super::*;
+
+    /// Written by a daemon that knew no jobs yet: a session that was being sent
+    /// a message, one with a waiting message, one that is ready, and one that is
+    /// being deleted.
+    const FILLED: &str = r#"
+        INSERT INTO projects VALUES ('my-app', '{"name":"my-app","folder":"/projects/my-app",
+            "main_branch":"main","copy":[".env"],"setup":null,"check":"npm test"}');
+        INSERT INTO sessions (key, id, project, agent, title, state, deleting, created, changed,
+            newest, durable, branch, workspace, tries, start_commit, conversation, settings) VALUES
+            (1, '0000000000000001', 'my-app', 'codex', 'one', 'working', 0, 1, 2, 2, 2,
+                'essorun/session/1', '/w/1', 1, 'abc', 'talk', '{"model":"small"}'),
+            (2, '0000000000000002', 'my-app', 'codex', 'two', 'preparing', 0, 1, 3, 2, 2,
+                'essorun/session/2', '/w/2', 0, NULL, NULL, '{}'),
+            (3, '0000000000000003', 'my-app', 'claude-code', 'three', 'ready', 0, 1, 4, 3, 2,
+                'essorun/session/3', '/w/3', 1, 'abc', 'talk', '{}'),
+            (4, '0000000000000004', 'my-app', 'codex', 'four', 'ready', 1, 1, 5, 0, 0,
+                'essorun/session/4', '/w/4', 1, 'abc', 'talk', '{}');
+        INSERT INTO messages (id, session, text, state) VALUES
+            ('0000000000000001', 1, 'one', 'sending'), ('0000000000000002', 2, 'two', 'waiting'),
+            ('0000000000000003', 3, 'three', 'done');
+        INSERT INTO entries VALUES
+            (1, 1, 1, '{"user":{"text":"one"}}'),
+            (1, 2, 1, '{"state":{"state":"working","reason":null}}'),
+            (2, 1, 1, '{"user":{"text":"two"}}'),
+            (2, 2, 1, '{"state":{"state":"preparing","reason":null}}'),
+            (3, 1, 1, '{"user":{"text":"three"}}'),
+            (3, 2, 1, '{"text":{"text":"done"}}'),
+            (3, 3, 1, '{"state":{"state":"ready","reason":null}}');
+        INSERT INTO deleted_sessions VALUES ('0000000000000005');
+        INSERT INTO programs VALUES ('0000000000000001', 'boot', 123, 456);
+    "#;
+
+    #[test]
+    fn a_database_without_jobs_is_brought_to_the_newest_version() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let old = file::open(&file, &STEPS[..1]).unwrap();
+        old.execute_batch(FILLED).unwrap();
+        drop(old);
+
+        let id = |number: u8| Id::try_from(format!("{number:016}")).unwrap();
+        let mut store = DaemonStore::open(&file).unwrap();
+        let all = store.sessions(false).unwrap();
+        let titles: Vec<&str> = all.iter().map(|one| one.title.as_str()).collect();
+        assert_eq!(titles, ["three", "two", "one"]);
+        assert!(all.iter().all(|one| one.run.is_none()));
+        let entries = |store: &DaemonStore, number| -> Vec<Entry> {
+            store.read(&id(number), 0, 100).unwrap().unwrap().1
+        };
+        assert_eq!(entries(&store, 3).len(), 3);
+        assert_eq!(store.programs("boot").unwrap()[0].pid, 123);
+        let project: ProjectSettings = store.project("my-app").unwrap().unwrap();
+        assert_eq!(project.check.as_deref(), Some("npm test"));
+
+        // The rules for messages are the same as before.
+        let recovery = store.recover(Moment(10), &|_, _, _| "why".into()).unwrap();
+        assert_eq!(
+            (recovery.resume, recovery.delete),
+            (vec![id(2)], vec![id(4)])
+        );
+        let state = store.session(&id(1)).unwrap().unwrap().state;
+        assert_eq!(state, SessionState::Interrupted);
+        let message = store.take_message(&id(2), Moment(11)).unwrap().unwrap();
+        assert_eq!(message.text, "two");
+
+        let job = JobSettings {
+            id: Id::random(),
+            name: "nightly".into(),
+            project: "my-app".into(),
+            agent: "codex".into(),
+            message: "work".into(),
+            settings: Default::default(),
+            schedule: serde_json::from_str(
+                r#"{"repeat":{"daily":{"time":"07:15"}},"zone":"Europe/Berlin"}"#,
+            )
+            .unwrap(),
+            result: JobResult::Commit,
+            check: false,
+        };
+        assert!(matches!(store.add_job(&job, Moment(0)), Ok(Added::New(_))));
+
+        // An older daemon must not touch it any more.
+        drop(store);
+        assert!(matches!(file::open(&file, &STEPS[..1]), Err(Error::TooNew)));
+    }
 }

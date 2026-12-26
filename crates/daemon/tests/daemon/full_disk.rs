@@ -7,9 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use essorun_core::api::{Reply, Request, SessionState};
+use essorun_core::api::{Reply, Request, RunState, SessionState};
+use serde_json::json;
 
-use crate::machine::{Machine, eventually};
+use crate::{
+    jobs::{DAY, Jobs, job, reason},
+    machine::{Machine, eventually},
+};
 
 /// Runs the tests below once more, in a small `/tmp` of their own.
 #[test]
@@ -44,7 +48,7 @@ fn a_full_disk() {
         return;
     }
     assert!(output.status.success(), "{text}");
-    assert!(text.contains("3 passed"), "{text}");
+    assert!(text.contains("5 passed"), "{text}");
 }
 
 /// False when this is the normal disk. Then nothing is filled.
@@ -157,6 +161,36 @@ fn work_is_saved_when_the_disk_has_space_again() {
     assert_eq!(machine.messages().len(), 1);
 }
 
+/// The end of the work cannot be saved at first. Then nothing is committed, and
+/// after that everything once.
+#[test]
+#[ignore = "the first test starts this with a small disk"]
+fn a_run_goes_on_when_the_disk_has_space_again() {
+    if !is_small() {
+        return;
+    }
+    // This small disk is always "almost full", so a run would never start.
+    let jobs = Jobs::on(
+        Machine::with_real_workspaces(false),
+        None,
+        json!({ "disk": 0 }),
+    );
+    let job = job("say begin\nwrite new x\nwait 1500\nsay the end");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Working);
+    let session = run.session.unwrap();
+    jobs.machine.wait_for_word(&session, "text: begin");
+    let filled = fill(&jobs.machine);
+    std::thread::sleep(Duration::from_secs(4));
+    let run = jobs.last_run(&job).unwrap();
+    assert_eq!((run.state, run.commit), (RunState::Working, None));
+    std::fs::remove_file(filled).unwrap();
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(jobs.files(&run), ["new"]);
+    assert_eq!(jobs.machine.messages().len(), 1);
+}
+
 /// The agent is ended in any case. The session itself cannot be deleted now, and
 /// the user is told why.
 #[test]
@@ -186,4 +220,46 @@ fn a_delete_ends_the_agent_even_when_nothing_can_be_saved() {
     machine.wait_for(&id, SessionState::Interrupted);
     assert!(machine.story(&id).join("\n").contains("text: beginmore"));
     assert_eq!(machine.ask(delete), Reply::Done);
+}
+
+/// The user wants to make space and deletes a session while its check runs. The disk
+/// is so full that this cannot be saved.
+#[test]
+#[ignore = "the first test starts this with a small disk"]
+fn a_delete_that_fails_does_not_block_the_job() {
+    if !is_small() {
+        return;
+    }
+    let limits = json!({ "disk": 0 });
+    let machine = Machine::with_real_workspaces(false);
+    let jobs = Jobs::on(machine, Some("sleep 60"), limits);
+    let mut job = job("write new x");
+    job.check = true;
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Checking);
+    let session = run.session.unwrap();
+    let filled = fill(&jobs.machine);
+    let refused = jobs.machine.ask(Request::Delete {
+        session: session.clone(),
+        anyway: true,
+    });
+    assert!(matches!(refused, Reply::Problem(_)), "the disk is not full");
+    std::fs::remove_file(filled).unwrap();
+    // The check has ended with it, and the user can let it run again.
+    let run = jobs.wait_for(&job, RunState::Interrupted);
+    assert!(reason(&run).contains("could not be saved"), "{run:?}");
+    let story = jobs.machine.story(&session).join("\n");
+    assert!(story.contains("essorun continue"), "{story}");
+    jobs.set_clock(DAY + 15);
+    eventually("the next run works", || {
+        let next = jobs.last_run(&job)?;
+        (next.id != session && next.state != RunState::Skipped).then_some(())
+    });
+    jobs.go_on(&session);
+    eventually("the check runs again", || {
+        let mut runs = jobs.info(&job).last_runs.into_iter();
+        let first = runs.find(|run| run.id == session)?;
+        (first.state == RunState::Checking).then_some(())
+    });
 }

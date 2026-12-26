@@ -7,7 +7,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use crate::{Error, Result};
 
 /// How long to wait when the other connection is just writing.
-const PATIENCE: Duration = Duration::from_secs(5);
+pub const PATIENCE: Duration = Duration::from_secs(5);
 /// A write-ahead file that grew larger is made small again.
 const LARGEST_LOG: i64 = 16 * 1024 * 1024;
 

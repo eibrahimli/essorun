@@ -14,13 +14,14 @@
 //! the daemon.
 
 use essorun_core::{
-    api::{Item, Moment, SessionState},
+    api::{Item, Moment, RunState, SessionState},
     id::Id,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    Change, DaemonStore, Safety, history, is_active, key, known_key, save_state, state, to_id,
+    Change, DaemonStore, Safety, from_number, history, is_active, key, known_key, runs, save_state,
+    state, to_id,
 };
 use crate::{Error, Result};
 
@@ -37,6 +38,8 @@ pub struct Message {
 pub struct Receipt {
     id: Id,
     session: Id,
+    /// The number of the last entry before the answer.
+    after: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,13 +100,19 @@ impl DaemonStore {
 
     /// The user wants the waiting messages to be sent now. `next` is the state of
     /// the session from now on.
-    pub fn go_on(&mut self, session: &Id, next: &Change, at: Moment) -> Result<Said> {
+    ///
+    /// When there is none that could be sent, an interrupted run goes on: with the
+    /// step after the work, with its task, or with `text`, a message of our own.
+    /// What the user wrote goes first and alone. It can be a question about this
+    /// run, and the work of a run that goes on is published.
+    pub fn go_on(&mut self, session: &Id, next: &Change, text: &str, at: Moment) -> Result<Said> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
-            if count(db, key, "waiting")? == 0 {
+            if ready(db, key)?.is_empty() && !runs::go_on(db, key, text, at)? {
                 return Ok(Said::NothingWaits);
             }
             db.execute("UPDATE sessions SET archived = 0 WHERE key = ?", [key])?;
+            // A run that has just taken a later step stays in it.
             save_state(db, key, next, at)?;
             Ok(Said::New)
         })
@@ -120,23 +129,27 @@ impl DaemonStore {
             if count(db, key, "sending")? > 0 {
                 return Ok(None);
             }
-            let taken = db
-                .query_row(
-                    "UPDATE messages SET state = 'sending'
-                     WHERE state = 'waiting' AND number =
-                        (SELECT min(number) FROM messages WHERE session = ? AND state = 'waiting')
-                     RETURNING id, text",
-                    [key],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )
-                .optional()?;
+            let which = which_are_ready(db, key)?;
+            let sql = format!(
+                "UPDATE messages SET state = 'sending' WHERE state = 'waiting' AND number =
+                    (SELECT min(number) FROM messages
+                        WHERE session = ?1 AND state = 'waiting' AND {which})
+                 RETURNING id, text"
+            );
+            let taken = db.query_row(&sql, [key], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            });
+            let taken = taken.optional()?;
             let Some((id, text)) = taken else {
                 return Ok(None);
             };
             save_state(db, key, &Change::to(SessionState::Working), at)?;
+            let sql = "SELECT newest FROM sessions WHERE key = ?";
+            let after = db.query_row(sql, [key], |row| row.get(0))?;
             let receipt = Receipt {
                 id: to_id(id)?,
                 session: session.clone(),
+                after,
             };
             Ok(Some(Message { text, receipt }))
         })
@@ -164,20 +177,34 @@ impl DaemonStore {
             };
             leave_sending(db, message, word)?;
             let key = known_key(db, &message.session)?;
-            history::append(db, key, items, at)?;
+            let through = history::append(db, key, items, at)?;
+            let works = [Some(RunState::Working), Some(RunState::NeedsYou)];
+            if works.contains(&runs::state_of(db, key)?) {
+                // An answer without words leaves the last words as they are.
+                let sql = r#"UPDATE runs SET answer_after = ?2, answer_through = ?3
+                    WHERE session = ?1 AND EXISTS (SELECT 1 FROM entries WHERE session = ?1
+                        AND number > ?2 AND number <= ?3 AND item GLOB '{"text"*')"#;
+                db.execute(sql, params![key, message.after, from_number(through)])?;
+            }
             history::close_questions(db, key, at)?;
             save_state(db, key, next, at)
         })
     }
 
-    /// The user does not want the waiting messages any more. Says how many
-    /// there were.
+    /// The user does not want the waiting messages any more: those that could be
+    /// sent now, or else all. Says how many there were.
     pub fn drop_waiting(&mut self, session: &Id, next: &Change, at: Moment) -> Result<usize> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
-            let sql =
-                "UPDATE messages SET state = 'dropped' WHERE session = ? AND state = 'waiting'";
-            let dropped = db.execute(sql, [key])?;
+            let which = match ready(db, key)?.is_empty() {
+                true => ALL,
+                false => which_are_ready(db, key)?,
+            };
+            let sql = format!(
+                "UPDATE messages SET state = 'dropped'
+                 WHERE session = ?1 AND state = 'waiting' AND {which}"
+            );
+            let dropped = db.execute(&sql, [key])?;
             save_state(db, key, next, at)?;
             Ok(dropped)
         })
@@ -187,12 +214,87 @@ impl DaemonStore {
         Ok(!self.waiting(session)?.is_empty())
     }
 
+    /// The agent does not know the conversation of this session any more. May a new
+    /// one begin? Only when the agent never said anything, so that nothing is
+    /// lost, and when the next message is from the user: our own ones speak about
+    /// a task that a new conversation does not know.
+    pub fn may_begin_again(&self, session: &Id) -> Result<bool> {
+        let Some(key) = key(&self.db, session)? else {
+            return Ok(false);
+        };
+        let which = which_are_ready(&self.db, key)?;
+        let sql = r#"SELECT NOT EXISTS (SELECT 1 FROM messages WHERE session = ?1 AND state = 'done')
+            AND NOT EXISTS (SELECT 1 FROM entries WHERE session = ?1 AND (item GLOB '{"text"*'
+                OR item GLOB '{"thought"*' OR item GLOB '{"tool"*' OR item GLOB '{"plan"*'
+                OR item GLOB '{"question"*'))
+            AND coalesce((SELECT NOT own FROM messages
+                WHERE session = ?1 AND state = 'waiting' AND"#;
+        let sql = format!("{sql} {which} ORDER BY number LIMIT 1), 0)");
+        Ok(self.db.query_row(&sql, [key], |row| row.get(0))?)
+    }
+
     /// The beginnings of all messages that wait, in the order in which they go
     /// to the agent. They are only to name them.
     pub fn waiting(&self, session: &Id) -> Result<Vec<String>> {
         let key = key(&self.db, session)?;
-        key.map_or(Ok(Vec::new()), |key| beginnings(&self.db, key, "waiting"))
+        key.map_or(Ok(Vec::new()), |key| waiting(&self.db, key, ALL))
     }
+
+    /// The same, but only what the user wrote, and not the task of a run.
+    pub fn waiting_from_user(&self, session: &Id) -> Result<Vec<String>> {
+        let key = key(&self.db, session)?;
+        key.map_or(Ok(Vec::new()), |key| from_user_waits(&self.db, key))
+    }
+
+    /// The same, but only what goes to the agent now.
+    pub fn ready_messages(&self, session: &Id) -> Result<Vec<String>> {
+        let key = key(&self.db, session)?;
+        key.map_or(Ok(Vec::new()), |key| ready(&self.db, key))
+    }
+
+    /// The agent did not get the first message of the session yet. In a run, this is
+    /// the task.
+    pub fn task_waits(&self, session: &Id) -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ? AND state = 'waiting')";
+        let waits = self.db.query_row(sql, [session.as_str()], |row| row.get(0));
+        Ok(waits?)
+    }
+}
+
+/// These say which waiting messages count, for the session `?1`.
+const ALL: &str = "TRUE";
+/// The task of a run has the id of its session.
+const FROM_USER: &str = "NOT own AND NOT (id = (SELECT id FROM sessions WHERE key = ?1) \
+     AND EXISTS (SELECT 1 FROM runs WHERE session = ?1))";
+const OF_THE_RUN: &str = "(own OR id = (SELECT id FROM sessions WHERE key = ?1))";
+
+/// A talk and the work of a run never mix, because the work is published. What the
+/// user wrote waits as long as the run works. While the run waits for the user, it is
+/// the other way round, and the task waits.
+fn which_are_ready(db: &Connection, key: i64) -> Result<&'static str> {
+    Ok(match runs::state_of(db, key)? {
+        Some(RunState::Interrupted) => FROM_USER,
+        Some(run) if !run.is_over() => OF_THE_RUN,
+        _ => ALL,
+    })
+}
+
+pub(super) fn from_user_waits(db: &Connection, key: i64) -> Result<Vec<String>> {
+    waiting(db, key, FROM_USER)
+}
+
+pub(super) fn ready(db: &Connection, key: i64) -> Result<Vec<String>> {
+    waiting(db, key, which_are_ready(db, key)?)
+}
+
+fn waiting(db: &Connection, key: i64, which: &'static str) -> Result<Vec<String>> {
+    let sql = format!(
+        "SELECT substr(text, 1, 1000) FROM messages
+         WHERE session = ?1 AND state = 'waiting' AND {which} ORDER BY number"
+    );
+    let mut all = db.prepare_cached(&sql)?;
+    let all = all.query_map([key], |row| row.get(0))?;
+    Ok(all.collect::<rusqlite::Result<_>>()?)
 }
 
 /// The session to which a message belongs, and its text.

@@ -194,14 +194,18 @@ fn check(folder: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Says when the disk is almost full.
+/// Says when the disk is almost full: when fewer bytes are free than `least`, or
+/// a smaller part of it than `percent`.
 // The Mac counts with smaller numbers, so they are converted.
 #[allow(clippy::useless_conversion)]
-pub fn disk_warning(folder: &Path) -> Option<String> {
-    const LITTLE: u64 = 1024 * 1024 * 1024;
+pub fn disk_warning(folder: &Path, least: u64, percent: u64) -> Option<String> {
     let disk = nix::sys::statvfs::statvfs(folder).ok()?;
     let block = u64::from(disk.fragment_size());
-    let free = block.saturating_mul(u64::from(disk.blocks_available()));
+    let (free, all) = (
+        block.saturating_mul(u64::from(disk.blocks_available())),
+        block.saturating_mul(u64::from(disk.blocks())),
+    );
     let megabytes = free / (1024 * 1024);
-    (free < LITTLE).then(|| format!("The disk is almost full: {megabytes} MB are free."))
+    let is_little = free < least || free < all / 100 * percent;
+    is_little.then(|| format!("The disk is almost full: {megabytes} MB are free."))
 }

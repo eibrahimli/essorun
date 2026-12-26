@@ -11,7 +11,7 @@ use essorun_core::{
 
 use serde_json::json;
 
-use crate::machine::{Machine, eventually, git, real_workspaces};
+use crate::machine::{Machine, eventually, git};
 
 /// What must have happened after the daemon died and was started again.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -375,7 +375,7 @@ fn what_waits_behind_an_interrupted_message_is_named_and_not_sent() {
         machine.wait_for(&id, SessionState::Interrupted);
         let told = machine.story(&id).pop().unwrap();
         for part in [
-            "your message \"say one\"",
+            "the message \"say one\"",
             "\"say pay the bill\" was not sent and still waits",
             "goes to the agent before your next one",
         ] {
@@ -414,7 +414,7 @@ fn after_a_cancel_nothing_is_sent_by_itself() {
         "user: say three",
         "Working",
         "text: two",
-        "Working: Now your message \"say three\" is sent.",
+        "Working: Now the message \"say three\" is sent.",
         "text: three",
         "Ready",
     ];
@@ -471,18 +471,13 @@ fn after_an_error_nothing_is_sent_by_itself() {
 /// not come back after the session is gone.
 #[test]
 fn a_session_is_deleted_while_git_makes_its_workspace() {
-    if real_workspaces() {
-        eprintln!("not tested here: a hook makes Git slow, and the real ones use no hooks");
-        return;
-    }
     let machine = Machine::running();
-    let hook = machine.project().join(".git/hooks/post-checkout");
-    std::fs::write(&hook, "#!/bin/sh\nsleep 1\n").unwrap();
-    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
-    std::fs::set_permissions(&hook, mode).unwrap();
+    slow_checkout(&machine, 1);
     let id = machine.start_session("say never");
     let workspace = machine.info(&id).workspace;
-    eventually("Git works", || workspace.exists().then_some(()));
+    eventually("Git works", || {
+        workspace.join("git-started").exists().then_some(())
+    });
     let request = Request::Delete {
         session: id,
         anyway: true,
@@ -497,33 +492,29 @@ fn a_session_is_deleted_while_git_makes_its_workspace() {
 /// number that was saved while it worked.
 #[test]
 fn killed_while_git_makes_the_workspace() {
-    if real_workspaces() {
-        eprintln!("not tested here: a hook makes Git slow, and the real ones use no hooks");
-        return;
-    }
     let mut machine = Machine::with_limits(json!({ "look": 50 }));
-    let hook = machine.project().join(".git/hooks/post-checkout");
-    let first = machine.home().join("first");
-    std::fs::write(
-        &hook,
-        format!(
-            "#!/bin/sh\n[ -e '{0}' ] && exit 0\necho $$ > '{0}'\nsleep 300\n",
-            first.display()
-        ),
-    )
-    .unwrap();
-    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
-    std::fs::set_permissions(&hook, mode).unwrap();
+    let attributes = slow_checkout(&machine, 300);
     let id = machine.start_session("say hello");
-    let hook: i32 = eventually("Git works", || {
-        std::fs::read_to_string(&first).ok()?.trim().parse().ok()
+    let started = machine.info(&id).workspace.join("git-started");
+    let filter: i32 = eventually("Git works", || {
+        std::fs::read_to_string(&started).ok()?.trim().parse().ok()
     });
-    let runs = || process::list().iter().any(|one| one.pid == hook);
-    std::thread::sleep(Duration::from_millis(300));
+    let runs = || process::list().iter().any(|one| one.pid == filter);
+    machine.wait_until_saved(filter);
     machine.kill();
     assert!(runs(), "the test proves something");
+    std::fs::remove_file(attributes).unwrap();
     machine.start();
     assert!(!runs(), "it went on");
     machine.wait_for(&id, SessionState::Ready);
     assert_eq!(machine.messages(), ["say hello"]);
+}
+
+fn slow_checkout(machine: &Machine, seconds: u32) -> std::path::PathBuf {
+    let project = machine.project();
+    let attributes = project.join(".git/info/attributes");
+    std::fs::write(&attributes, "AGENTS.md filter=slow\n").unwrap();
+    let slow = format!("echo $$ > git-started; sleep {seconds}; cat");
+    git(&project, &["config", "filter.slow.smudge", &slow]);
+    attributes
 }
