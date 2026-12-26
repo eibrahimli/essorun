@@ -267,7 +267,7 @@ impl DaemonStore {
     }
 
     pub fn runs_to_remove(&self, job: &Id) -> Result<Vec<runs::Run>> {
-        runs::with_sessions(&self.db, job)
+        runs::for_removal(&self.db, job)
     }
 
     /// The job has been paused and its run stopped. `false` when there was never

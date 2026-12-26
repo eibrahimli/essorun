@@ -34,7 +34,7 @@ pub struct Outcome {
 }
 
 /// Where the branch of a run goes, when it becomes a pull request.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Target {
     /// It can hold a password, so it is never shown.
     pub address: String,
@@ -66,6 +66,8 @@ pub struct Run {
     pub target: Option<Target>,
     /// A push was recorded, including before Essorun tracked who made it.
     pub pushed: bool,
+    /// The session is hidden but its deletion may still need to finish.
+    pub deleting: bool,
 }
 
 /// The next step of a run. What is `None` stays as it was, except for the reason
@@ -121,7 +123,8 @@ pub enum Retried {
 
 const COLUMNS: &str = "runs.id, job, planned, runs.created, ended, runs.state, reason, \
      sessions.id, sessions.branch, commit_id, pull_request, \
-     runs.settings, outcome, again, failed_checks, worked, remote, base, repository, pushed";
+     runs.settings, outcome, again, failed_checks, worked, remote, base, repository, pushed, \
+     runs.session IS NOT NULL AND sessions.id IS NULL";
 
 /// A session that is being deleted does not count any more.
 const TABLES: &str = "runs LEFT JOIN sessions \
@@ -149,6 +152,7 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
     let (worked, remote, base): (i64, Option<_>, Option<_>) =
         (row.get(15)?, row.get(16)?, row.get(17)?);
     let (repository, pushed): (Option<_>, u32) = (row.get(18)?, row.get(19)?);
+    let deleting = row.get(20)?;
     let build = || {
         Ok(Run {
             info: RunInfo {
@@ -179,6 +183,7 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
                     repository,
                 }),
             pushed: pushed != 0,
+            deleting,
         })
     };
     Ok(build())
@@ -212,10 +217,11 @@ pub(super) fn newest(
     all.map(|run| Ok(run??.info)).collect()
 }
 
-/// Runs whose workspace or saved remote may still need to be removed.
-pub(super) fn with_sessions(db: &Connection, job: &Id) -> Result<Vec<Run>> {
+/// Runs with a session to check, or that may have left a branch on GitHub.
+pub(super) fn for_removal(db: &Connection, job: &Id) -> Result<Vec<Run>> {
     let sql = format!(
-        "SELECT {COLUMNS} FROM {TABLES} WHERE job = ? AND runs.session IS NOT NULL
+        "SELECT {COLUMNS} FROM {TABLES} WHERE job = ? AND
+           (runs.session IS NOT NULL OR pushed != 0 OR pull_request IS NOT NULL OR again = 'pushing')
          ORDER BY runs.key DESC"
     );
     let mut list = db.prepare_cached(&sql)?;
@@ -359,9 +365,15 @@ pub(super) fn tell_agent(db: &Connection, session: i64, text: &str, at: Moment) 
 
 /// The user deletes the session, so the run cannot go on.
 pub(super) fn end_with_session(db: &Connection, session: i64, at: Moment) -> Result<()> {
-    let goes_on = |run: RunState| !run.is_over() || run == RunState::Interrupted;
-    if state_of(db, session)?.is_some_and(goes_on) {
-        let end = RunChange::because(RunState::Failed, DELETED);
+    if let Some(state) = state_of(db, session)?
+        && (!state.is_over() || state == RunState::Interrupted)
+    {
+        let sql = "SELECT again = 'pushing' FROM runs WHERE session = ?";
+        let stopped: Option<bool> = db.query_row(sql, [session], |row| row.get(0))?;
+        let mut end = RunChange::because(RunState::Failed, DELETED);
+        // The branch may be on the remote, and the removal of the job says so.
+        end.again =
+            (state == RunState::Pushing || stopped == Some(true)).then_some(RunState::Pushing);
         change(db, session, &end, at)?;
     }
     Ok(())

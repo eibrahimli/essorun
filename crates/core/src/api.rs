@@ -370,14 +370,23 @@ pub struct JobInfo {
 #[serde(rename_all = "kebab-case")]
 pub struct JobRemoval {
     pub stopped: Option<Id>,
-    pub push_may_have_finished: bool,
     pub deleted_here: usize,
     pub kept_here: usize,
     #[serde(default)]
     pub kept_agent_copy: Vec<Id>,
     pub deleted_pushed: Vec<String>,
     pub kept_pushed: Vec<String>,
-    pub unverified_pushed: Vec<String>,
+    pub unverified_pushed: Vec<UnverifiedBranch>,
+}
+
+/// A branch that a run may have left on GitHub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct UnverifiedBranch {
+    pub run: Id,
+    /// The branch name is gone when the session was deleted.
+    pub branch: Option<String>,
+    pub pull_request: Option<String>,
 }
 
 /// One time that a job was carried out, or should have been.

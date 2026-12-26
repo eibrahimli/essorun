@@ -1134,3 +1134,23 @@ fn a_waiting_talk_never_gets_into_a_run() {
     assert_eq!(place.send(&run).text, "a talk");
     assert_eq!(place.state(&run).0, RunState::Finished);
 }
+
+/// The branch may be on the remote, and only the run can still say so.
+#[test]
+fn a_stopped_push_is_remembered_when_the_session_is_deleted() {
+    for state in [RunState::Pushing, RunState::Interrupted, RunState::Failed] {
+        let (mut place, job) = Place::with_job("nightly");
+        let run = place.started(&job, at(15));
+        let mut change = RunChange::to(state);
+        if state != RunState::Pushing {
+            change = RunChange::because(state, "it stopped");
+            change.again = Some(RunState::Pushing);
+        }
+        place.set(&run, &step(SessionState::Ready, change));
+        place.store.start_deleting(&run, true, at(20)).unwrap();
+        place.store.forget(&run).unwrap();
+        let runs = place.store.runs_to_remove(&job.id).unwrap();
+        assert_eq!(runs.len(), 1, "{state:?}");
+        assert_eq!(runs[0].again, Some(RunState::Pushing), "{state:?}");
+    }
+}

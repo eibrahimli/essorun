@@ -6,7 +6,7 @@
 //! agent started, and the number of the commit. Before that, we look at everything
 //! that the push would send.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use tokio::time::Instant;
 
@@ -141,7 +141,7 @@ pub(super) async fn saved_destination(project: &Project, saved: &Remote) -> Resu
     destination(project)
         .await?
         .filter(same)
-        .ok_or_else(|| Error::NotPublished(OTHER_REMOTE.into()))
+        .ok_or(Error::DifferentRemote)
 }
 
 /// Who works with a copy of a project fetches from the project and pushes to the
@@ -291,10 +291,7 @@ pub async fn check_pushed(
 pub enum PushedBranch {
     Gone,
     Changed,
-    AtCommit {
-        main: Option<String>,
-        on_main: Option<bool>,
-    },
+    AtCommit,
 }
 
 #[derive(Debug)]
@@ -304,17 +301,31 @@ pub enum RemovedBranch {
     Deleted,
 }
 
-pub async fn look_at_pushed(
+/// The branches that could belong to runs, from a single look at the remote.
+pub struct PushedBranches {
+    heads: HashMap<String, String>,
+    default: Option<String>,
+    main: Option<String>,
+    current_main: String,
+}
+
+pub async fn pushed_branches(
     project: &Project,
     remote: &Remote,
-    branch: &str,
-    commit: &str,
     longest: Duration,
-) -> Result<PushedBranch> {
+) -> Result<PushedBranches> {
     let now = saved_destination(project, remote).await?;
-    let there = removable_ref(project, remote, &now.remote, branch, commit)?;
     let base = format!("refs/heads/{}", remote.main_branch);
-    let look = ["ls-remote", "--quiet", "--", TARGET, &there, &base];
+    let look = [
+        "ls-remote",
+        "--symref",
+        "--quiet",
+        "--",
+        TARGET,
+        "HEAD",
+        &base,
+        "refs/heads/essorun/*",
+    ];
     let refs = talk(
         project,
         &now.remote.address,
@@ -323,41 +334,74 @@ pub async fn look_at_pushed(
         longest,
     )
     .await?;
-    match branch_at(&refs, &there) {
-        None => return Ok(PushedBranch::Gone),
-        Some(at) if at != commit => return Ok(PushedBranch::Changed),
-        Some(_) => {}
-    }
-    let main = branch_at(&refs, &base).map(str::to_owned);
-    let git = Git::new(&project.git_folder);
-    let on_main = match &main {
-        Some(main) if main == commit => Some(true),
-        Some(main)
-            if git.ask(&["cat-file", "-e", main]).await?.is_some()
-                && git.ask(&["cat-file", "-e", commit]).await?.is_some() =>
-        {
-            let yes = git
-                .ask(&[
-                    "--no-replace-objects",
-                    "merge-base",
-                    "--is-ancestor",
-                    commit,
-                    main,
-                ])
-                .await?
-                .is_some();
-            // A shallow repository may lack the part of the history that joins them.
-            let shallow = git
-                .run(
-                    "look for shallow history",
-                    &["rev-parse", "--is-shallow-repository"],
-                )
-                .await?;
-            (yes || line(&shallow) == "false").then_some(yes)
+    let refs = String::from_utf8_lossy(&refs);
+    let heads: HashMap<_, _> = refs
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(commit, name)| name.starts_with("refs/heads/") && valid_commit(commit))
+        .map(|(commit, name)| (name.to_owned(), commit.to_owned()))
+        .collect();
+    Ok(PushedBranches {
+        main: heads.get(&base).cloned(),
+        heads,
+        default: refs.lines().find_map(default_ref).map(str::to_owned),
+        current_main: now.remote.main_branch,
+    })
+}
+
+impl PushedBranches {
+    pub fn branch(
+        &self,
+        project: &Project,
+        remote: &Remote,
+        branch: &str,
+        commit: &str,
+    ) -> Result<PushedBranch> {
+        let there = removable_ref(project, remote, &self.current_main, branch, commit)?;
+        check_default(self.default.as_deref(), &there)?;
+        match self.heads.get(&there) {
+            None => Ok(PushedBranch::Gone),
+            Some(at) if at != commit => Ok(PushedBranch::Changed),
+            Some(_) => Ok(PushedBranch::AtCommit),
         }
-        _ => None,
-    };
-    Ok(PushedBranch::AtCommit { main, on_main })
+    }
+
+    pub fn main_commit(&self) -> Option<&str> {
+        self.main.as_deref()
+    }
+
+    pub async fn on_main(&self, project: &Project, commit: &str) -> Result<Option<bool>> {
+        let Some(main) = self.main_commit().filter(|_| valid_commit(commit)) else {
+            return Ok(None);
+        };
+        if main == commit {
+            return Ok(Some(true));
+        }
+        let git = Git::new(&project.git_folder);
+        if git.ask(&["cat-file", "-e", main]).await?.is_none()
+            || git.ask(&["cat-file", "-e", commit]).await?.is_none()
+        {
+            return Ok(None);
+        }
+        let yes = git
+            .ask(&[
+                "--no-replace-objects",
+                "merge-base",
+                "--is-ancestor",
+                commit,
+                main,
+            ])
+            .await?
+            .is_some();
+        // A shallow repository may lack the part of the history that joins them.
+        let shallow = git
+            .run(
+                "look for shallow history",
+                &["rev-parse", "--is-shallow-repository"],
+            )
+            .await?;
+        Ok((yes || line(&shallow) == "false").then_some(yes))
+    }
 }
 
 pub async fn remove_pushed(
@@ -368,7 +412,7 @@ pub async fn remove_pushed(
     longest: Duration,
 ) -> Result<RemovedBranch> {
     let now = saved_destination(project, remote).await?;
-    let there = removable_ref(project, remote, &now.remote, branch, commit)?;
+    let there = removable_ref(project, remote, &now.remote.main_branch, branch, commit)?;
     let address = &now.remote.address;
     let end = Instant::now() + longest;
     let look = [
@@ -381,15 +425,8 @@ pub async fn remove_pushed(
         &there,
     ];
     let refs = talk(project, address, &look, end, longest).await?;
-    let default = format!("ref: {there}\tHEAD");
-    if String::from_utf8_lossy(&refs)
-        .lines()
-        .any(|line| line == default)
-    {
-        return Err(Error::NotPublished(
-            "This branch is the main branch of the remote.".into(),
-        ));
-    }
+    let text = String::from_utf8_lossy(&refs);
+    check_default(text.lines().find_map(default_ref), &there)?;
     match branch_at(&refs, &there) {
         None => return Ok(RemovedBranch::Gone),
         Some(at) if at != commit => return Ok(RemovedBranch::Changed),
@@ -431,10 +468,23 @@ pub async fn remove_pushed(
     Err(error)
 }
 
+fn default_ref(line: &str) -> Option<&str> {
+    line.strip_prefix("ref: ")?.strip_suffix("\tHEAD")
+}
+
+fn check_default(default: Option<&str>, branch: &str) -> Result<()> {
+    if default == Some(branch) {
+        return Err(Error::NotPublished(
+            "This branch is the main branch of the remote.".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn removable_ref(
     project: &Project,
     saved: &Remote,
-    now: &Remote,
+    current_main: &str,
     branch: &str,
     commit: &str,
 ) -> Result<String> {
@@ -442,7 +492,7 @@ fn removable_ref(
         || [
             project.main_branch.as_str(),
             &saved.main_branch,
-            &now.main_branch,
+            current_main,
         ]
         .contains(&branch)
         || !valid_commit(commit)
@@ -498,10 +548,6 @@ fn branch_at<'a>(refs: &'a [u8], branch: &str) -> Option<&'a str> {
 fn valid_commit(commit: &str) -> bool {
     matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
-
-const OTHER_REMOTE: &str = "The remote of this project is not the one with which the run began. \
-    This try sent nothing. An earlier push may already be on the original remote. Set the old \
-    address again with git remote set-url.";
 
 const OTHER_COMMITS: &str = "The remote already has this branch with other commits, and Essorun \
     never overwrites anything. Give that branch another name on the remote.";

@@ -318,8 +318,17 @@ fn show_removal(removal: &JobRemoval, delete_here: bool, delete_pushed: bool) {
     if let Some(run) = &removal.stopped {
         screen::line(&format!("The run {} was stopped.", run.short()));
     }
-    if removal.push_may_have_finished {
-        screen::line("The branch or pull request may already be on GitHub.");
+    for branch in &removal.unverified_pushed {
+        let name = match &branch.branch {
+            Some(name) => format!("The branch {name}"),
+            None => format!("The branch of run {}", branch.run.short()),
+        };
+        screen::line(&format!(
+            "{name} may still be on GitHub. Essorun could not verify it and left it alone."
+        ));
+        if let Some(url) = &branch.pull_request {
+            screen::line(&format!("Pull request {url}"));
+        }
     }
     if !delete_here && !delete_pushed {
         screen::line("The sessions and branches of its runs stay.");
@@ -350,11 +359,6 @@ fn show_removal(removal: &JobRemoval, delete_here: bool, delete_pushed: bool) {
         for branch in &removal.kept_pushed {
             screen::line(&format!(
                 "The branch {branch} changed on GitHub and stays there."
-            ));
-        }
-        for branch in &removal.unverified_pushed {
-            screen::line(&format!(
-                "The branch {branch} stays on GitHub. Essorun could not verify who pushed it."
             ));
         }
     } else if !removal.kept_pushed.is_empty() {

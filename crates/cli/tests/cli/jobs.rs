@@ -340,14 +340,16 @@ fn letters_that_fit_several_runs_do_nothing() {
 fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
     use std::{fs::File, io::Read, os::unix::net::UnixListener, process::Stdio};
 
-    for (json_mode, answers, delete, prompts, anyway) in [
-        (false, "\n\n", false, 0, false),
-        (false, "y\ny\n\n", true, 1, false),
-        (false, "y\ny\ny\n", true, 1, false),
-        (false, "y\ny\ny\ny\n", true, 2, false),
-        (false, "", false, 0, true),
-        (false, "", true, 0, true),
-        (true, "", false, 0, false),
+    for (json_mode, answers, delete, prompts, anyway, unverified) in [
+        (false, "\n\n", false, 0, false, false),
+        (false, "y\ny\n\n", true, 1, false, false),
+        (false, "y\ny\ny\n", true, 1, false, false),
+        (false, "y\ny\ny\ny\n", true, 2, false, false),
+        (false, "", false, 0, true, false),
+        (false, "", true, 0, true, false),
+        (true, "", false, 0, false, false),
+        (false, "\n", false, 0, false, true),
+        (false, "y\n", true, 0, false, true),
     ] {
         let confirm = answers.ends_with("y\n");
         let machine = Machine::new();
@@ -384,7 +386,7 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
                     json!({"runs": {"job": job, "before": null, "most": 200}}),
                     json!({"runs": [{
                         "id": id, "job": job, "created": 0, "ended": 1, "state": "finished",
-                        "session": id, "branch": "essorun/nightly/one", "pushed": true
+                        "session": id, "branch": "essorun/nightly/one", "pushed": !unverified
                     }]}),
                 );
                 talk(
@@ -394,15 +396,19 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
             }
             let request = |agreed: &[&str]| {
                 json!({"remove-job": {
-                    "job": job, "delete-here": delete, "delete-pushed": delete, "anyway": anyway,
+                    "job": job, "delete-here": delete, "delete-pushed": delete && !unverified, "anyway": anyway,
                     "agreed": agreed,
                 }})
             };
             let removed = json!({"job-removed": {
-                "stopped": null, "push-may-have-finished": false,
+                "stopped": null,
                 "deleted-here": usize::from(delete), "kept-here": usize::from(!delete),
                 "kept-agent-copy": if delete { vec![&id] } else { vec![] },
-                "deleted-pushed": [], "kept-pushed": [], "unverified-pushed": [],
+                "deleted-pushed": [], "kept-pushed": [],
+                "unverified-pushed": if unverified { vec![json!({
+                    "run": id, "branch": "essorun/nightly/one",
+                    "pull-request": "https://github.com/ada/my-app/pull/1",
+                })] } else { vec![] },
             }});
             let warnings = [
                 "The branch has work that is not merged yet.",
@@ -467,8 +473,9 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
             assert!(!shown.contains("[y/N]"), "{shown}");
         } else {
             assert!(shown.contains("branches on this machine? [y/N]"), "{shown}");
-            assert!(
+            assert_eq!(
                 shown.contains("pushed to GitHub for this job? [y/N]"),
+                !unverified,
                 "{shown}"
             );
             assert_eq!(
@@ -485,6 +492,17 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
         }
         if delete && (confirm || anyway) {
             assert!(shown.contains("The agent's copy of session"), "{shown}");
+        }
+        if unverified {
+            assert!(
+                shown.contains("essorun/nightly/one") && shown.contains("may still be on GitHub"),
+                "{shown}"
+            );
+            assert!(shown.contains("could not verify"), "{shown}");
+            assert!(
+                shown.contains("https://github.com/ada/my-app/pull/1"),
+                "{shown}"
+            );
         }
     }
 }

@@ -33,7 +33,7 @@ impl From<Break> for Over {
         match end {
             Break::Stopping => Over::Stopping,
             Break::Delete(reply) => Over::Deleted(reply),
-            Break::Failed(_) | Break::Cancelled(_) | Break::Broken => Over::Broken,
+            Break::Failed(_) | Break::Cancelled { .. } | Break::Broken => Over::Broken,
         }
     }
 }

@@ -276,8 +276,9 @@ fn removing_a_job_waits_for_a_push_to_stop() {
     let Reply::JobRemoved(result) = reply else {
         panic!("{reply:?}")
     };
-    assert!(result.push_may_have_finished);
     assert_eq!(result.stopped.as_ref(), Some(&session));
+    assert_eq!(result.kept_pushed, before);
+    assert!(result.unverified_pushed.is_empty());
     eventually("gh has ended", || (!alive(gh)).then_some(()));
     assert_eq!(jobs.pushed(), before);
     assert!(jobs.machine.info(&session).workspace.join("new").exists());
@@ -404,7 +405,12 @@ fn removing_a_job_does_not_delete_a_branch_pushed_by_hand() {
     let Reply::JobRemoved(result) = reply else {
         panic!("{reply:?}")
     };
-    assert_eq!(result.unverified_pushed, [branch]);
+    assert_eq!(result.unverified_pushed.len(), 1);
+    assert_eq!(result.unverified_pushed[0].branch.as_deref(), Some(branch));
+    assert_eq!(
+        result.unverified_pushed[0].pull_request.as_deref(),
+        Some(PULL)
+    );
     assert_eq!(jobs.pushed(), [branch]);
 }
 
@@ -1525,7 +1531,7 @@ fn work_made_while_a_job_is_removed_is_not_deleted_without_a_warning() {
     jobs.write("pulls.log", "");
     let folder = jobs.machine.info(&id).workspace;
 
-    git_waits_at(&jobs, "ls-remote --symref");
+    git_waits_at(&jobs, "HEAD refs/heads/essorun/");
     let mut device = send(&jobs, &removal_request(&job, vec![], false));
     eventually("the branch is being removed", || {
         jobs.machine.home().join("git-waits").exists().then_some(())
@@ -1575,7 +1581,7 @@ fn only_the_session_whose_work_the_user_agreed_to_lose_is_deleted() {
     assert!(warnings.iter().any(|text| text.contains(deleted.short())));
     assert!(!warnings.iter().any(|text| text.contains(kept.short())));
 
-    git_waits_at(&jobs, "ls-remote --symref");
+    git_waits_at(&jobs, "HEAD refs/heads/essorun/");
     let mut device = send(&jobs, &removal_request(&job, warnings, false));
     eventually("the branch is being removed", || {
         jobs.machine.home().join("git-waits").exists().then_some(())
@@ -1605,7 +1611,9 @@ fn only_the_session_whose_work_the_user_agreed_to_lose_is_deleted() {
 #[test]
 fn a_job_can_be_removed_when_the_agent_keeps_its_copy() {
     let mut machine = Machine::new();
-    machine.set_agent_behind(r#""$@" | sed -u 's/"delete":{},//'"#);
+    machine.set_agent_behind(
+        r#""$@" | while IFS= read -r line; do printf '%s\n' "$line" | sed 's/"delete":{},//'; done"#,
+    );
     let jobs = Jobs::on(machine, None, json!({}));
     let job = super::jobs::job("write new x");
     jobs.add(&job);
@@ -1629,7 +1637,7 @@ fn a_job_does_not_miss_its_time_while_the_remote_is_asked_for_warnings() {
     jobs.add(&job);
     jobs.run_now(&job);
     jobs.wait_for(&job, RunState::FinishedNotChecked);
-    git_waits_at(&jobs, "ls-remote --quiet");
+    git_waits_at(&jobs, "ls-remote --symref");
     let mut device = send(&jobs, &removal_request(&job, vec![], false));
     eventually("the remote is asked", || {
         jobs.machine.home().join("git-waits").exists().then_some(())
@@ -1657,7 +1665,7 @@ fn a_remote_that_does_not_answer_costs_its_time_only_once() {
     // The short push limit is for removal, after publication has finished.
     jobs.machine.settings["limits"]["push"] = json!(4000);
     jobs.machine.restart();
-    git_waits_at(&jobs, "ls-remote --quiet");
+    git_waits_at(&jobs, "ls-remote --symref");
     let reply = jobs.machine.ask(removal_request(&job, vec![], false));
     let Reply::Problem(Problem::JobRemovalWarning { warnings }) = reply else {
         panic!("{reply:?}");
@@ -1671,7 +1679,7 @@ fn a_remote_that_does_not_answer_costs_its_time_only_once() {
     let pushed = jobs.pushed();
     let names = unchecked[0]
         .strip_prefix("Could not check 4 branches on GitHub. ")
-        .and_then(|names| names.strip_suffix('.'))
+        .and_then(|names| names.split_once(". ").map(|(names, _)| names))
         .unwrap()
         .split(", ")
         .collect::<Vec<_>>();
@@ -1726,6 +1734,337 @@ fn a_branch_that_stays_on_github_is_named() {
     let Reply::JobRemoved(result) = reply else {
         panic!("{reply:?}");
     };
-    assert_eq!(result.unverified_pushed, pushed);
+    assert_eq!(result.unverified_pushed.len(), 1);
+    assert_eq!(result.unverified_pushed[0].branch.as_ref(), pushed.first());
     assert_eq!(jobs.pushed(), pushed);
+}
+
+#[test]
+fn removal_skips_gone_branches_in_one_remote_look() {
+    let jobs = Jobs::new(None, json!({ "removal_look": 5000 }));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let mut branches = Vec::new();
+    for _ in 0..13 {
+        jobs.run_now(&job);
+        branches.push(
+            jobs.wait_for(&job, RunState::FinishedNotChecked)
+                .branch
+                .unwrap(),
+        );
+    }
+    let remote = jobs.machine.home().join("remote.git");
+    for branch in &branches[5..] {
+        git(&remote, &["branch", "-D", branch]);
+    }
+    let real = std::process::Command::new("which")
+        .arg("git")
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let shim = jobs.machine.programs_first().join("git");
+    std::fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+home=$(dirname "$0")/..
+case "$*" in *"ls-remote --get-url "*) ;;
+  *"ls-remote "*)
+    printf '%s\n' "$*" >> "$home/looks"
+    case "$*" in *"refs/heads/essorun/*"*) ;;
+        *) for arg; do
+               case "$arg" in refs/heads/essorun/*)
+                   if ! "{}" --git-dir="$home/remote.git" show-ref --verify --quiet "$arg"; then
+                       sleep 30
+                   fi ;;
+               esac
+           done ;;
+    esac ;;
+esac
+exec "{}" "$@"
+"#,
+            real.trim(),
+            real.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    jobs.write("gh-says", "Run gh auth login");
+    let mut request = Request::RemoveJob {
+        job: job.id.clone(),
+        delete_here: false,
+        delete_pushed: true,
+        anyway: false,
+        agreed: vec![],
+    };
+    for (before, deleted) in [(5, 3), (2, 2)] {
+        jobs.write("looks", "");
+        jobs.write("gh.log", "");
+        let reply = jobs.machine.ask(request.clone());
+        let Reply::Problem(Problem::JobRemovalWarning { warnings }) = reply else {
+            panic!("{reply:?}");
+        };
+        let looks = jobs.read("looks");
+        assert_eq!(looks.lines().count(), 1, "{looks}\n{warnings:?}");
+        assert!(
+            looks.contains("HEAD") && looks.contains("refs/heads/essorun/*"),
+            "{looks}"
+        );
+        assert!(
+            warnings[0].starts_with(&format!("Could not check {before} branches")),
+            "{warnings:?}"
+        );
+        assert_eq!(jobs.read("gh.log").lines().count(), before);
+        if let Request::RemoveJob { agreed, .. } = &mut request {
+            *agreed = warnings;
+        }
+        jobs.write("looks", "");
+        let reply = jobs.machine.ask(request.clone());
+        let result = match reply {
+            Reply::JobRemoved(result) if before == deleted => result,
+            Reply::Problem(Problem::JobRemovalIncomplete { removal, .. }) if before > deleted => {
+                *removal
+            }
+            _ => panic!("{reply:?}"),
+        };
+        assert_eq!(result.kept_here, 13);
+        assert_eq!(result.deleted_pushed.len(), deleted);
+        assert_eq!(jobs.pushed().len(), before - deleted);
+        let looks = jobs.read("looks");
+        assert_eq!(looks.lines().count(), deleted + 2, "{looks}");
+        assert_eq!(looks.matches("refs/heads/essorun/*").count(), 2, "{looks}");
+    }
+    assert!(jobs.pushed().is_empty());
+}
+
+#[test]
+fn removal_leaves_the_old_remote_alone() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let old = jobs.run_now(&job);
+    let first = jobs
+        .wait_for(&job, RunState::FinishedNotChecked)
+        .branch
+        .unwrap();
+
+    let home = jobs.machine.home();
+    git(home, &["clone", "-q", "--bare", "my-app", "other.git"]);
+    let url = "https://github.com/ada/other.git";
+    jobs.git(&["remote", "set-url", "origin", url]);
+    let instead = format!("url.{}.insteadOf", home.join("other.git").display());
+    jobs.git(&["config", &instead, url]);
+    let current = jobs.run_now(&job);
+    let second = jobs
+        .wait_for(&job, RunState::FinishedNotChecked)
+        .branch
+        .unwrap();
+
+    jobs.write("go", "");
+    git_waits_at(&jobs, "ls-remote --symref");
+    let reply = remove_job(&jobs, &job, true, true, true).unwrap();
+    let Reply::JobRemoved(result) = reply else {
+        panic!("{reply:?}");
+    };
+    // One listing and one fresh look at the current remote.
+    assert_eq!(jobs.read("git-waits").lines().count(), 2, "{result:?}");
+    assert_eq!(result.deleted_pushed, std::slice::from_ref(&second));
+    assert_eq!(result.unverified_pushed.len(), 1);
+    let unverified = &result.unverified_pushed[0];
+    assert_eq!(unverified.run, old);
+    assert_eq!(unverified.branch.as_deref(), Some(first.as_str()));
+    assert_eq!(unverified.pull_request.as_deref(), Some(PULL));
+    assert_eq!((result.deleted_here, result.kept_here), (2, 0));
+    assert!(matches!(jobs.machine.ask(Request::Jobs), Reply::Jobs(all) if all.is_empty()));
+    for session in [old, current] {
+        assert!(matches!(
+            jobs.machine.ask(Request::Read {
+                session,
+                after: 0,
+                most: 1,
+            }),
+            Reply::Problem(Problem::NotFound { .. })
+        ));
+    }
+    assert_eq!(jobs.pushed(), std::slice::from_ref(&first));
+    assert!(git(&home.join("other.git"), &["branch", "--list", &second]).is_empty());
+    assert_eq!(
+        git(&home.join("other.git"), &["branch", "--list", &first]),
+        first
+    );
+}
+
+#[test]
+fn removal_names_the_run_and_pull_request_of_a_deleted_session() {
+    for (here, github) in [(false, false), (true, false), (true, true), (false, true)] {
+        let jobs = Jobs::new(None, json!({}));
+        let job = pull_request("write new x");
+        jobs.add(&job);
+        let id = jobs.run_now(&job);
+        let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+        let branch = run.branch.unwrap();
+        jobs.delete(&id);
+        // A run that never pushed should not be named.
+        let mut local = job.clone();
+        local.result = essorun_core::api::JobResult::Commit;
+        assert!(matches!(
+            jobs.machine.ask(Request::ChangeJob(local)),
+            Reply::Job(_)
+        ));
+        jobs.run_now(&job);
+        let local = jobs
+            .wait_for(&job, RunState::FinishedNotChecked)
+            .branch
+            .unwrap();
+        let reply = remove_job(&jobs, &job, here, github, true).unwrap();
+        let Reply::JobRemoved(result) = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(result.unverified_pushed.len(), 1, "{local}");
+        let unverified = &result.unverified_pushed[0];
+        assert_eq!(unverified.run, id);
+        assert_eq!(unverified.branch, None);
+        assert_eq!(unverified.pull_request.as_deref(), Some(PULL));
+        assert_eq!(result.kept_here, usize::from(!here));
+        assert_eq!(jobs.pushed(), [branch]);
+    }
+}
+
+#[test]
+fn removal_names_a_push_that_stopped_before_it_was_saved() {
+    for cancel_first in [true, false] {
+        let jobs = Jobs::new(None, json!({}));
+        let job = pull_request("write new x");
+        jobs.add(&job);
+        let real = std::process::Command::new("which")
+            .arg("git")
+            .output()
+            .unwrap();
+        let real = String::from_utf8(real.stdout).unwrap();
+        let shim = jobs.machine.programs_first().join("git");
+        std::fs::write(
+            &shim,
+            format!(
+                r#"#!/bin/sh
+case "$*" in *"push --porcelain"*)
+    "{}" "$@" || exit
+    while :; do sleep 0.05; done ;;
+esac
+exec "{}" "$@"
+"#,
+                real.trim(),
+                real.trim()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let id = jobs.run_now(&job);
+        let branch = jobs.wait_for(&job, RunState::Pushing).branch.unwrap();
+        eventually("the branch has arrived", || {
+            (jobs.pushed() == [branch.clone()]).then_some(())
+        });
+        if cancel_first {
+            jobs.cancel(&id);
+            jobs.wait_for(&job, RunState::Failed);
+        }
+        let reply = remove_job(&jobs, &job, false, true, true).unwrap();
+        let Reply::JobRemoved(result) = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(result.unverified_pushed.len(), 1);
+        assert_eq!(result.unverified_pushed[0].branch.as_ref(), Some(&branch));
+        assert_eq!(jobs.pushed(), [branch]);
+    }
+}
+
+#[test]
+fn removal_names_a_stopped_push_only_once_when_the_branch_is_deleted() {
+    let jobs = Jobs::new(None, json!({}));
+    silent_gh(&jobs);
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    jobs.run_now(&job);
+    gh_pid(&jobs);
+    let pushed = jobs.pushed();
+    let reply = remove_job(&jobs, &job, false, true, true).unwrap();
+    let Reply::JobRemoved(result) = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(result.deleted_pushed, pushed);
+    assert!(result.unverified_pushed.is_empty());
+    let result = serde_json::to_value(result).unwrap();
+    assert!(result.get("push-may-have-finished").is_none(), "{result}");
+}
+
+#[test]
+fn removal_warning_explains_why_github_could_not_be_checked() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    for (error, reason) in [
+        (
+            "Run gh auth login for https://me:secret@example.com/x",
+            "not signed in",
+        ),
+        ("HTTP 500 for https://me:secret@example.com/x", "HTTP 500"),
+    ] {
+        jobs.write("gh-says", error);
+        let reply = remove_job(&jobs, &job, false, true, false).unwrap();
+        let Reply::Problem(Problem::JobRemovalWarning { warnings }) = reply else {
+            panic!("{reply:?}");
+        };
+        let warning = warnings.join("\n");
+        assert!(warning.contains(reason), "{warning}");
+        assert!(
+            !warning.contains("example.com") && !warning.contains("secret"),
+            "{warning}"
+        );
+    }
+}
+
+#[test]
+fn cancel_does_not_wait_for_a_fetch_but_removal_does() {
+    use std::{sync::mpsc, time::Duration};
+
+    for removing in [false, true] {
+        let jobs = Jobs::new(None, json!({}));
+        let job = pull_request("write new x");
+        jobs.add(&job);
+        git_waits_at(&jobs, "fetch --quiet");
+        let id = jobs.run_now(&job);
+        eventually("fetch is running", || {
+            (!jobs.read("git-waits").is_empty()).then_some(())
+        });
+        let request = if removing {
+            Request::RemoveJob {
+                job: job.id.clone(),
+                delete_here: false,
+                delete_pushed: false,
+                anyway: false,
+                agreed: vec![],
+            }
+        } else {
+            Request::Cancel { session: id }
+        };
+        std::thread::scope(|scope| {
+            let (done, answer) = mpsc::channel();
+            let jobs = &jobs;
+            scope.spawn(move || {
+                let _ = done.send(jobs.machine.ask(request));
+            });
+            let early = answer.recv_timeout(Duration::from_secs(2));
+            jobs.write("go", "");
+            if removing {
+                assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+                assert!(matches!(
+                    answer.recv_timeout(Duration::from_secs(8)),
+                    Ok(Reply::JobRemoved(_))
+                ));
+            } else {
+                assert_eq!(early, Ok(Reply::Done));
+            }
+        });
+    }
 }

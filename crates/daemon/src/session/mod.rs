@@ -163,7 +163,10 @@ enum Break {
     /// The message was not sent. The text is for the user.
     Failed(String),
     /// The user stopped it before the message was sent.
-    Cancelled(Answer),
+    Cancelled {
+        wait: bool,
+        reply: Answer,
+    },
     Delete(Answer),
     /// The daemon ends.
     Stopping,
@@ -264,7 +267,9 @@ impl Session {
                 Next::Rest => self.rest().await,
                 Next::Work => self.work().await,
                 Next::Delete { anyway, reply } => {
-                    if self.delete(anyway, reply).await {
+                    let gone = self.delete(anyway, reply).await;
+                    self.answer_stops().await;
+                    if gone {
                         return;
                     }
                     Next::Rest
@@ -626,6 +631,7 @@ impl Session {
 
     async fn save_cancel(
         &mut self,
+        wait: bool,
         reply: Answer,
         finish_check: impl Future<Output = ()> + Send,
     ) -> Result<(), Break> {
@@ -633,7 +639,9 @@ impl Session {
             Ok(true) => {
                 finish_check.await;
                 self.reopen_after_cancel().await;
-                let _git_is_done = self.git.lock().await;
+                if wait {
+                    let _git_is_done = self.git.lock().await;
+                }
                 tell(reply, Reply::Done);
                 Ok(())
             }
@@ -784,7 +792,7 @@ impl Session {
                     _ => tell(reply, self.choose(setting, value).await),
                 }
             }
-            Command::Cancel { reply, .. } => return Some(Break::Cancelled(reply)),
+            Command::Cancel { wait, reply, .. } => return Some(Break::Cancelled { wait, reply }),
             Command::Archive {
                 archived: true,
                 reply,
@@ -863,7 +871,7 @@ impl Session {
                 log::session(&self.id, "a message could not be sent");
                 self.not_sent(&reason).await
             }
-            Err(Break::Cancelled(reply)) => self.save_cancel(reply, async {}).await,
+            Err(Break::Cancelled { wait, reply }) => self.save_cancel(wait, reply, async {}).await,
             Err(Break::Delete(reply)) => {
                 return Next::Delete {
                     anyway: true,
@@ -874,23 +882,29 @@ impl Session {
             Err(end) => Err(end),
         };
         self.run = None;
-        if !self.stop_answers.is_empty() {
-            self.close_agent().await;
-            let _git_is_done = self.git.lock().await;
-            for reply in self.stop_answers.drain(..) {
-                tell(
-                    reply,
-                    if done.is_ok() {
-                        Reply::Done
-                    } else {
-                        stopping()
-                    },
-                );
-            }
-        }
+        self.answer_stops().await;
         match done {
             Ok(()) => Next::Rest,
             Err(_) => Next::End,
+        }
+    }
+
+    /// A removal can go on only after the end of the run is on disk.
+    async fn answer_stops(&mut self) {
+        if self.stop_answers.is_empty() {
+            return;
+        }
+        self.close_agent().await;
+        let _git_is_done = self.git.lock().await;
+        let id = self.id.clone();
+        let state = self.hub.database.read(move |store| store.run(&id)).await;
+        let answer = match state {
+            Ok(run) if run.as_ref().is_none_or(|run| run.info.state.is_over()) => Reply::Done,
+            Ok(_) => problem(Problem::other("The run's stop could not be saved.")),
+            Err(error) => problem(Problem::other(error)),
+        };
+        for reply in self.stop_answers.drain(..) {
+            tell(reply, answer.clone());
         }
     }
 

@@ -106,7 +106,7 @@ impl PullRequest {
             "--json=url,state,headRefOid,isCrossRepository".into(),
             "--jq=map(select(.isCrossRepository | not))".into(),
         ];
-        let answer = self.gh(&args, Input::Nothing).await?;
+        let answer = self.gh_for_removal(&args).await?;
         let pulls: Vec<serde_json::Value> = serde_json::from_str(&answer)
             .map_err(|_| Error::NotPublished("GitHub did not list the pull requests.".into()))?;
         let mut open = Vec::new();
@@ -139,7 +139,7 @@ impl PullRequest {
             format!("--hostname={}", self.host),
             "--jq=.status".into(),
         ];
-        match self.gh(&args, Input::Nothing).await?.trim() {
+        match self.gh_for_removal(&args).await?.trim() {
             "identical" | "behind" => Ok(true),
             "ahead" | "diverged" => Ok(false),
             _ => Err(Error::NotPublished(
@@ -178,15 +178,17 @@ impl PullRequest {
     }
 
     async fn gh(&self, args: &[String], input: Input) -> Result<String> {
-        let answer = run_alone(LONGEST, self.command(args)?, input).await?;
-        let late = || Error::NotPublished("GitHub did not answer in time.".into());
-        let answer = answer.ok_or_else(late)?;
-        if answer.status.success() {
-            return Ok(String::from_utf8_lossy(&answer.output).into_owned());
-        }
-        let errors = String::from_utf8_lossy(&answer.errors).into_owned();
-        let reason = reason(&self.host, answer.status, &errors);
-        Err(Error::NotPublished(reason))
+        run_gh(self.command(args)?, input, |status, errors| {
+            reason(&self.host, status, errors)
+        })
+        .await
+    }
+
+    async fn gh_for_removal(&self, args: &[String]) -> Result<String> {
+        let command = self.command(args).map_err(|_| {
+            Error::NotPublished("GitHub's program gh is not installed on this machine.".into())
+        })?;
+        run_gh(command, Input::Nothing, removal_reason).await
     }
 
     fn command(&self, args: &[String]) -> Result<Command> {
@@ -217,6 +219,21 @@ impl PullRequest {
         command.args(args).current_dir("/");
         Ok(command)
     }
+}
+
+async fn run_gh(
+    command: Command,
+    input: Input,
+    reason: impl FnOnce(ExitStatus, &str) -> String,
+) -> Result<String> {
+    let answer = run_alone(LONGEST, command, input).await?;
+    let late = || Error::NotPublished("GitHub did not answer in time.".into());
+    let answer = answer.ok_or_else(late)?;
+    if answer.status.success() {
+        return Ok(String::from_utf8_lossy(&answer.output).into_owned());
+    }
+    let errors = String::from_utf8_lossy(&answer.errors);
+    Err(Error::NotPublished(reason(answer.status, &errors)))
 }
 
 /// Where a remote is, as far as `gh` needs it.
@@ -293,6 +310,23 @@ fn reason(host: &str, status: ExitStatus, errors: &str) -> String {
         all => all.chars().take(300).collect(),
     };
     format!("The pull request could not be made. GitHub's program gh says: {short}")
+}
+
+/// The program can repeat an address or password. Show only known reasons.
+fn removal_reason(status: ExitStatus, errors: &str) -> String {
+    if status.code() == Some(4) || errors.contains("gh auth login") {
+        return "GitHub's program gh is not signed in on this machine. Run gh auth login.".into();
+    }
+    let http = errors.split_once("HTTP ").and_then(|(_, rest)| {
+        rest.split(|letter: char| !letter.is_ascii_digit())
+            .next()?
+            .parse::<u16>()
+            .ok()
+    });
+    match http.filter(|code| (100..=599).contains(code)) {
+        Some(code) => format!("GitHub replied with HTTP {code}."),
+        None => "GitHub's program gh could not check the branch.".into(),
+    }
 }
 
 /// Letters that change how the others look, or that nobody can see.

@@ -425,10 +425,10 @@ impl Session {
         let mut outcome = pin!(outcome);
         let outcome = match self.patiently(&mut outcome).await {
             Ok(outcome) => outcome,
-            Err(Break::Cancelled(reply)) => {
+            Err(Break::Cancelled { wait, reply }) => {
                 let seat = self.seat.take();
                 return self
-                    .save_cancel(reply, async move {
+                    .save_cancel(wait, reply, async move {
                         let _ = stop.send(());
                         let _ = outcome.await;
                         drop(seat);
@@ -642,7 +642,7 @@ impl Session {
             hub.watched(&id, commit).await
         });
         let made = self.patiently(made).await;
-        if matches!(made, Err(Break::Cancelled(_))) {
+        if matches!(made, Err(Break::Cancelled { .. })) {
             *may_commit.lock().await = false;
         }
         let made = made?;
