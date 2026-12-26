@@ -12,19 +12,20 @@ use essorun_workspace::{
     Project, Remote, Result, Source, Unmerged, Workspace,
     fence::{Fence, Outcome},
 };
+use tokio::sync::oneshot;
+
+pub async fn stop_when_asked(stop: Option<oneshot::Receiver<()>>) {
+    if let Some(stop) = stop {
+        let _ = stop.await;
+    } else {
+        std::future::pending().await
+    }
+}
 
 /// A result that comes later.
 pub type Later<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 pub trait Workspaces: Send + Sync {
-    /// `hidden` are the folders that nothing in a workspace may read.
-    fn open<'a>(
-        &'a self,
-        folder: &'a Path,
-        main_branch: Option<&'a str>,
-        hidden: &'a [PathBuf],
-    ) -> Later<'a, Project>;
-
     fn create<'a>(
         &'a self,
         project: &'a Project,
@@ -34,49 +35,47 @@ pub trait Workspaces: Send + Sync {
         remote: Option<&'a Remote>,
     ) -> Later<'a, (Workspace, Source)>;
 
-    fn read<'a>(
-        &'a self,
-        project: &'a Project,
-        commit: &'a str,
-        file: &'a str,
-    ) -> Later<'a, Option<String>>;
-
     fn unmerged<'a>(
         &'a self,
         project: &'a Project,
         workspace: &'a Workspace,
     ) -> Later<'a, Unmerged>;
 
-    /// Commits everything. `None` when nothing changed.
-    fn commit<'a>(
+    fn begin_work<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        after_setup: bool,
+    ) -> Later<'a, ()>;
+
+    fn end_work<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, bool>;
+
+    fn left_out<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        commit: &'a str,
+    ) -> Later<'a, Vec<PathBuf>>;
+
+    fn commit_run<'a>(
         &'a self,
         project: &'a Project,
         workspace: &'a Workspace,
         message: &'a str,
     ) -> Later<'a, Option<String>>;
 
-    fn remove<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, ()>;
-
-    /// Deletes only the folder, which must be ours. For a project that is gone,
-    /// or that does not know the workspace.
-    fn forget<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, ()>;
-
-    fn run<'a>(&'a self, fence: &'a Fence, command: &'a str) -> Later<'a, Outcome>;
+    fn run<'a>(
+        &'a self,
+        fence: &'a Fence,
+        command: &'a str,
+        stop: Option<oneshot::Receiver<()>>,
+    ) -> Later<'a, Outcome>;
 }
 
 /// The real ones, from `essorun_workspace`.
 pub struct RealWorkspaces;
 
 impl Workspaces for RealWorkspaces {
-    fn open<'a>(
-        &'a self,
-        folder: &'a Path,
-        main_branch: Option<&'a str>,
-        hidden: &'a [PathBuf],
-    ) -> Later<'a, Project> {
-        Box::pin(Project::open(folder, main_branch, hidden))
-    }
-
     fn create<'a>(
         &'a self,
         project: &'a Project,
@@ -91,15 +90,6 @@ impl Workspaces for RealWorkspaces {
         }
     }
 
-    fn read<'a>(
-        &'a self,
-        project: &'a Project,
-        commit: &'a str,
-        file: &'a str,
-    ) -> Later<'a, Option<String>> {
-        Box::pin(project.read(commit, file))
-    }
-
     fn unmerged<'a>(
         &'a self,
         project: &'a Project,
@@ -108,24 +98,43 @@ impl Workspaces for RealWorkspaces {
         Box::pin(project.unmerged(workspace))
     }
 
-    fn commit<'a>(
+    fn begin_work<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        after_setup: bool,
+    ) -> Later<'a, ()> {
+        Box::pin(project.begin_work(workspace, after_setup))
+    }
+
+    fn end_work<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, bool> {
+        Box::pin(project.end_work(workspace))
+    }
+
+    fn left_out<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        commit: &'a str,
+    ) -> Later<'a, Vec<PathBuf>> {
+        Box::pin(project.left_out(workspace, commit))
+    }
+
+    fn commit_run<'a>(
         &'a self,
         project: &'a Project,
         workspace: &'a Workspace,
         message: &'a str,
     ) -> Later<'a, Option<String>> {
-        Box::pin(project.commit(workspace, message))
+        Box::pin(project.commit_run(workspace, message))
     }
 
-    fn remove<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, ()> {
-        Box::pin(project.remove(workspace))
-    }
-
-    fn forget<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, ()> {
-        Box::pin(project.forget(workspace))
-    }
-
-    fn run<'a>(&'a self, fence: &'a Fence, command: &'a str) -> Later<'a, Outcome> {
-        Box::pin(fence.run(command))
+    fn run<'a>(
+        &'a self,
+        fence: &'a Fence,
+        command: &'a str,
+        stop: Option<oneshot::Receiver<()>>,
+    ) -> Later<'a, Outcome> {
+        Box::pin(fence.run_until(command, stop_when_asked(stop)))
     }
 }

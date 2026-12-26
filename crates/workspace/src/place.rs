@@ -21,6 +21,7 @@ use crate::{
     newest::{Start, newest},
     remove_tree,
     stage::{check_out, look},
+    work::Work,
 };
 
 /// Holds the name of the branch that was made for the workspace.
@@ -394,6 +395,7 @@ pub async fn commit(
     project: &Project,
     workspace: &Workspace,
     message: &str,
+    is_run: bool,
 ) -> Result<Option<String>> {
     let what = "commit";
     let cannot = |reason: String| Error::Git { what, reason };
@@ -424,20 +426,43 @@ pub async fn commit(
             workspace.branch
         )));
     };
-    let look = look(project, &folder, &own, &parent).await?;
-    let staged = look.stage(project).await?;
-    if !staged.changed {
-        // A problem here only makes the next look slower.
-        let _ = staged.finish(project, &parent).await;
-        return Ok(None);
+    let work = Work {
+        project,
+        workspace,
+        own: &own,
+    };
+    let saved = if is_run { work.load()? } else { None };
+    let (tree, staged) = match saved {
+        Some(state) => {
+            let state = work.end(Some(state)).await?;
+            (work.on_parent(&state.tree, &parent).await?, None)
+        }
+        None => {
+            let staged = look(project, &folder, &own, &parent).await?.stage().await?;
+            if !staged.changed {
+                let _ = staged.finish(project, &parent).await;
+                return Ok(None);
+            }
+            staged.keep(project).await?;
+            if is_run && parent != workspace.start {
+                (work.on_parent(&staged.tree, &parent).await?, None)
+            } else {
+                (staged.tree.clone(), Some(staged))
+            }
+        }
+    };
+    if staged.is_none() {
+        if tree == work.tree_of(&parent).await? {
+            return Ok(None);
+        }
+        work.keep_tree(&tree, &parent).await?;
     }
-    staged.keep(project).await?;
 
     let mut message = message.replace('\0', "");
     if !message.ends_with('\n') {
         message.push('\n');
     }
-    let args = ["commit-tree", "--no-gpg-sign", &staged.tree, "-p", &parent];
+    let args = ["commit-tree", "--no-gpg-sign", &tree, "-p", &parent];
     let new = git
         .feed(what, &args, Input::Text(message.into_bytes()))
         .await?;
@@ -450,8 +475,54 @@ pub async fn commit(
     .await?;
     // The commit is done, and the next one does not need this. So a problem here
     // does not matter.
-    let _ = staged.finish(project, &new).await;
+    match staged {
+        Some(staged) => {
+            let _ = staged.finish(project, &new).await;
+        }
+        None => {
+            let _ = Git::new(&own)
+                .run("update the index", &["read-tree", "-i", "--reset", &new])
+                .await;
+        }
+    }
     Ok(Some(new))
+}
+
+pub async fn begin_work(project: &Project, workspace: &Workspace, after_setup: bool) -> Result<()> {
+    let own = find(project, workspace)?;
+    Work {
+        project,
+        workspace,
+        own: &own,
+    }
+    .begin(after_setup)
+    .await
+}
+
+pub async fn end_work(project: &Project, workspace: &Workspace) -> Result<bool> {
+    let own = find(project, workspace)?;
+    let work = Work {
+        project,
+        workspace,
+        own: &own,
+    };
+    let state = work.end(work.load()?).await?;
+    Ok(state.tree != work.start_tree().await?)
+}
+
+pub async fn left_out(
+    project: &Project,
+    workspace: &Workspace,
+    commit: &str,
+) -> Result<Vec<PathBuf>> {
+    let own = find(project, workspace)?;
+    Work {
+        project,
+        workspace,
+        own: &own,
+    }
+    .left_out(commit)
+    .await
 }
 
 pub async fn remove(project: &Project, workspace: &Workspace) -> Result<()> {

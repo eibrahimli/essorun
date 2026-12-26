@@ -15,9 +15,35 @@ mod place;
 mod publish;
 mod pull_request;
 mod stage;
+mod work;
 
 pub use git::spawn;
 pub use pull_request::{PullRequest, harmless, quoted};
+
+#[cfg(debug_assertions)]
+pub mod testing {
+    use super::{Path, PathBuf, Project, Remote, Result, Source, Workspace, newest::Start};
+
+    tokio::task_local! {
+        pub(crate) static PLAIN_GIT: bool;
+    }
+
+    /// Only for tests with trusted workspaces and Git settings.
+    pub async fn without_fence<T>(work: impl Future<Output = T>) -> T {
+        PLAIN_GIT.scope(true, work).await
+    }
+
+    pub async fn create(
+        project: &Project,
+        folder: &Path,
+        branch: &str,
+        copy: &[PathBuf],
+        remote: Option<&Remote>,
+    ) -> Result<(Workspace, Source)> {
+        let start = remote.cloned().map_or(Start::Local, Start::Saved);
+        without_fence(project.create_workspace(folder, branch, copy, start)).await
+    }
+}
 
 use std::{
     fs, io,
@@ -214,9 +240,40 @@ impl Project {
     /// user's folder are never committed. Git projects inside of the workspace
     /// are left out too, and [`Self::unmerged`] still counts them.
     pub async fn commit(&self, workspace: &Workspace, message: &str) -> Result<Option<String>> {
+        self.commit_changes(workspace, message, false).await
+    }
+
+    /// Commits the work of a run onto its current parent.
+    pub async fn commit_run(&self, workspace: &Workspace, message: &str) -> Result<Option<String>> {
+        self.commit_changes(workspace, message, true).await
+    }
+
+    async fn commit_changes(
+        &self,
+        workspace: &Workspace,
+        message: &str,
+        is_run: bool,
+    ) -> Result<Option<String>> {
         let (project, workspace) = (self.clone(), workspace.clone());
         let message = message.to_owned();
-        to_the_end(async move { place::commit(&project, &workspace, &message).await }).await
+        to_the_end(async move { place::commit(&project, &workspace, &message, is_run).await }).await
+    }
+
+    /// Opens work after setup, or opens it again after a check.
+    pub async fn begin_work(&self, workspace: &Workspace, after_setup: bool) -> Result<()> {
+        let (project, workspace) = (self.clone(), workspace.clone());
+        to_the_end(async move { place::begin_work(&project, &workspace, after_setup).await }).await
+    }
+
+    /// Closes work before the check. Reports whether it differs from the start.
+    pub async fn end_work(&self, workspace: &Workspace) -> Result<bool> {
+        let (project, workspace) = (self.clone(), workspace.clone());
+        to_the_end(async move { place::end_work(&project, &workspace).await }).await
+    }
+
+    /// Names changes still in the workspace that were left out of the run's result.
+    pub async fn left_out(&self, workspace: &Workspace, commit: &str) -> Result<Vec<PathBuf>> {
+        place::left_out(self, workspace, commit).await
     }
 
     /// The commit on the branch of the workspace whose message has exactly this

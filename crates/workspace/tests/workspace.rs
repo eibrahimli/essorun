@@ -25,6 +25,267 @@ const SETUP: &str = r#"
 
 const SUBMODULES: [&str; 2] = ["vendor/deep/library", "vendor/space here"];
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn setup_output_alone_makes_no_commit() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        sh(&workspace.folder, "echo x > setup-report.txt");
+        project.begin_work(&workspace, true).await.unwrap();
+        assert!(!project.end_work(&workspace).await.unwrap());
+        assert_eq!(project.commit_run(&workspace, "work").await.unwrap(), None);
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn check_output_is_left_out_of_the_commit() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        sh(&workspace.folder, "echo agent > good.txt");
+        assert!(project.end_work(&workspace).await.unwrap());
+        sh(
+            &workspace.folder,
+            "echo x > check-report.txt; test -e good.txt && echo checked > good.txt",
+        );
+        assert!(project.end_work(&workspace).await.unwrap());
+        let commit = project
+            .commit_run(&workspace, "work")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only HEAD {commit}")),
+            "good.txt"
+        );
+        assert_eq!(sample.git(&format!("show {commit}:good.txt")), "agent");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn work_keeps_only_changes_between_commands_and_survives_gc() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[".env"]).await;
+        let folder = &workspace.folder;
+        sh(
+            folder,
+            "echo setup > report; echo setup > same; echo setup > file; rm sub/file",
+        );
+        let setup_blob = sh(folder, "git hash-object report");
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(
+            folder,
+            "echo agent >> report; echo setup > same; echo agent > .env; echo agent > good",
+        );
+        sh(folder, "mkdir -p data; echo hidden > data/ignored; git init -q nested; echo nested > nested/new; touch .profile; chmod 444 .profile");
+        project.begin_work(&workspace, true).await.unwrap();
+        sample.git("gc --prune=now");
+        assert!(project.end_work(&workspace).await.unwrap());
+        sh(folder, "echo check > good; echo check > check-report");
+        project.begin_work(&workspace, false).await.unwrap();
+        sh(
+            folder,
+            "echo repair > good; echo repair > repaired; ln .env renamed-copy",
+        );
+        assert!(project.end_work(&workspace).await.unwrap());
+        sh(
+            folder,
+            "echo second-check > good; echo second-check > another-report",
+        );
+        sample.git("gc --prune=now");
+        assert_eq!(sample.git("rev-list --branches --remotes --count"), "1");
+        let commit = project
+            .commit_run(&workspace, "work")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only HEAD {commit}")),
+            "good\nrepaired\nreport"
+        );
+        assert_eq!(sample.git(&format!("show {commit}:report")), "setup\nagent");
+        assert_eq!(sample.git(&format!("show {commit}:good")), "repair");
+        assert!(
+            fs::read_to_string(folder.join("good"))
+                .unwrap()
+                .contains("second-check")
+        );
+        let private = sh(folder, "git rev-parse --absolute-git-dir");
+        assert!(Path::new(&private).join("essorun-run-state").is_file());
+        assert!(
+            !plain(&sample.project, &format!("git cat-file -e {setup_blob}"))
+                .status
+                .success()
+        );
+        project.remove(&workspace).await.unwrap();
+        assert!(!Path::new(&private).exists());
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn run_work_is_applied_to_the_users_commit() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(folder, "echo setup > setup");
+        project.begin_work(&workspace, true).await.unwrap();
+        let parent = sh(
+            folder,
+            "mkdir data; echo hand > hand; echo hand > data/hand; git add hand; git add -f data/hand; git commit -qm hand; git rev-parse HEAD",
+        );
+        sh(folder, "rm hand; echo agent > good; echo agent > data/hand");
+        assert!(project.end_work(&workspace).await.unwrap());
+        let commit = project
+            .commit_run(&workspace, "work")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sample.git(&format!("rev-parse {commit}^")), parent);
+        assert_eq!(
+            sample.git(&format!("diff --name-only {parent} {commit}")),
+            "data/hand\ngood"
+        );
+        assert_eq!(sample.git(&format!("show {commit}:hand")), "hand");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn run_work_does_not_remove_a_conflicting_file_of_the_parent() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        let parent = sh(
+            folder,
+            "echo hand > extra; git add extra; git commit -qm hand; git rev-parse HEAD",
+        );
+        sh(folder, "rm extra");
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(folder, "mkdir extra; echo agent > extra/good");
+        assert!(project.end_work(&workspace).await.unwrap());
+        let error = project.commit_run(&workspace, "work").await.unwrap_err();
+        assert!(error.to_string().contains("file and a folder"));
+        assert_eq!(sh(folder, "git rev-parse HEAD"), parent);
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn command_large_files_are_skipped_but_agent_large_files_are_refused() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let big =
+            |name| format!("dd if=/dev/zero of={name} bs=1 count=0 seek=104857601 2>/dev/null");
+        let folder = &workspace.folder;
+        sh(folder, &big("setup-big"));
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(folder, "echo agent > good");
+        assert!(project.end_work(&workspace).await.unwrap());
+        sh(folder, &big("check-big"));
+        project.begin_work(&workspace, false).await.unwrap();
+        sh(folder, &big("agent-big"));
+        let error = project.end_work(&workspace).await.unwrap_err();
+        assert!(matches!(error, Error::TooLarge(path) if path == Path::new("agent-big")));
+        sh(folder, "rm agent-big; echo agent >> setup-big");
+        let error = project.end_work(&workspace).await.unwrap_err();
+        assert!(matches!(error, Error::TooLarge(path) if path == Path::new("setup-big")));
+        sh(folder, "echo fixed > setup-big");
+        assert!(project.end_work(&workspace).await.unwrap());
+        let commit = project
+            .commit_run(&workspace, "work")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only HEAD {commit}")),
+            "good\nsetup-big"
+        );
+        assert_eq!(
+            project.left_out(&workspace, &commit).await.unwrap(),
+            [PathBuf::from("check-big")]
+        );
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn job_pictures_keep_the_agents_lfs_content() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let script = sample.folder.join("large.sh");
+        fs::write(&script, LARGE).unwrap();
+        let filter = quoted(Path::new(&format!("sh {}", quoted(&script))));
+        sample.git(&format!("config filter.large.clean {filter}"));
+        sample.git("config filter.large.required true");
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(folder, "echo '*.bin filter=large' > .gitattributes");
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(folder, "echo agent > data.bin");
+        assert!(project.end_work(&workspace).await.unwrap());
+        let oid = sh(folder, "shasum -a 256 < data.bin | cut -d' ' -f1");
+        sh(folder, "echo check > data.bin");
+        let commit = project
+            .commit_run(&workspace, "work")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only HEAD {commit}")),
+            "data.bin"
+        );
+        assert!(
+            sample
+                .git(&format!("show {commit}:data.bin"))
+                .contains(&oid)
+        );
+        let object = format!(".git/lfs/objects/{}/{}/{oid}", &oid[..2], &oid[2..4]);
+        assert_eq!(fs::read(sample.project.join(object)).unwrap(), b"agent\n");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn job_pictures_run_filters_in_the_fence_and_keep_state_read_only() {
+    needs_fence!();
+    let sample = Sample::alone();
+    sample.git("config filter.upper.clean 'sh ./clean.sh'");
+    sample.git("config filter.upper.required true");
+    let (project, workspace) = sample.workspace(&[]).await;
+    let folder = &workspace.folder;
+    fs::write(folder.join(".gitattributes"), "*.txt filter=upper\n").unwrap();
+    fs::write(
+        folder.join("clean.sh"),
+        r#"test -f "$GIT_DIR/essorun-run-state" || exit 1
+            if (printf test > "$GIT_DIR/essorun-run-state") 2>/dev/null; then exit 1; fi
+            tr '[:lower:]' '[:upper:]'"#,
+    )
+    .unwrap();
+    project.begin_work(&workspace, true).await.unwrap();
+    sh(folder, "echo agent > good.txt");
+    assert!(project.end_work(&workspace).await.unwrap());
+    let commit = project
+        .commit_run(&workspace, "work")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sample.git(&format!("show {commit}:good.txt")), "AGENT");
+}
+
 fn add_submodule_entries(folder: &Path) -> String {
     let commit = sh(folder, "git rev-parse HEAD");
     for path in SUBMODULES {

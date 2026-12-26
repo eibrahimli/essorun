@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     path::{Path, PathBuf},
-    process::{Output, Stdio},
+    process::Stdio,
     sync::{
         OnceLock,
         atomic::{AtomicU32, Ordering},
@@ -19,16 +19,22 @@ use std::{
 use essorun_agent::{AgentCommand, AgentKind};
 use essorun_core::api::Moment;
 use essorun_workspace::{
-    Error, Project, Remote, Result, Source, Unmerged, Workspace,
+    Project, Remote, Source, Unmerged, Workspace,
     fence::{Ended, Fence, Outcome},
+    testing::{create, without_fence},
+};
+use nix::{
+    sys::signal::{Signal, killpg},
+    unistd::Pid,
 };
 use serde::Deserialize;
+use tokio::sync::oneshot;
 
 use crate::{
     agents::Agents,
     clock::Clock,
     limits::Limits,
-    workspaces::{Later, Workspaces},
+    workspaces::{Later, Workspaces, stop_when_asked},
 };
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -151,46 +157,7 @@ impl Agents for FakeAgents {
 /// work of `essorun_workspace`.
 pub struct PlainWorkspaces;
 
-async fn output(folder: &Path, args: &[&str]) -> Result<Output> {
-    let mut git = tokio::process::Command::new("git");
-    git.args(args).current_dir(folder).stdin(Stdio::null());
-    Ok(git.output().await?)
-}
-
-async fn git(folder: &Path, args: &[&str]) -> Result<String> {
-    let output = output(folder, args).await?;
-    if !output.status.success() {
-        let reason = String::from_utf8_lossy(&output.stderr).into_owned();
-        let what = "do what the test wants";
-        return Err(Error::Git { what, reason });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-fn text(path: &Path) -> &str {
-    path.to_str().expect("tests use simple names")
-}
-
 impl Workspaces for PlainWorkspaces {
-    fn open<'a>(
-        &'a self,
-        folder: &'a Path,
-        main_branch: Option<&'a str>,
-        hidden: &'a [PathBuf],
-    ) -> Later<'a, Project> {
-        Box::pin(async move {
-            let ask = ["rev-parse", "--show-toplevel", "--absolute-git-dir"];
-            let found = git(folder, &ask).await.map_err(|_| Error::NotAGitProject)?;
-            let (top, git_folder) = found.split_once('\n').ok_or(Error::NotAGitProject)?;
-            Ok(Project {
-                folder: top.into(),
-                git_folder: git_folder.into(),
-                main_branch: main_branch.unwrap_or("main").into(),
-                hidden: hidden.to_vec(),
-            })
-        })
-    }
-
     fn create<'a>(
         &'a self,
         project: &'a Project,
@@ -199,115 +166,54 @@ impl Workspaces for PlainWorkspaces {
         copy: &'a [PathBuf],
         remote: Option<&'a Remote>,
     ) -> Later<'a, (Workspace, Source)> {
-        Box::pin(async move {
-            let (start, source) = if let Some(remote) = remote {
-                project.run_start(remote).await?
-            } else {
-                let start = git(&project.folder, &["rev-parse", &project.main_branch]).await?;
-                (start, Source::LocalNoRemote)
-            };
-            let add = ["worktree", "add", "-b", branch, text(folder), &start];
-            // Several sessions can start at the same time, and Git locks its files.
-            let mut tries = 0;
-            while let Err(error) = git(&project.folder, &add).await {
-                tries += 1;
-                if tries == 20 {
-                    return Err(error);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            for file in copy {
-                std::fs::copy(project.folder.join(file), folder.join(file))?;
-            }
-            let workspace = Workspace {
-                folder: folder.into(),
-                branch: branch.into(),
-                start,
-            };
-            Ok((workspace, source))
-        })
+        Box::pin(create(project, folder, branch, copy, remote))
     }
 
-    fn read<'a>(
+    fn unmerged<'a>(
         &'a self,
         project: &'a Project,
-        commit: &'a str,
-        file: &'a str,
-    ) -> Later<'a, Option<String>> {
-        Box::pin(async move {
-            let place = format!("{commit}:{file}");
-            Ok(git(&project.folder, &["show", &place]).await.ok())
-        })
+        workspace: &'a Workspace,
+    ) -> Later<'a, Unmerged> {
+        Box::pin(without_fence(project.unmerged(workspace)))
     }
 
-    fn unmerged<'a>(&'a self, _: &'a Project, workspace: &'a Workspace) -> Later<'a, Unmerged> {
-        Box::pin(async move {
-            let folder = &workspace.folder;
-            let new = format!("{}..HEAD", workspace.start);
-            let commits = git(folder, &["rev-list", "--count", &new]).await?;
-            let files = git(folder, &["status", "--porcelain"]).await?;
-            Ok(Unmerged {
-                commits: commits.parse().unwrap_or(0),
-                files: u32::try_from(files.lines().count()).unwrap_or(u32::MAX),
-            })
-        })
-    }
-
-    fn commit<'a>(
+    fn begin_work<'a>(
         &'a self,
-        _: &'a Project,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        after_setup: bool,
+    ) -> Later<'a, ()> {
+        Box::pin(without_fence(project.begin_work(workspace, after_setup)))
+    }
+
+    fn end_work<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, bool> {
+        Box::pin(without_fence(project.end_work(workspace)))
+    }
+
+    fn left_out<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        commit: &'a str,
+    ) -> Later<'a, Vec<PathBuf>> {
+        Box::pin(without_fence(project.left_out(workspace, commit)))
+    }
+
+    fn commit_run<'a>(
+        &'a self,
+        project: &'a Project,
         workspace: &'a Workspace,
         message: &'a str,
     ) -> Later<'a, Option<String>> {
-        Box::pin(async move {
-            let folder = &workspace.folder;
-            // A daemon that was killed can leave the lock of Git behind.
-            let lock = git(folder, &["rev-parse", "--git-path", "index.lock"]).await?;
-            let _ = std::fs::remove_file(folder.join(lock));
-            git(folder, &["add", "--all"]).await?;
-            let same = output(folder, &["diff", "--cached", "--quiet"]).await?;
-            if same.status.success() {
-                return Ok(None);
-            }
-            let commit = [
-                "-c",
-                "core.hooksPath=/dev/null",
-                "commit",
-                "--quiet",
-                "-m",
-                message,
-            ];
-            git(folder, &commit).await?;
-            git(folder, &["rev-parse", "HEAD"]).await.map(Some)
-        })
+        Box::pin(without_fence(project.commit_run(workspace, message)))
     }
 
-    fn remove<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, ()> {
-        Box::pin(async move {
-            // It may be half made, so every step may find nothing to do.
-            let folder = text(&workspace.folder);
-            let remove = ["worktree", "remove", "--force", "--force", folder];
-            output(&project.folder, &remove).await?;
-            if workspace.folder.exists() {
-                std::fs::remove_dir_all(&workspace.folder)?;
-            }
-            output(&project.folder, &["worktree", "prune"]).await?;
-            let branch = ["branch", "--delete", "--force", &workspace.branch];
-            output(&project.folder, &branch).await?;
-            Ok(())
-        })
-    }
-
-    fn forget<'a>(&'a self, _: &'a Project, workspace: &'a Workspace) -> Later<'a, ()> {
-        Box::pin(async move {
-            if workspace.folder.exists() {
-                std::fs::remove_dir_all(&workspace.folder)?;
-            }
-            Ok(())
-        })
-    }
-
-    fn run<'a>(&'a self, fence: &'a Fence, command: &'a str) -> Later<'a, Outcome> {
+    fn run<'a>(
+        &'a self,
+        fence: &'a Fence,
+        command: &'a str,
+        stop: Option<oneshot::Receiver<()>>,
+    ) -> Later<'a, Outcome> {
         Box::pin(async move {
             let mut shell = tokio::process::Command::new("/bin/sh");
             shell
@@ -315,14 +221,30 @@ impl Workspaces for PlainWorkspaces {
                 .current_dir(&fence.workspace)
                 .env("TMPDIR", &fence.temp)
                 .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
                 .kill_on_drop(true);
-            let Ok(output) = tokio::time::timeout(fence.longest, shell.output()).await else {
+            let child = shell.spawn()?;
+            let group = child.id().map(|pid| Pid::from_raw(pid.cast_signed()));
+            let output = child.wait_with_output();
+            let mut output = std::pin::pin!(output);
+            let now = tokio::select! {
+                done = &mut output => Some(done?),
+                () = tokio::time::sleep(fence.longest) => None,
+                () = stop_when_asked(stop) => None,
+            };
+            if let Some(group) = group {
+                let _ = killpg(group, Signal::SIGKILL);
+            }
+            let Some(output_now) = now else {
+                let _ = output.await;
                 return Ok(Outcome {
                     ended: Ended::TooLate,
                     output: String::new(),
                 });
             };
-            let output = output?;
+            let output = output_now;
             let ended = if output.status.success() {
                 Ended::Well
             } else {

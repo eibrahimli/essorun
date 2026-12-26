@@ -69,6 +69,23 @@ impl Daemon {
 
     /// Goes on with what the last daemon could not finish.
     pub async fn resume(&self, recovery: Recovery) {
+        for id in recovery.reopen_work {
+            let find = id.clone();
+            let details = self
+                .hub
+                .database
+                .read(move |store| store.details(&find))
+                .await;
+            if let Ok(Some(details)) = details {
+                let opens = session::reopen_paused_work(&self.hub, &details);
+                if essorun_workspace::with_temp(self.hub.folders.temp(&id), opens)
+                    .await
+                    .is_err()
+                {
+                    log::session(&id, "the work of the paused run could not be reopened");
+                }
+            }
+        }
         for id in recovery.resume {
             let _ = self.session(&id).send(Command::Go).await;
         }
@@ -280,10 +297,11 @@ impl Daemon {
             return other(reason);
         }
         let hidden = [self.hub.folders.private()];
-        let opened =
-            self.hub
-                .workspaces
-                .open(&settings.folder, settings.main_branch.as_deref(), &hidden);
+        let opened = essorun_workspace::Project::open(
+            &settings.folder,
+            settings.main_branch.as_deref(),
+            &hidden,
+        );
         match opened.await {
             Ok(project) => {
                 settings.folder = project.folder;

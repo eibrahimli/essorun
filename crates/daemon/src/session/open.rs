@@ -105,7 +105,12 @@ fn with_start_times(numbers: &[i32]) -> Vec<Program> {
 
 /// Starts the agent and opens the conversation, or continues it. The errors are
 /// texts for the user. When this is dropped, the agent is killed.
-pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
+pub async fn agent(
+    hub: Arc<Hub>,
+    details: Details,
+    reopens_work: bool,
+    git: super::prepare::Git,
+) -> Result<Live, String> {
     let info = &details.info;
     let text = |error: Error| error.to_string();
     let kind = AgentKind::from_id(&info.agent).ok_or("Essorun does not know this agent")?;
@@ -113,11 +118,23 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
     let command = hub.agent_for_session(kind).await?;
     let project = open_project(&hub, &info.project, Needs::Nothing).await;
     let project = project.map_err(|error| error.to_string())?;
+    if reopens_work {
+        let workspace = super::prepare::workspace_of(&details);
+        let (hub, id, project) = (hub.clone(), info.id.clone(), project.clone());
+        let begins = essorun_workspace::spawn(async move {
+            let _until_it_is_done = git.lock_owned().await;
+            let begin = hub.workspaces.begin_work(&project, &workspace, false);
+            hub.watched(&id, begin).await
+        });
+        begins
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+    }
     let start = details.start_commit.as_deref().unwrap_or_default();
     // From the commit and not from the workspace, which an agent can change.
-    let rules = hub
-        .workspaces
-        .read(&project, start, kind.rules_file())
+    let rules = project
+        .read(start, kind.rules_file())
         .await
         .map_err(|error| error.to_string())?;
     let temp = hub.folders.temp(&info.id);
@@ -232,7 +249,7 @@ pub async fn open_project(hub: &Hub, name: &str, needs: Needs) -> Result<Project
     let settings = settings.ok_or_else(|| other(&"Essorun does not know it any more"))?;
     let hidden = [hub.folders.private()];
     let main_branch = settings.main_branch.as_deref();
-    let open = |main_branch| hub.workspaces.open(&settings.folder, main_branch, &hidden);
+    let open = |main_branch| Project::open(&settings.folder, main_branch, &hidden);
     let mut opened = open(main_branch).await;
     if needs == Needs::Nothing && matches!(opened, Err(essorun_workspace::Error::NoBranch(_))) {
         opened = open(None).await;

@@ -3,7 +3,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 
-use essorun_core::api::{Problem, Reply, RunState, SessionState};
+use essorun_core::api::{Problem, Reply, Request, RunState, SessionState};
 use serde_json::json;
 
 use crate::{
@@ -219,10 +219,16 @@ fn a_pending_talk_after_a_failed_commit_stays_private_during_retry() {
     let mut jobs = Jobs::new(Some(check), json!({}));
     let mut job = pull_request("write new x\nsay I made the requested change");
     job.check = true;
-    jobs.git(&["config", "commit.gpgSign", "true"]);
-    jobs.git(&["config", "gpg.program", "/bin/false"]);
+    job.message.push_str("\nwait 300");
     jobs.add(&job);
     let session = jobs.run_now(&job);
+    let working = jobs.wait_for(&job, RunState::Working);
+    let branch = working.branch.as_deref().unwrap();
+    let lock = jobs
+        .machine
+        .project()
+        .join(format!(".git/refs/heads/{branch}.lock"));
+    std::fs::write(&lock, "").unwrap();
     let failed = jobs.wait_for(&job, RunState::Failed);
     assert!(failed.commit.is_none());
 
@@ -235,7 +241,7 @@ fn a_pending_talk_after_a_failed_commit_stays_private_during_retry() {
 
     let workspace = jobs.machine.info(&session).workspace;
     std::fs::write(workspace.join("retry-needed"), "").unwrap();
-    jobs.git(&["config", "commit.gpgSign", "false"]);
+    std::fs::remove_file(lock).unwrap();
     jobs.machine.settings["agent_problem"] = json!(null);
     // A check repair can finish quietly. Keep the text of the user's talk.
     jobs.machine
@@ -529,7 +535,61 @@ fn what_the_check_leaves_behind_is_not_the_work_of_the_agent() {
     jobs.add(&job);
     jobs.set_clock(15);
     let run = jobs.wait_for(&job, RunState::NothingChanged);
+    let workspace = jobs.machine.info(run.session.as_ref().unwrap()).workspace;
+    assert!(!workspace.join("report").exists());
     assert_eq!((run.commit, jobs.pushed().len()), (None, 0));
+}
+
+#[test]
+fn setup_output_alone_makes_no_pull_request() {
+    let jobs = Jobs::new(None, json!({}));
+    let mut project = jobs.machine.project_settings();
+    project.setup = Some("echo x > setup-report.txt".into());
+    assert_eq!(jobs.machine.ask(Request::AddProject(project)), Reply::Done);
+    let job = pull_request("say there is nothing to do");
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    let run = jobs.wait_for(&job, RunState::NothingChanged);
+    assert_eq!(run.commit, None);
+    assert!(jobs.pushed().is_empty());
+    assert!(jobs.read("pulls.log").is_empty());
+    let workspace = jobs.machine.info(&session).workspace;
+    assert!(workspace.join("setup-report.txt").exists());
+    jobs.machine.wait_for_word(&session, "setup-report.txt");
+}
+
+#[test]
+fn check_output_is_left_out_of_the_pushed_commit() {
+    let jobs = Jobs::new(
+        Some("echo x > check-report.txt; test -e good.txt && echo checked > good.txt"),
+        json!({}),
+    );
+    let mut job = pull_request("write good.txt agent\nsay I fixed it");
+    job.check = true;
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    let run = jobs.wait_for(&job, RunState::Finished);
+    assert_eq!(run.pull_request.as_deref(), Some(PULL));
+    let remote = jobs.machine.home().join("remote.git");
+    let commit = run.commit.as_deref().unwrap();
+    assert_eq!(
+        git(
+            &remote,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", commit]
+        ),
+        "good.txt"
+    );
+    assert_eq!(
+        git(&remote, &["show", &format!("{commit}:good.txt")]),
+        "agent"
+    );
+    let refs = git(&remote, &["for-each-ref", "--format=%(refname)"]);
+    let branch = run.branch.as_deref().unwrap();
+    assert_eq!(refs, format!("refs/heads/{branch}\nrefs/heads/main"));
+    let workspace = jobs.machine.info(&session).workspace;
+    assert!(workspace.join("check-report.txt").exists());
+    jobs.machine.wait_for_word(&session, "check-report.txt");
+    assert!(!jobs.read("pull-text").contains("check-report.txt"));
 }
 
 /// The same project with a job of the same name is on two machines. Both start at

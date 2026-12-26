@@ -592,7 +592,10 @@ fn an_agent_that_works_too_long_is_stopped_and_its_work_is_kept() {
 /// A message is only a talk. "Continue" lets the run go on.
 #[test]
 fn an_interrupted_run_goes_on_only_after_continue() {
-    let jobs = Jobs::new(Some("sleep 0.3; test -e checked"), json!({}));
+    let jobs = Jobs::new(
+        Some("echo check > check-report.txt; test -e checked || sleep 2; test -e checked"),
+        json!({}),
+    );
     let mut job = job("write new x\nwait 60000");
     job.check = true;
     jobs.add(&job);
@@ -615,6 +618,10 @@ fn an_interrupted_run_goes_on_only_after_continue() {
     jobs.wait_for(&job, RunState::Checking);
     let busy = jobs.machine.try_to_say(&session, "say no");
     assert_eq!(busy, Reply::Problem(Problem::Busy));
+    let folder = jobs.machine.info(&session).workspace;
+    eventually("the check wrote its report", || {
+        folder.join("check-report.txt").exists().then_some(())
+    });
     jobs.cancel(&session);
     jobs.wait_for(&job, RunState::Interrupted);
     // Only the check runs again, and the agent is not asked.

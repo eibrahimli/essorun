@@ -202,6 +202,60 @@ fn killed_while_it_is_checked_or_committed() {
 }
 
 #[test]
+fn killed_between_work_pictures_and_saved_check_steps() {
+    let check = "echo check > new; echo check > check-report; test -e repaired || { echo 'write repaired yes'; exit 1; }";
+    let mut jobs = Jobs::new(Some(check), json!({}));
+    for (day, point) in ["work-closed", "check-ended", "check-work-opened"]
+        .into_iter()
+        .enumerate()
+    {
+        let job = one_run(day, WITH_CHECK);
+        jobs.add(&job);
+        jobs.machine.stop();
+        jobs.set_clock(i64::try_from(day).unwrap() * DAY + 15);
+        jobs.machine.start_and_die_at(point);
+        jobs.machine.wait_until_dead();
+        jobs.git(&["gc", "--prune=now"]);
+        jobs.machine.start();
+        let run = jobs.wait_for(&job, RunState::Finished);
+        let branch = run.branch.as_deref().unwrap();
+        assert_eq!(
+            jobs.git(&["show", &format!("{branch}:new")]),
+            "x",
+            "{point}"
+        );
+        assert_eq!(jobs.files(&run), ["new", "repaired"], "{point}");
+        assert_eq!(
+            jobs.git(&["rev-list", "--count", &format!("main..{branch}")]),
+            "1"
+        );
+        jobs.pause(&job, true);
+    }
+}
+
+#[test]
+fn a_check_that_keeps_dying_reopens_work_when_the_run_waits() {
+    let check = "echo check > check-report; test -e new";
+    let mut jobs = Jobs::new(Some(check), json!({}));
+    let job = one_run(0, WITH_CHECK);
+    jobs.add(&job);
+    jobs.machine.stop();
+    jobs.set_clock(15);
+    for _ in 0..4 {
+        jobs.machine.start_and_die_at("check-ended");
+        jobs.machine.wait_until_dead();
+    }
+    jobs.machine.start();
+    let run = jobs.wait_for(&job, RunState::Interrupted);
+    let session = run.session.unwrap();
+    let folder = jobs.machine.info(&session).workspace;
+    std::fs::write(folder.join("by-hand"), "user\n").unwrap();
+    jobs.go_on(&session);
+    let run = jobs.wait_for(&job, RunState::Finished);
+    assert_eq!(jobs.files(&run), ["by-hand", "new"]);
+}
+
+#[test]
 fn killed_while_the_pull_request_is_made() {
     killed_at(
         WITH_PULL_REQUEST,

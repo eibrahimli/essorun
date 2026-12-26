@@ -39,6 +39,13 @@ pub fn spawn<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
     let temp = TEMP.try_with(Clone::clone).unwrap_or_default();
+    #[cfg(debug_assertions)]
+    let work = crate::testing::PLAIN_GIT.scope(
+        crate::testing::PLAIN_GIT
+            .try_with(|plain| *plain)
+            .unwrap_or(false),
+        work,
+    );
     tokio::spawn(TEMP.scope(temp, work))
 }
 
@@ -135,13 +142,24 @@ pub struct Answer {
 #[derive(Debug, Clone)]
 pub struct Git {
     folder: PathBuf,
+    objects: PathBuf,
 }
 
 impl Git {
     pub fn new(git_folder: &Path) -> Self {
         Self {
             folder: git_folder.to_owned(),
+            objects: git_folder.join("objects"),
         }
+    }
+
+    pub fn with_objects(mut self, objects: PathBuf) -> Self {
+        self.objects = objects;
+        self
+    }
+
+    pub fn objects(&self) -> &Path {
+        &self.objects
     }
 
     /// The Git folder is named, and there is no work tree. So the current folder
@@ -157,6 +175,9 @@ impl Git {
     ) -> Result<Command> {
         let mut command = clean_command("/bin/sh".as_ref());
         command.envs(environment(&self.folder, settings));
+        if self.objects != self.folder.join("objects") {
+            command.env("GIT_OBJECT_DIRECTORY", &self.objects);
+        }
         // The daemon closes everything that it makes to other users. In the
         // folder of the user, Git has to do what it does for the user.
         command.args(["-c", r#"umask "$0" && exec "$@""#, &self.umask()]);

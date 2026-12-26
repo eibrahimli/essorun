@@ -12,7 +12,7 @@
 //! Every step is saved before it starts, together with the end of the step
 //! before it. When the daemon dies, the next one does the last saved step again:
 //!
-//! - **checking**: the check only reads and tests, so it can simply run again.
+//! - **checking**: the check runs again with the same saved work.
 //! - **committing**: first look whether the branch already has a commit with the
 //!   line `Essorun-Run: <id>`. Commit only when it is not there.
 //! - **pushing**: Git never sends the same commit twice. Then look whether there
@@ -34,22 +34,27 @@
 //! Its session becomes a normal one. The user can write to it, but nothing is
 //! checked, committed or pushed by itself any more.
 
-use std::time::Duration;
+use std::{path::PathBuf, pin::pin, time::Duration};
 
 use essorun_core::api::{JobResult, RunState, SessionState};
 use essorun_store::daemon::{Change, Details, Outcome, Run, RunChange, Target};
 use essorun_workspace::{
-    Error, PullRequest, Remote, Workspace,
+    Error, Project, PullRequest, Remote, Workspace,
     fence::{Cache, Ended, Fence},
 };
+use tokio::sync::oneshot;
 
 use super::{
     Break, Session, broken,
     open::{Needs, open_project},
     owed::Owed,
-    prepare::workspace_of,
+    prepare::{named_paths, workspace_of},
 };
-use crate::{folders, hub::notice, log, point, words};
+use crate::{
+    folders,
+    hub::{Hub, notice},
+    log, point, words,
+};
 
 /// After so many failed checks the run is over.
 const MOST_CHECKS: u32 = 3;
@@ -68,7 +73,7 @@ enum Committed {
 
 /// What the agent has left behind, before a check runs.
 enum Work {
-    Nothing,
+    Nothing(Vec<PathBuf>),
     Something,
     /// The run has its commit already. So its work was checked before.
     Committed,
@@ -83,6 +88,23 @@ fn saved_remote(target: Target) -> Remote {
 }
 
 impl Session {
+    pub(super) fn open_work(
+        &self,
+        details: &Details,
+    ) -> impl Future<Output = Result<(), String>> + use<> {
+        let (hub, git, id) = (self.hub.clone(), self.git.clone(), self.id.clone());
+        let details = details.clone();
+        let opens = essorun_workspace::spawn(async move {
+            let _until_it_is_done = git.lock_owned().await;
+            hub.watched(&id, reopen_paused_work(&hub, &details)).await
+        });
+        async move {
+            opens
+                .await
+                .map_err(|_| "the work could not be reopened".to_owned())?
+        }
+    }
+
     /// Sends what waits, and then takes all steps of the run, if this session
     /// belongs to one that is not over.
     pub(super) async fn carry_out(&mut self) -> Result<(), Break> {
@@ -95,19 +117,23 @@ impl Session {
             let run = self.look_up(|store, id| store.run(id)).await?;
             let waits = |run: &Run| run.info.state == RunState::Interrupted;
             self.run_waits = run.as_ref().is_some_and(waits);
+            let reopens = run.as_ref().is_some_and(|run| {
+                self.run_waits
+                    || matches!(run.again, Some(RunState::Checking | RunState::Committing))
+            });
             self.run = run.filter(|run| !run.info.state.is_over());
             let Some(run) = self.run.clone() else {
                 if is_run {
                     return Ok(());
                 }
-                return self.send_waiting().await;
+                return self.send_waiting(reopens).await;
             };
             is_run = true;
             match run.info.state {
                 RunState::Checking => self.check(&run).await?,
                 RunState::Committing => self.commit(&run).await?,
                 RunState::Pushing => self.publish(&run).await?,
-                _ => self.send_waiting().await?,
+                _ => self.send_waiting(true).await?,
             }
         }
     }
@@ -238,14 +264,12 @@ impl Session {
     /// not the work of the agent, so this comes first. The inner error is for the
     /// user.
     async fn look_at_work(&mut self, details: &Details) -> Result<Result<Work, String>, Break> {
-        // The user may have stopped the run in the middle of its commit, and Git goes
-        // on then.
-        let git_is_done = self.git.clone().lock_owned();
-        drop(self.patiently(git_is_done).await?);
         let (hub, id) = (self.hub.clone(), self.id.clone());
+        let git = self.git.clone();
         let (name, workspace) = (details.info.project.clone(), workspace_of(details));
         let text = |error: Error| error.to_string();
-        self.patiently(async move {
+        let closes = essorun_workspace::spawn(async move {
+            let _until_it_is_done = git.lock_owned().await;
             let look = async {
                 let project = open_project(&hub, &name, Needs::Nothing).await;
                 let project = project.map_err(|error| error.to_string())?;
@@ -256,29 +280,38 @@ impl Session {
                 }
                 // Perhaps the user committed it by hand.
                 let by_hand = project.new_commit(&workspace).await.map_err(text)?;
-                let unmerged = hub.workspaces.unmerged(&project, &workspace).await;
-                let files = unmerged.map_err(text)?.files;
-                Ok(match by_hand.is_some() || files > 0 {
-                    true => Work::Something,
-                    false => Work::Nothing,
-                })
+                let changed = hub
+                    .workspaces
+                    .end_work(&project, &workspace)
+                    .await
+                    .map_err(text)?;
+                if by_hand.is_some() || changed {
+                    return Ok(Work::Something);
+                }
+                let paths = command_files(&hub, &project, &workspace, &workspace.start).await;
+                Ok(Work::Nothing(paths))
             };
             hub.watched(&id, look).await
-        })
-        .await
+        });
+        Ok(self
+            .patiently(closes)
+            .await?
+            .unwrap_or_else(|_| Err("it was not carried out".into())))
     }
 
     /// Runs the check command of the project in the fence.
     async fn check(&mut self, run: &Run) -> Result<(), Break> {
         point("checking");
-        // Everything that the agent started ends here. So what is checked is
-        // also what is committed.
+        // Everything that the agent started ends before we take the picture.
         self.close_agent().await;
         self.wait_for_place().await?;
         let details = self.details().await?;
         match self.look_at_work(&details).await? {
             Ok(Work::Something) => {}
-            Ok(Work::Nothing) => return self.step(Self::nothing_changed()).await,
+            Ok(Work::Nothing(paths)) => {
+                self.note_command_files(&paths);
+                return self.step(Self::nothing_changed()).await;
+            }
             Ok(Work::Committed) => {
                 let text = "The work is committed already.";
                 let end = run.outcome.clone().unwrap_or(NOT_CHECKED);
@@ -289,9 +322,11 @@ impl Session {
                 log::session(&self.id, "nobody could see what the agent changed");
                 let reason = words::sentence(&reason);
                 let reason = format!("Essorun could not see what the agent changed. {reason}");
+                self.reopen_after_failure(&details).await;
                 return self.step(self.failed_at(RunState::Checking, reason)).await;
             }
         }
+        point("work-closed");
         let project = self.hub.project(&details.info.project).await;
         let project = project.map_err(|error| broken(&error))?;
         let Some(command) = project.and_then(|project| project.check) else {
@@ -303,8 +338,9 @@ impl Session {
             return self.step(next).await;
         };
         let (hub, longest) = (self.hub.clone(), self.hub.limits.check);
-        let (check, info) = (command.clone(), details.info);
-        let outcome = self.patiently(async move {
+        let (check, info) = (command.clone(), details.info.clone());
+        let (stop, stopped) = oneshot::channel();
+        let outcome = async move {
             let (temp, cache) = (hub.folders.temp(&info.id), hub.folders.cache(&info.project));
             for folder in [&temp, &cache] {
                 folders::make(folder).map_err(|error| error.to_string())?;
@@ -318,11 +354,19 @@ impl Session {
                 own_sockets: false,
                 longest,
             };
-            let run = hub.workspaces.run(&fence, &check);
+            let run = hub.workspaces.run(&fence, &check, Some(stopped));
             let outcome = hub.watched(&info.id, run).await;
             outcome.map_err(|error| error.to_string())
-        });
-        let outcome = outcome.await?;
+        };
+        let mut outcome = pin!(outcome);
+        let outcome = match self.patiently(&mut outcome).await {
+            Ok(outcome) => outcome,
+            Err(end) => {
+                let _ = stop.send(());
+                let _ = outcome.await;
+                return Err(end);
+            }
+        };
         self.seat = None;
         point("check-ended");
         let (how, output) = match outcome {
@@ -359,6 +403,15 @@ impl Session {
             let text = format!("{reason} The work is committed now.");
             Self::commit_and_end(RunState::Failed, Some(reason), text)
         } else {
+            let opens = self.open_work(&details);
+            if let Err(reason) = self.patiently(opens).await? {
+                let reason = format!(
+                    "Essorun could not reopen the work. {}",
+                    words::sentence(&reason)
+                );
+                return self.step(self.failed_at(RunState::Checking, reason)).await;
+            }
+            point("check-work-opened");
             let mut step = RunChange::to(RunState::Working);
             step.message = Some(words::check_failed(&command, &how, &output));
             let text = "The check failed, so the agent gets its output and works on.";
@@ -372,7 +425,7 @@ impl Session {
         Ok(())
     }
 
-    /// Commits everything on the branch of the run, unless that was done before.
+    /// Commits the work of the run, unless that was done before.
     async fn commit(&mut self, run: &Run) -> Result<(), Break> {
         point("committing");
         self.close_agent().await;
@@ -388,9 +441,14 @@ impl Session {
         let made = made.await?;
         point("committed");
         let is_good = outcome.state != RunState::Failed;
+        let made = made.map(|(committed, paths)| {
+            self.note_command_files(&paths);
+            committed
+        });
         let next = match made {
             Err(reason) => {
                 log::session(&self.id, "the work could not be committed");
+                self.reopen_after_failure(&details).await;
                 let reason = format!("The work could not be committed. {reason}");
                 let all = outcome.reason.iter().cloned().chain([reason]);
                 self.failed_at(RunState::Committing, all.collect::<Vec<_>>().join(" "))
@@ -417,6 +475,24 @@ impl Session {
         Ok(())
     }
 
+    pub(super) async fn reopen_after_failure(&mut self, details: &Details) {
+        if let Err(reason) = self.open_work(details).await {
+            self.collector.push(notice(format!(
+                "Essorun could not reopen the work. {}",
+                words::sentence(&reason)
+            )));
+        }
+    }
+
+    fn note_command_files(&mut self, paths: &[PathBuf]) {
+        if !paths.is_empty() {
+            let list = named_paths(paths);
+            self.collector.push(notice(format!(
+                "Changes from setup or checks stayed in the workspace ({list})."
+            )));
+        }
+    }
+
     /// Git is never stopped in the middle, so this goes on when the user stops
     /// the run. The inner error is for the user.
     async fn commit_once(
@@ -425,7 +501,7 @@ impl Session {
         workspace: Workspace,
         line: String,
         message: String,
-    ) -> Result<Result<Committed, String>, Break> {
+    ) -> Result<Result<(Committed, Vec<PathBuf>), String>, Break> {
         let (hub, git) = (self.hub.clone(), self.git.clone());
         let (id, project) = (self.id.clone(), project.to_owned());
         let made = essorun_workspace::spawn(async move {
@@ -434,16 +510,23 @@ impl Session {
                 let project = open_project(&hub, &project, Needs::Nothing).await;
                 let project = project.map_err(|error| error.to_string())?;
                 let text = |error: Error| error.to_string();
-                if let Some(known) = project.find_commit(&workspace, &line).await.map_err(text)? {
-                    return Ok(Committed::New(known));
-                }
-                let made = hub.workspaces.commit(&project, &workspace, &message);
-                if let Some(new) = made.await.map_err(text)? {
-                    return Ok(Committed::New(new));
-                }
-                // Perhaps the user committed it by hand.
-                let by_hand = project.new_commit(&workspace).await.map_err(text)?;
-                Ok(by_hand.map_or(Committed::NothingChanged, Committed::New))
+                let commit = match project.find_commit(&workspace, &line).await.map_err(text)? {
+                    Some(known) => Some(known),
+                    None => {
+                        let made = hub.workspaces.commit_run(&project, &workspace, &message);
+                        match made.await.map_err(text)? {
+                            Some(new) => Some(new),
+                            // Perhaps the user committed it by hand.
+                            None => project.new_commit(&workspace).await.map_err(text)?,
+                        }
+                    }
+                };
+                let result = commit.as_deref().unwrap_or(&workspace.start);
+                let paths = command_files(&hub, &project, &workspace, result).await;
+                Ok((
+                    commit.map_or(Committed::NothingChanged, Committed::New),
+                    paths,
+                ))
             };
             hub.watched(&id, commit).await
         });
@@ -600,6 +683,30 @@ impl Session {
             .change(move |store| store.set_worked(&id, worked));
         if let Err(error) = saved.await {
             log::store("the time of a run could not be saved", &error);
+        }
+    }
+}
+
+pub async fn reopen_paused_work(hub: &Hub, details: &Details) -> Result<(), String> {
+    let project = open_project(hub, &details.info.project, Needs::Nothing).await;
+    let project = project.map_err(|error| error.to_string())?;
+    hub.workspaces
+        .begin_work(&project, &workspace_of(details), false)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn command_files(
+    hub: &Hub,
+    project: &Project,
+    workspace: &Workspace,
+    commit: &str,
+) -> Vec<PathBuf> {
+    match hub.workspaces.left_out(project, workspace, commit).await {
+        Ok(paths) => paths,
+        Err(_) => {
+            log::line("the files left out of the run could not be listed");
+            Vec::new()
         }
     }
 }

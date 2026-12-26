@@ -43,6 +43,8 @@ use crate::Result;
 pub struct Recovery {
     /// These have a message that never reached the agent, or a run that goes on.
     pub resume: Vec<Id>,
+    /// Runs that wait for a retry of the check or commit.
+    pub reopen_work: Vec<Id>,
     /// These were being deleted, or belong to a run that is skipped now.
     pub delete: Vec<Id>,
 }
@@ -158,6 +160,14 @@ impl DaemonStore {
                     append(db, key, &[Item::Notice { text }], at)?;
                     recovery.resume.push(id);
                 }
+            }
+            let sql = "SELECT sessions.id FROM runs JOIN sessions ON sessions.key = runs.session
+                WHERE runs.ended IS NOT NULL AND runs.again IN ('checking', 'committing')
+                AND sessions.deleting = 0";
+            let mut paused = db.prepare(sql)?;
+            let mut paused = paused.query([])?;
+            while let Some(row) = paused.next()? {
+                recovery.reopen_work.push(to_id(row.get(0)?)?);
             }
             Ok(recovery)
         })

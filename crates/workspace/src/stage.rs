@@ -50,12 +50,12 @@ const ALSO_LEFT_BEHIND: &str = ".claude/.cc-writes";
 const LARGE: &str = "large";
 
 /// A folder for one piece of work. It is removed at the end.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub PathBuf);
 
 impl Scratch {
     const NAME: &str = "essorun-work-";
 
-    fn new(own: &Path) -> Result<Self> {
+    pub(crate) fn new(own: &Path) -> Result<Self> {
         static NUMBER: AtomicU32 = AtomicU32::new(0);
         let ours = format!("{}{}-", Self::NAME, std::process::id());
         // Left from a daemon that was killed.
@@ -100,7 +100,7 @@ struct Fenced<'a> {
 }
 
 impl<'a> Fenced<'a> {
-    fn new(project: &Project, folder: &Path, own: &'a Path) -> Result<Self> {
+    fn new(project: &Project, folder: &Path, own: &'a Path, from: &Path) -> Result<Self> {
         let scratch = Scratch::new(own)?;
         let fence = Fence {
             workspace: folder.to_owned(),
@@ -111,23 +111,10 @@ impl<'a> Fenced<'a> {
             own_sockets: false,
             longest: git::LONGEST,
         };
-        // Objects that the project has are found here. A path in quotes may
-        // hold any sign.
-        let mut store = b"\"".to_vec();
-        for byte in project
-            .git_folder
-            .join("objects")
-            .as_os_str()
-            .as_encoded_bytes()
-        {
-            match byte {
-                b'"' | b'\\' => store.extend([b'\\', *byte]),
-                b'\n' => store.extend(b"\\n"),
-                _ => store.push(*byte),
-            }
-        }
-        store.extend(b"\"\n");
-        fs::write(scratch.inside().join("objects/info/alternates"), store)?;
+        fs::write(
+            scratch.inside().join("objects/info/alternates"),
+            alternate(from),
+        )?;
         Ok(Self {
             fence,
             own,
@@ -179,7 +166,7 @@ impl<'a> Fenced<'a> {
             may_write,
             output: Some(path),
         };
-        let outcome = self.fence.run_inside(&inside).await?;
+        let outcome = self.run_inside(&inside, &output).await?;
         match outcome.ended {
             Ended::Well => {
                 let mut output = output;
@@ -192,6 +179,34 @@ impl<'a> Fenced<'a> {
             }),
             Ended::TooLate => Err(problem(what, b"it took too long")),
         }
+    }
+
+    async fn run_inside(&self, inside: &Inside, _output: &File) -> Result<crate::fence::Outcome> {
+        #[cfg(debug_assertions)]
+        if crate::testing::PLAIN_GIT
+            .try_with(|plain| *plain)
+            .unwrap_or(false)
+        {
+            use std::io::Write;
+            let mut command = git::clean_command(&inside.program);
+            command
+                .args(&inside.args)
+                .envs(inside.env.iter().cloned())
+                .current_dir(&self.fence.workspace);
+            let result = git::run(command, Input::Nothing).await?;
+            _output.try_clone()?.write_all(&result.output)?;
+            return Ok(crate::fence::Outcome {
+                ended: if result.status.success() {
+                    Ended::Well
+                } else {
+                    Ended::Badly {
+                        code: result.status.code(),
+                    }
+                },
+                output: String::from_utf8_lossy(&result.errors).into_owned(),
+            });
+        }
+        self.fence.run_inside(inside).await
     }
 
     /// Keeps the index of the fence for this workspace. It saves Git from reading
@@ -220,6 +235,19 @@ impl<'a> Fenced<'a> {
     }
 }
 
+fn alternate(from: &Path) -> Vec<u8> {
+    let mut store = b"\"".to_vec();
+    for byte in from.as_os_str().as_encoded_bytes() {
+        match byte {
+            b'"' | b'\\' => store.extend([b'\\', *byte]),
+            b'\n' => store.extend(b"\\n"),
+            _ => store.push(*byte),
+        }
+    }
+    store.extend(b"\"\n");
+    store
+}
+
 /// Filters are programs from the Git settings of the user. Their own words are
 /// often of no help, because they do not know about the fence.
 fn failed_filter(errors: &str) -> Option<String> {
@@ -246,7 +274,7 @@ fn failed_filter(errors: &str) -> Option<String> {
 
 /// Writes the files of a commit into a new workspace.
 pub async fn check_out(project: &Project, folder: &Path, own: &Path, commit: &str) -> Result<()> {
-    let git = Fenced::new(project, folder, own)?;
+    let git = Fenced::new(project, folder, own, &project.git_folder.join("objects"))?;
     let what = "write the files of the workspace";
     git.run(what, r#""$0" read-tree --reset -u "$1""#, &[commit], true)
         .await?;
@@ -260,6 +288,7 @@ const LARGEST: u64 = 100 * 1024 * 1024;
 /// content was read.
 pub struct Look<'a> {
     git: Fenced<'a>,
+    store: Git,
     parent: String,
     /// The lines of `git ls-tree` for the commit before, by path.
     before: HashMap<Vec<u8>, Vec<u8>>,
@@ -287,17 +316,18 @@ pub async fn look<'a>(
     own: &'a Path,
     parent: &str,
 ) -> Result<Look<'a>> {
-    let list = Git::new(&project.git_folder)
-        .run(READ, &["ls-tree", "-r", "-z", "--full-tree", parent])
-        .await?;
-    let before: HashMap<Vec<u8>, Vec<u8>> = parts(&list)
-        .filter_map(|line| {
-            let tab = line.iter().position(|byte| *byte == b'\t')?;
-            Some((line[tab + 1..].to_vec(), line.to_vec()))
-        })
-        .collect();
+    look_with(project, folder, own, parent, Git::new(&project.git_folder)).await
+}
 
-    let git = Fenced::new(project, folder, own)?;
+pub async fn look_with<'a>(
+    project: &Project,
+    folder: &Path,
+    own: &'a Path,
+    parent: &str,
+    store: Git,
+) -> Result<Look<'a>> {
+    let before = entries(&store, parent).await?;
+    let git = Fenced::new(project, folder, own, store.objects())?;
     match fs::copy(own.join("index"), git.file("index")) {
         Ok(_) => {
             // Git looks closer at files that are as new as the index.
@@ -319,11 +349,11 @@ pub async fn look<'a>(
     let copied = Copied::of(own, folder)?;
     let committed = load_large(own, parent);
     let (mut large, mut same) = (Large::new(), Vec::new());
-    let (mut replaced, mut touched) = (Vec::new(), Vec::new());
+    let (mut replaced, mut touched, mut without) = (Vec::new(), Vec::new(), Vec::new());
     while let Some(kind) = answer.next().filter(|kind| !kind.is_empty()) {
         let path = answer.next().unwrap_or_default().to_vec();
         match kind {
-            _ if copied.has(&path) => {}
+            _ if copied.has(&path) => without.push(path),
             b"M" => match stamp(folder, &path) {
                 Some(stamp) => {
                     let list = match committed.get(&path) == Some(&stamp) {
@@ -341,7 +371,7 @@ pub async fn look<'a>(
     let modules = before
         .iter()
         .filter(|(_, line)| line.starts_with(b"160000 "));
-    let mut without: Vec<Vec<u8>> = modules.map(|(path, _)| path.clone()).collect();
+    without.extend(modules.map(|(path, _)| path.clone()));
     without.extend(same);
     let (mut new, mut nested) = (Vec::new(), Vec::new());
     for path in answer.filter(|path| !path.is_empty()) {
@@ -358,6 +388,7 @@ pub async fn look<'a>(
     }
     Ok(Look {
         git,
+        store,
         parent: parent.to_owned(),
         before,
         new,
@@ -368,6 +399,18 @@ pub async fn look<'a>(
         copied,
         large,
     })
+}
+
+async fn entries(git: &Git, tree: &str) -> Result<HashMap<Vec<u8>, Vec<u8>>> {
+    let list = git
+        .run(READ, &["ls-tree", "-r", "-z", "--full-tree", tree])
+        .await?;
+    Ok(parts(&list)
+        .filter_map(|line| {
+            let tab = line.iter().position(|byte| *byte == b'\t')?;
+            Some((line[tab + 1..].to_vec(), line.to_vec()))
+        })
+        .collect())
 }
 
 impl<'a> Look<'a> {
@@ -401,42 +444,115 @@ impl<'a> Look<'a> {
         self.git.read(READ, script, &[&self.parent]).await
     }
 
-    /// Refuses files that are too large for Git, before anything reads them.
-    async fn refuse_large(&self, project: &Project) -> Result<()> {
-        let changed = self.new.iter().chain(&self.touched);
-        for path in changed.filter(|path| self.large.contains_key(*path)) {
-            // A filter such as the one of Git LFS keeps the content out of Git.
-            self.git.scratch.ask("large", [&path[..], b"\0"].concat())?;
-            let script = r#""$0" check-attr -z --stdin filter < "$ASKED/large""#;
-            let answer = self.git.read(READ, script, &[]).await?;
-            let filter = parts(&answer).last();
-            if filter.is_some_and(|filter| !matches!(filter, b"unspecified" | b"unset" | b"set")) {
-                continue;
-            }
-            // The project has it already, so its Git host takes it.
-            if let Some(line) = self.before.get(path) {
-                let number = line.split(|byte| matches!(byte, b' ' | b'\t')).nth(2);
-                let number = String::from_utf8_lossy(number.unwrap_or_default());
-                let size = Git::new(&project.git_folder)
-                    .ask(&["cat-file", "-s", &number])
-                    .await?;
-                let size = size.and_then(|size| line_number(&size));
-                if size.is_some_and(|size| size > LARGEST) {
-                    continue;
-                }
-            }
-            return Err(Error::TooLarge(PathBuf::from(OsStr::from_bytes(path))));
-        }
-        Ok(())
+    async fn filtered(&self, path: &[u8]) -> Result<bool> {
+        self.git.scratch.ask("large", [path, b"\0"].concat())?;
+        let script = r#""$0" check-attr -z --stdin filter < "$ASKED/large""#;
+        let answer = self.git.read(READ, script, &[]).await?;
+        Ok(parts(&answer)
+            .last()
+            .is_some_and(|filter| !matches!(filter, b"unspecified" | b"unset" | b"set")))
     }
 
-    pub async fn stage(self, project: &Project) -> Result<Staged<'a>> {
-        self.refuse_large(project).await?;
+    async fn already_large(&self, path: &[u8]) -> Result<bool> {
+        let Some(entry) = self.before.get(path) else {
+            return Ok(false);
+        };
+        let number = entry.split(|byte| matches!(byte, b' ' | b'\t')).nth(2);
+        let number = String::from_utf8_lossy(number.unwrap_or_default());
+        let size = self.store.ask(&["cat-file", "-s", &number]).await?;
+        Ok(size
+            .and_then(|size| line_number(&size))
+            .is_some_and(|size| size > LARGEST))
+    }
+
+    pub async fn stage(self) -> Result<Staged<'a>> {
+        self.stage_with(None, false).await
+    }
+
+    pub async fn picture(
+        self,
+        project: &Project,
+        previous: Option<&Picture>,
+        from_command: bool,
+    ) -> Result<Picture> {
+        let staged = self.stage_with(previous, from_command).await?;
+        staged.keep(project).await?;
+        Ok(Picture {
+            tree: staged.tree,
+            large: staged.large,
+        })
+    }
+
+    pub async fn left_out(
+        self,
+        previous: &Picture,
+        work: &str,
+        committed: &str,
+    ) -> Result<Vec<PathBuf>> {
+        let staged = self.stage_with(Some(previous), true).await?;
+        let script = r#"
+            diff() { "$0" diff-tree -r --no-commit-id --name-only --no-renames --ignore-submodules=all -z "$1" "$2"; }
+            diff "$1" "$2" && printf '\0' && diff "$1" "$3"
+        "#;
+        let names = staged
+            .git
+            .read(READ, script, &[&staged.tree, work, committed])
+            .await?;
+        let mut names = names.split(|byte| *byte == 0);
+        let work: HashSet<_> = names.by_ref().take_while(|path| !path.is_empty()).collect();
+        let opaque = staged
+            .large
+            .iter()
+            .filter(|(_, stamp)| stamp.starts_with('!'));
+        let mut names: Vec<_> = names
+            .filter(|path| work.contains(path))
+            .chain(opaque.map(|(path, _)| path.as_slice()))
+            .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        Ok(names)
+    }
+
+    async fn stage_with(
+        mut self,
+        previous: Option<&Picture>,
+        from_command: bool,
+    ) -> Result<Staged<'a>> {
+        let mut reset = Vec::new();
+        let mut cached = None;
+        for path in self.new.iter().chain(&self.touched) {
+            let Some(stamp) = self.large.get(path) else {
+                continue;
+            };
+            if let Some(previous) = previous
+                && let Some(old) = previous.large.get(path)
+                && old.strip_prefix('!').unwrap_or(old) == stamp
+            {
+                if cached.is_none() {
+                    cached = Some(entries(&self.store, &previous.tree).await?);
+                }
+                let entry = cached.as_ref().and_then(|files| files.get(path));
+                reset_entry(&mut reset, path, entry, self.parent.len());
+                self.without.push(path.clone());
+                self.large.insert(path.clone(), old.clone());
+            } else if self.filtered(path).await? {
+                // The filter keeps the content out of Git.
+            } else if from_command {
+                reset_entry(&mut reset, path, None, self.parent.len());
+                self.without.push(path.clone());
+                self.large.insert(path.clone(), format!("!{stamp}"));
+            } else if !self.already_large(path).await? {
+                return Err(Error::TooLarge(PathBuf::from(OsStr::from_bytes(path))));
+            }
+        }
+
         let mut paths = b".\0".to_vec();
         // Too many of them would make Git slow, so not all copied files are here.
         // The others are taken out again below.
-        let (copied, others): (Vec<_>, Vec<_>) =
-            self.without.iter().partition(|path| self.copied.has(path));
+        let (copied, others): (Vec<_>, Vec<_>) = self.without.iter().partition(|path| {
+            self.copied.has(path) && stamp(&self.git.fence.workspace, path).is_none()
+        });
         for path in others.into_iter().chain(copied.into_iter().take(500)) {
             paths.extend(b":(top,exclude,literal)");
             paths.extend(path);
@@ -446,16 +562,8 @@ impl<'a> Look<'a> {
 
         // Copied files are put back to what they were in the commit before, or
         // taken out again. The rules in `.gitignore` do not count here.
-        let mut reset = Vec::new();
         for path in parts(&added).filter(|path| self.copied.has(path)) {
-            match self.before.get(path) {
-                Some(line) => reset.extend_from_slice(line),
-                None => {
-                    reset.extend(format!("0 {}\t", "0".repeat(self.parent.len())).bytes());
-                    reset.extend_from_slice(path);
-                }
-            }
-            reset.push(0);
+            reset_entry(&mut reset, path, self.before.get(path), self.parent.len());
         }
         self.git.scratch.ask("reset", reset)?;
         let script = r#""$0" update-index --replace -z --index-info < "$ASKED/reset" &&
@@ -475,8 +583,20 @@ impl<'a> Look<'a> {
             changed: parts(changed).next().is_some(),
             large: self.large,
             git: self.git,
+            store: self.store,
         })
     }
+}
+
+fn reset_entry(reset: &mut Vec<u8>, path: &[u8], entry: Option<&Vec<u8>>, hash_len: usize) {
+    match entry {
+        Some(entry) => reset.extend_from_slice(entry),
+        None => {
+            reset.extend(format!("0 {}\t", "0".repeat(hash_len)).bytes());
+            reset.extend_from_slice(path);
+        }
+    }
+    reset.push(0);
 }
 
 /// A filter can be a script of the project, which an agent can change. It could
@@ -504,7 +624,13 @@ async fn only_known_filters(git: &Git) -> Result<bool> {
 /// Large files that are in the last commit, each with a stamp. Reading them only
 /// to see that nothing changed takes too long. The list is in the Git folder of
 /// the project, which agents cannot change.
-type Large = HashMap<Vec<u8>, String>;
+pub type Large = HashMap<Vec<u8>, String>;
+
+pub struct Picture {
+    pub tree: String,
+    /// '!' marks a file too large to put in the tree.
+    pub large: Large,
+}
 
 const LARGE_LIST: &str = "essorun-large";
 
@@ -581,6 +707,7 @@ impl Copied {
 /// Everything in a workspace that belongs into a commit.
 pub struct Staged<'a> {
     git: Fenced<'a>,
+    store: Git,
     parent: String,
     pub tree: String,
     /// Something is different from the commit before.
@@ -618,13 +745,13 @@ impl Staged<'_> {
     /// that none is missing.
     pub async fn keep(&self, project: &Project) -> Result<()> {
         let what = "save the changes";
-        let git = Git::new(&project.git_folder);
+        let git = &self.store;
         let there = format!("{}^{{tree}}", self.tree);
         if git.ask(&["cat-file", "-e", &there]).await?.is_none() {
-            self.import(what, &git).await?;
+            self.import(what, git).await?;
         }
         let (folder, store) = (&self.git.fence.workspace, self.git.file(LARGE));
-        large::keep(project, folder, &store, &self.parent, &self.tree).await
+        large::keep(project, git, folder, &store, &self.parent, &self.tree).await
     }
 
     async fn import(&self, what: &'static str, git: &Git) -> Result<()> {

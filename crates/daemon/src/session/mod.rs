@@ -105,6 +105,7 @@ use crate::{
 pub use self::{
     delete::go_on as go_on_deleting,
     open::{Needs, open_project},
+    run::reopen_paused_work,
 };
 
 pub type Answer = oneshot::Sender<Reply>;
@@ -538,8 +539,14 @@ impl Session {
 
     /// The end of the present step, when it does not come to its own end. `what` is
     /// for the history, and `short` for the list of runs.
-    async fn stop_here(&self, what: &str, short: &str) -> Result<Change, Break> {
+    async fn stop_here(&mut self, what: &str, short: &str) -> Result<Change, Break> {
         let (step, retry) = self.stopped_step(short).unzip();
+        if let Some(RunState::Checking | RunState::Committing) =
+            self.run.as_ref().map(|run| run.info.state)
+        {
+            let details = self.details().await?;
+            self.reopen_after_failure(&details).await;
+        }
         let how = match retry.flatten() {
             Some(retry) => {
                 let waiting = self.waiting_from_user().await?;
@@ -763,7 +770,7 @@ impl Session {
         Ok(())
     }
 
-    async fn send_waiting(&mut self) -> Result<(), Break> {
+    async fn send_waiting(&mut self, reopens_work: bool) -> Result<(), Break> {
         let mut is_second_try = false;
         loop {
             self.settle_patiently().await?;
@@ -781,7 +788,7 @@ impl Session {
             let git_is_done = self.git.clone().lock_owned();
             drop(self.patiently(git_is_done).await?);
             self.wait_for_place().await?;
-            self.make_agent_ready(details).await?;
+            self.make_agent_ready(details, reopens_work).await?;
             point("before-sending");
             let id = self.id.clone();
             let taken = self.save(move |store| store.take_message(&id, Moment::now()));
@@ -829,7 +836,13 @@ impl Session {
             Some(run) => self.plan_run(details, run).await?,
             None => (details, None),
         };
-        let step = prepare::workspace(self.hub.clone(), self.git.clone(), details, remote);
+        let step = prepare::workspace(
+            self.hub.clone(),
+            self.git.clone(),
+            details,
+            remote,
+            run.is_some(),
+        );
         let prepared = self.patiently(step).await?;
         prepared
             .notices
@@ -870,9 +883,18 @@ impl Session {
     }
 
     /// Opens the agent if needed, and sets what the user chose since then.
-    async fn make_agent_ready(&mut self, details: Details) -> Result<(), Break> {
+    async fn make_agent_ready(
+        &mut self,
+        details: Details,
+        reopens_work: bool,
+    ) -> Result<(), Break> {
         if self.live.is_none() {
-            let step = open::agent(self.hub.clone(), details.clone());
+            let step = open::agent(
+                self.hub.clone(),
+                details.clone(),
+                reopens_work,
+                self.git.clone(),
+            );
             let live = self.patiently(step).await?.map_err(Break::Failed)?;
             if live.began_again {
                 self.collector.push(notice(

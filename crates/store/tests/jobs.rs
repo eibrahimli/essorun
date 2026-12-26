@@ -989,10 +989,21 @@ mod a_new_start {
                 .finish(&message.receipt, done, &[], &to(state), at(20))
                 .unwrap();
             for _ in 0..3 {
-                assert_eq!(place.open_again(at(600)).resume, std::slice::from_ref(&run));
+                let recovery = place.open_again(at(600));
+                assert_eq!(recovery.resume, std::slice::from_ref(&run));
+                assert!(recovery.reopen_work.is_empty());
                 assert_eq!(place.state(&run), (state, SessionState::Working));
             }
-            assert!(place.open_again(at(600)).resume.is_empty());
+            let reopen = if state == RunState::Pushing {
+                &[][..]
+            } else {
+                std::slice::from_ref(&run)
+            };
+            for _ in 0..2 {
+                let recovery = place.open_again(at(600));
+                assert!(recovery.resume.is_empty());
+                assert_eq!(recovery.reopen_work, reopen);
+            }
             let found = place.store.run(&run).unwrap().unwrap();
             assert_eq!(found.again, Some(state));
             let end = if state == RunState::Checking {
