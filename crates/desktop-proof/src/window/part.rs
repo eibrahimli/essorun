@@ -47,7 +47,7 @@ impl Focusable for SessionPart {
 impl SessionPart {
     pub fn new(
         session: Session,
-        conversation: Conversation,
+        conversation: Entity<Conversation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -66,7 +66,7 @@ impl SessionPart {
         .detach();
         Self {
             session,
-            conversation: cx.new(|_| conversation),
+            conversation,
             message_box,
             focus: cx.focus_handle(),
         }

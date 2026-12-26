@@ -18,11 +18,11 @@ pub enum Choice {
 }
 
 pub struct Sidebar {
-    /// The session in the part that the user worked in last.
-    selected: Option<usize>,
+    /// The session that the user worked in last.
+    pub selected: Option<usize>,
     open_projects: [bool; PROJECTS.len()],
-    /// The session whose row was dragged last.
-    dragged: Option<usize>,
+    /// The session whose row is dragged now.
+    pub dragged: Option<usize>,
 }
 
 impl EventEmitter<Choice> for Sidebar {}
@@ -252,7 +252,7 @@ impl Sidebar {
     fn session(&self, session: &Session, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colours = colours(cx);
         let id = session.id;
-        let dragged = self.dragged == Some(id) && cx.has_active_drag();
+        let dragged = self.dragged == Some(id);
         let title = if session.mark == Mark::Quiet {
             colours.text_quiet
         } else {
@@ -332,6 +332,7 @@ impl Sidebar {
 
 impl Render for Sidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.dragged = self.dragged.filter(|_| cx.has_active_drag());
         let colours = colours(cx);
         div()
             .id("list")

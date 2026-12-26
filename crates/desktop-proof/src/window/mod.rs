@@ -24,7 +24,7 @@ use gpui_kit::{
         Placement,
         dock::{
             AnyDrag, DockArea, DockEvent, DockLayout, DockPlacement, DropTarget, InsertTarget,
-            NodeId, PaneNode, PaneRef, Panel, PanelId, PanelView,
+            NodeId, PaneNode, PaneRef, Panel, PanelId,
         },
     },
     div,
@@ -34,8 +34,7 @@ use gpui_kit::{
 use part::{SessionPart, TerminalPart, Wish};
 use sessions::{INVOICES, LOGIN, PAGES, SESSIONS, STYLES, Session, TRANSLATE};
 use sidebar::{Choice, Sidebar};
-use speed::{Measured, Meter};
-use std::{rc::Rc, sync::Arc};
+use std::rc::Rc;
 use tabs::{Tabs, session_part};
 
 pub fn init(_: &mut App) {}
@@ -64,13 +63,14 @@ pub struct MainWindow {
     example: Example,
     list: Entity<Sidebar>,
     dock: Entity<DockArea>,
-    /// The session that the user worked in last.
-    current: Option<usize>,
+    /// The tab that the user worked in last, and its part.
+    active: Option<(PanelId, NodeId)>,
+    /// The tab that was dragged last, and the part where it was.
+    dragged: Option<(PanelId, NodeId)>,
     next_id: usize,
     /// What the button Terminal starts.
     start: Start,
     focus: FocusHandle,
-    meter: Meter,
 }
 
 impl MainWindow {
@@ -93,17 +93,19 @@ impl MainWindow {
             example,
             list,
             dock,
-            current: None,
+            active: None,
+            dragged: None,
             next_id: SESSIONS.len(),
             start: Start::default(),
             focus,
-            meter: Meter::default(),
         };
         let layout = main.layout(window, cx);
         main.dock
             .update(cx, |dock, cx| dock.set_center(layout, window, cx));
-        main.set_current(Some(LOGIN), cx);
-        speed::measure_when_asked(&cx.entity(), window);
+        if let Some(first) = main.panel_of(LOGIN, cx) {
+            main.work_in(first, cx);
+        }
+        speed::scroll_when_asked(&cx.entity(), window);
         main
     }
 
@@ -150,7 +152,7 @@ impl MainWindow {
             Some(entries) if session.id < SESSIONS.len() => story::long(session.id, entries),
             _ => story::drawn(&session, self.example.parts),
         };
-        let conversation = Conversation::new(session.id, session.agent, entries);
+        let conversation = cx.new(|_| Conversation::new(session.id, session.agent, entries));
         let part = cx.new(|cx| SessionPart::new(session, conversation, window, cx));
         cx.subscribe_in(&part, window, |main, _, wish, window, cx| match wish {
             Wish::Terminal(session) => main.open_terminal(*session, window, cx),
@@ -169,18 +171,17 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) {
         match (self.panel_of(session, cx), target) {
-            (Some(panel), Some(target)) => self.move_tab(&panel, target, window, cx),
+            (Some(panel), Some(target)) => self.move_tab(panel, target, window, cx),
             (Some(panel), None) => {
-                let panel = panel.panel_id(cx);
                 self.dock
                     .update(cx, |dock, cx| dock.select_panel(panel, window, cx));
+                self.work_in(panel, cx);
             }
             (None, target) => {
                 let part = self.session_part(SESSIONS[session].clone(), window, cx);
                 self.insert(part, target, window, cx);
             }
         }
-        self.set_current(Some(session), cx);
     }
 
     /// Opens an empty session in the part `node`, or in the current part.
@@ -189,19 +190,19 @@ impl MainWindow {
         self.next_id += 1;
         let part = self.session_part(sessions::new_session(id), window, cx);
         self.insert(part, node.map(as_tab), window, cx);
-        self.set_current(Some(id), cx);
     }
 
     fn open_terminal(&mut self, session: usize, window: &mut Window, cx: &mut Context<Self>) {
         let start = self.start.clone();
         let terminal = cx.new(|cx| TerminalPart::new(start, window, cx));
         let target = self
-            .node_of(session, cx)
+            .panel_of(session, cx)
+            .and_then(|panel| self.node_of(panel, cx))
             .map(|node| split(node, Placement::Bottom));
         self.insert(terminal, target, window, cx);
     }
 
-    /// Adds a new tab.
+    /// Adds a new tab, without a `target` in the part where the user works.
     fn insert<P: Panel>(
         &mut self,
         panel: Entity<P>,
@@ -209,8 +210,7 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self.current.and_then(|session| self.node_of(session, cx));
-        let target = target.or(current.map(as_tab));
+        let target = target.or(self.active.map(|(_, node)| as_tab(node)));
         let id = PanelId::from(panel.entity_id());
         self.dock.update(cx, |dock, cx| {
             // The library adds new panels only to the first part. From there,
@@ -227,28 +227,38 @@ impl MainWindow {
                 }
             }
         });
+        self.work_in(id, cx);
     }
 
     fn move_tab(
         &mut self,
-        panel: &Arc<dyn PanelView>,
-        target: InsertTarget,
+        panel: PanelId,
+        mut target: InsertTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = panel.panel_id(cx);
         self.dock.update(cx, |dock, cx| {
             let (InsertTarget::Tabs { node, .. } | InsertTarget::Split { node, .. }) = target;
-            let alone = dock
+            let tabs = dock
                 .layout(DockPlacement::Center)
                 .and_then(|tree| tree.find_node(node))
-                .is_some_and(
-                    |node| matches!(node.kind(), PaneRef::Tabs { panels, .. } if panels == [id]),
-                );
+                .and_then(|node| match node.kind() {
+                    PaneRef::Tabs { panels, .. } => Some(panels),
+                    PaneRef::Split { .. } => None,
+                })
+                .unwrap_or_default();
             // The only tab of a part cannot land beside itself.
-            if !alone {
-                dock.move_panel(id, target, window, cx);
+            if tabs == [panel] {
+                return;
             }
+            // The library takes the tab away before it counts the places.
+            let from = tabs.iter().position(|tab| *tab == panel);
+            if let InsertTarget::Tabs { ix: Some(ix), .. } = &mut target
+                && from.is_some_and(|from| from < *ix)
+            {
+                *ix -= 1;
+            }
+            dock.move_panel(panel, target, window, cx);
         });
         self.work_in(panel, cx);
     }
@@ -279,51 +289,56 @@ impl MainWindow {
                 self.land(item, target, window, cx);
             }
             DockEvent::LayoutChanged => {
-                // The tab of the current session may be closed now.
-                let open = |session: usize| self.panel_of(session, cx).is_some();
-                if !self.current.is_some_and(open) {
-                    let first = self
-                        .dock
-                        .read(cx)
-                        .layout(DockPlacement::Center)
-                        .and_then(shown_first);
-                    let shown = first.and_then(|panel| self.dock.read(cx).panel(panel).cloned());
-                    self.set_current(None, cx);
-                    if let Some(shown) = shown {
-                        self.work_in(&shown, cx);
-                    }
+                // The library itself moved a tab that was dropped on an edge.
+                let landed = self.dragged.filter(|(panel, node)| {
+                    self.node_of(*panel, cx).is_some_and(|now| now != *node)
+                });
+                let next = landed
+                    .map(|(panel, _)| panel)
+                    .or_else(|| self.still_active(cx));
+                self.dragged = None;
+                match next {
+                    Some(panel) => self.work_in(panel, cx),
+                    None => self.active = None,
                 }
                 cx.notify();
             }
         }
     }
 
-    /// The user does something in the part that shows `panel`.
-    fn work_in(&mut self, panel: &Arc<dyn PanelView>, cx: &mut Context<Self>) {
-        if let Some(part) = session_part(panel) {
-            let session = part.read(cx).session.id;
-            self.set_current(Some(session), cx);
+    /// The tab where the user works, or another one when it was closed.
+    fn still_active(&self, cx: &App) -> Option<PanelId> {
+        let tree = self.dock.read(cx).layout(DockPlacement::Center)?;
+        let (panel, node) = self.active?;
+        if tree.contains_panel(panel) {
+            return Some(panel);
         }
+        let same_part = tree.find_node(node).and_then(shown_in);
+        same_part.or_else(|| shown_first(tree))
     }
 
-    fn set_current(&mut self, session: Option<usize>, cx: &mut Context<Self>) {
-        self.current = session;
-        self.list.update(cx, |list, cx| list.select(session, cx));
+    /// The user does something in the part that shows `panel`. The list on
+    /// the left shows the session. A terminal has no row there, so the row of
+    /// the last session stays.
+    fn work_in(&mut self, panel: PanelId, cx: &mut Context<Self>) {
+        self.active = self.node_of(panel, cx).map(|node| (panel, node));
+        let part = self.dock.read(cx).panel(panel).and_then(session_part);
+        let session = part.map(|part| part.read(cx).session.id);
+        let before = self.list.read(cx).selected;
+        let before = before.filter(|session| self.panel_of(*session, cx).is_some());
+        self.list
+            .update(cx, |list, cx| list.select(session.or(before), cx));
     }
 
-    fn panel_of(&self, session: usize, cx: &App) -> Option<Arc<dyn PanelView>> {
+    fn panel_of(&self, session: usize, cx: &App) -> Option<PanelId> {
         let dock = self.dock.read(cx);
-        let panels = dock.layout(DockPlacement::Center)?.panels();
-        panels
-            .filter_map(|panel| dock.panel(panel))
-            .find(|panel| {
-                session_part(panel).is_some_and(|part| part.read(cx).session.id == session)
-            })
-            .cloned()
+        dock.layout(DockPlacement::Center)?.panels().find(|panel| {
+            let part = dock.panel(*panel).and_then(session_part);
+            part.is_some_and(|part| part.read(cx).session.id == session)
+        })
     }
 
-    fn node_of(&self, session: usize, cx: &App) -> Option<NodeId> {
-        let panel = self.panel_of(session, cx)?.panel_id(cx);
+    fn node_of(&self, panel: PanelId, cx: &App) -> Option<NodeId> {
         let tree = self.dock.read(cx).layout(DockPlacement::Center)?;
         tree.find_panel_node(panel)
     }
@@ -355,8 +370,7 @@ impl MainWindow {
         let mut shown = Vec::new();
         if let Some(tree) = dock.layout(DockPlacement::Center) {
             tree.root().walk(&mut |node| {
-                if let PaneRef::Tabs { panels, active_ix } = node.kind()
-                    && let Some(panel) = panels.get(active_ix).and_then(|panel| dock.panel(*panel))
+                if let Some(panel) = shown_in(node).and_then(|panel| dock.panel(panel))
                     && let Some(part) = session_part(panel)
                 {
                     shown.push(part.read(cx).conversation.clone());
@@ -394,11 +408,17 @@ fn landing_place(target: DropTarget) -> InsertTarget {
 fn shown_first(tree: &gpui_kit::base::dock::PaneTree) -> Option<PanelId> {
     let mut first = None;
     tree.root().walk(&mut |node| {
-        if let PaneRef::Tabs { panels, active_ix } = node.kind() {
-            first = first.or(panels.get(active_ix).copied());
-        }
+        first = first.or(shown_in(node));
     });
     first
+}
+
+/// The tab that a part shows.
+fn shown_in(node: &PaneNode) -> Option<PanelId> {
+    match node.kind() {
+        PaneRef::Tabs { panels, active_ix } => panels.get(active_ix).copied(),
+        PaneRef::Split { .. } => None,
+    }
 }
 
 fn share_part(tree: &gpui_kit::base::dock::PaneTree, one: PanelId, other: PanelId) -> bool {
@@ -408,7 +428,7 @@ fn share_part(tree: &gpui_kit::base::dock::PaneTree, one: PanelId, other: PanelI
 impl Render for MainWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let full = StyleRefinement::default().h_full();
-        let content = div()
+        div()
             .id("main-window")
             .track_focus(&self.focus)
             .size_full()
@@ -424,7 +444,6 @@ impl Render for MainWindow {
                     .clone()
                     .cached(full.flex_none().w(px(sidebar::WIDTH))),
             )
-            .child(div().flex_1().min_w_0().h_full().child(self.dock.clone()));
-        Measured::new(self.meter.clone(), content)
+            .child(div().flex_1().min_w_0().h_full().child(self.dock.clone()))
     }
 }

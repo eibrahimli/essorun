@@ -8,7 +8,7 @@ use crate::look::{CODE_FONT, colours};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FollowMode, FontWeight, HighlightStyle,
     IntoElement, ListAlignment, ListState, ParentElement, Pixels, Render, SharedString,
-    StyleRefinement, Styled, Task, TestSupportExt as _, Window,
+    StyleRefinement, Styled, Subscription, Task, TestSupportExt as _, Window,
     base::{
         ElementExt as _,
         text::{TextView, TextViewState, TextViewStyle},
@@ -41,23 +41,26 @@ pub struct Conversation {
     pub(super) entries: Vec<Entry>,
     pub(super) list: ListState,
     pub(super) answers: HashMap<usize, Answer>,
-    frame: usize,
-    /// There is room for the full width.
-    wide: bool,
-    writer: Option<Writer>,
+    pub(super) frame: usize,
+    /// How wide the list was drawn last.
+    width: Pixels,
+    pub(super) writer: Option<Writer>,
 }
 
 /// An answer that is understood as Markdown and ready to be drawn.
 pub(super) struct Answer {
-    text: Entity<TextViewState>,
+    pub(super) text: Entity<TextViewState>,
     drawn_in: usize,
+    /// The library understands new text in the background. Only when that has
+    /// happened, the answer has another height.
+    _understood: Subscription,
 }
 
 /// An agent that writes all the time.
-struct Writer {
-    turns: usize,
+pub(super) struct Writer {
+    pub(super) turns: usize,
     /// What it will still write in this turn.
-    rest: String,
+    pub(super) rest: String,
     _task: Task<()>,
 }
 
@@ -73,7 +76,7 @@ impl Conversation {
             list,
             answers: HashMap::new(),
             frame: 0,
-            wide: false,
+            width: px(0.),
             writer: None,
         }
     }
@@ -91,9 +94,19 @@ impl Conversation {
         self.list.set_follow_mode(FollowMode::Tail);
     }
 
-    pub fn scroll(&mut self, distance: Pixels, cx: &mut Context<Self>) {
+    /// Says whether there was anything left to scroll.
+    pub fn scroll(&mut self, distance: Pixels, cx: &mut Context<Self>) -> bool {
+        let place = |list: &ListState| {
+            let top = list.logical_scroll_top();
+            (top.item_ix, top.offset_in_item)
+        };
+        let before = place(&self.list);
+        if distance > px(0.) && self.list.is_following_tail() {
+            return false;
+        }
         self.list.scroll_by(distance);
         cx.notify();
+        before != place(&self.list)
     }
 
     /// Lets the agent write until somebody stops it.
@@ -133,7 +146,7 @@ impl Conversation {
 
     /// Writes one small piece. After the last piece of a turn, a new message
     /// and the next turn begin.
-    fn write(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn write(&mut self, cx: &mut Context<Self>) {
         let Some(writer) = &mut self.writer else {
             return;
         };
@@ -155,13 +168,19 @@ impl Conversation {
             .nth(LETTERS_AT_ONCE)
             .map_or(writer.rest.len(), |(end, _)| end);
         let piece: String = writer.rest.drain(..end).collect();
+        let mut is_first = false;
         if let Entry::Agent(turn) = &mut self.entries[index] {
+            is_first = turn.answer.is_empty();
             turn.answer.push_str(&piece);
         }
         if let Some(answer) = self.answers.get(&index) {
             answer.text.update(cx, |text, cx| text.push_str(&piece, cx));
+        } else if is_first {
+            self.changed(index, cx);
+        } else {
+            // Nobody sees it, so nothing has to be drawn.
+            self.list.remeasure_items(index..index + 1);
         }
-        self.changed(index, cx);
     }
 
     fn finish(&mut self, index: usize, summary: String, cx: &mut Context<Self>) {
@@ -211,9 +230,16 @@ impl Conversation {
         if turn.answer.is_empty() {
             return None;
         }
-        let answer = self.answers.entry(index).or_insert_with(|| Answer {
-            text: cx.new(|cx| TextViewState::markdown(&turn.answer, cx)),
-            drawn_in: 0,
+        let answer = self.answers.entry(index).or_insert_with(|| {
+            let text = cx.new(|cx| TextViewState::markdown(&turn.answer, cx));
+            let _understood = cx.observe(&text, move |conversation, _, cx| {
+                conversation.changed(index, cx);
+            });
+            Answer {
+                text,
+                drawn_in: 0,
+                _understood,
+            }
         });
         answer.drawn_in = self.frame;
         Some(answer.text.clone())
@@ -387,7 +413,9 @@ impl Conversation {
             .relative()
             .mt(px(14.))
             .mb(px(8.))
-            .when(!self.wide, |question| question.mr(px(18.)))
+            .when(self.width < px(WIDTH + 2. * MARGIN), |question| {
+                question.mr(px(18.))
+            })
             .h(px(102.))
             .rounded(px(10.))
             .border_1()
@@ -499,12 +527,18 @@ impl Render for Conversation {
             .test_support()
             .size_full()
             .on_prepaint(move |bounds, window, cx| {
-                let wide = bounds.size.width >= px(WIDTH + 2. * MARGIN);
+                let width = bounds.size.width;
                 let conversation = conversation.clone();
                 window.defer(cx, move |_, cx| {
                     _ = conversation.update(cx, |conversation, cx| {
-                        if conversation.wide != wide {
-                            conversation.wide = wide;
+                        if conversation.width != width {
+                            conversation.width = width;
+                            // With another width, the list forgets all heights.
+                            // Without any, it could not scroll far.
+                            conversation.list = conversation
+                                .list
+                                .clone()
+                                .with_uniform_item_height(px(USUAL_HEIGHT));
                             cx.notify();
                         }
                     });

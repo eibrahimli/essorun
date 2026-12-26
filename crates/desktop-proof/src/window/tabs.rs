@@ -69,7 +69,7 @@ impl DockAreaRenderer for Tabs {
 impl TabGroupRenderer for Tabs {
     fn frame(&self, group: &TabGroupContext, _: &mut Window, cx: &mut App) -> Stateful<Div> {
         let main = self.main.clone();
-        let shown = group.active_panel().cloned();
+        let shown = group.active_panel().map(|panel| panel.panel_id(cx));
         // The line to the left of a part lies on its first point.
         let beside_line = self
             .main
@@ -79,7 +79,7 @@ impl TabGroupRenderer for Tabs {
             .id(("tabs-and-part", group.node().as_u64()))
             .when(beside_line, |frame| frame.pl(px(1.)))
             .capture_any_mouse_down(move |_, _, cx| {
-                if let Some(shown) = &shown {
+                if let Some(shown) = shown {
                     _ = main.update(cx, |main, cx| main.work_in(shown, cx));
                 }
             })
@@ -96,7 +96,7 @@ impl TabGroupRenderer for Tabs {
         let tabs: Vec<_> = (0..count).map(|ix| self.tab(group, ix, cx)).collect();
         let line = || div().absolute().left_0().bottom_0().h(px(1.)).w_full();
         let (new, split) = (self.main.clone(), self.main.clone());
-        let shown = group.active_panel().cloned();
+        let shown = group.active_panel().map(|panel| panel.panel_id(cx));
         div()
             .id("tabs")
             .test_support()
@@ -141,7 +141,7 @@ impl TabGroupRenderer for Tabs {
                                         size: None,
                                     };
                                     _ = split.update(cx, |main, cx| {
-                                        main.move_tab(&shown, target, window, cx);
+                                        main.move_tab(shown, target, window, cx);
                                     });
                                 })
                             }),
@@ -182,7 +182,8 @@ impl Tabs {
             None => ("terminal-tab", ix),
         };
         let (select, close) = (group.clone(), group.clone());
-        let (main, chosen) = (self.main.clone(), panel.clone());
+        let (main, chosen) = (self.main.clone(), id);
+        let dragging = self.main.clone();
         let title_colour = if open {
             colours.text
         } else {
@@ -215,23 +216,29 @@ impl Tabs {
                     .font_weight(weight)
                     .ml(px(7.)),
             )
-            .child(
-                div()
-                    .id("close")
-                    .test_support()
-                    .ml(px(9.5))
-                    .child(icon("close", 10., colours.text_faint))
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        close.close(id, window, cx);
-                    }),
-            )
+            // The last tab of all cannot be closed.
+            .when(group.is_panel_closable(id, cx), |tab| {
+                tab.child(
+                    div()
+                        .id("close")
+                        .test_support()
+                        .ml(px(9.5))
+                        .child(icon("close", 10., colours.text_faint))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            close.close(id, window, cx);
+                        }),
+                )
+            })
             .on_click(move |_, window, cx| {
                 select.select_tab(ix, window, cx);
-                _ = main.update(cx, |main, cx| main.work_in(&chosen, cx));
+                _ = main.update(cx, |main, cx| main.work_in(chosen, cx));
             });
         match group.drag_panel(ix, cx).filter(|_| group.is_draggable()) {
-            Some(drag) => tab.on_drag(drag, move |_, offset, _, cx| {
+            Some(drag) => tab.on_drag(drag, move |drag, offset, _, cx| {
+                _ = dragging.update(cx, |main, _| {
+                    main.dragged = Some((drag.panel(), drag.source()))
+                });
                 cx.new(|_| Preview::new(mark, title, offset))
             }),
             None => tab,
@@ -247,8 +254,12 @@ impl Tabs {
         ix: usize,
         cx: &App,
     ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
-        let node = group.node();
-        let (tabs, main) = (group.clone(), self.main.clone());
+        let target = InsertTarget::Tabs {
+            node: group.node(),
+            ix: Some(ix),
+            activate: true,
+        };
+        let (tab, session) = (self.main.clone(), self.main.clone());
         let line = div()
             .invisible()
             .group_drag_over::<DragPanel>("landing", |line| line.visible())
@@ -262,15 +273,12 @@ impl Tabs {
             .relative()
             .child(line)
             .on_drop(move |drag: &DragPanel, window, cx| {
-                tabs.drop_panel(drag.clone(), Some(ix), true, window, cx);
+                _ = tab.update(cx, |main, cx| {
+                    main.move_tab(drag.panel(), target, window, cx)
+                });
             })
             .on_drop(move |drag: &AnyDrag, window, cx| {
-                let target = InsertTarget::Tabs {
-                    node,
-                    ix: Some(ix),
-                    activate: true,
-                };
-                _ = main.update(cx, |main, cx| main.land(drag, target, window, cx));
+                _ = session.update(cx, |main, cx| main.land(drag, target, window, cx));
             })
     }
 }
