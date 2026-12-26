@@ -3,7 +3,7 @@
 use essorun_core::{
     CannotLock, Refused,
     devices::{DeviceList, Edit, Kind as Who, Parts},
-    envelope::SessionEnvelope,
+    envelope::{KeyFor, SessionEnvelope},
     keys::{DeviceKeys, MainPublic, Signer},
     members::{Role, ServerState, ServerView},
     recovery::RecoveryKey,
@@ -389,15 +389,26 @@ fn a_daemon_does_not_go_on_after_a_wrong_envelope() {
     let refused = Err(CannotLock::OtherKey);
     let next = |last: &SessionEnvelope| session.next(&w.vps, last, 1).map(drop);
     assert_eq!(next(&session.envelopes[0]), Ok(()));
-    // Another session, and another machine.
     assert_eq!(next(&Session::new(&w.vps, &[]).envelopes[0]), refused);
-    assert_eq!(next(&Session::new(&pi, &[]).envelopes[0]), refused);
-    // The server signs one itself, or changes a good one.
-    let own = World::new().vps;
-    let mut made_up = Session::new(&own, &[]).envelopes.remove(0);
-    made_up.session = session.id.clone();
-    made_up.machine = w.vps.id().clone();
-    assert_eq!(next(&made_up), refused);
+    // Another machine makes a first key for the same session. So does a machine
+    // of a stranger, which has the same id in its own list.
+    let new_key = |by: &Person| {
+        let (id, signing) = (by.id(), &by.keys.signing);
+        SessionEnvelope::new_key(&by.list, &session.id, id, signing, KeyFor::NewSession)
+            .unwrap()
+            .1
+    };
+    assert_eq!(next(&new_key(&pi)), refused);
+    let mut strange = World::new();
+    let old = strange.vps.signer();
+    strange.mac.remove(&mut strange.server, old);
+    let (keys, mut known) = crate::world::somebody("vps");
+    known.id = w.vps.id().clone();
+    let stranger = strange
+        .mac
+        .pair_as(&mut strange.server, Who::Machine, (keys, known));
+    assert_eq!(next(&new_key(&stranger)), refused);
+    // The server changes a good one.
     let mut changed = session.envelopes[0].clone();
     changed.key = Session::new(&w.vps, &[]).envelopes[0].key;
     assert_eq!(next(&changed), refused);
