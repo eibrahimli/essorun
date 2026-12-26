@@ -34,7 +34,7 @@ Each step ends with something you can try.
 | **2. Daemon** | Projects, workspaces and saved sessions. Runs in the background. Start, list, open, archive and delete | Start a session, close the terminal, come back and continue |
 | **3. Jobs** | The schedule, skipped jobs, commit or pull request, optional check | A job starts at a chosen time and commits on its own branch |
 | **4. Shared core** | Keys, locking, signatures and the recovery key | A made-up command is refused |
-| **5. Server** | Pairing over the private network, passing messages, locked copies | Control the VPS from the Mac |
+| **5. Server** | First, the daemon learns to send [pictures and files](../decisions/0053-pictures-and-files-in-a-message.md) to an agent, and to [rename a session](../decisions/0054-rename-a-session.md). Then pairing over the private network, passing messages, locked copies | Control the VPS from the Mac |
 | **6. Trouble test** | Restarts, lost connections and repeated messages | Restart the VPS in the middle of a job |
 | **7. More agents and permission modes** | OpenCode, Antigravity CLI and Gemini CLI. The [permission modes](../ui.md#permission-modes) of all five agents, for sessions and jobs | The same commands with each agent, in each of its modes |
 | **8. Final check** | The six points above, with a real project | The maintainer decides whether it is finished |
