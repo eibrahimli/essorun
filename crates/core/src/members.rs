@@ -1,945 +1,1080 @@
-//! What the server knows about the list of devices, and how it is changed.
+//! The signed chain: who belongs to the user, and what the server keeps.
 //!
-//! [`Members`] says who may connect. The server can read it, and only a device
-//! can sign it, so nobody else can tell the server to let somebody in. The
-//! server keeps the signed bytes and shows them to every device, and each device
-//! checks them itself ([`DeviceList::check_members`]). So the server cannot make
-//! up that somebody was removed or came in.
+//! Every change of the list of devices is one link. A link names the link
+//! before it, and a device of that link signs it. So nobody can leave a link
+//! out, change it or put it somewhere else, and somebody who was removed can
+//! never sign the next one. Everybody has all links from the first one on, and
+//! checks each new one with the same rules (`Chain::add`). So two honest devices
+//! that see the same links decide the same. A bad server can show each of them
+//! other links. Then neither follows the other one any more, and both say so.
 //!
-//! | Bytes | Field |
-//! | --- | --- |
-//! | 1 | version, now 1 |
-//! | 32 | signer |
-//! | 64 | signature, over the label `essorun/members/1` and the rest |
-//! | 8 | number |
-//! | 8 | number of the list of devices that belongs to it |
-//! | 16 | name of the main key |
-//! | 32 | signer of the 24 words |
-//! | 2, and for each one 48 | the devices: id (16) and signer (32) |
-//! | 2, and for each one 48 | the machines, in the same way |
-//! | 1, or 49 | 0, or 1 and the device that came in with the 24 words |
+//! **One id belongs to one signer, for ever.** An id or a signer that was once
+//! in the chain never comes back. Somebody who is paired again has a new id and
+//! new keys. So the id of a machine says who may sign for it, at any time.
 //!
-//! # Who may do what
+//! **Only the chain says who belongs to the user.** The private copy fills in
+//! what the chain names already: the names of members, and older main keys.
 //!
-//! | [`Role`] | May do |
-//! | --- | --- |
-//! | `Device` | read everything, send commands, answer a pairing, change the members |
-//! | `Machine` | send its own entries and envelopes, get commands and its lists |
-//! | `Words` | get the backup, the copy of the list and the older main keys, and add one device with [`Members::with_words`] |
-//! | `Recovered` | read what a device may read. No commands, no pairing, no change of the members |
+//! What no rule here can prevent: a device in the wrong hands can remove all
+//! others or set new words, before the user acts. The way out is a new start
+//! ([`ServerState::start`]), which the user allows on the machine of the
+//! server. It can be made with any good device, also with one that was removed,
+//! or with the 24 words. It carries over the older main keys and everybody who
+//! left, as far as [`SHARED`] allows. [`DeviceList::is_complete`] says before
+//! whether something will be missing.
 //!
-//! `Words` is somebody who has only the 24 words, and `Recovered` the one device
-//! that they added. The words may be in the wrong hands, so they never give
-//! control. The next change of a device ends it: either the user adds this device
-//! in the normal way, or it is gone. **All other devices must show it** ("a new
-//! device came in with your 24 words. Was that you?"). When no device is left,
-//! the user starts the server again on the server itself ([`Members::start`]).
-//!
-//! # A change
-//!
-//! [`Change`] is one message with everything that belongs together. The server
-//! saves all of it in one step, or nothing. So there is no list that only some
-//! can get.
+//! A link:
 //!
 //! | Bytes | Field |
 //! | --- | --- |
 //! | 1 | version, now 1 |
-//! | 4 + any | the signed members |
-//! | 4 + any | copy of the list, see [`crate::recovery`] |
-//! | 4 + 0 or 114 | the older main key. It is there when the main key is new |
-//! | 4 + 0 or 98 | backup. It is there when the user typed the words |
-//! | 2, and for each one 16 + 4 + any | the list for everybody: id, and a letter. The devices first, then the machines, in the order of the members |
+//! | 32 | the device that signed it |
+//! | 64 | its signature, over everything that follows |
+//! | 64 | new words: a signature made with them, over everything that follows. Otherwise zeros |
+//! | 32 | name of the link before. Zeros in the first link |
+//! | 8 | number, 1 for the first link |
+//! | 8 + 32 | public main key: epoch and receiver |
+//! | 32 + 32 + 32 | the 24 words: signer, receiver, and the device that set them |
+//! | 2 + 144 each | the devices, in the order in which they came |
+//! | 2 + 144 each | the machines, in the same way |
+//! | 32 | hash of the private copy |
+//! | 32 | hash of the letter for the words |
+//! | 32 each | hashes of the letters, one for each device in the same order |
+//! | 4 + 24 each | only in the first link: names of older main keys |
+//! | 4 + 145 each | only in the first link: former members, with their [`Kind`] in front |
 //!
-//! # What the server must do
+//! | Member, bytes | Field |
+//! | --- | --- |
+//! | 16 | id |
+//! | 32 + 32 | signer and receiver |
+//! | 32 | the device that added it |
+//! | 32 | hash of its name, see [`crate::devices`] |
 //!
-//! - Take a change only from the connection of the device that signed it, and
-//!   check it with [`Change::open_next`]. Then save everything in one step.
-//! - Cut off everybody who is no longer in the members, at once.
-//! - Compare the id **and** the signer of each connection. Otherwise a machine
-//!   could take the place of another one.
-//! - Keep all signed members and all lists, in their order. A machine that was
-//!   off opens them one after the other, because list 5 may be signed by a device
-//!   that came with list 4.
-//! - Keep all older main keys. Replace the copy with each change, and the backup
-//!   only when there is a new one. After new words, delete the old backup.
-//! - Give each list only to the one it is for, and keep the newest confirmation
-//!   of everybody for the devices.
-//!
-//! **After the server comes back from a backup**, its members are old, and a
-//! removed device is in them. It must not let anybody in before a device has
-//! started it again with the newest members. The user allows this on the server
-//! itself ([`Change::open_start`]).
+//! The name of a link is the SHA-256 of a label and all its bytes. A
+//! [`Change`] is version (1), the link, and its parts: the copy, the letter for
+//! the words, and the letters. Each has its length (4) in front. A saved
+//! [`ServerState`] is version (1), all links (count (4), and each with its length
+//! (4)), the parts of the newest link or nothing (length (4) in front of all of
+//! them), and the [`LetIn`]s (count (4), and each with its length (4)).
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    sync::Arc,
+};
 
 use crate::{
     CannotLock, Refused,
     bytes::{ID, Reader, VERSION, Writer},
-    devices::{DeviceList, MOST_KNOWN, read_list, read_number, read_signer, write_list},
+    devices::{DeviceList, Kind, open_main},
     id::Id,
-    keys::{KeyName, Signer, SigningKey},
-    recovery::{RecoveryKey, backup_name, copy_name, older_names},
+    keys::{DeviceId, KeyName, MainKey, MainPublic, Receiver, Signer, SigningKey},
+    lock::hash,
+    recovery::RecoveryKey,
     sign::{Label, Signature},
 };
 
-const MEMBERS: Label = Label::new("essorun/members/1");
+const LINK: Label = Label::new("essorun/members/1");
+const NEW_WORDS: Label = Label::new("essorun/new-words/1");
+const NAME: Label = Label::new("essorun/members-name/1");
+const PART: Label = Label::new("essorun/change-part/1");
+const LET_IN: Label = Label::new("essorun/let-in/1");
+pub(crate) const LETTER: Label = Label::new("essorun/main-letter/1");
 
-const MEMBER: usize = ID + 32;
-const MOST_MEMBERS: usize = 300 + 2 * MOST_KNOWN * MEMBER;
-/// The largest possible change is a bit smaller. 32 MiB.
-const MOST_CHANGE: usize = 32 * 1024 * 1024;
-/// The most that a number may go up at once.
-const MOST_STEPS: u64 = 1000;
+/// So many devices, and so many machines.
+pub(crate) const MOST_MEMBERS: usize = 100;
+/// The copy and the first link hold this many of the oldest and of the newest
+/// older main keys, and the same for former members. More are left out in the
+/// middle, and [`DeviceList::is_complete`] says so. A bad device needs more than
+/// 1,000 links before and 1,000 links after a real one for that, because a link
+/// brings at most one main key and one member. The server takes only a few links
+/// in a minute. So this needs many hours, and everybody sees it.
+pub const SHARED: usize = 1_000;
+/// With all limits above, a whole change stays below this, and so do
+/// [`MOST_LINKS`] full links together.
+const MOST_CHANGE: usize = 4 * 1024 * 1024;
+/// So many links in one call of [`ServerState::catch_up`].
+pub(crate) const MOST_LINKS: usize = 100;
+/// So many uses of the 24 words are kept.
+const MOST_LET_INS: usize = 10;
 
-/// Somebody that the server lets in.
+/// The name of one link. It also stands for all links before it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MembersName([u8; 32]);
+
+impl MembersName {
+    /// What the first link names as the link before it.
+    pub(crate) const FIRST: Self = Self([0; 32]);
+
+    fn of(link: &[u8]) -> Self {
+        Self(hash(NAME, link))
+    }
+
+    pub fn to_bytes(self) -> [u8; 32] {
+        self.0
+    }
+
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Refused> {
+        reader.array().map(Self)
+    }
+}
+
+impl fmt::Debug for MembersName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "MembersName({})",
+            *crate::bytes::to_letters(&self.0[..10])
+        )
+    }
+}
+
+/// A device or a machine. All of it stays the same as long as it is a member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     pub id: Id,
-    pub signer: Signer,
+    pub device: DeviceId,
+    pub added_by: Signer,
+    /// The private copy has the name for it.
+    pub(crate) name: [u8; 32],
 }
 
-/// What somebody who connects may do. The table is above.
+impl Member {
+    const LENGTH: usize = ID + 128;
+
+    fn write(&self, out: Writer) -> Writer {
+        write_device(out.id(&self.id), &self.device)
+            .add(&self.added_by.to_bytes())
+            .add(&self.name)
+    }
+
+    fn is(&self, bytes: &[u8]) -> bool {
+        let own = self.write(Writer::with_space(Self::LENGTH));
+        own.finish_public() == bytes
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Refused> {
+        Ok(Self {
+            id: reader.id()?,
+            device: read_device(reader)?,
+            added_by: read_signer(reader)?,
+            name: reader.array()?,
+        })
+    }
+}
+
+/// What somebody may do on the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role<'a> {
+    /// Reads everything, and is the only one who may change the list. Check this
+    /// before you read the change.
     Device(&'a Id),
+    /// Writes envelopes and entries for this id, and reads only its own.
     Machine(&'a Id),
-    Recovered(&'a Id),
+    /// See [`LetIn`]. This one may only read.
+    LetIn(&'a Id),
+    /// Somebody who has the 24 words. This one gets the bytes of the
+    /// [`ServerState`], may let somebody in, and gets nothing else. For
+    /// everything else it needs a [`LetIn`], and everybody sees that.
     Words,
+    /// Somebody who left. This one gets the [`ServerView`] and nothing else, so
+    /// that it learns this. All of it is public or locked. A stranger, who has
+    /// no role, gets nothing.
+    Removed,
 }
 
-/// Who may connect to the server.
+/// What the chain knows about everything that is no longer there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Past {
+    /// The main keys before the present one, oldest first.
+    pub keys: Vec<KeyName>,
+    /// In the order in which they left.
+    pub former: Vec<(Kind, Arc<Member>)>,
+}
+
+impl Past {
+    pub fn step(&mut self, old: &Roster, new: &Roster) {
+        if old.main != new.main {
+            self.keys.push(old.main.name());
+        }
+        let [left, _] = old.compare(new);
+        let left = left.into_iter();
+        self.former.extend(left.map(|(kind, m)| (kind, m.clone())));
+    }
+
+    /// The part that fits into a copy and a first link.
+    pub fn shared(&self) -> Self {
+        Self {
+            keys: both_ends(&self.keys),
+            former: both_ends(&self.former),
+        }
+    }
+
+    pub fn is_all_shared(&self) -> bool {
+        self.keys.len().max(self.former.len()) <= 2 * SHARED
+    }
+
+    fn write(&self, out: Writer) -> Writer {
+        let out = write_many(out, &self.keys, |out, key| out.add(&key.to_bytes()));
+        write_many(out, &self.former, |out, (kind, member)| {
+            member.write(out.add(&[*kind as u8]))
+        })
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Refused> {
+        Ok(Self {
+            keys: read_many(reader, 2 * SHARED, KeyName::read)?,
+            former: read_many(reader, 2 * SHARED, |reader| {
+                Ok((Kind::read(reader)?, Arc::new(Member::read(reader)?)))
+            })?,
+        })
+    }
+}
+
+fn both_ends<T: Clone>(all: &[T]) -> Vec<T> {
+    let oldest = all.len().min(SHARED);
+    let newest = all.len().saturating_sub(SHARED).max(oldest);
+    [&all[..oldest], &all[newest..]].concat()
+}
+
+/// The content of a link, without its signatures and hashes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Roster {
+    pub before: MembersName,
+    pub number: u64,
+    pub main: MainPublic,
+    pub words: DeviceId,
+    pub words_by: Signer,
+    pub devices: Vec<Arc<Member>>,
+    pub machines: Vec<Arc<Member>>,
+    /// Always empty after the first link.
+    pub past: Past,
+}
+
+impl Roster {
+    pub fn of(&self, kind: Kind) -> &[Arc<Member>] {
+        match kind {
+            Kind::Device => &self.devices,
+            Kind::Machine => &self.machines,
+        }
+    }
+
+    pub fn everybody(&self) -> impl Iterator<Item = &Arc<Member>> {
+        self.devices.iter().chain(&self.machines)
+    }
+
+    /// Who left, and who came. Everybody else keeps the place, so this is quick
+    /// also for a full list. Whoever has another place counts as both.
+    pub fn compare<'a>(&'a self, new: &'a Self) -> [Vec<(Kind, &'a Arc<Member>)>; 2] {
+        let (mut left, mut came) = (Vec::new(), Vec::new());
+        for kind in Kind::BOTH {
+            let mut new = new.of(kind).iter().peekable();
+            let gone = self.of(kind).iter();
+            left.extend(
+                gone.filter(|m| new.next_if_eq(m).is_none())
+                    .map(|m| (kind, m)),
+            );
+            came.extend(new.map(|m| (kind, m)));
+        }
+        [left, came]
+    }
+
+    fn is_device(&self, signer: Signer) -> bool {
+        self.devices.iter().any(|m| m.device.signer == signer)
+    }
+}
+
+/// One link of the chain, with a good signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Members {
-    number: u64,
-    list: u64,
-    main: KeyName,
-    recovery: Signer,
-    devices: Vec<Member>,
-    machines: Vec<Member>,
-    recovered: Option<Member>,
+    pub(crate) roster: Roster,
+    by: Signer,
+    /// Somebody who has the words signed this link too.
+    with_words: bool,
+    copy: [u8; 32],
+    words_letter: [u8; 32],
+    letters: Vec<[u8; 32]>,
+    name: MembersName,
+    bytes: Vec<u8>,
 }
 
 impl Members {
-    pub(crate) fn of_list(
-        number: u64,
-        main: KeyName,
-        recovery: Signer,
-        devices: Vec<Member>,
-        machines: Vec<Member>,
-    ) -> Self {
-        Self {
+    pub fn name(&self) -> MembersName {
+        self.name
+    }
+
+    pub fn number(&self) -> u64 {
+        self.roster.number
+    }
+
+    pub fn main(&self) -> MainPublic {
+        self.roster.main
+    }
+
+    pub fn devices(&self) -> &[Arc<Member>] {
+        &self.roster.devices
+    }
+
+    pub fn machines(&self) -> &[Arc<Member>] {
+        &self.roster.machines
+    }
+
+    /// The device that signed this link.
+    pub fn signer(&self) -> Signer {
+        self.by
+    }
+
+    pub fn to_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(crate) fn device(&self, signer: Signer) -> Option<&Arc<Member>> {
+        self.devices().iter().find(|m| m.device.signer == signer)
+    }
+
+    pub(crate) fn machine(&self, id: &Id) -> Option<&Arc<Member>> {
+        self.machines().iter().find(|m| m.id == *id)
+    }
+
+    pub(crate) fn role(&self, signer: Signer) -> Option<Role<'_>> {
+        let mut machines = self.machines().iter();
+        self.device(signer)
+            .map(|m| Role::Device(&m.id))
+            .or_else(|| {
+                let machine = machines.find(|m| m.device.signer == signer);
+                machine.map(|m| Role::Machine(&m.id))
+            })
+            .or_else(|| (self.roster.words.signer == signer).then_some(Role::Words))
+    }
+
+    /// `old` is the link before, when it is there. Whoever is the same as in it
+    /// is not checked again, because that is the slowest part.
+    fn read(bytes: &[u8], old: Option<&Self>) -> Result<Self, Refused> {
+        if bytes.len() > MOST_CHANGE {
+            return Err(Refused::NotReadable);
+        }
+        let mut reader = Reader::new(bytes);
+        reader.version()?;
+        let by = read_signer(&mut reader)?;
+        let signature = Signature::from_bytes(reader.array()?);
+        by.check(LINK, reader.rest(), &signature)?;
+        let by_words = reader.array()?;
+        let content = reader.rest();
+
+        let before = MembersName::read(&mut reader)?;
+        let number = u64::from_be_bytes(reader.array()?);
+        let main = MainPublic::read(&mut reader)?;
+        let words = read_device(&mut reader)?;
+        let words_by = read_signer(&mut reader)?;
+        let mut people = |kind| {
+            let count = usize::from(u16::from_be_bytes(reader.array()?));
+            if count > MOST_MEMBERS {
+                return Err(Refused::NotReadable);
+            }
+            let mut old = old.map_or(&[][..], |old| old.roster.of(kind)).iter();
+            let one = |_| {
+                let bytes = reader.slice(Member::LENGTH)?;
+                let same = old.find(|m| m.is(bytes)).cloned();
+                let new = || Member::read(&mut Reader::new(bytes)).map(Arc::new);
+                same.map_or_else(new, Ok)
+            };
+            (0..count).map(one).collect::<Result<Vec<_>, _>>()
+        };
+        let (devices, machines) = (people(Kind::Device)?, people(Kind::Machine)?);
+        let copy = reader.array()?;
+        let words_letter = reader.array()?;
+        let letters = devices.iter().map(|_| reader.array());
+        let letters = letters.collect::<Result<_, _>>()?;
+        let past = match number {
+            1 => Past::read(&mut reader)?,
+            _ => Past::default(),
+        };
+        reader.end()?;
+
+        let with_words = by_words != [0; Signature::LENGTH];
+        if with_words {
+            let signature = Signature::from_bytes(by_words);
+            words.signer.check(NEW_WORDS, content, &signature)?;
+        }
+        let roster = Roster {
+            before,
             number,
-            list: number,
             main,
-            recovery,
+            words,
+            words_by,
             devices,
             machines,
-            recovered: None,
-        }
-    }
-
-    /// Goes up with each change.
-    pub fn number(&self) -> u64 {
-        self.number
-    }
-
-    /// The number of the list of devices that belongs to it. It is lower than
-    /// [`number`](Self::number) when somebody came in with the words since then.
-    pub fn list(&self) -> u64 {
-        self.list
-    }
-
-    /// The main key that is used now.
-    pub fn main(&self) -> KeyName {
-        self.main
-    }
-
-    pub fn recovery(&self) -> Signer {
-        self.recovery
-    }
-
-    pub fn devices(&self) -> &[Member] {
-        &self.devices
-    }
-
-    pub fn machines(&self) -> &[Member] {
-        &self.machines
-    }
-
-    /// The device that came in with the 24 words. Show it to the user on every
-    /// device, and ask whether that was them.
-    pub fn recovered(&self) -> Option<&Member> {
-        self.recovered.as_ref()
-    }
-
-    /// Who is this? Nobody else may connect. Also compare the id.
-    pub fn role(&self, signer: &Signer) -> Option<Role<'_>> {
-        let find = |list: &'_ [Member]| list.iter().position(|member| member.signer == *signer);
-        if let Some(at) = find(&self.devices) {
-            return Some(Role::Device(&self.devices[at].id));
-        }
-        if let Some(at) = find(&self.machines) {
-            return Some(Role::Machine(&self.machines[at].id));
-        }
-        match &self.recovered {
-            Some(member) if member.signer == *signer => Some(Role::Recovered(&member.id)),
-            _ => (self.recovery == *signer).then_some(Role::Words),
-        }
-    }
-
-    pub(crate) fn is_device(&self, signer: &Signer) -> bool {
-        matches!(self.role(signer), Some(Role::Device(_)))
-    }
-
-    /// For a new device that has only the 24 words: the signed members that let
-    /// it in. It replaces a device that came in the same way before.
-    pub fn with_words(&self, words: &RecoveryKey, new: Member) -> Result<Vec<u8>, CannotLock> {
-        if words.signer() != self.recovery {
-            return Err(CannotLock::OtherWords);
-        }
-        let next = Self {
-            number: self.number + 1,
-            recovered: Some(new),
-            ..self.clone()
+            past,
         };
-        if !next.makes_sense() {
-            return Err(CannotLock::AlreadyKnown);
+        // The device that signs a link stays in it, and so does the one that set
+        // the words, until there are new ones.
+        if !roster.is_device(by) || !roster.is_device(roster.words_by) {
+            return Err(Refused::BadChange);
         }
-        Ok(next.sign_with(&words.signing()))
+        Ok(Self {
+            roster,
+            by,
+            with_words,
+            copy,
+            words_letter,
+            letters,
+            name: MembersName::of(bytes),
+            bytes: bytes.to_vec(),
+        })
     }
 
-    /// For the server. `self` is what counts now.
-    pub fn open_next(&self, signed: &[u8]) -> Result<Self, Refused> {
-        let (next, by) = self.open_by_known(signed)?;
-        check_number(self.number, next.number, || *self == next)?;
-        self.allows(&next, &by)
-            .then_some(next)
-            .ok_or(Refused::BadList)
+    pub(crate) fn is_copy(&self, bytes: &[u8]) -> bool {
+        part_hash(bytes) == self.copy
     }
 
-    /// For a device, which may already have these.
-    pub(crate) fn open_same_or_next(&self, signed: &[u8]) -> Result<Self, Refused> {
-        let (next, _) = self.open_by_known(signed)?;
-        if next == *self {
-            return Ok(next);
-        }
-        self.open_next(signed)
+    pub(crate) fn is_letter_for(&self, signer: Signer, bytes: &[u8]) -> bool {
+        let mut letters = self.devices().iter().zip(&self.letters);
+        letters.any(|(m, letter)| m.device.signer == signer && part_hash(bytes) == *letter)
+    }
+}
+
+/// All links from the first one on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Chain {
+    links: Vec<Arc<Members>>,
+    past: Past,
+    /// Everybody who was ever here.
+    ids: HashMap<Id, Signer>,
+    /// The same, and all words.
+    signers: HashSet<Signer>,
+}
+
+impl Chain {
+    pub fn read<'a>(links: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, Refused> {
+        let mut links = links.into_iter();
+        let first = links.next().ok_or(Refused::NotReadable)?;
+        let mut chain = Self::begin(Members::read(first, None)?)?;
+        links.try_for_each(|link| chain.add(link))?;
+        Ok(chain)
     }
 
-    /// For a new server, and for one that comes back from an old backup. The
-    /// user allows this on the server itself, for example with a one-time code.
-    /// The number can be any, and the signer must be one of the devices.
-    pub fn start(signed: &[u8]) -> Result<Self, Refused> {
-        let (members, signer) = Self::open(signed)?;
-        members
-            .is_device(&signer)
-            .then_some(members)
-            .ok_or(Refused::UnknownDevice)
-    }
-
-    /// Reads what this server accepted before, from its own database. It asks
-    /// nobody whether the signer may do this, so never use it for anything else.
-    pub fn read_accepted(signed: &[u8]) -> Result<Self, Refused> {
-        Self::open(signed).map(|(members, _)| members)
-    }
-
-    /// Do these belong to the list with the members `own`? Somebody may have
-    /// come in with the words since then.
-    pub(crate) fn belong_to(&self, own: &Self) -> bool {
-        let without_recovered = Self {
-            number: own.number,
-            recovered: None,
-            ..self.clone()
+    /// The rules for the first link. The words sign it too, because they are new
+    /// in it. Only the device that makes it is there.
+    fn begin(first: Members) -> Result<Self, Refused> {
+        let roster = &first.roster;
+        let mut chain = Self {
+            links: Vec::new(),
+            past: roster.past.clone(),
+            ids: HashMap::new(),
+            signers: HashSet::from([roster.words.signer]),
         };
-        self.number >= own.number && without_recovered == *own
+        let former = roster.past.former.iter().map(|(_, m)| m);
+        let people_fit = former.chain(roster.everybody()).all(|m| {
+            let fits = chain.can_start(&m.id, m.device.signer);
+            chain.remember(m);
+            fits
+        });
+        let is_first = roster.number == 1 && roster.before == MembersName::FIRST;
+        let alone = roster.everybody().count() == 1;
+        if !(is_first && alone && first.with_words && people_fit) {
+            return Err(Refused::BadChange);
+        }
+        chain.links.push(Arc::new(first));
+        Ok(chain)
     }
 
-    pub(crate) fn sign(&self, signing: &SigningKey) -> Result<Vec<u8>, CannotLock> {
-        self.is_device(&signing.signer())
-            .then(|| self.sign_with(signing))
-            .ok_or(CannotLock::OtherSigner)
+    /// The next link, with all rules between two links. This is the only way to
+    /// a longer chain.
+    pub fn add(&mut self, link: &[u8]) -> Result<(), Refused> {
+        let next = Members::read(link, Some(self.head()))?;
+        let (old, new, by) = (&self.head().roster, &next.roster, next.by);
+        if new.before != self.head().name || new.number != old.number + 1 {
+            return Err(Refused::OtherMembers);
+        }
+        if !old.is_device(by) {
+            return Err(Refused::UnknownDevice);
+        }
+        // Whoever is not the same as before is new. The device that signs says
+        // that it added this one. Nobody gets another receiver or id, and nobody
+        // is two things at once. There is at most one, so that a link of a bad
+        // device does not cost much more than an honest one, for everybody and
+        // for ever.
+        let [left, came] = old.compare(new);
+        let people_fit = came.len() <= 1
+            && came.iter().all(|(_, m)| {
+                let signer = m.device.signer;
+                let is_new = self.is_new(&m.id, signer) && signer != new.words.signer;
+                is_new && m.added_by == by
+            });
+        // New words prove that the one who set them has them. Without this, the
+        // server alone could make up a chain with the public half of the words.
+        let new_words = new.words != old.words;
+        let words_by = if new_words { by } else { old.words_by };
+        let words_fit = new.words_by == words_by
+            && next.with_words == new_words
+            && !(new_words && self.knows_signer(new.words.signer));
+        // Whoever leaves knows the main key, and old words can open it.
+        let removed = left.iter().any(|(kind, _)| *kind == Kind::Device);
+        let main_fits = if new.main == old.main {
+            !removed && !new_words
+        } else {
+            new.main.epoch == old.main.epoch + 1
+        };
+        if !(people_fit && words_fit && main_fits) {
+            return Err(Refused::BadChange);
+        }
+        let came = came.into_iter().map(|(_, m)| m.clone());
+        for m in came.collect::<Vec<_>>() {
+            self.remember(&m);
+        }
+        self.signers.insert(next.roster.words.signer);
+        let old = self.links.last().expect("a chain has a first link");
+        self.past.step(&old.roster, &next.roster);
+        self.links.push(Arc::new(next));
+        Ok(())
     }
 
-    fn sign_with(&self, signing: &SigningKey) -> Vec<u8> {
-        let content = self.write();
-        Writer::with_space(97 + content.len())
+    /// Adds a link that may be known already.
+    pub fn take(&mut self, link: &[u8]) -> Result<(), Refused> {
+        match self.knows(MembersName::of(link)) {
+            true => Ok(()),
+            false => self.add(link),
+        }
+    }
+
+    pub fn head(&self) -> &Members {
+        self.links.last().expect("a chain has a first link")
+    }
+
+    pub fn links(&self) -> &[Arc<Members>] {
+        &self.links
+    }
+
+    pub fn past(&self) -> &Past {
+        &self.past
+    }
+
+    fn link(&self, name: MembersName) -> Option<&Members> {
+        let mut links = self.links.iter().rev();
+        links.find(|link| link.name == name).map(Arc::as_ref)
+    }
+
+    pub fn knows(&self, name: MembersName) -> bool {
+        self.link(name).is_some()
+    }
+
+    fn remember(&mut self, m: &Member) {
+        self.ids.insert(m.id.clone(), m.device.signer);
+        self.signers.insert(m.device.signer);
+    }
+
+    pub fn knows_signer(&self, signer: Signer) -> bool {
+        self.signers.contains(&signer)
+    }
+
+    /// Neither the id nor the signer was ever here.
+    pub fn is_new(&self, id: &Id, signer: Signer) -> bool {
+        !self.ids.contains_key(id) && !self.knows_signer(signer)
+    }
+
+    /// A new start is made by somebody new, or by somebody who was here with the
+    /// same id and signer.
+    pub fn can_start(&self, id: &Id, signer: Signer) -> bool {
+        self.ids.get(id) == Some(&signer) || self.is_new(id, signer)
+    }
+
+    /// Count (4), and each link with its length (4).
+    pub fn write(&self, out: Writer) -> Writer {
+        write_many(out, &self.links, |out, link| out.part(&link.bytes))
+    }
+
+    pub fn read_from(reader: &mut Reader<'_>) -> Result<Self, Refused> {
+        Self::read(read_many(reader, usize::MAX, Reader::part)?)
+    }
+}
+
+/// What the server shows to one member. All of it is from the same moment.
+#[derive(Debug, Clone, Default)]
+pub struct ServerView<'a> {
+    /// At least the links that this member does not have, oldest first. The last
+    /// one is the newest that the server has, also when the member knows it.
+    pub links: Vec<&'a [u8]>,
+    /// The letter for this device, and the copy. A machine needs neither.
+    pub letter: Option<&'a [u8]>,
+    pub copy: Option<&'a [u8]>,
+    /// The last uses of the 24 words.
+    pub let_ins: Vec<&'a [u8]>,
+}
+
+impl ServerView<'_> {
+    pub(crate) fn newest(&self) -> Result<MembersName, Refused> {
+        let newest = self.links.last().ok_or(Refused::NotReadable)?;
+        Ok(MembersName::of(newest))
+    }
+}
+
+/// Somebody with the 24 words let this one in. It may only read, and only until
+/// the next link. It is not a member, so no machine takes orders from it.
+///
+/// The server keeps the last ones also after the next link, and shows them to
+/// everybody. So each device sees that somebody used the words. An app saves
+/// which ones it has shown.
+///
+/// | Bytes | Field |
+/// | --- | --- |
+/// | 1 | version, now 1 |
+/// | 64 | signature of the words, over the rest |
+/// | 32 | name of the link that was the newest |
+/// | 16 | id |
+/// | 32 | signer |
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LetIn {
+    pub id: Id,
+    pub signer: Signer,
+    /// The number of the link that was the newest.
+    pub number: u64,
+}
+
+impl LetIn {
+    fn lock(words: &RecoveryKey, head: MembersName, id: &Id, signer: Signer) -> Vec<u8> {
+        let content = Writer::with_space(80)
+            .add(&head.0)
+            .id(id)
+            .add(&signer.to_bytes())
+            .finish_public();
+        let signature = words.signing().sign(LET_IN, &content);
+        Writer::with_space(145)
             .add(&[VERSION])
-            .add(&signing.signer().to_bytes())
-            .add(&signing.sign(MEMBERS, &content).to_bytes())
+            .add(&signature.to_bytes())
             .add(&content)
             .finish_public()
     }
 
-    /// The rules for a next one, apart from its number.
-    fn allows(&self, next: &Self, by: &Signer) -> bool {
-        if *by == self.recovery {
-            // The words let one device in, and change nothing else.
-            let without = Self {
-                number: self.number,
-                recovered: self.recovered.clone(),
-                ..next.clone()
-            };
-            return next.recovered.is_some() && without == *self;
-        }
-        let removed = |old: &Member| !next.devices.contains(old);
-        let needs_new_main = self.devices.iter().any(removed) || next.recovery != self.recovery;
-        next.is_device(by)
-            && next.recovered.is_none()
-            && next.list == next.number
-            && main_fits(
-                &self.main,
-                &next.main,
-                next.number - self.number,
-                needs_new_main,
-            )
-    }
-
-    fn open_by_known(&self, signed: &[u8]) -> Result<(Self, Signer), Refused> {
-        check_size(signed, MOST_MEMBERS)?;
-        let mut reader = Reader::new(signed);
+    /// The words that counted at that time signed it.
+    pub(crate) fn open(chain: &Chain, bytes: &[u8]) -> Result<Self, Refused> {
+        let mut reader = Reader::new(bytes);
         reader.version()?;
-        let signer: [u8; 32] = reader.array()?;
-        let mut known = self.devices.iter().map(|member| &member.signer);
-        known
-            .any(|known| known.to_bytes() == signer)
-            .then_some(())
-            .or_else(|| (self.recovery.to_bytes() == signer).then_some(()))
-            .ok_or(Refused::UnknownDevice)?;
-        Self::open(signed)
-    }
-
-    /// Checks the signature, but not who signed.
-    fn open(signed: &[u8]) -> Result<(Self, Signer), Refused> {
-        check_size(signed, MOST_MEMBERS)?;
-        let mut reader = Reader::new(signed);
-        reader.version()?;
-        let signer = read_signer(&mut reader)?;
         let signature = Signature::from_bytes(reader.array()?);
         let content = reader.rest();
-        signer.check(MEMBERS, content, &signature)?;
-        let mut reader = Reader::new(content);
-        let members = Self::read(&mut reader)?;
+        let link = chain.link(MembersName::read(&mut reader)?);
+        let link = link.ok_or(Refused::OtherMembers)?;
+        let words = link.roster.words.signer;
+        words.check(LET_IN, content, &signature)?;
+        let who = Self {
+            id: reader.id()?,
+            signer: read_signer(&mut reader)?,
+            number: link.number(),
+        };
         reader.end()?;
-        Ok((members, signer))
-    }
-
-    fn write(&self) -> Vec<u8> {
-        let write =
-            |writer: Writer, member: &Member| writer.id(&member.id).add(&member.signer.to_bytes());
-        let writer = Writer::with_space(MOST_MEMBERS)
-            .add(&self.number.to_be_bytes())
-            .add(&self.list.to_be_bytes())
-            .add(&self.main.to_bytes())
-            .add(&self.recovery.to_bytes());
-        let writer = write_list(writer, &self.devices, write);
-        let writer = write_list(writer, &self.machines, write);
-        match &self.recovered {
-            None => writer.add(&[0]),
-            Some(member) => write(writer.add(&[1]), member),
-        }
-        .finish_public()
-    }
-
-    fn read(reader: &mut Reader<'_>) -> Result<Self, Refused> {
-        let read = |reader: &mut Reader<'_>| {
-            Ok(Member {
-                id: reader.id()?,
-                signer: read_signer(reader)?,
-            })
-        };
-        let members = Self {
-            number: read_number(reader)?,
-            list: read_number(reader)?,
-            main: KeyName::read(reader)?,
-            recovery: read_signer(reader)?,
-            devices: read_list(reader, read)?,
-            machines: read_list(reader, read)?,
-            recovered: match reader.array()? {
-                [0] => None,
-                [1] => Some(read(reader)?),
-                _ => return Err(Refused::NotReadable),
-            },
-        };
-        members
-            .makes_sense()
-            .then_some(members)
-            .ok_or(Refused::BadList)
-    }
-
-    /// At least one device, and nobody twice.
-    fn makes_sense(&self) -> bool {
-        let everybody = || {
-            let known = self.devices.iter().chain(&self.machines);
-            known.chain(&self.recovered)
-        };
-        let twice = everybody().enumerate().any(|(at, member)| {
-            member.signer == self.recovery
-                || everybody()
-                    .take(at)
-                    .any(|other| other.id == member.id || other.signer == member.signer)
-        });
-        !self.devices.is_empty() && self.list <= self.number && !twice
+        Ok(who)
     }
 }
 
-/// Everything that changes together. The server saves all of it, or nothing.
+/// The next link, with the private copy and the letters.
+///
+/// Save it before you send it. Nothing in it is secret, and it changes nothing
+/// on the device that made it. The device follows it like everybody else, when
+/// the server has it. Give it to [`DeviceList::follow`] too. So this device gets
+/// a main key that it made itself, also when the server shows it only later links.
+/// Throw the change away when [`status`](Self::status) is not `Pending`, and the
+/// new list is saved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
-    members: Vec<u8>,
+    link: Members,
+    parts: Locked,
+}
+
+/// The copy and the letters of one link. The link has a hash of each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Locked {
     copy: Vec<u8>,
-    older: Option<Vec<u8>>,
-    backup: Option<Vec<u8>>,
-    lists: Vec<(Id, Vec<u8>)>,
+    for_words: Vec<u8>,
+    letters: Vec<Vec<u8>>,
+}
+
+impl Locked {
+    fn letter_for(&self, link: &Members, device: Signer) -> Option<&[u8]> {
+        let mut letters = link.devices().iter().zip(&self.letters);
+        letters
+            .find(|(m, _)| m.device.signer == device)
+            .map(|(_, letter)| letter.as_slice())
+    }
+
+    fn write(&self, out: Writer) -> Writer {
+        let out = out.part(&self.copy).part(&self.for_words);
+        let letters = self.letters.iter();
+        letters.fold(out, |out, letter| out.part(letter))
+    }
+
+    /// Refuses parts that do not belong to the link.
+    fn read(link: &Members, mut reader: Reader<'_>) -> Result<Self, Refused> {
+        let mut part = |expected: &[u8; 32]| {
+            let part = reader.part()?;
+            (part_hash(part) == *expected)
+                .then(|| part.to_vec())
+                .ok_or(Refused::BadChange)
+        };
+        let copy = part(&link.copy)?;
+        let for_words = part(&link.words_letter)?;
+        let letters = link.letters.iter().map(part).collect::<Result<_, _>>()?;
+        reader.end()?;
+        Ok(Self {
+            copy,
+            for_words,
+            letters,
+        })
+    }
+}
+
+/// What became of a change after a crash. See [`Change::status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeStatus {
+    /// The server has it, maybe with later ones after it.
+    Accepted,
+    /// The server did not show it yet. Send the same one again. Do not make
+    /// another one instead, because this one may still arrive.
+    Pending,
+    /// Somebody else was faster. Forget it, and make a new one. New words in it
+    /// do not count: tell the user to throw them away.
+    Different,
 }
 
 impl Change {
-    /// For a device. `old` is the list that it has now, `new` the planned one,
-    /// and `server` the newest members, from which `new` was made. To fill a new
-    /// server, all three are the same list.
-    ///
-    /// `words` are needed when they are new. Without them, a new main key has no
-    /// backup yet: remind the user until [`backup_name`] is the newest one.
-    pub fn new(
-        old: &DeviceList,
-        new: &DeviceList,
-        server: &Members,
-        signing: &SigningKey,
+    /// Locks the main key for everybody, and signs. `words` are there when they
+    /// are new in this link.
+    pub(crate) fn lock(
+        roster: &Roster,
+        main: &MainKey,
+        copy: Vec<u8>,
+        by: &SigningKey,
         words: Option<&RecoveryKey>,
     ) -> Result<Self, CannotLock> {
-        if words.is_none() && new.recovery() != Some(server.recovery) {
-            return Err(CannotLock::WordsNeeded);
+        let secret = main.lock().to_secret_bytes();
+        let letter = |to: Receiver| to.lock(LETTER, secret.as_slice());
+        let for_words = letter(roster.words.receiver)?;
+        let letters = roster.devices.iter().map(|m| letter(m.device.receiver));
+        let letters = letters.collect::<Result<Vec<_>, _>>()?;
+
+        let people = |out: Writer, people: &[Arc<Member>]| {
+            let count = u16::try_from(people.len()).expect("the caller checked the number");
+            let out = out.add(&count.to_be_bytes());
+            people.iter().fold(out, |out, m| m.write(out))
+        };
+        let out = roster.main.write(
+            Writer::with_space(1024)
+                .add(&roster.before.0)
+                .add(&roster.number.to_be_bytes()),
+        );
+        let out = write_device(out, &roster.words).add(&roster.words_by.to_bytes());
+        let out = people(people(out, &roster.devices), &roster.machines)
+            .add(&part_hash(&copy))
+            .add(&part_hash(&for_words));
+        let out = letters.iter().fold(out, |out, l| out.add(&part_hash(l)));
+        let content = match roster.number {
+            1 => roster.past.write(out),
+            _ => out,
         }
-        let older = (new.main() != old.main())
-            .then(|| new.main_key()?.lock_older(old.main_key()?))
-            .transpose()?;
-        let lists = new
-            .everybody()
-            .map(|known| Ok((known.id.clone(), new.lock(signing, known)?)))
-            .collect::<Result<_, CannotLock>>()?;
+        .finish_public();
+
+        let by_words = words.map_or([0; Signature::LENGTH], |words| {
+            words.signing().sign(NEW_WORDS, &content).to_bytes()
+        });
+        let signed = [&by_words[..], &content].concat();
+        let bytes = Writer::with_space(97 + signed.len())
+            .add(&[VERSION])
+            .add(&by.signer().to_bytes())
+            .add(&by.sign(LINK, &signed).to_bytes())
+            .add(&signed)
+            .finish_public();
         Ok(Self {
-            members: new.members()?.sign(signing)?,
-            copy: new.copy_for_recovery()?,
-            older,
-            backup: words.map(|words| new.backup(words)).transpose()?,
-            lists,
+            link: Members::read(&bytes, None).map_err(|_| CannotLock::BadChange)?,
+            parts: Locked {
+                copy,
+                for_words,
+                letters,
+            },
         })
     }
 
-    /// For the server, with the members that count now.
-    pub fn open_next(now: &Members, bytes: &[u8]) -> Result<(Self, Members), Refused> {
-        let change = Self::from_bytes(bytes)?;
-        let next = now.open_next(&change.members)?;
-        change.check(&next, Some(now))?;
-        Ok((change, next))
+    pub fn link(&self) -> &Members {
+        &self.link
     }
 
-    /// For the server, when the user starts it on the server itself. See
-    /// [`Members::start`].
-    pub fn open_start(bytes: &[u8]) -> Result<(Self, Members), Refused> {
-        let change = Self::from_bytes(bytes)?;
-        let members = Members::start(&change.members)?;
-        change.check(&members, None)?;
-        Ok((change, members))
-    }
-
-    /// The signed members, for the server to keep and to show.
-    pub fn members(&self) -> &[u8] {
-        &self.members
-    }
-
-    /// The copy of the list for a device that comes back with the words.
     pub fn copy(&self) -> &[u8] {
-        &self.copy
+        &self.parts.copy
     }
 
-    /// The main key before the new one. See [`older_names`].
-    pub fn older(&self) -> Option<&[u8]> {
-        self.older.as_deref()
+    pub fn letter_for(&self, device: Signer) -> Option<&[u8]> {
+        self.parts.letter_for(&self.link, device)
     }
 
-    pub fn backup(&self) -> Option<&[u8]> {
-        self.backup.as_deref()
-    }
-
-    /// A list for each device and machine, locked for this one only.
-    pub fn lists(&self) -> &[(Id, Vec<u8>)] {
-        &self.lists
-    }
-
-    pub fn list_for(&self, id: &Id) -> Option<&[u8]> {
-        let mut lists = self.lists.iter();
-        lists
-            .find(|(other, _)| other == id)
-            .map(|(_, list)| list.as_slice())
+    /// `list` is the list of this device after it followed the server.
+    pub fn status(&self, list: &DeviceList) -> ChangeStatus {
+        if list.knows(self.link.name) {
+            ChangeStatus::Accepted
+        } else if list.members().name == self.link.roster.before {
+            ChangeStatus::Pending
+        } else {
+            ChangeStatus::Different
+        }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let space = 200
-            + self
-                .lists
-                .iter()
-                .map(|(_, list)| 20 + list.len())
-                .sum::<usize>();
-        let writer = Writer::with_space(space + self.members.len() + self.copy.len())
-            .add(&[VERSION])
-            .part(&self.members)
-            .part(&self.copy)
-            .part(self.older().unwrap_or_default())
-            .part(self.backup().unwrap_or_default());
-        let count = u16::try_from(self.lists.len()).expect("at most 200 lists");
-        let writer = writer.add(&count.to_be_bytes());
-        self.lists
-            .iter()
-            .fold(writer, |writer, (id, list)| writer.id(id).part(list))
-            .finish_public()
+        let space = 1024 + self.link.bytes.len() + self.parts.copy.len();
+        let out = Writer::with_space(space).add(&[VERSION]);
+        self.parts.write(out.part(&self.link.bytes)).finish_public()
     }
 
-    fn from_bytes(bytes: &[u8]) -> Result<Self, Refused> {
-        check_size(bytes, MOST_CHANGE)?;
-        let mut reader = Reader::new(bytes);
-        reader.version()?;
-        let some = |part: &[u8]| (!part.is_empty()).then(|| part.to_vec());
-        let members = reader.part()?.to_vec();
-        let copy = reader.part()?.to_vec();
-        let (older, backup) = (some(reader.part()?), some(reader.part()?));
-        let count = u16::from_be_bytes(reader.array()?);
-        if usize::from(count) > 2 * MOST_KNOWN {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Refused> {
+        if bytes.len() > MOST_CHANGE {
             return Err(Refused::NotReadable);
         }
-        let lists = (0..count)
-            .map(|_| Ok((reader.id()?, reader.part()?.to_vec())))
-            .collect::<Result<_, Refused>>()?;
-        reader.end()?;
+        let mut reader = Reader::new(bytes);
+        reader.version()?;
+        let link = Members::read(reader.part()?, None)?;
+        let parts = Locked::read(&link, reader)?;
+        Ok(Self { link, parts })
+    }
+}
+
+/// Everything that the server knows about the members. It saves this after each
+/// change in one step, before it answers.
+///
+/// What the server must do besides:
+/// - Ask for the [`role`](Self::role) of everybody who connects, and do for this
+///   one only what [`Role`] says. After a change, cut every connection that has
+///   another role now.
+/// - Take only a few changes in a minute, and after a change of one device let
+///   the others go first. Otherwise a device in the wrong hands makes one change
+///   after the other, and nobody has the time to remove it.
+/// - Take entries and envelopes only from the machine that they name. An entry
+///   that is sent again takes the place of the old one with the same number.
+/// - Keep what a former machine wrote, until a device wants it to go.
+/// - Slow down everybody who proves to have the words, before it checks a
+///   signature.
+/// - After a start from a backup, take no change until the user agreed on the
+///   machine of the server. Somebody who was removed since then is still in the
+///   old list. When this one is faster than a device with the newest list, only
+///   a new start helps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerState {
+    chain: Chain,
+    /// The parts of the newest link. They are missing after
+    /// [`catch_up`](Self::catch_up), until the next change.
+    parts: Option<Locked>,
+    /// Oldest first.
+    let_ins: Vec<(LetIn, Vec<u8>)>,
+}
+
+impl ServerState {
+    /// A new chain. The server calls this only after the user allowed it on the
+    /// machine of the server. There is no other proof that it is really the user.
+    pub fn start(change: &[u8]) -> Result<Self, Refused> {
+        let Change { link, parts } = Change::from_bytes(change)?;
         Ok(Self {
-            members,
-            copy,
-            older,
-            backup,
-            lists,
+            chain: Chain::begin(link)?,
+            parts: Some(parts),
+            let_ins: Vec::new(),
         })
     }
 
-    /// Is everything there? The server cannot read the lists, but it sees when
-    /// one is missing.
-    fn check(&self, next: &Members, now: Option<&Members>) -> Result<(), Refused> {
-        let everybody = next.devices.iter().chain(&next.machines);
-        let all_lists = everybody
-            .map(|member| &member.id)
-            .eq(self.lists.iter().map(|(id, _)| id))
-            && self.lists.iter().all(|(_, list)| !list.is_empty());
-        let main_is_new = now.is_some_and(|now| now.main != next.main);
-        let words_are_new = now.is_some_and(|now| now.recovery != next.recovery);
-        let good_older = match &self.older {
-            Some(older) => older_names(older)?.0 == next.main,
-            None => !main_is_new,
+    /// The next link. The same one sent again is fine, because an answer can
+    /// get lost.
+    pub fn apply(&mut self, change: &[u8]) -> Result<(), Refused> {
+        let Change { link, parts } = Change::from_bytes(change)?;
+        if link.name != self.head().name {
+            self.chain.add(&link.bytes)?;
+        }
+        self.parts = Some(parts);
+        Ok(())
+    }
+
+    /// For a server that came back from a backup. A device that knows more
+    /// ([`Refused::Older`]) sends its next links ([`DeviceList::links`]), again
+    /// and again until the server has all of them, and then a change
+    /// ([`apply`](Self::apply)).
+    ///
+    /// One call takes at most 100 links, which can be full ones. Do all calls on
+    /// a copy, and save it after the change. In between, the newest link may be
+    /// one from before a removal, and the removed device could go on from there.
+    pub fn catch_up(&mut self, links: &[&[u8]]) -> Result<(), Refused> {
+        let size = links.iter().map(|link| link.len()).sum::<usize>();
+        if links.len() > MOST_LINKS || size > MOST_CHANGE {
+            return Err(Refused::NotReadable);
+        }
+        let mut chain = self.chain.clone();
+        links.iter().try_for_each(|link| chain.take(link))?;
+        if chain.head().name != self.head().name {
+            self.parts = None;
+        }
+        self.chain = chain;
+        Ok(())
+    }
+
+    pub fn head(&self) -> &Members {
+        self.chain.head()
+    }
+
+    /// For a member that has the links up to `number`. 0 gives all of them, for
+    /// a new device or machine.
+    pub fn view(&self, member: Signer, number: u64) -> ServerView<'_> {
+        let links = self.chain.links();
+        let known = usize::try_from(number).unwrap_or(usize::MAX);
+        let links = links[known.min(links.len() - 1)..].iter();
+        let parts = self.parts.as_ref();
+        let letter = parts.and_then(|parts| parts.letter_for(self.head(), member));
+        ServerView {
+            links: links.map(|link| link.to_bytes()).collect(),
+            letter,
+            copy: letter.and_then(|_| parts.map(|parts| parts.copy.as_slice())),
+            let_ins: self.let_ins.iter().map(|(_, bytes)| &**bytes).collect(),
+        }
+    }
+
+    /// Lets somebody in who has the words. There is only one at a time, and the
+    /// next change ends it.
+    pub fn let_in(&mut self, bytes: &[u8]) -> Result<(), Refused> {
+        let who = LetIn::open(&self.chain, bytes)?;
+        if who.number != self.head().number() {
+            return Err(Refused::ListChanged);
+        }
+        // Nobody who was removed comes in like this under the old name.
+        if !self.chain.is_new(&who.id, who.signer) {
+            return Err(Refused::BadChange);
+        }
+        self.let_ins.retain(|(known, _)| *known != who);
+        self.let_ins.push((who, bytes.to_vec()));
+        let old = self.let_ins.len().saturating_sub(MOST_LET_INS);
+        self.let_ins.drain(..old);
+        Ok(())
+    }
+
+    /// `None` is a stranger.
+    pub fn role(&self, signer: Signer) -> Option<Role<'_>> {
+        let is_former = || {
+            let mut former = self.chain.past().former.iter();
+            former.any(|(_, m)| m.device.signer == signer)
         };
-        let good_backup = match &self.backup {
-            Some(backup) => backup_name(backup)? == next.main,
-            None => !words_are_new,
+        let let_in = self
+            .let_ins
+            .last()
+            .filter(|(who, _)| who.signer == signer && who.number == self.head().number());
+        self.head()
+            .role(signer)
+            .or_else(|| let_in.map(|(who, _)| Role::LetIn(&who.id)))
+            .or_else(|| is_former().then_some(Role::Removed))
+    }
+
+    /// For the one who typed the 24 words, on the own device and never on the
+    /// server. The bytes of the server come first through
+    /// [`from_bytes`](Self::from_bytes), which checks the whole chain. `id` and
+    /// `signer` are new ones.
+    pub fn ask_to_be_let_in(
+        &self,
+        words: &RecoveryKey,
+        id: &Id,
+        signer: Signer,
+    ) -> Result<Vec<u8>, CannotLock> {
+        if words.public() != self.head().roster.words {
+            return Err(CannotLock::OtherWords);
+        }
+        self.chain
+            .is_new(id, signer)
+            .then(|| LetIn::lock(words, self.head().name, id, signer))
+            .ok_or(CannotLock::AlreadyKnown)
+    }
+
+    /// Opens everything with the 24 words, on the own device like
+    /// [`ask_to_be_let_in`](Self::ask_to_be_let_in). The list reads every
+    /// session, and a new chain can start from it
+    /// ([`DeviceList::start_again`]). It changes nothing in the old chain,
+    /// because whoever typed the words is no member there.
+    ///
+    /// Ask the list whether it [is complete](DeviceList::is_complete). A device
+    /// in the wrong hands can leave something out of the copy, or write nonsense.
+    /// Then older main keys and names are missing. They come back with the next
+    /// change of another device.
+    ///
+    /// The letter for the words can only be opened with the words. So when a
+    /// device in the wrong hands writes nonsense into it, no other device sees
+    /// that. The next change of another device writes it again. Until then the
+    /// words open nothing, and this names the device that did it.
+    pub fn restore(&self, words: &RecoveryKey) -> Result<DeviceList, Refused> {
+        let head = self.head();
+        if words.public() != head.roster.words {
+            return Err(Refused::OtherKey);
+        }
+        let bad = || Refused::BadPartFrom(Box::new(head.by));
+        let parts = self.parts.as_ref().ok_or_else(bad)?;
+        let main = open_main(&words.lock_key(), head, &parts.for_words).map_err(|_| bad())?;
+        Ok(DeviceList::recover(self.chain.clone(), main, &parts.copy))
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let parts = self.parts.as_ref().map_or(Vec::new(), |parts| {
+            parts.write(Writer::with_space(1024)).finish_public()
+        });
+        let out = Writer::with_space(1024).add(&[VERSION]);
+        let out = self.chain.write(out).part(&parts);
+        write_many(out, &self.let_ins, |out, (_, bytes)| out.part(bytes)).finish_public()
+    }
+
+    /// Checks everything again. So it is also for somebody with the 24 words,
+    /// who gets these bytes from a server that is not trusted.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Refused> {
+        let mut reader = Reader::new(bytes);
+        reader.version()?;
+        let chain = Chain::read_from(&mut reader)?;
+        let parts = match reader.part()? {
+            [] => None,
+            parts => Some(Locked::read(chain.head(), Reader::new(parts))?),
         };
-        (all_lists && good_older && good_backup && copy_name(&self.copy)? == next.main)
-            .then_some(())
-            .ok_or(Refused::NotComplete)
+        let let_ins = read_many(&mut reader, MOST_LET_INS, |reader| {
+            let bytes = reader.part()?;
+            Ok((LetIn::open(&chain, bytes)?, bytes.to_vec()))
+        })?;
+        reader.end()?;
+        Ok(Self {
+            chain,
+            parts,
+            let_ins,
+        })
     }
 }
 
-/// `next` must be higher than `own`, but not too far.
-pub(crate) fn check_number(own: u64, next: u64, is_same: impl Fn() -> bool) -> Result<(), Refused> {
-    match next.checked_sub(own) {
-        Some(0) if !is_same() => Err(Refused::TwoLists),
-        None | Some(0) => Err(Refused::Older),
-        Some(1..=MOST_STEPS) => Ok(()),
-        Some(_) => Err(Refused::BadList),
-    }
+fn part_hash(part: &[u8]) -> [u8; 32] {
+    hash(PART, part)
 }
 
-/// The main key stays, or its epoch goes up, by at most as much as the number.
-pub(crate) fn main_fits(old: &KeyName, new: &KeyName, steps: u64, needs_new_main: bool) -> bool {
-    match new.epoch().checked_sub(old.epoch()) {
-        Some(0) => old == new && !needs_new_main,
-        Some(up) => up <= steps,
-        None => false,
-    }
+pub(crate) fn read_signer(reader: &mut Reader<'_>) -> Result<Signer, Refused> {
+    Signer::from_bytes(reader.array()?).map_err(|_| Refused::NotReadable)
 }
 
-fn check_size(bytes: &[u8], most: usize) -> Result<(), Refused> {
-    (bytes.len() <= most)
-        .then_some(())
-        .ok_or(Refused::NotReadable)
+pub(crate) fn write_device(out: Writer, device: &DeviceId) -> Writer {
+    out.add(&device.signer.to_bytes())
+        .add(&device.receiver.to_bytes())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        devices::Kind,
-        testing::{Person, family, known, with_a_changed_bit},
-    };
+pub(crate) fn read_device(reader: &mut Reader<'_>) -> Result<DeviceId, Refused> {
+    Ok(DeviceId {
+        signer: read_signer(reader)?,
+        receiver: Receiver::from_bytes(reader.array()?).map_err(|_| Refused::NotReadable)?,
+    })
+}
 
-    fn change(by: &Person, next: &DeviceList) -> Vec<u8> {
-        Change::new(&by.list, next, &by.server(), &by.keys.signing, None)
-            .unwrap()
-            .to_bytes()
+/// The number of things (4), and then each of them.
+pub(crate) fn write_many<T>(
+    out: Writer,
+    items: &[T],
+    write: impl Fn(Writer, &T) -> Writer,
+) -> Writer {
+    let count = u32::try_from(items.len()).expect("nobody has so many");
+    items.iter().fold(out.add(&count.to_be_bytes()), write)
+}
+
+pub(crate) fn read_many<'a, T>(
+    reader: &mut Reader<'a>,
+    most: usize,
+    read: impl Fn(&mut Reader<'a>) -> Result<T, Refused>,
+) -> Result<Vec<T>, Refused> {
+    let count = u32::from_be_bytes(reader.array()?) as usize;
+    if count > most {
+        return Err(Refused::NotReadable);
     }
-
-    /// The members of a list, signed by somebody who may not be in it.
-    fn signed(members: &Members, by: &SigningKey) -> Vec<u8> {
-        members.sign_with(by)
-    }
-
-    #[test]
-    fn the_server_knows_what_everybody_may_do() {
-        let ([mac, phone, _, vps], words) = family();
-        let server = mac.server();
-        let role = |signer| server.role(&signer);
-        assert_eq!(role(phone.signer()), Some(Role::Device(&phone.known.id)));
-        assert_eq!(role(vps.signer()), Some(Role::Machine(&vps.known.id)));
-        assert_eq!(role(words.signer()), Some(Role::Words));
-        assert_eq!(role(SigningKey::random().signer()), None);
-        assert_eq!(server.main(), mac.list.main().name());
-        assert_eq!((server.number(), server.list()), (4, 4));
-    }
-
-    #[test]
-    fn a_stranger_cannot_tell_the_server_to_let_somebody_in() {
-        let ([mut mac, phone, tablet, vps], _) = family();
-        let server = mac.server();
-        let next = mac.adds("friend").members().unwrap();
-        // A stranger, and a machine that somebody took over.
-        for signing in [&SigningKey::random(), &vps.keys.signing] {
-            let refused = server.open_next(&signed(&next, signing));
-            assert_eq!(refused, Err(Refused::UnknownDevice));
-        }
-        // It writes the name of the Mac on it.
-        let mut lie = signed(&next, &vps.keys.signing);
-        lie[1..33].copy_from_slice(&mac.signer().to_bytes());
-        assert_eq!(server.open_next(&lie), Err(Refused::BadSignature));
-        for bad in with_a_changed_bit(&signed(&next, &mac.keys.signing)) {
-            assert!(server.open_next(&bad).is_err());
-        }
-
-        // The Mac removes the phone, and the server cuts it off.
-        let before = signed(&server, &mac.keys.signing);
-        let removed = mac.removes(&phone);
-        let (_, server) = Change::open_next(&server, &change(&mac, &removed)).unwrap();
-        assert_eq!(server.role(&phone.signer()), None);
-        assert!(server.is_device(&tablet.signer()));
-        // The phone cannot come back, and an older one does not count.
-        let back = phone.adds("friend").members().unwrap();
-        let refused = server.open_next(&signed(&back, &phone.keys.signing));
-        assert_eq!(refused, Err(Refused::UnknownDevice));
-        assert_eq!(server.open_next(&before), Err(Refused::Older));
-        mac.list = removed;
-        let newest = signed(&server, &mac.keys.signing);
-        assert_eq!(server.open_next(&newest), Err(Refused::Older));
-    }
-
-    /// Each of these is signed by a good device that has a bad program.
-    #[test]
-    fn members_that_break_a_rule_are_refused() {
-        let ([mac, phone, _, vps], _) = family();
-        let server = mac.server();
-        let good = mac.adds("watch").members().unwrap();
-        let check = |change: &dyn Fn(&mut Members), why: Refused| {
-            let mut bad = good.clone();
-            change(&mut bad);
-            let refused = server.open_next(&signed(&bad, &mac.keys.signing));
-            assert_eq!(refused, Err(why), "{bad:?}");
-        };
-        let new_main = mac.list.with_new_main(&server).unwrap().main().name();
-        let bad = || Refused::BadList;
-        // The signer is missing, although there is a new main key.
-        check(
-            &|members| {
-                members.devices.remove(0);
-                members.main = new_main;
-            },
-            bad(),
-        );
-        // Nobody at all.
-        check(&|members| members.devices.clear(), bad());
-        // Somebody was removed, or the words are new, with the old main key.
-        check(&|members| drop(members.devices.remove(1)), bad());
-        check(
-            &|members| members.recovery = SigningKey::random().signer(),
-            bad(),
-        );
-        // Another main key with the same epoch.
-        let other = DeviceList::first(known("x").1, &RecoveryKey::random());
-        check(&|members| members.main = other.main().name(), bad());
-        check(&|members| members.number = 4 + 1001, bad());
-        check(&|members| members.number = u64::MAX, bad());
-        check(&|members| members.list = 4, bad());
-        // A device lets somebody in as if they had the words.
-        let guest = known("guest").1.member();
-        check(&|members| members.recovered = Some(guest.clone()), bad());
-        // Somebody is in it twice, with only one thing the same.
-        for place in [&phone.known, &vps.known] {
-            let same_id = Member {
-                id: place.id.clone(),
-                ..known("x").1.member()
-            };
-            let same_signer = Member {
-                signer: place.device.signer,
-                ..known("x").1.member()
-            };
-            for new in [same_id, same_signer] {
-                check(&|members| members.devices.push(new.clone()), bad());
-                check(&|members| members.machines.push(new.clone()), bad());
-            }
-        }
-        let words = Member {
-            signer: server.recovery,
-            ..known("x").1.member()
-        };
-        check(&|members| members.devices.push(words.clone()), bad());
-        // One more than fits.
-        let many = (0..=MOST_KNOWN - 4).map(|_| known("x").1.member());
-        let many = many.collect::<Vec<_>>();
-        check(
-            &|members| members.devices.extend(many.clone()),
-            Refused::NotReadable,
-        );
-        assert!(server.open_next(&signed(&good, &mac.keys.signing)).is_ok());
-    }
-
-    #[test]
-    fn a_message_that_is_too_long_is_refused_before_anything_else() {
-        let ([mac, ..], _) = family();
-        let server = mac.server();
-        // A shorter one is from an unknown device.
-        let long = |length| vec![1; length];
-        let refused = server.open_next(&long(MOST_MEMBERS));
-        assert_eq!(refused, Err(Refused::UnknownDevice));
-        let refused = server.open_next(&long(MOST_MEMBERS + 1));
-        assert_eq!(refused, Err(Refused::NotReadable));
-        assert!(Members::start(&long(MOST_MEMBERS + 1)).is_err());
-        // The parts of this change are good, only its size is not.
-        let mut change = Change::from_bytes(&change(&mac, &mac.adds("watch"))).unwrap();
-        change.lists[0].1 = vec![1; MOST_CHANGE];
-        let refused = Change::open_next(&server, &change.to_bytes());
-        assert_eq!(refused, Err(Refused::NotReadable));
-    }
-
-    #[test]
-    fn the_server_lets_only_one_of_two_changes_through() {
-        let ([mac, phone, ..], _) = family();
-        let first = change(&mac, &mac.adds("watch"));
-        let second = change(&phone, &phone.adds("laptop"));
-        let (_, server) = Change::open_next(&mac.server(), &first).unwrap();
-        let refused = Change::open_next(&server, &second);
-        assert_eq!(refused, Err(Refused::TwoLists));
-    }
-
-    #[test]
-    fn a_change_has_everything_for_everybody() {
-        let ([mac, phone, mut tablet, mut vps], words) = family();
-        let next = mac.removes(&phone);
-        let bytes = change(&mac, &next);
-        let (change, server) = Change::open_next(&mac.server(), &bytes).unwrap();
-        assert_eq!(change.to_bytes(), bytes);
-        for person in [&mut tablet, &mut vps] {
-            let list = change.list_for(&person.known.id).unwrap();
-            person.get(list).unwrap();
-            assert_eq!(person.list.number(), 5);
-        }
-        assert_eq!(change.list_for(&phone.known.id), None);
-        let main = next.main_key().unwrap();
-        let older = main.open_older(change.older().unwrap()).unwrap();
-        assert_eq!(Ok(&older), mac.list.main_key());
-        let copy = DeviceList::recover(main, change.copy()).unwrap();
-        assert_eq!(copy, next);
-        // The user did not type the words, so there is no backup yet.
-        assert_eq!(change.backup(), None);
-        let read = Members::read_accepted(change.members());
-        assert_eq!(read.as_ref(), Ok(&server));
-
-        let signing = &mac.keys.signing;
-        let with_words = Change::new(&mac.list, &next, &mac.server(), signing, Some(&words));
-        let backup = with_words.unwrap().backup().unwrap().to_vec();
-        assert_eq!(backup_name(&backup), Ok(server.main()));
-    }
-
-    /// Saved completely or not at all: the server refuses a change that would
-    /// leave somebody behind.
-    #[test]
-    fn a_change_with_a_missing_part_is_refused() {
-        let ([mac, phone, ..], _) = family();
-        let next = mac.removes(&phone);
-        let good = Change::from_bytes(&change(&mac, &next)).unwrap();
-        let before = change(&mac, &mac.adds("watch"));
-        let before = Change::from_bytes(&before).unwrap();
-        let other_older = {
-            let other = DeviceList::first(known("x").1, &RecoveryKey::random());
-            let other_next = other.with_new_main(&other.members().unwrap()).unwrap();
-            let older = other_next.main_key().unwrap();
-            older.lock_older(other.main_key().unwrap()).unwrap()
-        };
-        let check = |change: &dyn Fn(&mut Change)| {
-            let mut bad = good.clone();
-            change(&mut bad);
-            let refused = Change::open_next(&mac.server(), &bad.to_bytes());
-            assert_eq!(refused, Err(Refused::NotComplete));
-        };
-        check(&|change| drop(change.lists.pop()));
-        check(&|change| change.lists.push((Id::random(), vec![1])));
-        check(&|change| change.lists[0].0 = Id::random());
-        check(&|change| change.lists[1].1.clear());
-        check(&|change| change.older = None);
-        check(&|change| change.older = Some(other_older.clone()));
-        // The copy for the old main key.
-        check(&|change| change.copy = before.copy.clone());
-        assert!(Change::open_next(&mac.server(), &good.to_bytes()).is_ok());
-        let mut empty = good.clone();
-        empty.copy.clear();
-        assert!(Change::open_next(&mac.server(), &empty.to_bytes()).is_err());
-    }
-
-    #[test]
-    fn new_words_need_a_backup() {
-        let ([mac, ..], old_words) = family();
-        let words = RecoveryKey::random();
-        let server = mac.server();
-        let next = mac.list.with_new_words(&words, &server).unwrap();
-        let make = |words| Change::new(&mac.list, &next, &server, &mac.keys.signing, words);
-        assert_eq!(make(None), Err(CannotLock::WordsNeeded));
-        assert_eq!(make(Some(&old_words)), Err(CannotLock::OtherWords));
-        let good = make(Some(&words)).unwrap();
-        let mut bad = good.clone();
-        bad.backup = None;
-        let refused = Change::open_next(&server, &bad.to_bytes());
-        assert_eq!(refused, Err(Refused::NotComplete));
-        bad.backup = Some(mac.list.backup(&old_words).unwrap());
-        let refused = Change::open_next(&server, &bad.to_bytes());
-        assert_eq!(refused, Err(Refused::NotComplete));
-        let (_, server) = Change::open_next(&server, &good.to_bytes()).unwrap();
-        assert_eq!(server.role(&words.signer()), Some(Role::Words));
-        assert_eq!(server.role(&old_words.signer()), None);
-    }
-
-    #[test]
-    fn the_words_let_one_device_in_and_give_no_control() {
-        let ([mac, _, tablet, _], words) = family();
-        let server = mac.server();
-        let (thief, new) = known("thief");
-        let member = new.member();
-        let refused = server.with_words(&RecoveryKey::random(), member.clone());
-        assert_eq!(refused, Err(CannotLock::OtherWords));
-        let refused = server.with_words(&words, tablet.known.member());
-        assert_eq!(refused, Err(CannotLock::AlreadyKnown));
-        let let_in = server.with_words(&words, member.clone()).unwrap();
-        let server = server.open_next(&let_in).unwrap();
-        let role = server.role(&member.signer);
-        assert_eq!(role, Some(Role::Recovered(&member.id)));
-        assert_eq!((server.number(), server.list()), (5, 4));
-
-        // Every other device sees it.
-        let seen = tablet.list.check_members(&let_in).unwrap();
-        assert_eq!(seen.recovered(), Some(&member));
-        // It can neither change the members nor let more people in.
-        let mut own = mac.adds("friend").members().unwrap();
-        (own.number, own.list) = (6, 6);
-        let refused = server.open_next(&signed(&own, &thief.signing));
-        assert_eq!(refused, Err(Refused::UnknownDevice));
-        // The words themselves change nothing else.
-        for change in [
-            |members: &mut Members| drop(members.devices.remove(1)),
-            |members: &mut Members| drop(members.machines.pop()),
-            |members: &mut Members| members.devices.push(known("x").1.member()),
-            |members: &mut Members| members.recovery = SigningKey::random().signer(),
-            |members: &mut Members| members.recovered = None,
-            |members: &mut Members| members.list = 5,
-        ] {
-            let mut bad = server.clone();
-            bad.number += 1;
-            change(&mut bad);
-            let refused = server.open_next(&signed(&bad, &words.signing()));
-            assert_eq!(refused, Err(Refused::BadList));
-        }
-
-        // The user says that it was somebody else, and takes new words.
-        let new_words = RecoveryKey::random();
-        let next = tablet.list.with_new_words(&new_words, &seen).unwrap();
-        assert_eq!(next.number(), 6);
-        let signing = &tablet.keys.signing;
-        let change = Change::new(&tablet.list, &next, &seen, signing, Some(&new_words));
-        let change = change.unwrap().to_bytes();
-        let (_, server) = Change::open_next(&server, &change).unwrap();
-        assert_eq!(server.role(&member.signer), None);
-        assert_eq!(server.role(&words.signer()), None);
-    }
-
-    /// The new phone of the user came in with the words. The Mac adds it.
-    #[test]
-    fn a_device_that_came_in_with_the_words_can_become_a_normal_one() {
-        let ([mac, ..], words) = family();
-        let (_, new) = known("new phone");
-        let let_in = mac.server().with_words(&words, new.member()).unwrap();
-        let seen = mac.list.check_members(&let_in).unwrap();
-        let next = mac.list.with(Kind::Device, new.clone(), &seen).unwrap();
-        let change = Change::new(&mac.list, &next, &seen, &mac.keys.signing, None);
-        let (_, server) = Change::open_next(&seen, &change.unwrap().to_bytes()).unwrap();
-        let role = server.role(&new.device.signer);
-        assert_eq!(role, Some(Role::Device(&new.id)));
-        assert_eq!(server.recovered(), None);
-    }
-
-    /// The server says that everybody but the Mac was removed.
-    #[test]
-    fn a_device_does_not_believe_the_server_alone() {
-        let ([mac, phone, ..], _) = family();
-        let mut made_up = mac.server();
-        made_up.number = 5;
-        made_up.list = 5;
-        made_up.devices.truncate(1);
-        made_up.machines.clear();
-        made_up.main = mac.removes(&phone).main().name();
-        let by_server = signed(&made_up, &SigningKey::random());
-        let refused = mac.list.check_members(&by_server);
-        assert_eq!(refused, Err(Refused::UnknownDevice));
-        // Its own newest ones are fine, and older ones are noticed.
-        let own = signed(&mac.server(), &phone.keys.signing);
-        assert_eq!(mac.list.check_members(&own), Ok(mac.server()));
-        let mut newer = mac.list;
-        newer = newer.with_new_main(&newer.members().unwrap()).unwrap();
-        assert_eq!(newer.check_members(&own), Err(Refused::Older));
-    }
-
-    /// Not even from the own database: nobody could change such members again.
-    #[test]
-    fn members_without_any_device_are_never_read() {
-        let ([mac, ..], _) = family();
-        let mut empty = mac.server();
-        assert!(Members::read_accepted(&signed(&empty, &mac.keys.signing)).is_ok());
-        empty.devices.clear();
-        let refused = Members::read_accepted(&signed(&empty, &mac.keys.signing));
-        assert_eq!(refused, Err(Refused::BadList));
-        let mut lie = mac.server();
-        lie.list = lie.number + 1;
-        let refused = Members::read_accepted(&signed(&lie, &mac.keys.signing));
-        assert_eq!(refused, Err(Refused::BadList));
-    }
-
-    #[test]
-    fn a_new_server_takes_any_number_but_only_from_a_device_in_it() {
-        let ([mac, phone, ..], words) = family();
-        let mut list = mac.server();
-        (list.number, list.list) = (1004, 1004);
-        let good = signed(&list, &mac.keys.signing);
-        assert_eq!(Members::start(&good), Ok(list.clone()));
-        for by in [&SigningKey::random(), &words.signing()] {
-            let refused = Members::start(&signed(&list, by));
-            assert_eq!(refused, Err(Refused::UnknownDevice));
-        }
-        // The Mac fills a new server with everything.
-        let signing = &mac.keys.signing;
-        let change = Change::new(&mac.list, &mac.list, &mac.server(), signing, Some(&words));
-        let change = change.unwrap().to_bytes();
-        let (change, server) = Change::open_start(&change).unwrap();
-        assert_eq!(server, mac.server());
-        assert_eq!(change.lists().len(), 4);
-        assert!(server.is_device(&phone.signer()));
-        let mut bad = change;
-        bad.lists.pop();
-        let refused = Change::open_start(&bad.to_bytes());
-        assert_eq!(refused, Err(Refused::NotComplete));
-    }
+    (0..count).map(|_| read(reader)).collect()
 }

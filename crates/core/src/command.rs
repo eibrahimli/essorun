@@ -3,7 +3,7 @@
 //! The server passes both on. It cannot read them, and what it makes up,
 //! changes, repeats, sends to another machine or sends later is refused. A
 //! command counts for 10 minutes. Only a change of the list of devices also
-//! reaches a machine that was off for longer (see [`crate::devices`]).
+//! reaches a machine that was off for longer (see [`crate::members`]).
 //!
 //! [`LockedCommand`]:
 //!
@@ -26,13 +26,14 @@
 //! | the rest, locked | the content |
 //!
 //! The content is the id of the command (16), the machine (16), the moment
-//! (8, milliseconds since 1970) and the request as JSON.
+//! (8, milliseconds since 1970), the name of the newest link that the device
+//! has (32), and the request as JSON.
 //!
 //! [`LockedAnswer`] is a letter for the device that asked, with the label
 //! `essorun/answer/1`. Its content is the id of the command (16) and the reply
 //! as JSON.
 
-use std::{collections::BTreeMap, fmt};
+use std::{collections::HashSet, fmt};
 
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -41,9 +42,11 @@ use crate::{
     CannotLock, Refused, Sender,
     api::{Moment, Reply, Request},
     bytes::{ID, Reader, VERSION, Writer},
+    devices::DeviceList,
     id::Id,
-    keys::{LockKey, Receiver, Signer, SigningKey},
+    keys::{DeviceKeys, LockKey, Signer, SigningKey},
     letter,
+    members::{MembersName, Role},
     sign::Label,
 };
 
@@ -56,18 +59,13 @@ const MINUTE: i64 = 60 * 1000;
 const OLDEST: i64 = 10 * MINUTE;
 /// Two clocks are never exactly the same.
 const MOST_AHEAD: i64 = 10 * MINUTE;
-/// How long after `sent` a daemon remembers a command: 25 hours.
-///
-/// The command could count until 10 minutes after `sent`. When the daemon
-/// forgets it by its own clock, and this clock is then set back by up to a day,
-/// it shows a time that is still 1 hour after `sent`. So the command is too old,
-/// and 50 minutes are left for clocks that are a little wrong.
-const REMEMBERED: i64 = 25 * 60 * MINUTE;
-
 /// What a device asks of a machine.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Command {
-    /// Made by the device. The same command sent again keeps its id.
+    /// Made by the device. Each id counts once, also when the machine refuses the
+    /// command. (When the machine could not save it, see [`SeenCommands`].) To try
+    /// again, make a new command. The request inside has an id of its own, so
+    /// nothing is done twice.
     pub id: Id,
     pub from: Signer,
     /// The machine.
@@ -89,26 +87,30 @@ impl fmt::Debug for Command {
 }
 
 impl Command {
-    /// `signing` is the key of this device, and `daemon` belongs to the machine
-    /// in `to`.
+    /// With the newest list of this device.
     pub fn lock(
         &self,
         signing: &SigningKey,
-        daemon: &Receiver,
+        list: &DeviceList,
     ) -> Result<LockedCommand, CannotLock> {
+        let head = list.members();
+        let (Some(_), Some(daemon)) = (head.device(self.from), head.machine(&self.to)) else {
+            return Err(CannotLock::NotInList);
+        };
         if signing.signer() != self.from {
             return Err(CannotLock::OtherSigner);
         }
         let request = to_json(&self.request)?;
-        let content = Writer::with_space(2 * ID + 8 + request.len())
+        let content = Writer::with_space(2 * ID + 40 + request.len())
             .id(&self.id)
             .id(&self.to)
             .add(&self.sent.0.to_be_bytes())
+            .add(&head.name().to_bytes())
             .add(&request)
             .finish();
         Ok(LockedCommand {
             machine: self.to.clone(),
-            letter: letter::lock(COMMAND, signing, daemon, &content)?,
+            letter: letter::lock(COMMAND, signing, &daemon.device.receiver, &content)?,
         })
     }
 }
@@ -142,24 +144,34 @@ impl LockedCommand {
         })
     }
 
-    /// For the daemon. `known_devices` are the devices of the user, without the
-    /// removed ones and without other machines. `seen` remembers the command,
-    /// so a good one opens only once.
+    /// For the daemon, with its newest list. After a start, it follows the server
+    /// before it opens the first command. A machine that is not in its own list
+    /// takes no command from anybody.
+    ///
+    /// A machine that was set back to an old backup is like one that did not hear
+    /// of a removal yet: a bad server can hide it, also when the machine
+    /// confirmed it before.
     pub fn open(
         &self,
-        key: &LockKey,
+        keys: &DeviceKeys,
         machine: &Id,
-        known_devices: &[Signer],
+        list: &DeviceList,
         now: Moment,
         seen: &mut impl SeenCommands,
     ) -> Result<Command, Refused> {
-        let (from, content) = letter::open(COMMAND, key, known_devices, &self.letter)?;
-        let mut reader = Reader::new(&content);
-        let (id, to) = (reader.id()?, reader.id()?);
-        let sent = Moment(i64::from_be_bytes(reader.array()?));
-        if to != *machine || self.machine != *machine {
+        if self.machine != *machine {
             return Err(Refused::OtherMachine);
         }
+        if list.present_signer(machine) != Some(keys.signing.signer()) {
+            return Err(Refused::Removed);
+        }
+        let devices = list.members().devices().iter();
+        let known = devices.map(|m| m.device.signer).collect::<Vec<_>>();
+        let (from, content) = letter::open(COMMAND, &keys.lock, &known, &self.letter)?;
+        let mut reader = Reader::new(&content);
+        let id = reader.id()?;
+        let to = reader.array::<ID>()?;
+        let sent = Moment(i64::from_be_bytes(reader.array()?));
         let sender = || {
             Box::new(Sender {
                 command: id.clone(),
@@ -167,44 +179,56 @@ impl LockedCommand {
             })
         };
         let age = now.0.saturating_sub(sent.0);
+        // It comes first, so that a refused command never runs later. A wrong time
+        // may be right some day.
+        match seen.remember(&id, from) {
+            Ok(true) => {}
+            Ok(false) => return Err(Refused::Repeated(sender())),
+            Err(NotSaved) => return Err(Refused::NotSaved(sender())),
+        }
+        if to.as_slice() != machine.as_str().as_bytes() {
+            return Err(Refused::OtherMachine);
+        }
         if age > OLDEST {
             return Err(Refused::TooOld(sender()));
         }
         if age < -MOST_AHEAD {
             return Err(Refused::FromTheFuture(sender()));
         }
+        if !list.knows(MembersName::read(&mut reader)?) {
+            return Err(Refused::OtherList(sender(), list.members().name()));
+        }
         let request =
             serde_json::from_slice(reader.rest()).map_err(|_| Refused::UnknownRequest(sender()))?;
-        let until = Moment(sent.0.saturating_add(REMEMBERED));
-        match seen.remember(&id, until) {
-            Ok(true) => Ok(Command {
-                id,
-                from,
-                to,
-                sent,
-                request,
-            }),
-            Ok(false) => Err(Refused::Repeated(sender())),
-            Err(NotSaved) => Err(Refused::NotSaved(sender())),
-        }
+        Ok(Command {
+            id,
+            from,
+            to: machine.clone(),
+            sent,
+            request,
+        })
     }
 }
 
 /// The commands that a daemon already received. The server could send an old
 /// one again, and a lost connection does the same by accident.
 ///
-/// A daemon may forget a command when its clock is after `until`. This is safe
-/// when the clock is set back later by up to a day. To be safe with any clock,
-/// it also saves the latest `until` that it ever forgot, and answers `false` for
-/// everything that is not later than that. [`SeenInMemory`] shows how.
+/// **A daemon does not forget one after some time**, because its clock can be
+/// wrong. Each needs about 50 bytes, so 1,000 commands on each day are less than
+/// 20 MB in a year. It may forget the ones from a device that is not in the list any
+/// more, because this device never comes back.
+///
+/// **When the disk is full**, nothing can be saved, also not that a command was
+/// refused. So a daemon keeps the ids of these commands in memory, and answers
+/// `false` for them until it ends. Only when it ends within 10 minutes, the server
+/// can send such a command again, and then it runs.
 pub trait SeenCommands {
-    /// `true` when this command is new. It must be saved before the command does
-    /// anything, best together with the first thing that it does. So it is still
-    /// known after a restart.
-    fn remember(&mut self, command: &Id, until: Moment) -> Result<bool, NotSaved>;
+    /// Saves the id, also when the command is refused after that. `false` when it
+    /// is there already. It must be on the disk before this returns.
+    fn remember(&mut self, command: &Id, from: Signer) -> Result<bool, NotSaved>;
 }
 
-/// For example because the disk is full. The command does not run then.
+/// For example because the disk is full. The command does not run.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the command could not be saved")]
 pub struct NotSaved;
@@ -212,29 +236,11 @@ pub struct NotSaved;
 /// Forgets everything when the program ends. For tests and examples only: a
 /// daemon needs a saved list, or it runs a command again after a restart.
 #[derive(Debug, Default)]
-pub struct SeenInMemory {
-    until: BTreeMap<Id, Moment>,
-    /// The latest `until` of everything that was forgotten.
-    forgotten: Option<Moment>,
-}
-
-impl SeenInMemory {
-    pub fn forget_old(&mut self, now: Moment) {
-        let forgotten = &mut self.forgotten;
-        self.until.retain(|_, until| {
-            let keep = *until >= now;
-            if !keep {
-                *forgotten = (*forgotten).max(Some(*until));
-            }
-            keep
-        });
-    }
-}
+pub struct SeenInMemory(HashSet<Id>);
 
 impl SeenCommands for SeenInMemory {
-    fn remember(&mut self, command: &Id, until: Moment) -> Result<bool, NotSaved> {
-        let is_later = self.forgotten.is_none_or(|forgotten| until > forgotten);
-        Ok(is_later && self.until.insert(command.clone(), until).is_none())
+    fn remember(&mut self, command: &Id, _: Signer) -> Result<bool, NotSaved> {
+        Ok(self.0.insert(command.clone()))
     }
 }
 
@@ -259,18 +265,25 @@ impl fmt::Debug for Answer {
 }
 
 impl Answer {
-    /// `signing` is the key of the daemon, and `device` the one that asked.
+    /// For the daemon, with its newest list. `device` asked for it. Somebody who
+    /// was removed gets no answer any more, also not to an old question.
     pub fn lock(
         &self,
         signing: &SigningKey,
-        device: &Receiver,
+        list: &DeviceList,
+        device: Signer,
     ) -> Result<LockedAnswer, CannotLock> {
+        let head = list.members();
+        if !matches!(head.role(signing.signer()), Some(Role::Machine(_))) {
+            return Err(CannotLock::OtherSigner);
+        }
+        let device = head.device(device).ok_or(CannotLock::NotInList)?;
         let reply = to_json(&self.reply)?;
         let content = Writer::with_space(ID + reply.len())
             .id(&self.command)
             .add(&reply)
             .finish();
-        letter::lock(ANSWER, signing, device, &content).map(LockedAnswer)
+        letter::lock(ANSWER, signing, &device.device.receiver, &content).map(LockedAnswer)
     }
 }
 
@@ -287,9 +300,16 @@ impl LockedAnswer {
         Self(bytes.to_vec())
     }
 
-    /// For the device that sent `command` to the machine of `daemon`.
-    pub fn open(&self, key: &LockKey, daemon: &Signer, command: &Id) -> Result<Answer, Refused> {
-        let (_, content) = letter::open(ANSWER, key, &[*daemon], &self.0)?;
+    /// Only from the present machine with this id.
+    pub fn open(
+        &self,
+        key: &LockKey,
+        list: &DeviceList,
+        machine: &Id,
+        command: &Id,
+    ) -> Result<Answer, Refused> {
+        let daemon = list.present_signer(machine).ok_or(Refused::UnknownDevice)?;
+        let (_, content) = letter::open(ANSWER, key, &[daemon], &self.0)?;
         let mut reader = Reader::new(&content);
         let id = reader.id()?;
         if id != *command {
@@ -310,11 +330,14 @@ fn to_json(content: &impl Serialize) -> Result<Zeroizing<Vec<u8>>, CannotLock> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{keys::DeviceKeys, testing::with_a_changed_bit};
+    use crate::{
+        devices::{Edit, Kind},
+        testing::{Mac, with_a_changed_bit},
+    };
 
     /// A phone, a machine and a clock.
     struct Try {
-        phone: DeviceKeys,
+        phone: Mac,
         daemon: DeviceKeys,
         machine: Id,
         now: Moment,
@@ -323,10 +346,12 @@ mod tests {
 
     impl Try {
         fn new() -> Self {
+            let mut phone = Mac::new();
+            let (daemon, vps) = phone.add(Kind::Machine, "vps");
             Self {
-                phone: DeviceKeys::random(),
-                daemon: DeviceKeys::random(),
-                machine: Id::random(),
+                phone,
+                daemon,
+                machine: vps.id,
                 now: Moment(1_800_000_000_000),
                 seen: SeenInMemory::default(),
             }
@@ -335,7 +360,7 @@ mod tests {
         fn command(&self) -> Command {
             Command {
                 id: Id::random(),
-                from: self.phone.signing.signer(),
+                from: self.phone.keys.signing.signer(),
                 to: self.machine.clone(),
                 sent: self.now,
                 request: Request::Say {
@@ -355,14 +380,30 @@ mod tests {
 
         fn lock(&self, command: &Command) -> LockedCommand {
             command
-                .lock(&self.phone.signing, &self.daemon.lock.receiver())
+                .lock(&self.phone.keys.signing, &self.phone.list)
                 .unwrap()
         }
 
+        /// A letter with any content, from anybody.
+        fn forge(&self, by: &SigningKey, content: &[u8]) -> LockedCommand {
+            let daemon = self.daemon.lock.receiver();
+            LockedCommand {
+                machine: self.machine.clone(),
+                letter: letter::lock(COMMAND, by, &daemon, content).unwrap(),
+            }
+        }
+
+        fn content(&self, command: &Command) -> Writer {
+            Writer::with_space(0)
+                .id(&command.id)
+                .id(&command.to)
+                .add(&command.sent.0.to_be_bytes())
+                .add(&self.phone.list.members().name().to_bytes())
+        }
+
         fn open(&mut self, locked: &LockedCommand) -> Result<Command, Refused> {
-            let known = [self.phone.signing.signer()];
-            let (key, seen) = (&self.daemon.lock, &mut self.seen);
-            locked.open(key, &self.machine, &known, self.now, seen)
+            let (keys, list) = (&self.daemon, &self.phone.list);
+            locked.open(keys, &self.machine, list, self.now, &mut self.seen)
         }
     }
 
@@ -379,31 +420,29 @@ mod tests {
     fn a_command_from_the_server_is_refused() {
         let mut t = Try::new();
         // The server knows every public key, but no secret one.
-        let server = DeviceKeys::random();
-        let mut command = t.command();
-        command.from = server.signing.signer();
-        let receiver = t.daemon.lock.receiver();
-        let locked = command.lock(&server.signing, &receiver).unwrap();
+        let server = SigningKey::random();
+        let command = t.command();
+        let json = to_json(&command.request).unwrap();
+        let content = t.content(&command).add(&json).finish();
+        let good = t.forge(&t.phone.keys.signing, &content);
+        let locked = t.forge(&server, &content);
         assert_eq!(t.open(&locked), Err(Refused::UnknownDevice));
 
         // It names the phone as the signer, and signs with its own key.
-        let content = Writer::with_space(0)
-            .id(&command.id)
-            .id(&command.to)
-            .add(&command.sent.0.to_be_bytes())
-            .add(&to_json(&command.request).unwrap())
-            .finish();
-        let signature = server.signing.sign(COMMAND, &content);
+        let signature = server.sign(COMMAND, &content);
         let letter = Writer::with_space(0)
-            .add(&t.phone.signing.signer().to_bytes())
+            .add(&command.from.to_bytes())
             .add(&signature.to_bytes())
             .add(&content)
             .finish();
+        let receiver = t.daemon.lock.receiver();
         let locked = LockedCommand {
             machine: t.machine.clone(),
             letter: receiver.lock(COMMAND, &letter).unwrap(),
         };
         assert_eq!(t.open(&locked), Err(Refused::BadSignature));
+        // The same content from the phone runs.
+        assert_eq!(t.open(&good), Ok(command));
     }
 
     #[test]
@@ -421,28 +460,47 @@ mod tests {
     #[test]
     fn a_command_for_another_machine_is_refused() {
         let mut t = Try::new();
+        let (_, pi) = t.phone.add(Kind::Machine, "pi");
         let mut command = t.command();
-        command.to = Id::random();
+        command.to = pi.id.clone();
         let mut locked = t.lock(&command);
         assert_eq!(t.open(&locked), Err(Refused::OtherMachine));
         // The server writes the right machine on the outside.
         locked.machine = t.machine.clone();
+        assert_eq!(t.open(&locked), Err(Refused::CannotOpen));
+        // The device locks it for the wrong machine.
+        let json = to_json(&command.request).unwrap();
+        let content = t.content(&command).add(&json).finish();
+        let locked = t.forge(&t.phone.keys.signing, &content);
         assert_eq!(t.open(&locked), Err(Refused::OtherMachine));
         // And a good command with the wrong machine on the outside.
         let mut locked = t.lock(&t.command());
-        locked.machine = Id::random();
+        locked.machine = pi.id.clone();
         assert_eq!(t.open(&locked), Err(Refused::OtherMachine));
+        // Nobody can send something to a machine that is not in the list.
+        command.to = Id::random();
+        let refused = command.lock(&t.phone.keys.signing, &t.phone.list);
+        assert_eq!(refused, Err(CannotLock::NotInList));
     }
 
     #[test]
     fn unknown_and_removed_devices_are_refused() {
         let mut t = Try::new();
-        let locked = t.lock(&t.command());
-        let (tablet, now) = (SigningKey::random().signer(), t.now);
-        for known in [&[][..], &[tablet]] {
-            let refused = locked.open(&t.daemon.lock, &t.machine, known, now, &mut t.seen);
-            assert_eq!(refused, Err(Refused::UnknownDevice));
-        }
+        let (tablet, known) = t.phone.add(Kind::Device, "tablet");
+        let command = Command {
+            from: tablet.signing.signer(),
+            ..t.command()
+        };
+        let list = t.phone.list.clone();
+        let locked = command.lock(&tablet.signing, &list).unwrap();
+        t.phone.change(Edit::Remove {
+            signers: &[known.device.signer],
+            words: None,
+        });
+        assert_eq!(t.open(&locked), Err(Refused::UnknownDevice));
+        // It ran before.
+        t.phone.list = list;
+        assert_eq!(t.open(&locked), Ok(command));
     }
 
     #[test]
@@ -458,6 +516,7 @@ mod tests {
         assert_eq!(refused.sender(), Some(&*sender));
         assert!(refused.to_string().contains("automatic time"));
         t.now = Moment(start - 10 * MINUTE - 1);
+        t.seen = SeenInMemory::default();
         let refused = t.open(&locked).unwrap_err();
         assert_eq!(refused, Refused::FromTheFuture(sender));
         assert!(refused.to_string().contains("automatic time"));
@@ -466,6 +525,23 @@ mod tests {
             t.seen = SeenInMemory::default();
             assert!(t.open(&locked).is_ok());
         }
+    }
+
+    #[test]
+    fn a_refused_command_stays_refused_after_the_clock_catches_up() {
+        let mut t = Try::new();
+        let mut command = t.command();
+        command.sent = Moment(t.now.0 + 10 * MINUTE + 1);
+        let locked = t.lock(&command);
+        let sender = t.sender(&command);
+        assert_eq!(t.open(&locked), Err(Refused::FromTheFuture(sender.clone())));
+
+        t.now = command.sent;
+        assert_eq!(t.open(&locked), Err(Refused::Repeated(sender)));
+
+        command.id = Id::random();
+        let locked = t.lock(&command);
+        assert_eq!(t.open(&locked), Ok(command));
     }
 
     #[test]
@@ -483,138 +559,95 @@ mod tests {
         }
     }
 
-    /// Forgets by its clock only, without the safety net of [`SeenInMemory`].
-    #[derive(Default)]
-    struct ByClock(BTreeMap<Id, Moment>);
-
-    impl SeenCommands for ByClock {
-        fn remember(&mut self, command: &Id, until: Moment) -> Result<bool, NotSaved> {
-            Ok(self.0.insert(command.clone(), until).is_none())
-        }
-    }
-
-    /// Every 10 minutes for two days, the clock is set back by 0 to 24 hours,
-    /// and the server sends the command again.
     #[test]
-    fn a_repeated_command_is_refused_also_when_the_clock_is_set_back_by_a_day() {
-        let t = Try::new();
-        let known = [t.phone.signing.signer()];
-        for ahead in [-10, 0, 10] {
-            let mut command = t.command();
-            command.sent = Moment(t.now.0 + ahead * MINUTE);
-            let locked = t.lock(&command);
-            let mut seen = ByClock::default();
-            let open = |now: i64, seen: &mut ByClock| {
-                locked.open(&t.daemon.lock, &t.machine, &known, Moment(now), seen)
-            };
-            assert!(open(t.now.0, &mut seen).is_ok());
-            for passed in 0..2 * 24 * 6 {
-                let now = t.now.0 + passed * 10 * MINUTE;
-                seen.0.retain(|_, until| until.0 >= now);
-                for back in [0, 1, 12, 23, 24] {
-                    let refused = open(now - back * 60 * MINUTE, &mut seen);
-                    assert!(refused.is_err(), "{ahead} {passed} {back}");
-                }
-            }
-            // The clock was 3 days ahead for a moment. Here time alone fails.
-            seen.0.clear();
-            assert!(open(t.now.0, &mut seen).is_ok());
-        }
-    }
-
-    #[test]
-    fn a_repeated_command_is_refused_with_any_clock() {
+    fn a_command_runs_only_once_whatever_the_clock_says() {
         let mut t = Try::new();
-        let command = t.command();
-        let locked = t.lock(&command);
+        let (start, command) = (t.now.0, t.command());
+        let (locked, sender) = (t.lock(&command), t.sender(&command));
         assert!(t.open(&locked).is_ok());
-        // The clock jumps ahead by a month, and back again.
-        t.seen.forget_old(Moment(t.now.0 + 30 * 24 * 60 * MINUTE));
-        assert!(t.seen.until.is_empty());
-        let repeated = Refused::Repeated(t.sender(&command));
-        assert_eq!(t.open(&locked), Err(repeated));
-        // A command that was made later still counts.
-        t.now.0 += 1;
-        let next = t.lock(&t.command());
-        assert!(t.open(&next).is_ok());
+        for later in [0, 10, 60, 365 * 24 * 60, -10, 0] {
+            t.now = Moment(start + later * MINUTE);
+            assert_eq!(t.open(&locked), Err(Refused::Repeated(sender.clone())));
+        }
+        // Another command from the same moment still counts.
+        assert!(t.open(&t.lock(&t.command())).is_ok());
     }
 
     #[test]
     fn a_command_that_cannot_be_saved_does_not_run() {
         struct FullDisk;
         impl SeenCommands for FullDisk {
-            fn remember(&mut self, _: &Id, _: Moment) -> Result<bool, NotSaved> {
+            fn remember(&mut self, _: &Id, _: Signer) -> Result<bool, NotSaved> {
                 Err(NotSaved)
             }
         }
         let t = Try::new();
-        let known = [t.phone.signing.signer()];
         let command = t.command();
         let locked = t.lock(&command);
-        let refused = locked.open(&t.daemon.lock, &t.machine, &known, t.now, &mut FullDisk);
+        let list = &t.phone.list;
+        let refused = locked.open(&t.daemon, &t.machine, list, t.now, &mut FullDisk);
         assert_eq!(refused, Err(Refused::NotSaved(t.sender(&command))));
     }
 
     #[test]
     fn a_request_from_a_newer_version_is_named_by_its_id() {
         let mut t = Try::new();
-        let id = Id::random();
-        let content = Writer::with_space(0)
-            .id(&id)
-            .id(&t.machine)
-            .add(&t.now.0.to_be_bytes())
-            .add(br#"{"fly":{"to":"the moon"}}"#)
-            .finish();
-        let receiver = t.daemon.lock.receiver();
-        let locked = LockedCommand {
-            machine: t.machine.clone(),
-            letter: letter::lock(COMMAND, &t.phone.signing, &receiver, &content).unwrap(),
-        };
-        let sender = Sender {
-            command: id,
-            device: t.phone.signing.signer(),
-        };
-        let refused = Refused::UnknownRequest(Box::new(sender));
+        let command = t.command();
+        let content = t.content(&command);
+        let content = content.add(br#"{"fly":{"to":"the moon"}}"#).finish();
+        let locked = t.forge(&t.phone.keys.signing, &content);
+        let refused = Refused::UnknownRequest(t.sender(&command));
         assert_eq!(t.open(&locked), Err(refused));
-        assert!(t.seen.until.is_empty());
+        assert!(matches!(t.open(&locked), Err(Refused::Repeated(_))));
     }
 
     #[test]
     fn a_command_is_signed_by_the_device_that_it_names() {
         let t = Try::new();
-        let refused = t
-            .command()
-            .lock(&SigningKey::random(), &t.daemon.lock.receiver());
+        let stranger = SigningKey::random();
+        let mut command = t.command();
+        let refused = command.lock(&stranger, &t.phone.list);
         assert_eq!(refused, Err(CannotLock::OtherSigner));
+        command.from = stranger.signer();
+        let refused = command.lock(&stranger, &t.phone.list);
+        assert_eq!(refused, Err(CannotLock::NotInList));
     }
 
     #[test]
     fn an_answer_counts_only_for_its_command_daemon_and_device() {
-        let t = Try::new();
+        let mut t = Try::new();
+        let (pi, known) = t.phone.add(Kind::Machine, "pi");
         let answer = Answer {
             command: Id::random(),
             reply: Reply::Done,
         };
-        let locked = answer
-            .lock(&t.daemon.signing, &t.phone.lock.receiver())
-            .unwrap();
+        let (list, phone) = (&t.phone.list, &t.phone.keys);
+        let to = phone.signing.signer();
+        let locked = answer.lock(&t.daemon.signing, list, to).unwrap();
         let locked = LockedAnswer::from_bytes(&locked.to_bytes());
-        let (key, daemon) = (&t.phone.lock, t.daemon.signing.signer());
-        let open = |key: &LockKey, daemon: &Signer, command: &Id| locked.open(key, daemon, command);
-        assert_eq!(open(key, &daemon, &answer.command), Ok(answer.clone()));
-
-        let refused = open(key, &daemon, &Id::random());
+        let open = |key: &LockKey, machine: &Id, command: &Id| {
+            LockedAnswer::from_bytes(&locked.to_bytes()).open(key, list, machine, command)
+        };
+        let id = &answer.command;
+        assert_eq!(open(&phone.lock, &t.machine, id), Ok(answer.clone()));
+        let refused = open(&phone.lock, &t.machine, &Id::random());
         assert_eq!(refused, Err(Refused::OtherCommand));
-        let server = SigningKey::random().signer();
-        let refused = open(key, &server, &answer.command);
-        assert_eq!(refused, Err(Refused::UnknownDevice));
-        let refused = open(&LockKey::random(), &daemon, &answer.command);
-        assert_eq!(refused, Err(Refused::CannotOpen));
-
-        for bad in with_a_changed_bit(&locked.to_bytes()) {
-            let refused = LockedAnswer::from_bytes(&bad).open(key, &daemon, &answer.command);
-            assert!(refused.is_err());
+        for machine in [&known.id, &Id::random()] {
+            let refused = open(&phone.lock, machine, id);
+            assert_eq!(refused, Err(Refused::UnknownDevice));
         }
+        let refused = open(&LockKey::random(), &t.machine, id);
+        assert_eq!(refused, Err(Refused::CannotOpen));
+        for bad in with_a_changed_bit(&locked.to_bytes()) {
+            let bad = LockedAnswer::from_bytes(&bad);
+            assert!(bad.open(&phone.lock, list, &t.machine, id).is_err());
+        }
+
+        // Only a present machine answers, and only a present device gets it.
+        let refused = answer.lock(&phone.signing, list, to);
+        assert_eq!(refused, Err(CannotLock::OtherSigner));
+        let refused = answer.lock(&pi.signing, list, known.device.signer);
+        assert_eq!(refused, Err(CannotLock::NotInList));
     }
 
     #[test]

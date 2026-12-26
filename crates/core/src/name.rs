@@ -4,33 +4,56 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// 1 to 100 letters of any language, and at least one of them can be seen.
+/// 1 to 100 letters, digits, spaces and simple signs, such as `Anna's phone`.
 ///
-/// A name is shown in a terminal and next to the question "remove this
-/// device?". So it has nothing that clears a screen, turns the direction of the
-/// text around, or cannot be seen. Spaces at both ends are left out.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// A name is shown next to the question "remove this device?". So only what can
+/// be seen is allowed: letters and digits of all languages, the signs in
+/// [`Name::SIGNS`], and single spaces inside. It begins with a letter or digit.
+///
+/// What this does not do: two different letters can look the same, such as the
+/// Latin and the Cyrillic "a". So a name never proves who somebody is.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Name(String);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("a name needs 1 to 100 letters that can be seen")]
+#[error(
+    "a name has 1 to 100 letters, digits, spaces and simple signs such as - or ', and begins with \
+     a letter or a digit"
+)]
 pub struct BadName;
+
+/// Letters for the standard library, but nothing is shown for them: fillers of
+/// Hangul, Khmer and Khitan, and Egyptian blanks.
+const EMPTY: [char; 9] = [
+    '\u{115f}',
+    '\u{1160}',
+    '\u{17b4}',
+    '\u{17b5}',
+    '\u{3164}',
+    '\u{ffa0}',
+    '\u{13441}',
+    '\u{13442}',
+    '\u{16fe4}',
+];
 
 impl Name {
     /// Letters and not bytes, because some languages need more bytes for one.
     pub const MOST_LETTERS: usize = 100;
+    pub const SIGNS: &str = "-_.,'’()+#&!";
 
+    /// Leaves out spaces at both ends and double ones.
     pub fn new(text: &str) -> Result<Self, BadName> {
-        let text = text
-            .chars()
-            .map(|letter| if is_space(letter) { ' ' } else { letter })
-            .collect::<String>();
-        let text = text.trim_matches(' ');
+        // More than enough for a name with many spaces in it.
+        if text.len() > 1000 {
+            return Err(BadName);
+        }
+        let text = text.split(' ').filter(|part| !part.is_empty());
+        let text = text.collect::<Vec<_>>().join(" ");
         let good = text.chars().count() <= Self::MOST_LETTERS
-            && !text.chars().any(is_hidden)
-            && text.chars().any(|letter| letter != ' ' && !joins(letter));
-        good.then(|| Self(text.to_owned())).ok_or(BadName)
+            && text.chars().all(is_allowed)
+            && text.chars().next().is_some_and(stands_alone);
+        good.then_some(Self(text)).ok_or(BadName)
     }
 
     pub fn as_str(&self) -> &str {
@@ -38,55 +61,28 @@ impl Name {
     }
 }
 
-/// The spaces of all languages, but no line breaks.
-fn is_space(letter: char) -> bool {
-    matches!(
-        letter,
-        '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
-    )
+/// Leaves out the name, because `Debug` often ends up in a log.
+impl fmt::Debug for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Name(private)")
+    }
 }
 
-/// These cannot be seen alone, but some languages and emojis need them inside.
-fn joins(letter: char) -> bool {
-    matches!(letter, '\u{200c}' | '\u{200d}' | '\u{fe0f}')
+fn is_allowed(letter: char) -> bool {
+    letter == ' '
+        || Name::SIGNS.contains(letter)
+        || (letter.is_alphanumeric() && !EMPTY.contains(&letter))
 }
 
-/// Control characters, line breaks, letters without a picture, and signs that
-/// change the direction of the text.
-fn is_hidden(letter: char) -> bool {
-    letter.is_control()
-        || matches!(
-            letter,
-            '\u{ad}'
-                | '\u{34f}'
-                | '\u{61c}'
-                | '\u{115f}'..='\u{1160}'
-                | '\u{17b4}'..='\u{17b5}'
-                | '\u{180b}'..='\u{180f}'
-                | '\u{200b}'
-                | '\u{200e}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{2800}'
-                | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0e}'
-                | '\u{feff}'
-                | '\u{ffa0}'
-                | '\u{fff0}'..='\u{fffb}'
-                | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0000}'..='\u{e0fff}'
-        )
+/// Not a sign, and not a part of a letter such as an accent, which the standard
+/// library would write as a number.
+fn stands_alone(letter: char) -> bool {
+    letter.is_alphanumeric() && letter.escape_debug().count() == 1
 }
 
 impl fmt::Display for Name {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
-    }
-}
-
-impl fmt::Debug for Name {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.0)
     }
 }
 
@@ -109,44 +105,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn good_names_of_all_languages_count() {
+    fn good_names_of_many_languages_count() {
         let long = "Рабочий ноутбук Александры Константиновны Преображенской";
         for name in [
             "a",
             "Büro VPS",
             long,
             "我的手机",
-            "Mein ❤️ Handy",
-            "👨‍👩‍👧",
-            "می‌خواهم",
+            "Anna's phone (2)",
+            "7",
+            "هاتف",
         ] {
             assert_eq!(Name::new(name).unwrap().as_str(), name);
         }
         assert!(Name::new(&"я".repeat(100)).is_ok());
-        assert!(Name::new(&"😀".repeat(100)).is_ok());
-        assert_eq!(Name::new("  my\u{a0}phone ").unwrap().as_str(), "my phone");
+        assert_eq!(Name::new("  my  phone ").unwrap().as_str(), "my phone");
     }
 
     #[test]
-    fn a_name_that_cannot_be_seen_or_plays_tricks_is_refused() {
+    fn everything_else_is_refused() {
         for name in [
             "",
             "   ",
-            "\u{200b}",
-            "\u{200d}\u{fe0f}",
-            "\u{3164}",
-            "a\u{2028}b",
-            "phone\u{200f}",
-            "\u{e0041}",
+            "-",
+            "'phone",
             "a\nb",
             "a\tb",
-            "a\0",
             "\u{1b}[2J",
+            "a\u{a0}b",
             "a\u{202e}b",
+            "phone\u{200d}",
+            "\u{1bca0}",
+            "a\u{1bca3}",
+            "a\u{3164}",
+            "\u{301}a",
+            "📱",
+            "a/b",
             &"a".repeat(101),
-            &"я".repeat(101),
+            &" ".repeat(5000),
         ] {
             assert_eq!(Name::new(name), Err(BadName), "{name:?}");
+        }
+    }
+
+    /// Goes through all of Unicode. The ranges are those that the standard
+    /// "Default_Ignorable_Code_Point" names: nothing is shown for them.
+    #[test]
+    fn no_allowed_letter_is_invisible() {
+        let ignorable = [
+            0xad..=0xad,
+            0x34f..=0x34f,
+            0x61c..=0x61c,
+            0x115f..=0x1160,
+            0x17b4..=0x17b5,
+            0x180b..=0x180f,
+            0x200b..=0x200f,
+            0x202a..=0x202e,
+            0x2060..=0x206f,
+            0x3164..=0x3164,
+            0xfe00..=0xfe0f,
+            0xfeff..=0xfeff,
+            0xffa0..=0xffa0,
+            0xfff0..=0xfff8,
+            0x1bca0..=0x1bca3,
+            0x1d173..=0x1d17a,
+            0xe0000..=0xe0fff,
+        ];
+        for letter in ignorable.into_iter().flatten().filter_map(char::from_u32) {
+            assert!(!is_allowed(letter), "{letter:?}");
+        }
+        for letter in ('\0'..=char::MAX).filter(|letter| is_allowed(*letter)) {
+            assert!(!letter.is_control(), "{letter:?}");
+            assert!(letter == ' ' || !letter.is_whitespace(), "{letter:?}");
+        }
+        for letter in EMPTY {
+            assert!(!is_allowed(letter) && Name::new(&format!("a{letter}")).is_err());
         }
     }
 

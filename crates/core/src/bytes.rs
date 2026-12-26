@@ -65,6 +65,7 @@ impl Writer {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {

@@ -1,6 +1,6 @@
 //! What can go wrong. No text here ever repeats something that was locked.
 
-use crate::{id::Id, keys::Signer};
+use crate::{id::Id, keys::Signer, members::MembersName};
 
 /// Why something from outside does not count.
 ///
@@ -25,17 +25,27 @@ pub enum Refused {
     #[error(
         "this command is more than 10 minutes old, so it does not run. If you have just sent it, \
          a clock is wrong: turn on the automatic time on this machine and on your device, and \
-         send it again"
+         send a new command"
     )]
     TooOld(Box<Sender>),
     #[error(
         "this command comes from the future, so it does not run. A clock is wrong: turn on the \
-         automatic time on this machine and on your device, and send it again"
+         automatic time on this machine and on your device, and send a new command"
     )]
     FromTheFuture(Box<Sender>),
+    /// Both sides ask the server for the newest list. The device can then send
+    /// a new command. When it stays like this, see [`Agreement::Different`].
+    ///
+    /// [`Agreement::Different`]: crate::devices::Agreement::Different
+    #[error(
+        "this device and this machine do not have the same list of devices, so the command does \
+         not run. Get the newest list first"
+    )]
+    OtherList(Box<Sender>, MembersName),
     /// Send the saved answer again, because the first one may have been lost.
     #[error("this command was already received")]
     Repeated(Box<Sender>),
+    /// See [`SeenCommands`](crate::command::SeenCommands).
     #[error("this command could not be saved, so it does not run")]
     NotSaved(Box<Sender>),
     #[error("this machine does not know this command. Update Essorun on it")]
@@ -47,18 +57,41 @@ pub enum Refused {
     /// The server gave something else than what was asked for.
     #[error("this belongs to another session, or to another place in it")]
     OtherPlace,
-    #[error("this is older than what this device already knows")]
+    /// A list or a state of a session. The server came back from a backup, or it
+    /// hides something.
+    #[error("the server shows something older than what this device already knows")]
     Older,
-    #[error("two devices changed the list of devices at the same time. Repeat the last change")]
-    TwoLists,
-    #[error("this list of devices breaks a rule, so the old one stays")]
-    BadList,
-    /// Nothing of it was saved.
-    #[error("a part of this change is missing, so nothing was changed")]
-    NotComplete,
+    #[error("number {0} of this session now has another text than before")]
+    Conflict(u64),
+    /// The server does not show it, or this device never got the main key. When no
+    /// other device opens it either, see [`crate::entry`].
+    #[error("a key for this session is missing")]
+    KeyMissing,
+    /// The server is wrong or bad, or it came back from a backup and somebody
+    /// else went on from there. The user pairs this device or machine again.
+    #[error("the list of devices on the server does not follow the one on this device")]
+    OtherMembers,
+    #[error("this change of the list of devices breaks a rule")]
+    BadChange,
+    /// Somebody with the 24 words asks once more.
+    #[error("the list of devices has changed in the meantime. Try it again")]
+    ListChanged,
+    /// It is not in its own list. A daemon starts nothing from now on. To use it
+    /// again, pair it again.
+    #[error("this device or machine was removed by one of your devices")]
+    Removed,
+    /// Remove this device, or make a change with another one. Then it works
+    /// again.
+    #[error("one of your devices wrote something that nobody can open")]
+    BadPartFrom(Box<Signer>),
     #[error("this is meant for a machine and not for a device, or the other way round")]
     OtherKind,
-    #[error("this answers somebody else, who also used your code. Start again with a new code")]
+    /// The code was used by two. The connected device has just added the other
+    /// one, so the user must act there.
+    #[error(
+        "somebody else also used your code. Remove the device or machine that was just added, and \
+         start again with a new code"
+    )]
     OtherOffer,
 }
 
@@ -77,6 +110,7 @@ impl Refused {
         match self {
             Self::TooOld(sender)
             | Self::FromTheFuture(sender)
+            | Self::OtherList(sender, _)
             | Self::Repeated(sender)
             | Self::NotSaved(sender)
             | Self::UnknownRequest(sender) => Some(sender),
@@ -94,25 +128,28 @@ pub enum CannotLock {
     NotText,
     #[error("this is signed by another device than the one it names")]
     OtherSigner,
-    /// A session key or an older main key that was made for another main key.
-    #[error("this key does not fit to the main key")]
+    /// A session key from before a new main key or before a new pairing.
+    #[error("this key does not count any more. Make a new one")]
     OtherKey,
-    #[error("these are not the 24 words that belong to your devices")]
+    /// To let somebody in, they must be the present ones. New ones must be new.
+    #[error("these are not the right 24 words for this")]
     OtherWords,
-    #[error("the new 24 words are needed for this")]
+    /// They were set by a device that is removed, or that is not in the new list.
+    #[error("another device knows these 24 words. Take new ones in the same step")]
     WordsNeeded,
-    /// Get the newest list from the server. When nobody has it, see
-    /// [`DeviceList::go_on`](crate::devices::DeviceList::go_on).
-    #[error("somebody changed the list of devices. Get the newest one first")]
-    OldList,
-    #[error("this device already has the newest list")]
-    NotNeeded,
-    #[error("only a device can do this, and a machine never gets the main key")]
+    #[error("a device cannot remove itself. Do it with another one")]
+    Itself,
+    #[error("a machine cannot do this, only a device")]
     OtherKind,
     #[error("this device or machine is not in the list")]
     NotInList,
-    #[error("this device or machine is already in the list")]
+    /// An id and keys count only once, because somebody who left still has them.
+    #[error(
+        "this id or these keys are or were in the list already. Start the pairing again, so that \
+         the new device or machine makes a new id and new keys"
+    )]
     AlreadyKnown,
-    #[error("the last device cannot be removed")]
-    LastDevice,
+    /// Should never happen. Nothing was changed.
+    #[error("this change breaks a rule")]
+    BadChange,
 }
