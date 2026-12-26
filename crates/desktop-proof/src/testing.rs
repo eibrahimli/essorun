@@ -91,4 +91,32 @@ mod tests {
             }
         }
     }
+
+    /// The graphics card draws the whole window, and the picture is copied
+    /// back into memory. A real window does not copy it, so the numbers are
+    /// an upper limit.
+    #[test]
+    #[ignore = "it only measures, and only a release build tells something"]
+    fn measure_graphics() {
+        for parts in [1, 4] {
+            let mut hidden = Hidden::page(Options {
+                example: crate::window::Example {
+                    parts,
+                    entries: Some(1_000),
+                    writing: false,
+                },
+                ..Options::default()
+            });
+            hidden.picture("measured");
+            let times: Vec<_> = (0..100)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    hidden.cx.capture_screenshot(hidden.window).unwrap();
+                    start.elapsed()
+                })
+                .collect();
+            let summary = crate::report::Summary::of(&times).unwrap();
+            println!("{parts} parts, drawn by the graphics card: {summary}");
+        }
+    }
 }
