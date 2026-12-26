@@ -1,6 +1,6 @@
 # UI
 
-**Status:** designed, not built. Every screen of the Mac app and the Android app is drawn in Figma, in a dark and a light version. The apps are built after the server and the daemon ([decision 0034](decisions/0034-design-the-apps-now.md)).
+**Status:** designed, not built. Every screen of the Mac app and the Android app is drawn in Figma, in a dark and a light version. The Mac app is built in the steps of its [plan](plans/mac-app.md), and the Android app after the server and the daemon ([decision 0059](decisions/0059-start-the-mac-app-now.md)).
 
 This page describes how the apps look and work. The reasons are in the [decisions about the apps](decisions/README.md#the-apps).
 
@@ -198,3 +198,5 @@ The names, texts, codes and models in the drawings are examples. Buttons, colour
 
 - Some buttons and settings in the drawings are only suggestions. They are listed in the [open questions](open-questions.md#apps).
 - Not drawn: messages for a wrong code or a wrong word, the small menus for choosing a number, dragging a file into the window, dragging a session into the middle of a part or onto a row of tabs, an empty part, the message about a file that is too large, and how the bands move.
+- Also not drawn for the Mac: the opened steps of an agent, lists, tables and long code in an answer, a question with several choices, the warning before a session is deleted, a session that is being prepared or waits for a free place, a daemon that does not run, the words to compare when pairing, and which machines do not know yet that a device was removed.
+- The real pairing code is longer than the one in the drawings.

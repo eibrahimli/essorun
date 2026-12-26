@@ -26,7 +26,7 @@ It is for people whose agents should keep working when their own computer is clo
 | Mac | Daemon, command-line tool and desktop app |
 | Android | Phone app |
 
-The agents are listed in the [README](../README.md#supported-agents). The order of work is in [decision 0034](decisions/0034-design-the-apps-now.md).
+The agents are listed in the [README](../README.md#supported-agents). The order of work is in [decision 0059](decisions/0059-start-the-mac-app-now.md).
 
 **Later:** an iPhone app, moving a running session to another machine, and notifications that show the real text.
 
