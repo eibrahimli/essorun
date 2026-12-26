@@ -604,8 +604,13 @@ mod tests {
     #[test]
     fn a_command_is_signed_by_the_device_that_it_names() {
         let t = Try::new();
-        let refused = t.command().lock(&SigningKey::random(), &t.phone.list);
+        let stranger = SigningKey::random();
+        let mut command = t.command();
+        let refused = command.lock(&stranger, &t.phone.list);
         assert_eq!(refused, Err(CannotLock::OtherSigner));
+        command.from = stranger.signer();
+        let refused = command.lock(&stranger, &t.phone.list);
+        assert_eq!(refused, Err(CannotLock::NotInList));
     }
 
     #[test]
