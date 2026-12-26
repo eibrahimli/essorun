@@ -264,8 +264,11 @@ fn drain_while_closing(mut reader: File, pid: u32, close: impl FnOnce()) {
     thread::scope(move |scope| {
         scope.spawn(move || {
             const GRACE: Duration = Duration::from_secs(2);
-            const POLL: Duration = Duration::from_millis(5);
+            // macOS gives about 1 KB per read, so a longer wait here can use up GRACE.
+            const ACTIVE_POLL: Duration = Duration::from_micros(250);
+            const IDLE_POLL: Duration = Duration::from_millis(5);
             let deadline = Instant::now() + GRACE;
+            let mut poll = ACTIVE_POLL;
             let mut buffer = [0; 8192];
             let mut eof = false;
             let mut killed = false;
@@ -283,16 +286,20 @@ fn drain_while_closing(mut reader: File, pid: u32, close: impl FnOnce()) {
                 if !eof {
                     match reader.read(&mut buffer) {
                         Ok(0) => {}
-                        Ok(_) => continue,
+                        Ok(_) => {
+                            poll = ACTIVE_POLL;
+                            continue;
+                        }
                         Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                         Err(err) if err.kind() == ErrorKind::WouldBlock => {}
                         Err(_) => eof = true,
                     }
                 }
                 // The cloned descriptor shares the master's non-blocking mode.
-                if wait.recv_timeout(POLL) != Err(thread_channel::RecvTimeoutError::Timeout) {
+                if wait.recv_timeout(poll) != Err(thread_channel::RecvTimeoutError::Timeout) {
                     break;
                 }
+                poll = (poll * 2).min(IDLE_POLL);
             }
         });
         close();
