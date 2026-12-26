@@ -1739,6 +1739,67 @@ fn removal_finishes_a_started_session_deletion_without_delete_here() {
     assert_eq!(jobs.machine.ask(Request::Jobs), Reply::Jobs(vec![]));
 }
 
+#[test]
+fn removal_leaves_a_stuck_session_deletion_for_restart() {
+    removal_with_a_stuck_session_deletion(false);
+}
+
+#[test]
+fn removal_anyway_leaves_a_stuck_session_deletion_for_restart() {
+    removal_with_a_stuck_session_deletion(true);
+}
+
+fn removal_with_a_stuck_session_deletion(anyway: bool) {
+    let mut jobs = Jobs::new(None, json!({}));
+    let job = super::jobs::job("write new x");
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let folder = jobs.machine.info(&session).workspace;
+    let parent = folder.parent().unwrap();
+    let permissions = parent.metadata().unwrap().permissions();
+    let db = jobs.machine.folder().join("private/daemon.db");
+    let details = || {
+        essorun_store::daemon::DaemonStore::open_to_read(&db)
+            .unwrap()
+            .details(&session)
+            .unwrap()
+    };
+
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let first = remove_job(&jobs, &job, true, false, true);
+    let still_deleting = details().is_some_and(|details| details.deleting);
+    let job_stayed =
+        matches!(jobs.machine.ask(Request::Jobs), Reply::Jobs(jobs) if jobs.len() == 1);
+    let second = remove_job(&jobs, &job, false, false, anyway);
+    std::fs::set_permissions(parent, permissions).unwrap();
+
+    assert!(matches!(
+        first,
+        Some(Reply::Problem(Problem::JobRemovalIncomplete { .. }))
+    ));
+    assert!(job_stayed && still_deleting);
+    let Some(Reply::JobRemoved(removal)) = second else {
+        panic!("{second:?}");
+    };
+    assert_eq!((removal.deleted_here, removal.kept_here), (0, 0));
+    let answer = serde_json::to_value(removal).unwrap();
+    let pending = answer["pending-here"].as_array().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["session"], json!(session));
+    assert_eq!(pending[0]["folder"], json!(folder));
+    assert!(!pending[0]["reason"].as_str().unwrap().is_empty());
+    assert_eq!(jobs.machine.ask(Request::Jobs), Reply::Jobs(vec![]));
+    assert!(folder.exists());
+    assert!(details().is_some_and(|details| details.deleting));
+    assert!(!jobs.machine.log().contains(&*folder.to_string_lossy()));
+
+    jobs.machine.restart();
+    eventually("the started deletion finishes after restart", || {
+        (!folder.exists() && details().is_none()).then_some(())
+    });
+}
+
 /// Only the warnings are looked for, so the job stays as it was.
 #[test]
 fn a_job_does_not_miss_its_time_while_the_remote_is_asked_for_warnings() {

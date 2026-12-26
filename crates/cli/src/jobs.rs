@@ -330,7 +330,19 @@ fn show_removal(removal: &JobRemoval, delete_here: bool, delete_pushed: bool) {
             screen::line(&format!("Pull request {url}"));
         }
     }
-    if !delete_here && !delete_pushed && removal.deleted_here == 0 {
+    for pending in &removal.pending_here {
+        screen::line(&format!(
+            "Session {} could not be deleted completely. Its workspace path is {}. \
+             Essorun tries again when it starts the next time.",
+            pending.session.short(),
+            pending.folder.display()
+        ));
+    }
+    if !delete_here
+        && !delete_pushed
+        && removal.deleted_here == 0
+        && removal.pending_here.is_empty()
+    {
         screen::line("The sessions and branches of its runs stay.");
         return;
     }
