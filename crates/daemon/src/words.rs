@@ -1,7 +1,7 @@
 //! Turns the words of `essorun_agent` into those of `essorun_core::api`, and
 //! keeps single texts at a size that a device can handle.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use essorun_agent as agent;
 use essorun_core::{
@@ -295,12 +295,37 @@ pub fn committed(branch: &str, commit: &str) -> String {
     format!("The work is committed on the branch {branch} as {short}.")
 }
 
-/// The text of a pull request. What the agent wrote can do nothing there.
-pub fn pull_request(answer: &str) -> String {
+/// The text of a pull request. What the agent wrote can do nothing there. Agents
+/// like to name whole paths, and the folders of this machine are private.
+pub fn pull_request(answer: &str, workspace: &Path, home: Option<&Path>) -> String {
     if answer.trim().is_empty() {
         return "The agent wrote no answer at the end.\n".into();
     }
-    format!("The last answer of the agent:\n\n{}", quoted(answer))
+    let mut answer = answer.to_owned();
+    for (folder, instead) in [(Some(workspace), "."), (home, "~")] {
+        // Never replace a single "/".
+        let folder = folder.filter(|folder| folder.components().count() > 1);
+        if let Some(folder) = folder.and_then(Path::to_str) {
+            answer = without_folder(&answer, folder, instead);
+        }
+    }
+    format!("The last answer of the agent:\n\n{}", quoted(&answer))
+}
+
+/// `/home/ada/x` becomes `~/x`, and `/home/adam` stays.
+fn without_folder(text: &str, folder: &str, instead: &str) -> String {
+    let mut parts = text.split(folder);
+    let mut found = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let goes_on = |letter: char| letter.is_alphanumeric() || "-_".contains(letter);
+        found.push_str(if part.starts_with(goes_on) {
+            folder
+        } else {
+            instead
+        });
+        found.push_str(part);
+    }
+    found
 }
 
 /// The next time was saved when the clock was far ahead.
@@ -331,6 +356,25 @@ pub fn title(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pull_request_names_no_folder_of_this_machine() {
+        let answer = "Made [a](/home/ada/work/7/a.txt) in /home/ada/work/7, see /home/ada/b. Not \
+            /home/adam/c, /home/ada/work/77 or /.";
+        let text = pull_request(
+            answer,
+            Path::new("/home/ada/work/7"),
+            Some(Path::new("/home/ada")),
+        );
+        let text = text.replace('\n', " ");
+        for part in [
+            "[a](./a.txt) in ., see ~/b.",
+            "Not /home/adam/c, ~/work/77 or /.",
+        ] {
+            assert!(text.contains(part), "{part} is not in {text}");
+        }
+        assert!(pull_request("a/b", Path::new("/"), None).contains("a/b"));
+    }
 
     #[test]
     fn a_long_text_keeps_its_beginning_and_its_end() {

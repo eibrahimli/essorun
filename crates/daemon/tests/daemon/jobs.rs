@@ -273,7 +273,10 @@ fn a_job_starts_at_its_time_and_commits_on_its_own_branch() {
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
         std::fs::set_permissions(&hook, mode).unwrap();
     }
-    let mut job = job("write new hello\nsay I wrote it for @ada");
+    let home = jobs.machine.home().display().to_string();
+    let mut job = job(&format!(
+        "write new hello\nsay I wrote it for @ada, see {home}/x"
+    ));
     job.check = true;
     job.result = JobResult::PullRequest;
     assert_eq!(jobs.add(&job).next, Some(at(15)));
@@ -302,7 +305,7 @@ fn a_job_starts_at_its_time_and_commits_on_its_own_branch() {
     assert_eq!(jobs.read("pulls.log"), format!("{branch}\n"));
     // In a block of code, "@ada" tells nobody anything.
     let payload: Value = serde_json::from_str(&jobs.read("pull-text")).unwrap();
-    let block = "```text\nI wrote it for @ada\n```\n";
+    let block = "```text\nI wrote it for @ada, see ~/x\n```\n";
     assert_eq!(
         payload["body"],
         format!("The last answer of the agent:\n\n{block}")

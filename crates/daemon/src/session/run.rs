@@ -470,7 +470,9 @@ impl Session {
             point("push-saved");
         }
         let answer = self.look_up(|store, id| store.run_answer(id)).await?;
-        let (title, text) = (words::run_title(job), words::pull_request(&answer));
+        let home = std::env::home_dir();
+        let text = words::pull_request(&answer, &details.info.workspace, home.as_deref());
+        let title = words::run_title(job);
         let (hub, id) = (self.hub.clone(), self.id.clone());
         let made = self.patiently(async move {
             let make = async {
