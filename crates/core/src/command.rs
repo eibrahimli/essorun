@@ -74,8 +74,9 @@ const REMEMBERED: i64 = 25 * 60 * MINUTE;
 #[derive(Clone, PartialEq, Eq)]
 pub struct Command {
     /// Made by the device. Each id counts once, also when the machine refuses the
-    /// command. To try again, make a new command. The request inside has an id of
-    /// its own, so nothing is done twice.
+    /// command. (When the machine could not save it, see [`SeenCommands`].) To try
+    /// again, make a new command. The request inside has an id of its own, so
+    /// nothing is done twice.
     pub id: Id,
     pub from: Signer,
     /// The machine.
@@ -104,11 +105,7 @@ impl Command {
         list: &DeviceList,
     ) -> Result<LockedCommand, CannotLock> {
         let head = list.members();
-        let mut machines = head.machines().iter();
-        let (Some(_), Some(daemon)) = (
-            head.device(self.from),
-            machines.find(|machine| machine.id == self.to),
-        ) else {
+        let (Some(_), Some(daemon)) = (head.device(self.from), head.machine(&self.to)) else {
             return Err(CannotLock::NotInList);
         };
         if signing.signer() != self.from {
@@ -159,7 +156,8 @@ impl LockedCommand {
     }
 
     /// For the daemon, with its newest list. After a start, it follows the server
-    /// before it opens the first command.
+    /// before it opens the first command. A machine that is not in its own list
+    /// takes no command from anybody.
     ///
     /// A machine that was set back to an old backup is like one that did not hear
     /// of a removal yet: a bad server can hide it, also when the machine
@@ -175,6 +173,9 @@ impl LockedCommand {
         if self.machine != *machine {
             return Err(Refused::OtherMachine);
         }
+        if list.present_signer(machine) != Some(keys.signing.signer()) {
+            return Err(Refused::Removed);
+        }
         let devices = list.members().devices().iter();
         let known = devices.map(|m| m.device.signer).collect::<Vec<_>>();
         let (from, content) = letter::open(COMMAND, &keys.lock, &known, &self.letter)?;
@@ -188,9 +189,16 @@ impl LockedCommand {
                 device: from,
             })
         };
+        let age = now.0.saturating_sub(sent.0);
+        // A wrong time may be right some day, so this one is never forgotten. Its
+        // time also must not count as the last one of everything that was
+        // forgotten: with a time far ahead, nothing else would run until then.
+        let until = match (-MOST_AHEAD..=OLDEST).contains(&age) {
+            true => sent.0.saturating_add(REMEMBERED),
+            false => i64::MAX,
+        };
         // It comes first, so that a refused command never runs later.
-        let until = Moment(sent.0.saturating_add(REMEMBERED));
-        match seen.remember(&id, until) {
+        match seen.remember(&id, Moment(until)) {
             Ok(true) => {}
             Ok(false) => return Err(Refused::Repeated(sender())),
             Err(NotSaved) => return Err(Refused::NotSaved(sender())),
@@ -198,7 +206,6 @@ impl LockedCommand {
         if to.as_slice() != machine.as_str().as_bytes() {
             return Err(Refused::OtherMachine);
         }
-        let age = now.0.saturating_sub(sent.0);
         if age > OLDEST {
             return Err(Refused::TooOld(sender()));
         }
@@ -227,13 +234,18 @@ impl LockedCommand {
 /// when the clock is set back later by up to a day. To be safe with any clock,
 /// it also saves the latest `until` that it ever forgot, and answers `false` for
 /// everything that is not later than that. [`SeenInMemory`] shows how.
+///
+/// **When the disk is full**, nothing can be saved, also not that a command was
+/// refused. So a daemon keeps the ids of these commands in memory, and answers
+/// `false` for them until it ends. Only when it ends within 10 minutes, the server
+/// can send such a command again, and then it runs.
 pub trait SeenCommands {
     /// Saves the id, also when the command is refused after that. `false` when it
     /// is there already. It must be on the disk before this returns.
     fn remember(&mut self, command: &Id, until: Moment) -> Result<bool, NotSaved>;
 }
 
-/// For example because the disk is full. The command does not run then.
+/// For example because the disk is full. The command does not run.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the command could not be saved")]
 pub struct NotSaved;

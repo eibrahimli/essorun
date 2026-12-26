@@ -61,6 +61,13 @@ impl Name {
     }
 }
 
+/// Leaves out the name, because `Debug` often ends up in a log.
+impl fmt::Debug for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Name(private)")
+    }
+}
+
 fn is_allowed(letter: char) -> bool {
     letter == ' '
         || Name::SIGNS.contains(letter)
@@ -76,12 +83,6 @@ fn stands_alone(letter: char) -> bool {
 impl fmt::Display for Name {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
-    }
-}
-
-impl fmt::Debug for Name {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.0)
     }
 }
 

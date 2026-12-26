@@ -7,15 +7,14 @@ use std::time::{Duration, Instant};
 
 use essorun_core::{
     devices::{DeviceList, Edit},
-    entry::{Kind, SealedEntry},
-    envelope::SessionEnvelope,
-    keys::LockKey,
+    entry::Kind,
     members::ServerState,
 };
 
 use crate::{
-    forge::{Copy, Forged, main_secret, name_of},
-    sessions::{Session, lock, next_key},
+    floods::{flood_of_keys, give},
+    forge::private,
+    sessions::{Session, lock},
     world::World,
 };
 
@@ -32,37 +31,19 @@ fn within<T>(limit: u64, what: &str, work: impl FnOnce() -> T) -> T {
 #[test]
 fn a_long_session_with_many_keys_opens_in_a_few_seconds() {
     let w = World::new();
-    let session = Session::new(&w.vps, b"hello");
-    let mut keys = vec![(session.key, session.envelope)];
-    for number in 1..100 {
-        let next = next_key(&w.vps, &keys[number - 1].1, number as u64 * 100, 0);
-        keys.push(next);
+    let mut session = Session::new(&w.vps, &[]);
+    for number in 0..10_000 {
+        if number % 100 == 99 {
+            session.new_key(&w.vps);
+        }
+        let entry = lock(&w.vps, &session.key, Kind::Entry, number, "hello");
+        session.entries.push(entry);
     }
-    let entries = (0..10_000u64).map(|number| {
-        let key = &keys[number as usize / 100].0;
-        lock(&w.vps, &session.id, key, Kind::Entry, number, b"hello")
+    assert_eq!(session.envelopes.len(), 101);
+    within(20, "10,000 entries with 101 keys", || {
+        let read = session.read(&w.mac.list).unwrap();
+        assert!(read.len() == 10_000 && read.iter().all(|text| text == "hello"));
     });
-    let entries = entries.collect::<Vec<_>>();
-    let envelopes = keys.into_iter().map(|(_, envelope)| envelope);
-    let envelopes = envelopes.collect::<Vec<_>>();
-    within(20, "10,000 entries with 100 keys", || {
-        read_all(&w, &session.id, &envelopes, &entries);
-    });
-}
-
-fn read_all(
-    w: &World,
-    session: &essorun_core::id::Id,
-    envelopes: &[SessionEnvelope],
-    entries: &[SealedEntry],
-) {
-    let (machine, list) = (w.vps.id(), &w.mac.list);
-    let keys = essorun_core::envelope::SessionKeys::new(list, machine, session, envelopes);
-    let keys = keys.unwrap();
-    for (number, entry) in entries.iter().enumerate() {
-        let read = keys.open_entry(entry, number as u64, &mut None);
-        assert_eq!(read, Ok(b"hello".to_vec()));
-    }
 }
 
 /// The phone makes 1,000 new main keys while the tablet and the VPS are off. All
@@ -70,37 +51,8 @@ fn read_all(
 #[test]
 fn a_list_with_1000_older_main_keys_opens_in_a_few_seconds() {
     let mut w = World::new();
-    let signing = &w.phone.keys.signing;
-    let mut forged = Forged::of(&w.phone.make(Edit::NewMain));
-    let mut copy = Copy::default();
-    let mut last = (w.phone.list.main().name(), main_secret(&w.phone.list));
-    let mut before = w.phone.list.members().name().to_bytes();
-    let mut links = Vec::new();
-    for number in 1..=1_000u64 {
-        let mut secret = [6; 32];
-        secret[..8].copy_from_slice(&number.to_be_bytes());
-        let main = essorun_core::keys::MainPublic {
-            epoch: number + 1,
-            receiver: LockKey::from_secret_bytes(&secret).receiver(),
-        };
-        copy.keys.push((last.0.to_bytes(), last.1));
-        last = (main.name(), secret);
-        forged.link.main = main.receiver.to_bytes();
-        forged.link.epoch = number + 1;
-        if number == 1_000 {
-            forged.set_main(number + 1, &secret);
-            forged.copy = copy.lock(&secret);
-        }
-        forged.link.number = number + 4;
-        forged.link.before = before;
-        forged.fit();
-        let link = forged.link.sign(signing, None);
-        before = name_of(&link);
-        links.push(link);
-    }
-    let newest = forged.write(&links.pop().unwrap());
-    let links = links.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    within(10, "the server", || w.server.catch_up(&links, &newest)).unwrap();
+    let flood = flood_of_keys(&w.phone, 1_000);
+    within(10, "the server", || give(&mut w.server, flood));
     within(10, "a device that was off", || {
         let news = w.tablet.follow(&w.server).unwrap();
         // The phone left the names out.
@@ -120,7 +72,6 @@ fn a_list_with_1000_older_main_keys_opens_in_a_few_seconds() {
         let server = ServerState::from_bytes(&bytes).unwrap();
         server.restore(&w.words).unwrap()
     });
-    assert!(old.complete);
-    let keys = crate::forge::private(&old.list).keys;
-    assert_eq!(keys.len(), 1_002);
+    assert!(old.is_complete());
+    assert_eq!(private(&old).keys.len(), 1_002);
 }

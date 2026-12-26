@@ -10,18 +10,19 @@
 //!
 //! So the words open everything at any time, and nobody has to type them after
 //! a change. When the user takes new words, the old ones open nothing that is
-//! written later.
+//! written later. Words that counted once never count again.
 //!
 //! How to use them: the device gets the bytes of the
 //! [`ServerState`](crate::members::ServerState) from the server, and opens them
-//! itself. The words never leave the device.
+//! itself ([`restore`](crate::members::ServerState::restore)). The words never
+//! leave the device. For the sessions it asks to be let in, and everybody sees
+//! that ([`LetIn`](crate::members::LetIn)).
 
 use bip39::{Language, Mnemonic};
 use zeroize::Zeroizing;
 
 use crate::{
     bytes::random,
-    devices::DeviceList,
     keys::{DeviceId, LockKey, SigningKey, secret},
     lock::derive,
     sign::Label,
@@ -124,18 +125,6 @@ impl RecoveryKey {
             receiver: self.lock_key().receiver(),
         }
     }
-}
-
-/// What the 24 words opened. It reads every session, and a new chain can start
-/// from it ([`DeviceList::start_again`]). It changes nothing in the old chain,
-/// because whoever typed the words is no member there.
-#[derive(Debug, PartialEq, Eq)]
-pub struct OldList {
-    pub list: DeviceList,
-    /// `false` when a device in the wrong hands spoiled the copy. Then the names
-    /// and the older main keys are missing. They come back with the next change
-    /// of another device.
-    pub complete: bool,
 }
 
 #[cfg(test)]

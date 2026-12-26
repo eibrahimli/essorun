@@ -2,20 +2,20 @@
 //!
 //! What is saved with one version must open with every later one. So the fixed
 //! examples in `known_values.txt` change only when a format changes on purpose.
-//! They tell one story: a Mac, a phone and a machine. The machine is replaced,
-//! and its session goes on.
+//! They tell one story: a Mac, a phone and a machine. The machine is paired
+//! again, and sends its session once more.
 
 use essorun_core::{
     api::{Moment, Reply, Request},
     command::{Answer, Command, LockedAnswer, LockedCommand, SeenInMemory},
     devices::{Agreement, DeviceList, Edit, Kind, Known, Parts},
     entry::{Context, Kind as Content, SealedEntry},
-    envelope::{KeyFor, Numbers, SessionEnvelope, SessionKeys},
+    envelope::{SessionEnvelope, SessionKey, SessionKeys},
     id::Id,
-    keys::{DeviceId, DeviceKeys, LockKey, SessionKey, Signer, SigningKey},
+    keys::{DeviceId, DeviceKeys, LockKey, Signer, SigningKey},
     members::{LetIn, Role, ServerState},
     name::Name,
-    pairing::{Offer, PairingCode, Welcome},
+    pairing::{PairingCode, UnconfirmedOffer, Welcome},
     recovery::RecoveryKey,
     sign::Label,
 };
@@ -200,8 +200,11 @@ fn phone() -> DeviceKeys {
 fn vps() -> DeviceKeys {
     device(4)
 }
-fn machine() -> Id {
+fn old_machine() -> Id {
     id("vps0000000000001")
+}
+fn machine() -> Id {
+    id("vps0000000000002")
 }
 fn session() -> Id {
     id("sess000000000001")
@@ -213,12 +216,23 @@ fn code() -> PairingCode {
     PairingCode::from_text("0m2g-a185-0m2g-a185-0m2g-a185-0mem").unwrap()
 }
 
-fn known(text: &str, keys: &DeviceKeys, name: &str) -> Known {
+fn known(kind: Kind, id: Id, keys: &DeviceKeys, name: &str) -> Known {
     Known {
-        id: id(text),
+        id,
         device: keys.id(),
+        kind,
         name: Name::new(name).unwrap(),
     }
+}
+
+fn known_mac() -> Known {
+    known(Kind::Device, id("mac0000000000001"), &mac(), "Mac")
+}
+fn known_phone() -> Known {
+    known(Kind::Device, id("phne000000000001"), &phone(), "Phone")
+}
+fn known_vps() -> Known {
+    known(Kind::Machine, machine(), &vps(), "Büro")
 }
 
 fn command() -> Command {
@@ -242,19 +256,11 @@ fn answer() -> Answer {
     }
 }
 
-fn offer() -> Offer {
-    Offer {
-        id: machine(),
-        device: vps().id(),
-        kind: Kind::Machine,
-        name: Name::new("Büro").unwrap(),
-    }
-}
-
 fn guest() -> LetIn {
     LetIn {
         id: id("gvest00000000001"),
         signer: device(9).id().signer,
+        number: 6,
     }
 }
 
@@ -287,13 +293,13 @@ fn server() -> ServerState {
 }
 
 fn vps_list() -> DeviceList {
-    let offer = offer();
-    let read = Offer::open(&code(), Kind::Machine, &saved("OFFER")).unwrap();
-    assert_eq!(read.user_agreed(), offer);
-    let welcome = Welcome::open(&code(), &offer, &saved("WELCOME"));
+    let new = known_vps();
+    let read = UnconfirmedOffer::open(&code(), Kind::Machine, &saved("OFFER")).unwrap();
+    assert_eq!(read.user_agreed(), new);
+    let welcome = Welcome::open(&code(), &new, &saved("WELCOME"));
     let welcome = welcome.unwrap().user_agreed();
     let view = server();
-    let joined = welcome.join(&vps(), &view.view(vps().id().signer, 0));
+    let joined = welcome.join(&vps(), &view.view(vps().id().signer, 0), None);
     joined.unwrap().list
 }
 
@@ -303,8 +309,7 @@ fn vps_list() -> DeviceList {
 fn print_new_examples() {
     let print = |name: &str, data: &[u8]| println!("{name} {}", hex(data));
     let mac = mac();
-    let owner = known("mac0000000000001", &mac, "Mac");
-    let start = DeviceList::start(&owner, &mac.signing, &words()).unwrap();
+    let start = DeviceList::start(&known_mac(), &mac.signing, &words()).unwrap();
     let mut server = ServerState::start(&start.to_bytes()).unwrap();
     let view = server.view(mac.id().signer, 0);
     let list = DeviceList::started(&start, None, &mac, &view);
@@ -313,29 +318,22 @@ fn print_new_examples() {
         let change = list.change(&mac.signing, edit).unwrap();
         server.apply(&change.to_bytes()).unwrap();
         let view = server.view(mac.id().signer, list.number());
-        *list = list.follow(&mac, &view).unwrap().list;
+        *list = list.follow(&mac, &view, None).unwrap().list;
         change
     };
     let entry = |list: &DeviceList, by: &DeviceKeys, key: &SessionKey, number, kind, text| {
-        let place = Context {
-            session: session(),
-            number,
-            kind,
-        };
-        let entry = SealedEntry::lock(&place, text, key, list, &by.signing);
+        let entry = SealedEntry::lock(key, kind, number, text, list, &by.signing);
         entry.unwrap().to_bytes()
     };
 
-    let new = known("phne000000000001", &phone(), "Phone");
-    install(&mut list, &mut server, Edit::Add(Kind::Device, &new));
-    let old = known("vps0000000000001", &old_vps(), "Old VPS");
-    install(&mut list, &mut server, Edit::Add(Kind::Machine, &old));
-    let (by, new) = (old_vps(), KeyFor::NewSession);
-    let (key, first) =
-        SessionEnvelope::new_key(&list, &session(), &machine(), &by.signing, new).unwrap();
-    print("FIRST", &first.to_bytes());
+    install(&mut list, &mut server, Edit::Add(&known_phone()));
+    let old = known(Kind::Machine, old_machine(), &old_vps(), "Old VPS");
+    install(&mut list, &mut server, Edit::Add(&old));
+    let by = old_vps();
+    let key = SessionKey::new(&list, &session(), &by.signing).unwrap();
+    print("FIRST", &key.envelope().to_bytes());
     print("FIRST_KEY", &key.to_secret_bytes());
-    println!("SESSION_NAME {}", key.name());
+    println!("SESSION_NAME {}", key.envelope().key);
     let hello = entry(&list, &by, &key, 0, Content::Entry, b"hello");
     print("ENTRY", &hello);
 
@@ -345,44 +343,36 @@ fn print_new_examples() {
     };
     install(&mut list, &mut server, edit);
     install(&mut list, &mut server, Edit::NewMain);
-    install(&mut list, &mut server, Edit::Replace(&offer().known()));
+    install(&mut list, &mut server, Edit::Add(&known_vps()));
     let by = vps();
-    let numbers = Numbers { entry: 1, info: 3 };
-    let purpose = KeyFor::Continue {
-        last: &first,
-        first: numbers,
-    };
-    let (key, second) =
-        SessionEnvelope::new_key(&list, &session(), &machine(), &by.signing, purpose).unwrap();
-    print("SECOND", &second.to_bytes());
-    let again = entry(&list, &by, &key, 1, Content::Entry, b"again");
-    print("LATER_ENTRY", &again);
+    let key = SessionKey::new(&list, &session(), &by.signing).unwrap();
+    print("SECOND", &key.envelope().to_bytes());
+    let again = entry(&list, &by, &key, 0, Content::Entry, b"hello");
+    print("SAME_ENTRY", &again);
+    let next = entry(&list, &by, &key, 1, Content::Entry, b"again");
+    print("LATER_ENTRY", &next);
     let ready = entry(&list, &by, &key, 7, Content::Info, b"ready");
     print("INFO", &ready);
 
-    print("OFFER", &offer().lock(&code()).unwrap());
-    let welcome = Welcome::lock(&list, &code(), &offer()).unwrap();
+    print("OFFER", &known_vps().offer(&code()).unwrap());
+    let welcome = Welcome::lock(&list, &code(), &known_vps()).unwrap();
     print("WELCOME", &welcome);
-    println!("OFFER_WORDS {}", offer().words());
-    println!("WELCOME_WORDS {}", Welcome::words(&offer(), &welcome));
+    println!("OFFER_WORDS {}", known_vps().offer_words());
+    println!("WELCOME_WORDS {}", Welcome::words(&known_vps(), &welcome));
     println!("CODE {}", *code().to_secret_text());
     println!("SLOT {}", code().slot().as_str());
 
-    let let_in = server.ask_to_be_let_in(&words(), &guest()).unwrap();
+    let let_in = server.ask_to_be_let_in(&words(), &guest().id, guest().signer);
+    let let_in = let_in.unwrap();
     print("LET_IN", &let_in);
     server.let_in(&let_in).unwrap();
     print("SERVER", &server.to_bytes());
     print("LIST", &list.to_secret_bytes());
     let view = server.view(phone().id().signer, 0);
-    let welcome = Offer {
-        id: id("phne000000000001"),
-        device: phone().id(),
-        kind: Kind::Device,
-        name: Name::new("Phone").unwrap(),
-    };
-    let locked = Welcome::lock(&list, &code(), &welcome).unwrap();
-    let opened = Welcome::open(&code(), &welcome, &locked).unwrap();
-    let theirs = opened.user_agreed().join(&phone(), &view).unwrap().list;
+    let locked = Welcome::lock(&list, &code(), &known_phone()).unwrap();
+    let opened = Welcome::open(&code(), &known_phone(), &locked).unwrap();
+    let theirs = opened.user_agreed().join(&phone(), &view, None);
+    let theirs = theirs.unwrap().list;
     print("PHONE_LIST", &theirs.to_secret_bytes());
     println!("MAIN_NAME {}", list.main().name());
     let json = serde_json::to_string(&list.main()).unwrap();
@@ -408,39 +398,42 @@ fn print_new_examples() {
     println!("WORDS_RECEIVER {receiver}");
 }
 
-/// Two session keys, from a machine and the one that took its place. Everybody
-/// who may read it opens it, also the 24 words.
+/// One session of a machine, and the same once more after it was paired again.
+/// Everybody who may read it opens both, also the 24 words.
 #[test]
 fn a_session_from_version_1_opens() {
-    let [first, second] = ["FIRST", "SECOND"].map(|name| {
+    let envelopes = ["FIRST", "SECOND"].map(|name| {
         let envelope = SessionEnvelope::from_bytes(&saved(name)).unwrap();
         assert_eq!(envelope.to_bytes(), saved(name));
         envelope
     });
-    assert_eq!((first.before, first.first), (None, Numbers::default()));
-    let numbers = Numbers { entry: 1, info: 3 };
-    assert_eq!((second.before, second.first), (Some(first.key), numbers));
     let key = SessionKey::from_secret_bytes(&saved("FIRST_KEY")).unwrap();
-    assert_eq!(key.name(), first.key);
-    assert_eq!(key.name().to_string(), text("SESSION_NAME"));
+    assert_eq!(key.envelope(), &envelopes[0]);
+    assert_eq!(key.envelope().key.to_string(), text("SESSION_NAME"));
 
     let old = server().restore(&words()).unwrap();
-    assert!(old.complete);
-    let envelopes = [first, second];
-    for list in [list("LIST"), list("PHONE_LIST"), old.list] {
-        let keys = SessionKeys::new(&list, &machine(), &session(), &envelopes).unwrap();
-        assert_eq!(keys.removed_machine(), None);
-        for (number, name, text) in [(0, "ENTRY", "hello"), (1, "LATER_ENTRY", "again")] {
-            let entry = SealedEntry::from_bytes(&saved(name)).unwrap();
-            let read = keys.open_entry(&entry, number, &mut None);
-            assert_eq!(read, Ok(text.into()));
+    assert!(old.is_complete());
+    for list in [list("LIST"), list("PHONE_LIST"), old] {
+        let copies: [(_, &[_]); 2] = [
+            (old_machine(), &[("ENTRY", "hello")]),
+            (
+                machine(),
+                &[("SAME_ENTRY", "hello"), ("LATER_ENTRY", "again")],
+            ),
+        ];
+        for (machine, entries) in copies {
+            let keys = SessionKeys::new(&list, &machine, &session(), &envelopes).unwrap();
+            for (number, (name, text)) in entries.iter().enumerate() {
+                let entry = SealedEntry::from_bytes(&saved(name)).unwrap();
+                let read = keys.open_entry(&entry, number as u64, &mut None);
+                assert_eq!(read, Ok((*text).into()));
+            }
         }
+        let keys = SessionKeys::new(&list, &machine(), &session(), &envelopes).unwrap();
         let info = SealedEntry::from_bytes(&saved("INFO")).unwrap();
         assert_eq!(keys.open_info(&info, &mut None), Ok(b"ready".to_vec()));
-        // Before the machine was replaced.
-        let keys = SessionKeys::new(&list, &machine(), &session(), &envelopes[..1]);
-        let keys = keys.unwrap();
-        let removed = keys.removed_machine().unwrap();
+        assert_eq!(list.removed_machine(&machine()), None);
+        let removed = list.removed_machine(&old_machine()).unwrap();
         assert_eq!(removed.device, old_vps().id());
         assert_eq!(list.name_of(removed).as_str(), "Old VPS");
     }
@@ -448,9 +441,9 @@ fn a_session_from_version_1_opens() {
 
 #[test]
 fn a_pairing_from_version_1_opens() {
-    let offer = offer();
-    assert_eq!(offer.words(), text("OFFER_WORDS"));
-    let words = Welcome::words(&offer, &saved("WELCOME"));
+    let new = known_vps();
+    assert_eq!(new.offer_words(), text("OFFER_WORDS"));
+    let words = Welcome::words(&new, &saved("WELCOME"));
     assert_eq!(words, text("WELCOME_WORDS"));
     assert_eq!(code().slot().as_str(), text("SLOT"));
     assert_eq!(code().to_secret_text().as_str(), text("CODE"));
@@ -474,19 +467,20 @@ fn a_change_from_version_1_opens() {
     let (mut server, before) = (server(), list("PHONE_LIST"));
     server.apply(&saved("CHANGE")).unwrap();
     let view = server.view(phone().id().signer, before.number());
-    let followed = before.follow(&phone(), &view).unwrap();
+    let followed = before.follow(&phone(), &view, None).unwrap();
     assert_eq!((followed.parts, followed.refresh), (Parts::Good, false));
-    let [change] = &followed.changes[..] else {
+    let changes = followed.list.changes_since(before.number());
+    let [change] = &changes[..] else {
         panic!("one link")
     };
-    assert_eq!(change.by, known("mac0000000000001", &mac(), "Mac"));
+    assert_eq!((change.number, &change.by), (7, &known_mac()));
     assert!(change.new_main && followed.list.has_main_key());
     let vps_list = vps_list();
     let view = server.view(vps().id().signer, vps_list.number());
-    let theirs = vps_list.follow(&vps(), &view).unwrap().list;
+    let theirs = vps_list.follow(&vps(), &view, None).unwrap().list;
     assert_eq!(theirs.members(), followed.list.members());
     let old = server.restore(&words()).unwrap();
-    assert!(old.complete && old.list == followed.list);
+    assert!(old.is_complete() && old == followed.list);
 }
 
 #[test]
@@ -496,11 +490,11 @@ fn whoever_was_let_in_with_version_1_may_read() {
     assert_eq!(server.role(guest.signer), Some(Role::LetIn(&guest.id)));
     assert_eq!(server.role(words().public().signer), Some(Role::Words));
     // A signature is always the same, so these bytes are too.
-    let again = server.ask_to_be_let_in(&words(), &guest).unwrap();
-    assert_eq!(again, saved("LET_IN"));
+    let again = server.ask_to_be_let_in(&words(), &guest.id, guest.signer);
+    assert_eq!(again, Ok(saved("LET_IN")));
     let view = server.view(mac().id().signer, 0);
-    let followed = list("LIST").follow(&mac(), &view).unwrap();
-    assert_eq!(followed.let_in, Some(guest));
+    let followed = list("LIST").follow(&mac(), &view, None).unwrap();
+    assert_eq!(followed.let_ins, [guest]);
 }
 
 #[test]

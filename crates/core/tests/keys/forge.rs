@@ -48,7 +48,7 @@ impl<'a> Cut<'a> {
     }
 }
 
-fn part(part: &[u8]) -> Vec<u8> {
+pub fn part(part: &[u8]) -> Vec<u8> {
     [&(part.len() as u32).to_be_bytes()[..], part].concat()
 }
 
@@ -117,7 +117,7 @@ impl M {
         }
     }
 
-    fn write(&self) -> Vec<u8> {
+    pub fn write(&self) -> Vec<u8> {
         let keys = [self.signer, self.receiver, self.added_by, self.name];
         [&self.id[..], &keys.concat()].concat()
     }

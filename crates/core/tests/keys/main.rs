@@ -7,7 +7,10 @@
 mod chain;
 mod commands;
 mod crashes;
+mod floods;
 mod forge;
+mod honest;
+mod new_start;
 mod private_parts;
 mod random;
 mod sessions;

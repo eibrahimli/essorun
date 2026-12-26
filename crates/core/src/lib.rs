@@ -7,7 +7,8 @@
 //! - [`sign`]: proves who wrote something.
 //! - [`lock`]: hides something from the server.
 //! - [`command`]: a request of a device, and the answer of the daemon.
-//! - [`envelope`]: the keys of a session, kept on the server.
+//! - [`envelope`]: the keys of a session, kept on the server. Also what happens to
+//!   a session when its machine is paired again.
 //! - [`entry`]: the content of a session, kept on the server.
 //! - [`recovery`]: the 24 words, and what they open.
 //! - [`pairing`]: adds a machine or a device with a code that counts once.
@@ -69,11 +70,12 @@ mod testing {
     }
 
     /// Somebody new, with keys.
-    pub fn known(name: &str) -> (DeviceKeys, Known) {
+    pub fn known(kind: Kind, name: &str) -> (DeviceKeys, Known) {
         let keys = DeviceKeys::random();
         let known = Known {
             id: Id::random(),
             device: keys.id(),
+            kind,
             name: Name::new(name).unwrap(),
         };
         (keys, known)
@@ -88,7 +90,7 @@ mod testing {
 
     impl Mac {
         pub fn new() -> Self {
-            let (keys, mac) = known("mac");
+            let (keys, mac) = known(Kind::Device, "mac");
             let start = DeviceList::start(&mac, &keys.signing, &RecoveryKey::random()).unwrap();
             let server = ServerState::start(&start.to_bytes()).unwrap();
             let view = server.view(keys.id().signer, 0);
@@ -102,12 +104,12 @@ mod testing {
             let change = self.list.change(&self.keys.signing, edit).unwrap();
             self.server.apply(&change.to_bytes()).unwrap();
             let view = self.server.view(self.keys.id().signer, self.list.number());
-            self.list = self.list.follow(&self.keys, &view).unwrap().list;
+            self.list = self.list.follow(&self.keys, &view, None).unwrap().list;
         }
 
         pub fn add(&mut self, kind: Kind, name: &str) -> (DeviceKeys, Known) {
-            let (keys, new) = known(name);
-            self.change(Edit::Add(kind, &new));
+            let (keys, new) = known(kind, name);
+            self.change(Edit::Add(&new));
             (keys, new)
         }
     }

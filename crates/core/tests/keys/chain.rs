@@ -4,7 +4,7 @@
 
 use essorun_core::{
     CannotLock, Refused,
-    devices::{DeviceList, Edit, Kind, Known},
+    devices::{Edit, Kind, Known},
     id::Id,
     keys::{DeviceId, DeviceKeys, SigningKey},
     members::{ServerState, ServerView},
@@ -12,7 +12,8 @@ use essorun_core::{
 };
 
 use crate::{
-    forge::{Forged, Link, M, link_of, name_of},
+    floods::{flood, give, new_member},
+    forge::{Cut, Forged, Link, M, link_of, name_of, part},
     world::{Person, World, somebody, start},
 };
 
@@ -32,10 +33,8 @@ fn show(link: &[u8]) -> ServerView<'_> {
 fn verdict(w: &World, change: &[u8]) -> Result<(), Refused> {
     let server = w.server.clone().apply(change);
     for who in [&w.mac, &w.tablet, &w.vps] {
-        let read = who.list.follow(&who.keys, &show(link_of(change)));
-        let gone = matches!(read, Err(Refused::Removed(_)));
-        let read = read.map(drop);
-        assert!(gone && server.is_ok() || read == server, "{read:?}");
+        let read = who.list.follow(&who.keys, &show(link_of(change)), None);
+        assert_eq!(read.map(drop), server);
     }
     server
 }
@@ -68,7 +67,7 @@ fn a_link_that_somebody_builds_from_the_tables_counts() {
     accepted(&w, next(&w, Edit::Remove { signers, words }), None);
     accepted(
         &w,
-        next(&w, Edit::Add(Kind::Device, &somebody("watch").1)),
+        next(&w, Edit::Add(&somebody(Kind::Device, "watch").1)),
         None,
     );
 }
@@ -90,9 +89,9 @@ fn a_link_follows_exactly_one_link() {
 #[test]
 fn only_a_device_of_the_link_before_signs() {
     let mut w = World::new();
-    let thief = somebody("thief");
+    let thief = somebody(Kind::Device, "thief");
     // The thief is in the new list, but not in the one before it.
-    let add = Edit::Add(Kind::Device, &thief.1);
+    let add = Edit::Add(&thief.1);
     let mut forged = Forged::of(&w.mac.make(add));
     let stranger = SigningKey::random();
     for by in [
@@ -190,17 +189,16 @@ fn nobody_is_two_members() {
         }
         refused(&w, forged, None, BAD);
     }
-    // The same new signer, as a device and a machine.
-    let both = new();
+    // The words as a member.
     let mut forged = next(&w, Edit::NewMain);
-    let [one, other] = [(); 2].map(|()| M::new(Id::random().as_str(), both, phone));
-    forged.link.devices.push(one);
-    forged.link.machines.push(other);
-    refused(&w, forged.clone(), None, BAD);
-    forged.link.machines.pop();
-    accepted(&w, forged, None);
-    // New words with the signer of a member, and a new member with the one of
-    // the new words.
+    let device = DeviceId {
+        signer: w.words.public().signer,
+        ..new()
+    };
+    let member = M::new(Id::random().as_str(), device, phone);
+    forged.link.machines.push(member);
+    refused(&w, forged, None, BAD);
+    // New words, and a new member with the same signer.
     let words = RecoveryKey::random();
     let mut forged = next(&w, Edit::NewWords(&words));
     let device = DeviceId {
@@ -270,67 +268,102 @@ fn main_again(edit: &Edit<'_>) -> Edit<'static> {
     }
 }
 
-/// The phone can only put somebody else in the place of the tablet, and then
-/// everybody sees it.
+/// Review 4, fault 1. One id belongs to one signer for ever, and somebody who
+/// left does not come back: not with the old keys, not with the old id, and also
+/// not when a device in the wrong hands wants it.
 #[test]
-fn another_device_with_the_same_id_is_a_new_one() {
+fn an_id_and_keys_count_only_once() {
     let mut w = World::new();
-    let second = DeviceKeys::random();
-    let mut forged = next(&w, Edit::NewMain);
-    let new = M::new(w.tablet.id().as_str(), second.id(), &w.phone.keys.signing);
-    *forged.link.device(w.tablet.id().as_str()) = new;
-    let change = forged.sign(&w.phone.keys.signing, None);
-    w.server.apply(&change).unwrap();
-    let news = w.mac.follow(&w.server).unwrap();
-    let [link] = &news.changes[..] else {
-        panic!("one link")
-    };
-    assert_eq!(link.by.device, w.phone.known.device);
-    assert_eq!(link.removed, [(Kind::Device, w.tablet.known.clone())]);
-    let [(Kind::Device, added)] = &link.added[..] else {
-        panic!("one device")
-    };
-    assert_eq!((&added.id, added.device), (w.tablet.id(), second.id()));
-    assert_ne!(added.name.as_str(), "tablet");
-    let by = Refused::Removed(Box::new(w.phone.signer()));
-    assert_eq!(w.tablet.follow(&w.server), Err(by));
-    // And the app can ask about it when the phone is removed.
-    let theirs = w.mac.list.added_by(w.phone.signer());
-    assert_eq!(theirs[0].device, second.id());
-}
-
-/// Somebody who left does not come back with the old keys, also not when a
-/// device in the wrong hands wants it. For a machine, it would mix up which of
-/// its keys is the later one.
-#[test]
-fn old_keys_never_come_back() {
-    let mut w = World::new();
-    let gone = [w.tablet.signer(), w.vps.signer()];
+    let laptop = w.mac.pair(&mut w.server, Kind::Device, "laptop");
+    let pi = w.mac.pair(&mut w.server, Kind::Machine, "pi");
+    let gone = [laptop.signer(), pi.signer()];
     let (signers, words) = (&gone[..], None);
     w.mac.change(&mut w.server, Edit::Remove { signers, words });
-    w.phone.follow(&w.server).unwrap();
-    let phone = &w.phone.keys.signing;
-    for old in [w.tablet.known.device, w.vps.known.device] {
-        for as_machine in [false, true] {
-            let mut forged = next(&w, Edit::NewMain);
-            let new = M::new(Id::random().as_str(), old, phone);
-            match as_machine {
-                true => forged.link.machines.push(new),
-                false => forged.link.devices.push(new),
-            }
-            let change = forged.sign(phone, None);
-            let taken = w.server.clone().apply(&change);
-            assert_eq!(taken, Err(BAD));
-            let read = w.mac.list.follow(&w.mac.keys, &show(link_of(&change)));
-            assert_eq!(read.map(drop), Err(BAD));
-        }
-        // An honest device says so before.
-        let mut again = somebody("again").1;
-        again.device = old;
-        let edit = Edit::Add(Kind::Device, &again);
-        let refused = w.mac.list.change(&w.mac.keys.signing, edit);
-        assert_eq!(refused, Err(CannotLock::AlreadyKnown));
+    let server = w.server.clone();
+    for who in w.everybody() {
+        who.follow(&server).unwrap();
     }
+    let phone = &w.phone.keys.signing;
+    let mut tried = 0;
+    for old in [&laptop, &pi, &w.tablet, &w.vps] {
+        let (id, device) = (old.id().as_str(), old.known.device);
+        let fresh = (Id::random(), DeviceKeys::random().id());
+        for (id, device, good) in [
+            (id, device, false),
+            (id, fresh.1, false),
+            (fresh.0.as_str(), device, false),
+            (fresh.0.as_str(), fresh.1, true),
+        ] {
+            for as_machine in [false, true] {
+                // The one from before goes in the same link, when it is there.
+                let mut forged = next(&w, Edit::NewMain);
+                let new = M::new(id, device, phone);
+                forged.link.devices.retain(|m| m.id != new.id);
+                forged.link.machines.retain(|m| m.id != new.id);
+                match as_machine {
+                    true => forged.link.machines.push(new),
+                    false => forged.link.devices.push(new),
+                }
+                match good {
+                    true => accepted(&w, forged, None),
+                    false => refused(&w, forged, None, BAD),
+                }
+                tried += 1;
+            }
+        }
+        // An honest device says so before, and what helps.
+        for (id, device) in [(old.id(), fresh.1), (&fresh.0, device)] {
+            let again = Known {
+                id: id.clone(),
+                device,
+                ..old.known.clone()
+            };
+            let made = w.mac.list.change(&w.mac.keys.signing, Edit::Add(&again));
+            let refused = made.unwrap_err();
+            assert_eq!(refused, CannotLock::AlreadyKnown);
+            assert!(refused.to_string().contains("Start the pairing again"));
+        }
+    }
+    assert_eq!(tried, 32);
+    // Also after the server and everybody else started again.
+    w.server = ServerState::from_bytes(&w.server.to_bytes()).unwrap();
+    let mut forged = next(&w, Edit::Refresh);
+    let new = M::new(pi.id().as_str(), DeviceKeys::random().id(), phone);
+    forged.link.machines.push(new);
+    refused(&w, forged, None, BAD);
+}
+
+/// Review 4, faults 2 and 3. A link with many new members costs everybody much
+/// time, for ever.
+#[test]
+fn a_link_brings_at_most_one_new_member() {
+    let w = World::new();
+    let phone = &w.phone.keys.signing;
+    for (devices, machines, good) in [(0, 1, true), (1, 0, true), (1, 1, false), (0, 2, false)] {
+        let mut forged = next(&w, Edit::NewMain);
+        let mut new = |_| new_member(phone);
+        forged.link.devices.extend((0..devices).map(&mut new));
+        forged.link.machines.extend((0..machines).map(&mut new));
+        match good {
+            true => accepted(&w, forged, None),
+            false => refused(&w, forged, None, BAD),
+        }
+    }
+    // Everybody keeps the place, so that a new list is quickly compared.
+    let mut forged = next(&w, Edit::NewMain);
+    forged.link.devices.swap(1, 2);
+    refused(&w, forged, None, BAD);
+    let mut forged = next(&w, Edit::NewMain);
+    forged.link.machines.insert(0, new_member(phone));
+    refused(&w, forged, None, BAD);
+    // Any number can leave, and one can come in the same link.
+    let mut forged = next(&w, Edit::NewMain);
+    let me = w.phone.signer().to_bytes();
+    forged.link.devices.retain(|m| m.signer == me);
+    forged.link.machines = vec![new_member(phone)];
+    let words = RecoveryKey::random();
+    forged.link.set_words(&words, phone);
+    accepted(&w, forged, Some(&words));
 }
 
 #[test]
@@ -353,6 +386,35 @@ fn new_words_are_signed_with_the_words() {
     refused(&w, forged, None, BAD);
     // Nothing is new, but somebody who has the words signs.
     refused(&w, next(&w, Edit::NewMain), Some(&w.words), BAD);
+}
+
+/// Somebody may know them. For example, a removed laptop has its own keys, and
+/// would read everything as "the words".
+#[test]
+fn words_that_counted_once_never_come_back() {
+    let mut w = World::new();
+    let laptop = w.mac.pair(&mut w.server, Kind::Device, "laptop");
+    w.mac.remove(&mut w.server, laptop.signer());
+    let second = RecoveryKey::random();
+    w.mac.change(&mut w.server, Edit::NewWords(&second));
+    let again = w.mac.list.change(&w.mac.keys.signing, Edit::NewWords(&w.words));
+    assert_eq!(again, Err(CannotLock::OtherWords));
+    let server = w.server.clone();
+    for who in w.everybody() {
+        who.follow(&server).unwrap();
+    }
+    let phone = &w.phone.keys.signing;
+    let mut forged = next(&w, Edit::NewMain);
+    forged.link.set_words(&w.words, phone);
+    refused(&w, forged, Some(&w.words), BAD);
+    let mut forged = next(&w, Edit::NewMain);
+    let device = laptop.known.device;
+    forged.link.words = device.signer.to_bytes();
+    forged.link.words_receiver = device.receiver.to_bytes();
+    forged.link.words_by = phone.signer().to_bytes();
+    forged.fit();
+    let link = forged.link.sign(phone, Some(&laptop.keys.signing));
+    assert_eq!(verdict(&w, &forged.write(&link)), Err(BAD));
 }
 
 #[test]
@@ -411,15 +473,73 @@ fn a_chain_begins_with_link_1() {
     // what was before.
     assert_eq!(ServerState::start(&change.to_bytes()), Err(BAD));
     w.server.apply(&change.to_bytes()).unwrap();
-    let server = ServerState::from_bytes(&w.server.to_bytes()).unwrap();
-    assert_eq!(server, w.server);
-    let mut bytes = w.server.to_bytes();
-    // Without the links before it.
-    let newest = change.to_bytes();
-    let at = bytes.windows(newest.len()).position(|part| part == newest);
-    bytes.drain(5..at.unwrap() - 4);
-    bytes[1..5].copy_from_slice(&[0; 4]);
-    assert_eq!(ServerState::from_bytes(&bytes), Err(BAD));
+    let saved = w.server.to_bytes();
+    assert_eq!(ServerState::from_bytes(&saved).unwrap(), w.server);
+    // The same without the links before it.
+    let mut cut = Cut(&saved[1..]);
+    let links = (0..cut.number(4)).map(|_| cut.part()).collect::<Vec<_>>();
+    assert_eq!(links.len(), 5);
+    let with = |links: &[&[u8]]| {
+        let count = (links.len() as u32).to_be_bytes();
+        let links = links.iter().flat_map(|link| part(link)).collect::<Vec<_>>();
+        ServerState::from_bytes(&[&[1][..], &count, &links, cut.0].concat())
+    };
+    assert_eq!(with(&links).unwrap(), w.server);
+    assert_eq!(with(&links[4..]), Err(BAD));
+    assert_eq!(with(&links[1..]), Err(BAD));
+    assert_eq!(with(&[]), Err(Refused::NotReadable));
+}
+
+/// Review 4, fault 19, and the rule of one id and one signer in a new start.
+#[test]
+fn the_first_link_has_rules_too() {
+    let mut w = World::new();
+    let laptop = w.mac.pair(&mut w.server, Kind::Device, "laptop");
+    w.mac.remove(&mut w.server, laptop.signer());
+    let signing = &w.mac.keys.signing;
+    let words = RecoveryKey::random();
+    let start = w.mac.list.start_again(&w.mac.known, signing, &words);
+    let good = Forged::of(&start.unwrap());
+    let try_it = |change: &dyn Fn(&mut Link), words: Option<&RecoveryKey>| {
+        let mut forged = good.clone();
+        change(&mut forged.link);
+        ServerState::start(&forged.sign(signing, words)).map(drop)
+    };
+    let words = Some(&words);
+    assert_eq!(try_it(&|_| (), words), Ok(()));
+    assert_eq!(try_it(&|_| (), None), Err(BAD));
+    assert_eq!(try_it(&|link| link.before = [5; 32], words), Err(BAD));
+    let more = || new_member(signing);
+    assert_eq!(try_it(&|link| link.machines.push(more()), words), Err(BAD));
+    assert_eq!(try_it(&|link| link.devices.push(more()), words), Err(BAD));
+    // The Mac was there before. With a new id or new keys, it is only half new.
+    let id = more().id;
+    assert_eq!(try_it(&|link| link.devices[0].id = id, words), Err(BAD));
+    let id = laptop.id().as_str().as_bytes().try_into().unwrap();
+    assert_eq!(try_it(&|link| link.devices[0].id = id, words), Err(BAD));
+    let half = Known {
+        id: Id::random(),
+        ..w.mac.known.clone()
+    };
+    let start = |this: &Known, by: &SigningKey| {
+        let words = RecoveryKey::random();
+        w.mac.list.start_again(this, by, &words).map(drop)
+    };
+    assert_eq!(start(&half, signing), Err(CannotLock::AlreadyKnown));
+    let (keys, new) = somebody(Kind::Device, "mac");
+    assert_eq!(start(&new, &keys.signing), Ok(()));
+    let half = Known {
+        id: w.mac.id().clone(),
+        ..new.clone()
+    };
+    assert_eq!(start(&half, &keys.signing), Err(CannotLock::AlreadyKnown));
+    assert_eq!(start(&new, signing), Err(CannotLock::OtherSigner));
+    let machine = Known {
+        kind: Kind::Machine,
+        ..new
+    };
+    let refused = start(&machine, &keys.signing);
+    assert_eq!(refused, Err(CannotLock::OtherKind));
 }
 
 #[test]
@@ -430,9 +550,9 @@ fn a_single_changed_bit_in_a_link_is_noticed() {
     for place in 0..good.len() {
         let mut bad = good.to_vec();
         bad[place] ^= 1 << (place % 8);
-        assert!(w.mac.list.follow(&w.mac.keys, &show(&bad)).is_err());
+        assert!(w.mac.list.follow(&w.mac.keys, &show(&bad), None).is_err());
     }
-    assert!(w.mac.list.follow(&w.mac.keys, &show(good)).is_ok());
+    assert!(w.mac.list.follow(&w.mac.keys, &show(good), None).is_ok());
 }
 
 /// Old fault 1. The phone and the server use the tablet, which was off. The
@@ -447,8 +567,8 @@ fn a_removed_phone_does_not_come_back_through_a_device_that_was_off() {
     // The tablet sees only what the phone did.
     w.phone.change(&mut other, Edit::NewMain);
     w.tablet.follow(&other).unwrap();
-    let watch = somebody("watch").1;
-    w.tablet.change(&mut other, Edit::Add(Kind::Device, &watch));
+    let watch = somebody(Kind::Device, "watch").1;
+    w.tablet.change(&mut other, Edit::Add(&watch));
     let view = other.view(w.mac.signer(), 4);
     let [of_phone, of_tablet] = view.links[..] else {
         panic!("two links")
@@ -459,7 +579,7 @@ fn a_removed_phone_does_not_come_back_through_a_device_that_was_off() {
                 links: links.to_vec(),
                 ..Default::default()
             };
-            let read = who.list.follow(&who.keys, &view);
+            let read = who.list.follow(&who.keys, &view, None);
             assert_eq!(read, Err(Refused::OtherMembers));
         }
     }
@@ -474,8 +594,8 @@ fn the_server_alone_cannot_undo_a_removal() {
     let vps = w.vps.signer();
     w.mac.remove(&mut w.server, vps);
     for name in ["watch", "laptop"] {
-        let new = somebody(name).1;
-        w.tablet.change(&mut other, Edit::Add(Kind::Device, &new));
+        let new = somebody(Kind::Device, name).1;
+        w.tablet.change(&mut other, Edit::Add(&new));
         let read = w.mac.follow(&other);
         assert_eq!(read, Err(Refused::OtherMembers));
     }
@@ -487,53 +607,46 @@ fn the_server_alone_cannot_undo_a_removal() {
 fn a_bad_phone_cannot_make_a_removal_impossible() {
     let mut w = World::new();
     let phone = w.phone.signer();
-    let many = |by: &SigningKey, count: usize| {
-        let new = |_| M::new(Id::random().as_str(), DeviceKeys::random().id(), by);
-        (0..count).map(new).collect::<Vec<_>>()
-    };
     // Machines come and go, and at the end everything is full.
-    for round in 0..3 {
-        let mut forged = next(&w, Edit::Refresh);
-        let signing = &w.phone.keys.signing;
-        forged.link.machines.truncate(1);
-        forged.link.machines.extend(many(signing, 99));
-        if round == 2 {
-            forged.link.devices.extend(many(signing, 97));
+    let (many, places) = (300, 97 + 99);
+    let signing = &w.phone.keys.signing;
+    let links = flood(&w.phone, many, |forged, number| {
+        if number <= many - places {
+            forged.link.machines.truncate(1);
         }
-        w.server.apply(&forged.sign(signing, None)).unwrap();
-        w.phone.follow(&w.server).unwrap();
-    }
+        let people = match forged.link.machines.len() < 100 {
+            true => &mut forged.link.machines,
+            false => &mut forged.link.devices,
+        };
+        people.push(new_member(signing));
+    });
+    give(&mut w.server, links);
     let head = w.server.head();
     assert_eq!((head.devices().len(), head.machines().len()), (100, 100));
     let news = w.mac.follow(&w.server).unwrap();
-    assert_eq!(news.changes.len(), 3);
-    let new = somebody("new").1;
+    assert_eq!(news.changes.len(), many);
     for kind in [Kind::Device, Kind::Machine] {
-        let full = w
-            .mac
-            .list
-            .change(&w.mac.keys.signing, Edit::Add(kind, &new));
+        let new = somebody(kind, "new").1;
+        let full = w.mac.list.change(&w.mac.keys.signing, Edit::Add(&new));
         assert_eq!(full.map(drop), Err(CannotLock::TooLarge));
     }
     let theirs = w.mac.list.added_by(phone).into_iter();
     let theirs = theirs.map(|m| m.device.signer).collect::<Vec<_>>();
-    assert_eq!(theirs.len(), 97 + 99);
+    assert_eq!(theirs.len(), places);
     let gone = [&[phone][..], &theirs].concat();
     let (signers, words) = (&gone[..], None);
     w.mac.change(&mut w.server, Edit::Remove { signers, words });
     let vps = w.vps.signer();
     w.mac.remove(&mut w.server, vps);
     w.tablet.follow(&w.server).unwrap();
-    assert_eq!(w.tablet.list, w.mac.list);
+    assert_eq!(w.tablet.list.links(0), w.mac.list.links(0));
     // There is place again, and the words start a new chain.
     w.mac.pair(&mut w.server, Kind::Machine, "vps");
     let old = w.server.restore(&w.words).unwrap();
-    assert!(old.complete);
-    let (keys, known) = somebody("new mac");
-    let again = old
-        .list
-        .start_again(&known, &keys.signing, &w.words)
-        .unwrap();
+    assert!(old.is_complete());
+    let (keys, known) = somebody(Kind::Device, "new mac");
+    let words = RecoveryKey::random();
+    let again = old.start_again(&known, &keys.signing, &words).unwrap();
     assert!(ServerState::start(&again.to_bytes()).is_ok());
 }
 
@@ -544,7 +657,7 @@ fn a_link_has_at_most_100_devices_and_100_machines() {
     let signing = &w.phone.keys.signing;
     for (devices, machines) in [(98, 0), (0, 100)] {
         let mut forged = next(&w, Edit::Refresh);
-        let new = |_| M::new(Id::random().as_str(), DeviceKeys::random().id(), signing);
+        let new = |_| new_member(signing);
         forged.link.devices.extend((0..devices).map(new));
         forged.link.machines.extend((0..machines).map(new));
         refused(&w, forged, None, Refused::NotReadable);
@@ -581,41 +694,26 @@ fn an_honest_device_is_told_what_does_not_work() {
     };
     let words = None;
     let remove = |signers| Edit::Remove { signers, words };
-    let new = somebody("new").1;
+    let new = somebody(Kind::Device, "new").1;
     assert_eq!(try_it(&w.vps, Edit::NewMain), CannotLock::OtherKind);
     assert_eq!(try_it(&w.mac, remove(&[])), CannotLock::NotInList);
     let stranger = [new.device.signer];
     assert_eq!(try_it(&w.mac, remove(&stranger)), CannotLock::NotInList);
     let me = [w.mac.signer()];
-    assert_eq!(try_it(&w.mac, remove(&me)), CannotLock::OtherSigner);
+    assert_eq!(try_it(&w.mac, remove(&me)), CannotLock::Itself);
     let refused = try_it(&w.mac, Edit::NewWords(&w.words));
     assert_eq!(refused, CannotLock::OtherWords);
     let stranger = w.mac.list.change(&SigningKey::random(), Edit::NewMain);
     assert_eq!(stranger, Err(CannotLock::OtherSigner));
 
-    // Old faults 9 and 12: a used id, and the signer of the words.
-    let with = |id: &Id, device: DeviceId| Known {
-        id: id.clone(),
-        device,
-        name: new.name.clone(),
+    // Old fault 12: the signer of the words. More in the test for used ids.
+    let words = Known {
+        device: w.words.public(),
+        ..new
     };
-    let known = with(w.vps.id(), new.device);
-    let refused = try_it(&w.mac, Edit::Add(Kind::Device, &known));
+    let refused = try_it(&w.mac, Edit::Add(&words));
     assert_eq!(refused, CannotLock::AlreadyKnown);
-    let known = with(&new.id, w.words.public());
-    let refused = try_it(&w.mac, Edit::Add(Kind::Device, &known));
-    assert_eq!(refused, CannotLock::AlreadyKnown);
-    assert_eq!(try_it(&w.mac, Edit::Replace(&new)), CannotLock::NotInList);
-    let vps = w.vps.signer();
-    w.mac.remove(&mut w.server, vps);
-    let again = with(w.vps.id(), new.device);
-    let refused = try_it(&w.mac, Edit::Add(Kind::Machine, &again));
-    assert_eq!(refused, CannotLock::FormerId);
-    w.mac.change(&mut w.server, Edit::Replace(&again));
-    assert_eq!(
-        w.mac.list.present_signer(w.vps.id()),
-        Some(new.device.signer)
-    );
+    w.mac.follow(&w.server).unwrap();
 }
 
 /// Old fault 11. The old chain does not count in the new one, and the other way
@@ -623,21 +721,20 @@ fn an_honest_device_is_told_what_does_not_work() {
 #[test]
 fn a_new_start_is_another_chain() {
     let mut w = World::new();
-    let old = w.server.restore(&w.words).unwrap();
-    let (keys, known) = somebody("new mac");
-    let again = old
-        .list
-        .start_again(&known, &keys.signing, &w.words)
-        .unwrap();
-    let server = ServerState::start(&again.to_bytes()).unwrap();
-    let view = server.view(known.device.signer, 0);
-    let list = DeviceList::started(&again, Some(&old.list), &keys, &view);
-    let list = list.unwrap().list;
-    let mut new = Person { keys, known, list };
+    let mut new = start("other mac", &w.words).0;
+    let mut mac = Person {
+        keys: DeviceKeys::from_secret_bytes(&w.mac.keys.to_secret_bytes()).unwrap(),
+        known: w.mac.known.clone(),
+        list: w.mac.list.clone(),
+        own: None,
+    };
+    let server = mac.start_again(&w.words).unwrap();
     assert_eq!(w.mac.follow(&server), Err(Refused::OtherMembers));
-    assert_eq!(new.follow(&w.server), Err(Refused::OtherMembers));
+    for who in [&mut mac, &mut new] {
+        assert_eq!(who.follow(&w.server), Err(Refused::OtherMembers));
+    }
     w.mac.change(&mut w.server, Edit::NewMain);
-    assert_eq!(new.follow(&w.server), Err(Refused::OtherMembers));
+    assert_eq!(mac.follow(&w.server), Err(Refused::OtherMembers));
     // Two starts never have the same name.
     let names = [(); 2].map(|()| start("mac", &w.words).0.list.members().name());
     assert_ne!(names[0], names[1]);

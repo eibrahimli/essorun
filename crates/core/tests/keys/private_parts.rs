@@ -4,13 +4,12 @@
 use essorun_core::{
     CannotLock, Refused,
     devices::{Edit, Kind, Parts},
-    id::Id,
     keys::{DeviceKeys, LockKey, MainPublic},
-    members::Change,
 };
 
 use crate::{
-    forge::{Copy, Forged, LETTER, M, hash, main_secret, private},
+    floods::new_member,
+    forge::{Copy, Forged, LETTER, hash, main_secret, private},
     sessions::Session,
     world::{Person, World, somebody},
 };
@@ -61,9 +60,9 @@ fn a_removed_phone_cannot_open_the_new_main_key() {
 fn a_bad_phone_cannot_swap_names() {
     let mut w = World::new();
     // The Mac adds two new ones. The tablet did not see them yet.
-    let [watch, laptop] = ["watch", "laptop"].map(somebody);
+    let [watch, laptop] = ["watch", "laptop"].map(|name| somebody(Kind::Device, name));
     for new in [&watch.1, &laptop.1] {
-        w.mac.change(&mut w.server, Edit::Add(Kind::Device, new));
+        w.mac.change(&mut w.server, Edit::Add(new));
     }
     w.phone.follow(&w.server).unwrap();
     let mut before = 0;
@@ -97,7 +96,7 @@ fn a_bad_phone_cannot_swap_names() {
     w.mac.remove(&mut w.server, phone);
     let news = w.tablet.follow(&w.server).unwrap();
     assert_eq!((news.parts, news.refresh), (Parts::Good, false));
-    assert_eq!(news.changes[0].removed[0].1, w.phone.known);
+    assert_eq!(news.changes[0].removed[0], w.phone.known);
     assert_eq!(w.tablet.name_of(watch.1.device.signer), "watch");
 }
 
@@ -129,7 +128,7 @@ fn the_server_learns_no_name() {
 #[test]
 fn nobody_can_take_older_main_keys_away() {
     let mut w = World::new();
-    let session = Session::new(&w.vps, b"hello");
+    let session = Session::new(&w.vps, &["hello"]);
     w.mac.change(&mut w.server, Edit::NewMain);
     w.phone.follow(&w.server).unwrap();
     let forged = change_copy(&w, |copy| {
@@ -142,23 +141,22 @@ fn nobody_can_take_older_main_keys_away() {
     let news = w.mac.follow(&w.server).unwrap();
     assert!(news.refresh);
     assert_eq!(private(&w.mac.list), before);
-    assert_eq!(session.read(&w.mac), Ok(b"hello".to_vec()));
+    assert_eq!(session.read(&w.mac.list).unwrap(), ["hello"]);
     // Whoever did not have it gets it with the next change.
     w.mac.change(&mut w.server, Edit::Refresh);
     let watch = w.mac.pair(&mut w.server, Kind::Device, "watch");
-    assert_eq!(session.read(&watch), Ok(b"hello".to_vec()));
+    assert_eq!(session.read(&watch.list).unwrap(), ["hello"]);
 }
 
 /// A wrong key under a good name, and things that the chain does not name.
 #[test]
 fn a_device_takes_only_what_the_chain_names() {
     let mut w = World::new();
-    let session = Session::new(&w.vps, b"hello");
+    let session = Session::new(&w.vps, &["hello"]);
     w.mac.change(&mut w.server, Edit::NewMain);
     w.phone.follow(&w.server).unwrap();
-    let watch = somebody("watch");
-    let edit = Edit::Add(Kind::Device, &watch.1);
-    let change = w.phone.make(edit);
+    let watch = somebody(Kind::Device, "watch");
+    let change = w.phone.make(Edit::Add(&watch.1));
     let mut forged = Forged::of(&change);
     let main = main_secret(&w.phone.list);
     let mut copy = Copy::open(&main, &forged.copy);
@@ -187,13 +185,18 @@ fn a_device_takes_only_what_the_chain_names() {
     let view = w.server.view(watch.1.device.signer, 0);
     let list = join(&w.mac, &watch, &view);
     assert_eq!(list.members().name(), head);
-    let (keys, known) = watch;
-    let mut watch = Person { keys, known, list };
-    assert_eq!(session.read(&watch), Err(Refused::KeyMissing));
+    let ((keys, known), own) = (watch, None);
+    let mut watch = Person {
+        keys,
+        known,
+        list,
+        own,
+    };
+    assert_eq!(session.read(&watch.list), Err(Refused::KeyMissing));
     assert_eq!(private(&watch.list).keys.len(), 1);
     w.mac.change(&mut w.server, Edit::Refresh);
     watch.follow(&w.server).unwrap();
-    assert_eq!(session.read(&watch), Ok(b"hello".to_vec()));
+    assert_eq!(session.read(&watch.list).unwrap(), ["hello"]);
 }
 
 fn join(
@@ -201,17 +204,11 @@ fn join(
     (keys, known): &(DeviceKeys, essorun_core::devices::Known),
     view: &essorun_core::members::ServerView<'_>,
 ) -> essorun_core::devices::DeviceList {
-    use essorun_core::pairing::{Offer, PairingCode, Welcome};
+    use essorun_core::pairing::{PairingCode, Welcome};
     let code = PairingCode::random();
-    let offer = Offer {
-        id: known.id.clone(),
-        device: known.device,
-        kind: Kind::Device,
-        name: known.name.clone(),
-    };
-    let locked = Welcome::lock(&mac.list, &code, &offer).unwrap();
-    let welcome = Welcome::open(&code, &offer, &locked).unwrap().user_agreed();
-    welcome.join(keys, view).unwrap().list
+    let locked = Welcome::lock(&mac.list, &code, known).unwrap();
+    let welcome = Welcome::open(&code, known, &locked).unwrap().user_agreed();
+    welcome.join(keys, view, None).unwrap().list
 }
 
 /// Review 3, fault 5. Everybody is honest, but the Mac did not get its letter.
@@ -221,14 +218,14 @@ fn a_device_goes_on_without_its_letter_and_nobody_loses_a_key() {
     let mut w = World::new();
     w.tablet.change(&mut w.server, Edit::NewMain);
     w.vps.follow(&w.server).unwrap();
-    let session = Session::new(&w.vps, b"hello");
+    let session = Session::new(&w.vps, &["hello"]);
     let mut view = w.mac.view(&w.server);
     view.letter = None;
     let news = w.mac.follow_view(&view).unwrap();
     assert_eq!((news.parts, news.refresh), (Parts::Missing, false));
     assert_eq!(w.mac.list.members(), w.tablet.list.members());
     assert!(!w.mac.list.has_main_key());
-    assert_eq!(session.read(&w.mac), Err(Refused::KeyMissing));
+    assert_eq!(session.read(&w.mac.list), Err(Refused::KeyMissing));
     // It still says so when there is no newer link.
     let mut view = w.mac.view(&w.server);
     (view.letter, view.copy) = (None, None);
@@ -237,19 +234,19 @@ fn a_device_goes_on_without_its_letter_and_nobody_loses_a_key() {
 
     // It can make every change, and takes a new main key for it.
     let old = w.mac.list.main();
-    let watch = somebody("watch").1;
-    w.mac.change(&mut w.server, Edit::Add(Kind::Device, &watch));
+    let watch = somebody(Kind::Device, "watch").1;
+    w.mac.change(&mut w.server, Edit::Add(&watch));
     assert!(w.mac.list.has_main_key() && w.mac.list.main() != old);
     // The tablet still has the key, and knows that the copy lacks it now.
     let news = w.tablet.follow(&w.server).unwrap();
     assert_eq!((news.parts, news.refresh), (Parts::Good, true));
-    assert_eq!(session.read(&w.tablet), Ok(b"hello".to_vec()));
+    assert_eq!(session.read(&w.tablet.list).unwrap(), ["hello"]);
     w.tablet.change(&mut w.server, Edit::Refresh);
     let news = w.mac.follow(&w.server).unwrap();
     assert!(!news.refresh);
-    assert_eq!(session.read(&w.mac), Ok(b"hello".to_vec()));
+    assert_eq!(session.read(&w.mac.list).unwrap(), ["hello"]);
     let old = w.server.restore(&w.words).unwrap();
-    assert_eq!(session.read_with(&old.list), Ok(b"hello".to_vec()));
+    assert_eq!(session.read(&old).unwrap(), ["hello"]);
 }
 
 /// It asks again, and gets both parts for the list that it has already.
@@ -305,7 +302,7 @@ fn a_mixed_part_comes_from_the_server_and_a_bad_one_from_the_device() {
     ] {
         let mut view = w.mac.view(&w.server);
         (view.letter, view.copy) = (letter, copy);
-        let followed = w.mac.list.follow(&w.mac.keys, &view).unwrap();
+        let followed = w.mac.list.follow(&w.mac.keys, &view, None).unwrap();
         assert_eq!(followed.parts, Parts::Missing);
         assert_eq!(followed.list.members().name(), good.link().name());
         assert_eq!(followed.list.has_main_key(), letter == own);
@@ -342,7 +339,7 @@ fn a_bad_part_names_the_device_that_signed_it() {
     ];
     for (number, make_bad) in cases.into_iter().enumerate() {
         let mut w = good();
-        let session = Session::new(&w.vps, b"hello");
+        let session = Session::new(&w.vps, &["hello"]);
         let mut forged = Forged::of(&w.phone.make(Edit::NewMain));
         forged.set_main(2, &secret);
         make_bad(&w, &mut forged);
@@ -361,72 +358,11 @@ fn a_bad_part_names_the_device_that_signed_it() {
         assert_eq!(w.tablet.list.members(), w.mac.list.members());
         assert_eq!(w.tablet.list.has_main_key(), w.mac.list.has_main_key());
         for who in [&w.mac, &w.tablet] {
-            assert_eq!(session.read(who), Ok(b"hello".to_vec()));
+            assert_eq!(session.read(&who.list).unwrap(), ["hello"]);
         }
         let old = w.server.restore(&w.words).unwrap();
-        assert!(old.complete);
-        assert_eq!(session.read_with(&old.list), Ok(b"hello".to_vec()));
+        assert_eq!(session.read(&old).unwrap(), ["hello"]);
     }
-}
-
-/// The phone makes thousands of new main keys. The real older ones stay in the
-/// copy, for the words and for new devices.
-#[test]
-fn a_flood_of_new_main_keys_pushes_nothing_out() {
-    let mut w = World::new();
-    let session = Session::new(&w.vps, b"hello");
-    let signing = &w.phone.keys.signing;
-    let mut forged = Forged::of(&w.phone.make(Edit::NewMain));
-    let mut before = w.phone.list.members().name().to_bytes();
-    let mut links = Vec::new();
-    let flood = 2_100;
-    for number in 0..flood {
-        let mut secret = [6; 32];
-        secret[..8].copy_from_slice(&(number as u64).to_be_bytes());
-        if number + 1 < flood {
-            // Nobody reads the letters in between.
-            let key = LockKey::from_secret_bytes(&secret).receiver();
-            forged.link.main = key.to_bytes();
-        } else {
-            forged.set_main(0, &secret);
-        }
-        forged.link.epoch = 2 + number as u64;
-        forged.link.number = 5 + number as u64;
-        forged.link.before = before;
-        forged.fit();
-        let link = forged.link.sign(signing, None);
-        before = crate::forge::name_of(&link);
-        links.push(link);
-    }
-    let newest = forged.write(links.last().unwrap());
-    let before = links[..flood - 1].iter().map(Vec::as_slice);
-    let before = before.collect::<Vec<_>>();
-    w.server.catch_up(&before, &newest).unwrap();
-
-    w.mac.follow(&w.server).unwrap();
-    let phone = w.phone.signer();
-    w.mac.remove(&mut w.server, phone);
-    let last = Session::new(&follow(w.vps, &w.server), b"after");
-    let old = w.server.restore(&w.words).unwrap();
-    assert!(old.complete);
-    for list in [&old.list, &w.mac.list] {
-        assert_eq!(session.read_with(list), Ok(b"hello".to_vec()));
-        assert_eq!(last.read_with(list), Ok(b"after".to_vec()));
-    }
-    // And after a new start.
-    let (keys, known) = somebody("new mac");
-    let again = old.list.start_again(&known, &keys.signing, &w.words);
-    let again = Change::from_bytes(&again.unwrap().to_bytes()).unwrap();
-    assert!(again.link().to_bytes().len() < 200_000);
-    let server = essorun_core::members::ServerState::start(&again.to_bytes()).unwrap();
-    let old = server.restore(&w.words).unwrap();
-    assert_eq!(session.read_with(&old.list), Ok(b"hello".to_vec()));
-    assert_eq!(last.read_with(&old.list), Ok(b"after".to_vec()));
-}
-
-fn follow(mut who: Person, server: &essorun_core::members::ServerState) -> Person {
-    who.follow(server).unwrap();
-    who
 }
 
 #[test]
@@ -456,11 +392,74 @@ fn a_machine_never_gets_anything_private() {
     assert_eq!(w.vps.name_of(w.phone.signer()), w.phone.id().short());
     // A member that has a made-up hash for its name.
     let mut forged = Forged::of(&w.phone.make(Edit::Refresh));
-    let new = DeviceKeys::random().id();
-    let new = M::new(Id::random().as_str(), new, &w.phone.keys.signing);
-    forged.link.machines.push(new);
+    forged.link.machines.push(new_member(&w.phone.keys.signing));
     send(&mut w, forged);
     let news = w.mac.follow(&w.server).unwrap();
-    let (_, added) = &news.changes[0].added[0];
+    let added = &news.changes[0].added[0];
     assert_eq!(added.name.as_str(), added.id.short());
+}
+
+/// From the fourth review: each device lacks another key, and all of them are
+/// honest. After some rounds everybody has everything.
+#[test]
+fn keys_that_are_spread_over_devices_come_together() {
+    let mut w = World::new();
+    let mut sessions = vec![Session::new(&w.vps, &["0"])];
+    // Each of the three makes a key that the other two never get a letter for.
+    for turn in 0..3 {
+        let who = [&mut w.mac, &mut w.phone, &mut w.tablet];
+        let who = who.into_iter().nth(turn).unwrap();
+        let mut view = who.view(&w.server);
+        (view.letter, view.copy) = (None, None);
+        who.follow_view(&view).unwrap();
+        who.change(&mut w.server, Edit::NewMain);
+        w.vps.follow(&w.server).unwrap();
+        sessions.push(Session::new(&w.vps, &["x"]));
+    }
+    for (who, at) in [(&w.mac, 1), (&w.phone, 2), (&w.tablet, 3)] {
+        let opens = sessions.iter().map(|s| s.read(&who.list).is_ok());
+        let opens = opens.collect::<Vec<_>>();
+        assert_eq!(opens, (0..4).map(|n| n == 0 || n == at).collect::<Vec<_>>());
+        assert!(!who.list.is_complete());
+    }
+    for _ in 0..4 {
+        for who in [&mut w.mac, &mut w.phone, &mut w.tablet] {
+            if who.follow(&w.server).unwrap().refresh {
+                who.change(&mut w.server, Edit::Refresh);
+            }
+        }
+    }
+    let old = w.server.restore(&w.words).unwrap();
+    for list in [&w.mac.list, &w.phone.list, &w.tablet.list, &old] {
+        assert!(list.is_complete());
+        assert!(sessions.iter().all(|session| session.read(list).is_ok()));
+    }
+}
+
+/// From the fourth review. A laptop was removed long ago and knows an older main
+/// key. The phone makes this key the present one again. It goes with the phone.
+#[test]
+fn an_older_main_key_that_comes_back_goes_with_the_phone() {
+    let mut w = World::new();
+    let laptop = w.mac.pair(&mut w.server, Kind::Device, "laptop");
+    let old = main_secret(&laptop.list);
+    w.mac.remove(&mut w.server, laptop.signer());
+    w.phone.follow(&w.server).unwrap();
+    let mut forged = Forged::of(&w.phone.make(Edit::NewMain));
+    forged.set_main(forged.link.epoch, &old);
+    send(&mut w, forged);
+    assert_eq!(w.mac.follow(&w.server).unwrap().parts, Parts::Good);
+    assert_eq!(main_secret(&w.mac.list), old);
+    // Two main keys with the same secret have two names.
+    let names = private(&w.mac.list).keys;
+    let same = names.iter().filter(|(_, key)| *key == old);
+    assert_eq!(same.count(), 2);
+
+    let phone = w.phone.signer();
+    w.mac.remove(&mut w.server, phone);
+    w.vps.follow(&w.server).unwrap();
+    let session = Session::new(&w.vps, &["new"]);
+    assert_ne!(main_secret(&w.mac.list), old);
+    assert_eq!(session.read(&laptop.list), Err(Refused::KeyMissing));
+    assert_eq!(session.read(&w.mac.list).unwrap(), ["new"]);
 }

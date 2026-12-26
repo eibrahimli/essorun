@@ -1,21 +1,22 @@
 //! A user with a few devices and machines, and a server.
 
 use essorun_core::{
-    Refused,
+    CannotLock, Refused,
     devices::{DeviceList, Edit, Kind, Known, ListChanges, Parts},
     id::Id,
     keys::{DeviceKeys, Signer},
     members::{Change, LetIn, Member, ServerState, ServerView},
     name::Name,
-    pairing::{Offer, PairingCode, Welcome},
+    pairing::{PairingCode, UnconfirmedOffer, Welcome},
     recovery::RecoveryKey,
 };
 
-pub fn somebody(name: &str) -> (DeviceKeys, Known) {
+pub fn somebody(kind: Kind, name: &str) -> (DeviceKeys, Known) {
     let keys = DeviceKeys::random();
     let known = Known {
         id: Id::random(),
         device: keys.id(),
+        kind,
         name: Name::new(name).unwrap(),
     };
     (keys, known)
@@ -25,7 +26,8 @@ pub fn somebody(name: &str) -> (DeviceKeys, Known) {
 #[derive(Debug, PartialEq, Eq)]
 pub struct News {
     pub changes: Vec<ListChanges>,
-    pub let_in: Option<LetIn>,
+    pub removed_by: Option<Signer>,
+    pub let_ins: Vec<LetIn>,
     pub parts: Parts,
     pub refresh: bool,
 }
@@ -34,6 +36,8 @@ pub struct Person {
     pub keys: DeviceKeys,
     pub known: Known,
     pub list: DeviceList,
+    /// The last change that it made and saved.
+    pub own: Option<Change>,
 }
 
 impl Person {
@@ -50,11 +54,13 @@ impl Person {
     }
 
     pub fn follow_view(&mut self, view: &ServerView<'_>) -> Result<News, Refused> {
-        let followed = self.list.follow(&self.keys, view)?;
+        let followed = self.list.follow(&self.keys, view, self.own.as_ref())?;
+        let before = self.list.number();
         self.list = followed.list;
         Ok(News {
-            changes: followed.changes,
-            let_in: followed.let_in,
+            changes: self.list.changes_since(before),
+            removed_by: followed.removed_by,
+            let_ins: followed.let_ins,
             parts: followed.parts,
             refresh: followed.refresh,
         })
@@ -72,9 +78,10 @@ impl Person {
     pub fn change(&mut self, server: &mut ServerState, edit: Edit<'_>) {
         let change = self.make(edit);
         server.apply(&change.to_bytes()).unwrap();
+        self.own = Some(change);
         let news = self.follow(server).unwrap();
         assert_eq!((news.changes.len(), news.parts), (1, Parts::Good));
-        assert!(!news.refresh);
+        assert!(!news.refresh && news.removed_by.is_none());
     }
 
     pub fn remove(&mut self, server: &mut ServerState, gone: Signer) {
@@ -84,34 +91,53 @@ impl Person {
 
     /// Adds somebody new, who then joins with a code.
     pub fn pair(&mut self, server: &mut ServerState, kind: Kind, name: &str) -> Person {
-        self.pair_as(server, kind, somebody(name))
+        self.pair_with(server, somebody(kind, name), None)
     }
 
-    pub fn pair_as(
+    /// The same device or machine once more. So it has a new id and new keys, and
+    /// brings its old list. The one from before goes, when it is still there.
+    pub fn pair_again(&mut self, server: &mut ServerState, old: &Person) -> Person {
+        self.follow(server).unwrap();
+        if self.has(old.signer()) {
+            self.remove(server, old.signer());
+        }
+        let new = somebody(old.known.kind, old.known.name.as_str());
+        self.pair_with(server, new, Some(&old.list))
+    }
+
+    fn pair_with(
         &mut self,
         server: &mut ServerState,
-        kind: Kind,
         (keys, known): (DeviceKeys, Known),
+        old: Option<&DeviceList>,
     ) -> Person {
-        let offer = Offer {
-            id: known.id.clone(),
-            device: known.device,
-            kind,
-            name: known.name.clone(),
-        };
         let code = PairingCode::random();
-        let locked = offer.lock(&code).unwrap();
-        let offer = Offer::open(&code, kind, &locked).unwrap().user_agreed();
-        let new = offer.known();
-        let change = self.list.change(&self.keys.signing, Edit::Add(kind, &new));
-        let change = change.unwrap_or_else(|_| self.make(Edit::Replace(&new)));
-        server.apply(&change.to_bytes()).unwrap();
-        self.follow(server).unwrap();
-        let locked = Welcome::lock(&self.list, &code, &offer).unwrap();
-        let welcome = Welcome::open(&code, &offer, &locked).unwrap().user_agreed();
-        let joined = welcome.join(&keys, &server.view(known.device.signer, 0));
+        let offer = known.offer(&code).unwrap();
+        let new = UnconfirmedOffer::open(&code, known.kind, &offer);
+        let new = new.unwrap().user_agreed();
+        self.change(server, Edit::Add(&new));
+        let locked = Welcome::lock(&self.list, &code, &new).unwrap();
+        let welcome = Welcome::open(&code, &known, &locked).unwrap().user_agreed();
+        let joined = welcome.join(&keys, &server.view(known.device.signer, 0), old);
         let list = joined.unwrap().list;
-        Person { keys, known, list }
+        Person {
+            keys,
+            known,
+            list,
+            own: None,
+        }
+    }
+
+    /// A new chain of this device, with its own id and keys, after the user
+    /// allowed it.
+    pub fn start_again(&mut self, words: &RecoveryKey) -> Result<ServerState, CannotLock> {
+        let signing = &self.keys.signing;
+        let change = self.list.start_again(&self.known, signing, words)?;
+        let server = ServerState::start(&change.to_bytes()).unwrap();
+        let view = server.view(self.signer(), 0);
+        let list = DeviceList::started(&change, Some(&self.list), &self.keys, &view);
+        self.list = list.unwrap().list;
+        Ok(server)
     }
 
     /// The name that this one shows for a member with this signer.
@@ -144,13 +170,18 @@ pub struct World {
 }
 
 pub fn start(name: &str, words: &RecoveryKey) -> (Person, ServerState) {
-    let (keys, known) = somebody(name);
+    let (keys, known) = somebody(Kind::Device, name);
     let start = DeviceList::start(&known, &keys.signing, words).unwrap();
     let server = ServerState::start(&start.to_bytes()).unwrap();
     let view = server.view(known.device.signer, 0);
     let list = DeviceList::started(&start, None, &keys, &view);
-    let list = list.unwrap().list;
-    (Person { keys, known, list }, server)
+    let person = Person {
+        list: list.unwrap().list,
+        keys,
+        known,
+        own: None,
+    };
+    (person, server)
 }
 
 impl World {

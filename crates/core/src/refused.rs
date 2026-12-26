@@ -2,7 +2,7 @@
 
 use crate::{
     id::Id,
-    keys::{KeyName, Signer},
+    keys::Signer,
     members::MembersName,
 };
 
@@ -49,6 +49,7 @@ pub enum Refused {
     /// Send the saved answer again, because the first one may have been lost.
     #[error("this command was already received")]
     Repeated(Box<Sender>),
+    /// See [`SeenCommands`](crate::command::SeenCommands).
     #[error("this command could not be saved, so it does not run")]
     NotSaved(Box<Sender>),
     #[error("this machine does not know this command. Update Essorun on it")]
@@ -64,14 +65,10 @@ pub enum Refused {
     /// hides something.
     #[error("the server shows something older than what this device already knows")]
     Older,
-    /// Two keys follow the one with this name.
-    #[error(
-        "two different versions of this session begin here, and nobody can tell which one is right"
-    )]
-    TwoKeys(Option<KeyName>),
     #[error("number {0} of this session now has another text than before")]
     Conflict(u64),
-    /// The server does not show it, or this device never got the main key.
+    /// The server does not show it, or this device never got the main key. When no
+    /// other device opens it either, see [`crate::entry`].
     #[error("a key for this session is missing")]
     KeyMissing,
     /// The server is wrong or bad, or it came back from a backup and somebody
@@ -80,10 +77,13 @@ pub enum Refused {
     OtherMembers,
     #[error("this change of the list of devices breaks a rule")]
     BadChange,
-    /// It keeps its list, and everything that it could open. A daemon takes no
-    /// commands and starts nothing from now on.
+    /// Somebody with the 24 words asks once more.
+    #[error("the list of devices has changed in the meantime. Try it again")]
+    ListChanged,
+    /// It is not in its own list. A daemon starts nothing from now on. To use it
+    /// again, pair it again.
     #[error("this device or machine was removed by one of your devices")]
-    Removed(Box<Signer>),
+    Removed,
     /// Remove this device, or make a change with another one. Then it works
     /// again.
     #[error("one of your devices wrote something that nobody can open")]
@@ -132,28 +132,27 @@ pub enum CannotLock {
     NotText,
     #[error("this is signed by another device than the one it names")]
     OtherSigner,
-    /// A session key from before a new main key or before a new start.
+    /// A session key from before a new main key or before a new pairing.
     #[error("this key does not count any more. Make a new one")]
     OtherKey,
     /// To let somebody in, they must be the present ones. New ones must be new.
     #[error("these are not the right 24 words for this")]
     OtherWords,
-    /// The 24 words were set by a device that leaves, so it knows them.
-    #[error("the device that you remove knows your 24 words. Take new ones in the same step")]
+    /// They were set by a device that is removed, or that is not in the new list.
+    #[error("another device knows these 24 words. Take new ones in the same step")]
     WordsNeeded,
+    #[error("a device cannot remove itself. Do it with another one")]
+    Itself,
     #[error("a machine cannot do this, only a device")]
     OtherKind,
     #[error("this device or machine is not in the list")]
     NotInList,
-    /// Somebody who left keeps the old keys, and maybe somebody else has them.
+    /// An id and keys count only once, because somebody who left still has them.
     #[error(
-        "this device or machine is or was in the list with the same keys. Start the pairing again, \
-         so that it makes new keys"
+        "this id or these keys are or were in the list already. Start the pairing again, so that \
+         the new device or machine makes a new id and new keys"
     )]
     AlreadyKnown,
-    /// See [`Edit::Replace`](crate::devices::Edit::Replace).
-    #[error("this was the id of somebody who left. Does this machine take the place of that one?")]
-    FormerId,
     /// Should never happen. Nothing was changed.
     #[error("this change breaks a rule")]
     BadChange,

@@ -3,7 +3,7 @@
 use essorun_core::{
     CannotLock, Refused,
     api::{Moment, Reply, Request},
-    command::{Answer, Command, LockedCommand, SeenInMemory},
+    command::{Answer, Command, LockedCommand, NotSaved, SeenCommands, SeenInMemory},
     devices::{DeviceList, Edit, Kind},
     id::Id,
 };
@@ -15,12 +15,18 @@ use crate::{
 
 pub const NOW: Moment = Moment(1_800_000_000_000);
 
+const MINUTE: i64 = 60 * 1000;
+
 pub fn order(from: &Person, to: &Person) -> (Id, LockedCommand) {
+    order_at(from, to, NOW)
+}
+
+fn order_at(from: &Person, to: &Person, sent: Moment) -> (Id, LockedCommand) {
     let command = Command {
         id: Id::random(),
         from: from.signer(),
         to: to.id().clone(),
-        sent: NOW,
+        sent,
         request: Request::Status,
     };
     let locked = command.lock(&from.keys.signing, &from.list).unwrap();
@@ -31,7 +37,7 @@ pub fn run(
     on: &Person,
     order: &LockedCommand,
     now: Moment,
-    seen: &mut SeenInMemory,
+    seen: &mut impl SeenCommands,
 ) -> Result<Command, Refused> {
     order.open(&on.keys, on.id(), &on.list, now, seen)
 }
@@ -48,8 +54,90 @@ fn a_daemon_goes_on_after_a_restart_with_nobody_near() {
     let mut w = World::new();
     w.vps.list = DeviceList::from_own_database(&w.vps.list.to_secret_bytes()).unwrap();
     assert!(runs(&w.mac, &w.vps).is_ok());
-    let session = Session::new(&w.vps, b"the job of 07:15");
-    assert_eq!(session.read(&w.mac), Ok(b"the job of 07:15".to_vec()));
+    let session = Session::new(&w.vps, &["the job of 07:15"]);
+    assert_eq!(session.read(&w.mac.list).unwrap(), ["the job of 07:15"]);
+}
+
+/// Review 4, fault 11. The machine was off. First the phone was removed, and then
+/// the machine. It obeys nobody any more, also after a restart, and also when a
+/// bad server passes on what an old device sends.
+#[test]
+fn a_removed_machine_obeys_nobody() {
+    let mut w = World::new();
+    let (phone, vps) = (w.phone.signer(), w.vps.signer());
+    let [of_phone, of_tablet] = [&w.phone, &w.tablet].map(|who| order(who, &w.vps).1);
+    w.mac.remove(&mut w.server, phone);
+    w.mac.remove(&mut w.server, vps);
+    let news = w.vps.follow(&w.server).unwrap();
+    assert_eq!(news.removed_by, Some(w.mac.signer()));
+    assert_eq!(news.changes.len(), 2);
+    for _ in 0..2 {
+        for order in [&of_phone, &of_tablet] {
+            let seen = &mut SeenInMemory::default();
+            assert_eq!(run(&w.vps, order, NOW, seen), Err(Refused::Removed));
+        }
+        let saved = w.vps.list.to_secret_bytes();
+        w.vps.list = DeviceList::from_own_database(&saved).unwrap();
+    }
+    let answer = Answer {
+        command: Id::random(),
+        reply: Reply::Done,
+    };
+    let tablet = w.tablet.signer();
+    let refused = answer.lock(&w.vps.keys.signing, &w.vps.list, tablet);
+    assert_eq!(refused, Err(CannotLock::OtherSigner));
+}
+
+/// Review 4, fault 14. An old tablet has a clock that is 5 years ahead, and the
+/// clock of the machine is wrong for a moment too. After that, everybody else can
+/// still give orders, and the refused ones never run.
+#[test]
+fn a_wrong_clock_makes_no_machine_deaf() {
+    let w = World::new();
+    let year = 365 * 24 * 60 * MINUTE;
+    for own_clock in [0, 4, 6] {
+        let seen = &mut SeenInMemory::default();
+        let far = Moment(NOW.0 + 5 * year);
+        let (id, early) = order_at(&w.tablet, &w.vps, far);
+        let (_, late) = order_at(&w.mac, &w.vps, NOW);
+        let then = Moment(NOW.0 + own_clock * year);
+        let refused = run(&w.vps, &early, then, seen).unwrap_err();
+        assert_eq!(refused.sender().unwrap().command, id);
+        let refused = run(&w.vps, &late, Moment(NOW.0 + 6 * year), seen);
+        assert!(matches!(refused, Err(Refused::TooOld(_))));
+        seen.forget_old(Moment(NOW.0 + 7 * year));
+        // Both clocks are right again.
+        let soon = Moment(NOW.0 + MINUTE);
+        assert!(run(&w.vps, &order_at(&w.mac, &w.vps, soon).1, soon, seen).is_ok());
+        for (order, now) in [(&late, NOW), (&early, far)] {
+            let again = run(&w.vps, order, now, seen);
+            assert!(matches!(again, Err(Refused::Repeated(_))));
+        }
+    }
+}
+
+/// Review 4, fault 12. The disk was full. The daemon does what the comment of
+/// [`SeenCommands`] says: it keeps the id in memory.
+#[test]
+fn a_command_that_could_not_be_saved_does_not_run_later() {
+    struct FullDisk(SeenInMemory);
+    impl SeenCommands for FullDisk {
+        fn remember(&mut self, id: &Id, until: Moment) -> Result<bool, NotSaved> {
+            match self.0.remember(id, until)? {
+                true => Err(NotSaved),
+                false => Ok(false),
+            }
+        }
+    }
+    let w = World::new();
+    let (_, locked) = order(&w.mac, &w.vps);
+    let mut disk = FullDisk(SeenInMemory::default());
+    let refused = run(&w.vps, &locked, NOW, &mut disk);
+    assert!(matches!(refused, Err(Refused::NotSaved(_))));
+    // There is space again, and the server sends it once more.
+    let later = Moment(NOW.0 + 9 * MINUTE);
+    let again = run(&w.vps, &locked, later, &mut disk.0);
+    assert!(matches!(again, Err(Refused::Repeated(_))));
 }
 
 /// Review 3, fault 10, and old fault 16. Nothing vouches for a machine from a

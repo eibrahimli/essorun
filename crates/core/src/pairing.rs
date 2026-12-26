@@ -1,7 +1,7 @@
 //! Adds a machine or a device with a code that counts once.
 //!
 //! One side shows a [`PairingCode`], and the user carries it to the other side
-//! (a QR code, or typed). The new one sends an [`Offer`]. The connected device
+//! (a QR code, or typed). The new one sends an offer. The connected device
 //! adds it to the list, and answers with a [`Welcome`]. Both meet on the server
 //! at [`PairingCode::slot`]. The server does not know the code, so it can
 //! neither read nor change them.
@@ -14,7 +14,7 @@
 //! **Who sees the code can take the place of the new one.** So it counts once
 //! and for [`COUNTS_FOR`] milliseconds, and the connected device must say
 //! before what it adds: a machine or a device. Only a device gets the main key.
-//! Before the new one is added, the user should see the name in the `Offer`.
+//! Before the new one is added, the user should see its name.
 //!
 //! The code is 16 random bytes. As text it has 28 letters in groups of 4: the
 //! code (128 bits) and the first 12 bits of the SHA-256 of the label
@@ -47,7 +47,7 @@
 //! seen it (a screen share, a camera, a shared room), both screens can show the
 //! same 6 words:
 //!
-//! - [`Offer::words`], **before** the new one is added to the list. When they
+//! - [`Known::offer_words`], **before** the new one is added to the list. When they
 //!   are the same, the connected device really talks to the new one, and gives
 //!   the main key to nobody else. This is the important one for a new **device**.
 //! - [`Welcome::words`], **after** the welcome came. When they are the same, the
@@ -71,7 +71,7 @@ use crate::{
     bytes::{Reader, Writer, from_letters, random, to_letters},
     devices::{DeviceList, Followed, Kind, Known},
     id::Id,
-    keys::{DeviceId, DeviceKeys, secret},
+    keys::{DeviceKeys, secret},
     lock::{derive, hash, lock_shared, open_shared},
     members::{MembersName, ServerView, read_device, write_device},
     name::Name,
@@ -199,58 +199,15 @@ pub fn still_counts(made: Moment, now: Moment) -> bool {
     (0..COUNTS_FOR).contains(&now.0.saturating_sub(made.0))
 }
 
-/// The new one says who it is. It makes new keys for every pairing, because
-/// keys that were in the list once are never added again.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Offer {
-    /// Made by the new one. A machine that was set up again may keep its old id.
-    /// See [`Edit::Replace`](crate::devices::Edit::Replace).
-    pub id: Id,
-    /// New keys for each pairing. The list refuses keys that it ever had.
-    pub device: DeviceId,
-    pub kind: Kind,
-    pub name: Name,
-}
-
-impl Offer {
-    /// For [`Edit::Add`](crate::devices::Edit::Add), which refuses somebody who
-    /// is known already.
-    pub fn known(&self) -> Known {
-        Known {
-            id: self.id.clone(),
-            device: self.device,
-            name: self.name.clone(),
-        }
-    }
-
-    /// 6 words that both screens show before the new one is added. See above.
-    pub fn words(&self) -> String {
-        to_words(hash(OFFER_WORDS, &self.to_plain()))
-    }
-
-    pub fn lock(&self, code: &PairingCode) -> Result<Vec<u8>, CannotLock> {
+impl Known {
+    /// The new one says who it is.
+    pub fn offer(&self, code: &PairingCode) -> Result<Vec<u8>, CannotLock> {
         code.lock(OFFER, &self.to_plain())
     }
 
-    /// For the connected device. `expected` is what the user wants to add, so
-    /// that a machine cannot say it is a device and get the main key.
-    pub fn open(
-        code: &PairingCode,
-        expected: Kind,
-        locked: &[u8],
-    ) -> Result<UnconfirmedOffer, Refused> {
-        let plain = code.open(OFFER, locked)?;
-        let mut reader = Reader::new(&plain);
-        let offer = Self {
-            id: reader.id()?,
-            device: read_device(&mut reader)?,
-            kind: Kind::read(&mut reader)?,
-            name: reader.name()?,
-        };
-        reader.end()?;
-        (offer.kind == expected)
-            .then_some(UnconfirmedOffer(offer))
-            .ok_or(Refused::OtherKind)
+    /// 6 words that both screens show before the new one is added. See above.
+    pub fn offer_words(&self) -> String {
+        to_words(hash(OFFER_WORDS, &self.to_plain()))
     }
 
     fn to_plain(&self) -> Vec<u8> {
@@ -260,7 +217,7 @@ impl Offer {
             .finish_public()
     }
 
-    fn hash(&self) -> [u8; 32] {
+    fn offer_hash(&self) -> [u8; 32] {
         hash(OFFER_HASH, &self.to_plain())
     }
 }
@@ -269,18 +226,36 @@ impl Offer {
 /// somebody else may have seen the code.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
-pub struct UnconfirmedOffer(Offer);
+pub struct UnconfirmedOffer(Known);
 
 impl UnconfirmedOffer {
+    /// For the connected device. `expected` is what the user wants to add, so
+    /// that a machine cannot say it is a device and get the main key.
+    pub fn open(code: &PairingCode, expected: Kind, locked: &[u8]) -> Result<Self, Refused> {
+        let plain = code.open(OFFER, locked)?;
+        let mut reader = Reader::new(&plain);
+        let new = Known {
+            id: reader.id()?,
+            device: read_device(&mut reader)?,
+            kind: Kind::read(&mut reader)?,
+            name: reader.name()?,
+        };
+        reader.end()?;
+        (new.kind == expected)
+            .then_some(Self(new))
+            .ok_or(Refused::OtherKind)
+    }
+
     pub fn name(&self) -> &Name {
         &self.0.name
     }
 
     pub fn words(&self) -> String {
-        self.0.words()
+        self.0.offer_words()
     }
 
-    pub fn user_agreed(self) -> Offer {
+    /// For [`Edit::Add`](crate::devices::Edit::Add).
+    pub fn user_agreed(self) -> Known {
         self.0
     }
 }
@@ -317,48 +292,60 @@ impl Welcome {
     pub fn lock(
         list: &DeviceList,
         code: &PairingCode,
-        offer: &Offer,
+        new: &Known,
     ) -> Result<Vec<u8>, CannotLock> {
         let head = list.members();
-        let mut people = head.roster.of(offer.kind).iter();
-        if !people.any(|m| m.id == offer.id && m.device == offer.device) {
+        let mut people = head.roster.of(new.kind).iter();
+        if !people.any(|m| m.id == new.id && m.device == new.device) {
             return Err(CannotLock::NotInList);
         }
-        code.lock(WELCOME, &[offer.hash(), head.name().to_bytes()].concat())
+        code.lock(
+            WELCOME,
+            &[new.offer_hash(), head.name().to_bytes()].concat(),
+        )
     }
 
-    /// For the new one, with the offer that it sent.
+    /// For the new one. `own` is what it said in its offer.
     pub fn open(
         code: &PairingCode,
-        offer: &Offer,
+        own: &Known,
         locked: &[u8],
     ) -> Result<UnconfirmedWelcome, Refused> {
         let plain = code.open(WELCOME, locked)?;
         let mut reader = Reader::new(&plain);
-        if reader.array()? != offer.hash() {
+        if reader.array()? != own.offer_hash() {
             return Err(Refused::OtherOffer);
         }
         let trusted = MembersName::read(&mut reader)?;
         reader.end()?;
         Ok(UnconfirmedWelcome {
             welcome: Self {
-                kind: offer.kind,
+                kind: own.kind,
                 trusted,
             },
-            words: Self::words(offer, locked),
+            words: Self::words(own, locked),
         })
     }
 
     /// The first list of the new one. The server shows all links from the first
-    /// one on. It replaces everything that a machine knew before.
-    pub fn join(&self, keys: &DeviceKeys, server: &ServerView<'_>) -> Result<Followed, Refused> {
-        DeviceList::join_as(self.kind, self.trusted, keys, server)
+    /// one on. A device that had a list before gives it as `old`, and keeps its
+    /// names and main keys. For a machine it is only somebody new: it throws all
+    /// session keys away, and sends its sessions again
+    /// (see [`crate::envelope`]).
+    pub fn join(
+        &self,
+        keys: &DeviceKeys,
+        server: &ServerView<'_>,
+        old: Option<&DeviceList>,
+    ) -> Result<Followed, Refused> {
+        DeviceList::join(self.kind, self.trusted, old, keys, server)
     }
 
     /// 6 words that both screens show after the welcome came. `locked` are its
     /// bytes as they were sent. See above.
-    pub fn words(offer: &Offer, locked: &[u8]) -> String {
-        to_words(hash(WELCOME_WORDS, &[&offer.hash()[..], locked].concat()))
+    pub fn words(new: &Known, locked: &[u8]) -> String {
+        let content = [&new.offer_hash()[..], locked].concat();
+        to_words(hash(WELCOME_WORDS, &content))
     }
 }
 
@@ -381,11 +368,12 @@ mod tests {
     use super::*;
     use crate::{
         devices::Edit,
+        keys::DeviceId,
         testing::{Mac, with_a_changed_bit},
     };
 
-    fn offer(keys: &DeviceKeys, kind: Kind) -> Offer {
-        Offer {
+    fn offer(keys: &DeviceKeys, kind: Kind) -> Known {
+        Known {
             id: Id::random(),
             device: keys.id(),
             kind,
@@ -393,8 +381,8 @@ mod tests {
         }
     }
 
-    fn add(mac: &mut Mac, offer: &Offer) {
-        mac.change(Edit::Add(offer.kind, &offer.known()));
+    fn add(mac: &mut Mac, new: &Known) {
+        mac.change(Edit::Add(new));
     }
 
     #[test]
@@ -403,11 +391,11 @@ mod tests {
         mac.add(Kind::Device, "phone");
         let keys = DeviceKeys::random();
         let offer = offer(&keys, Kind::Machine);
-        let locked = offer.lock(&code).unwrap();
+        let locked = offer.offer(&code).unwrap();
         // The other side reads the code from the screen.
         let typed = PairingCode::from_text(&code.to_secret_text()).unwrap();
-        let shown = Offer::open(&typed, Kind::Machine, &locked).unwrap();
-        assert_eq!((shown.name(), shown.words()), (&offer.name, offer.words()));
+        let shown = UnconfirmedOffer::open(&typed, Kind::Machine, &locked).unwrap();
+        assert_eq!((shown.name(), shown.words()), (&offer.name, offer.offer_words()));
         let seen = shown.user_agreed();
         assert_eq!(seen, offer);
         // The Mac must add it first.
@@ -421,7 +409,7 @@ mod tests {
         assert_eq!(welcome.words(), Welcome::words(&seen, &locked));
         // Even when the server gives it everything.
         let mut view = mac.server.view(mac.keys.id().signer, 0);
-        let joined = welcome.user_agreed().join(&keys, &view).unwrap();
+        let joined = welcome.user_agreed().join(&keys, &view, None).unwrap();
         assert_eq!(joined.list.members(), mac.list.members());
         assert_eq!(
             joined.list.present_signer(&offer.id),
@@ -435,9 +423,9 @@ mod tests {
         // The server hides the first links, or everything.
         let welcome = || Welcome::open(&code, &offer, &locked).unwrap().user_agreed();
         view.links.remove(0);
-        assert_eq!(welcome().join(&keys, &view), Err(Refused::BadChange));
+        assert_eq!(welcome().join(&keys, &view, None), Err(Refused::BadChange));
         view.links.clear();
-        assert_eq!(welcome().join(&keys, &view), Err(Refused::NotReadable));
+        assert_eq!(welcome().join(&keys, &view, None), Err(Refused::NotReadable));
     }
 
     #[test]
@@ -454,10 +442,10 @@ mod tests {
         mac.add(Kind::Device, "watch");
         let welcome = Welcome::open(&code, &offer, &locked).unwrap().user_agreed();
         let view = mac.server.view(keys.id().signer, 0);
-        let joined = welcome.join(&keys, &view).unwrap();
+        let joined = welcome.join(&keys, &view, None).unwrap();
         assert_eq!(joined.list, mac.list);
-        assert!(joined.list.has_main_key() && joined.list.main_for(old_main).is_some());
-        assert!(joined.changes.is_empty() && !joined.refresh);
+        assert!(joined.list.is_complete() && joined.list.main_for(old_main).is_some());
+        assert!(joined.removed_by.is_none() && !joined.refresh);
     }
 
     /// The server has the public halves of everybody, and makes its own list.
@@ -471,12 +459,16 @@ mod tests {
         let locked = Welcome::lock(&mac.list, &code, &offer).unwrap();
         let welcome = Welcome::open(&code, &offer, &locked).unwrap().user_agreed();
         let view = other.server.view(keys.id().signer, 0);
-        assert_eq!(welcome.join(&keys, &view), Err(Refused::OtherMembers));
+        assert_eq!(welcome.join(&keys, &view, None), Err(Refused::OtherMembers));
         let view = mac.server.view(keys.id().signer, 0);
-        assert!(welcome.join(&keys, &view).is_ok());
-        // It is not in this list, or with other keys.
-        let refused = welcome.join(&DeviceKeys::random(), &view);
-        assert!(matches!(refused, Err(Refused::Removed(_))));
+        assert!(welcome.join(&keys, &view, None).is_ok());
+        // With other keys, and after it was removed again.
+        let refused = welcome.join(&DeviceKeys::random(), &view, None);
+        assert_eq!(refused, Err(Refused::Removed));
+        let (signers, words) = (&[keys.id().signer][..], None);
+        mac.change(Edit::Remove { signers, words });
+        let view = mac.server.view(keys.id().signer, 0);
+        assert_eq!(welcome.join(&keys, &view, None), Err(Refused::Removed));
     }
 
     /// Somebody saw the code, and says to be the phone that is already known.
@@ -484,19 +476,14 @@ mod tests {
     fn a_welcome_is_only_for_somebody_in_the_list() {
         let (mut mac, code) = (Mac::new(), PairingCode::random());
         let (_, phone) = mac.add(Kind::Device, "phone");
-        let good = Offer {
-            id: phone.id,
-            device: phone.device,
-            kind: Kind::Device,
-            name: phone.name,
-        };
+        let good = phone;
         assert!(Welcome::lock(&mac.list, &code, &good).is_ok());
         let thief = DeviceKeys::random().id();
         for change in [
-            |offer: &mut Offer, thief: DeviceId| offer.device.receiver = thief.receiver,
-            |offer: &mut Offer, thief: DeviceId| offer.device.signer = thief.signer,
-            |offer: &mut Offer, _: DeviceId| offer.id = Id::random(),
-            |offer: &mut Offer, _: DeviceId| offer.kind = Kind::Machine,
+            |offer: &mut Known, thief: DeviceId| offer.device.receiver = thief.receiver,
+            |offer: &mut Known, thief: DeviceId| offer.device.signer = thief.signer,
+            |offer: &mut Known, _: DeviceId| offer.id = Id::random(),
+            |offer: &mut Known, _: DeviceId| offer.kind = Kind::Machine,
         ] {
             let mut offer = good.clone();
             change(&mut offer, thief);
@@ -509,14 +496,14 @@ mod tests {
     fn both_screens_show_the_same_words_only_for_the_same_messages() {
         let (mut mac, code) = (Mac::new(), PairingCode::random());
         let mine = offer(&DeviceKeys::random(), Kind::Machine);
-        let locked = mine.lock(&code).unwrap();
-        let seen = Offer::open(&code, Kind::Machine, &locked).unwrap();
-        assert_eq!(seen.words(), mine.words());
-        assert_eq!(mine.words().split(' ').count(), 6);
+        let locked = mine.offer(&code).unwrap();
+        let seen = UnconfirmedOffer::open(&code, Kind::Machine, &locked).unwrap();
+        assert_eq!(seen.words(), mine.offer_words());
+        assert_eq!(mine.offer_words().split(' ').count(), 6);
         // Somebody in the middle, who knows the code, sends another offer.
         let mut other = mine.clone();
         other.device.receiver = DeviceKeys::random().id().receiver;
-        assert_ne!(other.words(), mine.words());
+        assert_ne!(other.offer_words(), mine.offer_words());
 
         add(&mut mac, &mine);
         let send = || Welcome::lock(&mac.list, &code, &mine).unwrap();
@@ -524,7 +511,7 @@ mod tests {
         let words = Welcome::words(&mine, &sent);
         let read = Welcome::open(&code, &mine, &sent).unwrap();
         assert_eq!(read.words(), words);
-        assert_ne!(words, mine.words());
+        assert_ne!(words, mine.offer_words());
         // The same welcome, but for the offer of somebody else.
         assert_ne!(words, Welcome::words(&other, &sent));
         assert_ne!(words, Welcome::words(&mine, &send()));
@@ -537,22 +524,22 @@ mod tests {
         // A shorter one would be `CannotOpen`, because nothing in it is right.
         for (more, why) in [(0, Refused::CannotOpen), (1, Refused::NotReadable)] {
             let long = vec![1; MOST_MESSAGE + more];
-            let refused = Offer::open(&code, Kind::Device, &long);
+            let refused = UnconfirmedOffer::open(&code, Kind::Device, &long);
             assert_eq!(refused, Err(why.clone()));
             assert_eq!(Welcome::open(&code, &offer, &long), Err(why));
         }
         let mut longest = offer;
         longest.name = Name::new(&"\u{10400}".repeat(100)).unwrap();
-        let locked = longest.lock(&code).unwrap();
-        assert!(Offer::open(&code, Kind::Device, &locked).is_ok());
+        let locked = longest.offer(&code).unwrap();
+        assert!(UnconfirmedOffer::open(&code, Kind::Device, &locked).is_ok());
     }
 
     #[test]
     fn a_machine_cannot_say_that_it_is_a_device() {
         let code = PairingCode::random();
         let offer = offer(&DeviceKeys::random(), Kind::Device);
-        let locked = offer.lock(&code).unwrap();
-        let refused = Offer::open(&code, Kind::Machine, &locked);
+        let locked = offer.offer(&code).unwrap();
+        let refused = UnconfirmedOffer::open(&code, Kind::Machine, &locked);
         assert_eq!(refused, Err(Refused::OtherKind));
     }
 
@@ -563,10 +550,10 @@ mod tests {
         let offer = offer(&DeviceKeys::random(), Kind::Device);
         let mut mac = Mac::new();
         add(&mut mac, &offer);
-        let sent = offer.lock(&code).unwrap();
+        let sent = offer.offer(&code).unwrap();
         let welcome = Welcome::lock(&mac.list, &code, &offer).unwrap();
         for (code, first, second) in [(&wrong, &sent, &welcome), (&code, &welcome, &sent)] {
-            let refused = Offer::open(code, Kind::Device, first);
+            let refused = UnconfirmedOffer::open(code, Kind::Device, first);
             assert_eq!(refused, Err(Refused::CannotOpen));
             let refused = Welcome::open(code, &offer, second);
             assert_eq!(refused, Err(Refused::CannotOpen));
@@ -588,8 +575,8 @@ mod tests {
         let (mut mac, code) = (Mac::new(), PairingCode::random());
         let offer = offer(&DeviceKeys::random(), Kind::Machine);
         add(&mut mac, &offer);
-        for bad in with_a_changed_bit(&offer.lock(&code).unwrap()) {
-            assert!(Offer::open(&code, Kind::Machine, &bad).is_err());
+        for bad in with_a_changed_bit(&offer.offer(&code).unwrap()) {
+            assert!(UnconfirmedOffer::open(&code, Kind::Machine, &bad).is_err());
         }
         for bad in with_a_changed_bit(&Welcome::lock(&mac.list, &code, &offer).unwrap()) {
             assert!(Welcome::open(&code, &offer, &bad).is_err());
@@ -651,7 +638,7 @@ mod tests {
         let offer = offer(&DeviceKeys::random(), Kind::Device);
         let good = offer.to_plain();
         let open =
-            |plain: &[u8]| Offer::open(&code, Kind::Device, &code.lock(OFFER, plain).unwrap());
+            |plain: &[u8]| UnconfirmedOffer::open(&code, Kind::Device, &code.lock(OFFER, plain).unwrap());
         assert_eq!(open(&good).unwrap().user_agreed(), offer);
         let start = &good[..81];
         for name in ["", " ", "\u{1b}[2J", " a", "a\u{202e}b", &"a".repeat(101)] {

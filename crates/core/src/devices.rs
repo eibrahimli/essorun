@@ -3,12 +3,27 @@
 //! **A device believes only the signed chain ([`crate::members`]) and what it
 //! knew before.** The chain names every member and every main key. The private
 //! copy only fills in what the chain names: the text of a name, and older main
-//! keys. A name or key that does not fit is not taken, and nobody can take away
-//! what a device has. The only moments in which a device believes more are
-//! those in which the user says so: pairing, and the 24 words.
+//! keys. A name or key that does not fit is not taken, and nothing from outside
+//! takes away what a device has. The only moments in which a device believes
+//! more are those in which the user says so: pairing, and the 24 words.
 //!
 //! A machine needs nothing private. So it only follows the chain, and it never
 //! learns a name or a main key.
+//!
+//! **Whoever is not in the own list stops.** When a device or machine is removed,
+//! its list takes the link that says so, and none after it. Such a closed list
+//! opens no command, makes no change, and locks nothing. It still opens
+//! everything that it opened before.
+//!
+//! What an app does besides:
+//! - It saves the list after each [`follow`](DeviceList::follow), and also the
+//!   number of the last link that it showed. So the user sees every change
+//!   ([`DeviceList::changes_since`]), also after a crash.
+//! - When the user removes a device, it asks about everybody in
+//!   [`added_by`](DeviceList::added_by), and once more after each new link.
+//! - It keeps the old list when the device is paired again or starts again, and
+//!   gives it to the new one. Then nothing is lost that this device could open.
+//! - A name belongs to a member for ever. For another name, pair it again.
 //!
 //! A device gets two private parts with the newest link:
 //!
@@ -55,8 +70,8 @@ use crate::{
     keys::{DeviceId, DeviceKeys, KeyName, LockKey, MainKey, MainPublic, Signer, SigningKey},
     lock::{derive, hash, lock_shared, open_shared},
     members::{
-        Chain, Change, LETTER, LetIn, MOST_MEMBERS, Member, Members, MembersName, Past, Roster,
-        SHARED, ServerView, read_many, write_many,
+        Chain, Change, LETTER, LetIn, MOST_LINKS, MOST_MEMBERS, Member, Members, MembersName, Past,
+        Roster, SHARED, ServerView, read_many, write_many,
     },
     name::Name,
     recovery::RecoveryKey,
@@ -85,11 +100,14 @@ impl Kind {
     }
 }
 
-/// A device or a machine with its name.
+/// A device or a machine with its name. Somebody new makes a new id and new keys
+/// for each pairing, because the ones that were in the list once never come back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Known {
     pub id: Id,
     pub device: DeviceId,
+    /// Only a device gets the main key.
+    pub kind: Kind,
     pub name: Name,
 }
 
@@ -102,7 +120,7 @@ pub struct DeviceList {
     private: Option<Private>,
 }
 
-/// What a device never forgets.
+/// What only devices know. Nothing in it is ever taken away.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Private {
     /// By the hash that the chain has.
@@ -116,16 +134,19 @@ struct Named {
     name: Name,
 }
 
-/// What changed on the way to the newest list.
+/// The way to the newest list.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Followed {
-    /// Save it before you do anything with it.
+    /// Save it before you do anything with it. Then show the user what is new:
+    /// [`DeviceList::changes_since`].
     pub list: DeviceList,
-    /// One for each new link, oldest first. Show them to the user.
-    pub changes: Vec<ListChanges>,
-    /// Somebody uses the 24 words. Show this to the user.
-    pub let_in: Option<LetIn>,
+    /// This device or machine was removed by this one. The list is closed now, see
+    /// above. Save it all the same. To come back, pair again.
+    pub removed_by: Option<Signer>,
+    /// Somebody used the 24 words. Show the user each one that is new. The
+    /// server keeps only the last ones.
+    pub let_ins: Vec<LetIn>,
     pub parts: Parts,
     /// This device knows more than the copy, or the copy is bad. So the 24
     /// words and the other devices miss something. Make an [`Edit::Refresh`].
@@ -135,10 +156,11 @@ pub struct Followed {
 /// One link, for the user.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ListChanges {
+    /// The number of the link.
+    pub number: u64,
     pub by: Known,
-    pub added: Vec<(Kind, Known)>,
-    /// Somebody who is removed and added with the same id has new keys now.
-    pub removed: Vec<(Kind, Known)>,
+    pub added: Vec<Known>,
+    pub removed: Vec<Known>,
     pub new_main: bool,
     pub new_words: bool,
 }
@@ -148,7 +170,7 @@ pub struct ListChanges {
 /// key ([`DeviceList::has_main_key`]) makes a new one with its next change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Parts {
-    /// Yes, or it needs nothing new.
+    /// Yes, or it needs nothing.
     Good,
     /// The server did not give them, or gave something else. Ask again.
     Missing,
@@ -173,10 +195,8 @@ pub enum Agreement {
 /// One change of the list.
 #[derive(Debug)]
 pub enum Edit<'a> {
-    Add(Kind, &'a Known),
-    /// A machine that takes the id of a former one, and goes on with its
-    /// sessions. Ask the user before.
-    Replace(&'a Known),
+    /// Somebody who is paired again is somebody new. Remove the old one too.
+    Add(&'a Known),
     /// Any number of devices and machines in one step. See also
     /// [`DeviceList::added_by`]. New words are needed when one of them set the
     /// present ones.
@@ -208,6 +228,17 @@ impl DeviceList {
         self.main_for(self.main().name()).is_some()
     }
 
+    /// Has this device every main key that the chain names, and does a new start
+    /// or a new device get all of it? When not, something in old sessions may not
+    /// open. This stays so when a device in the wrong hands made a main key and
+    /// gave it to nobody, or when it made very many (see
+    /// [`SHARED`](crate::members::SHARED)). Always `false` for a machine.
+    pub fn is_complete(&self) -> bool {
+        let past = self.chain.past();
+        let mut older = past.keys.iter();
+        self.has_main_key() && past.is_all_shared() && older.all(|key| self.main_for(*key).is_some())
+    }
+
     pub(crate) fn main_for(&self, name: KeyName) -> Option<&MainKey> {
         self.private.as_ref()?.keys.get(&name).map(Arc::as_ref)
     }
@@ -235,10 +266,11 @@ impl DeviceList {
         )
     }
 
-    fn known(&self, member: &Member) -> Known {
+    fn known(&self, kind: Kind, member: &Member) -> Known {
         Known {
             id: member.id.clone(),
             device: member.device,
+            kind,
             name: self.name_of(member),
         }
     }
@@ -246,7 +278,7 @@ impl DeviceList {
     /// Everybody in the list who is there because of this device: those that it
     /// added, and those that they added. When a device was in the wrong hands,
     /// ask the user about each of them.
-    pub fn added_by(&self, device: Signer) -> Vec<&Member> {
+    pub fn added_by(&self, device: Signer) -> Vec<&Arc<Member>> {
         let mut theirs = HashSet::from([device]);
         for link in self.chain.links() {
             for member in link.roster.everybody() {
@@ -260,22 +292,25 @@ impl DeviceList {
             .collect()
     }
 
-    /// For answers and new sessions.
+    /// The signer of a machine that is there now.
     pub fn present_signer(&self, machine: &Id) -> Option<Signer> {
-        let mut machines = self.members().machines().iter();
-        machines.find(|m| m.id == *machine).map(|m| m.device.signer)
+        self.members().machine(machine).map(|m| m.device.signer)
     }
 
-    /// Everybody who was this machine, oldest first, and then the present one.
-    /// Each has its own signer.
-    pub(crate) fn history_of(&self, machine: &Id) -> Vec<&Member> {
-        let former = self.chain.past().former.iter();
-        let former = former.filter(|(kind, _)| *kind == Kind::Machine);
+    /// A machine that is not there any more. Say so next to its sessions, and
+    /// which device added it. Whoever has its keys can still write there, together
+    /// with the server, and nobody sees when it was written.
+    pub fn removed_machine(&self, machine: &Id) -> Option<&Arc<Member>> {
+        let mut former = self.chain.past().former.iter();
         former
+            .find(|(kind, m)| *kind == Kind::Machine && m.id == *machine)
             .map(|(_, m)| m)
-            .chain(self.members().machines())
-            .filter(|m| m.id == *machine)
-            .collect()
+    }
+
+    /// The only signer that this machine ever had.
+    pub(crate) fn signer_of(&self, machine: &Id) -> Option<Signer> {
+        let removed = || self.removed_machine(machine).map(|m| m.device.signer);
+        self.present_signer(machine).or_else(removed)
     }
 
     /// The first change of all, for the server. When the server has it, continue
@@ -285,11 +320,14 @@ impl DeviceList {
     }
 
     /// A new chain with everything that this device knows. The other devices
-    /// and the machines are paired again, with new keys.
+    /// and the machines are paired again.
     ///
     /// It also works on a device that was removed. The user must allow it on the
-    /// machine of the server ([`ServerState::start`]). `this` can be the same
-    /// device as before. The words can be the old ones or new ones.
+    /// machine of the server ([`ServerState::start`]). `this` is the same device
+    /// as before, or has a new id and new keys. The words are new ones, or old
+    /// ones that this device set itself. Somebody else may know all others. So
+    /// after [`restore`](crate::members::ServerState::restore) with the 24 words,
+    /// there are always new ones.
     ///
     /// [`ServerState::start`]: crate::members::ServerState::start
     pub fn start_again(
@@ -310,26 +348,18 @@ impl DeviceList {
         keys: &DeviceKeys,
         server: &ServerView<'_>,
     ) -> Result<Followed, Refused> {
-        let private = old.and_then(|old| old.private.clone());
-        let private = Some(private.unwrap_or_default());
-        Self::join(start.link().name(), private, keys, server)
+        Self::join(Kind::Device, start.link().name(), old, keys, server)
     }
 
-    /// For somebody new, who knows the name of one link from somebody that it
-    /// trusts. The server shows all links from the first one on.
-    pub(crate) fn join_as(
+    /// For somebody who knows the name of one link from somebody that it trusts.
+    /// The server shows all links from the first one on. `old` is the list from
+    /// before, when this device is paired again. It gives its names and main keys,
+    /// and nothing else of it counts. What the new chain does not name stays on
+    /// this device.
+    pub(crate) fn join(
         kind: Kind,
         trusted: MembersName,
-        keys: &DeviceKeys,
-        server: &ServerView<'_>,
-    ) -> Result<Followed, Refused> {
-        let private = (kind == Kind::Device).then(Private::default);
-        Self::join(trusted, private, keys, server)
-    }
-
-    fn join(
-        trusted: MembersName,
-        private: Option<Private>,
+        old: Option<&Self>,
         keys: &DeviceKeys,
         server: &ServerView<'_>,
     ) -> Result<Followed, Refused> {
@@ -337,93 +367,114 @@ impl DeviceList {
         if !chain.knows(trusted) {
             return Err(Refused::OtherMembers);
         }
-        let known = chain.links().len();
-        Self { chain, private }.arrive(known, keys, server)
+        let private = old.and_then(|old| old.private.clone());
+        let list = Self {
+            chain,
+            private: (kind == Kind::Device).then(|| private.unwrap_or_default()),
+        };
+        match list.has(keys.id()) {
+            true => Ok(list.arrive(true, keys, server)),
+            false => Err(Refused::Removed),
+        }
+    }
+
+    fn has(&self, me: DeviceId) -> bool {
+        let mut own = self.members().roster.of(self.kind()).iter();
+        own.any(|m| m.device == me)
     }
 
     /// Goes to the newest list of the server. This is the only way to a newer
-    /// list, also after an own change.
+    /// list, also after an own change. `own` is the last change that this device
+    /// made and saved, when it still has one.
     ///
-    /// - [`Refused::Older`]: the server came back from a backup. Make a change,
-    ///   and give it to the server with [`links`](Self::links).
-    /// - [`Refused::Removed`]: this device was removed. Keep the list, because
-    ///   it still opens everything that it opened before.
+    /// - [`Refused::Older`]: the server came back from a backup. Give it the
+    ///   [`links`](Self::links) that it lacks, and then a new change.
     /// - [`Refused::OtherMembers`]: the server shows something that does not
-    ///   follow from the list of this device. Pair it again.
-    pub fn follow(&self, keys: &DeviceKeys, server: &ServerView<'_>) -> Result<Followed, Refused> {
+    ///   follow from the list of this device. Pair it again. Until then a machine
+    ///   takes no command, also after a restart.
+    pub fn follow(
+        &self,
+        keys: &DeviceKeys,
+        server: &ServerView<'_>,
+        own: Option<&Change>,
+    ) -> Result<Followed, Refused> {
         let newest = server.newest()?;
         if newest != self.members().name() && self.knows(newest) {
             return Err(Refused::Older);
         }
-        let next = Self {
-            chain: self.chain.clone().with(server.links.iter().copied())?,
-            private: self.private.clone(),
-        };
-        next.arrive(self.chain.links().len(), keys, server)
+        let (mut next, me) = (self.clone(), keys.id());
+        for link in &server.links {
+            if !next.has(me) {
+                break;
+            }
+            next.chain.take(link)?;
+        }
+        // Whoever made a main key never loses it, also when the next link came
+        // before this device could ask for its letter.
+        let own = own.filter(|own| next.knows(own.link().name()));
+        if let (Some(private), Some(own)) = (&mut next.private, own)
+            && let Some(letter) = own.letter_for(me.signer)
+            && let Ok(main) = open_main(&keys.lock, own.link(), letter)
+        {
+            private.keep(main);
+        }
+        let there = next.has(me);
+        Ok(next.arrive(there, keys, server))
     }
 
-    /// `known` links are nothing new for the user.
-    fn arrive(
-        mut self,
-        known: usize,
-        keys: &DeviceKeys,
-        server: &ServerView<'_>,
-    ) -> Result<Followed, Refused> {
-        let (kind, me) = (self.kind(), keys.id());
-        let has_me = |link: &Members| link.roster.of(kind).iter().any(|m| m.device == me);
-        let head = self.chain.head();
-        let new = &self.chain.links()[known..];
-        if !has_me(head) {
-            let without = new.iter().find(|link| !has_me(link));
-            let by = without.map_or(head.signer(), |link| link.signer());
-            return Err(Refused::Removed(Box::new(by)));
-        }
-        let let_in = server.let_in.map(|bytes| LetIn::open(&self.chain, bytes));
-        let let_in = let_in.transpose()?;
+    fn arrive(mut self, there: bool, keys: &DeviceKeys, server: &ServerView<'_>) -> Followed {
         let (mut parts, mut refresh) = (Parts::Good, false);
-        let given = server.copy.is_some() || server.letter.is_some();
-        let needed = !new.is_empty() || !self.has_main_key();
         if let Some(own) = &mut self.private
-            && (given || needed)
+            && there
         {
             (parts, refresh) = own.take(keys, &self.chain, server);
         }
-        let changes = self.chain.links()[known - 1..].windows(2);
-        let changes = changes.map(|pair| self.changes(&pair[0], &pair[1]));
-        Ok(Followed {
-            changes: changes.collect(),
+        let let_ins = server.let_ins.iter();
+        // One that is not good comes from the server alone.
+        let let_ins = let_ins.filter_map(|bytes| LetIn::open(&self.chain, bytes).ok());
+        Followed {
+            removed_by: (!there).then(|| self.members().signer()),
+            let_ins: let_ins.collect(),
             list: self,
-            let_in,
             parts,
             refresh,
-        })
+        }
+    }
+
+    /// One for each link after this number, oldest first. Show them to the user,
+    /// and save the last number after that. Somebody new begins with the number
+    /// of its first list.
+    pub fn changes_since(&self, number: u64) -> Vec<ListChanges> {
+        let links = self.chain.links();
+        let known = usize::try_from(number).unwrap_or(usize::MAX);
+        let links = links[known.clamp(1, links.len()) - 1..].windows(2);
+        links.map(|pair| self.changes(&pair[0], &pair[1])).collect()
     }
 
     fn changes(&self, old: &Members, new: &Members) -> ListChanges {
-        let only_in = |one: &Members, other: &Members| {
-            let everybody = Kind::BOTH.into_iter().flat_map(|kind| {
-                let people = one.roster.of(kind).iter().map(move |m| (kind, m));
-                people.filter(|(kind, m)| !other.roster.of(*kind).contains(m))
-            });
-            everybody.map(|(kind, m)| (kind, self.known(m))).collect()
-        };
         let by = old.device(new.signer()).expect("the chain is checked");
+        let [removed, added] = old.roster.compare(&new.roster).map(|people| {
+            let people = people.into_iter();
+            people.map(|(kind, m)| self.known(kind, m)).collect()
+        });
         ListChanges {
-            by: self.known(by),
-            added: only_in(new, old),
-            removed: only_in(old, new),
+            number: new.number(),
+            by: self.known(Kind::Device, by),
+            added,
+            removed,
             new_main: new.main() != old.main(),
             new_words: new.roster.words != old.roster.words,
         }
     }
 
-    /// Everything that the words opened. `copy` belongs to the newest link.
-    pub(crate) fn recover(chain: Chain, main: MainKey, copy: &[u8]) -> (Self, bool) {
+    /// Everything that the words opened. `copy` belongs to the newest link. When
+    /// it is bad, the list says that it is not complete.
+    pub(crate) fn recover(chain: Chain, main: MainKey, copy: &[u8]) -> Self {
         let mut private = Private::default();
         private.keep(main);
-        let good = private.take_copy(&chain, copy).is_ok();
+        let _ = private.take_copy(&chain, copy);
         let private = Some(private);
-        (Self { chain, private }, good)
+        Self { chain, private }
     }
 
     /// Makes the next link. It counts when the server took it: send it, and then
@@ -444,21 +495,22 @@ impl DeviceList {
         let mut new_main = !self.has_main_key();
         let mut new_words = None;
         match edit {
-            Edit::Add(kind, new) => {
-                self.add(&mut next, &mut own, me, kind, new)?;
-                if self.chain.past().former.iter().any(|(_, m)| m.id == new.id) {
-                    return Err(CannotLock::FormerId);
+            Edit::Add(new) => {
+                if !self.chain.is_new(&new.id, new.device.signer) {
+                    return Err(CannotLock::AlreadyKnown);
                 }
-            }
-            Edit::Replace(new) => {
-                self.add(&mut next, &mut own, me, Kind::Machine, new)?;
-                if self.history_of(&new.id).is_empty() {
-                    return Err(CannotLock::NotInList);
+                let people = match new.kind {
+                    Kind::Device => &mut next.devices,
+                    Kind::Machine => &mut next.machines,
+                };
+                if people.len() == MOST_MEMBERS {
+                    return Err(CannotLock::TooLarge);
                 }
+                people.push(own.member(new, me));
             }
             Edit::Remove { signers, words } => {
                 if signers.contains(&me) {
-                    return Err(CannotLock::OtherSigner);
+                    return Err(CannotLock::Itself);
                 }
                 let is_member = |signer| head.roster.everybody().any(|m| m.device.signer == signer);
                 if signers.is_empty() || !signers.iter().all(|gone| is_member(*gone)) {
@@ -478,7 +530,7 @@ impl DeviceList {
             Edit::Refresh => {}
         }
         if let Some(words) = new_words {
-            if words.public() == next.words {
+            if self.chain.knows_signer(words.public().signer) {
                 return Err(CannotLock::OtherWords);
             }
             (next.words, next.words_by) = (words.public(), me);
@@ -491,37 +543,17 @@ impl DeviceList {
         past.step(&head.roster, &next);
         let change = own.lock(&next, &past, by, new_words)?;
         // The same check as for everybody who gets it.
-        let mut chain = self.chain.clone();
-        let checked = chain.append(change.link().clone());
-        checked.map_err(|_| CannotLock::BadChange)?;
-        Ok(change)
+        let checked = self.chain.clone().add(change.link().to_bytes());
+        checked.map(|()| change).map_err(|_| CannotLock::BadChange)
     }
 
-    fn add(
-        &self,
-        next: &mut Roster,
-        own: &mut Private,
-        by: Signer,
-        kind: Kind,
-        new: &Known,
-    ) -> Result<(), CannotLock> {
-        if self.chain.knows_signer(new.device.signer) || next.everybody().any(|m| m.id == new.id) {
-            return Err(CannotLock::AlreadyKnown);
-        }
-        let people = match kind {
-            Kind::Device => &mut next.devices,
-            Kind::Machine => &mut next.machines,
-        };
-        if people.len() == MOST_MEMBERS {
-            return Err(CannotLock::TooLarge);
-        }
-        people.push(own.member(new, by));
-        Ok(())
-    }
-
-    /// All links, for a server that came back from a backup.
-    pub fn links(&self) -> Vec<&[u8]> {
-        let links = self.chain.links().iter();
+    /// The next links after this number, for a server that came back from a
+    /// backup ([`ServerState::catch_up`](crate::members::ServerState::catch_up)).
+    /// These are as many as one call takes. `number` is the one of its newest
+    /// link.
+    pub fn links(&self, number: u64) -> Vec<&[u8]> {
+        let known = usize::try_from(number).unwrap_or(usize::MAX);
+        let links = self.chain.links().iter().skip(known).take(MOST_LINKS);
         links.map(|link| link.to_bytes()).collect()
     }
 
@@ -577,7 +609,7 @@ impl DeviceList {
         let space = links.iter().map(|link| 4 + link.to_bytes().len());
         let out = Writer::with_space(6 + space.sum::<usize>() + private.len()).add(&[VERSION]);
         self.chain
-            .write(out, links.len())
+            .write(out)
             .add(&[u8::from(self.private.is_some())])
             .add(&private)
             .finish()
@@ -588,7 +620,7 @@ impl DeviceList {
     pub fn from_own_database(bytes: &[u8]) -> Result<Self, Refused> {
         let mut reader = Reader::new(bytes);
         reader.version()?;
-        let chain = Chain::read(Chain::read_links(&mut reader)?)?;
+        let chain = Chain::read_from(&mut reader)?;
         let private = match reader.array()? {
             [0] => None,
             [1] => {
@@ -626,6 +658,18 @@ impl Private {
         if this.device.signer != signer {
             return Err(CannotLock::OtherSigner);
         }
+        if this.kind != Kind::Device {
+            return Err(CannotLock::OtherKind);
+        }
+        if let Some(old) = old {
+            if !old.can_start(&this.id, signer) {
+                return Err(CannotLock::AlreadyKnown);
+            }
+            let mut before = old.links().iter().map(|link| &link.roster);
+            if before.any(|old| old.words == words.public() && old.words_by != signer) {
+                return Err(CannotLock::WordsNeeded);
+            }
+        }
         let epoch = old.map_or(0, |old| old.head().main().epoch);
         let mut first = Roster {
             before: MembersName::FIRST,
@@ -642,23 +686,25 @@ impl Private {
             past.step(&old.head().roster, &first);
             first.past = past.shared();
         }
-        self.lock(&first, &first.past, by, Some(words))
+        let change = self.lock(&first, &first.past, by, Some(words))?;
+        let checked = Chain::read([change.link().to_bytes()]);
+        checked.map(|_| change).map_err(|_| CannotLock::BadChange)
     }
 
     /// Somebody new, with a salt for the name.
-    fn member(&mut self, new: &Known, added_by: Signer) -> Member {
+    fn member(&mut self, new: &Known, added_by: Signer) -> Arc<Member> {
         let named = Named {
             salt: *random(),
             name: new.name.clone(),
         };
         let name = named.hash();
         self.names.insert(name, named);
-        Member {
+        Arc::new(Member {
             id: new.id.clone(),
             device: new.device,
             added_by,
             name,
-        }
+        })
     }
 
     fn keep(&mut self, main: MainKey) -> MainPublic {

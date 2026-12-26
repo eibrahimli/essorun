@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use essorun_core::{
     CannotLock, Refused,
-    devices::{DeviceList, Edit, Kind, Known},
+    devices::{DeviceList, Edit, Kind},
     id::Id,
     keys::{DeviceKeys, Signer},
     members::{Members, ServerState, ServerView},
@@ -16,6 +16,7 @@ use essorun_core::{
 
 use crate::{
     commands::runs,
+    floods::new_member,
     forge::{Forged, LETTER, Link, M, main_secret, private},
     sessions::Session,
     strange_bytes::Noise,
@@ -57,6 +58,7 @@ struct Count {
     strange: u32,
     accepted: u32,
     new_starts: u32,
+    complete: u32,
 }
 
 fn signers(list: &DeviceList) -> HashSet<Signer> {
@@ -94,7 +96,7 @@ impl Game {
         let mut game = Self {
             noise: Noise(10_000_000 * (seed + 1)),
             secrets: HashSet::new(),
-            sessions: vec![Session::new(&w.vps, b"hello")],
+            sessions: vec![Session::new(&w.vps, &["hello"])],
             bad: Vec::new(),
             bad_words: Vec::new(),
             branches: vec![w.server, backup],
@@ -152,7 +154,7 @@ impl Game {
         }
         for words in &self.bad_words {
             if let Ok(old) = server.restore(words) {
-                self.secrets.insert(main_secret(&old.list));
+                self.secrets.insert(main_secret(&old));
             }
         }
     }
@@ -167,9 +169,9 @@ impl Game {
     fn show_view(&mut self, at: usize, view: &ServerView<'_>) -> bool {
         let good = &mut self.good[at];
         match good.person.follow_view(view) {
-            Ok(_) => {
+            Ok(news) => {
                 // Everybody who was ever in it, also for one link only.
-                let ever = good.person.list.links().into_iter().flat_map(|link| {
+                let ever = good.person.list.links(0).into_iter().flat_map(|link| {
                     let link = Link::read(link);
                     let all = [link.devices, link.machines].concat();
                     all.into_iter().map(|m| m.signer)
@@ -178,9 +180,9 @@ impl Game {
                 let now = now.map(|signer| signer.to_bytes()).collect::<HashSet<_>>();
                 good.gone
                     .extend(ever.filter(|signer| !now.contains(signer)));
-                true
+                news.removed_by.is_none()
             }
-            Err(Refused::Older | Refused::OtherMembers | Refused::Removed(_)) => false,
+            Err(Refused::Older | Refused::OtherMembers) => false,
             Err(other) => panic!("a branch of the server is not good: {other:?}"),
         }
     }
@@ -199,12 +201,12 @@ impl Game {
             .filter(|signer| self.is_bad(*signer))
             .collect::<Vec<_>>();
         let words = RecoveryKey::random();
-        let pi = somebody("pi");
+        let pi = somebody(Kind::Machine, "pi");
         let edit = match self.noise.below(6) {
             0 => Edit::NewMain,
             1 => Edit::Refresh,
             2 => Edit::NewWords(&words),
-            3 => Edit::Add(Kind::Machine, &pi.1),
+            3 => Edit::Add(&pi.1),
             _ if !bad.is_empty() => {
                 let one = self.noise.below(bad.len());
                 let signers = match self.noise.below(2) {
@@ -275,7 +277,7 @@ impl Game {
         let one = self.noise.below(link.devices.len());
         let id = Id::random();
         let old = self.noise.below(self.bad.len());
-        match self.noise.below(12) {
+        match self.noise.below(13) {
             0 => {
                 // Its own lock key next to a good device.
                 let keys = DeviceKeys::random();
@@ -308,20 +310,29 @@ impl Game {
                 *words = Some(new);
             }
             7 => {
-                // Another machine in the place of the VPS.
+                // Another machine in the place of the VPS, with its id or a new
+                // one.
                 let keys = DeviceKeys::random();
-                if let Some(vps) = link.machines.first_mut() {
-                    let id = String::from_utf8(vps.id.to_vec()).unwrap();
-                    *vps = M::new(&id, keys.id(), &self.bad[by].signing);
-                    self.bad.push(keys);
-                }
+                let old = (!link.machines.is_empty()).then(|| link.machines.remove(0));
+                let old = old.filter(|_| self.noise.below(2) == 0);
+                let id = old.map_or(id.as_str().to_owned(), |old| {
+                    String::from_utf8(old.id.to_vec()).unwrap()
+                });
+                let new = M::new(&id, keys.id(), &self.bad[by].signing);
+                link.machines.push(new);
+                self.bad.push(keys);
             }
             8 => {
+                // More than one at once.
+                let new = [(); 2].map(|()| new_member(&self.bad[by].signing));
+                link.machines.extend(new);
+            }
+            9 => {
                 let other = self.noise.below(self.branches.len());
                 link.before = self.branches[other].head().name().to_bytes();
             }
-            9 => link.number += 1,
-            10 => {
+            10 => link.number += 1,
+            11 => {
                 let device = link.devices.remove(one);
                 link.machines.push(device);
             }
@@ -343,8 +354,11 @@ impl Game {
                 }
             }
             8 => {
-                let session = Session::new(&self.good[2].person, b"hello");
-                self.sessions.push(session);
+                let vps = &self.good[2].person;
+                // A removed machine cannot make one.
+                if vps.list.present_signer(vps.id()).is_some() {
+                    self.sessions.push(Session::new(vps, &["hello"]));
+                }
             }
             9 if !self.changes.is_empty() => {
                 // An older change once more, for any branch.
@@ -402,7 +416,7 @@ impl Game {
                 // what is lost once stays lost.
                 let sessions = self.sessions.iter().enumerate();
                 for (at, session) in sessions.filter(|_| every_session) {
-                    let opens = session.read(person).is_ok();
+                    let opens = session.read(&person.list).is_ok();
                     assert!(opens || !good.opened.contains(&at), "{name} lost {at}");
                     if opens {
                         good.opened.insert(at);
@@ -432,7 +446,7 @@ impl Game {
         let mut server = self.branches[0].clone();
         let words = RecoveryKey::random();
         let mut person = self.good.remove(fixer).person;
-        let opened = |session: &&Session| session.read(&person).is_ok();
+        let opened = |session: &&Session| session.read(&person.list).is_ok();
         let had = self.sessions.iter().filter(opened).count();
         assert!(had > 0);
         let gone = signers(&person.list).into_iter();
@@ -453,22 +467,13 @@ impl Game {
         let mut everybody = vec![person];
         for good in std::mem::take(&mut self.good) {
             let (mut who, first) = (good.person, &mut everybody[0]);
-            let followed = who.follow(&server);
-            if followed.is_err() {
-                if first.has(who.signer()) {
-                    first.remove(&mut server, who.signer());
-                }
-                let (keys, mut known) = somebody(who.known.name.as_str());
-                if good.kind == Kind::Machine {
-                    known.id = who.known.id.clone();
-                    let there = first.list.present_signer(&known.id);
-                    if let Some(there) = there {
-                        first.remove(&mut server, there);
+            match who.follow(&server) {
+                Ok(news) if news.removed_by.is_none() => {
+                    if news.refresh {
+                        who.change(&mut server, Edit::Refresh);
                     }
                 }
-                who = first.pair_as(&mut server, good.kind, (keys, known));
-            } else if followed.is_ok_and(|news| news.refresh) {
-                who.change(&mut server, Edit::Refresh);
+                _ => who = first.pair_again(&mut server, &who),
             }
             everybody.push(who);
         }
@@ -480,22 +485,25 @@ impl Game {
         let watch = everybody[0].pair(&mut server, Kind::Device, "watch");
         let vps = everybody.last_mut().unwrap();
         vps.follow(&server).unwrap();
-        let new = Session::new(vps, b"new");
+        let new = Session::new(vps, &["new"]);
         assert!(runs(&watch, vps).is_ok());
         assert!(runs(&self.phone, vps).is_err());
         let old = server.restore(&words).unwrap();
-        assert!(old.complete);
         self.learn(&server);
+        // The keys that the bad side gave to nobody are missing for all of them.
+        let complete = everybody[0].list.is_complete();
+        self.count.complete += u32::from(complete);
         for list in [
             &everybody[0].list,
             &everybody[1].list,
             &watch.list,
-            &old.list,
+            &old,
         ] {
+            assert_eq!(list.is_complete(), complete);
             let main = main_secret(list);
             assert!(!self.secrets.contains(&main));
-            assert_eq!(new.read_with(list), Ok(b"new".to_vec()));
-            let now = self.sessions.iter().filter(|s| s.read_with(list).is_ok());
+            assert_eq!(new.read(list).unwrap(), ["new"]);
+            let now = self.sessions.iter().filter(|s| s.read(list).is_ok());
             assert!(now.count() >= had);
             for bad in &self.bad {
                 assert!(!signers(list).contains(&bad.signing.signer()));
@@ -508,19 +516,11 @@ impl Game {
     /// else. The user starts again with the Mac.
     fn start_again(&mut self) {
         let mac = &mut self.good[0].person;
-        let keys = DeviceKeys::random();
-        let known = Known {
-            device: keys.id(),
-            ..mac.known.clone()
-        };
-        let words = RecoveryKey::random();
-        let change = mac.list.start_again(&known, &keys.signing, &words);
-        let change = change.unwrap();
-        let server = ServerState::start(&change.to_bytes()).unwrap();
-        let view = server.view(known.device.signer, 0);
-        let list = DeviceList::started(&change, Some(&mac.list), &keys, &view);
-        let list = list.unwrap().list;
-        *mac = Person { keys, known, list };
+        if self.noise.below(2) == 0 {
+            // It makes itself new at the same time.
+            (mac.keys, mac.known) = somebody(Kind::Device, "mac");
+        }
+        let server = mac.start_again(&RecoveryKey::random()).unwrap();
         self.count.new_starts += 1;
         self.branches[0] = server;
     }
@@ -541,10 +541,12 @@ fn play(seeds: std::ops::Range<u64>) {
         all.strange += one.strange;
         all.accepted += one.accepted;
         all.new_starts += one.new_starts;
+        all.complete += one.complete;
     }
     println!("{all:?}");
     assert!(all.honest > 30 && all.strange > 100);
     assert!(all.accepted > 20 && all.new_starts > 2);
+    assert!((1..20).contains(&all.complete));
 }
 
 #[test]

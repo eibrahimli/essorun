@@ -15,18 +15,19 @@ use essorun_core::{
     recovery::RecoveryKey,
 };
 
-fn known(keys: &DeviceKeys, name: &str) -> Known {
+fn known(keys: &DeviceKeys, kind: Kind, name: &str) -> Known {
     Known {
         id: Id::random(),
         device: keys.id(),
+        kind,
         name: Name::new(name).expect("a short name"),
     }
 }
 
 fn main() {
     let [mac, phone, daemon] = std::array::from_fn(|_| DeviceKeys::random());
-    let machine = known(&daemon, "vps");
-    let (words, owner) = (RecoveryKey::random(), known(&mac, "Mac"));
+    let machine = known(&daemon, Kind::Machine, "vps");
+    let (words, owner) = (RecoveryKey::random(), known(&mac, Kind::Device, "Mac"));
     let start = DeviceList::start(&owner, &mac.signing, &words).expect("a new list");
     let mut server = ServerState::start(&start.to_bytes()).expect("a good start");
     let view = server.view(mac.id().signer, 0);
@@ -37,10 +38,10 @@ fn main() {
         let change = list.change(&mac.signing, edit).expect("a good change");
         server.apply(&change.to_bytes()).expect("nobody was faster");
         let view = server.view(mac.id().signer, list.number());
-        list.follow(&mac, &view).expect("a good link").list
+        list.follow(&mac, &view, None).expect("a good link").list
     };
-    list = change(&list, Edit::Add(Kind::Device, &known(&phone, "Phone")));
-    list = change(&list, Edit::Add(Kind::Machine, &machine));
+    list = change(&list, Edit::Add(&known(&phone, Kind::Device, "Phone")));
+    list = change(&list, Edit::Add(&machine));
 
     let (now, mut seen) = (Moment::now(), SeenInMemory::default());
     // The phone keeps the list from before its removal.

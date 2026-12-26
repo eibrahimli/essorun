@@ -5,14 +5,14 @@ use essorun_core::{
     Refused,
     api::{Reply, Request},
     command::{Answer, Command, LockedAnswer, LockedCommand, SeenInMemory},
-    devices::{Agreement, DeviceList, Edit, Kind, Known, Parts},
+    devices::{Agreement, DeviceList, Edit, Known, Parts},
     entry::{Kind as Content, SealedEntry},
-    envelope::{SessionEnvelope, SessionKeys},
+    envelope::{SessionEnvelope, SessionKey, SessionKeys},
     id::Id,
-    keys::{DeviceId, DeviceKeys, Receiver, SessionKey, Signer, SigningKey},
-    members::{Change, LetIn, ServerState, ServerView},
+    keys::{DeviceId, DeviceKeys, Receiver, Signer, SigningKey},
+    members::{Change, ServerState, ServerView},
     name::Name,
-    pairing::{Offer, PairingCode, Welcome},
+    pairing::{PairingCode, UnconfirmedOffer, Welcome},
     recovery::RecoveryKey,
     sign::{Label, Signature},
 };
@@ -64,8 +64,8 @@ struct Try {
     keys: SessionKeys,
     command: Id,
     code: PairingCode,
-    /// From the one that goes through the pairing.
-    offer: Offer,
+    /// The one that goes through the pairing.
+    new: Known,
 }
 
 type Reads = fn(&Try, &[u8]) -> Result<(), Refused>;
@@ -74,7 +74,7 @@ fn good_part(t: &Try, letter: Option<&[u8]>, copy: Option<&[u8]>) -> Result<(), 
     let mut tablet = t.w.tablet.view(&t.w.server);
     tablet.links.push(t.change.link().to_bytes());
     (tablet.letter, tablet.copy) = (letter, copy);
-    let followed = t.w.tablet.list.follow(&t.w.tablet.keys, &tablet)?;
+    let followed = t.w.tablet.list.follow(&t.w.tablet.keys, &tablet, None)?;
     (followed.parts == Parts::Good)
         .then_some(())
         .ok_or(Refused::CannotOpen)
@@ -96,8 +96,10 @@ const READERS: &[(&str, Reads)] = &[
     }),
     ("envelope", |t, bytes| {
         let envelope = SessionEnvelope::from_bytes(bytes)?;
-        let keys = t.session.keys(&t.w.phone.list, &[envelope])?;
-        keys.open_entry(&t.session.entry, 0, &mut None).map(drop)
+        let (session, list) = (&t.session, &t.w.phone.list);
+        SessionKeys::new(list, &session.machine, &session.id, &[envelope])?
+            .open_entry(&session.entries[0], 0, &mut None)
+            .map(drop)
     }),
     ("entry", |t, bytes| {
         let entry = SealedEntry::from_bytes(bytes)?;
@@ -111,10 +113,10 @@ const READERS: &[(&str, Reads)] = &[
         t.w.phone.keys.lock.open(SEALED, bytes).map(drop)
     }),
     ("offer", |t, bytes| {
-        Offer::open(&t.code, t.offer.kind, bytes).map(drop)
+        UnconfirmedOffer::open(&t.code, t.new.kind, bytes).map(drop)
     }),
     ("welcome", |t, bytes| {
-        Welcome::open(&t.code, &t.offer, bytes).map(drop)
+        Welcome::open(&t.code, &t.new, bytes).map(drop)
     }),
     ("letter", |t, bytes| {
         good_part(t, Some(bytes), Some(t.change.copy()))
@@ -136,7 +138,7 @@ const READERS: &[(&str, Reads)] = &[
             links,
             ..Default::default()
         };
-        t.w.vps.list.follow(&t.w.vps.keys, &view).map(drop)
+        t.w.vps.list.follow(&t.w.vps.keys, &view, None).map(drop)
     }),
     ("let in", |t, bytes| t.w.server.clone().let_in(bytes)),
     ("server", |_, bytes| {
@@ -164,20 +166,14 @@ fn reader(name: &str) -> Reads {
 impl Try {
     fn new() -> Self {
         let w = World::new();
-        let session = Session::new(&w.vps, b"hello");
-        let envelopes = std::slice::from_ref(&session.envelope);
+        let session = Session::new(&w.vps, &["hello"]);
         Self {
             change: w.phone.make(Edit::NewMain),
-            keys: session.keys(&w.phone.list, envelopes).unwrap(),
+            keys: session.keys(&w.phone.list),
             session,
             command: Id::random(),
             code: PairingCode::random(),
-            offer: Offer {
-                id: w.tablet.id().clone(),
-                device: w.tablet.known.device,
-                kind: Kind::Device,
-                name: Name::new("tablet").unwrap(),
-            },
+            new: w.tablet.known.clone(),
             w,
         }
     }
@@ -198,33 +194,30 @@ impl Try {
         };
         let command = command.lock(&phone.keys.signing, &phone.list);
         let answer = answer.lock(&vps.keys.signing, &vps.list, phone.signer());
-        let Session { id, key, .. } = &self.session;
-        let state = lock(vps, id, key, Content::Info, 0, b"hello");
+        let Session { key, .. } = &self.session;
+        let state = lock(vps, key, Content::Info, 0, "hello");
         let words = &self.w.words;
         let first = Known {
             id: Id::random(),
             ..phone.known.clone()
         };
         let first = DeviceList::start(&first, &phone.keys.signing, words).unwrap();
-        let who = LetIn {
-            id: Id::random(),
-            signer: SigningKey::random().signer(),
-        };
+        let (guest, signer) = (Id::random(), SigningKey::random().signer());
         let letter = self.change.letter_for(self.w.tablet.signer());
         vec![
             ("command", command.unwrap().to_bytes()),
             ("answer", answer.unwrap().to_bytes()),
-            ("envelope", self.session.envelope.to_bytes()),
-            ("entry", self.session.entry.to_bytes()),
+            ("envelope", key.envelope().to_bytes()),
+            ("entry", self.session.entries[0].to_bytes()),
             ("state of a session", state.to_bytes()),
             (
                 "sealed",
                 phone.known.device.receiver.lock(SEALED, b"hello").unwrap(),
             ),
-            ("offer", self.offer.lock(&self.code).unwrap()),
+            ("offer", self.new.offer(&self.code).unwrap()),
             (
                 "welcome",
-                Welcome::lock(&phone.list, &self.code, &self.offer).unwrap(),
+                Welcome::lock(&phone.list, &self.code, &self.new).unwrap(),
             ),
             ("letter", letter.unwrap().to_vec()),
             ("copy", self.change.copy().to_vec()),
@@ -237,7 +230,10 @@ impl Try {
             ("link", self.change.link().to_bytes().to_vec()),
             (
                 "let in",
-                self.w.server.ask_to_be_let_in(words, &who).unwrap(),
+                self.w
+                    .server
+                    .ask_to_be_let_in(words, &guest, signer)
+                    .unwrap(),
             ),
             ("server", self.w.server.to_bytes()),
             ("saved list", phone.list.to_secret_bytes().to_vec()),
@@ -292,8 +288,7 @@ fn random_bytes_are_refused() {
         for round in 0..150 {
             let bytes = noise.message(400);
             // Keys are random, so any bytes of the right length are good ones.
-            let any_is_good = [("saved device keys", 65), ("saved session key", 73)];
-            if any_is_good.contains(&(name, bytes.len())) {
+            if (name, bytes.len()) == ("saved device keys", 65) {
                 continue;
             }
             assert!(read(&t, &bytes).is_err(), "{name} {round}");
@@ -353,7 +348,7 @@ fn strange_content_with_a_good_signature_is_refused() {
 
         // An entry and an envelope have their signature on the outside.
         let label = Label::new("essorun/entry/1");
-        let key = t.session.key.name().to_bytes();
+        let key = t.session.key.envelope().key.to_bytes();
         let place = [session, &key, &[0; 8], &[1]].concat();
         let signed = [&place[..], &noise].concat();
         let signature = vps.keys.signing.sign(label, &signed).to_bytes();
@@ -361,14 +356,14 @@ fn strange_content_with_a_good_signature_is_refused() {
         assert!(reader("entry")(&t, &entry).is_err(), "entry {round}");
 
         let label = Label::new("essorun/envelope/1");
-        let mut envelope = t.session.envelope.to_bytes();
+        let mut envelope = t.session.envelopes[0].to_bytes();
         let locked = phone.list.main().receiver.lock(label, &noise).unwrap();
-        envelope.truncate(218);
+        envelope.truncate(145);
         envelope.extend(locked);
-        envelope.resize(471, 0);
-        let signed = [&envelope[1..154], &envelope[218..]].concat();
+        envelope.resize(325, 0);
+        let signed = [&envelope[1..81], &envelope[145..]].concat();
         let signature = vps.keys.signing.sign(label, &signed).to_bytes();
-        envelope[154..218].copy_from_slice(&signature);
+        envelope[81..145].copy_from_slice(&signature);
         let refused = reader("envelope")(&t, &envelope);
         let inside = [Err(Refused::CannotOpen), Err(Refused::OtherPlace)];
         assert!(inside.contains(&refused), "envelope {round}: {refused:?}");
@@ -492,7 +487,7 @@ fn changed_links_with_a_good_signature_never_panic() {
             new_link = [&[1][..], &signer, &signature, &content].concat();
         }
         view.links = vec![&new_link];
-        if let Ok(followed) = who.list.follow(&who.keys, &view) {
+        if let Ok(followed) = who.list.follow(&who.keys, &view, None) {
             accepted += 1;
             if accepted % 20 == 0 {
                 let saved = followed.list.to_secret_bytes();
@@ -536,9 +531,9 @@ fn strange_content_with_a_good_code_is_refused() {
     }
 
     // The welcome: the hash of the offer, and the name of a link.
-    let DeviceId { signer, receiver } = t.offer.device;
+    let DeviceId { signer, receiver } = t.new.device;
     let offer = [
-        t.offer.id.as_str().as_bytes(),
+        t.new.id.as_str().as_bytes(),
         &signer.to_bytes(),
         &receiver.to_bytes(),
         &[2, 0, 6],
@@ -604,6 +599,13 @@ fn a_secret_is_never_shown() {
     let shown = format!("{:?} {:?}", phone.list, t.keys);
     assert!(shown.contains("LockKey(secret)"));
     assert!(shown.contains("SessionKey(secret)"));
+    // Review 4, fault 18. The names are private too.
+    let changes = phone.list.changes_since(0);
+    let shown = format!("{shown} {changes:?} {:?} {:?}", phone.known, t.new);
+    assert!(shown.contains("Name(private)"));
+    for name in ["mac", "phone", "tablet", "vps"] {
+        assert!(!shown.contains(name), "{name}");
+    }
 }
 
 /// The AVX-512 code of curve25519-dalek had a bug (RUSTSEC-2026-0620). Version
