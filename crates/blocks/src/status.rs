@@ -2,9 +2,9 @@
 
 use crate::look::{Colours, colours};
 use gpui::{
-    AnyWindowHandle, App, ElementId, Global, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, Rgba, Role, SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _,
-    Window, base, canvas, div, px,
+    AnyWindowHandle, App, ElementId, EntityId, Global, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, Rgba, Role, SharedString, StatefulInteractiveElement, Styled,
+    TestSupportExt as _, Window, base, canvas, div, px,
 };
 use std::{mem, time::Duration};
 
@@ -58,7 +58,7 @@ impl RenderOnce for Status {
                     && window.is_visible()
                     && window.content_mask().bounds.intersects(&bounds)
                 {
-                    tick_for(window.window_handle(), cx)
+                    tick_for(window.window_handle(), window.current_view(), cx)
                 } else {
                     0
                 };
@@ -128,19 +128,19 @@ const STEP: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct Clock {
-    windows: Vec<AnyWindowHandle>,
+    views: Vec<(AnyWindowHandle, EntityId)>,
     step: usize,
 }
 
 impl Global for Clock {}
 
-// A painted mark asks for the next tick. A window that stops painting
-// visible marks drops out after that tick. All marks use the same phase.
-fn tick_for(window: AnyWindowHandle, cx: &mut App) -> usize {
+// A painted mark asks for the next tick. All marks use the same phase.
+// A small cached view containing the mark keeps neighbouring views untouched.
+fn tick_for(window: AnyWindowHandle, view: EntityId, cx: &mut App) -> usize {
     let clock = cx.default_global::<Clock>();
-    let start = clock.windows.is_empty();
-    if !clock.windows.contains(&window) {
-        clock.windows.push(window);
+    let start = clock.views.is_empty();
+    if !clock.views.contains(&(window, view)) {
+        clock.views.push((window, view));
     }
     let step = clock.step;
     if start {
@@ -150,10 +150,10 @@ fn tick_for(window: AnyWindowHandle, cx: &mut App) -> usize {
                 base::apply_system_reduce_motion(cx);
                 let clock = cx.global_mut::<Clock>();
                 clock.step = (clock.step + 1) % 3;
-                for handle in mem::take(&mut clock.windows) {
-                    let _ = handle.update(cx, |_, window: &mut Window, _| {
+                for (handle, view) in mem::take(&mut clock.views) {
+                    let _ = handle.update(cx, |_, window, cx| {
                         if window.is_visible() {
-                            window.refresh();
+                            cx.notify(view);
                         }
                     });
                 }
@@ -203,25 +203,71 @@ mod tests {
 
     #[test]
     fn visible_working_marks_share_a_clock_that_stops_without_a_paint() {
-        let mut hidden = Hidden::layout(Theme::Light, 50., 30., |_, cx| cx.new(|_| Marks).into());
+        let mut marks = None;
+        let mut hidden = Hidden::layout(Theme::Light, 50., 30., |_, cx| {
+            let view = cx.new(|_| Marks);
+            marks = Some(view.entity_id());
+            view.into()
+        });
         hidden.update(|window, cx| {
             window.render_frame(cx);
             let window = window.window_handle();
-            assert_eq!(cx.global::<Clock>().windows, [window]);
-            assert_eq!(tick_for(window, cx), 0);
-            assert_eq!(cx.global::<Clock>().windows, [window]);
+            let view = marks.unwrap();
+            assert_eq!(cx.global::<Clock>().views, [(window, view)]);
+            assert_eq!(tick_for(window, view, cx), 0);
+            assert_eq!(cx.global::<Clock>().views, [(window, view)]);
             cx.set_reduce_motion(true);
         });
         hidden.cx.advance_clock(STEP);
         hidden.update(|window, cx| {
             window.render_frame(cx);
             assert_eq!(cx.global::<Clock>().step, 1);
-            assert!(cx.global::<Clock>().windows.is_empty());
+            assert!(cx.global::<Clock>().views.is_empty());
             let c = colours(cx);
             let rest = bands(State::Working, c, 0).map(|band| band.unwrap().1);
             let next = bands(State::Working, c, 1).map(|band| band.unwrap().1);
             assert_eq!(rest, [c.band_low, c.band_middle, c.text]);
             assert_eq!(next, [c.band_middle, c.text, c.band_low]);
+        });
+    }
+
+    #[test]
+    fn a_tick_leaves_a_cached_neighbour_alone() {
+        use gpui::Entity;
+        use std::{cell::Cell, rc::Rc};
+
+        struct Neighbour(Rc<Cell<usize>>);
+        impl Render for Neighbour {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div().size(px(20.))
+            }
+        }
+
+        struct Page(Entity<Neighbour>, Entity<Marks>);
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .flex()
+                    .child(self.0.clone().cached(Default::default()))
+                    .child(self.1.clone().cached(Default::default()))
+            }
+        }
+
+        let draws = Rc::new(Cell::new(0));
+        let mut hidden = Hidden::layout(Theme::Dark, 50., 30., |_, cx| {
+            let neighbour = cx.new(|_| Neighbour(draws.clone()));
+            let marks = cx.new(|_| Marks);
+            cx.new(|_| Page(neighbour, marks)).into()
+        });
+        hidden.update(|window, cx| window.render_frame(cx));
+        let before = draws.get();
+        hidden.cx.advance_clock(STEP);
+        hidden.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(cx.global::<Clock>().step, 1);
+            assert_eq!(cx.global::<Clock>().views.len(), 1);
+            assert_eq!(draws.get(), before);
         });
     }
 }

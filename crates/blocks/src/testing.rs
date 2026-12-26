@@ -1,7 +1,9 @@
 //! Hidden windows for layout, input and picture tests.
 
 use crate::look::{self, Assets, Surface, ThemePreference};
-use gpui::{AnyView, AnyWindowHandle, App, AppContext as _, HeadlessAppContext, Window, px, size};
+use gpui::{
+    AnyView, AnyWindowHandle, App, AppContext as _, HeadlessAppContext, Window, point, px, size,
+};
 use std::{path::PathBuf, sync::Arc};
 
 /// A page of the app in a hidden window of a given size.
@@ -56,8 +58,10 @@ impl Hidden {
             })
             .expect("a hidden window can always open")
             .into();
-        cx.run_until_parked();
-        Self { cx, window }
+        let mut hidden = Self { cx, window };
+        // The pointer starts in the top left corner. Outside, nothing is hovered.
+        hidden.update(|window, cx| window.simulate_mouse_move(point(px(-1.), px(-1.)), cx));
+        hidden
     }
 
     /// Runs `action` in the window, then waits until everything is drawn.

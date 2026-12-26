@@ -1,9 +1,11 @@
 //! Shared building blocks for the Mac app.
 //!
-//! Give each control a stable ID and its label, then set its look and handlers,
-//! as in `Button::new("allow", "Allow").main().on_click(handler)`.
-//! Use `RenderOnce` for blocks without their own state. The caller owns the
-//! state and handlers. Use `look` for colours, text and icons.
+//! Start with `new(id, label, ...)` and give each control a stable ID.
+//! Pass caller-owned state with `selected(bool)`, `open(bool)` and `disabled(bool)`.
+//! Use `on_click(&ClickEvent, window, cx)` for actions and
+//! `on_change(&new_value, window, cx)` for changes. A context menu handler gets
+//! the pointer position, or `None` for a keyboard request.
+//! Use `look` for colours, text, icons and keyboard focus.
 
 #![cfg(target_os = "macos")]
 
@@ -19,6 +21,7 @@ pub mod testing;
 
 pub mod attachments;
 pub mod big_choice;
+mod card;
 pub mod checkbox;
 pub mod choice;
 pub mod code_line;

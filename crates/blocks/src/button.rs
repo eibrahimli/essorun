@@ -1,9 +1,10 @@
 //! Text buttons for the main action and its alternatives.
 
-use crate::look::{TextStyle, colours};
+use crate::look::{TextStyle, colours, focus_border, focus_ring};
 use gpui::{
-    App, BoxShadow, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement, Pixels,
-    RenderOnce, Rgba, SharedString, Styled, Window, base, prelude::FluentBuilder as _, px,
+    App, ClickEvent, ElementId, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+    Pixels, RenderOnce, SharedString, StatefulInteractiveElement as _, Styled, Window, base,
+    prelude::FluentBuilder as _, px,
 };
 
 pub(crate) type Click = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -18,6 +19,9 @@ pub struct Button {
     small: bool,
     width: Option<Pixels>,
     click: Option<Click>,
+    focus: Option<FocusHandle>,
+    focusable: bool,
+    open: Option<bool>,
 }
 
 impl Button {
@@ -30,6 +34,9 @@ impl Button {
             small: false,
             width: None,
             click: None,
+            focus: None,
+            focusable: true,
+            open: None,
         }
     }
 
@@ -55,6 +62,23 @@ impl Button {
         self
     }
 
+    /// Reports whether the menu or panel opened by this button is visible.
+    pub fn open(mut self, open: bool) -> Self {
+        self.open = Some(open);
+        self
+    }
+
+    /// Shares the focus handle with the caller.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+
+    pub(crate) fn focusable(mut self, focusable: bool) -> Self {
+        self.focusable = focusable;
+        self
+    }
+
     pub fn on_click(
         mut self,
         click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -65,7 +89,7 @@ impl Button {
 }
 
 impl RenderOnce for Button {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = colours(cx);
         let (height, radius, padding, minimum, style) = if self.small {
             (24., 6., 10., 0., TextStyle::Text12)
@@ -80,18 +104,31 @@ impl RenderOnce for Button {
             c.text
         };
 
-        // GPUI includes a border in its box. Subtract it from the padding so
-        // text keeps the same width and position when the border changes.
+        let focus = self.focus.or_else(|| {
+            self.focusable.then(|| {
+                window
+                    .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
+                    .read(cx)
+                    .clone()
+            })
+        });
+
+        // The plain button's padding includes the border.
         let control = base::Button::new(self.id)
             .accessibility_label(self.label.clone())
+            .focusable(self.focusable)
+            .when_some(focus.as_ref(), |button, focus| button.track_focus(focus))
+            .when_some(self.open, |button, open| button.aria_expanded(open))
+            .relative()
             .disabled(self.disabled)
             .h(px(height))
             .rounded(px(radius))
             .max_w_full()
             .min_w(px(minimum))
-            .px(px(padding - 1.))
-            .border_1()
-            .border_color(c.text_faint.opacity(0.))
+            .px(px(if self.main { padding } else { padding - 1. }))
+            .when(!self.main, |button| {
+                button.border_1().border_color(c.text_faint.opacity(0.))
+            })
             .when_some(self.width, |button, width| button.w(width).min_w_0())
             .when(!self.main && !self.disabled, |button| {
                 button.border_color(c.text_faint)
@@ -101,31 +138,25 @@ impl RenderOnce for Button {
                 button.hover(|style| style.bg(c.selected))
             })
             .when(self.main, |button| button.bg(c.main_button))
-            .when(self.disabled, |button| button.bg(c.selected))
-            .when(!self.disabled, |button| {
-                button.cursor_pointer().focus_visible(move |style| {
-                    if self.main {
-                        style.shadow(vec![
-                            BoxShadow::new(px(0.), px(0.), c.background.into())
-                                .spread_radius(px(1.)),
-                            BoxShadow::new(px(0.), px(0.), c.text.into()).spread_radius(px(2.)),
-                        ])
-                    } else {
-                        style.border_color(c.text)
-                    }
-                })
+            .when(
+                self.open == Some(true) && !self.main || self.disabled,
+                |button| button.bg(c.selected),
+            )
+            .when(!self.disabled, |button| button.cursor_pointer())
+            .when(self.focusable && !self.disabled && !self.main, |button| {
+                focus_border(button, c.text)
             })
-            .child(style.line(self.label, colour));
+            .child(style.line(self.label, colour))
+            .when_some(
+                focus.filter(|_| self.main && !self.disabled),
+                |button, focus| button.child(focus_ring(px(radius), px(2.), c.text, &focus)),
+            );
         on_click(control, self.click)
     }
 }
 
 pub(crate) fn on_click(control: base::Button, click: Option<Click>) -> base::Button {
     control.when_some(click, |button, click| button.on_click(click))
-}
-
-pub(crate) fn focus_border(button: base::Button, text: Rgba) -> base::Button {
-    button.focus_visible(move |style| style.border_color(text))
 }
 
 #[cfg(all(test, feature = "testing"))]

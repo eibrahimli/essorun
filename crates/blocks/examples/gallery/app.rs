@@ -441,30 +441,60 @@ mod tests {
         assert!(size.height > px(230.) + px(48.));
     }
 
-    #[test]
-    #[ignore = "requires Metal; run the gallery tests with --ignored to capture pictures"]
-    fn every_group_is_drawn_in_both_themes() {
-        let drawings = std::env::var_os("ESSORUN_DRAWINGS").map(PathBuf::from);
-        for group in GROUPS {
-            for theme in [Theme::Dark, Theme::Light] {
-                let options = Options {
-                    theme,
-                    group: Some(group),
-                    drawings: drawings.clone(),
-                };
-                let (size, layout) = measure(&options);
-                drop(layout);
-                let width = f32::from(size.width).ceil();
-                let height = f32::from(size.height).ceil();
-                let mut gallery = None;
-                let mut hidden = Hidden::open(theme, width, height, |window, cx| {
-                    test_view(&options, window, cx, &mut gallery)
-                });
-                let name = format!("{}-{theme:?}", group.name.replace(' ', "-")).to_lowercase();
-                let picture = hidden.picture(&name);
-                assert_eq!(picture.width(), 2 * width as u32);
-                assert_eq!(picture.height(), 2 * height as u32);
-            }
+    mod drawn {
+        use super::*;
+
+        macro_rules! pictures {
+            ($($dark:ident, $light:ident, $group:expr;)*) => {
+                $(
+                    #[test]
+                    #[ignore = "requires Metal to capture pictures"]
+                    fn $dark() {
+                        draw(Theme::Dark, GROUPS[$group]);
+                    }
+
+                    #[test]
+                    #[ignore = "requires Metal to capture pictures"]
+                    fn $light() {
+                        draw(Theme::Light, GROUPS[$group]);
+                    }
+                )*
+            };
+        }
+
+        pictures! {
+            look_dark, look_light, 0;
+            buttons_dark, buttons_light, 1;
+            status_marks_dark, status_marks_light, 2;
+            controls_dark, controls_light, 3;
+            list_on_the_left_dark, list_on_the_left_light, 4;
+            rows_of_a_page_dark, rows_of_a_page_light, 5;
+            menus_and_windows_dark, menus_and_windows_light, 6;
+            message_boxes_dark, message_boxes_light, 7;
+            cards_dark, cards_light, 8;
+            tabs_dark, tabs_light, 9;
+        }
+
+        fn draw(theme: Theme, group: Group) {
+            let options = Options {
+                theme,
+                group: Some(group),
+                drawings: std::env::var_os("ESSORUN_DRAWINGS").map(PathBuf::from),
+            };
+            let (size, layout) = measure(&options);
+            drop(layout);
+            let width = f32::from(size.width).ceil();
+            let height = f32::from(size.height).ceil();
+            let mut hidden = Hidden::open(theme, width, height, |window, cx| {
+                test_view(&options, window, cx, &mut None)
+            });
+            // A new question holds its answers back for a moment.
+            hidden.update(|window, cx| window.render_frame(cx));
+            hidden.cx.advance_clock(std::time::Duration::from_secs(1));
+            let name = format!("{}-{theme:?}", group.name.replace(' ', "-")).to_lowercase();
+            let picture = hidden.picture(&name);
+            assert_eq!(picture.width(), 2 * width as u32);
+            assert_eq!(picture.height(), 2 * height as u32);
         }
     }
 }

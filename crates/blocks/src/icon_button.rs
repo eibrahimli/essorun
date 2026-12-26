@@ -1,12 +1,13 @@
 //! A button with only an icon and a name for the screen reader.
 
 use crate::{
-    button::{Click, focus_border, on_click},
-    look::{Icon, colours},
+    button::{Click, on_click},
+    look::{Icon, colours, focus_border},
 };
 use gpui::{
     App, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement, Pixels, RenderOnce,
-    SharedString, Styled, Window, base, prelude::FluentBuilder as _, px,
+    SharedString, StatefulInteractiveElement as _, Styled, Window, base,
+    prelude::FluentBuilder as _, px,
 };
 
 /// An icon action that can be pressed with the mouse or keyboard.
@@ -19,6 +20,7 @@ pub struct IconButton {
     width: Pixels,
     height: Pixels,
     disabled: bool,
+    open: Option<bool>,
     click: Option<Click>,
 }
 
@@ -37,6 +39,7 @@ impl IconButton {
             width: px(side),
             height: px(side),
             disabled: false,
+            open: None,
             click: None,
         }
     }
@@ -55,6 +58,12 @@ impl IconButton {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Reports whether the menu or panel opened by this button is visible.
+    pub fn open(mut self, open: bool) -> Self {
+        self.open = Some(open);
         self
     }
 
@@ -78,6 +87,7 @@ impl RenderOnce for IconButton {
         let control = base::Button::new(self.id)
             .accessibility_label(self.label)
             .disabled(self.disabled)
+            .when_some(self.open, |button, open| button.aria_expanded(open))
             .flex_none()
             .w(self.width)
             .h(self.height)
@@ -85,7 +95,9 @@ impl RenderOnce for IconButton {
             .border_1()
             .border_color(c.text.opacity(0.))
             .hover(|style| style.bg(c.selected))
-            .when(self.disabled, |button| button.bg(c.selected))
+            .when(self.disabled || self.open == Some(true), |button| {
+                button.bg(c.selected)
+            })
             .when(!self.disabled, |button| {
                 focus_border(button.cursor_pointer(), c.text)
             })
