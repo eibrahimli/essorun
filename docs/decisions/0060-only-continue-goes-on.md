@@ -1,4 +1,4 @@
-# 0053: Only `essorun continue` lets a stopped run go on
+# 0060: Only `essorun continue` lets a stopped run go on
 
 **Status:** accepted, 26 December 2026
 

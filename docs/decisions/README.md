@@ -14,7 +14,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0008](0008-private-server.md) | Your own server, on a private network | No public address and no hosted service |
 | [0009](0009-daemon-runs-jobs.md) | The daemon keeps the schedule | Jobs start even when the server is off |
 | [0010](0010-sqlite.md) | SQLite for storage | One file, no extra program |
-| [0011](0011-one-workspace-per-session.md) | Each session has its own workspace | Agents never touch the original folder |
+| [0011](0011-one-workspace-per-session.md) | Each session has its own workspace | Replaced by [0057](0057-new-worktree-checkbox.md) |
 | [0012](0012-workspace-permissions.md) | Free inside the workspace, ask outside | Replaced by [0052](0052-permission-modes-for-jobs.md) |
 | [0013](0013-end-to-end-encryption.md) | End-to-end encryption from the start | The server cannot read anything |
 | [0014](0014-notifications-without-private-text.md) | Notifications without private text | A short message, and the app shows the rest |
@@ -37,9 +37,9 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0031](0031-where-the-main-key-is.md) | Where the main key is kept | Keychain on the Mac, a private file on Linux, never on a VPS |
 | [0032](0032-encryption-library.md) | Encryption libraries | `crypto_box`, `chacha20poly1305` and `ed25519-dalek` |
 | [0033](0033-passwords-in-output.md) | Passwords in an agent's output are not hidden for now | The text is locked anyway |
-| [0053](0053-only-continue-goes-on.md) | Only `essorun continue` lets a stopped run go on | A message to the agent is only a conversation |
-| [0054](0054-pull-requests-start-from-the-remote.md) | Runs with a pull request start from the remote | They always use the remote's main branch |
-| [0055](0055-what-stays-when-a-job-is-removed.md) | What stays when a job is removed | Keep everything by default, with separate choices to delete local work or GitHub branches |
+| [0060](0060-only-continue-goes-on.md) | Only `essorun continue` lets a stopped run go on | A message to the agent is only a conversation |
+| [0061](0061-pull-requests-start-from-the-remote.md) | Runs with a pull request start from the remote | They always use the remote's main branch |
+| [0062](0062-what-stays-when-a-job-is-removed.md) | What stays when a job is removed | Keep everything by default, with separate choices to delete local work or GitHub branches |
 | [0063](0063-new-words-after-getting-back-in.md) | New words after getting back in | You get new 24 words when you get back in with the old ones |
 | [0064](0064-the-vps-alone-cannot-remove-a-phone.md) | The VPS alone cannot remove a phone | Use another device to remove a lost phone completely |
 
@@ -47,10 +47,10 @@ One file for each important choice: what was chosen, why, what else was possible
 
 | Number | Decision | In short |
 | --- | --- | --- |
-| [0034](0034-design-the-apps-now.md) | Design the apps before the server and daemon are finished | The apps are still built after them |
+| [0034](0034-design-the-apps-now.md) | Design the apps before the server and daemon are finished | Replaced by [0059](0059-start-the-mac-app-now.md) |
 | [0035](0035-phone-for-quick-answers.md) | The phone is made for quick answers | "Needs you" first, and answers on the card |
 | [0036](0036-three-places-on-the-phone.md) | Three places at the bottom of the phone | Home, Projects and Jobs |
-| [0037](0037-tabs-on-the-mac.md) | Tabs on the Mac | At most two agents side by side |
+| [0037](0037-tabs-on-the-mac.md) | Tabs on the Mac | Replaced by [0055](0055-split-the-window-freely.md) |
 | [0038](0038-bands-show-the-status.md) | The logo's three bands show the status | One small mark for every session and run |
 | [0039](0039-compact-look.md) | A compact, slightly rounded look | IBM Plex, and `#101216` as the dark background |
 | [0040](0040-green-and-red-lines.md) | New lines are green, removed lines are red | The only colour that is not a status |
@@ -66,6 +66,13 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0050](0050-pause-or-delete-a-job.md) | A job can be paused or deleted | Pause keeps the job, delete removes it |
 | [0051](0051-choose-the-permission-mode.md) | The user chooses the permission mode | All modes of the five agents, YOLO too |
 | [0052](0052-permission-modes-for-jobs.md) | Jobs offer every permission mode too | A warning when saving, and an open lock for YOLO |
+| [0053](0053-pictures-and-files-in-a-message.md) | A message can contain pictures and files | At most 10, and 20 MB together |
+| [0054](0054-rename-a-session.md) | A session can be renamed from its menu | A right click on the Mac, holding a finger on the phone |
+| [0055](0055-split-the-window-freely.md) | The Mac window can be split freely | Drag a tab or a session, and an outline shows where it lands |
+| [0056](0056-chat-or-terminal.md) | A new session is a chat or a terminal | An agent in its own terminal, or a plain one |
+| [0057](0057-new-worktree-checkbox.md) | The user can turn off the separate worktree | A checkbox in a new session, on at first |
+| [0058](0058-buttons-below-the-message-box.md) | On the Mac, the buttons are below the message box | Only the text, **+** and send stay inside |
+| [0059](0059-start-the-mac-app-now.md) | Start the Mac app before the server is finished | Its first three steps need neither the server nor the daemon |
 
 ## Adding a decision
 

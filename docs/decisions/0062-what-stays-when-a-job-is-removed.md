@@ -1,4 +1,4 @@
-# 0055: What stays when a job is removed
+# 0062: What stays when a job is removed
 
 **Status:** accepted, 26 December 2026
 

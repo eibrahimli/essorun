@@ -80,21 +80,20 @@ pub async fn go_on(hub: &Hub, details: &Details) -> Reply {
 
 async fn remove_folders(hub: &Hub, details: &Details) -> Result<(), String> {
     let info = &details.info;
-    let workspaces = &*hub.workspaces;
     let workspace = workspace_of(details);
     let is_half_made = details.start_commit.is_none();
     let removed = match open_project(hub, &info.project, Needs::Nothing).await {
-        Ok(project) if is_half_made => remove_half_made(workspaces, &project, &workspace).await,
-        Ok(project) => match workspaces.remove(&project, &workspace).await {
+        Ok(project) if is_half_made => remove_half_made(&project, &workspace).await,
+        Ok(project) => match project.remove(&workspace).await {
             Err(Error::NotAWorkspace(_)) if details.delete_anyway => {
-                workspaces.forget(&project, &workspace).await
+                project.forget(&workspace).await
             }
             removed => removed,
         },
         // Perhaps only its disk is not connected, and the project still knows
         // this workspace. So without a clear word we wait for the disk.
         Err(NoProject::Gone(project)) if details.delete_anyway || is_half_made => {
-            workspaces.forget(&project, &workspace).await
+            project.forget(&workspace).await
         }
         Err(error) => return Err(error.to_string()),
     };

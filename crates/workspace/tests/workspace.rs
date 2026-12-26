@@ -25,6 +25,471 @@ const SETUP: &str = r#"
 
 const SUBMODULES: [&str; 2] = ["vendor/deep/library", "vendor/space here"];
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn setup_output_alone_makes_no_commit() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        sh(&workspace.folder, "echo x > setup-report.txt");
+        project.begin_work(&workspace, true).await.unwrap();
+        assert!(!project.end_work(&workspace).await.unwrap());
+        assert_eq!(project.commit(&workspace, "work").await.unwrap(), None);
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn ignored_setup_files_stay_out_when_the_agent_changes_gitignore() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(folder, "mkdir data; echo setup > data/from-setup");
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(folder, "echo .env > .gitignore");
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only HEAD {commit}")),
+            ".gitignore"
+        );
+        assert_eq!(
+            project.left_out(&workspace, &commit).await.unwrap(),
+            [PathBuf::from("data/from-setup")]
+        );
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn revealing_an_ignored_folder_keeps_only_the_agents_files() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[".env"]).await;
+        let folder = &workspace.folder;
+        sh(
+            folder,
+            "mkdir -p data/old; echo setup > data/old/moved; echo setup > data/moved;
+             echo setup > data/edited; echo setup > data/untouched;
+             dd if=/dev/zero of=data/large bs=1 count=0 seek=104857601 2>/dev/null",
+        );
+        let edited = fs::File::options()
+            .write(true)
+            .open(folder.join("data/edited"))
+            .unwrap();
+        let time = edited.metadata().unwrap().modified().unwrap();
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(
+            folder,
+            "mv data/old data/renamed; mv data/moved ./moved;
+             echo agent > data/added; echo agent > data/edited;
+             echo agent > .env; : > .gitignore",
+        );
+        edited.set_modified(time).unwrap();
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only HEAD {commit}")),
+            ".gitignore\ndata/added\ndata/edited\ndata/renamed/moved\nmoved"
+        );
+        assert_eq!(
+            project.left_out(&workspace, &commit).await.unwrap(),
+            [PathBuf::from("data/large"), PathBuf::from("data/untouched")]
+        );
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn revealing_ignored_files_after_a_check_keeps_the_agents_work() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(
+            folder,
+            "mkdir data; echo agent > data/early; echo agent > data/overwritten;
+             echo agent > good",
+        );
+        assert!(project.end_work(&workspace).await.unwrap());
+        sh(
+            folder,
+            "echo check > data/from-check; echo check > data/overwritten",
+        );
+        project.begin_work(&workspace, false).await.unwrap();
+        assert!(project.end_work(&workspace).await.unwrap());
+        project.begin_work(&workspace, false).await.unwrap();
+        sh(folder, "echo agent > data/late; echo .env > .gitignore");
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only HEAD {commit}")),
+            ".gitignore\ndata/early\ndata/late\ngood"
+        );
+        assert_eq!(
+            project.left_out(&workspace, &commit).await.unwrap(),
+            [
+                PathBuf::from("data/from-check"),
+                PathBuf::from("data/overwritten")
+            ]
+        );
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_commit_without_setup_or_check_needs_no_saved_picture() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        project.begin_work(&workspace, false).await.unwrap();
+        sh(
+            folder,
+            "mkdir data; echo agent > data/new; echo .env > .gitignore",
+        );
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only HEAD {commit}")),
+            ".gitignore\ndata/new"
+        );
+        let private = sh(folder, "git rev-parse --absolute-git-dir");
+        assert!(!Path::new(&private).join("essorun-run-state").exists());
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn check_output_is_left_out_of_the_commit() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        sh(&workspace.folder, "echo agent > good.txt");
+        assert!(project.end_work(&workspace).await.unwrap());
+        sh(
+            &workspace.folder,
+            "echo x > check-report.txt; test -e good.txt && echo checked > good.txt",
+        );
+        assert!(project.end_work(&workspace).await.unwrap());
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only HEAD {commit}")),
+            "good.txt"
+        );
+        assert_eq!(sample.git(&format!("show {commit}:good.txt")), "agent");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn work_keeps_only_changes_between_commands_and_survives_gc() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[".env"]).await;
+        let folder = &workspace.folder;
+        sh(
+            folder,
+            "echo setup > report; echo setup > same; echo setup > file; rm sub/file",
+        );
+        let setup_blob = sh(folder, "git hash-object report");
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(
+            folder,
+            "echo agent >> report; echo setup > same; echo agent > .env; echo agent > good",
+        );
+        sh(folder, "mkdir -p data; echo hidden > data/ignored; git init -q nested; echo nested > nested/new; touch .profile; chmod 444 .profile");
+        project.begin_work(&workspace, true).await.unwrap();
+        sample.git("gc --prune=now");
+        assert!(project.end_work(&workspace).await.unwrap());
+        sh(folder, "echo check > good; echo check > check-report");
+        project.begin_work(&workspace, false).await.unwrap();
+        sh(
+            folder,
+            "echo repair > good; echo repair > repaired; ln .env renamed-copy",
+        );
+        assert!(project.end_work(&workspace).await.unwrap());
+        sh(
+            folder,
+            "echo second-check > good; echo second-check > another-report",
+        );
+        sample.git("gc --prune=now");
+        assert_eq!(sample.git("rev-list --branches --remotes --count"), "1");
+        let commit = project
+            .commit(&workspace, "work")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only HEAD {commit}")),
+            "good\nrepaired\nreport"
+        );
+        assert_eq!(sample.git(&format!("show {commit}:report")), "setup\nagent");
+        assert_eq!(sample.git(&format!("show {commit}:good")), "repair");
+        assert!(
+            fs::read_to_string(folder.join("good"))
+                .unwrap()
+                .contains("second-check")
+        );
+        let private = sh(folder, "git rev-parse --absolute-git-dir");
+        assert!(Path::new(&private).join("essorun-run-state").is_file());
+        assert!(
+            !plain(&sample.project, &format!("git cat-file -e {setup_blob}"))
+                .status
+                .success()
+        );
+        project.remove(&workspace).await.unwrap();
+        assert!(!Path::new(&private).exists());
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn run_work_is_applied_to_the_users_commit() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(folder, "echo setup > setup");
+        project.begin_work(&workspace, true).await.unwrap();
+        let parent = sh(
+            folder,
+            "mkdir data; echo hand > hand; echo hand > data/hand; git add hand setup; git add -f data/hand; git commit -qm hand; git rev-parse HEAD",
+        );
+        sh(folder, "rm hand; echo agent > good; echo agent > data/hand");
+        assert!(project.end_work(&workspace).await.unwrap());
+        let commit = project
+            .commit(&workspace, "work")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sample.git(&format!("rev-parse {commit}^")), parent);
+        assert_eq!(
+            sample.git(&format!("diff --name-only {parent} {commit}")),
+            "data/hand\ngood\nhand"
+        );
+        assert_eq!(sample.git(&format!("show {commit}:setup")), "setup");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn run_work_does_not_remove_a_conflicting_file_of_the_parent() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        let parent = sh(
+            folder,
+            "echo hand > extra; git add extra; git commit -qm hand; git rev-parse HEAD",
+        );
+        sh(folder, "rm extra");
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(folder, "mkdir extra; echo agent > extra/good");
+        assert!(project.end_work(&workspace).await.unwrap());
+        // A later check puts the hand-committed file back. The next round
+        // leaves it alone, so there is no evidence that the file was taken back.
+        sh(folder, "rm -r extra; echo hand > extra");
+        project.begin_work(&workspace, false).await.unwrap();
+        assert!(project.end_work(&workspace).await.unwrap());
+        let error = project.commit(&workspace, "work").await.unwrap_err();
+        assert!(error.to_string().contains("file and a folder"));
+        assert_eq!(sh(folder, "git rev-parse HEAD"), parent);
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn command_large_files_are_skipped_but_agent_large_files_are_refused() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let big =
+            |name| format!("dd if=/dev/zero of={name} bs=1 count=0 seek=104857601 2>/dev/null");
+        let folder = &workspace.folder;
+        sh(folder, &big("setup-big"));
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(folder, "echo agent > good");
+        assert!(project.end_work(&workspace).await.unwrap());
+        sh(folder, &big("check-big"));
+        project.begin_work(&workspace, false).await.unwrap();
+        sh(folder, &big("agent-big"));
+        let error = project.end_work(&workspace).await.unwrap_err();
+        assert!(matches!(error, Error::TooLarge(path) if path == Path::new("agent-big")));
+        sh(folder, "rm agent-big; echo agent >> setup-big");
+        let error = project.end_work(&workspace).await.unwrap_err();
+        assert!(matches!(error, Error::TooLarge(path) if path == Path::new("setup-big")));
+        sh(folder, "echo fixed > setup-big");
+        assert!(project.end_work(&workspace).await.unwrap());
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only HEAD {commit}")),
+            "good\nsetup-big"
+        );
+        assert_eq!(
+            project.left_out(&workspace, &commit).await.unwrap(),
+            [PathBuf::from("check-big")]
+        );
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn job_pictures_keep_the_agents_lfs_content() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let script = sample.folder.join("large.sh");
+        fs::write(&script, LARGE).unwrap();
+        let filter = quoted(Path::new(&format!("sh {}", quoted(&script))));
+        sample.git(&format!("config filter.large.clean {filter}"));
+        sample.git("config filter.large.required true");
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(folder, "echo '*.bin filter=large' > .gitattributes");
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(folder, "echo agent > data.bin");
+        assert!(project.end_work(&workspace).await.unwrap());
+        let oid = sh(folder, "shasum -a 256 < data.bin | cut -d' ' -f1");
+        sh(folder, "echo check > data.bin");
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only HEAD {commit}")),
+            "data.bin"
+        );
+        assert!(
+            sample
+                .git(&format!("show {commit}:data.bin"))
+                .contains(&oid)
+        );
+        let object = format!(".git/lfs/objects/{}/{}/{oid}", &oid[..2], &oid[2..4]);
+        assert_eq!(fs::read(sample.project.join(object)).unwrap(), b"agent\n");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn what_the_agent_takes_back_after_the_users_commit_is_work_too() {
+    essorun_workspace::testing::without_fence(async {
+        for has_setup in [false, true] {
+            let sample = Sample::in_temp();
+            let (project, workspace) = sample.workspace(&[]).await;
+            let folder = &workspace.folder;
+            if has_setup {
+                sh(folder, "echo setup > setup-report");
+                project.begin_work(&workspace, true).await.unwrap();
+            }
+            // The agent works, and the user commits it by hand after a stop.
+            sh(
+                folder,
+                "echo agent > old-name; echo agent > file; git add old-name file; git commit -qm hand",
+            );
+            // Then the agent renames its new file, and undoes the other change.
+            sh(folder, "mv old-name new-name; echo one > file");
+            let commit = project.commit(&workspace, "work").await.unwrap();
+            assert_eq!(
+                sample.git(&format!("diff --name-only HEAD {}", commit.unwrap())),
+                "new-name",
+                "has_setup: {has_setup}"
+            );
+        }
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_deletion_alone_after_the_users_commit_is_committed() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(
+            folder,
+            "echo agent > wrong; git add wrong; git commit -qm hand; rm wrong",
+        );
+        let commit = project.commit(&workspace, "work").await.unwrap();
+        assert!(commit.is_some(), "the deletion is in no commit");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_failed_reopen_keeps_hand_repairs_even_after_recovery() {
+    essorun_workspace::testing::without_fence(async {
+        for recovers in [false, true] {
+            let sample = Sample::in_temp();
+            let (project, workspace) = sample.workspace(&[]).await;
+            let folder = &workspace.folder;
+            sh(folder, "echo agent > new");
+            assert!(project.end_work(&workspace).await.unwrap());
+            sh(folder, "echo check > locked; chmod 000 locked");
+            assert!(project.begin_work(&workspace, false).await.is_err());
+            sh(folder, "rm locked; echo hand > fixed");
+            if recovers {
+                let _ = project.begin_work(&workspace, false).await;
+            }
+            let _ = project.resume_work(&workspace).await.unwrap();
+            let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+            assert_eq!(
+                sample.git(&format!("diff --name-only HEAD {commit}")),
+                "fixed\nnew"
+            );
+        }
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_damaged_picture_says_that_the_work_is_still_in_the_workspace() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(folder, "echo agent > good");
+        let private = sh(folder, "git rev-parse --absolute-git-dir");
+        fs::write(Path::new(&private).join("essorun-run-state"), "broken").unwrap();
+        let error = project.commit(&workspace, "work").await.unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("saved picture is damaged"), "{text}");
+        assert!(text.contains("work is still in the workspace"), "{text}");
+        assert_eq!(sh(folder, "cat good"), "agent");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn job_pictures_run_filters_in_the_fence_and_keep_state_read_only() {
+    needs_fence!();
+    let sample = Sample::alone();
+    sample.git("config filter.upper.clean 'sh ./clean.sh'");
+    sample.git("config filter.upper.required true");
+    let (project, workspace) = sample.workspace(&[]).await;
+    let folder = &workspace.folder;
+    fs::write(folder.join(".gitattributes"), "*.txt filter=upper\n").unwrap();
+    fs::write(
+        folder.join("clean.sh"),
+        r#"test -f "$GIT_DIR/essorun-run-state" || exit 1
+            if (printf test > "$GIT_DIR/essorun-run-state") 2>/dev/null; then exit 1; fi
+            tr '[:lower:]' '[:upper:]'"#,
+    )
+    .unwrap();
+    project.begin_work(&workspace, true).await.unwrap();
+    sh(folder, "echo agent > good.txt");
+    assert!(project.end_work(&workspace).await.unwrap());
+    let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+    assert_eq!(sample.git(&format!("show {commit}:good.txt")), "AGENT");
+}
+
 fn add_submodule_entries(folder: &Path) -> String {
     let commit = sh(folder, "git rev-parse HEAD");
     for path in SUBMODULES {
@@ -2000,4 +2465,438 @@ async fn a_push_that_fails_is_explained_without_the_address() {
     let late = push(&address).await;
     assert!(late.contains("within 1 seconds"), "{late}");
     assert!(!gone.contains("secret-name") && !late.contains("secret-name"));
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn what_the_user_commits_during_a_check_stays_in_the_commit() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(folder, "echo setup > setup-report");
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(
+            folder,
+            "echo old > taken-back; git add taken-back; git commit -qm before; \
+             rm taken-back; echo agent > good; echo agent > shared",
+        );
+        assert!(project.end_work(&workspace).await.unwrap());
+        // The check runs now, and the user commits something by hand.
+        sh(
+            folder,
+            "echo check > check-report; echo hand > hand; echo hand > file; echo hand > shared; \
+             git add hand file shared setup-report check-report; git commit -qm after",
+        );
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only {commit}^ {commit}")),
+            "good\ntaken-back"
+        );
+        assert_eq!(sample.git(&format!("show {commit}:shared")), "hand");
+        assert_eq!(sample.git(&format!("show {commit}:setup-report")), "setup");
+        assert_eq!(sample.git(&format!("show {commit}:check-report")), "check");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn thousands_of_setup_files_stay_out_of_gits_staging_list() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        fs::create_dir(folder.join("data")).unwrap();
+        const FILES: usize = 20_000;
+        for number in 0..FILES {
+            fs::write(folder.join(format!("data/{number}")), "setup\n").unwrap();
+        }
+        fs::write(
+            sample.project.join(".git/info/attributes"),
+            "good filter=paths\ndata/* filter=unread\n",
+        )
+        .unwrap();
+        sample.git(
+            "config filter.paths.clean 'test \"$(wc -c < \"$ASKED/paths\")\" -lt 100; result=$?; cat; exit $result'",
+        );
+        sample.git("config filter.paths.required true");
+        sample.git("config filter.unread.clean false");
+        sample.git("config filter.unread.required true");
+
+        let started = std::time::Instant::now();
+        project.begin_work(&workspace, true).await.unwrap();
+        eprintln!("after setup: {:?}", started.elapsed());
+        sh(folder, "echo .env > .gitignore; echo agent > good");
+        let started = std::time::Instant::now();
+        assert!(project.end_work(&workspace).await.unwrap());
+        eprintln!("close work: {:?}", started.elapsed());
+        let started = std::time::Instant::now();
+        project.begin_work(&workspace, false).await.unwrap();
+        eprintln!("reopen work: {:?}", started.elapsed());
+        let started = std::time::Instant::now();
+        assert!(project.end_work(&workspace).await.unwrap());
+        eprintln!("close reopened work: {:?}", started.elapsed());
+        project.begin_work(&workspace, false).await.unwrap();
+        sh(folder, "echo agent > later");
+        let started = std::time::Instant::now();
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        eprintln!("commit: {:?}", started.elapsed());
+        assert_eq!(sample.git(&format!("diff --name-only {commit}^ {commit}")), ".gitignore\ngood\nlater");
+        let started = std::time::Instant::now();
+        assert_eq!(project.left_out(&workspace, &commit).await.unwrap().len(), FILES);
+        eprintln!("list files left out: {:?}", started.elapsed());
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn staging_accepts_files_and_directories_replacing_each_other() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        sh(
+            &workspace.folder,
+            "rm file sub/file; mkdir file; echo child > file/new; rmdir sub; echo regular > sub",
+        );
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        let changes = sample.git(&format!(
+            "diff --no-renames --name-status {commit}^ {commit}"
+        ));
+        assert_eq!(changes, "D\tfile\nA\tfile/new\nA\tsub\nD\tsub/file");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn the_rest_of_the_agents_work_is_committed_after_a_partial_commit_by_hand() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(folder, "printf 'first\none\nlast\n' > file");
+        assert!(project.end_work(&workspace).await.unwrap());
+        // The user stops the check, and commits only one of the two new lines,
+        // as with "git add -p".
+        project.begin_work(&workspace, false).await.unwrap();
+        sh(
+            folder,
+            "blob=$(printf 'first\none\n' | git hash-object -w --stdin); \
+             git update-index --cacheinfo 100644,$blob,file; git commit -qm hand",
+        );
+        project.end_work(&workspace).await.unwrap();
+        let _ = project.commit(&workspace, "work").await.unwrap();
+        assert_eq!(sh(folder, "git show HEAD:file"), "first\none\nlast");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn work_stays_when_the_user_takes_a_commit_by_hand_back() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(
+            folder,
+            "echo agent > good; git add good; git commit -qm hand",
+        );
+        project.end_work(&workspace).await.unwrap();
+        // The user stops the check, takes the commit back, and continues.
+        project.begin_work(&workspace, false).await.unwrap();
+        sh(folder, "git reset -q --mixed HEAD~1");
+        assert!(project.end_work(&workspace).await.unwrap());
+        assert!(project.commit(&workspace, "work").await.unwrap().is_some());
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_git_project_in_place_of_a_file_stays_out() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(
+            folder,
+            "rm file; git init -q file; cd file; echo x > x; git add x; \
+             git -c user.name=a -c user.email=a@example.org commit -qm x",
+        );
+        let _ = project.commit(&workspace, "work").await.unwrap();
+        assert!(!sh(folder, "git ls-tree -r HEAD").contains("160000"));
+    })
+    .await;
+}
+
+/// A small random game. `wanted` is what the next commit has to hold: the last
+/// version by the agent or the user, and never one that only a command wrote.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn random_games_commit_exactly_the_work() {
+    let games: u64 = std::env::var("GAMES").map_or(12, |n| n.parse().unwrap());
+    essorun_workspace::testing::without_fence(async {
+        type Files = BTreeMap<&'static str, Option<&'static str>>;
+        const NAMES: [&str; 4] = ["file", "sub/file", "p", "q"];
+        const TEXTS: [&str; 3] = ["1", "2", "3"];
+        let mut bad = 0;
+        for game in 0..games {
+            let mut seed = game.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xABCD_1234;
+            let mut dice = |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                usize::try_from((seed >> 11) % n as u64).unwrap()
+            };
+            // Also commits of only a part of a file, as with "git add -p".
+            let partial = game % 2 == 1;
+            let sample = Sample::in_temp();
+            sh(&sample.project, "printf 1 > file; printf 1 > sub/file; git commit -qam numbers");
+            let (project, workspace) = sample.workspace(&[]).await;
+            let folder = &workspace.folder;
+            let mut now: Files = NAMES.map(|n| (n, n.ends_with("file").then_some("1"))).into();
+            let mut wanted = now.clone();
+            let mut head = now.clone();
+            let mut story = Vec::new();
+            let put = |now: &mut Files, name: &'static str, text: Option<&'static str>| {
+                now.insert(name, text);
+                let path = folder.join(name);
+                match text {
+                    Some(text) => {
+                        fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        let _ = fs::remove_file(&path);
+                        fs::write(path, text).unwrap();
+                    }
+                    None => {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            };
+            let by_hand = |name: &str, text: Option<&str>| {
+                let change = match text {
+                    Some(text) => format!(
+                        "git update-index --add --cacheinfo 100644,$(printf {text} | git hash-object -w --stdin),{name}"
+                    ),
+                    None => format!("git update-index --force-remove {name}"),
+                };
+                sh(folder, &format!("git reset -q; {change}; git commit -qm hand --allow-empty"));
+            };
+            let text = |dice: &mut dyn FnMut(usize) -> usize| match dice(4) {
+                0 => None,
+                n => Some(TEXTS[n - 1]),
+            };
+            if dice(2) == 0 {
+                for _ in 0..=dice(2) {
+                    let (name, text) = (NAMES[dice(4)], text(&mut dice));
+                    story.push(format!("setup {name}={text:?}"));
+                    put(&mut now, name, text);
+                }
+                project.begin_work(&workspace, true).await.unwrap();
+            }
+            let rounds = 1 + dice(3);
+            for round in 0..rounds {
+                let before = now.clone();
+                let old = head.clone();
+                for _ in 0..=dice(4) {
+                    let name = NAMES[dice(4)];
+                    if dice(3) == 0 {
+                        let text = if partial && dice(2) == 0 { text(&mut dice) } else { now[name] };
+                        story.push(format!("commit {name}={text:?}"));
+                        by_hand(name, text);
+                        head.insert(name, text);
+                    } else {
+                        let text = text(&mut dice);
+                        story.push(format!("agent {name}={text:?}"));
+                        put(&mut now, name, text);
+                    }
+                }
+                for name in NAMES {
+                    if now[name] != before[name] {
+                        wanted.insert(name, now[name]);
+                    } else if head[name] != old[name]
+                        && (wanted[name] != now[name] || head[name].is_none())
+                    {
+                        // Only what Git can see: the commit changed the file.
+                        wanted.insert(name, head[name]);
+                    }
+                }
+                let last = round + 1 == rounds;
+                if last && dice(3) == 0 {
+                    break;
+                }
+                story.push("end".into());
+                project.end_work(&workspace).await.unwrap();
+                let old = head.clone();
+                for _ in 0..dice(4) {
+                    let name = NAMES[dice(4)];
+                    let text = text(&mut dice);
+                    put(&mut now, name, text);
+                    if dice(3) == 0 {
+                        story.push(format!("user writes and commits {name}={text:?}"));
+                        by_hand(name, text);
+                        head.insert(name, text);
+                    } else {
+                        story.push(format!("check {name}={text:?}"));
+                    }
+                }
+                for name in NAMES {
+                    if head[name] != old[name] {
+                        wanted.insert(name, head[name]);
+                    }
+                }
+                if !last {
+                    story.push("begin".into());
+                    project.begin_work(&workspace, false).await.unwrap();
+                }
+            }
+            sh(folder, "git reset -q");
+            let _ = project.commit(&workspace, "work").await.unwrap();
+            let there: Files = NAMES
+                .map(|name| {
+                    let text = plain(folder, &format!("git show HEAD:{name}"));
+                    let text = text.status.success().then(|| String::from_utf8(text.stdout).unwrap());
+                    (name, text.map(|text| *TEXTS.iter().find(|one| **one == text).unwrap()))
+                })
+                .into();
+            if there != wanted {
+                bad += 1;
+                eprintln!("game {game} ({} steps): {}\n   there  {there:?}\n   wanted {wanted:?}", story.len(), story.join("; "));
+            }
+        }
+        assert_eq!(bad, 0, "of {games} games");
+    })
+    .await;
+}
+
+/// Our way to stage against `git add -A`.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn files_are_staged_as_git_add_does_it() {
+    let games: u64 = std::env::var("GAMES").map_or(12, |n| n.parse().unwrap());
+    essorun_workspace::testing::without_fence(async {
+        const NAMES: [&str; 12] = [
+            "a", "a/b", "a/b/c", "file", "sub", "sub/file", "sub/x y", "\u{fc}\"q", "new\nline", ":(top)x", "-n", "t\tb*",
+        ];
+        let mut bad = 0;
+        for game in 0..games {
+            let mut seed = game.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x77;
+            let mut dice = |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                usize::try_from((seed >> 11) % n as u64).unwrap()
+            };
+            let sample = Sample::in_temp();
+            let change = |folder: &Path, dice: &mut dyn FnMut(usize) -> usize| {
+                for _ in 0..6 {
+                    let path = folder.join(NAMES[dice(12)]);
+                    for above in path.ancestors().skip(1).take_while(|one| *one != folder) {
+                        if above.symlink_metadata().is_ok_and(|data| !data.is_dir()) {
+                            fs::remove_file(above).unwrap();
+                        }
+                    }
+                    if path.symlink_metadata().is_ok_and(|data| data.is_dir()) {
+                        fs::remove_dir_all(&path).unwrap();
+                    } else {
+                        let _ = fs::remove_file(&path);
+                    }
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    match dice(6) {
+                        0 => {}
+                        1 => symlink("file", &path).unwrap(),
+                        2 => symlink("sub", &path).unwrap(),
+                        kind => {
+                            fs::write(&path, ["one\r\ntwo\r\n", "one\ntwo\n", "x\r\ny\n"][dice(3)]).unwrap();
+                            let mode = if kind == 3 { 0o755 } else { 0o644 };
+                            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                        }
+                    }
+                }
+            };
+            change(&sample.project, &mut dice);
+            if dice(2) == 0 {
+                fs::write(sample.project.join(".gitattributes"), "* text=auto\n").unwrap();
+            }
+            sample.git("add -A");
+            sample.git("commit -qm more --allow-empty");
+            let ignores_rights = dice(2) == 0;
+            if ignores_rights {
+                sample.git("config core.fileMode false");
+            }
+            let (project, workspace) = sample.workspace(&[]).await;
+            let folder = &workspace.folder;
+            change(folder, &mut dice);
+            if dice(4) == 0 {
+                fs::write(folder.join(".gitattributes"), "* text=auto eol=crlf\n").unwrap();
+            }
+            let index = sample.folder.join("index");
+            let wanted = sh(
+                folder,
+                &format!("export GIT_INDEX_FILE={}; git read-tree HEAD; git add --sparse -A . 2>/dev/null; git write-tree", quoted(&index)),
+            );
+            let _ = project.commit(&workspace, "work").await.unwrap();
+            let there = sh(folder, "git rev-parse 'HEAD^{tree}'");
+            if there != wanted {
+                bad += 1;
+                eprintln!("game {game}, ignores rights: {ignores_rights}:\n{}", sh(folder, &format!("git diff --raw --no-renames {wanted} {there}")));
+            }
+        }
+        assert_eq!(bad, 0, "of {games} games");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_rebase_conflict_that_the_user_solved_stays_solved() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(folder, "echo branch > file; git commit -qam branch");
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(folder, "echo agent > good");
+        sh(&sample.project, "echo main > file; git commit -qam main");
+        assert!(!plain(folder, "git rebase main").status.success());
+
+        assert!(project.commit(&workspace, "work").await.is_err());
+        // The daemon stopped before it could reopen the saved picture.
+        sh(
+            folder,
+            "echo branch > file; git add file; GIT_EDITOR=true git rebase --continue",
+        );
+        let project = sample.open().await;
+        project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(sh(folder, "git show HEAD:file"), "branch");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn nothing_is_committed_in_the_middle_of_a_merge_by_hand() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(folder, "echo agent > good");
+        sh(
+            &sample.project,
+            "echo main > upstream; git add upstream; git commit -qm upstream",
+        );
+        let parent = sh(folder, "git rev-parse HEAD");
+        sh(folder, "git merge -q --no-ff --no-commit main");
+        let result = project.commit(&workspace, "work").await;
+        assert_eq!(
+            sh(folder, "git rev-parse HEAD"),
+            parent,
+            "commit result: {result:?}; paths: {}",
+            sh(folder, "git diff --name-only HEAD^ HEAD"),
+        );
+    })
+    .await;
 }

@@ -34,9 +34,9 @@ The server and the daemon are two separate programs under two separate system us
 
 ## Where data is kept
 
-The daemon keeps the main copy of its sessions on its own machine, in a private folder that agents cannot read, [except in YOLO](security.md#yolo). The [page about the command-line tool](command-line.md#where-everything-is) shows where that is. The server keeps a locked copy, so you can still read a session when that machine is off. Both use SQLite.
+The daemon keeps the main copy of its sessions on its own machine, in a private folder that agents cannot read, except in [YOLO](security.md#yolo) and in [terminals](security.md#terminals). The [page about the command-line tool](command-line.md#where-everything-is) shows where that is. The server keeps a locked copy, so you can still read a session when that machine is off. Both use SQLite.
 
-One project can have a folder on several machines. Each session gets its own workspace, which is a separate Git worktree:
+One project can have a folder on several machines. Each session gets its own workspace, which is a separate Git worktree, unless the user [turns this off](decisions/0057-new-worktree-checkbox.md):
 
 ```
 Project my-app
@@ -67,6 +67,8 @@ planned → preparing workspace → agent working → check (optional) → commi
 ```
 
 Each step is saved before it starts. A job can also end as failed, skipped or interrupted, or wait for you. The rules for times and missed jobs are in [decision 0015](decisions/0015-schedule-rules.md), and what happens with the result is in [decision 0016](decisions/0016-job-results.md).
+
+The commit holds what the agent changed and what you changed by hand while the agent worked or after the run stopped. Files that the setup or the check made stay in the workspace. So a check can pass because of a file that is not in the commit.
 
 ## When something goes wrong
 

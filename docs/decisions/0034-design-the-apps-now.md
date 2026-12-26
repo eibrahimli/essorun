@@ -1,6 +1,6 @@
 # 0034: Design the apps before the server and daemon are finished
 
-**Status:** accepted, 24 December 2026. Replaces [0003](0003-server-and-daemon-first.md)
+**Status:** replaced by [0059](0059-start-the-mac-app-now.md), 26 December 2026
 
 ## Decision
 

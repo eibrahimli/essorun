@@ -1,0 +1,186 @@
+# Plan: Mac app
+
+**Status:** approved on 26 December 2026. M1 to M3 start now ([decision 0059](../decisions/0059-start-the-mac-app-now.md)). The [last section](#progress) shows how far each step is.
+
+With the Mac app, the user controls all machines from one window. The [UI page](../ui.md) describes how it looks and works, and every screen is drawn in Figma. This plan says in which order the app is built, what it needs from the daemon and the server, and how each step is checked.
+
+The steps are called M1 to M11, so that nobody mixes them up with the steps of the [server and daemon](server-and-daemon.md).
+
+## Finished when
+
+With the app, a user can:
+
+1. **Work:** start Codex and Claude Code side by side, answer their questions, and stop them.
+2. **Check:** see what an agent changed, and comment on a line.
+3. **Leave:** close the app while agents work, open it later, and see everything they did.
+4. **Schedule:** make, pause and delete a job, and see each of its runs.
+5. **Use a terminal:** a plain one, an agent in its own terminal, and a copy of a chat.
+6. **Use the VPS:** connect it, and work on it in the same way as on the Mac.
+7. **Get back in:** on a Mac that has no keys yet, the 24 words bring back the whole history.
+
+**It has failed if** a click allows more than the user read, a text that the user wrote is lost, something looks sent or finished that is not, or an agent or a job stops because the app was closed.
+
+## Four risks, checked first
+
+1. **Look and speed.** [GPUI](../decisions/0006-gpui-desktop-app.md) has not reached version 1.0. Can it draw the screens as they are in Figma? Does a conversation with 10,000 entries still move smoothly while four agents write at the same time?
+2. **Terminals.** Do the agents' own terminals look right, and do they react to every key without a delay?
+3. **Writing.** Can the message box handle all letters, different keyboards and a pasted picture?
+4. **Resources.** How much memory does the app use, how fast does it open, and how long does a build take?
+
+Step M1 answers these questions with a small program, the crate `crates/desktop-proof`. It is removed when M3 has replaced it. The answers go into `docs/results/mac-app-proof.md`, and its numbers for speed and memory are the limits for the later steps. If one answer is bad, the work stops and the maintainer decides how to go on.
+
+## How the app is built
+
+After M1, there are three new crates in the same Cargo workspace:
+
+| Crate | What it does |
+| --- | --- |
+| `crates/client` | Talks to a daemon: directly on the same machine, and later through the server. The command-line tool uses it too |
+| `crates/blocks` | The building blocks of every screen: colours, text styles, icons, buttons, rows, status marks and so on. It knows nothing about sessions |
+| `crates/desktop` | The app: its state, the window and the pages |
+
+```
+pages ◄── state ◄── client ◄── daemons     what happened
+pages ──► state ──► client ──► daemons     what the user wants
+```
+
+- **One state for the whole app.** It holds the projects, sessions and jobs of all machines. A page only reads the state and asks it to do something. It never talks to a daemon itself.
+- **An example daemon.** It exists only in the development version, and answers with the names and texts of the drawings. So every page can be built, tested and compared with its drawing without a real agent.
+- **The window never waits.** Everything that takes time happens in the background.
+- **The daemon keeps the main copy.** The app remembers only its own things: tabs and parts, the look, the last agent and model, and text that was not sent yet. They are in the private folder of Essorun, which agents [cannot read](../architecture.md#where-data-is-kept).
+
+## Steps
+
+Each step ends with something you can try. It has a pull request of its own, or several small ones.
+
+| Step | What is built | Needs | Try it |
+| --- | --- | --- | --- |
+| **M1. Proof** | A small program that answers the four questions above | Nothing | Split the window, scroll the long conversation, write in the message box, run an agent in the terminal |
+| **M2. Building blocks** | All colours, text styles, icons, buttons, rows and status marks of the Mac screens, in dark and light | M1 | A window that shows every block, next to its drawing |
+| **M3. Window** | The list on the left, tabs, free splitting, conversations, a new session, the project page, and the menu bar with the usual shortcuts. All of it with the example daemon | M2 | Click through the app |
+| **M4. Sessions** | The same pages with the real daemon of this Mac | M3, steps 3 and 4 | Work with Codex and Claude Code on the Mac |
+| **M5. Changed files** | What an agent changed, and comments on lines | M4 | Comment on a line, and the agent repairs it |
+| **M6. Jobs** | All jobs, the runs of one job, a new job, and jobs under "Needs you" | M4, step 3 | Plan a job and watch it start |
+| **M7. Terminals** | The daemon runs terminals, and the app shows them | M4 | Open a copy of a chat in Codex |
+| **M8. Machines and devices** | First start, recovery key, pairing, getting back in, the settings, and work through the server | M4, step 5 | Start a session on the VPS, close the Mac, and read the result later |
+| **M9. More choices** | Pictures and files, renaming, work without a new worktree, permission modes, and all five agents | M4, steps 5 and 7 | Send a screenshot to an agent |
+| **M10. Package** | An app that is installed, opened and updated like any other, with notifications and the licences of its libraries | M4 | Open it from the Applications folder |
+| **M11. Final check** | The seven points above, with a real project | All | The maintainer decides whether it is finished |
+
+- A step number without an M belongs to the plan of the server and daemon.
+- M4 is the first step that changes the daemon and the shared core. So it waits until steps 3 and 4 are merged, and nobody works on the same files at the same time.
+- After M4, the steps M5, M6, M7 and M10 do not need each other. Their order can change.
+- Until M8, the app works only with the daemon of this Mac and needs no keys. Buttons for later steps are grey until then.
+
+### Which screens belong to which step
+
+These are all 43 screens of the Mac, with the names from the [UI page](../ui.md#which-screens-are-drawn).
+
+| Step | Screens |
+| --- | --- |
+| M3 | Main window, more choices, two agents, four parts, drag a session to split, menu of a tab, new session with the list of models and the reasoning, project, menu of a session, look |
+| M4 | Project settings, no projects, agent not signed in |
+| M5 | Changed files |
+| M6 | Jobs, new job |
+| M7 | Terminal button of a chat, copy of a chat in a terminal, plain terminal below a chat, new session with Terminal, an agent in its own terminal, plain terminal |
+| M8 | Welcome, recovery key, check the words, add a machine, connect this Mac, the three ways, type the 24 words, machines, devices, add a phone, remove a device, recovery key in the settings, private network off |
+| M9 | A message with pictures and a file, new session in the project's own folder, warning when another session works there, choose the permission mode, warning before YOLO, save a job with YOLO, rename a session |
+| M10 | Notifications |
+
+### What can be built at the same time
+
+Several builders can work on one step. First, one of them builds what the others need.
+
+| Step | First | Then at the same time |
+| --- | --- | --- |
+| M1 | An empty window with the fonts and colours | Look and speed; terminals; writing. The resources are measured at the end |
+| M2 | Colours, text styles, fonts, icons, the window that shows all blocks, and the button as an example for the rest | Status marks; small controls, such as switch and checkbox; rows; menus and windows on top of a page; message boxes; the cards for questions and problems; tabs |
+| M3 | The state, the example daemon, and a window with the list and one empty part | The list on the left; tabs and splitting; the conversation; a new session; the project page and the look |
+| M4 | `crates/client`, and news about all sessions in the daemon | The list; the conversation with questions and stop; a new session; archive and delete; problems |
+| M5 | Changed files in the daemon | The page; comments on lines |
+| M6 | Jobs in the state | The list and the page of a job; a new job; jobs under "Needs you" |
+| M7 | Terminals in the daemon, and the page that shows one | Each agent in its own terminal; the copy of a chat; the terminal below a chat |
+| M8 | The way through the server in `crates/client` | First start and pairing; getting back in; machines and devices; work without a connection |
+| M9 | Nothing | Each of the five choices |
+| M10 | The package | Notifications; updates |
+
+Three rules keep the builders out of each other's way:
+
+- Each page has its own folder, and each building block has its own file. A builder changes only their own.
+- Only one builder at a time changes what all of them share: the colours, the state, the example daemon, `Cargo.toml` and `crates/core/src/api.rs`.
+- Somebody who did not build it compares each page and block with this plan and with the drawing.
+
+## What the daemon has to learn
+
+| What | Today | For |
+| --- | --- | --- |
+| News about all sessions and jobs of a machine | Only somebody who follows one session gets its news | M4 |
+| The changed files of a session, with their lines | The daemon knows the commit where the work began, but nobody can ask for the changes | M5 |
+| Which finished and failed jobs the user has seen | It is not saved | M6 |
+| Terminals: open, type, change the size, close, show earlier output again, and start an agent in one, also with a copy of a chat | [Planned together with the apps](../decisions/0056-chat-or-terminal.md) | M7 |
+| Free disk space, the safety check, and limits that the user can change | It warns when the disk is almost full, and the limits are fixed | M8 |
+
+- Each row is a small pull request of its own, before the page that needs it, with tests on Linux and on the Mac.
+- All of this also has to pass through the server. So it should be known before step 5 decides how messages look.
+- The way through the server belongs in `crates/client`, so that the app and the command-line tool share it.
+
+## What is not drawn
+
+The [UI page](../ui.md#not-decided-or-not-drawn) lists it. The builder makes it from the building blocks that exist, without new colours or sizes, and shows a picture in the pull request. The maintainer decides.
+
+## Questions before each step
+
+They are in the [open questions](../open-questions.md). A step starts when the maintainer has answered its questions.
+
+| Before | Questions |
+| --- | --- |
+| M3 | Which earlier sessions does the list on the left show? How small can a part be? Does the app open with the tabs of last time? |
+| M4 | When an agent cannot start, does the app offer another one? |
+| M5 | How does the work of a normal session become a commit? |
+| M6 | When does a job leave "Needs you"? Does a job have the buttons **Run now**, **Run again** and **Edit**? |
+| M7 | Which terminal component? How long does a terminal stay open? Is **Open a copy** there only for agents that can do it? |
+| M8 | What does the page of a machine show? Does a new recovery key ask for the fingerprint first? Does the app try again by itself while the server does not answer? |
+| M9 | In which mode does a new session start? Does YOLO count for one session only, and which warning comes before it? |
+| M10 | Which notifications does the Mac show? How is the app signed and updated? Does it bring the daemon with it? Which Macs can use it? |
+
+For M10: an app that opens on other Macs without a warning needs [Apple's paid account](https://developer.apple.com/programs/), which costs 99 US dollars a year.
+
+## How each step is checked
+
+1. Everything that needs no window has normal tests, for example how the steps of an agent become "Worked for 4 min, read 12 files".
+2. Every page has tests in a hidden window. They click and type, and compare places and sizes with the drawing.
+3. The app takes a picture of every page, in dark and light and in the size of the drawings (1440 × 900). It is laid next to the drawing. Each difference is repaired, or explained in the pull request.
+4. Everything can be reached with the keyboard, and has a name for the screen reader.
+5. From M4 on, every step is also tried with the real Codex and Claude Code.
+
+## Not in this plan
+
+The phone apps, versions for Windows and Linux, moving a running session between machines, and notifications on phones.
+
+## Notes for the builder
+
+- The work is done on the maintainer's own Mac. Only one build or test runs at a time, with at most 4 processor cores and a low priority.
+- These libraries are suggestions. M1 tries them, and the maintainer decides. Both have the Apache-2.0 licence:
+  - [GPUI Kit](https://github.com/longbridge/gpui-kit) 1.1, without its ready-made look. It brings GPUI 0.3, the text box, long lists, tabs and splitting, Markdown, and tools that click through a window and take pictures.
+  - [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) 0.26. It understands what a program writes into a terminal, and Essorun draws it. The other choice, [`libghostty-vt`](https://github.com/uzaaft/libghostty-rs), needs one more compiler.
+- The tools that click through the app are never in the installed version. With them, another program on the Mac could control the app.
+- The app never writes the text of a conversation into a log.
+- The libraries of the app are only for the Mac, so builds on Linux leave them out. On GitHub, the app gets a check of its own, which runs only when the app or a crate that it uses has changed. The general check leaves the app out.
+- The maintainer gives the drawings to the builder. Icons and status marks are used as SVG files from Figma. Pictures of the screens stay out of the repository, except the four on the UI page.
+- Left to the builder: the names of modules, how the state is stored, and how the example daemon is written.
+
+## Progress
+
+| Step | Status |
+| --- | --- |
+| M1. Proof | Not started |
+| M2. Building blocks | Not started |
+| M3. Window | Not started |
+| M4. Sessions | Not started |
+| M5. Changed files | Not started |
+| M6. Jobs | Not started |
+| M7. Terminals | Not started |
+| M8. Machines and devices | Not started |
+| M9. More choices | Not started |
+| M10. Package | Not started |
+| M11. Final check | Not started |

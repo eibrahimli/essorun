@@ -15,16 +15,45 @@ mod place;
 mod publish;
 mod pull_request;
 mod stage;
+mod work;
 
 pub use git::spawn;
 pub use pull_request::{PullRequest, harmless, quoted};
+
+#[cfg(debug_assertions)]
+pub mod testing {
+    use super::{Path, PathBuf, Project, Remote, Result, Source, Workspace, newest::Start};
+
+    tokio::task_local! {
+        pub(crate) static PLAIN_GIT: bool;
+    }
+
+    /// Only for tests with trusted workspaces and Git settings.
+    pub async fn without_fence<T>(work: impl Future<Output = T>) -> T {
+        PLAIN_GIT.scope(true, work).await
+    }
+
+    pub async fn create(
+        project: &Project,
+        folder: &Path,
+        branch: &str,
+        copy: &[PathBuf],
+        remote: Option<&Remote>,
+    ) -> Result<(Workspace, Source)> {
+        let start = remote.cloned().map_or(Start::Local, Start::Saved);
+        without_fence(project.create_workspace(folder, branch, copy, start)).await
+    }
+}
 
 use std::{
     fs, io,
     os::{fd::AsFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
+
+use tokio::sync::Mutex;
 
 /// What can go wrong. The texts are shown to the user.
 #[derive(Debug, thiserror::Error)]
@@ -209,14 +238,48 @@ impl Project {
         place::unmerged(self, workspace).await
     }
 
-    /// Commits everything in the workspace on its branch, as the user of this
-    /// machine. `None` when nothing changed. The files that were copied from the
-    /// user's folder are never committed. Git projects inside of the workspace
-    /// are left out too, and [`Self::unmerged`] still counts them.
+    /// Commits changes on the workspace branch as the user of this machine.
+    /// Uses saved work when there is a picture of the run. Copied files and
+    /// nested Git projects are left out. Returns `None` when nothing changed.
     pub async fn commit(&self, workspace: &Workspace, message: &str) -> Result<Option<String>> {
+        self.commit_if_running(workspace, message, Arc::new(Mutex::new(true)))
+            .await
+    }
+
+    /// Also returns `None` if the run stopped before Git began to write the commit.
+    pub async fn commit_if_running(
+        &self,
+        workspace: &Workspace,
+        message: &str,
+        may_commit: Arc<Mutex<bool>>,
+    ) -> Result<Option<String>> {
         let (project, workspace) = (self.clone(), workspace.clone());
         let message = message.to_owned();
-        to_the_end(async move { place::commit(&project, &workspace, &message).await }).await
+        to_the_end(async move { place::commit(&project, &workspace, &message, may_commit).await })
+            .await
+    }
+
+    /// Opens work after setup, or opens it again after a check.
+    pub async fn begin_work(&self, workspace: &Workspace, after_setup: bool) -> Result<()> {
+        let (project, workspace) = (self.clone(), workspace.clone());
+        to_the_end(async move { place::begin_work(&project, &workspace, after_setup).await }).await
+    }
+
+    /// Resumes work after a user's request. Returns true if the last picture had to be reused.
+    pub async fn resume_work(&self, workspace: &Workspace) -> Result<bool> {
+        let (project, workspace) = (self.clone(), workspace.clone());
+        to_the_end(async move { place::resume_work(&project, &workspace).await }).await
+    }
+
+    /// Closes work before the check. Reports whether it differs from the start.
+    pub async fn end_work(&self, workspace: &Workspace) -> Result<bool> {
+        let (project, workspace) = (self.clone(), workspace.clone());
+        to_the_end(async move { place::end_work(&project, &workspace).await }).await
+    }
+
+    /// Names changes still in the workspace that were left out of the run's result.
+    pub async fn left_out(&self, workspace: &Workspace, commit: &str) -> Result<Vec<PathBuf>> {
+        place::left_out(self, workspace, commit).await
     }
 
     /// The commit on the branch of the workspace whose message has exactly this

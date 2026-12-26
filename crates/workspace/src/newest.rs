@@ -37,6 +37,8 @@ impl Remote {
 pub(super) enum Start {
     Newest,
     Saved(crate::Remote),
+    #[cfg(debug_assertions)]
+    Local,
 }
 
 /// The commit, and where it came from.
@@ -61,6 +63,8 @@ async fn newest_within(
             (Some(found.tracking), Some(found.fetched))
         }
         Start::Newest => (remote_of(&git, main).await?, None),
+        #[cfg(debug_assertions)]
+        Start::Local => (None, None),
     };
     let Some(remote) = remote else {
         return Ok((local.ok_or_else(missing)?, Source::LocalNoRemote));

@@ -11,7 +11,7 @@ use essorun_workspace::{
 };
 
 use super::open::{Needs, open_project};
-use crate::{folders, hub::Hub, hub::notice, point, words, workspaces::Workspaces};
+use crate::{folders, hub::Hub, hub::notice, point, words};
 
 /// Held while Git works on the workspace of a session. Git is never stopped in
 /// the middle, because it would leave its own locks behind. So it goes on when
@@ -31,11 +31,11 @@ pub struct Prepared {
 pub async fn remove_old_try(hub: Arc<Hub>, git: Git, details: Details) -> Result<(), String> {
     let project = open_project(&hub, &details.info.project, Needs::Nothing).await;
     let project = project.map_err(|error| error.to_string())?;
-    let (git, hub_too) = (git.lock_owned().await, hub.clone());
+    let git = git.lock_owned().await;
     let workspace = workspace_of(&details);
     let removed = essorun_workspace::spawn(async move {
         let _until_it_is_done = git;
-        remove_half_made(&*hub_too.workspaces, &project, &workspace).await
+        remove_half_made(&project, &workspace).await
     });
     let removed = hub.watched(&details.info.id, removed).await;
     let removed = removed.map_err(|error| error.to_string())?;
@@ -49,9 +49,10 @@ pub async fn workspace(
     git: Git,
     details: Details,
     remote: Option<Remote>,
+    is_run: bool,
 ) -> Prepared {
     let mut notices = Vec::new();
-    let step = make(&hub, git, &details, &mut notices, remote);
+    let step = make(&hub, git, &details, &mut notices, remote, is_run);
     let start_commit = hub.watched(&details.info.id, step).await;
     Prepared {
         notices,
@@ -65,6 +66,7 @@ async fn make(
     details: &Details,
     notices: &mut Vec<Item>,
     remote: Option<Remote>,
+    is_run: bool,
 ) -> Result<String, String> {
     let info = &details.info;
     let _place = hub.preparing.acquire().await;
@@ -76,10 +78,10 @@ async fn make(
     let settings = settings.ok_or("the project does not exist any more")?;
     let project = open_project(hub, &info.project, Needs::MainBranch).await;
     let project = project.map_err(|error| error.to_string())?;
-    let git = git.lock_owned().await;
+    let locked = git.clone().lock_owned().await;
     let (hub_too, plan, copy) = (hub.clone(), workspace_of(details), settings.copy.clone());
     let made = essorun_workspace::spawn(async move {
-        let _until_it_is_done = git;
+        let _until_it_is_done = locked;
         let workspaces = &hub_too.workspaces;
         let (workspace, source) = workspaces
             .create(&project, &plan.folder, &plan.branch, &copy, remote.as_ref())
@@ -88,30 +90,43 @@ async fn make(
             .submodules(&workspace.start)
             .await
             .unwrap_or_default();
-        let main_branch = remote.map_or(project.main_branch, |remote| remote.main_branch);
-        Ok::<_, Error>((workspace, source, main_branch, submodules))
+        let main_branch =
+            remote.map_or_else(|| project.main_branch.clone(), |remote| remote.main_branch);
+        Ok::<_, Error>((project, workspace, source, main_branch, submodules))
     });
     let made = made.await.map_err(|error| error.to_string())?;
-    let (workspace, source, main_branch, submodules) = made.map_err(|error| error.to_string())?;
+    let (project, workspace, source, main_branch, submodules) =
+        made.map_err(|error| error.to_string())?;
     point("workspace-made");
     notices.extend(where_from(&source, &main_branch).map(notice));
     notices.extend(empty_submodules(&submodules).map(notice));
     if let Some(setup) = &settings.setup {
         run_setup(hub, details, setup, notices).await?;
+        if is_run {
+            let hub = hub.clone();
+            let workspace = workspace.clone();
+            let picture = essorun_workspace::spawn(async move {
+                let _until_it_is_done = git.lock_owned().await;
+                hub.workspaces.begin_work(&project, &workspace, true).await
+            });
+            picture
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+        }
     }
     Ok(workspace.start)
 }
 
 /// No agent was ever in it, so there is no work that could be lost.
 pub async fn remove_half_made(
-    workspaces: &dyn Workspaces,
     project: &Project,
     workspace: &Workspace,
 ) -> essorun_workspace::Result<()> {
-    match workspaces.remove(project, workspace).await {
+    match project.remove(workspace).await {
         // Git does not know it yet. We chose the name of the folder, so it is
         // ours.
-        Err(Error::NotAWorkspace(_)) => workspaces.forget(project, workspace).await,
+        Err(Error::NotAWorkspace(_)) => project.forget(workspace).await,
         removed => removed,
     }
 }
@@ -150,11 +165,18 @@ fn where_from(source: &Source, main_branch: &str) -> Option<String> {
 }
 
 fn empty_submodules(paths: &[PathBuf]) -> Option<String> {
-    const MOST: usize = 3;
-    const LONGEST_NAME: usize = 80;
     if paths.is_empty() {
         return None;
     }
+    let list = named_paths(paths);
+    Some(format!(
+        "Submodule folders stay empty ({list}). The setup command cannot fill them with \"git submodule update\"."
+    ))
+}
+
+pub(super) fn named_paths(paths: &[PathBuf]) -> String {
+    const MOST: usize = 3;
+    const LONGEST_NAME: usize = 80;
     let names = paths.iter().take(MOST).map(|path| {
         let path = path.to_string_lossy();
         let mut letters = path.chars().filter(|letter| !letter.is_control());
@@ -168,9 +190,7 @@ fn empty_submodules(paths: &[PathBuf]) -> Option<String> {
     if paths.len() > MOST {
         list.push_str(&format!(" and {} more", paths.len() - MOST));
     }
-    Some(format!(
-        "Submodule folders stay empty ({list}). The setup command cannot fill them with \"git submodule update\"."
-    ))
+    list
 }
 
 async fn run_setup(
@@ -194,7 +214,7 @@ async fn run_setup(
         own_sockets: false,
         longest: hub.limits.setup,
     };
-    let outcome = hub.workspaces.run(&fence, setup).await;
+    let outcome = hub.workspaces.run(&fence, setup, None).await;
     let outcome = outcome.map_err(|error| error.to_string())?;
     let how = match outcome.ended {
         Ended::Well => return Ok(()),
