@@ -150,7 +150,7 @@ fn whoever_was_removed_can_do_nothing_with_the_own_program() {
         w.office.change(&mut w.server, Edit::NewMain);
     }
     let mut branch = older.clone();
-    w.phone.change(&mut branch, Edit::NewMain);
+    w.phone.change(&mut branch, Edit::Refresh);
     for round in 0..3 {
         for who in [&mut w.mac, &mut w.vps] {
             let news = who.follow(&w.server).unwrap();
@@ -266,29 +266,29 @@ fn after_a_backup_a_good_device_can_undo_a_removal_and_others_notice_it() {
     assert!(w.server.restore(&w.words).is_ok());
 }
 
-/// The phone calls `catch_up` with a link of its own, although the server lost
+/// The office computer calls `catch_up` with a link of its own, although the server lost
 /// nothing. Nobody gets a letter. The next change of anybody repairs it.
 #[test]
 fn a_link_without_its_parts_does_no_lasting_harm() {
     let mut w = World::new();
     let copy = Copy::new(&w.vps, &["one"]);
-    let change = w.phone.make(Edit::NewMain);
+    let change = w.office.make(Edit::NewMain);
     w.server.catch_up(&[change.link().to_bytes()]).unwrap();
-    for who in [&mut w.mac, &mut w.office] {
+    for who in [&mut w.mac, &mut w.phone] {
         let news = who.follow(&w.server).unwrap();
         assert_eq!((news.parts, news.refresh), (Parts::Missing, false));
         assert!(!who.list.has_main_key());
     }
     let watch = somebody(Who::Phone, "watch").1;
     w.mac.change(&mut w.server, Edit::Add(&watch));
-    let news = w.office.follow(&w.server).unwrap();
+    let news = w.phone.follow(&w.server).unwrap();
     assert_eq!(news.parts, Parts::Good);
     let old = w.server.restore(&w.words).unwrap();
-    for list in [&w.mac.list, &w.office.list, &old] {
+    for list in [&w.mac.list, &w.phone.list, &old] {
         assert_eq!(copy.read(list).unwrap(), ["one"]);
     }
     // An own change with the same link brings the parts too.
-    let change = w.phone.make(Edit::Refresh);
+    let change = w.office.make(Edit::Refresh);
     let mut server = w.server.clone();
     assert_eq!(server.apply(&change.to_bytes()), Err(Refused::OtherMembers));
 }

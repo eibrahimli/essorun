@@ -26,6 +26,8 @@
 //! - A name belongs to a member for ever. For another name, pair it again.
 //! - A phone removes nobody. So when it pairs something again, the one from before
 //!   stays in the list until a computer removes it. The app says so.
+//! - On a phone, the user cannot choose to add a computer ([`Kind::may_add`]). The app
+//!   says what helps: a computer in the list, or the 24 words on the new one.
 //!
 //! A device gets two private parts with the newest link:
 //!
@@ -42,13 +44,20 @@
 //! | 16, 2, 1 to 400 each | a random salt, the length of the name, the name |
 //! | 4 | number of older main keys |
 //! | 24 + 32 each | name of the key, and the secret key |
+//! | 4 + 103 | its length, and the letter for the 24 words. Without a letter, 4 zeros |
 //!
 //! The hash of a name in the chain is the SHA-256 of a label, the salt and the
 //! name. Without the salt, the server could try out names until one fits.
 //!
 //! What a device saves ([`DeviceList::to_secret_bytes`]) is version (1), all
 //! links (number of links (4), and each with its length (4)), and 0 for a
-//! machine. For a device it is 1, and then names and keys as in the copy.
+//! machine. For a device it is 1, and then names, keys and the letter as in the
+//! copy.
+//!
+//! The letter for the words is in the copy because a phone must not change it
+//! ([`crate::members`]), and still sends all parts with its link. So the server
+//! always has it, also after a backup. A device compares it with its hash in the
+//! chain. It cannot open it, but it knows the main key that is in it.
 //!
 //! | Confirmation, bytes | Field |
 //! | --- | --- |
@@ -88,7 +97,8 @@ const NAME: Label = Label::new("essorun/member-name/1");
 const CONFIRMED: Label = Label::new("essorun/list-confirmed/1");
 
 /// What somebody in the list is. The user chooses it at the pairing, both sides
-/// agree on it, and it never changes. There is no other proof of it.
+/// agree on it, and it stays the same in the whole chain. Only a new start can say
+/// something else about the same keys. There is no other proof of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// It runs agents, and never gets the main key.
@@ -104,6 +114,16 @@ impl Kind {
     /// Devices get the main key, and give orders.
     pub fn is_device(self) -> bool {
         self != Self::Machine
+    }
+
+    /// The app asks this before the user chooses what to add. So nobody compares
+    /// words for a pairing that cannot work.
+    pub fn may_add(self, new: Self) -> bool {
+        match self {
+            Self::Machine => false,
+            Self::Computer => true,
+            Self::Phone => new != Self::Computer,
+        }
     }
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Refused> {
@@ -142,6 +162,9 @@ struct Private {
     /// By the hash that the chain has.
     names: HashMap<[u8; 32], Named>,
     keys: HashMap<KeyName, Arc<MainKey>>,
+    /// The newest letter for the 24 words that this device got. A phone sends it
+    /// again with each link.
+    for_words: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,7 +188,8 @@ pub struct Followed {
     pub let_ins: Vec<LetIn>,
     pub parts: Parts,
     /// This device knows more than the copy, or the copy is bad. So the 24
-    /// words and the other devices miss something. Make an [`Edit::Refresh`].
+    /// words and the other devices miss something. Make an [`Edit::Refresh`]. A
+    /// phone that gets [`CannotLock::PartMissing`] leaves it to a computer.
     pub refresh: bool,
 }
 
@@ -182,8 +206,9 @@ pub struct ListChanges {
 }
 
 /// Did a device get its letter and the copy? The new list counts in any case,
-/// and the device can make changes with it. A device without the present main
-/// key ([`DeviceList::has_main_key`]) makes a new one with its next change.
+/// and a computer can make changes with it. A computer without the present main
+/// key ([`DeviceList::has_main_key`]) makes a new one with its next change. A phone
+/// cannot, so it waits ([`CannotLock::PartMissing`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Parts {
     /// Yes, or it needs nothing.
@@ -204,7 +229,8 @@ pub enum Agreement {
     /// Get the newest list first. When it stays like this, it is `Different`.
     Ahead,
     /// Its list does not follow from this one. The server showed something else
-    /// to it. Pair it again.
+    /// to it. Pair it again. A phone cannot do this for a computer: see
+    /// [`DeviceList::follow`].
     Different,
 }
 
@@ -221,10 +247,11 @@ pub enum Edit<'a> {
         signers: &'a [Signer],
         words: Option<&'a RecoveryKey>,
     },
+    /// Not for a phone.
     NewMain,
     /// The user has to write them down before the change is sent. Not for a phone.
     NewWords(&'a RecoveryKey),
-    /// Writes the copy and all letters again.
+    /// Writes the copy and all letters again. A phone keeps the letter for the words.
     Refresh,
 }
 
@@ -341,8 +368,10 @@ impl DeviceList {
     /// after [`restore`](crate::members::ServerState::restore) with the 24 words,
     /// there are always new ones.
     ///
-    /// This is also the way for a user who has only a phone: to a computer, which
-    /// types the words and starts again, and to new words on the phone itself.
+    /// **Take a computer when there is one.** A phone that started again cannot add
+    /// the good computers. Without one, the user types the words on a new computer
+    /// and starts again there. The phone starts again only when the user has no
+    /// computer, for example to get new words.
     ///
     /// [`ServerState::start`]: crate::members::ServerState::start
     pub fn start_again(
@@ -412,6 +441,9 @@ impl DeviceList {
     ///   follow from the list of this device. Show the user the list of the server
     ///   before you pair it again. Until then a machine takes no command, also
     ///   after a restart. The list does not remember this, so the daemon saves it.
+    ///   After a backup, a phone may have made the first change. It cannot pair a
+    ///   computer again. Then [start again](Self::start_again) with the computer
+    ///   that knows most. It loses nothing.
     pub fn follow(
         &self,
         keys: &DeviceKeys,
@@ -504,13 +536,17 @@ impl DeviceList {
         let head = self.members();
         let me = by.signer();
         let this = head.device(me).ok_or(CannotLock::OtherSigner)?;
+        let is_phone = this.kind == Kind::Phone;
         let needs_a_computer = match &edit {
-            Edit::Add(new) => new.kind == Kind::Computer,
-            Edit::Remove { .. } | Edit::NewWords(_) => true,
-            Edit::NewMain | Edit::Refresh => false,
+            Edit::Add(new) => !this.kind.may_add(new.kind),
+            Edit::Remove { .. } | Edit::NewMain | Edit::NewWords(_) => true,
+            Edit::Refresh => false,
         };
-        if this.kind == Kind::Phone && needs_a_computer {
+        if is_phone && needs_a_computer {
             return Err(CannotLock::NeedsComputer);
+        }
+        if is_phone && !(self.has_main_key() && head.is_letter_for_words(&own.for_words)) {
+            return Err(CannotLock::PartMissing);
         }
         let mut next = Roster {
             before: head.name(),
@@ -567,6 +603,9 @@ impl DeviceList {
         }
         let mut past = self.chain.past().clone();
         past.step(&head.roster, &next);
+        if !is_phone {
+            own.write_for_words(&next)?;
+        }
         let change = own.lock(&next, &past, by, new_words)?;
         // The same check as for everybody who gets it.
         let checked = self.chain.clone().add(change.link().to_bytes());
@@ -629,7 +668,7 @@ impl DeviceList {
             names.sort_unstable_by_key(|named| named.salt);
             let mut keys = own.keys.iter().collect::<Vec<_>>();
             keys.sort_unstable_by_key(|(name, _)| name.to_bytes());
-            write_private(&names, &keys)
+            write_private(&names, &keys, &own.for_words)
         });
         let links = self.chain.links();
         let space = links.iter().map(|link| 4 + link.to_bytes().len());
@@ -650,13 +689,14 @@ impl DeviceList {
         let private = match reader.array()? {
             [0] => None,
             [1] => {
-                let (names, keys) = read_private(&mut reader, usize::MAX)?;
+                let (names, keys, for_words) = read_private(&mut reader, usize::MAX)?;
                 Some(Private {
                     names: names.into_iter().map(|n| (n.hash(), n)).collect(),
                     keys: keys
                         .into_iter()
                         .map(|(name, lock)| (name, Arc::new(MainKey::new(name.epoch(), lock))))
                         .collect(),
+                    for_words,
                 })
             }
             _ => return Err(Refused::NotReadable),
@@ -718,6 +758,7 @@ impl Private {
             past.step(&old.head().roster, &first);
             first.past = past.shared();
         }
+        self.write_for_words(&first)?;
         let change = self.lock(&first, &first.past, by, Some(words))?;
         let checked = Chain::read([change.link().to_bytes()]);
         checked.map(|_| change).map_err(|_| CannotLock::BadChange)
@@ -746,6 +787,13 @@ impl Private {
         public
     }
 
+    /// The main key of this new link, for the 24 words.
+    fn write_for_words(&mut self, roster: &Roster) -> Result<(), CannotLock> {
+        let main = &self.keys[&roster.main.name()];
+        self.for_words = Change::letter(main, roster.words.receiver)?;
+        Ok(())
+    }
+
     /// The names and older main keys that belong into the copy, and that this
     /// device has.
     fn shared<'a>(&'a self, roster: &Roster, past: &Past) -> Shared<'a> {
@@ -772,9 +820,9 @@ impl Private {
         let copy = lock_shared(
             &copy_key(main),
             COPY.as_str().as_bytes(),
-            &write_private(&names, &keys),
+            &write_private(&names, &keys, &self.for_words),
         )?;
-        Change::lock(roster, main, copy, by, words)
+        Change::lock(roster, main, copy, self.for_words.clone(), by, words)
     }
 
     /// Takes the letter and the copy of the newest link. The second answer is
@@ -808,8 +856,12 @@ impl Private {
         let main = &self.keys[&head.main().name()];
         let plain = open_shared(&copy_key(main), COPY.as_str().as_bytes(), copy)?;
         let mut reader = Reader::new(&plain);
-        let (names, keys) = read_private(&mut reader, 2 * (SHARED + MOST_MEMBERS))?;
+        let (names, keys, for_words) = read_private(&mut reader, 2 * (SHARED + MOST_MEMBERS))?;
         reader.end()?;
+        let has_for_words = head.is_letter_for_words(&for_words);
+        if has_for_words {
+            self.for_words = for_words;
+        }
 
         let everybody = head.roster.everybody().chain(&past.former);
         let named = everybody.map(|m| m.name).collect::<HashSet<_>>();
@@ -835,7 +887,8 @@ impl Private {
             }
         }
         let (names, keys) = self.shared(&head.roster, past);
-        Ok(names.iter().all(|named| good_names.contains(&named.salt))
+        Ok(has_for_words
+            && names.iter().all(|named| good_names.contains(&named.salt))
             && keys.iter().all(|(name, _)| good_keys.contains(*name)))
     }
 }
@@ -857,9 +910,14 @@ pub(crate) fn open_main(key: &LockKey, head: &Members, letter: &[u8]) -> Result<
         .ok_or(Refused::OtherKey)
 }
 
-fn write_private(names: &[&Named], keys: &[(&KeyName, &Arc<MainKey>)]) -> Zeroizing<Vec<u8>> {
+fn write_private(
+    names: &[&Named],
+    keys: &[(&KeyName, &Arc<MainKey>)],
+    for_words: &[u8],
+) -> Zeroizing<Vec<u8>> {
     let space = names.iter().map(|named| 18 + named.name.as_str().len());
-    let out = Writer::with_space(8 + space.sum::<usize>() + 56 * keys.len());
+    let space = 12 + space.sum::<usize>() + 56 * keys.len() + for_words.len();
+    let out = Writer::with_space(space);
     let out = write_many(out, names, |out, named| {
         out.add(&named.salt).name(&named.name)
     });
@@ -867,10 +925,10 @@ fn write_private(names: &[&Named], keys: &[(&KeyName, &Arc<MainKey>)]) -> Zeroiz
         out.add(&name.to_bytes())
             .add(key.lock().to_secret_bytes().as_slice())
     });
-    out.finish()
+    out.part(for_words).finish()
 }
 
-type Contents = (Vec<Named>, Vec<(KeyName, LockKey)>);
+type Contents = (Vec<Named>, Vec<(KeyName, LockKey)>, Vec<u8>);
 
 fn read_private(reader: &mut Reader<'_>, most: usize) -> Result<Contents, Refused> {
     let names = read_many(reader, most, |reader| {
@@ -883,5 +941,5 @@ fn read_private(reader: &mut Reader<'_>, most: usize) -> Result<Contents, Refuse
         let name = KeyName::read(reader)?;
         Ok((name, LockKey::from_secret_bytes(&*reader.secret()?)))
     })?;
-    Ok((names, keys))
+    Ok((names, keys, reader.part()?.to_vec()))
 }

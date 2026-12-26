@@ -333,7 +333,7 @@ fn a_device_from_a_backup_is_like_one_that_did_not_hear_of_a_removal() {
     remove_all(&mut w.mac, &mut w.server, &phone, None);
     w.vps.follow(&w.server).unwrap();
     w.mac.list = DeviceList::from_own_database(&backup).unwrap();
-    w.phone.change(&mut branch, Edit::NewMain);
+    w.phone.change(&mut branch, Edit::Refresh);
     w.mac.follow(&branch).unwrap();
     let nas = w.mac.pair(&mut branch, Who::Machine, "nas");
     assert_eq!(obeys(&nas, &w.phone.keys.signing), Ok(()));

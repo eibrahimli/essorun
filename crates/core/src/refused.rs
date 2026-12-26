@@ -68,8 +68,12 @@ pub enum Refused {
     #[error("a key for this session is missing")]
     KeyMissing,
     /// The server is wrong or bad, or it came back from a backup and somebody
-    /// else went on from there. The user pairs this device or machine again.
-    #[error("the list of devices on the server does not follow the one on this device")]
+    /// else went on from there. See [`follow`](crate::devices::DeviceList::follow).
+    #[error(
+        "the list of devices on the server does not follow the one that was known here. Look at \
+         the list on the server first. Then pair this device or machine again. A phone cannot pair \
+         a computer: make a new start with the computer instead"
+    )]
     OtherMembers,
     #[error("this change of the list of devices breaks a rule")]
     BadChange,
@@ -88,16 +92,19 @@ pub enum Refused {
     /// device that is still in the list.
     #[error("the server does not have everything. Connect one of your devices first")]
     PartMissing,
+    /// When the new one says this, the connected device has added it already.
     #[error(
-        "this is another kind than the one that was chosen: a machine, a computer or a phone. \
-         Start the pairing again, and choose the right one"
+        "this is another kind than the one that was chosen: a machine, a computer or a phone. If \
+         it is already in your list, remove it there with a computer. Then start the pairing \
+         again, and choose the right one"
     )]
     OtherKind,
     /// The code was used by two. The connected device has just added the other
     /// one, so the user must act there.
     #[error(
         "somebody else also used your code. With a computer, remove the device or machine that was \
-         just added. Then start again with a new code"
+         just added. When you have only a phone, make a new start with it. Then pair again with a \
+         new code"
     )]
     OtherOffer,
 }
@@ -148,9 +155,18 @@ pub enum CannotLock {
     Itself,
     #[error("a machine cannot do this, only a device")]
     OtherKind,
-    /// It would remove somebody, add a computer or take new words.
+    /// It would remove somebody, add a computer, or make a new main key or new
+    /// words.
     #[error("a phone cannot do this. Do it with the Mac app or the command-line tool")]
     NeedsComputer,
+    /// A phone needs the present main key and the letter for the words. Ask the
+    /// server again. When it stays like this, a computer makes an
+    /// [`Edit::Refresh`](crate::devices::Edit::Refresh).
+    #[error(
+        "this phone did not get everything that it needs for this. Try it again later. When that \
+         does not help, open Essorun on your computer first"
+    )]
+    PartMissing,
     #[error("this device or machine is not in the list")]
     NotInList,
     /// An id and keys count only once, because somebody who left still has them.

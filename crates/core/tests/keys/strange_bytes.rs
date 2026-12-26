@@ -168,7 +168,7 @@ impl Try {
         let w = World::new();
         let session = Session::new(&w.vps, &["hello"]);
         Self {
-            change: w.phone.make(Edit::NewMain),
+            change: w.mac.make(Edit::NewMain),
             keys: session.keys(&w.phone.list),
             session,
             command: Id::random(),
@@ -409,7 +409,7 @@ fn a_strange_letter_or_copy_in_a_good_link_is_noticed() {
     let secret = [3; 32];
     for round in 0..30 {
         let mut w = World::new();
-        let mut forged = Forged::of(&w.phone.make(Edit::NewMain));
+        let mut forged = Forged::of(&w.office.make(Edit::NewMain));
         forged.set_main(2, &secret);
         let noise = noise.message(200);
         match round % 2 {
@@ -419,10 +419,10 @@ fn a_strange_letter_or_copy_in_a_good_link_is_noticed() {
             }
             _ => forged.copy = lock_copy(&secret, &noise),
         }
-        let change = forged.sign(&w.phone.keys.signing, None);
+        let change = forged.sign(&w.office.keys.signing, None);
         w.server.apply(&change).unwrap();
         let news = w.mac.follow(&w.server).unwrap();
-        assert_eq!(news.parts, Parts::BadFrom(w.phone.signer()), "{round}");
+        assert_eq!(news.parts, Parts::BadFrom(w.office.signer()), "{round}");
     }
 }
 
@@ -431,8 +431,8 @@ fn lock_copy(main: &[u8; 32], plain: &[u8]) -> Vec<u8> {
     lock_shared(&derive(main, label), label, plain)
 }
 
-/// Good links and copies with a few changed bytes, from a phone that signs all of
-/// it. What a device accepts can be saved and read back.
+/// Good links and copies with a few changed bytes, from a computer that signs all
+/// of it. What a device accepts can be saved and read back.
 #[test]
 fn changed_links_with_a_good_signature_never_panic() {
     let mut w = World::new();
@@ -441,8 +441,8 @@ fn changed_links_with_a_good_signature_never_panic() {
     for who in w.everybody() {
         who.follow(&server).unwrap();
     }
-    let signing = &w.phone.keys.signing;
-    let good = Forged::of(&w.phone.make(Edit::NewMain));
+    let signing = &w.office.keys.signing;
+    let good = Forged::of(&w.office.make(Edit::NewMain));
     let link = good.link.sign(signing, None);
     let secret = [3; 32];
     let mut of_copy = good.clone();
@@ -450,6 +450,7 @@ fn changed_links_with_a_good_signature_never_panic() {
     let copy = Copy {
         names: vec![([1; 16], "x".to_owned()); 3],
         keys: vec![([1; 24], [1; 32]); 3],
+        for_words: vec![1; 80],
     };
     let mut noise = Noise(5_000_000);
     let mut accepted = 0;

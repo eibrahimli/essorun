@@ -22,17 +22,17 @@ pub fn new_member(kind: u8, by: &SigningKey) -> M {
     M::new(kind, Id::random().as_str(), DeviceKeys::random().id(), by)
 }
 
-/// Links of the phone, one after the other. The last one is a whole change.
+/// Links of this device, one after the other. The last one is a whole change.
 pub fn flood(
-    phone: &Person,
+    by: &Person,
     count: usize,
     mut each: impl FnMut(&mut Forged, usize),
 ) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let mut forged = Forged::of(&phone.make(Edit::Refresh));
+    let mut forged = Forged::of(&by.make(Edit::Refresh));
     let mut links = Vec::new();
     for number in 0..count {
         each(&mut forged, number);
-        let change = forged.sign(&phone.keys.signing, None);
+        let change = forged.sign(&by.keys.signing, None);
         if number + 1 == count {
             return (links, change);
         }
@@ -55,12 +55,12 @@ pub fn give(server: &mut ServerState, (links, change): (Vec<Vec<u8>>, Vec<u8>)) 
 
 /// A new main key with each link. Only the newest one has good letters, and a
 /// copy with all keys before it.
-pub fn flood_of_keys(phone: &Person, count: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let list = &phone.list;
+pub fn flood_of_keys(by: &Person, count: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let list = &by.list;
     let (start, first) = (list.main().epoch, list.number());
     let mut copy = Copy::default();
     let mut last = (list.main(), main_secret(list));
-    flood(phone, count, |forged, number| {
+    flood(by, count, |forged, number| {
         let secret = hash("a main key", &(first + number as u64).to_be_bytes());
         copy.keys.push((last.0.name().to_bytes(), last.1));
         last.0.epoch = start + 1 + number as u64;
@@ -77,7 +77,7 @@ pub fn flood_of_keys(phone: &Person, count: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
     })
 }
 
-/// The phone makes thousands of new main keys. The oldest and the newest stay in
+/// The office computer makes thousands of new main keys. The oldest and the newest stay in
 /// the copy, for the words and for new devices. A real one between two floods does
 /// not. This needs more than 2,000 links. Whoever had the key
 /// keeps it, and all others know that something is missing.
@@ -85,7 +85,7 @@ pub fn flood_of_keys(phone: &Person, count: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
 fn a_flood_of_main_keys_pushes_out_only_what_is_in_the_middle() {
     let mut w = World::new();
     let before = Session::new(&w.vps, &["before"]);
-    let flood = flood_of_keys(&w.phone, SHARED);
+    let flood = flood_of_keys(&w.office, SHARED);
     give(&mut w.server, flood);
     w.mac.follow(&w.server).unwrap();
     w.mac.change(&mut w.server, Edit::NewMain);
@@ -94,12 +94,12 @@ fn a_flood_of_main_keys_pushes_out_only_what_is_in_the_middle() {
     let old = w.server.restore(&w.words).unwrap();
     assert!(old.is_complete() && w.mac.list.is_complete());
     assert!(middle.read(&old).is_ok());
-    w.phone.follow(&w.server).unwrap();
-    let flood = flood_of_keys(&w.phone, SHARED);
+    w.office.follow(&w.server).unwrap();
+    let flood = flood_of_keys(&w.office, SHARED);
     give(&mut w.server, flood);
     w.mac.follow(&w.server).unwrap();
-    let phone = w.phone.signer();
-    w.mac.remove(&mut w.server, phone);
+    let office = w.office.signer();
+    w.mac.remove(&mut w.server, office);
     w.vps.follow(&w.server).unwrap();
     let after = Session::new(&w.vps, &["after"]);
 
@@ -321,7 +321,7 @@ fn changes_and_first_links_have_a_largest_size() {
     let w = World::new();
     let most = 4 * 1024 * 1024;
     // The copy has no other limit, because the server cannot look into it.
-    let mut forged = Forged::of(&w.phone.make(Edit::NewMain));
+    let mut forged = Forged::of(&w.phone.make(Edit::Refresh));
     let rest = forged.sign(&w.phone.keys.signing, None).len() - forged.copy.len();
     for (more, good) in [(0, Ok(())), (1, Err(Refused::NotReadable))] {
         forged.copy = vec![1; most - rest + more];
@@ -344,7 +344,7 @@ fn changes_and_first_links_have_a_largest_size() {
 #[test]
 fn a_link_has_a_largest_size() {
     let w = World::new();
-    let change = w.phone.make(Edit::NewMain);
+    let change = w.phone.make(Edit::Refresh);
     let signing = &w.phone.keys.signing;
     let label = essorun_core::sign::Label::new("essorun/members/1");
     // Signed well, but far too long. It is refused before the signature is

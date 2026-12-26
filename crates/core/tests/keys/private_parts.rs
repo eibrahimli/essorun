@@ -148,6 +148,48 @@ fn nobody_can_take_older_main_keys_away() {
     assert_eq!(session.read(&watch.list).unwrap(), ["hello"]);
 }
 
+/// The phone leaves the letter for the words out of the copy, or puts another one
+/// in. Another phone that has it still makes links, and one that never got it
+/// waits. A computer writes it again.
+#[test]
+fn a_copy_without_the_letter_for_the_words_is_made_good() {
+    for letter in [Vec::new(), vec![7; 80]] {
+        let mut w = World::new();
+        let mut watch = w.phone.pair(&mut w.server, Kind::Phone, "watch");
+        let new = somebody(Kind::Phone, "new phone");
+        let mut forged = Forged::of(&w.phone.make(Edit::Add(&new.1)));
+        let main = main_secret(&w.phone.list);
+        let mut copy = Copy::open(&main, &forged.copy);
+        assert_eq!(copy.for_words, forged.words_letter);
+        copy.for_words = letter;
+        forged.copy = copy.lock(&main);
+        send(&mut w, forged);
+        w.phone.follow(&w.server).unwrap();
+        let list = join(&w.phone, &new, &w.server.view(new.1.device.signer, 0));
+        let ((keys, known), own) = (new, None);
+        let new = Person {
+            keys,
+            known,
+            list,
+            own,
+        };
+        let refused = new.list.change(&new.keys.signing, Edit::Refresh);
+        assert_eq!(refused, Err(CannotLock::PartMissing));
+        for who in [&mut w.mac, &mut watch] {
+            let news = who.follow(&w.server).unwrap();
+            assert_eq!((news.parts, news.refresh), (Parts::Good, true));
+        }
+        for who in [&mut w.mac, &mut watch] {
+            let mut server = w.server.clone();
+            who.change(&mut server, Edit::Refresh);
+            let view = new.view(&server);
+            let news = new.list.follow(&new.keys, &view, None).unwrap();
+            assert_eq!((news.parts, news.refresh), (Parts::Good, false));
+            assert!(news.list.change(&new.keys.signing, Edit::Refresh).is_ok());
+        }
+    }
+}
+
 /// A wrong key under a good name, and things that the chain does not name.
 #[test]
 fn a_device_takes_only_what_the_chain_names() {
@@ -268,10 +310,10 @@ fn a_part_that_was_missing_can_come_later() {
 #[test]
 fn a_mixed_part_comes_from_the_server_and_a_bad_one_from_the_device() {
     let mut w = World::new();
-    let [good, other] = [(); 2].map(|()| w.phone.make(Edit::NewMain));
+    let [good, other] = [(); 2].map(|()| w.office.make(Edit::NewMain));
     // The server does not take a mixed change either.
     let mut mixed = Forged::of(&good);
-    let link = mixed.link.sign(&w.phone.keys.signing, None);
+    let link = mixed.link.sign(&w.office.keys.signing, None);
     let whole = mixed.write(&link);
     assert!(w.server.clone().apply(&whole).is_ok());
     let parts = Forged::of(&other);
@@ -292,11 +334,11 @@ fn a_mixed_part_comes_from_the_server_and_a_bad_one_from_the_device() {
 
     w.server.apply(&good.to_bytes()).unwrap();
     let mac = w.mac.signer();
-    let (own, office) = (good.letter_for(mac), good.letter_for(w.office.signer()));
+    let (own, phone) = (good.letter_for(mac), good.letter_for(w.phone.signer()));
     let (letter, copy) = (other.letter_for(mac), Some(other.copy()));
     for (letter, copy) in [
         (letter, Some(good.copy())),
-        (office, Some(good.copy())),
+        (phone, Some(good.copy())),
         (own, copy),
         (None, None),
     ] {
@@ -311,7 +353,7 @@ fn a_mixed_part_comes_from_the_server_and_a_bad_one_from_the_device() {
 
 type Spoil<'a> = dyn Fn(&World, &mut Forged) + 'a;
 
-/// The phone signs parts that nobody can open. Everybody knows who it was, and
+/// The office computer signs parts that nobody can open. Everybody knows who it was, and
 /// can remove it.
 #[test]
 fn a_bad_part_names_the_device_that_signed_it() {
@@ -333,31 +375,35 @@ fn a_bad_part_names_the_device_that_signed_it() {
         // More keys than there can be.
         &|_, forged| {
             let keys = vec![([1; 24], [1; 32]); 2_201];
-            let names = Vec::new();
-            forged.copy = Copy { names, keys }.lock(&secret);
+            let copy = Copy {
+                keys,
+                ..Copy::default()
+            };
+            forged.copy = copy.lock(&secret);
         },
     ];
     for (number, make_bad) in cases.into_iter().enumerate() {
         let mut w = good();
         let session = Session::new(&w.vps, &["hello"]);
-        let mut forged = Forged::of(&w.phone.make(Edit::NewMain));
+        let mut forged = Forged::of(&w.office.make(Edit::NewMain));
         forged.set_main(2, &secret);
         make_bad(&w, &mut forged);
-        send(&mut w, forged);
+        let change = forged.sign(&w.office.keys.signing, None);
+        w.server.apply(&change).unwrap();
         let news = w.mac.follow(&w.server).unwrap();
-        let bad = Parts::BadFrom(w.phone.signer());
+        let bad = Parts::BadFrom(w.office.signer());
         assert_eq!((news.parts, news.refresh), (bad, true), "{number}");
 
-        let phone = w.phone.signer();
-        w.mac.remove(&mut w.server, phone);
+        let office = w.office.signer();
+        w.mac.remove(&mut w.server, office);
         assert!(w.mac.list.has_main_key());
-        for who in [&mut w.office, &mut w.vps] {
+        for who in [&mut w.phone, &mut w.vps] {
             let news = who.follow(&w.server).unwrap();
             assert_eq!(news.parts, Parts::Good, "{number}");
         }
-        assert_eq!(w.office.list.members(), w.mac.list.members());
-        assert_eq!(w.office.list.has_main_key(), w.mac.list.has_main_key());
-        for who in [&w.mac, &w.office] {
+        assert_eq!(w.phone.list.members(), w.mac.list.members());
+        assert_eq!(w.phone.list.has_main_key(), w.mac.list.has_main_key());
+        for who in [&w.mac, &w.phone] {
             assert_eq!(session.read(&who.list).unwrap(), ["hello"]);
         }
         let old = w.server.restore(&w.words).unwrap();
@@ -407,10 +453,15 @@ fn a_machine_never_gets_anything_private() {
 #[test]
 fn keys_that_are_spread_over_devices_come_together() {
     let mut w = World::new();
+    let mut laptop = w.mac.pair(&mut w.server, Kind::Computer, "laptop");
+    let server = w.server.clone();
+    for who in w.everybody() {
+        who.follow(&server).unwrap();
+    }
     let mut sessions = vec![Session::new(&w.vps, &["0"])];
     // Each of the three makes a key that the other two never get a letter for.
     for turn in 0..3 {
-        let who = [&mut w.mac, &mut w.phone, &mut w.office];
+        let who = [&mut w.mac, &mut laptop, &mut w.office];
         let who = who.into_iter().nth(turn).unwrap();
         let mut view = who.view(&w.server);
         (view.letter, view.copy) = (None, None);
@@ -419,7 +470,7 @@ fn keys_that_are_spread_over_devices_come_together() {
         w.vps.follow(&w.server).unwrap();
         sessions.push(Session::new(&w.vps, &["x"]));
     }
-    for (who, at) in [(&w.mac, 1), (&w.phone, 2), (&w.office, 3)] {
+    for (who, at) in [(&w.mac, 1), (&laptop, 2), (&w.office, 3)] {
         let opens = sessions.iter().map(|s| s.read(&who.list).is_ok());
         let opens = opens.collect::<Vec<_>>();
         assert_eq!(opens, (0..4).map(|n| n == 0 || n == at).collect::<Vec<_>>());
@@ -427,31 +478,33 @@ fn keys_that_are_spread_over_devices_come_together() {
         assert_eq!(who.list.is_complete(), at == 1);
     }
     for _ in 0..4 {
-        for who in [&mut w.mac, &mut w.phone, &mut w.office] {
+        for who in [&mut w.mac, &mut laptop, &mut w.office] {
             if who.follow(&w.server).unwrap().refresh {
                 who.change(&mut w.server, Edit::Refresh);
             }
         }
     }
     let old = w.server.restore(&w.words).unwrap();
-    for list in [&w.mac.list, &w.phone.list, &w.office.list, &old] {
+    for list in [&w.mac.list, &laptop.list, &w.office.list, &old] {
         assert!(list.is_complete());
         assert!(sessions.iter().all(|session| session.read(list).is_ok()));
     }
 }
 
 /// A laptop was removed long ago and knows an older main
-/// key. The phone makes this key the present one again. It goes with the phone.
+/// key. The office computer makes this key the present one again. It goes with
+/// the office computer.
 #[test]
-fn an_older_main_key_that_comes_back_goes_with_the_phone() {
+fn an_older_main_key_that_comes_back_goes_with_the_computer() {
     let mut w = World::new();
     let laptop = w.mac.pair(&mut w.server, Kind::Computer, "laptop");
     let old = main_secret(&laptop.list);
     w.mac.remove(&mut w.server, laptop.signer());
-    w.phone.follow(&w.server).unwrap();
-    let mut forged = Forged::of(&w.phone.make(Edit::NewMain));
+    w.office.follow(&w.server).unwrap();
+    let mut forged = Forged::of(&w.office.make(Edit::NewMain));
     forged.set_main(forged.link.epoch, &old);
-    send(&mut w, forged);
+    let change = forged.sign(&w.office.keys.signing, None);
+    w.server.apply(&change).unwrap();
     assert_eq!(w.mac.follow(&w.server).unwrap().parts, Parts::Good);
     assert_eq!(main_secret(&w.mac.list), old);
     // Two main keys with the same secret have two names.
@@ -459,8 +512,8 @@ fn an_older_main_key_that_comes_back_goes_with_the_phone() {
     let same = names.iter().filter(|(_, key)| *key == old);
     assert_eq!(same.count(), 2);
 
-    let phone = w.phone.signer();
-    w.mac.remove(&mut w.server, phone);
+    let office = w.office.signer();
+    w.mac.remove(&mut w.server, office);
     w.vps.follow(&w.server).unwrap();
     let session = Session::new(&w.vps, &["new"]);
     assert_ne!(main_secret(&w.mac.list), old);

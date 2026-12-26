@@ -105,7 +105,7 @@ fn a_server_from_a_backup_gets_everything_back() {
     assert_eq!(w.server.role(phone), Some(Role::Removed));
     assert!(w.server.restore(&w.words).unwrap().is_complete());
     // The phone cannot do the same to come back.
-    let change = w.phone.make(Edit::NewMain);
+    let change = w.phone.make(Edit::Refresh);
     w.server.catch_up(&w.phone.list.links(0)).unwrap();
     let refused = w.server.apply(&change.to_bytes());
     assert_eq!(refused, Err(Refused::OtherMembers));
@@ -149,7 +149,8 @@ fn a_change_is_still_shown_after_a_crash() {
     let shown = w.mac.list.number();
     let thief = somebody(Kind::Phone, "thief").1;
     w.phone.change(&mut w.server, Edit::Add(&thief));
-    w.phone.change(&mut w.server, Edit::NewMain);
+    w.office.follow(&w.server).unwrap();
+    w.office.change(&mut w.server, Edit::NewMain);
     w.mac.follow(&w.server).unwrap();
     let saved = w.mac.list.to_secret_bytes();
     w.mac.list = DeviceList::from_own_database(&saved).unwrap();
@@ -205,7 +206,7 @@ fn a_removed_device_hears_who_removed_it_and_not_who_came_later() {
     w.office
         .change(&mut w.server, Edit::Remove { signers, words });
     w.phone.follow(&w.server).unwrap();
-    w.phone.change(&mut w.server, Edit::NewMain);
+    w.phone.change(&mut w.server, Edit::Refresh);
     let news = w.mac.follow(&w.server).unwrap();
     assert_eq!(news.removed_by, Some(w.office.signer()));
     assert_eq!(news.changes[0].removed, [w.mac.known.clone()]);

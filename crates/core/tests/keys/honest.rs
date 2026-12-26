@@ -131,7 +131,11 @@ impl Game {
             self.counts.too_late += 1;
             let other = &mut self.people[(at + 1) % 3];
             other.follow(&self.server).unwrap();
-            other.change(&mut self.server, Edit::NewMain);
+            let edit = match other.known.kind {
+                Kind::Phone => Edit::Refresh,
+                _ => Edit::NewMain,
+            };
+            other.change(&mut self.server, edit);
             let late = self.server.apply(&bytes);
             assert_eq!(late, Err(Refused::OtherMembers));
             self.people[at].follow(&self.server).unwrap();

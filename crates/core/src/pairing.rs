@@ -235,7 +235,8 @@ pub struct UnconfirmedOffer(Known);
 impl UnconfirmedOffer {
     /// For the connected device. `expected` is what the user wants to add. So a
     /// machine cannot say that it is a device and get the main key, and a phone
-    /// cannot say that it is a computer.
+    /// cannot say that it is a computer. The user can only choose what the connected
+    /// device [may add](Kind::may_add).
     pub fn open(code: &PairingCode, expected: Kind, locked: &[u8]) -> Result<Self, Refused> {
         let plain = code.open(OFFER, locked)?;
         let mut reader = Reader::new(&plain);

@@ -3,7 +3,7 @@
 
 use essorun_core::{
     CannotLock, Refused,
-    devices::{DeviceList, Edit, Kind, Parts},
+    devices::{DeviceList, Edit, Kind, Known, Parts},
     members::{Role, ServerState},
     recovery::RecoveryKey,
 };
@@ -17,7 +17,7 @@ use crate::{
 
 /// A new device after everything was lost: the user types the words, allows a
 /// new start on the machine of the server, and pairs the rest again.
-fn start_with(kind: Kind, old: &DeviceList, words: &RecoveryKey) -> (Person, ServerState) {
+pub fn start_with(kind: Kind, old: &DeviceList, words: &RecoveryKey) -> (Person, ServerState) {
     let (keys, known) = somebody(kind, "new one");
     let list = old.clone();
     let own = None;
@@ -116,10 +116,10 @@ fn a_new_start_with_the_words_keeps_everything() {
     }
     // The copy has nothing twice, and nothing that is missing.
     let copy = private(&watch.list);
-    let Copy { names, keys } = private(&mac.list);
+    let own = private(&mac.list);
     assert_eq!(
-        (copy.names.len(), copy.keys.len()),
-        (names.len(), keys.len())
+        (copy.names.len(), copy.keys.len(), copy.for_words),
+        (own.names.len(), own.keys.len(), own.for_words)
     );
 }
 
@@ -361,7 +361,8 @@ fn somebody_with(like: &Person) -> Person {
 }
 
 /// The Mac makes a new main key, and the answer of the server
-/// gets lost. The VPS uses the key at once. The phone makes the next link, and
+/// gets lost. The VPS uses the key at once. The office computer makes the next
+/// link, and
 /// leaves this key out.
 #[test]
 fn whoever_made_a_main_key_does_not_lose_it() {
@@ -370,17 +371,17 @@ fn whoever_made_a_main_key_does_not_lose_it() {
     w.server.apply(&change.to_bytes()).unwrap();
     w.vps.follow(&w.server).unwrap();
     let session = Session::new(&w.vps, &["one", "two"]);
-    w.phone.follow(&w.server).unwrap();
-    let mut forged = Forged::of(&w.phone.make(Edit::NewMain));
+    w.office.follow(&w.server).unwrap();
+    let mut forged = Forged::of(&w.office.make(Edit::NewMain));
     forged.set_main(forged.link.epoch, &[3; 32]);
-    let theirs = forged.sign(&w.phone.keys.signing, None);
+    let theirs = forged.sign(&w.office.keys.signing, None);
     w.server.apply(&theirs).unwrap();
     // Without the change that it saved, the key would be lost.
     let view = w.mac.view(&w.server);
     let without = w.mac.list.follow(&w.mac.keys, &view, None).unwrap();
     assert_eq!(session.read(&without.list), Err(Refused::KeyMissing));
     // A change that the chain does not have gives nothing.
-    let other = w.office.make(Edit::NewMain);
+    let other = w.mac.make(Edit::NewMain);
     let without = w.mac.list.follow(&w.mac.keys, &view, Some(&other));
     assert_eq!(private(&without.unwrap().list).keys.len(), 2);
 
@@ -388,12 +389,107 @@ fn whoever_made_a_main_key_does_not_lose_it() {
     let news = w.mac.follow(&w.server).unwrap();
     assert!(news.refresh, "the others lack this key");
     assert_eq!(session.read(&w.mac.list).unwrap(), ["one", "two"]);
-    let phone = w.phone.signer();
-    w.mac.remove(&mut w.server, phone);
-    w.office.follow(&w.server).unwrap();
-    for list in [&w.office.list, &w.server.restore(&w.words).unwrap()] {
+    let office = w.office.signer();
+    w.mac.remove(&mut w.server, office);
+    w.phone.follow(&w.server).unwrap();
+    for list in [&w.phone.list, &w.server.restore(&w.words).unwrap()] {
         assert_eq!(session.read(list).unwrap(), ["one", "two"]);
     }
+}
+
+/// The office computer was faster. When the user starts again with the phone, the
+/// Mac stays out. So the documents say to take the Mac. It also helps afterwards.
+#[test]
+fn a_phone_that_starts_again_cannot_add_the_good_computers() {
+    let mut w = World::new();
+    let session = Session::new(&w.vps, &["hello"]);
+    let theirs = RecoveryKey::random();
+    let (signers, words) = (&[w.mac.signer(), w.phone.signer()][..], Some(&theirs));
+    w.office
+        .change(&mut w.server, Edit::Remove { signers, words });
+    for who in [&mut w.phone, &mut w.mac] {
+        assert!(who.follow(&w.server).unwrap().removed_by.is_some());
+    }
+    w.phone.start_again(&RecoveryKey::random()).unwrap();
+    let mac = somebody(Kind::Computer, "mac").1;
+    let add = |who: &Person| who.list.change(&who.keys.signing, Edit::Add(&mac));
+    assert_eq!(add(&w.phone).map(drop), Err(CannotLock::NeedsComputer));
+
+    let mut server = w.mac.start_again(&w.words).unwrap();
+    let phone = w.mac.pair_again(&mut server, &w.phone);
+    for list in [&w.mac.list, &phone.list] {
+        assert_eq!(session.read(list).unwrap(), ["hello"]);
+    }
+    assert!(add(&w.mac).is_ok());
+}
+
+/// The server comes back from a backup, and a phone is first, stolen or not. Then
+/// everybody who came after the backup is out, also a computer. The Mac that was
+/// used last does not fit either, and the phone cannot pair it again. The Mac starts
+/// again, and nothing is lost.
+#[test]
+fn a_phone_that_is_first_after_a_backup_forces_a_new_start_with_the_computer() {
+    let mut w = World::new();
+    let backup = w.server.to_bytes();
+    let mut laptop = w.mac.pair(&mut w.server, Kind::Computer, "laptop");
+    w.mac.change(&mut w.server, Edit::NewMain);
+    w.vps.follow(&w.server).unwrap();
+    let session = Session::new(&w.vps, &["after the backup"]);
+    w.server = ServerState::from_bytes(&backup).unwrap();
+    w.phone.change(&mut w.server, Edit::Refresh);
+    assert_eq!(w.server.role(laptop.signer()), None);
+    let repaired = w.server.clone().catch_up(&w.mac.list.links(4));
+    assert_eq!(repaired, Err(Refused::OtherMembers));
+    for who in [&mut w.mac, &mut laptop, &mut w.vps] {
+        assert_eq!(who.follow(&w.server), Err(Refused::OtherMembers));
+    }
+    let again = somebody(Kind::Computer, "mac").1;
+    let signing = &w.phone.keys.signing;
+    let paired = w.phone.list.change(signing, Edit::Add(&again));
+    assert_eq!(paired.map(drop), Err(CannotLock::NeedsComputer));
+
+    let mut server = w.mac.start_again(&w.words).unwrap();
+    assert!(w.mac.list.is_complete());
+    let laptop = w.mac.pair_again(&mut server, &laptop);
+    let phone = w.mac.pair_again(&mut server, &w.phone);
+    let old = server.restore(&w.words).unwrap();
+    for list in [&w.mac.list, &laptop.list, &phone.list, &old] {
+        assert_eq!(session.read(list).unwrap(), ["after the backup"]);
+    }
+}
+
+/// A kind stays the same in one chain. A new start is another chain, and it is
+/// made by hand on the machine of the server.
+#[test]
+fn a_new_start_can_give_the_same_keys_another_kind() {
+    let mut w = World::new();
+    let signer = w.phone.signer();
+    let kind = |server: &ServerState| server.head().devices()[0].kind;
+    w.phone.known.kind = Kind::Computer;
+    let server = w.phone.start_again(&RecoveryKey::random()).unwrap();
+    assert_eq!(server.head().devices()[0].device.signer, signer);
+    assert_eq!(kind(&server), Kind::Computer);
+}
+
+/// Somebody with the words is let in, and the phone sees the id and the signer. It
+/// adds them as a phone. The new start with the words still works.
+#[test]
+fn a_phone_cannot_use_up_the_id_of_somebody_who_was_let_in() {
+    let mut w = World::new();
+    let (keys, known) = somebody(Kind::Computer, "new mac");
+    let signer = known.device.signer;
+    let let_in = w.server.ask_to_be_let_in(&w.words, &known.id, signer);
+    w.server.let_in(&let_in.unwrap()).unwrap();
+    let as_a_phone = Known {
+        kind: Kind::Phone,
+        ..known.clone()
+    };
+    w.phone.change(&mut w.server, Edit::Add(&as_a_phone));
+    let old = w.server.restore(&w.words).unwrap();
+    let words = RecoveryKey::random();
+    let start = old.start_again(&known, &keys.signing, &words).unwrap();
+    let server = ServerState::start(&start.to_bytes()).unwrap();
+    assert_eq!(server.head().devices()[0].kind, Kind::Computer);
 }
 
 /// The server comes back from a backup from before the removal of the phone, and
@@ -409,7 +505,7 @@ fn after_a_backup_a_removed_phone_can_only_force_a_new_start() {
     let session = Session::new(&w.vps, &["after the removal"]);
     w.server = ServerState::from_bytes(&backup).unwrap();
     assert!(matches!(w.server.role(phone), Some(Role::Device(_))));
-    w.phone.change(&mut w.server, Edit::NewMain);
+    w.phone.change(&mut w.server, Edit::Refresh);
     let repaired = w.server.catch_up(&w.mac.list.links(4));
     assert_eq!(repaired, Err(Refused::OtherMembers));
     for who in [&mut w.mac, &mut w.vps] {

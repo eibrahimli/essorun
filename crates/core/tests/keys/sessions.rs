@@ -247,17 +247,17 @@ fn an_old_session_key_does_not_count_any_more() {
     assert_eq!(other.map(drop), refused);
 }
 
-/// The phone makes a new main key and gives it to nobody. What the VPS writes
+/// The office computer makes a new main key and gives it to nobody. What the VPS writes
 /// until the next change opens only with this key. The rest of the session still
 /// opens. The VPS has the text, so it locks it again under the same number.
 #[test]
 fn what_was_locked_for_a_lost_main_key_can_be_locked_again() {
     let mut w = World::new();
     let mut session = Session::new(&w.vps, &["one"]);
-    let mut forged = Forged::of(&w.phone.make(Edit::NewMain));
+    let mut forged = Forged::of(&w.office.make(Edit::NewMain));
     forged.set_main(2, &[3; 32]);
     forged.letters = vec![vec![1; 100]; 3];
-    let change = forged.sign(&w.phone.keys.signing, None);
+    let change = forged.sign(&w.office.keys.signing, None);
     w.server.apply(&change).unwrap();
     w.vps.follow(&w.server).unwrap();
     session.new_key(&w.vps);
@@ -267,8 +267,8 @@ fn what_was_locked_for_a_lost_main_key_can_be_locked_again() {
     let lost = session.entries[1].key;
     assert_eq!(lost, session.key.envelope().key);
 
-    let phone = w.phone.signer();
-    w.mac.remove(&mut w.server, phone);
+    let office = w.office.signer();
+    w.mac.remove(&mut w.server, office);
     w.vps.follow(&w.server).unwrap();
     session.new_key(&w.vps);
     let number = session.entries.iter().position(|entry| entry.key == lost);
