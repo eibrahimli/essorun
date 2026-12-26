@@ -339,6 +339,7 @@ impl Machine {
             project: "my-app".into(),
             agent: "codex".into(),
             message: message.into(),
+            new_worktree: true,
             settings: Default::default(),
         }
     }

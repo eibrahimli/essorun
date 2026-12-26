@@ -33,7 +33,7 @@ pub struct SessionLimits {
 impl SessionLimits {
     /// Makes sure that every limit means what it says. A limit that an agent
     /// understands in another way would be worse than none.
-    pub(crate) fn checked(&self, home: &Home) -> Result<Self> {
+    pub(crate) fn checked(&self, kind: AgentKind, home: &Home) -> Result<Self> {
         let all = |paths: &[PathBuf]| {
             paths
                 .iter()
@@ -49,18 +49,41 @@ impl SessionLimits {
         if limits.hidden.is_empty() {
             return Err(Error::Limits("there is no hidden folder".into()));
         }
-        // Codex would let the agent write to these.
-        for closed in limits.read_only.iter().chain(&limits.hidden) {
-            for open in [&limits.workspace, &limits.temp] {
-                if closed.starts_with(open) || open.starts_with(closed) {
-                    return Err(wrong(closed, "this folder and the workspace are not apart"));
-                }
-            }
-        }
         for path in &home.private {
             limits.hidden.push(real(path)?);
         }
+        let overlaps = |one: &Path, other: &Path| one.starts_with(other) || other.starts_with(one);
+        for closed in &limits.hidden {
+            if overlaps(closed, &limits.workspace) || overlaps(closed, &limits.temp) {
+                return Err(wrong(
+                    closed,
+                    "this path and the workspace or temporary folder overlap",
+                ));
+            }
+        }
+        for closed in &limits.read_only {
+            if limits.workspace.starts_with(closed) || overlaps(closed, &limits.temp) {
+                return Err(wrong(
+                    closed,
+                    "this path would make a writable folder read only",
+                ));
+            }
+        }
+        if kind == AgentKind::ClaudeCode {
+            for path in limits.protected_inside_workspace() {
+                if text(path).contains(['(', ')']) {
+                    return Err(wrong(path, "Claude Code cannot safely protect this path"));
+                }
+            }
+        }
         Ok(limits)
+    }
+
+    fn protected_inside_workspace(&self) -> impl Iterator<Item = &Path> {
+        self.read_only
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|path| path.starts_with(&self.workspace))
     }
 }
 
@@ -96,9 +119,12 @@ pub struct OpenedSession {
 /// Codex gets the rules in a variable, and Linux limits the size of those.
 const MOST_RULES: usize = 48 * 1024;
 
+const CODEX_PROFILE: &str = "permission-profile:essorun";
+
 /// The mode in which an agent works freely inside its workspace.
-pub(crate) fn mode(kind: AgentKind) -> &'static str {
+pub(crate) fn mode(kind: AgentKind, limits: &SessionLimits) -> &'static str {
     match kind {
+        AgentKind::Codex if limits.protected_inside_workspace().next().is_some() => CODEX_PROFILE,
         AgentKind::Codex => "workspace-write",
         AgentKind::ClaudeCode => "acceptEdits",
     }
@@ -106,8 +132,9 @@ pub(crate) fn mode(kind: AgentKind) -> &'static str {
 
 /// Modes that an agent may choose by itself, for example to make a plan first.
 /// They allow less than [`mode`] and never more.
-pub(crate) fn narrower_modes(kind: AgentKind) -> &'static [&'static str] {
+pub(crate) fn narrower_modes(kind: AgentKind, mode: &str) -> &'static [&'static str] {
     match kind {
+        AgentKind::Codex if mode == CODEX_PROFILE => &[],
         AgentKind::Codex => &["read-only"],
         AgentKind::ClaudeCode => &["default", "plan"],
     }
@@ -203,7 +230,7 @@ pub(crate) fn environment(
     match kind {
         AgentKind::Codex => {
             let config = codex(limits, rules).to_string();
-            environment.push(("INITIAL_AGENT_MODE".into(), mode(kind).into()));
+            environment.push(("INITIAL_AGENT_MODE".into(), mode(kind, limits).into()));
             environment.push(("CODEX_CONFIG".into(), config.into()));
         }
         AgentKind::ClaudeCode => {
@@ -238,9 +265,9 @@ const CODEX_WITHOUT: [&str; 13] = [
 /// - The settings of the user could open the sandbox and start programs outside
 ///   of it: servers, hooks, rules that allow a command, and `notify`. Codex gets
 ///   a settings folder of its own instead ([`Home`]).
-/// - `sandbox_workspace_write` is what the connector sends with every message.
-/// - The profile is only there to hide folders. The connector replaces the rest
-///   of it with the values above.
+/// - For a separate worktree the connector sends `sandbox_workspace_write`.
+/// - When the workspace contains protected paths, the named mode sends its
+///   permission profile with every turn. The legacy mode has no such path rules.
 /// - Its connector trusts every project. A `.codex` folder in the project could
 ///   then start programs outside the sandbox. "untrusted" turns that off.
 /// - Everybody can use `/tmp`. The session gets a folder of its own instead.
@@ -276,6 +303,16 @@ fn codex(limits: &SessionLimits, rules: Option<&str>) -> Value {
         "projects": table(vec![(text(&limits.workspace), untrusted)]),
         "features": table(CODEX_WITHOUT.iter().map(off).collect()),
     });
+    if limits.protected_inside_workspace().next().is_some() {
+        config
+            .as_object_mut()
+            .unwrap()
+            .remove("sandbox_workspace_write");
+        let profile = &mut config["permissions"]["essorun"];
+        profile["filesystem"][":slash_tmp"] = json!("read");
+        profile["filesystem"][":tmpdir"] = json!("read");
+        profile["network"]["enabled"] = json!(false);
+    }
     if let Some(rules) = rules {
         config["developer_instructions"] = json!(introduce(AgentKind::Codex, rules));
     }
@@ -315,16 +352,17 @@ pub(crate) fn meta(kind: AgentKind, limits: &SessionLimits, rules: Option<&str>)
 /// That is why Essorun sends the text of it.
 fn claude_code(limits: &SessionLimits) -> Value {
     let hidden = limits.hidden.iter().map(|folder| text(folder));
-    let no_reading = limits
-        .hidden
-        .iter()
+    let deny = |tool: &str, path: &Path| {
         // Two slashes mean "from the root of the disk".
-        .flat_map(|path| {
-            [
-                format!("Read(/{})", text(path)),
-                format!("Read(/{}/**)", text(path)),
-            ]
-        });
+        [
+            format!("{tool}(/{})", text(path)),
+            format!("{tool}(/{}/**)", text(path)),
+        ]
+    };
+    let no_reading = limits.hidden.iter().flat_map(|path| deny("Read", path));
+    let no_editing = limits
+        .protected_inside_workspace()
+        .flat_map(|path| deny("Edit", path));
     let read_only = limits.read_only.iter().map(|folder| text(folder));
     // Claude Code itself opens this folder, which belongs to all projects.
     let read_only = read_only.chain(["~/.npm/_logs".into()]);
@@ -348,7 +386,7 @@ fn claude_code(limits: &SessionLimits) -> Value {
                 },
                 "permissions": {
                     "blockWritesOutsideWorkingDirectories": true,
-                    "deny": no_reading.collect::<Vec<_>>(),
+                    "deny": no_reading.chain(no_editing).collect::<Vec<_>>(),
                 },
             },
         } },
@@ -381,7 +419,7 @@ mod tests {
             env: Vec::new(),
             private: vec![make("login")],
         };
-        let checked = |limits: &SessionLimits| limits.checked(&home);
+        let checked = |limits: &SessionLimits| limits.checked(AgentKind::Codex, &home);
         assert_eq!(checked(&good).unwrap().hidden.len(), 2);
 
         let link = base.path().join("link");
@@ -408,7 +446,7 @@ mod tests {
         bad(&|limits| limits.hidden = vec![make("keys[1]")]);
         bad(&|limits| limits.hidden = vec![make("workspace/keys")]);
         bad(&|limits| limits.hidden = vec![base.path().into()]);
-        bad(&|limits| limits.read_only = vec![make("workspace/fixed")]);
+        bad(&|limits| limits.read_only = vec![make("workspace")]);
         bad(&|limits| limits.read_only = vec![make("temp/fixed")]);
     }
 

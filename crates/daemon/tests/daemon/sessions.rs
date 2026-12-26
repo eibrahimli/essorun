@@ -886,3 +886,335 @@ fn the_settings_of_an_agent_come_from_the_agent() {
     assert_eq!(status.agents.len(), 2);
     assert!(status.agents.iter().all(|agent| agent.problem.is_none()));
 }
+
+#[test]
+fn rename_reaches_a_follower_and_the_list() {
+    let mut machine = Machine::running();
+    let id = machine.start_session("say first");
+    let ready = machine.wait_for(&id, SessionState::Ready);
+    let mut follower = machine.device().follow(&id, ready.newest);
+    assert!(matches!(follower.next(), Some(Reply::History { .. })));
+    let rename = |machine: &Machine, title: &str| {
+        let request = serde_json::json!({ "rename": { "session": id, "title": title } });
+        let mut device = machine.device();
+        device.send(format!("{request}\n").as_bytes());
+        device.next().unwrap()
+    };
+    for bad in [
+        " ",
+        "two\nlines",
+        "control\u{1b}",
+        "two\u{2028}lines",
+        &"ä".repeat(82),
+    ] {
+        assert!(matches!(rename(&machine, bad), Reply::Problem(_)));
+    }
+    let mut renamed = ready.clone();
+    renamed.title = "My new name".into();
+    assert_eq!(
+        rename(&machine, "  My new name  "),
+        Reply::Session(renamed.clone())
+    );
+    assert_eq!(
+        follower.next(),
+        Some(Reply::History {
+            session: renamed.clone(),
+            entries: vec![]
+        })
+    );
+    assert_eq!(
+        machine.ask(Request::Sessions { archived: false }),
+        Reply::Sessions(vec![renamed])
+    );
+    assert_eq!(
+        machine.ask(Request::Archive {
+            session: id.clone()
+        }),
+        Reply::Done
+    );
+    assert!(matches!(rename(&machine, &"ä".repeat(81)), Reply::Session(info) if info.archived));
+    machine.restart();
+    assert_eq!(machine.info(&id).title, "ä".repeat(81));
+
+    machine.say(&id, "wait 2000\nsay second");
+    let working = machine.wait_for(&id, SessionState::Working);
+    assert!(
+        matches!(rename(&machine, "While working"), Reply::Session(info)
+        if info.state == SessionState::Working && info.workspace == working.workspace
+            && info.branch == working.branch)
+    );
+    machine.wait_for(&id, SessionState::Ready);
+    assert_eq!(machine.messages(), ["say first", "wait 2000 | say second"]);
+    assert!(machine.story(&id).iter().any(|line| line == "text: second"));
+}
+
+#[test]
+fn a_session_can_work_in_the_project_without_touching_its_files() {
+    let mut machine = Machine::new();
+    let project = machine.project();
+    git(&project, &["checkout", "-qb", "my-change"]);
+    dirty_project(&project);
+    let before = project_files(&project);
+    machine.start();
+    let mut settings = machine.project_settings();
+    settings.copy = vec![".env".into()];
+    settings.setup = Some("touch setup-ran".into());
+    assert_eq!(machine.ask(Request::AddProject(settings)), Reply::Done);
+
+    let first = start_in_project(&machine, "my-app");
+    let info = machine.wait_for(&first, SessionState::Ready);
+    assert_eq!(info.workspace, project);
+    assert_eq!(info.branch, "my-change");
+    assert!(!info.new_worktree);
+    assert_eq!(project_files(&project), before);
+    assert!(
+        machine
+            .story(&first)
+            .iter()
+            .any(|line| line.contains("your own changes"))
+    );
+
+    let alias = machine.home().join("alias");
+    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    let mut other = machine.project_settings();
+    other.name = "same-folder".into();
+    other.folder = alias;
+    assert_eq!(machine.ask(Request::AddProject(other)), Reply::Done);
+    let second = start_in_project(&machine, "same-folder");
+    machine.wait_for(&second, SessionState::Ready);
+    assert!(
+        machine
+            .story(&second)
+            .iter()
+            .any(|line| line.contains("Another session"))
+    );
+    assert_eq!(
+        machine.ask(Request::Archive {
+            session: first.clone()
+        }),
+        Reply::Done
+    );
+    assert_eq!(
+        machine.ask(Request::Archive {
+            session: second.clone()
+        }),
+        Reply::Done
+    );
+    assert_eq!(project_files(&project), before);
+
+    machine.restart();
+    assert_eq!(project_files(&project), before);
+    machine.say(&first, "say again");
+    machine.wait_for(&first, SessionState::Ready);
+    assert_eq!(project_files(&project), before);
+    for (session, anyway) in [(first, false), (second, true)] {
+        assert_eq!(
+            machine.ask(Request::Delete { session, anyway }),
+            Reply::Done
+        );
+        assert_eq!(project_files(&project), before);
+    }
+    assert_eq!(
+        std::fs::read_dir(machine.folder().join("workspaces"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    let legacy = machine.new_session("say from an old device");
+    let mut value = serde_json::to_value(Request::Start(legacy.clone())).unwrap();
+    value["start"]
+        .as_object_mut()
+        .unwrap()
+        .remove("new_worktree");
+    let mut device = machine.device();
+    device.send(format!("{value}\n").as_bytes());
+    assert!(
+        matches!(device.next(), Some(Reply::Session(info)) if info.workspace != project && info.new_worktree)
+    );
+    machine.wait_for(&legacy.id, SessionState::Ready);
+}
+
+#[test]
+fn a_session_in_the_project_survives_kills_without_touching_the_checkout() {
+    for point in [
+        "session-saved",
+        "preparing",
+        "workspace-made",
+        "prepared",
+        "agent-started",
+        "deleting-saved",
+        "copy-deleted",
+        "workspace-removed",
+    ] {
+        let mut machine = Machine::running();
+        let project = machine.project();
+        dirty_project(&project);
+        let before = project_files(&project);
+        let deleting =
+            point.ends_with("deleted") || point == "deleting-saved" || point == "workspace-removed";
+        let (id, request) = if deleting {
+            let id = start_in_project(&machine, "my-app");
+            machine.wait_for(&id, SessionState::Ready);
+            let request = serde_json::to_value(Request::Delete {
+                session: id.clone(),
+                anyway: true,
+            })
+            .unwrap();
+            (id, request)
+        } else {
+            in_project_request(&machine, "my-app")
+        };
+        // A restart after a delete must not need the original project.
+        let moved = machine.home().join("moved");
+        if deleting && point == "copy-deleted" {
+            std::fs::rename(&project, &moved).unwrap();
+        }
+        machine.stop();
+        machine.start_and_die_at(point);
+        machine.wait_until_answers();
+        machine.device().send(format!("{request}\n").as_bytes());
+        machine.wait_until_dead();
+        let folder = if moved.exists() { &moved } else { &project };
+        assert_eq!(project_files(folder), before, "{point}");
+        machine.start();
+        if deleting {
+            let path = machine.folder().join("private/daemon.db");
+            eventually("the session is gone", || {
+                let store = essorun_store::daemon::DaemonStore::open_to_read(&path).ok()?;
+                store.details(&id).ok()?.is_none().then_some(())
+            });
+            assert!(!machine.folder().join("temp").join(id.as_str()).exists());
+        } else {
+            machine.wait_for(&id, SessionState::Ready);
+            assert_eq!(
+                machine.ask(Request::Delete {
+                    session: id,
+                    anyway: true
+                }),
+                Reply::Done
+            );
+        }
+        assert_eq!(project_files(folder), before, "{point} after restart");
+    }
+}
+
+fn in_project_request(machine: &Machine, project: &str) -> (Id, serde_json::Value) {
+    let mut new = machine.new_session("say hello");
+    new.project = project.into();
+    let id = new.id.clone();
+    let mut request = serde_json::to_value(Request::Start(new)).unwrap();
+    request["start"]["new_worktree"] = false.into();
+    (id, request)
+}
+
+fn start_in_project(machine: &Machine, project: &str) -> Id {
+    let (id, request) = in_project_request(machine, project);
+    let mut device = machine.device();
+    device.send(format!("{request}\n").as_bytes());
+    let reply = device.next();
+    assert!(matches!(reply, Some(Reply::Session(_))), "{reply:?}");
+    id
+}
+
+fn dirty_project(project: &std::path::Path) {
+    std::fs::write(project.join("AGENTS.md"), b"unsaved change\0\xff").unwrap();
+    std::fs::write(project.join("untracked"), b"not staged\0\xff").unwrap();
+}
+
+fn project_files(project: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn walk(path: &std::path::Path, base: &std::path::Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {
+        for entry in path.read_dir().unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, base, files);
+            } else {
+                files.push((
+                    path.strip_prefix(base).unwrap().to_owned(),
+                    std::fs::read(path).unwrap(),
+                ));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(project, project, &mut files);
+    files.sort();
+    files
+}
+
+#[test]
+fn an_existing_worktree_keeps_its_detached_head_and_git_paths() {
+    let machine = Machine::running();
+    let checkout = machine.home().join("checkout");
+    git(
+        &machine.project(),
+        &["worktree", "add", "--detach", checkout.to_str().unwrap()],
+    );
+    let mut settings = machine.project_settings();
+    settings.name = "checkout".into();
+    settings.folder = checkout.clone();
+    assert_eq!(machine.ask(Request::AddProject(settings)), Reply::Done);
+    let common = machine.project().join(".git");
+    let gitdir = PathBuf::from(git(&checkout, &["rev-parse", "--absolute-git-dir"]));
+    let before = (project_files(&machine.project()), project_files(&checkout));
+    let (id, mut request) = in_project_request(&machine, "checkout");
+    request["start"]["message"] = "run printf %s \"$CODEX_CONFIG\" > \"$TMPDIR/config\"".into();
+    let mut device = machine.device();
+    device.send(format!("{request}\n").as_bytes());
+    assert!(matches!(device.next(), Some(Reply::Session(_))));
+    let info = machine.wait_for(&id, SessionState::Ready);
+    assert_eq!(info.branch, "");
+    assert_eq!(info.workspace, checkout);
+    let config = read_json(
+        &machine
+            .folder()
+            .join("temp")
+            .join(id.as_str())
+            .join("config"),
+    );
+    let files = &config["permissions"]["essorun"]["filesystem"];
+    for path in [checkout.join(".git"), common, gitdir] {
+        assert_eq!(files[path.to_str().unwrap()], "read", "{}", path.display());
+    }
+    assert_eq!(
+        machine.ask(Request::Delete {
+            session: id,
+            anyway: true
+        }),
+        Reply::Done
+    );
+    assert_eq!(
+        (project_files(&machine.project()), project_files(&checkout)),
+        before
+    );
+}
+
+#[test]
+fn a_project_containing_essorun_is_refused_for_in_place_work() {
+    let machine = Machine::running();
+    let parent = machine.home();
+    git(parent, &["init", "-qb", "main"]);
+    git(
+        parent,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "first",
+            "--allow-empty",
+        ],
+    );
+    let mut settings = machine.project_settings();
+    settings.name = "parent".into();
+    settings.folder = parent.into();
+    assert_eq!(machine.ask(Request::AddProject(settings)), Reply::Done);
+    let (_, request) = in_project_request(&machine, "parent");
+    let mut device = machine.device();
+    device.send(format!("{request}\n").as_bytes());
+    assert!(matches!(device.next(), Some(Reply::Problem(problem))
+        if problem.to_string().contains("contains Essorun")));
+    assert!(machine.messages().is_empty());
+}

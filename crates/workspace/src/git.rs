@@ -143,6 +143,7 @@ pub struct Answer {
 pub struct Git {
     folder: PathBuf,
     objects: PathBuf,
+    local_only: bool,
 }
 
 impl Git {
@@ -150,6 +151,14 @@ impl Git {
         Self {
             folder: git_folder.to_owned(),
             objects: git_folder.join("objects"),
+            local_only: false,
+        }
+    }
+
+    pub fn local(git_folder: &Path) -> Self {
+        Self {
+            local_only: true,
+            ..Self::new(git_folder)
         }
     }
 
@@ -175,6 +184,9 @@ impl Git {
     ) -> Result<Command> {
         let mut command = clean_command("/bin/sh".as_ref());
         command.envs(environment(&self.folder, settings));
+        if self.local_only {
+            local_only(&mut command);
+        }
         if self.objects != self.folder.join("objects") {
             command.env("GIT_OBJECT_DIRECTORY", &self.objects);
         }
@@ -248,6 +260,14 @@ impl Git {
             .await?;
         Ok(found.map(|output| line(&output)))
     }
+}
+
+/// Reading a partial clone must not download objects into the user's Git data.
+pub fn local_only(command: &mut Command) {
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    command.env("GIT_NO_LAZY_FETCH", "1");
+    // Older Git versions can still try a fetch. No transport can run.
+    command.env("GIT_ALLOW_PROTOCOL", "");
 }
 
 /// Git as the user would start it, but without the variables that could lead it

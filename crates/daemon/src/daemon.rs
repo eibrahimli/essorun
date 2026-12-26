@@ -271,6 +271,7 @@ impl Daemon {
                 };
                 self.ask_session(&session, command).await
             }
+            Request::Rename { session, title } => self.rename(session, &title).await,
             Request::Archive { session } => self.archive(&session, true).await,
             Request::Unarchive { session } => self.archive(&session, false).await,
             Request::Delete { session, anyway } => {
@@ -294,6 +295,27 @@ impl Daemon {
             Request::RunJob { id, job } => self.run_job(id, job).await,
             Request::Runs { job, before, most } => self.runs(job, before, most).await,
             Request::RetryRun { run } => self.retry_run(run).await,
+        }
+    }
+
+    async fn rename(&self, session: Id, title: &str) -> Reply {
+        let title = match words::renamed_title(title) {
+            Ok(title) => title.to_owned(),
+            Err(reason) => return other(reason),
+        };
+        let id = session.clone();
+        let renamed = self
+            .hub
+            .database
+            .change(move |store| store.rename(&id, &title))
+            .await;
+        match renamed {
+            Ok(Some(info)) => {
+                self.hub.news.tell(&session);
+                Reply::Session(info)
+            }
+            Ok(None) => no_session(&session),
+            Err(error) => other(error),
         }
     }
 
@@ -419,16 +441,27 @@ impl Daemon {
         if new.settings.contains_key("mode") {
             return other(essorun_agent::Error::ModeIsFixed);
         }
-        match self.hub.project(&new.project).await {
-            Ok(Some(_)) => {}
+        let settings = match self.hub.project(&new.project).await {
+            Ok(Some(settings)) => settings,
             Ok(None) => return not_found("project", &new.project),
             Err(error) => return other(error),
-        }
+        };
         let id = new.id.clone();
+        let (workspace, branch) = if new.new_worktree {
+            (
+                self.hub.folders.workspace(&id),
+                format!("essorun/session/{id}"),
+            )
+        } else {
+            match session::checkout(&self.hub, &settings.folder).await {
+                Ok(checkout) => (checkout.folder, checkout.branch),
+                Err(error) => return other(error),
+            }
+        };
         let planned = Planned {
             title: words::title(&new.message),
-            branch: format!("essorun/session/{id}"),
-            workspace: self.hub.folders.workspace(&id),
+            branch,
+            workspace,
         };
         let started = self
             .hub

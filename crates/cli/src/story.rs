@@ -279,11 +279,16 @@ pub fn is_working(state: SessionState) -> bool {
 /// What this session is, and where the user finds the work of the agent.
 pub fn introduce(session: &SessionInfo) {
     let workspace = session.workspace.display().to_string();
+    let branch = if session.branch.is_empty() {
+        "Detached HEAD"
+    } else {
+        &session.branch
+    };
     for (what, text) in [
         ("Project:", session.project.as_str()),
         ("Agent:", &session.agent),
         ("State:", state_word(session.state)),
-        ("Branch:", &session.branch),
+        ("Branch:", branch),
         ("Workspace:", &workspace),
     ] {
         screen::line(&format!("{what:<10} {}", clean::line(text)));

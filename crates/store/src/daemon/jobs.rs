@@ -146,6 +146,7 @@ fn start(
         project: job.project.clone(),
         agent: job.agent.clone(),
         message: job.message.clone(),
+        new_worktree: true,
         settings: job.settings.clone(),
     };
     let mut chosen = plan(job, planned.unwrap_or(now));

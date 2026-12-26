@@ -327,6 +327,7 @@ fn the_same_start_by_hand_counts_once() {
         project: "my-app".into(),
         agent: "codex".into(),
         message: "one".into(),
+        new_worktree: true,
         settings: BTreeMap::new(),
     };
     let planned = plan(&session.id)(&job, at(0));

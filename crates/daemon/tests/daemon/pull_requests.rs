@@ -2239,3 +2239,44 @@ fn cancel_does_not_wait_for_a_fetch_but_removal_does() {
         });
     }
 }
+
+#[test]
+fn renaming_job_sessions_changes_neither_the_commit_nor_the_pull_request() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x\nask Go on?");
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let question = jobs.machine.wait_for_question(&id);
+    let before = jobs.machine.info(&id);
+    assert!(before.new_worktree);
+    let rename = json!({ "rename": { "session": id, "title": "Private session name" } });
+    let mut device = jobs.machine.device();
+    device.send(format!("{rename}\n").as_bytes());
+    assert!(
+        matches!(device.next(), Some(Reply::Session(info)) if info.branch == before.branch
+        && info.workspace == before.workspace && info.title == "Private session name")
+    );
+    assert_eq!(jobs.machine.answer(&id, question, "yes"), Reply::Done);
+    let finished = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let message = jobs.git(&[
+        "log",
+        "-1",
+        "--format=%B",
+        finished.commit.as_deref().unwrap(),
+    ]);
+    assert!(
+        message.contains("write new x") && !message.contains("Private session name"),
+        "{message}"
+    );
+    let pull = jobs.read("pull-text");
+    assert!(
+        pull.contains("write new x") && !pull.contains("Private session name"),
+        "{pull}"
+    );
+    assert!(matches!(
+        remove_job(&jobs, &job, true, false, true),
+        Some(Reply::JobRemoved(_))
+    ));
+    assert!(!before.workspace.exists());
+    assert!(jobs.machine.project().join(".git").is_dir());
+}

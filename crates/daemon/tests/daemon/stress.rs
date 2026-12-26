@@ -91,6 +91,7 @@ fn device(
         project: "my-app".into(),
         agent: "codex".into(),
         message: first.clone(),
+        new_worktree: true,
         settings: Default::default(),
     });
     let reply = ask(&socket, &start, chance.below(2) == 0);

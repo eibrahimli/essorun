@@ -467,6 +467,7 @@ impl Fake {
                 "options": [
                     {"value": "read-only", "name": "Read only"},
                     {"value": "workspace-write", "name": "Work in the workspace"},
+                    {"value": "permission-profile:essorun", "name": "Essorun sandbox"},
                     {"value": "acceptEdits", "name": "Accept edits"},
                 ]},
             {"id": "model", "name": "Model", "category": "model", "type": "select",

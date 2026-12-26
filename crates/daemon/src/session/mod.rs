@@ -1,8 +1,7 @@
 //! One session: its workspace, its agent and the messages to it.
 //!
-//! A task of its own takes care of each session, and only this task changes it.
-//! Requests come to it one after the other, so two devices never disturb each
-//! other.
+//! A task of its own takes care of the work of each session. Requests about
+//! its work come to it one after the other.
 //!
 //! # A message never reaches the agent twice, and finished work is never lost
 //!
@@ -39,7 +38,7 @@
 //! one. It cannot lose `sending`, `done` or a new message.
 //!
 //! Before anything is sent, a new daemon ends all programs of the old one, so
-//! two agents never work in the same workspace.
+//! a recovered session does not get a second agent.
 //!
 //! An agent that ends or hangs while the daemon goes on is the same case: the
 //! message becomes `unknown`.
@@ -72,6 +71,8 @@ mod owed;
 mod prepare;
 mod run;
 mod turn;
+
+pub(crate) use open::checkout;
 
 use std::{pin::pin, sync::Arc};
 

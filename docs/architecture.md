@@ -51,8 +51,8 @@ essorun start --project my-app --agent codex "Fix the login bug"
 ```
 
 1. The tool signs and locks the command. The server passes it on.
-2. The daemon checks the signature and creates a workspace from the newest version of the main branch ([decision 0021](decisions/0021-newest-main-branch.md)).
-3. It copies the ignored files that the project needs, such as `.env`, and runs the project's setup command, such as `npm install`, [in a sandbox](decisions/0019-commands-in-a-sandbox.md). The user sets both [on the machine](decisions/0018-project-settings-on-the-machine.md), not in the project.
+2. The daemon checks the signature. For a new worktree it creates a workspace from the newest version of the main branch ([decision 0021](decisions/0021-newest-main-branch.md)).
+3. In a new worktree it copies the ignored files that the project needs, such as `.env`, and runs the project's setup command, such as `npm install`, [in a sandbox](decisions/0019-commands-in-a-sandbox.md). The user sets both [on the machine](decisions/0018-project-settings-on-the-machine.md), not in the project. When it works in the project's folder, the daemon skips these steps.
 4. It starts the agent, saves every step, and sends locked copies to the server.
 5. When the agent asks something, the session shows "needs you" until you answer.
 

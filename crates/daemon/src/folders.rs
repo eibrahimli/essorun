@@ -110,8 +110,12 @@ impl Folders {
         self.base.join("connectors")
     }
 
+    pub fn workspaces(&self) -> PathBuf {
+        self.base.join("workspaces")
+    }
+
     pub fn workspace(&self, session: &Id) -> PathBuf {
-        self.base.join("workspaces").join(session.as_str())
+        self.workspaces().join(session.as_str())
     }
 
     pub fn all_temp(&self) -> PathBuf {

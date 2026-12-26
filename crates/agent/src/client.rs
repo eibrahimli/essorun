@@ -79,14 +79,18 @@ impl Agent {
         let mut environment = clean_environment();
         environment.extend(command.env.iter().cloned());
         let home = session::Home::prepare(options.kind, &options.state, &environment)?;
-        let limits = options.limits.checked(&home)?;
+        let limits = options.limits.checked(options.kind, &home)?;
         let extra = session::environment(options.kind, &limits, options.rules.as_deref(), &home);
         let (running, stdin, stdout) =
             Running::start(command, &limits.workspace, &limits.temp, &extra)?;
         let (sender, receiver) = mpsc::unbounded_channel();
         let events = Events {
             sender,
-            guard: Arc::new(Guard::new(options.kind, running.pid())),
+            guard: Arc::new(Guard::new(
+                options.kind,
+                session::mode(options.kind, &limits),
+                running.pid(),
+            )),
         };
         let (hang_up, hung_up) = oneshot::channel::<()>();
         let (ready, connected) = oneshot::channel();
@@ -245,7 +249,7 @@ impl Agent {
         modes: Option<acp::SessionModeState>,
         options: Option<Vec<acp::SessionConfigOption>>,
     ) -> Result<OpenedSession> {
-        let wanted = session::mode(self.kind);
+        let wanted = session::mode(self.kind, &self.limits);
         let mut current = settings(options.unwrap_or_default());
         let as_setting = current
             .iter()
@@ -327,7 +331,8 @@ impl Agent {
     async fn send_now(&self, id: String, text: &str) -> Result<()> {
         // The agent may have chosen a narrower mode for the last answer.
         if self.events.guard.was_narrowed() {
-            let request = acp::SetSessionModeRequest::new(id.clone(), session::mode(self.kind));
+            let request =
+                acp::SetSessionModeRequest::new(id.clone(), session::mode(self.kind, &self.limits));
             let answer = self.connection.send_request(request).block_task();
             self.wait(ASK, "set the mode", answer).await?;
             self.events.guard.start();

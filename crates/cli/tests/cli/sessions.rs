@@ -338,3 +338,35 @@ fn mistakes_have_clear_texts() {
     let list = machine.essorun(&["list"]).good();
     assert!(list.contains("no sessions"), "{list}");
 }
+
+#[test]
+fn rename_and_start_without_a_new_worktree() {
+    let machine = Machine::running();
+    let started = machine
+        .essorun(&[
+            "start",
+            "--project",
+            "my-app",
+            "--agent",
+            "codex",
+            "--no-new-worktree",
+            "say hello",
+        ])
+        .good();
+    let session = started
+        .split("essorun open ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert!(machine.settled(session).contains("your own changes"));
+    machine.essorun(&["archive", session]).good();
+    machine.essorun(&["rename", session, "A new name"]).good();
+    assert!(
+        machine
+            .essorun(&["list", "--archived"])
+            .good()
+            .contains("A new name")
+    );
+}

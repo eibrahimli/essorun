@@ -84,6 +84,25 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             let session = session.id;
             tool.simply(Request::Cancel { session }, done).await
         }
+        Command::Rename { session, name } => {
+            let session = tool.find(&session).await?.id;
+            let reply = tool
+                .line
+                .ask(&Request::Rename {
+                    session,
+                    title: name,
+                })
+                .await?;
+            let Reply::Session(info) = &reply else {
+                return Err(strange());
+            };
+            if tool.json {
+                screen::json(&reply);
+            } else {
+                screen::line(&format!("The session is now named \"{}\".", info.title));
+            }
+            Ok(())
+        }
         Command::Archive { session } => {
             let session = tool.find(&session).await?.id;
             tool.simply(Request::Archive { session }, "The session is archived.")
@@ -205,6 +224,7 @@ impl Tool {
             project: start.project,
             agent: start.agent,
             message: start.message,
+            new_worktree: !start.no_new_worktree,
             settings: start.set.into_iter().collect::<BTreeMap<_, _>>(),
         });
         let reply = self.line.ask(&request).await?;

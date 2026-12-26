@@ -18,6 +18,7 @@ mod stage;
 mod work;
 
 pub use git::spawn;
+pub use place::Checkout;
 pub use publish::{PushedBranch, PushedBranches, RemovedBranch};
 pub use pull_request::{PullRequest, harmless, quoted};
 
@@ -221,7 +222,7 @@ impl Project {
         git::spawn(async move {
             let done = place::create(&project, &folder, &branch, copy, start).await;
             if let Err(Ok((workspace, _))) = answer.send(done) {
-                let _ = place::remove(&project, &workspace).await;
+                let _ = place::remove_created(&project, &workspace).await;
             }
         });
         waiting.await.map_err(|_| stopped())?
@@ -373,18 +374,19 @@ impl Project {
     /// When the user moved the project, open it at its new place and call this
     /// there: it still knows its workspaces. When it is gone for good, see
     /// [`Self::forget`].
-    pub async fn remove(&self, workspace: &Workspace) -> Result<()> {
-        let (project, workspace) = (self.clone(), workspace.clone());
-        to_the_end(async move { place::remove(&project, &workspace).await }).await
+    pub async fn remove(&self, workspace: &Workspace, root: &Path) -> Result<()> {
+        let (project, workspace, root) = (self.clone(), workspace.clone(), root.to_owned());
+        to_the_end(async move { place::remove(&project, &workspace, &root).await }).await
     }
 
     /// Deletes only the folder of a workspace whose project is gone
     /// ([`Error::ProjectGone`]), or whose place was taken by a project that does
-    /// not know it ([`Error::NotAWorkspace`]). Nobody can check any more that the
-    /// folder is ours, so the caller must have made it. Work in it is lost.
-    pub async fn forget(&self, workspace: &Workspace) -> Result<()> {
-        let (project, workspace) = (self.clone(), workspace.clone());
-        to_the_end(async move { place::forget(&project, &workspace).await }).await
+    /// not know it ([`Error::NotAWorkspace`]). Work in it is lost.
+    /// Both removal methods require a direct child of the caller's trusted
+    /// workspace root.
+    pub async fn forget(&self, workspace: &Workspace, root: &Path) -> Result<()> {
+        let (project, workspace, root) = (self.clone(), workspace.clone(), root.to_owned());
+        to_the_end(async move { place::forget(&project, &workspace, &root).await }).await
     }
 }
 

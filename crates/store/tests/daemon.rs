@@ -104,6 +104,7 @@ fn new_session(message: &str) -> NewSession {
         project: "my-app".into(),
         agent: "codex".into(),
         message: message.into(),
+        new_worktree: true,
         settings: BTreeMap::from([("model".into(), "small".into())]),
     }
 }
@@ -772,4 +773,23 @@ fn a_full_disk_changes_nothing() {
     place.store.limit_size(1 << 20).unwrap();
     place.store.add(&id, &[text("fits")], at(3)).unwrap();
     assert_eq!(place.entries(&id).len(), before.len() + 1);
+}
+
+#[test]
+fn opening_a_step_two_database_keeps_old_sessions_in_worktrees() {
+    let mut place = Place::new();
+    let id = place.ready();
+    let file = place.file();
+    let db = rusqlite::Connection::open(&file).unwrap();
+    let version: u32 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    if version == 3 {
+        db.execute_batch("ALTER TABLE sessions DROP COLUMN new_worktree; PRAGMA user_version = 2")
+            .unwrap();
+    }
+    drop(db);
+    let opened = DaemonStore::open(&file).unwrap();
+    let info = opened.session(&id).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(info).unwrap()["new_worktree"], true);
 }

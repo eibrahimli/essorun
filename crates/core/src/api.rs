@@ -44,7 +44,7 @@ pub enum Request {
         project: String,
     },
 
-    /// Makes a workspace, starts the agent and sends the message.
+    /// Starts the agent in the chosen workspace and sends the message.
     Start(NewSession),
     Sessions {
         archived: bool,
@@ -92,14 +92,20 @@ pub enum Request {
         setting: String,
         value: String,
     },
+    /// Changes the title shown in Essorun.
+    Rename {
+        session: Id,
+        title: String,
+    },
     Archive {
         session: Id,
     },
     Unarchive {
         session: Id,
     },
-    /// Removes the conversation and the workspace for good. Work that is not
-    /// merged yet is refused with [`Problem::UnmergedWork`], unless `anyway`.
+    /// Removes the conversation. A separate workspace is also removed. Work
+    /// that is not merged yet is refused with [`Problem::UnmergedWork`], unless
+    /// `anyway`.
     Delete {
         session: Id,
         anyway: bool,
@@ -245,9 +251,16 @@ pub struct NewSession {
     /// `codex` or `claude-code`.
     pub agent: String,
     pub message: String,
+    /// Use a separate Git worktree. Otherwise work in the project's checkout.
+    #[serde(default = "yes")]
+    pub new_worktree: bool,
     /// What the user chose, such as `model` and its value.
     #[serde(default)]
     pub settings: BTreeMap<String, String>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,14 +302,17 @@ pub struct SessionInfo {
     pub id: Id,
     pub project: String,
     pub agent: String,
-    /// The first line of the first message.
+    /// The first line of the first message, until the user renames it.
     pub title: String,
     pub state: SessionState,
     pub archived: bool,
     pub created: Moment,
     pub changed: Moment,
+    /// Empty when the session started in a checkout with a detached HEAD.
     pub branch: String,
     pub workspace: PathBuf,
+    #[serde(default = "yes")]
+    pub new_worktree: bool,
     /// The run of a job to which this session belongs.
     #[serde(default)]
     pub run: Option<Id>,

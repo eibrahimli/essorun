@@ -1,6 +1,6 @@
 //! Starting the agent of a session and opening its conversation.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use essorun_agent::{
     Agent, AgentEvent, AgentKind, Error, OpenedSession, SessionLimits, Setting, StartOptions,
@@ -8,7 +8,7 @@ use essorun_agent::{
 };
 use essorun_core::id::Id;
 use essorun_store::daemon::{Details, Program};
-use essorun_workspace::Project;
+use essorun_workspace::{Checkout, Project};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::{folders, hub::Hub, log, point};
@@ -111,14 +111,18 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
     let kind = AgentKind::from_id(&info.agent).ok_or("Essorun does not know this agent")?;
     // An agent does not always notice itself that its sandbox does not work.
     let command = hub.agent_for_session(kind).await?;
-    let project = open_project(&hub, &info.project, Needs::Nothing).await;
-    let project = project.map_err(|error| error.to_string())?;
     let start = details.start_commit.as_deref().unwrap_or_default();
     // From the commit and not from the workspace, which an agent can change.
-    let rules = project
-        .read(start, kind.rules_file())
-        .await
-        .map_err(|error| error.to_string())?;
+    let file = kind.rules_file();
+    let (rules, read_only) = if info.new_worktree {
+        let project = open_project(&hub, &info.project, Needs::Nothing).await;
+        let project = project.map_err(|error| error.to_string())?;
+        (project.read(start, file).await, vec![project.git_folder])
+    } else {
+        let checkout = saved_checkout(&hub, &info.workspace).await?;
+        (checkout.read(start, file).await, checkout.git_paths)
+    };
+    let rules = rules.map_err(|error| error.to_string())?;
     let temp = hub.folders.temp(&info.id);
     folders::make(&temp).map_err(|error| error.to_string())?;
     let options = StartOptions {
@@ -126,7 +130,7 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
         limits: SessionLimits {
             workspace: info.workspace.clone(),
             temp,
-            read_only: vec![project.git_folder],
+            read_only,
             hidden: vec![hub.folders.private()],
         },
         state: hub.folders.agents(),
@@ -222,6 +226,34 @@ pub enum Needs {
     /// The session has its workspace already. It must stay usable when the user
     /// gives the main branch another name.
     Nothing,
+}
+
+/// A checkout is safe to open only when it is apart from Essorun's data.
+pub async fn checkout(hub: &Hub, folder: &Path) -> Result<Checkout, String> {
+    let folder = folder.canonicalize().map_err(|error| error.to_string())?;
+    let base = hub.folders.base();
+    if base.starts_with(&folder) || folder.starts_with(base) {
+        return Err("this project contains Essorun's own folder or is inside it".into());
+    }
+    let checkout = Checkout::open(&folder)
+        .await
+        .map_err(|error| error.to_string())?;
+    if checkout
+        .git_paths
+        .iter()
+        .any(|path| path.starts_with(base) || base.starts_with(path))
+    {
+        return Err("the project's Git data overlaps Essorun's own folder".into());
+    }
+    Ok(checkout)
+}
+
+pub async fn saved_checkout(hub: &Hub, folder: &Path) -> Result<Checkout, String> {
+    let checkout = checkout(hub, folder).await?;
+    if checkout.folder != folder {
+        return Err("the project's folder has moved".into());
+    }
+    Ok(checkout)
 }
 
 /// Finds the project of a session on the disk.

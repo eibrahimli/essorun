@@ -241,7 +241,7 @@ async fn work_keeps_only_changes_between_commands_and_survives_gc() {
                 .status
                 .success()
         );
-        project.remove(&workspace).await.unwrap();
+        project.remove(&workspace, &sample.workspaces()).await.unwrap();
         assert!(!Path::new(&private).exists());
     })
     .await;
@@ -587,8 +587,12 @@ impl Sample {
         Project::open(&self.project, None, &[]).await.unwrap()
     }
 
+    fn workspaces(&self) -> PathBuf {
+        self.folder.join("workspaces")
+    }
+
     fn place(&self, name: &str) -> PathBuf {
-        self.folder.join("workspaces").join(name)
+        self.workspaces().join(name)
     }
 
     async fn workspace(&self, copy: &[&str]) -> (Project, Workspace) {
@@ -858,7 +862,10 @@ async fn a_workspace_starts_from_the_newest_commit() {
     fs::write(folder.join("file"), "agent").unwrap();
     project.commit(&workspace, "work").await.unwrap().unwrap();
     project.unmerged(&workspace).await.unwrap();
-    project.remove(&workspace).await.unwrap();
+    project
+        .remove(&workspace, &sample.workspaces())
+        .await
+        .unwrap();
     assert!(!folder.exists());
     same(&sample.picture(), &before);
 }
@@ -967,7 +974,10 @@ async fn a_fetch_changes_only_the_branch_of_the_remote() {
     let before = sample.picture();
     let (project, workspace) = sample.workspace(&[]).await;
     assert!(workspace.folder.join("newer").exists());
-    project.remove(&workspace).await.unwrap();
+    project
+        .remove(&workspace, &sample.workspaces())
+        .await
+        .unwrap();
     same(&sample.picture(), &before);
     assert!(!opened.exists());
     // Without our settings, both happen.
@@ -1038,7 +1048,10 @@ async fn nothing_is_left_when_nobody_waits() {
         let create = project.create(&place, "new", &[]);
         let limit = Duration::from_millis(15 * step);
         if let Ok(made) = tokio::time::timeout(limit, create).await {
-            project.remove(&made.unwrap().0).await.unwrap();
+            project
+                .remove(&made.unwrap().0, &sample.workspaces())
+                .await
+                .unwrap();
         }
         // The rest happens in the background.
         let metrics = tokio::runtime::Handle::current().metrics();
@@ -1115,7 +1128,10 @@ async fn a_false_git_folder_starts_nothing() {
     let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
     let list = sample.git(&format!("show --format= --name-only {commit}"));
     assert_eq!(list, "new");
-    project.remove(&workspace).await.unwrap();
+    project
+        .remove(&workspace, &sample.workspaces())
+        .await
+        .unwrap();
     assert!(!opened.exists());
 }
 
@@ -1516,8 +1532,11 @@ async fn files_that_agents_leave_behind_do_not_matter() {
     assert_eq!(list, ".mcp.json\n.vscode");
     let place = sample.place("b");
     let (other, _) = project.create(&place, "b", &[]).await.unwrap();
-    project.remove(&other).await.unwrap();
-    project.remove(&workspace).await.unwrap();
+    project.remove(&other, &sample.workspaces()).await.unwrap();
+    project
+        .remove(&workspace, &sample.workspaces())
+        .await
+        .unwrap();
     assert!(!folder.exists() && !git.join("worktrees").exists());
 }
 
@@ -1545,7 +1564,10 @@ async fn it_counts_what_would_be_lost() {
     // The user deleted the folder.
     fs::remove_dir_all(&workspace.folder).unwrap();
     assert_eq!(count().await, (0, 0));
-    project.remove(&workspace).await.unwrap();
+    project
+        .remove(&workspace, &sample.workspaces())
+        .await
+        .unwrap();
     assert_eq!(sample.git("branch --list 'essorun/*'"), "");
 }
 
@@ -1572,14 +1594,16 @@ async fn it_removes_only_its_own_workspace() {
         (folder.clone(), "main"),
         (sample.folder.clone(), "main"),
     ] {
-        let result = project.remove(&as_workspace(&place, branch)).await;
+        let result = project
+            .remove(&as_workspace(&place, branch), &sample.workspaces())
+            .await;
         assert!(result.is_err(), "{}", place.display());
         assert!(place.exists());
     }
     same(&sample.picture(), &before);
     // The user looks at the branch in the original folder.
     sample.git("switch -q --ignore-other-worktrees essorun/job/a");
-    assert!(reason(project.remove(&workspace).await).contains("is open in"));
+    assert!(reason(project.remove(&workspace, &sample.workspaces()).await).contains("is open in"));
     assert!(folder.exists());
     sample.git("switch -q main");
 
@@ -1598,7 +1622,10 @@ async fn it_removes_only_its_own_workspace() {
     );
     // The user pushed the branch by hand.
     sample.git("config branch.essorun/job/a.remote origin");
-    project.remove(&workspace).await.unwrap();
+    project
+        .remove(&workspace, &sample.workspaces())
+        .await
+        .unwrap();
     assert!(!folder.exists());
     assert_eq!(fs::read(outside.join("key")).unwrap(), b"gold");
     assert_eq!(
@@ -1608,7 +1635,10 @@ async fn it_removes_only_its_own_workspace() {
     assert!(!sample.git("config --local --list").contains("essorun"));
     assert!(sample.folder.join("own/file").exists());
     // A second time does no harm.
-    project.remove(&workspace).await.unwrap();
+    project
+        .remove(&workspace, &sample.workspaces())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1618,14 +1648,16 @@ async fn a_workspace_of_a_project_that_is_gone_can_be_forgotten() {
     let (project, workspace) = sample.workspace(&[]).await;
     let folder = &workspace.folder;
     // Not while the project is there.
-    assert!(reason(project.forget(&workspace).await).contains("is still there"));
+    assert!(
+        reason(project.forget(&workspace, &sample.workspaces()).await).contains("is still there")
+    );
     let moved = sample.folder.join("moved");
     fs::rename(&sample.project, &moved).unwrap();
 
     let gone = |result: Result<(), Error>| {
         assert!(matches!(result, Err(Error::ProjectGone(folder)) if folder == project.folder));
     };
-    gone(project.remove(&workspace).await);
+    gone(project.remove(&workspace, &sample.workspaces()).await);
     gone(project.unmerged(&workspace).await.map(drop));
     gone(project.commit(&workspace, "work").await.map(drop));
     gone(project.read("main", "file").await.map(drop));
@@ -1642,7 +1674,10 @@ async fn a_workspace_of_a_project_that_is_gone_can_be_forgotten() {
     fs::create_dir(&sample.project).unwrap();
     sh(&sample.project, "git init -q -b main . && touch mine");
     let before = sample.picture();
-    let error = project.remove(&workspace).await.unwrap_err();
+    let error = project
+        .remove(&workspace, &sample.workspaces())
+        .await
+        .unwrap_err();
     assert!(matches!(error, Error::NotAWorkspace(_)));
 
     let outside = sample.folder.join("outside");
@@ -1660,16 +1695,25 @@ async fn a_workspace_of_a_project_that_is_gone_can_be_forgotten() {
             folder: wrong.to_owned(),
             ..workspace.clone()
         };
-        assert!(project.forget(&wrong).await.is_err());
+        assert!(project.forget(&wrong, &sample.workspaces()).await.is_err());
     }
-    project.forget(&workspace).await.unwrap();
-    project.forget(&workspace).await.unwrap();
+    project
+        .forget(&workspace, &sample.workspaces())
+        .await
+        .unwrap();
+    project
+        .forget(&workspace, &sample.workspaces())
+        .await
+        .unwrap();
     assert!(!folder.exists());
     assert_eq!(fs::read(outside.join("key")).unwrap(), b"gold");
     same(&sample.picture(), &before);
     // The work that was committed is still in the project that was moved.
     assert_eq!(sh(&moved, "git show essorun/job/a:new"), "x");
-    found.remove(&workspace).await.unwrap();
+    found
+        .remove(&workspace, &sample.workspaces())
+        .await
+        .unwrap();
     assert!(
         !plain(&moved, "git rev-parse --verify essorun/job/a")
             .status
@@ -1694,6 +1738,7 @@ async fn many_sessions_can_begin_at_the_same_time() {
             .map(|number| {
                 let name = format!("{round}-{number}");
                 let (project, place) = (project.clone(), sample.place(&name));
+                let root = sample.workspaces();
                 tokio::spawn(async move {
                     let made = project
                         .create(&place, &format!("essorun/{name}"), &[])
@@ -1703,7 +1748,7 @@ async fn many_sessions_can_begin_at_the_same_time() {
                     let commit = project.commit(&workspace, &name).await.unwrap().unwrap();
                     let text = project.read(&commit, "new").await.unwrap();
                     assert_eq!(text, Some(name));
-                    project.remove(&workspace).await.unwrap();
+                    project.remove(&workspace, &root).await.unwrap();
                     (workspace.start, source)
                 })
             })
@@ -1734,7 +1779,7 @@ async fn names_can_hold_any_sign() {
         fs::rename(&sample.project, &project).unwrap();
         fs::write(project.join(name), "gold").unwrap();
         let project = Project::open(&project, None, &[]).await.unwrap();
-        let place = sample.folder.join("w").join(name);
+        let place = sample.place(name);
         let made = project.create(&place, "new", &[name.into()]).await;
         let (workspace, _) = made.unwrap();
         assert_eq!(fs::read(place.join(name)).unwrap(), b"gold");
@@ -1753,7 +1798,10 @@ async fn names_can_hold_any_sign() {
         assert_eq!(count.trim(), "11", "{name}");
         let lost = project.unmerged(&workspace).await.unwrap();
         assert_eq!((lost.commits, lost.files), (1, 0));
-        project.remove(&workspace).await.unwrap();
+        project
+            .remove(&workspace, &sample.workspaces())
+            .await
+            .unwrap();
         assert!(!place.exists());
     }
 }
@@ -2037,7 +2085,10 @@ async fn how_long_a_session_waits() {
     lap("count");
     project.commit(&workspace, "work").await.unwrap().unwrap();
     lap("commit");
-    project.remove(&workspace).await.unwrap();
+    project
+        .remove(&workspace, &sample.workspaces())
+        .await
+        .unwrap();
     lap("remove");
     common::say(&format!("TIMES: {}", times.join(", ")));
 }
@@ -3028,4 +3079,56 @@ async fn nothing_is_committed_in_the_middle_of_a_merge_by_hand() {
         );
     })
     .await;
+}
+
+#[tokio::test]
+async fn removal_refuses_folders_outside_the_workspace_root() {
+    let sample = Sample::in_temp();
+    let project = sample.open().await;
+    let root = sample.workspaces();
+    fs::create_dir(&root).unwrap();
+    let outside = sample.folder.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), b"keep me").unwrap();
+    let workspace = Workspace {
+        folder: outside.clone(),
+        branch: "main".into(),
+        start: String::new(),
+    };
+    assert!(project.remove(&workspace, &root).await.is_err());
+    assert!(project.forget(&workspace, &root).await.is_err());
+    let link = root.join("link");
+    symlink(&outside, &link).unwrap();
+    let linked = Workspace {
+        folder: link,
+        ..workspace
+    };
+    assert!(project.remove(&linked, &root).await.is_err());
+    assert!(project.forget(&linked, &root).await.is_err());
+    assert_eq!(fs::read(outside.join("file")).unwrap(), b"keep me");
+}
+
+#[tokio::test]
+async fn reading_rules_in_the_project_folder_does_not_fetch_missing_blobs() {
+    let sample = Sample::in_temp();
+    sample.git("config uploadpack.allowFilter true");
+    sh(
+        &sample.folder,
+        r#"git clone -q --filter=blob:none --no-checkout "file://$(pwd)/project" partial"#,
+    );
+    let folder = sample.folder.join("partial");
+    let objects = || {
+        sh(
+            &folder,
+            "git cat-file --batch-all-objects --batch-check='%(objecttype)'",
+        )
+    };
+    let before = objects();
+    assert!(!before.contains("blob"), "{before}");
+    let project_folder = essorun_workspace::Checkout::open(&folder).await.unwrap();
+    let rules = project_folder
+        .read(&project_folder.commit, "AGENTS.md")
+        .await;
+    assert_eq!(objects(), before);
+    assert!(!matches!(rules, Ok(Some(_))), "{rules:?}");
 }
