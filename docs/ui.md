@@ -11,7 +11,7 @@ This page describes how the apps look and work. The reasons are in the [decision
 | Look | [Compact and slightly rounded](decisions/0039-compact-look.md), with a dark and a light version of every screen |
 | Colours | Black, white and grey. Colour only shows a status, except in [changed lines of code](decisions/0040-green-and-red-lines.md) |
 | Own character | [The three bands of the logo](decisions/0038-bands-show-the-status.md) show the status |
-| Sessions | An agent is shown as a chat. One button opens its terminal |
+| Sessions | An agent is shown as a chat. On the Mac, a session can also be [a terminal](decisions/0056-chat-or-terminal.md) |
 | Phone | Made for [quick answers](decisions/0035-phone-for-quick-answers.md). It opens with the "Needs you" list, then the sessions that are still running |
 | Mac | [Tabs, in a window that can be split freely](decisions/0055-split-the-window-freely.md). It opens with the last session |
 
@@ -81,6 +81,8 @@ A small mark made of three bands stands next to every session and run.
 | Skipped | Only outlines | None |
 | Nothing is running | All three, pale | None |
 
+A [terminal](decisions/0056-chat-or-terminal.md) has a terminal icon instead of a mark.
+
 A word or a heading says the same, so nobody has to rely on colour alone. An interrupted job uses the mark of "Needs you". The small rows of the last runs of a job show only marks. Each result has its own shape there, and the page of the job has the words.
 
 ## The Mac app
@@ -103,9 +105,9 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 └───────────────┴──────────────────────────────┴ ─ ─ ─ ─ ─ ─ ┘
 ```
 
-- Each tab is a session, the changed files of a session, a project, the jobs or the settings.
+- Each tab is a session, a terminal, the changed files of a session, a project, the jobs or the settings.
 - Dragging a tab, or a session from the list, [splits the window](decisions/0055-split-the-window-freely.md). An outline shows where it will land.
-- The terminal takes the place of the conversation, and a button leads back to the chat.
+- The button **Terminal** of a chat [opens a copy of the conversation](decisions/0056-chat-or-terminal.md) in the agent's own terminal, or a plain terminal below the chat.
 - The message box shows the machine, the permission mode, the model and the reasoning. It is the same on the phone, without the machine.
 
 ## The phone app
@@ -132,6 +134,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 
 - [Three buttons at the bottom](decisions/0036-three-places-on-the-phone.md) lead to the main places. The icon at the top opens machines and settings.
 - The round button starts a new session.
+- The terminal takes the place of the conversation, and a button leads back to the chat. This is the [first idea](open-questions.md#apps), and the Mac app works differently now.
 - The terminal has an extra row of keys, such as Esc, Ctrl and the arrows, because a phone keyboard does not have them.
 
 ## How things work
@@ -143,7 +146,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 | Pictures and files | You can [add them to a message](decisions/0053-pictures-and-files-in-a-message.md) with **+**. They appear above the text |
 | A working agent | You see what it is doing, and you can [stop it](decisions/0049-stop-a-working-agent.md) |
 | Menu of a session | [Rename, archive or delete it](decisions/0054-rename-a-session.md). It opens with a right click on the Mac, and by holding a finger on the session on the phone |
-| New session | [One message box](decisions/0042-one-message-box.md), with buttons for the project, machine, agent, model, reasoning and [permission mode](#permission-modes). They are already filled in |
+| New session | [One message box](decisions/0042-one-message-box.md), with buttons for the project, machine, agent, model, reasoning and [permission mode](#permission-modes). They are already filled in. On the Mac, a switch above it changes from Chat to [Terminal](decisions/0056-chat-or-terminal.md) |
 | A machine that is asleep | [Nothing is sent to it](decisions/0043-no-work-for-a-sleeping-machine.md), and the VPS is offered |
 | Jobs | [One row for each job](decisions/0044-one-row-for-each-job.md). Its page shows all runs, and there you can [pause or delete the job](decisions/0050-pause-or-delete-a-job.md). An open lock marks a job [with YOLO](decisions/0052-permission-modes-for-jobs.md) |
 | Changed files | You can [comment on a line](decisions/0045-comment-on-a-line.md). There is no code editor |
@@ -175,12 +178,12 @@ This list was checked on 25 December 2026. OpenCode and Antigravity CLI were ask
 
 ## Which screens are drawn
 
-There are 59 screens for the phone and 37 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
+There are 59 screens for the phone and 42 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
 
 | Group | Phone | Mac |
 | --- | --- | --- |
-| Main | Home, home with a long question, conversation, more choices, add a picture or file, a message with pictures and a file, a working agent, changed files, comment on a line, terminal, terminal with keyboard | Main window, more choices, a message with pictures and a file, two agents, four parts, drag a session to split, menu of a tab, changed files, terminal |
-| New session | New session, choose a machine, an agent, a model and the reasoning, permission modes of each of the five agents, warning before YOLO, new session with YOLO | New session with the list of models, choose the reasoning, choose the permission mode, warning before YOLO |
+| Main | Home, home with a long question, conversation, more choices, add a picture or file, a message with pictures and a file, a working agent, changed files, comment on a line, terminal, terminal with keyboard | Main window, more choices, a message with pictures and a file, two agents, four parts, drag a session to split, menu of a tab, changed files, terminal button of a chat, copy of a chat in a terminal, plain terminal below a chat |
+| New session | New session, choose a machine, an agent, a model and the reasoning, permission modes of each of the five agents, warning before YOLO, new session with YOLO | New session with the list of models, choose the reasoning, choose the permission mode, warning before YOLO, new session with Terminal, an agent in its own terminal, plain terminal |
 | Projects | Projects, menu of a session, rename a session, delete a session, project settings | Project, project settings, menu of a session, rename a session |
 | Jobs | Jobs, one job, pause or delete a job, a failed run, new job, permission mode of a job, save a job with YOLO | Jobs, new job, save a job with YOLO |
 | First start | Welcome, recovery key, check the words, add a machine with the camera, add a machine with a typed code, machine added | Welcome, recovery key, check the words, add a machine, connect this Mac |

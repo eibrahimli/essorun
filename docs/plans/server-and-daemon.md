@@ -41,7 +41,7 @@ Each step ends with something you can try.
 
 ## Not in this plan
 
-The Mac and Android apps, phone notifications, the terminal view, moving a running session between machines, a web app and a hosted service.
+The Mac and Android apps, phone notifications, [terminals](../decisions/0056-chat-or-terminal.md), moving a running session between machines, a web app and a hosted service.
 
 ## Notes for the builder
 

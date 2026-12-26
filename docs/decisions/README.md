@@ -64,6 +64,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0053](0053-pictures-and-files-in-a-message.md) | A message can contain pictures and files | At most 10, and 20 MB together |
 | [0054](0054-rename-a-session.md) | A session can be renamed from its menu | A right click on the Mac, holding a finger on the phone |
 | [0055](0055-split-the-window-freely.md) | The Mac window can be split freely | Drag a tab or a session, and an outline shows where it lands |
+| [0056](0056-chat-or-terminal.md) | A new session is a chat or a terminal | An agent in its own terminal, or a plain one |
 
 ## Adding a decision
 
