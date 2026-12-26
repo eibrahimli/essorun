@@ -80,7 +80,7 @@ Real Codex (`gpt-6-luna`) and Claude Code (Haiku) ran in the terminal, in a smal
 
 What M7 has to know:
 
-- **Closing needs care.** A Mac does not let a program end while its last output is unread. Without a helper that reads it, closed terminals stayed in the background. The proof reads the rest, and ends the program by force after 2 seconds.
+- **Closing needs care.** A Mac does not let a program end while its last output is unread. Without a helper that reads it, closed terminals stayed in the background. The proof reads the rest, and ends the program by force after 2 seconds. The helper has to read often, because macOS gives only about 1 KB at a time. With a pause of 5 ms after each part, the check on GitHub ended a program too early.
 - A child program that leaves the group of the terminal can survive.
 - Programs in the terminal inherit some open files of the app. The daemon should close them first.
 - An agent in the terminal cannot copy text to the clipboard of the Mac by itself. This is off, because any program could do it.
