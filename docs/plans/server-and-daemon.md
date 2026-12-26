@@ -17,12 +17,12 @@ From the command line on the Mac, with the work running on the VPS, a user can:
 5. **Survive a restart:** the VPS restarts in the middle of a job. Nothing runs twice, and the user can see what happened.
 6. **Stay private:** the server's database contains no readable text from the chats.
 
-**It has failed if** a job runs twice, an agent changes files outside its workspace, finished work is lost, or the server can read the user's text.
+**It has failed if** a job runs twice, an agent changes files outside its workspace unless the user chose [YOLO](../security.md#yolo), finished work is lost, or the server can read the user's text.
 
 ## Two risks, checked first
 
 1. **Memory.** The daemon needs no Node.js, but the ready-made connectors for Codex and Claude Code do. Step 1 measures how much memory one session uses. If it is too much, Essorun uses the agent's own built-in interface instead, where there is one. The daemon itself should use less than 50 MB while no agent is running.
-2. **Staying inside the workspace.** During a job, an agent works freely, but only inside its own workspace. Step 1 tests whether Codex and Claude Code really stay there. If an agent cannot be limited, its jobs ask before they run commands.
+2. **Staying inside the workspace.** During a job, an agent works freely, but only inside its own workspace. Step 1 tests whether Codex and Claude Code really stay there. If an agent cannot be limited, its jobs ask before they run commands. If the user chooses [YOLO](../security.md#yolo), the agent can work outside its workspace without asking.
 
 ## Steps
 
