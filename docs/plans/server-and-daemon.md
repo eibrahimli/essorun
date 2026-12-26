@@ -36,7 +36,7 @@ Each step ends with something you can try.
 | **4. Shared core** | Keys, locking, signatures and the recovery key | A made-up command is refused |
 | **5. Server** | Pairing over the private network, passing messages, locked copies | Control the VPS from the Mac |
 | **6. Trouble test** | Restarts, lost connections and repeated messages | Restart the VPS in the middle of a job |
-| **7. More agents** | OpenCode, Antigravity CLI and Gemini CLI | The same commands with each agent |
+| **7. More agents and permission modes** | OpenCode, Antigravity CLI and Gemini CLI. The [permission modes](../ui.md#permission-modes) of all five agents, for sessions and jobs | The same commands with each agent, in each of its modes |
 | **8. Final check** | The six points above, with a real project | The maintainer decides whether it is finished |
 
 ## Not in this plan
@@ -65,5 +65,5 @@ Each step has its own pull request, and each one builds on the one before it.
 | 4. Shared core | Built. Findings of the review are being fixed |
 | 5. Server | Not started |
 | 6. Trouble test | Not started |
-| 7. More agents | Not started |
+| 7. More agents and permission modes | Not started |
 | 8. Final check | Not started |
