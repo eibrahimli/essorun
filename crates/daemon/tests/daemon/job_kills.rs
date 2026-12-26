@@ -17,7 +17,6 @@ use serde_json::json;
 use crate::{
     jobs::{DAY, Jobs, job, pull_request},
     machine::{Machine, alive, eventually, eventually_within, git},
-    pull_requests::{gh_pid, silent_gh},
 };
 
 /// The check wants a file that the agent makes only after the first check, so the
@@ -409,12 +408,14 @@ fn a_stopped_check_leaves_nothing_running() {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_killed_daemon_leaves_no_gh_behind() {
+    use crate::pull_requests;
+
     let mut jobs = Jobs::new(None, json!({"look": 60000}));
-    silent_gh(&jobs);
+    pull_requests::silent_gh(&jobs);
     let job = pull_request("write new x");
     jobs.add(&job);
     jobs.set_clock(15);
-    let gh = gh_pid(&jobs);
+    let gh = pull_requests::gh_pid(&jobs);
     jobs.machine.kill();
     jobs.machine.start();
     let still_there = alive(gh);
