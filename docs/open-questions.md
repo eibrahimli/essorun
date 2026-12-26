@@ -45,6 +45,8 @@ The [drawings of the apps](ui.md) also contain these suggestions. Which of them 
 - A new session starts in a mode that asks before risky steps: Workspace access for Codex, Accept edits for Claude Code and Antigravity CLI, Auto Edit for Gemini CLI, and Ask for OpenCode. The normal mode of OpenCode, Build, asks almost nothing.
 - YOLO counts for one session only. The next one starts in the normal way again.
 - Choosing YOLO for a session shows a warning first. The texts of both warnings, for a session and for a job, are suggestions too.
+- A part of the [split Mac window](decisions/0055-split-the-window-freely.md) is never smaller than about 280 × 160.
+- The Mac app opens with the same parts and tabs as last time.
 
 ## Logo and name
 
