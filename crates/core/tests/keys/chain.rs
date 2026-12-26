@@ -517,6 +517,8 @@ fn the_first_link_has_rules_too() {
     assert_eq!(try_it(&|_| (), words), Ok(()));
     assert_eq!(try_it(&|_| (), None), Err(BAD));
     assert_eq!(try_it(&|link| link.before = [5; 32], words), Err(BAD));
+    let second = |link: &mut Link| (link.number, link.past) = (2, Vec::new());
+    assert_eq!(try_it(&second, words), Err(BAD));
     let more = || new_member(signing);
     assert_eq!(try_it(&|link| link.machines.push(more()), words), Err(BAD));
     assert_eq!(try_it(&|link| link.devices.push(more()), words), Err(BAD));
