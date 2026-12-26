@@ -17,12 +17,12 @@ From the command line on the Mac, with the work running on the VPS, a user can:
 5. **Survive a restart:** the VPS restarts in the middle of a job. Nothing runs twice, and the user can see what happened.
 6. **Stay private:** the server's database contains no readable text from the chats.
 
-**It has failed if** a job runs twice, an agent changes files outside its workspace, finished work is lost, or the server can read the user's text.
+**It has failed if** a job runs twice, an agent changes files outside its workspace unless the user chose [YOLO](../security.md#yolo), finished work is lost, or the server can read the user's text.
 
 ## Two risks, checked first
 
 1. **Memory.** The daemon needs no Node.js, but the ready-made connectors for Codex and Claude Code do. Step 1 measures how much memory one session uses. If it is too much, Essorun uses the agent's own built-in interface instead, where there is one. The daemon itself should use less than 50 MB while no agent is running.
-2. **Staying inside the workspace.** During a job, an agent works freely, but only inside its own workspace. Step 1 tests whether Codex and Claude Code really stay there. If an agent cannot be limited, its jobs ask before they run commands.
+2. **Staying inside the workspace.** During a job, an agent works freely, but only inside its own workspace. Step 1 tests whether Codex and Claude Code really stay there. If an agent cannot be limited, its jobs ask before they run commands. If the user chooses [YOLO](../security.md#yolo), the agent can work outside its workspace without asking.
 
 ## Steps
 
@@ -36,7 +36,7 @@ Each step ends with something you can try.
 | **4. Shared core** | Keys, locking, signatures and the recovery key | A made-up command is refused |
 | **5. Server** | Pairing over the private network, passing messages, locked copies | Control the VPS from the Mac |
 | **6. Trouble test** | Restarts, lost connections and repeated messages | Restart the VPS in the middle of a job |
-| **7. More agents** | OpenCode, Antigravity CLI and Gemini CLI | The same commands with each agent |
+| **7. More agents and permission modes** | OpenCode, Antigravity CLI and Gemini CLI. The [permission modes](../ui.md#permission-modes) of all five agents, for sessions and jobs | The same commands with each agent, in each of its modes |
 | **8. Final check** | The six points above, with a real project | The maintainer decides whether it is finished |
 
 ## Not in this plan
@@ -65,5 +65,5 @@ Each step has its own pull request, and each one builds on the one before it.
 | 4. Shared core | Built. Findings of the review are being fixed |
 | 5. Server | Not started |
 | 6. Trouble test | Not started |
-| 7. More agents | Not started |
+| 7. More agents and permission modes | Not started |
 | 8. Final check | Not started |
