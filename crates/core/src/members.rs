@@ -270,7 +270,10 @@ impl Roster {
         for kind in Kind::BOTH {
             let mut new = new.of(kind).iter().peekable();
             let gone = self.of(kind).iter();
-            left.extend(gone.filter(|m| new.next_if_eq(m).is_none()).map(|m| (kind, m)));
+            left.extend(
+                gone.filter(|m| new.next_if_eq(m).is_none())
+                    .map(|m| (kind, m)),
+            );
             came.extend(new.map(|m| (kind, m)));
         }
         [left, came]
@@ -498,7 +501,9 @@ impl Chain {
         let [left, came] = old.compare(new);
         let people_fit = came.len() <= 1
             && came.iter().all(|(_, m)| m.added_by == by)
-            && came.iter().all(|(_, m)| self.is_new(&m.id, m.device.signer));
+            && came
+                .iter()
+                .all(|(_, m)| self.is_new(&m.id, m.device.signer));
         // New words prove that the one who set them has them. Without this, the
         // server alone could make up a chain with the public half of the words.
         let new_words = new.words != old.words;
@@ -948,9 +953,10 @@ impl ServerState {
             let mut former = self.chain.past().former.iter();
             former.any(|(_, m)| m.device.signer == signer)
         };
-        let let_in = self.let_ins.last().filter(|(who, _)| {
-            who.signer == signer && who.number == self.head().number()
-        });
+        let let_in = self
+            .let_ins
+            .last()
+            .filter(|(who, _)| who.signer == signer && who.number == self.head().number());
         self.head()
             .role(signer)
             .or_else(|| let_in.map(|(who, _)| Role::LetIn(&who.id)))

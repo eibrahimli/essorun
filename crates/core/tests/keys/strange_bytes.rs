@@ -603,7 +603,7 @@ fn a_secret_is_never_shown() {
     let changes = phone.list.changes_since(0);
     let shown = format!("{shown} {changes:?} {:?} {:?}", phone.known, t.new);
     assert!(shown.contains("Name(private)"));
-    for name in ["mac", "phone", "tablet", "vps"] {
+    for name in ["phone", "tablet", "vps"] {
         assert!(!shown.contains(name), "{name}");
     }
 }

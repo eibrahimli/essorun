@@ -151,7 +151,10 @@ fn a_change_is_still_shown_after_a_crash() {
         panic!("two links")
     };
     assert_eq!((first.number, second.number), (shown + 1, shown + 2));
-    assert_eq!((&first.by, &first.added[..]), (&w.phone.known, &[thief][..]));
+    assert_eq!(
+        (&first.by, &first.added[..]),
+        (&w.phone.known, &[thief][..])
+    );
     assert!(second.new_main && second.added.is_empty());
     assert_eq!(w.mac.list.changes_since(second.number), []);
     // Everything from the beginning, and numbers that make no sense.

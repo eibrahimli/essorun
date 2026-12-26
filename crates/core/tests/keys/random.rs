@@ -15,7 +15,7 @@ use essorun_core::{
 };
 
 use crate::{
-    commands::runs,
+    commands::{obeys, runs},
     floods::new_member,
     forge::{Forged, LETTER, Link, M, main_secret, private},
     sessions::Session,
@@ -425,8 +425,14 @@ impl Game {
             }
             // Nobody who was removed gives an order.
             if good.kind == Kind::Machine {
-                let taken = runs(&self.phone, person);
-                assert!(now.contains(&self.phone.signer()) || taken.is_err());
+                let there = now.contains(&person.signer());
+                for bad in &self.bad {
+                    let is_device = person.list.members().devices().iter();
+                    let is_device = is_device.map(|m| m.device.signer);
+                    let is_device = is_device.collect::<Vec<_>>();
+                    let may = there && is_device.contains(&bad.signing.signer());
+                    assert_eq!(obeys(person, bad).is_ok(), may);
+                }
             }
         }
     }
@@ -487,18 +493,15 @@ impl Game {
         vps.follow(&server).unwrap();
         let new = Session::new(vps, &["new"]);
         assert!(runs(&watch, vps).is_ok());
-        assert!(runs(&self.phone, vps).is_err());
+        for bad in &self.bad {
+            assert_eq!(obeys(vps, bad), Err(Refused::UnknownDevice));
+        }
         let old = server.restore(&words).unwrap();
         self.learn(&server);
         // The keys that the bad side gave to nobody are missing for all of them.
         let complete = everybody[0].list.is_complete();
         self.count.complete += u32::from(complete);
-        for list in [
-            &everybody[0].list,
-            &everybody[1].list,
-            &watch.list,
-            &old,
-        ] {
+        for list in [&everybody[0].list, &everybody[1].list, &watch.list, &old] {
             assert_eq!(list.is_complete(), complete);
             let main = main_secret(list);
             assert!(!self.secrets.contains(&main));

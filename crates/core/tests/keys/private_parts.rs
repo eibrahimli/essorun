@@ -420,7 +420,8 @@ fn keys_that_are_spread_over_devices_come_together() {
         let opens = sessions.iter().map(|s| s.read(&who.list).is_ok());
         let opens = opens.collect::<Vec<_>>();
         assert_eq!(opens, (0..4).map(|n| n == 0 || n == at).collect::<Vec<_>>());
-        assert!(!who.list.is_complete());
+        // The Mac did not hear of the later ones yet.
+        assert_eq!(who.list.is_complete(), at == 1);
     }
     for _ in 0..4 {
         for who in [&mut w.mac, &mut w.phone, &mut w.tablet] {

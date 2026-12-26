@@ -195,8 +195,14 @@ fn whoever_has_the_words_may_look_until_the_next_change() {
     // The server still knows it after a start, and changes nothing for others.
     w.server = ServerState::from_bytes(&w.server.to_bytes()).unwrap();
     assert_eq!(w.server.role(signer), Some(Role::LetIn(&id)));
-    assert!(matches!(w.server.role(w.mac.signer()), Some(Role::Device(_))));
-    assert!(matches!(w.server.role(w.vps.signer()), Some(Role::Machine(_))));
+    assert!(matches!(
+        w.server.role(w.mac.signer()),
+        Some(Role::Device(_))
+    ));
+    assert!(matches!(
+        w.server.role(w.vps.signer()),
+        Some(Role::Machine(_))
+    ));
     let words = w.words.signing().signer();
     assert_eq!(w.server.role(words), Some(Role::Words));
     // It is no member.

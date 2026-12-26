@@ -1,10 +1,6 @@
 //! What can go wrong. No text here ever repeats something that was locked.
 
-use crate::{
-    id::Id,
-    keys::Signer,
-    members::MembersName,
-};
+use crate::{id::Id, keys::Signer, members::MembersName};
 
 /// Why something from outside does not count.
 ///

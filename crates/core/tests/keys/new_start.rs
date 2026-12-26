@@ -9,7 +9,7 @@ use essorun_core::{
 };
 
 use crate::{
-    commands::runs,
+    commands::obeys,
     forge::{Copy, Forged, main_secret, private},
     sessions::Session,
     world::{Person, World, somebody, start},
@@ -274,7 +274,12 @@ fn a_strange_old_list_gives_nothing_to_others() {
     let secret = main_secret(&other.mac.list);
     new.change(&mut w.server, Edit::NewMain);
     w.mac.follow(&w.server).unwrap();
-    let has = |who: &Person| private(&who.list).keys.iter().any(|(_, key)| *key == secret);
+    let has = |who: &Person| {
+        private(&who.list)
+            .keys
+            .iter()
+            .any(|(_, key)| *key == secret)
+    };
     assert!(has(&new) && !has(&w.mac));
     assert!(!new.has(other.mac.signer()));
     // A machine takes nothing from an old list at all.
@@ -350,11 +355,13 @@ fn after_a_backup_a_removed_phone_can_only_force_a_new_start() {
     for who in [&mut w.mac, &mut w.vps] {
         assert_eq!(who.follow(&w.server), Err(Refused::OtherMembers));
     }
-    assert!(runs(&w.phone, &w.vps).is_err());
+    let refused = Err(Refused::UnknownDevice);
+    assert_eq!(obeys(&w.vps, &w.phone.keys), refused);
     assert_eq!(session.read(&w.phone.list), Err(Refused::KeyMissing));
     let mut server = w.mac.start_again(&w.words).unwrap();
     assert_eq!(session.read(&w.mac.list).unwrap(), ["after the removal"]);
     assert_eq!(server.role(phone), Some(Role::Removed));
     let vps = w.mac.pair_again(&mut server, &w.vps);
-    assert!(runs(&w.mac, &vps).is_ok() && runs(&w.phone, &vps).is_err());
+    assert!(obeys(&vps, &w.mac.keys).is_ok());
+    assert_eq!(obeys(&vps, &w.phone.keys), refused);
 }

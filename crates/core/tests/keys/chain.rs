@@ -8,6 +8,7 @@ use essorun_core::{
     id::Id,
     keys::{DeviceId, DeviceKeys, SigningKey},
     members::{ServerState, ServerView},
+    pairing::{PairingCode, Welcome},
     recovery::RecoveryKey,
 };
 
@@ -397,7 +398,10 @@ fn words_that_counted_once_never_come_back() {
     w.mac.remove(&mut w.server, laptop.signer());
     let second = RecoveryKey::random();
     w.mac.change(&mut w.server, Edit::NewWords(&second));
-    let again = w.mac.list.change(&w.mac.keys.signing, Edit::NewWords(&w.words));
+    let again = w
+        .mac
+        .list
+        .change(&w.mac.keys.signing, Edit::NewWords(&w.words));
     assert_eq!(again, Err(CannotLock::OtherWords));
     let server = w.server.clone();
     for who in w.everybody() {
@@ -582,6 +586,37 @@ fn a_removed_phone_does_not_come_back_through_a_device_that_was_off() {
             let read = who.list.follow(&who.keys, &view, None);
             assert_eq!(read, Err(Refused::OtherMembers));
         }
+    }
+}
+
+/// From the fourth review. The removed phone adds the same new one in its own
+/// branch, and the server shows this one, or both of them mixed.
+#[test]
+fn a_new_member_cannot_be_shown_a_branch_with_a_removed_phone() {
+    let mut w = World::new();
+    let mut other = w.server.clone();
+    let phone = w.phone.signer();
+    w.mac.remove(&mut w.server, phone);
+    for kind in [Kind::Device, Kind::Machine] {
+        let (keys, new) = somebody(kind, "new");
+        w.phone.follow(&other).unwrap();
+        for (who, server) in [(&mut w.mac, &mut w.server), (&mut w.phone, &mut other)] {
+            who.change(server, Edit::Add(&new));
+        }
+        let code = PairingCode::random();
+        let locked = Welcome::lock(&w.mac.list, &code, &new).unwrap();
+        let welcome = Welcome::open(&code, &new, &locked).unwrap().user_agreed();
+        let me = new.device.signer;
+        let (good, bad) = (w.server.view(me, 0), other.view(me, 0));
+        let (mut first, mut last) = (good.clone(), bad.clone());
+        first.links.extend(other.view(me, 4).links);
+        last.links.extend(w.server.view(me, 4).links);
+        for view in [bad, first, last] {
+            let read = welcome.join(&keys, &view, None);
+            assert_eq!(read, Err(Refused::OtherMembers));
+        }
+        let read = welcome.join(&keys, &good, None).unwrap();
+        assert_eq!(read.list.members(), w.mac.list.members());
     }
 }
 

@@ -9,7 +9,7 @@ use essorun_core::{
     api::{Moment, Reply, Request},
     command::{Answer, Command, LockedAnswer, LockedCommand, SeenInMemory},
     devices::{Agreement, DeviceList, Edit, Kind, Known, Parts},
-    entry::{Context, Kind as Content, SealedEntry},
+    entry::{Kind as Content, SealedEntry},
     envelope::{SessionEnvelope, SessionKey, SessionKeys},
     id::Id,
     keys::{DeviceId, DeviceKeys, LockKey, Signer, SigningKey},

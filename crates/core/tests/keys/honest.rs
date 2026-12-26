@@ -207,7 +207,9 @@ fn honest_devices_never_lose_anything_in_random_games() {
             one.new_machines,
             one.sessions,
         ];
-        all.iter_mut().zip(counts).for_each(|(all, one)| *all += one);
+        all.iter_mut()
+            .zip(counts)
+            .for_each(|(all, one)| *all += one);
     }
     println!("{all:?}");
     assert!(all.iter().all(|count| *count > 5));

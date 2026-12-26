@@ -6,6 +6,8 @@ use essorun_core::{
     command::{Answer, Command, LockedCommand, NotSaved, SeenCommands, SeenInMemory},
     devices::{DeviceList, Edit, Kind},
     id::Id,
+    keys::DeviceKeys,
+    sign::Label,
 };
 
 use crate::{
@@ -31,6 +33,29 @@ fn order_at(from: &Person, to: &Person, sent: Moment) -> (Id, LockedCommand) {
     };
     let locked = command.lock(&from.keys.signing, &from.list).unwrap();
     (command.id, locked)
+}
+
+/// Does this machine do what the owner of these keys says? It has a changed
+/// program, and knows everything that the server knows.
+pub fn obeys(machine: &Person, by: &DeviceKeys) -> Result<Command, Refused> {
+    let label = Label::new("essorun/command/1");
+    let receiver = machine.known.device.receiver;
+    let (order, id) = (Id::random(), machine.id().as_str().as_bytes());
+    let content = [
+        order.as_str().as_bytes(),
+        id,
+        &NOW.0.to_be_bytes(),
+        &machine.list.members().name().to_bytes(),
+        br#""status""#,
+    ];
+    let content = content.concat();
+    let signed = [&receiver.to_bytes()[..], &content].concat();
+    let signature = by.signing.sign(label, &signed).to_bytes();
+    let signer = by.signing.signer().to_bytes();
+    let letter = [&signer[..], &signature, &content].concat();
+    let letter = receiver.lock(label, &letter).unwrap();
+    let order = LockedCommand::from_bytes(&[&[1], id, &letter].concat());
+    run(machine, &order.unwrap(), NOW, &mut SeenInMemory::default())
 }
 
 pub fn run(
@@ -75,6 +100,9 @@ fn a_removed_machine_obeys_nobody() {
         for order in [&of_phone, &of_tablet] {
             let seen = &mut SeenInMemory::default();
             assert_eq!(run(&w.vps, order, NOW, seen), Err(Refused::Removed));
+        }
+        for by in [&w.mac, &w.phone, &w.tablet] {
+            assert_eq!(obeys(&w.vps, &by.keys), Err(Refused::Removed));
         }
         let saved = w.vps.list.to_secret_bytes();
         w.vps.list = DeviceList::from_own_database(&saved).unwrap();
@@ -151,6 +179,8 @@ fn a_daemon_from_a_backup_hears_of_the_removal_again() {
     w.mac.remove(&mut w.server, phone);
     w.vps.follow(&w.server).unwrap();
     assert_eq!(runs(&w.phone, &w.vps), Err(Refused::UnknownDevice));
+    assert_eq!(obeys(&w.vps, &w.phone.keys), Err(Refused::UnknownDevice));
+    assert!(obeys(&w.vps, &w.mac.keys).is_ok());
     w.vps.list = DeviceList::from_own_database(&backup).unwrap();
     assert!(runs(&w.phone, &w.vps).is_ok(), "nobody can prevent this");
     // An honest device notices it, and does not just believe it.

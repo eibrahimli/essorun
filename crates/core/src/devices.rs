@@ -232,11 +232,14 @@ impl DeviceList {
     /// or a new device get all of it? When not, something in old sessions may not
     /// open. This stays so when a device in the wrong hands made a main key and
     /// gave it to nobody, or when it made very many (see
-    /// [`SHARED`](crate::members::SHARED)). Always `false` for a machine.
+    /// [`SHARED`](crate::members::SHARED)). Always `false` for a machine, and for
+    /// a device that was removed: there is a new main key since then.
     pub fn is_complete(&self) -> bool {
         let past = self.chain.past();
         let mut older = past.keys.iter();
-        self.has_main_key() && past.is_all_shared() && older.all(|key| self.main_for(*key).is_some())
+        self.has_main_key()
+            && past.is_all_shared()
+            && older.all(|key| self.main_for(*key).is_some())
     }
 
     pub(crate) fn main_for(&self, name: KeyName) -> Option<&MainKey> {

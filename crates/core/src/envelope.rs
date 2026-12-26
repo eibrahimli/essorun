@@ -88,11 +88,7 @@ secret!(SessionKey);
 impl SessionKey {
     /// For the daemon, with its newest list. Save the key before you send its
     /// [`envelope`](Self::envelope), and send the envelope before the first entry.
-    pub fn new(
-        list: &DeviceList,
-        session: &Id,
-        signing: &SigningKey,
-    ) -> Result<Self, CannotLock> {
+    pub fn new(list: &DeviceList, session: &Id, signing: &SigningKey) -> Result<Self, CannotLock> {
         let Some(Role::Machine(machine)) = list.members().role(signing.signer()) else {
             return Err(CannotLock::NotInList);
         };
@@ -370,7 +366,11 @@ mod tests {
         assert_eq!(read, Err(Refused::OtherKey));
         // The name comes from the secret, but does not show any part of it.
         let name = t.read(t.key().envelope()).unwrap().unwrap().envelope.key;
-        assert!(!saved[1..33].windows(4).any(|part| part == &name.to_bytes()[8..12]));
+        assert!(
+            !saved[1..33]
+                .windows(4)
+                .any(|part| part == &name.to_bytes()[8..12])
+        );
     }
 
     #[test]

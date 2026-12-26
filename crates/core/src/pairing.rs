@@ -289,11 +289,7 @@ impl UnconfirmedWelcome {
 impl Welcome {
     /// For the connected device, when its list already has the new one with
     /// exactly the id and the keys of the offer. So the server took the change.
-    pub fn lock(
-        list: &DeviceList,
-        code: &PairingCode,
-        new: &Known,
-    ) -> Result<Vec<u8>, CannotLock> {
+    pub fn lock(list: &DeviceList, code: &PairingCode, new: &Known) -> Result<Vec<u8>, CannotLock> {
         let head = list.members();
         let mut people = head.roster.of(new.kind).iter();
         if !people.any(|m| m.id == new.id && m.device == new.device) {
@@ -395,7 +391,10 @@ mod tests {
         // The other side reads the code from the screen.
         let typed = PairingCode::from_text(&code.to_secret_text()).unwrap();
         let shown = UnconfirmedOffer::open(&typed, Kind::Machine, &locked).unwrap();
-        assert_eq!((shown.name(), shown.words()), (&offer.name, offer.offer_words()));
+        assert_eq!(
+            (shown.name(), shown.words()),
+            (&offer.name, offer.offer_words())
+        );
         let seen = shown.user_agreed();
         assert_eq!(seen, offer);
         // The Mac must add it first.
@@ -425,7 +424,10 @@ mod tests {
         view.links.remove(0);
         assert_eq!(welcome().join(&keys, &view, None), Err(Refused::BadChange));
         view.links.clear();
-        assert_eq!(welcome().join(&keys, &view, None), Err(Refused::NotReadable));
+        assert_eq!(
+            welcome().join(&keys, &view, None),
+            Err(Refused::NotReadable)
+        );
     }
 
     #[test]
@@ -637,8 +639,9 @@ mod tests {
         let code = PairingCode::random();
         let offer = offer(&DeviceKeys::random(), Kind::Device);
         let good = offer.to_plain();
-        let open =
-            |plain: &[u8]| UnconfirmedOffer::open(&code, Kind::Device, &code.lock(OFFER, plain).unwrap());
+        let open = |plain: &[u8]| {
+            UnconfirmedOffer::open(&code, Kind::Device, &code.lock(OFFER, plain).unwrap())
+        };
         assert_eq!(open(&good).unwrap().user_agreed(), offer);
         let start = &good[..81];
         for name in ["", " ", "\u{1b}[2J", " a", "a\u{202e}b", &"a".repeat(101)] {
