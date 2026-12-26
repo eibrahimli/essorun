@@ -313,7 +313,7 @@ impl Session {
                         }
                     }
                 },
-                command = next_command(&mut self.inbox, self.cancel_finished) => match command {
+                command = next_command(&mut self.inbox, &mut self.cancel_finished) => match command {
                     Some(command) => self.answer_during_turn(turn, command).await,
                     None => return Over::Stopping,
                 },

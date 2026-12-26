@@ -49,6 +49,9 @@ pub trait Workspaces: Send + Sync {
         after_setup: bool,
     ) -> Later<'a, ()>;
 
+    fn resume_work<'a>(&'a self, project: &'a Project, workspace: &'a Workspace)
+    -> Later<'a, bool>;
+
     fn end_work<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, bool>;
 
     fn left_out<'a>(
@@ -107,6 +110,14 @@ impl Workspaces for RealWorkspaces {
         after_setup: bool,
     ) -> Later<'a, ()> {
         Box::pin(project.begin_work(workspace, after_setup))
+    }
+
+    fn resume_work<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+    ) -> Later<'a, bool> {
+        Box::pin(project.resume_work(workspace))
     }
 
     fn end_work<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, bool> {

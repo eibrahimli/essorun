@@ -235,7 +235,7 @@ fn killed_between_work_pictures_and_saved_check_steps() {
 
 #[test]
 fn a_check_that_keeps_dying_reopens_work_when_the_run_waits() {
-    let check = "echo check > check-report; test -e new";
+    let check = "echo check >> check-report; test -e new";
     let mut jobs = Jobs::new(Some(check), json!({}));
     let job = one_run(0, WITH_CHECK);
     jobs.add(&job);
@@ -245,14 +245,21 @@ fn a_check_that_keeps_dying_reopens_work_when_the_run_waits() {
         jobs.machine.start_and_die_at("check-ended");
         jobs.machine.wait_until_dead();
     }
+    for point in ["before-reopening-recovered-work", "recovered-work-opened"] {
+        jobs.machine.start_and_die_at(point);
+        jobs.machine.wait_until_dead();
+    }
     jobs.machine.start();
     let run = jobs.wait_for(&job, RunState::Interrupted);
     let session = run.session.unwrap();
     let folder = jobs.machine.info(&session).workspace;
+    let report = || std::fs::read_to_string(folder.join("check-report")).unwrap();
+    assert_eq!(report().lines().count(), 4);
     std::fs::write(folder.join("by-hand"), "user\n").unwrap();
     jobs.go_on(&session);
     let run = jobs.wait_for(&job, RunState::Finished);
     assert_eq!(jobs.files(&run), ["by-hand", "new"]);
+    assert_eq!(report().lines().count(), 5);
 }
 
 #[test]

@@ -265,10 +265,10 @@ impl Project {
         to_the_end(async move { place::begin_work(&project, &workspace, after_setup).await }).await
     }
 
-    /// Resumes closed work after a user's request, keeping the last picture.
-    pub async fn resume_work(&self, workspace: &Workspace) -> Result<()> {
+    /// Resumes work after a user's request. Returns true if the last picture had to be reused.
+    pub async fn resume_work(&self, workspace: &Workspace) -> Result<bool> {
         let (project, workspace) = (self.clone(), workspace.clone());
-        blocking(move || place::resume_work(&project, &workspace)).await
+        to_the_end(async move { place::resume_work(&project, &workspace).await }).await
     }
 
     /// Closes work before the check. Reports whether it differs from the start.

@@ -1003,7 +1003,11 @@ mod a_new_start {
                 let recovery = place.open_again(at(600));
                 assert!(recovery.resume.is_empty());
                 assert_eq!(recovery.reopen_work, reopen);
+                if !reopen.is_empty() {
+                    assert_eq!(place.state(&run), (state, SessionState::Working));
+                }
             }
+            place.store.finish_reopening(&run, &[], at(600)).unwrap();
             let found = place.store.run(&run).unwrap().unwrap();
             assert_eq!(found.again, Some(state));
             let end = if state == RunState::Checking {

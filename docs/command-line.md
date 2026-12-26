@@ -102,7 +102,7 @@ A run and its session have the same id. `essorun runs` and `essorun list` show i
 
 **After you stop a run, or when it could not go on, it waits for you.** You can talk to the agent in the run's workspace. The agent's changes to files stay there and go into the commit when you let the run go on. Only `continue` lets the run go on to its end. When a message of yours still waits, `continue` sends this message first, and the run goes on when you continue once more. While a run works, such a message waits until the run is over, so the answer to it is never published.
 
-Once `cancel` answers, you can change files by hand and those edits become part of the work when the run goes on.
+Once `cancel` answers, you can change files by hand. Those edits go into the commit when the run goes on. If the work was already committed, the history says so, and later edits stay in the workspace.
 
 `job retry` repeats a failed commit, push or pull request. When the commit failed and the job has a check, it begins with the check. When you stopped a run during the push, the branch or the pull request may already be there. `job retry` looks for both and never makes a second one.
 

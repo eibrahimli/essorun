@@ -34,12 +34,12 @@
 //! Its session becomes a normal one. The user can write to it, but nothing is
 //! checked, committed or pushed by itself any more.
 
-use std::{path::PathBuf, pin::pin, sync::Arc, time::Duration};
+use std::{pin::pin, sync::Arc, time::Duration};
 
 use essorun_core::api::{JobResult, RunState, SessionState};
 use essorun_store::daemon::{Change, Details, Outcome, Run, RunChange, Target};
 use essorun_workspace::{
-    Error, Project, PullRequest, Remote, Workspace,
+    Error, PullRequest, Remote, Workspace,
     fence::{Cache, Ended, Fence},
 };
 use tokio::sync::{Mutex, oneshot};
@@ -65,15 +65,9 @@ const NOT_CHECKED: Outcome = Outcome {
     reason: None,
 };
 
-/// What the commit step found.
-enum Committed {
-    New(String),
-    NothingChanged,
-}
-
 /// What the agent has left behind, before a check runs.
 enum Work {
-    Nothing(Vec<PathBuf>),
+    Nothing,
     Something,
     /// The run has its commit already. So its work was checked before.
     Committed,
@@ -113,7 +107,7 @@ impl Session {
 
     /// Do this before saving a user's request to take the step again. Recovery
     /// of an already saved check must keep using its closed picture.
-    pub(super) async fn resume_work_on_request(&self, waiting: RunState) -> Result<(), String> {
+    pub(super) async fn resume_work_on_request(&mut self, waiting: RunState) -> Result<(), String> {
         let run = self
             .look_up(|store, id| store.run(id))
             .await
@@ -128,14 +122,29 @@ impl Session {
             .details()
             .await
             .map_err(|_| "the session could not be read")?;
-        let _until_it_is_done = self.git.lock().await;
-        let project = open_project(&self.hub, &details.info.project, Needs::Nothing).await;
-        let project = project.map_err(|error| error.to_string())?;
-        let workspace = workspace_of(&details);
-        project
-            .resume_work(&workspace)
+        let reused = {
+            let _until_it_is_done = self.git.lock().await;
+            let project = open_project(&self.hub, &details.info.project, Needs::Nothing).await;
+            let project = project.map_err(|error| error.to_string())?;
+            self.hub
+                .workspaces
+                .resume_work(&project, &workspace_of(&details))
+                .await
+                .map_err(|error| error.to_string())?
+        };
+        if reused {
+            self.collector.push(notice(
+                "Essorun used the last saved picture, so files changed by the check can be in the commit.",
+            ));
+        }
+        self.flush()
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|_| "the session could not be saved")?;
+        if self.debts.is_empty() {
+            Ok(())
+        } else {
+            Err("the session could not be saved".into())
+        }
     }
 
     /// Sends what waits, and then takes all steps of the run, if this session
@@ -239,6 +248,9 @@ impl Session {
     pub(super) async fn step(&mut self, mut next: Change) -> Result<(), Break> {
         if let (Some(run), Some(step)) = (&mut self.run, &next.run) {
             run.info.state = step.state;
+            if let Some(commit) = &step.commit {
+                run.info.commit = Some(commit.clone());
+            }
             // A message of the user did not go to the agent during the run.
             if let (true, Some(reason)) = (step.state.is_over(), &mut next.reason) {
                 let waiting = self.waiting_from_user().await?;
@@ -321,8 +333,7 @@ impl Session {
                 if by_hand.is_some() || changed {
                     return Ok(Work::Something);
                 }
-                let paths = command_files(&hub, &project, &workspace, &workspace.start).await;
-                Ok(Work::Nothing(paths))
+                Ok(Work::Nothing)
             };
             hub.watched(&id, look).await
         });
@@ -341,9 +352,9 @@ impl Session {
         let details = self.details().await?;
         match self.look_at_work(&details).await? {
             Ok(Work::Something) => {}
-            Ok(Work::Nothing(paths)) => {
-                self.note_command_files(&paths);
-                return self.step(Self::nothing_changed()).await;
+            Ok(Work::Nothing) => {
+                self.step(Self::nothing_changed()).await?;
+                return self.note_left_out(&details, None).await;
             }
             Ok(Work::Committed) => {
                 let text = "The work is committed already.";
@@ -484,11 +495,7 @@ impl Session {
         let made = made.await?;
         point("committed");
         let is_good = outcome.state != RunState::Failed;
-        let made = made.map(|(committed, paths)| {
-            self.note_command_files(&paths);
-            committed
-        });
-        let next = match made {
+        let next = match &made {
             Err(reason) => {
                 log::session(&self.id, "the work could not be committed");
                 self.reopen_after_failure(&details).await;
@@ -496,10 +503,10 @@ impl Session {
                 let all = outcome.reason.iter().cloned().chain([reason]);
                 self.failed_at(RunState::Committing, all.collect::<Vec<_>>().join(" "))
             }
-            Ok(Committed::NothingChanged) if is_good => Self::nothing_changed(),
-            Ok(Committed::NothingChanged) => Self::end(&outcome, None, "Nothing was changed."),
-            Ok(Committed::New(commit)) => {
-                let where_it_is = words::committed(&details.info.branch, &commit);
+            Ok(None) if is_good => Self::nothing_changed(),
+            Ok(None) => Self::end(&outcome, None, "Nothing was changed."),
+            Ok(Some(commit)) => {
+                let where_it_is = words::committed(&details.info.branch, commit);
                 let mut next = if is_good && job.result == JobResult::PullRequest {
                     let text = format!("{where_it_is} The branch goes to the remote now.");
                     Change::because(SessionState::Working, text)
@@ -508,13 +515,16 @@ impl Session {
                     Self::end(&outcome, None, &where_it_is)
                 };
                 if let Some(step) = &mut next.run {
-                    step.commit = Some(commit);
+                    step.commit = Some(commit.clone());
                 }
                 next
             }
         };
         self.step(next).await?;
         point("commit-saved");
+        if let Ok(commit) = made {
+            self.note_left_out(&details, commit).await?;
+        }
         Ok(())
     }
 
@@ -527,13 +537,39 @@ impl Session {
         }
     }
 
-    fn note_command_files(&mut self, paths: &[PathBuf]) {
+    async fn note_left_out(
+        &mut self,
+        details: &Details,
+        commit: Option<String>,
+    ) -> Result<(), Break> {
+        let (hub, git, id) = (self.hub.clone(), self.git.clone(), self.id.clone());
+        let (name, workspace) = (details.info.project.clone(), workspace_of(details));
+        let listing = essorun_workspace::spawn(async move {
+            let _until_it_is_done = git.lock_owned().await;
+            let list = async {
+                let Ok(project) = open_project(&hub, &name, Needs::Nothing).await else {
+                    return Vec::new();
+                };
+                let commit = commit.as_deref().unwrap_or(&workspace.start);
+                match hub.workspaces.left_out(&project, &workspace, commit).await {
+                    Ok(paths) => paths,
+                    Err(_) => {
+                        log::line("the files left out of the run could not be listed");
+                        Vec::new()
+                    }
+                }
+            };
+            hub.watched(&id, list).await
+        });
+        let paths = self.patiently(listing).await?.unwrap_or_default();
         if !paths.is_empty() {
-            let list = named_paths(paths);
+            let list = named_paths(&paths);
             self.collector.push(notice(format!(
                 "Changes from setup or checks stayed in the workspace ({list})."
             )));
+            self.flush().await?;
         }
+        Ok(())
     }
 
     /// Lets Git finish its current work, and stops before it commits if it can.
@@ -544,7 +580,7 @@ impl Session {
         workspace: Workspace,
         line: String,
         message: String,
-    ) -> Result<Result<(Committed, Vec<PathBuf>), String>, Break> {
+    ) -> Result<Result<Option<String>, String>, Break> {
         let (hub, git) = (self.hub.clone(), self.git.clone());
         let (id, project) = (self.id.clone(), project.to_owned());
         let may_commit = Arc::new(Mutex::new(true));
@@ -555,25 +591,19 @@ impl Session {
                 let project = open_project(&hub, &project, Needs::Nothing).await;
                 let project = project.map_err(|error| error.to_string())?;
                 let text = |error: Error| error.to_string();
-                let commit = match project.find_commit(&workspace, &line).await.map_err(text)? {
-                    Some(known) => Some(known),
+                match project.find_commit(&workspace, &line).await.map_err(text)? {
+                    Some(known) => Ok(Some(known)),
                     None => {
                         let made = hub
                             .workspaces
                             .commit_run(&project, &workspace, &message, allowed);
                         match made.await.map_err(text)? {
-                            Some(new) => Some(new),
+                            Some(new) => Ok(Some(new)),
                             // Perhaps the user committed it by hand.
-                            None => project.new_commit(&workspace).await.map_err(text)?,
+                            None => project.new_commit(&workspace).await.map_err(text),
                         }
                     }
-                };
-                let result = commit.as_deref().unwrap_or(&workspace.start);
-                let paths = command_files(&hub, &project, &workspace, result).await;
-                Ok((
-                    commit.map_or(Committed::NothingChanged, Committed::New),
-                    paths,
-                ))
+                }
             };
             hub.watched(&id, commit).await
         });
@@ -584,6 +614,25 @@ impl Session {
         let made = made?;
         let made = made.unwrap_or_else(|_| Err("it was not carried out".into()));
         Ok(made.map_err(|error: String| words::sentence(&error)))
+    }
+
+    /// Once the commit is there it is reused, even if the run stopped before saving its next step.
+    pub(super) async fn commit_before_stop(&self) -> Option<String> {
+        let run = self.run.as_ref()?;
+        if let Some(commit) = &run.info.commit {
+            return Some(commit.clone());
+        }
+        if !matches!(run.info.state, RunState::Committing | RunState::Checking) {
+            return None;
+        }
+        let details = self.details().await.ok()?;
+        let project = open_project(&self.hub, &details.info.project, Needs::Nothing)
+            .await
+            .ok()?;
+        project
+            .find_commit(&workspace_of(&details), &words::run_line(&self.id))
+            .await
+            .ok()?
     }
 
     /// Sends the branch to the remote and makes the pull request, as far as that
@@ -745,19 +794,4 @@ async fn reopen_paused_work(hub: &Hub, details: &Details) -> Result<(), String> 
         .begin_work(&project, &workspace_of(details), false)
         .await
         .map_err(|error| error.to_string())
-}
-
-async fn command_files(
-    hub: &Hub,
-    project: &Project,
-    workspace: &Workspace,
-    commit: &str,
-) -> Vec<PathBuf> {
-    match hub.workspaces.left_out(project, workspace, commit).await {
-        Ok(paths) => paths,
-        Err(_) => {
-            log::line("the files left out of the run could not be listed");
-            Vec::new()
-        }
-    }
 }

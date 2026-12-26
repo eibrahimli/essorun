@@ -186,6 +186,14 @@ impl Workspaces for PlainWorkspaces {
         Box::pin(without_fence(project.begin_work(workspace, after_setup)))
     }
 
+    fn resume_work<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+    ) -> Later<'a, bool> {
+        Box::pin(without_fence(project.resume_work(workspace)))
+    }
+
     fn end_work<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, bool> {
         Box::pin(without_fence(project.end_work(workspace)))
     }

@@ -421,6 +421,11 @@ pub async fn commit(
     }
 
     let full_name = format!("refs/heads/{}", workspace.branch);
+    let work = work(project, workspace, &own);
+    let saved = match work.load()? {
+        Some(state) => Some(work.end(Some(state)).await?),
+        None => None,
+    };
     let head = fs::read(own.join("HEAD"))?;
     let parent = git.commit_of(&full_name).await?;
     let Some(parent) = parent.filter(|_| line(&head) == format!("ref: {full_name}")) else {
@@ -429,12 +434,8 @@ pub async fn commit(
             workspace.branch
         )));
     };
-    let work = work(project, workspace, &own);
-    let (tree, staged) = match work.load()? {
-        Some(state) => {
-            let state = work.end(Some(state)).await?;
-            (work.on_parent(&state, &parent).await?, None)
-        }
+    let (tree, staged) = match saved {
+        Some(state) => (work.on_parent(&state, &parent).await?, None),
         None => {
             let staged = look(project, &folder, &own, &parent).await?.stage().await?;
             if !staged.changed {
@@ -501,9 +502,9 @@ pub async fn begin_work(project: &Project, workspace: &Workspace, after_setup: b
     work(project, workspace, &own).begin(after_setup).await
 }
 
-pub fn resume_work(project: &Project, workspace: &Workspace) -> Result<()> {
+pub async fn resume_work(project: &Project, workspace: &Workspace) -> Result<bool> {
     let own = find(project, workspace)?;
-    work(project, workspace, &own).resume()
+    work(project, workspace, &own).resume().await
 }
 
 pub async fn end_work(project: &Project, workspace: &Workspace) -> Result<bool> {

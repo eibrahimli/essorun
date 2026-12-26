@@ -43,7 +43,7 @@ use crate::Result;
 pub struct Recovery {
     /// These have a message that never reached the agent, or a run that goes on.
     pub resume: Vec<Id>,
-    /// Runs that wait for a retry of the check or commit.
+    /// Runs that wait for a retry or must reopen work before they show that they wait.
     pub reopen_work: Vec<Id>,
     /// These were being deleted, or belong to a run that is skipped now.
     pub delete: Vec<Id>,
@@ -148,6 +148,7 @@ impl DaemonStore {
                     match recover_run(db, key, &id, &run, reason, at)? {
                         Next::GoOn => recovery.resume.push(id),
                         Next::Remove => recovery.delete.push(id),
+                        Next::Reopen => recovery.reopen_work.push(id),
                         Next::Wait => {}
                     }
                 } else if let Some(unknown) = forget_sending(db, key)? {
@@ -172,10 +173,27 @@ impl DaemonStore {
             Ok(recovery)
         })
     }
+
+    /// The workspace picture is ready. A run that died repeatedly can now wait for the user.
+    pub fn finish_reopening(&mut self, id: &Id, items: &[Item], at: Moment) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            let key = super::known_key(db, id)?;
+            append(db, key, items, at)?;
+            if let Some(run) = busy_run(db, key)?
+                && run.restarts >= MOST_RESTARTS
+                && matches!(run.state, RunState::Checking | RunState::Committing)
+            {
+                stop_at_step(db, key, id, run.state, at)?;
+            }
+            Ok(())
+        })
+    }
 }
 
 enum Next {
     GoOn,
+    /// Reopen work before the run waits.
+    Reopen,
     /// The user has to look at it.
     Wait,
     /// It never began, so nothing in its session is worth keeping.
@@ -197,6 +215,9 @@ fn recover_run(
         RunState::Checking | RunState::Committing | RunState::Pushing
     ) {
         if too_often {
+            if run.state != RunState::Pushing {
+                return Ok(Next::Reopen);
+            }
             stop_at_step(db, key, id, run.state, at)?;
             return Ok(Next::Wait);
         }

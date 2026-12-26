@@ -294,16 +294,15 @@ pub struct Look<'a> {
     before: HashMap<Vec<u8>, Vec<u8>>,
     /// Files that Git does not know.
     new: Vec<Vec<u8>>,
-    /// Files that are gone, or became something else, such as a link.
+    /// Files that became something else, such as a link.
     replaced: Vec<Vec<u8>>,
+    /// Tracked paths that are gone or became directories.
+    removed: Vec<Vec<u8>>,
     /// Files with another time or size. The content can still be the same.
     touched: Vec<Vec<u8>>,
     /// Git projects inside of the workspace that nobody registered. Git would
     /// save only their number, and not their files. So they are left out.
     nested: Vec<Vec<u8>>,
-    /// Paths that Git must not add.
-    without: Vec<Vec<u8>>,
-    copied: Copied,
     /// All large files in these lists, and those that are in the commit before.
     large: Large,
 }
@@ -348,44 +347,48 @@ pub async fn look_with<'a>(
 
     let copied = Copied::of(own, folder)?;
     let committed = load_large(own, parent);
-    let (mut large, mut same) = (Large::new(), Vec::new());
-    let (mut replaced, mut touched, mut without) = (Vec::new(), Vec::new(), Vec::new());
+    let mut large = Large::new();
+    let (mut replaced, mut touched, mut removed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut protected = HashSet::new();
     while let Some(kind) = answer.next().filter(|kind| !kind.is_empty()) {
         let path = answer.next().unwrap_or_default().to_vec();
         match kind {
-            _ if copied.has(&path) => without.push(path),
-            b"M" => match stamp(folder, &path) {
+            _ if copied.has(&path) => {
+                protected.insert(path);
+            }
+            b"D" => removed.push(path),
+            b"M" | b"T" => match stamp(folder, &path) {
                 Some(stamp) => {
-                    let list = match committed.get(&path) == Some(&stamp) {
-                        true => &mut same,
-                        false => &mut touched,
-                    };
-                    list.push(path.clone());
+                    if committed.get(&path) != Some(&stamp) {
+                        touched.push(path.clone());
+                    }
                     large.insert(path, stamp);
                 }
-                None => touched.push(path),
+                None if kind == b"M" => touched.push(path),
+                None => replaced.push(path),
             },
             _ => replaced.push(path),
         }
     }
-    let modules = before
-        .iter()
-        .filter(|(_, line)| line.starts_with(b"160000 "));
-    without.extend(modules.map(|(path, _)| path.clone()));
-    without.extend(same);
     let (mut new, mut nested) = (Vec::new(), Vec::new());
     for path in answer.filter(|path| !path.is_empty()) {
         // A folder in this list is a Git project of its own.
         if let Some(path) = path.strip_suffix(b"/") {
             nested.push(path.to_vec());
-            without.push(path.to_vec());
-        } else if copied.has(path) || is_left_behind(folder, path) {
-            without.push(path.to_vec());
-        } else {
-            large.extend(stamp(folder, path).map(|stamp| (path.to_vec(), stamp)));
+            protected.insert(path.to_vec());
+        } else if !copied.has(path) && !is_left_behind(folder, path) {
             new.push(path.to_vec());
         }
     }
+    let protected = |path: &[u8]| {
+        protected.contains(path)
+            || path
+                .iter()
+                .enumerate()
+                .any(|(at, byte)| *byte == b'/' && protected.contains(&path[..at]))
+    };
+    new.retain(|path| !protected(path));
+    removed.retain(|path| !protected(path));
     Ok(Look {
         git,
         store,
@@ -393,10 +396,9 @@ pub async fn look_with<'a>(
         before,
         new,
         replaced,
+        removed,
         touched,
         nested,
-        without,
-        copied,
         large,
     })
 }
@@ -414,6 +416,10 @@ async fn entries(git: &Git, tree: &str) -> Result<HashMap<Vec<u8>, Vec<u8>>> {
 }
 
 impl<'a> Look<'a> {
+    pub fn parent(&self) -> &str {
+        &self.parent
+    }
+
     pub async fn ignored(&self) -> Result<Ignored> {
         let script = r#""$0" ls-files -o -i --exclude-standard -z"#;
         let names = self.git.read(READ, script, &[]).await?;
@@ -426,6 +432,39 @@ impl<'a> Look<'a> {
             let ignored = parts(&names)
                 .filter_map(|path| Some((path.to_vec(), ignored_stamp(&folder, path)?)))
                 .collect();
+            wait_for_tick(&mark, &ignored)?;
+            Ok(ignored)
+        })
+        .await
+    }
+
+    pub async fn command_ignored(
+        &self,
+        known: &Ignored,
+        at_end: &Ignored,
+        before: &Picture,
+    ) -> Result<Ignored> {
+        let mut ignored = self.ignored().await?;
+        // An unchanged file from the previous round keeps its author.
+        ignored.retain(|path, stamp| {
+            at_end.get(path) != Some(stamp) || known.get(path) == Some(stamp)
+        });
+        if known.is_empty() {
+            return Ok(ignored);
+        }
+        let before = entries(&self.store, &before.tree).await?;
+        for path in &self.new {
+            if known
+                .get(path)
+                .is_some_and(|stamp| at_end.get(path).is_none_or(|at_end| at_end == stamp))
+                && !before.contains_key(path)
+                && let Some(stamp) = ignored_stamp(&self.git.fence.workspace, path)
+            {
+                ignored.insert(path.clone(), stamp);
+            }
+        }
+        let mark = self.git.scratch.0.join("tick");
+        crate::blocking(move || {
             wait_for_tick(&mark, &ignored)?;
             Ok(ignored)
         })
@@ -452,15 +491,13 @@ impl<'a> Look<'a> {
         let before = entries(&self.store, &before.tree).await?;
         omitted.retain(|path| !before.contains_key(path));
         self.new.retain(|path| !omitted.contains(path));
-        self.large.retain(|path, _| !omitted.contains(path));
-        self.without.extend(omitted.iter().cloned());
         Ok(omitted.into_iter().collect())
     }
 
     /// How many files would be lost with the workspace. Reads only files that
     /// were touched and are not large.
     pub async fn count(self) -> Result<u32> {
-        let sure = [&self.new, &self.replaced, &self.nested].map(Vec::len);
+        let sure = [&self.new, &self.replaced, &self.removed, &self.nested].map(Vec::len);
         let (large, small): (Vec<_>, Vec<_>) = self
             .touched
             .iter()
@@ -509,7 +546,7 @@ impl<'a> Look<'a> {
     }
 
     pub async fn stage(self) -> Result<Staged<'a>> {
-        self.stage_with(None, false).await
+        self.stage_with(None, false, false).await
     }
 
     pub async fn picture(
@@ -518,11 +555,12 @@ impl<'a> Look<'a> {
         previous: &Picture,
         from_command: bool,
         command_ignored: &Ignored,
+        ignore_errors: bool,
     ) -> Result<Picture> {
-        if !from_command {
-            self.omit_ignored(command_ignored, previous).await?;
-        }
-        let staged = self.stage_with(Some(previous), from_command).await?;
+        self.omit_ignored(command_ignored, previous).await?;
+        let staged = self
+            .stage_with(Some(previous), from_command, ignore_errors)
+            .await?;
         staged.keep(project).await?;
         Ok(Picture {
             tree: staged.tree,
@@ -538,7 +576,7 @@ impl<'a> Look<'a> {
         command_ignored: &Ignored,
     ) -> Result<Vec<PathBuf>> {
         let omitted = self.omit_ignored(command_ignored, previous).await?;
-        let staged = self.stage_with(Some(previous), true).await?;
+        let staged = self.stage_with(Some(previous), true, false).await?;
         let script = r#"
             diff() { "$0" diff-tree -r --no-commit-id --name-only --no-renames --ignore-submodules=all -z "$1" "$2"; }
             diff "$1" "$2" && printf '\0' && diff "$1" "$3"
@@ -568,9 +606,15 @@ impl<'a> Look<'a> {
         mut self,
         previous: Option<&Picture>,
         from_command: bool,
+        ignore_errors: bool,
     ) -> Result<Staged<'a>> {
         let mut reset = Vec::new();
         let mut cached = None;
+        let mut skip = HashSet::new();
+        self.large.extend(self.new.iter().filter_map(|path| {
+            let stamp = stamp(&self.git.fence.workspace, path)?;
+            Some((path.clone(), stamp))
+        }));
         for path in self.new.iter().chain(&self.touched) {
             let Some(stamp) = self.large.get(path) else {
                 continue;
@@ -584,42 +628,63 @@ impl<'a> Look<'a> {
                 }
                 let entry = cached.as_ref().and_then(|files| files.get(path));
                 reset_entry(&mut reset, path, entry, self.parent.len());
-                self.without.push(path.clone());
+                skip.insert(path);
                 self.large.insert(path.clone(), old.clone());
             } else if self.filtered(path).await? {
                 // The filter keeps the content out of Git.
             } else if from_command {
                 reset_entry(&mut reset, path, None, self.parent.len());
-                self.without.push(path.clone());
+                skip.insert(path);
                 self.large.insert(path.clone(), format!("!{stamp}"));
             } else if !self.already_large(path).await? {
                 return Err(Error::TooLarge(PathBuf::from(OsStr::from_bytes(path))));
             }
         }
 
-        let mut paths = b".\0".to_vec();
-        // Too many of them would make Git slow, so not all copied files are here.
-        // The others are taken out again below.
-        let (copied, others): (Vec<_>, Vec<_>) = self.without.iter().partition(|path| {
-            self.copied.has(path) && stamp(&self.git.fence.workspace, path).is_none()
-        });
-        for path in others.into_iter().chain(copied.into_iter().take(500)) {
-            paths.extend(b":(top,exclude,literal)");
+        // Git already gave us the paths. Matching a pathspec for every file against
+        // every other path would make a large workspace take much longer.
+        let mut paths = Vec::new();
+        let mut add: Vec<_> = self
+            .new
+            .iter()
+            .chain(&self.touched)
+            .chain(&self.replaced)
+            .collect();
+        add.sort_unstable();
+        for path in add.into_iter().filter(|path| !skip.contains(path)) {
+            if ignore_errors {
+                paths.extend(b":(top,literal)");
+            }
             paths.extend(path);
             paths.push(0);
         }
-        let added = self.add(paths).await?;
-
-        // Copied files are put back to what they were in the commit before, or
-        // taken out again. The rules in `.gitignore` do not count here.
-        for path in parts(&added).filter(|path| self.copied.has(path)) {
-            reset_entry(&mut reset, path, self.before.get(path), self.parent.len());
+        let removed = self.removed.iter().map(|path| path.len() + 1).sum();
+        let mut removals = Vec::with_capacity(removed);
+        for path in &self.removed {
+            removals.extend(path);
+            removals.push(0);
         }
+        self.git.scratch.ask("paths", paths)?;
+        self.git.scratch.ask("remove", removals)?;
         self.git.scratch.ask("reset", reset)?;
-        let script = r#""$0" update-index --replace -z --index-info < "$ASKED/reset" &&
+        let script = r#"
+            test ! -s "$ASKED/remove" ||
+                "$0" update-index --force-remove -z --stdin < "$ASKED/remove" || exit
+            if test -s "$ASKED/paths"; then
+                if test "$2" = partial; then
+                    "$0" add --ignore-errors --pathspec-from-file="$ASKED/paths" --pathspec-file-nul
+                    status=$?
+                    test "$status" = 0 || test "$status" = 1 || exit "$status"
+                else
+                    "$0" update-index --add --remove --replace -z --stdin < "$ASKED/paths" || exit
+                fi
+            fi
+            test ! -s "$ASKED/reset" ||
+                "$0" update-index --replace -z --index-info < "$ASKED/reset" || exit
             "$0" write-tree &&
             "$0" diff-index --cached --name-only --no-renames --ignore-submodules=all -z "$1""#;
-        let output = self.git.read(READ, script, &[&self.parent]).await?;
+        let mode = if ignore_errors { "partial" } else { "" };
+        let output = self.git.read(READ, script, &[&self.parent, mode]).await?;
         let end = output.iter().position(|byte| *byte == b'\n');
         let (tree, changed) = output.split_at(end.map_or(output.len(), |end| end + 1));
         let tree = line(tree);
@@ -810,12 +875,15 @@ fn is_left_behind(folder: &Path, path: &[u8]) -> bool {
     let Ok(path) = std::str::from_utf8(path) else {
         return false;
     };
+    if path != ALSO_LEFT_BEHIND && !LEFT_BEHIND.contains(&path) {
+        return false;
+    }
     let Ok(data) = folder.join(path).symlink_metadata() else {
         return false;
     };
     let empty = data.is_file() && data.len() == 0;
     let read_only = data.permissions().mode() & 0o777 == 0o444;
-    empty && (path == ALSO_LEFT_BEHIND || (read_only && LEFT_BEHIND.contains(&path)))
+    empty && (path == ALSO_LEFT_BEHIND || read_only)
 }
 
 impl Staged<'_> {

@@ -862,3 +862,153 @@ fn a_stopped_push_leaves_nothing_running_and_says_what_may_be_there() {
     jobs.wait_for(&job, RunState::FinishedNotChecked);
     assert_eq!(jobs.pushed().len(), 1);
 }
+
+fn send(jobs: &Jobs, request: &Request) -> crate::machine::Device {
+    let mut device = jobs.machine.device();
+    let line = serde_json::to_string(request).unwrap();
+    device.send(format!("{line}\n").as_bytes());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    device
+}
+
+/// The first cancel still waits for Git when the user continues and then stops
+/// the run again.
+#[test]
+fn a_cancel_after_continue_stops_the_run_again() {
+    let machine = Machine::new();
+    let home = machine.home().to_owned();
+    let check = format!(
+        "echo x > check-report; test -e {}/passes || sleep 60",
+        home.display()
+    );
+    let jobs = Jobs::on(machine, Some(&check), json!({}));
+    slow_git(&jobs);
+    std::fs::write(
+        jobs.machine.project().join(".git/info/attributes"),
+        "check-report filter=slow\n",
+    )
+    .unwrap();
+    let mut job = pull_request("write new x");
+    job.check = true;
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::Checking);
+    let folder = jobs.machine.info(&session).workspace;
+    eventually("the check runs", || {
+        folder.join("check-report").exists().then_some(())
+    });
+    jobs.write("slow", "");
+    let cancel = Request::Cancel {
+        session: session.clone(),
+    };
+    let mut first = send(&jobs, &cancel);
+    eventually("Git reads the workspace", || {
+        home.join("slow-git-started").exists().then_some(())
+    });
+    let mut second = send(&jobs, &Request::Continue { session });
+    let mut third = send(&jobs, &cancel);
+    jobs.write("passes", "");
+    std::fs::remove_file(home.join("slow")).unwrap();
+    for device in [&mut first, &mut second, &mut third] {
+        assert_eq!(device.next(), Some(Reply::Done));
+    }
+    let run = jobs.over_or_stopped(&job);
+    assert_eq!((run.state, jobs.pushed().len()), (RunState::Interrupted, 0));
+    assert!(run.commit.is_none());
+    assert!(jobs.read("pulls.log").is_empty());
+}
+
+/// The commit is there, and Git still looks for the files that are not in it.
+#[test]
+fn a_late_cancel_says_the_commit_is_already_there() {
+    let machine = Machine::new();
+    let mut project = machine.project_settings();
+    project.setup = Some("echo x > setup-report".into());
+    let jobs = Jobs::with_project(machine, project, json!({}));
+    let started = jobs.machine.home().join("listing-left-out");
+    let clean = format!(
+        "if test \"$(git rev-parse HEAD)\" != \"$(git rev-parse main)\"; then touch '{}'; sleep 5; fi; cat",
+        started.display()
+    );
+    jobs.git(&["config", "filter.slow.clean", &clean]);
+    std::fs::write(
+        jobs.machine.project().join(".git/info/attributes"),
+        "setup-report filter=slow\n",
+    )
+    .unwrap();
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    eventually("Git lists the files left out after the commit", || {
+        started.exists().then_some(())
+    });
+    assert_eq!(jobs.last_run(&job).unwrap().state, RunState::Pushing);
+    let folder = jobs.machine.info(&session).workspace;
+    jobs.cancel(&session);
+    std::fs::write(folder.join("by-hand"), "user\n").unwrap();
+    let run = jobs.wait_for(&job, RunState::Failed);
+    jobs.machine.wait_for_word(
+        &session,
+        "The work was already committed, and later changes are not in that commit.",
+    );
+    assert!(jobs.pushed().is_empty());
+    assert!(jobs.read("pulls.log").is_empty());
+    let branch = run.branch.as_deref().unwrap();
+    let commit = jobs.git(&["rev-parse", branch]);
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(run.commit.as_deref(), Some(commit.as_str()));
+    assert_eq!(jobs.files(&run), ["new"]);
+    assert_eq!(
+        std::fs::read_to_string(folder.join("by-hand")).unwrap(),
+        "user\n"
+    );
+    assert_eq!(jobs.pushed().len(), 1);
+    assert_eq!(jobs.read("pulls.log").lines().count(), 1);
+}
+
+#[test]
+fn check_files_stay_out_when_the_work_could_not_be_reopened() {
+    let check =
+        "echo x > check-report; test -e fixed || { echo x > locked; chmod 000 locked; exit 1; }";
+    let jobs = Jobs::new(Some(check), json!({}));
+    let mut job = pull_request("write new x");
+    job.check = true;
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    let folder = jobs.machine.info(&session).workspace;
+    std::fs::remove_file(folder.join("locked")).unwrap();
+    std::fs::write(folder.join("fixed"), "by hand\n").unwrap();
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    let run = jobs.wait_for(&job, RunState::Finished);
+    assert_eq!(jobs.files(&run), ["fixed", "new"]);
+}
+
+#[test]
+fn a_failed_partial_picture_warns_that_check_files_can_be_committed() {
+    let check = "echo check > check-report; test -e fixed || { echo x > broken; exit 1; }";
+    let mut jobs = Jobs::new(Some(check), json!({}));
+    jobs.git(&["config", "filter.broken.clean", "false"]);
+    jobs.git(&["config", "filter.broken.required", "true"]);
+    std::fs::write(
+        jobs.machine.project().join(".git/info/attributes"),
+        "broken filter=broken\n",
+    )
+    .unwrap();
+    let mut job = pull_request("write new x");
+    job.check = true;
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    let folder = jobs.machine.info(&session).workspace;
+    jobs.machine
+        .wait_for_word(&session, "files changed by the check can be in the commit");
+    std::fs::remove_file(folder.join("broken")).unwrap();
+    std::fs::write(folder.join("fixed"), "by hand\n").unwrap();
+    jobs.machine.stop();
+    jobs.machine.start();
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    let run = jobs.wait_for(&job, RunState::Finished);
+    assert_eq!(jobs.files(&run), ["check-report", "fixed", "new"]);
+}

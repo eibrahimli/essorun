@@ -204,7 +204,7 @@ fn tell(reply: Answer, what: Reply) {
 
 async fn next_command(
     inbox: &mut mpsc::Receiver<Command>,
-    cancel_finished: Option<Instant>,
+    cancel_finished: &mut Option<Instant>,
 ) -> Option<Command> {
     loop {
         match inbox.recv().await? {
@@ -214,7 +214,10 @@ async fn next_command(
             {
                 tell(reply, Reply::Done);
             }
-            command => return Some(command),
+            command => {
+                *cancel_finished = None;
+                return Some(command);
+            }
         }
     }
 }
@@ -243,10 +246,11 @@ impl Session {
 
     /// Runs until the session is deleted or the daemon ends.
     pub async fn run(mut self, reopen_work: bool) {
-        if reopen_work {
-            self.reopen_stopped_work().await;
-        }
-        let mut next = Next::Rest;
+        let mut next = if reopen_work {
+            self.finish_recovering_work().await
+        } else {
+            Next::Rest
+        };
         loop {
             next = match next {
                 Next::Rest => self.rest().await,
@@ -266,6 +270,24 @@ impl Session {
         // A normal end of the daemon does not stop Git in the middle either. It
         // does not wait for ever, see `Daemon::finish`.
         let _git_is_done = self.git.lock().await;
+    }
+
+    async fn finish_recovering_work(&mut self) -> Next {
+        point("before-reopening-recovered-work");
+        self.reopen_stopped_work().await;
+        point("recovered-work-opened");
+        self.owe(|items| Owed::Recovered { items });
+        let mut stop = pin!(self.hub.stopped());
+        loop {
+            match self.settle().await {
+                Ok(true) => return Next::Rest,
+                Err(_) => return Next::End,
+                Ok(false) => tokio::select! {
+                    () = &mut stop => return Next::End,
+                    () = sleep(owed::PAUSE) => {}
+                },
+            }
+        }
     }
 
     /// Puts a step into the list of what has to be saved, behind everything that
@@ -399,7 +421,7 @@ impl Session {
             let is_open = self.live.is_some();
             tokio::select! {
                 () = &mut stopped => return Next::End,
-                command = next_command(&mut self.inbox, self.cancel_finished) => {
+                command = next_command(&mut self.inbox, &mut self.cancel_finished) => {
                     let Some(command) = command else { return Next::End };
                     if let Some(next) = self.answer_at_rest(command).await {
                         return next;
@@ -563,6 +585,10 @@ impl Session {
             Some(RunState::Committing | RunState::Pushing) => "You stopped the run.",
             _ => "You stopped it before the message was sent.",
         };
+        let committed = self.commit_before_stop().await;
+        if let (Some(run), Some(commit)) = (&mut self.run, &committed) {
+            run.info.commit = Some(commit.clone());
+        }
         let next = self.stop_here(what, words::YOU_STOPPED_IT).await?;
         self.owe(|items| Owed::State { items, next });
         self.settle().await
@@ -594,11 +620,10 @@ impl Session {
     }
 
     async fn reopen_after_cancel(&mut self) {
-        if self
-            .run
-            .as_ref()
-            .is_some_and(|run| matches!(run.info.state, RunState::Checking | RunState::Committing))
-        {
+        if self.run.as_ref().is_some_and(|run| {
+            run.info.commit.is_none()
+                && matches!(run.info.state, RunState::Checking | RunState::Committing)
+        }) {
             self.reopen_stopped_work().await;
             let _ = self.flush().await;
             self.cancel_finished = Some(Instant::now());
@@ -616,7 +641,16 @@ impl Session {
             }
             None => self.what_now().await?,
         };
-        let mut next = Change::because(SessionState::Ready, format!("{what}{how}"));
+        let committed = if self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.info.commit.is_some())
+        {
+            " The work was already committed, and later changes are not in that commit."
+        } else {
+            ""
+        };
+        let mut next = Change::because(SessionState::Ready, format!("{what}{committed}{how}"));
         next.run = step.map(Box::new);
         Ok(next)
     }
@@ -776,7 +810,7 @@ impl Session {
             let command = tokio::select! {
                 done = &mut step => return Ok(done),
                 () = &mut stopped => return Err(Break::Stopping),
-                command = next_command(&mut self.inbox, self.cancel_finished) => {
+                command = next_command(&mut self.inbox, &mut self.cancel_finished) => {
                     command.ok_or(Break::Stopping)?
                 }
             };
@@ -1136,7 +1170,7 @@ mod tests {
             .await
             .unwrap();
 
-        let command = next_command(&mut inbox, Some(finished)).await;
+        let command = next_command(&mut inbox, &mut Some(finished)).await;
         assert_eq!(duplicate.await.unwrap(), Reply::Done);
         let Some(Command::Cancel { reply, .. }) = command else {
             panic!("the later cancel must still be carried out");
