@@ -1,10 +1,11 @@
 use super::*;
-use crate::look;
+use crate::{app, look::Assets, testing::Hidden};
+use attachments::Preview;
 use gpui_kit::{
-    App, ClipboardItem, ElementInputHandler, ExternalPaths, ImageFormat, InputHandler,
-    TestAppContext, WindowHandle,
+    App, ClipboardItem, ElementInputHandler, ExternalPaths, HeadlessAppContext, ImageFormat,
+    InputHandler,
     base::Root,
-    size,
+    point, size,
     test::{TestInput, TestQueryExt as _, TestWindowExt as _},
 };
 use std::{cell::RefCell, io::Cursor, path::PathBuf, rc::Rc, time::Instant};
@@ -33,51 +34,55 @@ impl Render for Page {
 }
 
 struct Fixture {
-    window: WindowHandle<Root>,
+    hidden: RefCell<Hidden>,
     composer: Entity<MessageBox>,
     text: Entity<TextareaState>,
     sent: Rc<RefCell<Vec<Message>>>,
 }
 
 impl Fixture {
-    fn new(cx: &mut TestAppContext) -> Self {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            look::init(Theme::Dark, cx);
-            init(cx);
-        });
+    fn new() -> Self {
         let sent = Rc::new(RefCell::new(Vec::new()));
         let mut composer = None;
-        let window = cx.open_window(size(px(770.), px(450.)), |window, cx| {
-            let input = cx.new(|cx| MessageBox::new("Write to Codex", window, cx));
-            composer = Some(input.clone());
-            let sent = sent.clone();
-            let page = cx.new(|cx| Page {
-                _subscription: cx.subscribe(&input, move |_, _, message, _| {
-                    sent.borrow_mut().push(message.clone());
-                }),
-                composer: input,
-            });
-            Root::new(page, window, cx)
-        });
+        // The interactions need text layout and hit testing, without a renderer.
+        let mut cx = HeadlessAppContext::with_asset_source(
+            Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+            Arc::new(Assets),
+        );
+        cx.update(|cx| app::prepare(Theme::Dark, cx));
+        let window = cx
+            .open_window(size(px(770.), px(450.)), |window, cx| {
+                let input = cx.new(|cx| MessageBox::new("Write to Codex", window, cx));
+                composer = Some(input.clone());
+                let sent = sent.clone();
+                let page = cx.new(|cx| Page {
+                    _subscription: cx.subscribe(&input, move |_, _, message, _| {
+                        sent.borrow_mut().push(message.clone());
+                    }),
+                    composer: input,
+                });
+                cx.new(|cx| Root::new(page, window, cx))
+            })
+            .unwrap()
+            .into();
+        let mut hidden = Hidden { cx, window };
         let composer = composer.unwrap();
-        let text = cx.update(|cx| composer.read(cx).text.clone());
+        let text = hidden.update(|_, cx| composer.read(cx).text.clone());
         let fixture = Self {
-            window,
+            hidden: RefCell::new(hidden),
             composer,
             text,
             sent,
         };
-        fixture.in_window(cx, |window, cx| {
+        fixture.in_window(|window, cx| {
             window.render_frame(cx);
             window.click("input-state", cx);
         });
         fixture
     }
 
-    fn in_window(&self, cx: &mut TestAppContext, action: impl FnOnce(&mut Window, &mut App)) {
-        cx.update_window(self.window.into(), |_, window, cx| action(window, cx))
-            .unwrap();
+    fn in_window<R>(&self, action: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+        self.hidden.borrow_mut().update(action)
     }
 
     fn value(&self, cx: &App) -> SharedString {
@@ -98,10 +103,10 @@ impl Fixture {
     }
 }
 
-#[gpui_kit::test]
-fn return_sends_only_a_nonempty_draft_and_keeps_focus(cx: &mut TestAppContext) {
-    let test = Fixture::new(cx);
-    test.in_window(cx, |window, cx| {
+#[test]
+fn return_sends_only_a_nonempty_draft_and_keeps_focus() {
+    let test = Fixture::new();
+    test.in_window(|window, cx| {
         assert_eq!(window.find_by_label("Send message").disabled(), Some(true));
         window.press("enter", cx);
         window.input("   ", cx);
@@ -110,7 +115,7 @@ fn return_sends_only_a_nonempty_draft_and_keeps_focus(cx: &mut TestAppContext) {
         assert_eq!(window.find_by_label("Send message").disabled(), Some(true));
     });
     assert!(test.sent.borrow().is_empty());
-    test.in_window(cx, |window, cx| {
+    test.in_window(|window, cx| {
         window.input("One", cx);
         window.press("shift-enter", cx);
         window.input("Two", cx);
@@ -136,10 +141,10 @@ fn return_sends_only_a_nonempty_draft_and_keeps_focus(cx: &mut TestAppContext) {
     assert_eq!(sent[1].text, "Another");
 }
 
-#[gpui_kit::test]
-fn keyboard_traversal_and_accessible_names(cx: &mut TestAppContext) {
-    let test = Fixture::new(cx);
-    test.in_window(cx, |window, cx| {
+#[test]
+fn keyboard_traversal_and_accessible_names() {
+    let test = Fixture::new();
+    test.in_window(|window, cx| {
         assert_eq!(
             window.find_by_label("Message").role(),
             Some(Role::MultilineTextInput)
@@ -173,10 +178,43 @@ fn keyboard_traversal_and_accessible_names(cx: &mut TestAppContext) {
     assert_eq!(test.sent.borrow()[0].text, "A draft");
 }
 
-#[gpui_kit::test]
-fn box_grows_to_ten_visual_rows_and_keeps_the_buttons_below_the_text(cx: &mut TestAppContext) {
-    let test = Fixture::new(cx);
-    test.in_window(cx, |window, cx| {
+#[test]
+fn clicking_box_padding_and_attachment_gaps_focuses_the_draft() {
+    let test = Fixture::new();
+    test.in_window(|window, cx| {
+        window.click("before", cx);
+        window.click("send-message", cx);
+        window.click("add-attachment", cx);
+        assert_eq!(window.find("before").focused(), Some(true));
+
+        let padding = point(px(4.), px(4.));
+        window.click_at("message-box", padding, cx);
+        assert_eq!(window.find_by_label("Message").focused(), Some(true));
+        window.input("A", cx);
+        paste_file("/example/first.pdf", window, cx);
+        paste_file("/example/second.pdf", window, cx);
+
+        window.click("before", cx);
+        let first = window.find(("attachment", 0_usize)).bounds();
+        let box_bounds = window.find("message-box").bounds();
+        window.click_at("message-box", first.center() - box_bounds.origin, cx);
+        assert_eq!(window.find("before").focused(), Some(true));
+
+        window.click_at(
+            "message-box",
+            point(first.right() + px(7.), first.center().y) - box_bounds.origin,
+            cx,
+        );
+        assert_eq!(window.find_by_label("Message").focused(), Some(true));
+        window.input("B", cx);
+        assert_eq!(test.value(cx), "AB");
+    });
+}
+
+#[test]
+fn box_grows_to_ten_visual_rows_and_keeps_the_buttons_below_the_text() {
+    let test = Fixture::new();
+    test.in_window(|window, cx| {
         let bounds = |window: &Window| window.find("message-box").bounds();
         assert_eq!(bounds(window).size, size(px(710.), px(46.)));
         assert_eq!(
@@ -211,10 +249,10 @@ fn box_grows_to_ten_visual_rows_and_keeps_the_buttons_below_the_text(cx: &mut Te
     });
 }
 
-#[gpui_kit::test]
-fn unicode_text_survives_copy_cut_paste_and_history(cx: &mut TestAppContext) {
-    let test = Fixture::new(cx);
-    test.in_window(cx, |window, cx| {
+#[test]
+fn unicode_text_survives_copy_cut_paste_and_history() {
+    let test = Fixture::new();
+    test.in_window(|window, cx| {
         test.input(window, cx).commit_text(LETTERS, cx);
         assert_eq!(test.value(cx), LETTERS);
         window.press("cmd-a", cx);
@@ -236,10 +274,10 @@ fn unicode_text_survives_copy_cut_paste_and_history(cx: &mut TestAppContext) {
     assert_eq!(test.sent.borrow()[0].text, LETTERS);
 }
 
-#[gpui_kit::test]
-fn arrows_edit_and_select_whole_clusters(cx: &mut TestAppContext) {
-    let test = Fixture::new(cx);
-    test.in_window(cx, |window, cx| {
+#[test]
+fn arrows_edit_and_select_whole_clusters() {
+    let test = Fixture::new();
+    test.in_window(|window, cx| {
         for cluster in ["z\u{307}", "ế", "한", "한", "👍🏽", "👩‍👩‍👧‍👦"]
         {
             let value = format!("a{cluster}b");
@@ -270,10 +308,10 @@ fn arrows_edit_and_select_whole_clusters(cx: &mut TestAppContext) {
     });
 }
 
-#[gpui_kit::test]
-fn word_movement_and_logical_arrows_in_rtl_text(cx: &mut TestAppContext) {
-    let test = Fixture::new(cx);
-    test.in_window(cx, |window, cx| {
+#[test]
+fn word_movement_and_logical_arrows_in_rtl_text() {
+    let test = Fixture::new();
+    test.in_window(|window, cx| {
         for word in ["z\u{307}aba", "tiếng", "👍🏽", "👩‍👩‍👧‍👦"] {
             test.text.update(cx, |state, cx| {
                 state.set_value(format!("  {word} "), window, cx);
@@ -298,21 +336,21 @@ fn word_movement_and_logical_arrows_in_rtl_text(cx: &mut TestAppContext) {
     });
 }
 
-#[gpui_kit::test]
-fn marked_text_blocks_send_and_accepts_middle_and_dictation_replacements(cx: &mut TestAppContext) {
-    let test = Fixture::new(cx);
-    test.in_window(cx, |window, cx| {
+#[test]
+fn marked_text_blocks_return_and_accepts_middle_and_dictation_replacements() {
+    let test = Fixture::new();
+    test.in_window(|window, cx| {
         test.input(window, cx)
             .compose_text(None, "ni", Some(2..2), cx);
         assert_eq!(test.input(window, cx).marked_text_range(cx), Some(0..2));
-        assert_eq!(window.find_by_label("Send message").disabled(), Some(true));
+        assert_ne!(window.find_by_label("Send message").disabled(), Some(true));
         window.press("enter", cx);
         window.press("shift-enter", cx);
         window.press("alt-enter", cx);
         assert_eq!(test.value(cx), "ni");
     });
     assert!(test.sent.borrow().is_empty());
-    test.in_window(cx, |window, cx| {
+    test.in_window(|window, cx| {
         let mut input = test.input(window, cx);
         input.compose_text(None, "你好", Some(1..2), cx);
         assert_eq!(input.selected_text_range(cx).unwrap().range, 1..2);
@@ -321,7 +359,7 @@ fn marked_text_blocks_send_and_accepts_middle_and_dictation_replacements(cx: &mu
         window.press("enter", cx);
     });
     assert_eq!(test.sent.borrow()[0].text, "你好");
-    test.in_window(cx, |window, cx| {
+    test.in_window(|window, cx| {
         test.input(window, cx).commit_text("👍🏽 went home", cx);
         // TestInput commits the dictation. AppKit can then correct a committed
         // UTF-16 range directly through the same handler.
@@ -344,6 +382,37 @@ fn marked_text_blocks_send_and_accepts_middle_and_dictation_replacements(cx: &mu
     });
 }
 
+#[test]
+fn clicking_send_keeps_marked_text_and_attachments() {
+    let test = Fixture::new();
+    let picture = picture(ImageFormat::Png, 88, 56, [224, 88, 30]);
+    let file = PathBuf::from("/example/form-texts.pdf");
+    test.in_window(|window, cx| {
+        window.input("Go home", cx);
+        cx.write_to_clipboard(ClipboardItem::new_image(&picture));
+        window.press("cmd-v", cx);
+        paste_file(file.clone(), window, cx);
+
+        let mut input = test.input(window, cx);
+        input.compose_text(Some(3..3), "帰って ", Some(0..3), cx);
+        assert_eq!(input.marked_text_range(cx), Some(3..7));
+        window.press("enter", cx);
+        assert!(test.sent.borrow().is_empty());
+        assert_ne!(window.find_by_label("Send message").disabled(), Some(true));
+        window.click("send-message", cx);
+
+        assert_eq!(test.value(cx), "");
+        assert_eq!(test.input(window, cx).marked_text_range(cx), None);
+        assert_eq!(window.find_by_label("Message").focused(), Some(true));
+        assert_eq!(window.find_by_label("Send message").disabled(), Some(true));
+    });
+    let sent = test.sent.borrow();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].text, "Go 帰って home");
+    assert_eq!(sent[0].pictures[0].as_ref(), &picture);
+    assert_eq!(sent[0].files, [file]);
+}
+
 pub(super) fn picture(format: ImageFormat, width: u32, height: u32, colour: [u8; 3]) -> Image {
     let encoding = match format {
         ImageFormat::Png => image::ImageFormat::Png,
@@ -357,12 +426,12 @@ pub(super) fn picture(format: ImageFormat, width: u32, height: u32, colour: [u8;
     Image::from_bytes(format, bytes.into_inner())
 }
 
-#[gpui_kit::test]
-fn pasting_images_keeps_the_text_and_sends_only_remaining_originals(cx: &mut TestAppContext) {
+#[test]
+fn pasting_images_keeps_the_text_and_sends_only_remaining_originals() {
     let pictures = [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::Tiff]
         .map(|format| picture(format, 88, 56, [224, 88, 30]));
-    let test = Fixture::new(cx);
-    test.in_window(cx, |window, cx| {
+    let test = Fixture::new();
+    test.in_window(|window, cx| {
         window.input("Draft", cx);
         window.press("cmd-a", cx);
         for picture in &pictures {
@@ -373,22 +442,30 @@ fn pasting_images_keeps_the_text_and_sends_only_remaining_originals(cx: &mut Tes
         assert_eq!(test.text.read(cx).selected_value(), "Draft");
         assert_eq!(window.find("message-box").bounds().size.height, px(112.));
     });
-    cx.run_until_parked();
-    test.in_window(cx, |window, cx| {
+    test.in_window(|window, cx| {
         for attachment in &test.composer.read(cx).attachments {
-            let Content::Picture { preview, .. } = &attachment.content else {
-                panic!("expected picture");
+            let Content::Picture {
+                preview: Preview::Ready(preview),
+                ..
+            } = &attachment.content
+            else {
+                panic!("expected a ready preview");
             };
-            assert_eq!(
-                preview.as_ref().unwrap().size(0),
-                size(176.into(), 112.into())
-            );
+            assert_eq!(preview.size(0), size(88.into(), 56.into()));
         }
         let remove = window.find_by_label("Remove picture 2");
         assert_eq!(remove.role(), Some(Role::Button));
         window
             .within(("attachment", 1_usize))
             .click("remove-attachment", cx);
+        assert!(window.try_find_by_label("Remove picture 3").is_none());
+        assert_eq!(
+            window
+                .within(("attachment", 2_usize))
+                .find_by_label("Remove picture 2")
+                .role(),
+            Some(Role::Button)
+        );
         window.press("enter", cx);
         assert!(test.composer.read(cx).attachments.is_empty());
     });
@@ -404,11 +481,11 @@ fn pasting_images_keeps_the_text_and_sends_only_remaining_originals(cx: &mut Tes
     );
 }
 
-#[gpui_kit::test]
-fn picture_only_and_mixed_clipboards(cx: &mut TestAppContext) {
-    let test = Fixture::new(cx);
+#[test]
+fn picture_only_and_mixed_clipboards() {
+    let test = Fixture::new();
     let picture = picture(ImageFormat::Png, 8, 8, [224, 88, 30]);
-    test.in_window(cx, |window, cx| {
+    test.in_window(|window, cx| {
         cx.write_to_clipboard(ClipboardItem {
             entries: vec![picture.clone().into(), String::from("Caption").into()],
         });
@@ -421,6 +498,10 @@ fn picture_only_and_mixed_clipboards(cx: &mut TestAppContext) {
         cx.write_to_clipboard(ClipboardItem::new_image(&picture));
         window.press("cmd-v", cx);
         assert_ne!(window.find_by_label("Send message").disabled(), Some(true));
+        assert_eq!(
+            window.find_by_label("Remove picture 1").role(),
+            Some(Role::Button)
+        );
         window.press("enter", cx);
         assert!(test.composer.read(cx).attachments.is_empty());
     });
@@ -429,24 +510,30 @@ fn picture_only_and_mixed_clipboards(cx: &mut TestAppContext) {
     assert_eq!(sent[0].pictures[0].as_ref(), &picture);
 }
 
-#[gpui_kit::test]
-fn finder_paths_become_removable_file_chips(cx: &mut TestAppContext) {
-    let test = Fixture::new(cx);
-    test.in_window(cx, |window, cx| {
+fn paste_file(path: impl Into<PathBuf>, window: &mut Window, cx: &mut App) {
+    let path = path.into();
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    cx.write_to_clipboard(ClipboardItem {
+        entries: vec![
+            ClipboardEntry::ExternalPaths(ExternalPaths([path].into_iter().collect())),
+            name.into(),
+        ],
+    });
+    window.press("cmd-v", cx);
+}
+
+#[test]
+fn finder_paths_become_removable_file_chips() {
+    let test = Fixture::new();
+    test.in_window(|window, cx| {
         let path = PathBuf::from("/example/form-texts.pdf");
-        cx.write_to_clipboard(ClipboardItem {
-            entries: vec![
-                ClipboardEntry::ExternalPaths(ExternalPaths([path.clone()].into_iter().collect())),
-                String::from("form-texts.pdf").into(),
-            ],
-        });
-        window.press("cmd-v", cx);
+        paste_file(path.clone(), window, cx);
         assert_eq!(test.value(cx), "");
         assert!(matches!(
             &test.composer.read(cx).attachments[0].content,
             Content::File(actual) if *actual == path
         ));
-        assert_eq!(window.find_by_label("Send message").disabled(), Some(true));
+        assert_ne!(window.find_by_label("Send message").disabled(), Some(true));
         assert_eq!(
             window.find_by_label("Remove file form-texts.pdf").role(),
             Some(Role::Button)
@@ -459,26 +546,112 @@ fn finder_paths_become_removable_file_chips(cx: &mut TestAppContext) {
     });
 }
 
-#[gpui_kit::test]
-fn large_picture_leaves_the_composer_editable_while_the_preview_loads(cx: &mut TestAppContext) {
+#[test]
+fn sends_files_with_text_and_on_their_own() {
+    let test = Fixture::new();
+    let first = PathBuf::from("/example/form-texts.pdf");
+    let second = PathBuf::from("/example/layout.pdf");
+    test.in_window(|window, cx| {
+        window.input("Read the attachment", cx);
+        paste_file(first.clone(), window, cx);
+        window.press("enter", cx);
+        assert!(test.composer.read(cx).attachments.is_empty());
+
+        paste_file(second.clone(), window, cx);
+        assert_ne!(window.find_by_label("Send message").disabled(), Some(true));
+        window.click("send-message", cx);
+        assert!(test.composer.read(cx).attachments.is_empty());
+    });
+    let sent = test.sent.borrow();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].text, "Read the attachment");
+    assert_eq!(sent[0].files, [first]);
+    assert!(sent[1].text.is_empty());
+    assert_eq!(sent[1].files, [second]);
+}
+
+#[test]
+fn tall_picture_preview_uses_the_centre_crop() {
+    let tall = image::RgbImage::from_fn(1170, 2532, |_, y| {
+        image::Rgb(if (800..1732).contains(&y) {
+            [224, 88, 30]
+        } else {
+            [12, 34, 56]
+        })
+    });
+    let mut bytes = Cursor::new(Vec::new());
+    tall.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let tall = Image::from_bytes(ImageFormat::Png, bytes.into_inner());
+    let test = Fixture::new();
+    test.in_window(|window, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_image(&tall));
+        window.press("cmd-v", cx);
+    });
+    test.in_window(|_, cx| {
+        let Content::Picture {
+            preview: Preview::Ready(preview),
+            ..
+        } = &test.composer.read(cx).attachments[0].content
+        else {
+            panic!("expected a ready preview");
+        };
+        assert_eq!(preview.size(0), size(176.into(), 112.into()));
+        assert!(
+            preview
+                .as_bytes(0)
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|bgra| *bgra == [30, 88, 224, 255])
+        );
+    });
+}
+
+#[test]
+fn undecodable_picture_shows_an_error_and_can_be_removed() {
+    let picture = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
+    let test = Fixture::new();
+    test.in_window(|window, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_image(&picture));
+        window.press("cmd-v", cx);
+    });
+    test.in_window(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find_by_label("Cannot be shown").role(),
+            Some(Role::Label)
+        );
+        window
+            .within(("attachment", 0_usize))
+            .click("remove-attachment", cx);
+        assert!(window.try_find_by_label("Cannot be shown").is_none());
+        assert!(test.composer.read(cx).attachments.is_empty());
+    });
+}
+
+#[test]
+fn large_picture_leaves_the_composer_editable_while_the_preview_loads() {
     let large = picture(ImageFormat::Png, 5000, 3000, [224, 88, 30]);
-    let test = Fixture::new(cx);
+    let test = Fixture::new();
     let start = Instant::now();
-    test.in_window(cx, |window, cx| {
+    let interaction = test.in_window(|window, cx| {
         cx.write_to_clipboard(ClipboardItem::new_image(&large));
         window.press("cmd-v", cx);
         assert!(matches!(
             test.composer.read(cx).attachments[0].content,
-            Content::Picture { preview: None, .. }
+            Content::Picture {
+                preview: Preview::Loading,
+                ..
+            }
         ));
         window.input("Still here", cx);
         assert_eq!(test.value(cx), "Still here");
+        start.elapsed()
     });
-    let interaction = start.elapsed();
-    cx.run_until_parked();
-    test.in_window(cx, |_, cx| {
+    test.in_window(|_, cx| {
         let Content::Picture {
-            preview: Some(preview),
+            preview: Preview::Ready(preview),
             ..
         } = &test.composer.read(cx).attachments[0].content
         else {
@@ -486,10 +659,10 @@ fn large_picture_leaves_the_composer_editable_while_the_preview_loads(cx: &mut T
         };
         let size = preview.size(0);
         assert_eq!(u32::from(size.width), 176);
-        assert_eq!(u32::from(size.height), 106);
+        assert_eq!(u32::from(size.height), 112);
     });
     eprintln!(
-        "5000 × 3000 PNG, test-platform paste and typing {interaction:?}, preview ready by {:?}",
+        "5000 × 3000 PNG, hidden-window paste and typing {interaction:?}, preview ready by {:?}",
         start.elapsed()
     );
 }

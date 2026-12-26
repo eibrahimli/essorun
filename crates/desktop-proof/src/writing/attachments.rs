@@ -1,15 +1,20 @@
 //! Attachment chips and small previews.
 
 use super::MessageBox;
-use crate::look::colours;
+use crate::look::{Theme, colours};
 use gpui_kit::{
-    Context, Image, IntoElement, ObjectFit, RenderImage, StyledImage, Task, Window, base::Button,
-    div, img, prelude::*, px,
+    Context, Image, IntoElement, MouseButton, ObjectFit, RenderImage, Role, StyledImage, Task,
+    Window,
+    base::{Button, TestSupportExt as _},
+    div, img,
+    prelude::*,
+    px,
 };
 use std::{path::PathBuf, sync::Arc};
 
-const WIDTH: f32 = 88.;
-const HEIGHT: f32 = 56.;
+const WIDTH: u32 = 88;
+const HEIGHT: u32 = 56;
+const RADIUS: f32 = 6.;
 
 pub(super) struct Attachment {
     pub(super) id: usize,
@@ -19,10 +24,16 @@ pub(super) struct Attachment {
 pub(super) enum Content {
     Picture {
         original: Arc<Image>,
-        preview: Option<Arc<RenderImage>>,
+        preview: Preview,
         _load: Task<()>,
     },
     File(PathBuf),
+}
+
+pub(super) enum Preview {
+    Loading,
+    Ready(Arc<RenderImage>),
+    Unavailable,
 }
 
 impl Attachment {
@@ -39,7 +50,7 @@ impl Attachment {
                     ..
                 }) = this.attachments.iter_mut().find(|item| item.id == id)
                 {
-                    *slot = preview;
+                    *slot = preview.map_or(Preview::Unavailable, Preview::Ready);
                     cx.notify();
                 }
             });
@@ -48,56 +59,68 @@ impl Attachment {
             id,
             content: Content::Picture {
                 original,
-                preview: None,
+                preview: Preview::Loading,
                 _load: load,
             },
         }
     }
 
-    pub(super) fn original(&self) -> Option<&Arc<Image>> {
-        match &self.content {
-            Content::Picture { original, .. } => Some(original),
-            Content::File(_) => None,
+    pub(super) fn drop_preview(&self, window: &mut Window) {
+        if let Content::Picture {
+            preview: Preview::Ready(preview),
+            ..
+        } = &self.content
+        {
+            let _ = window.drop_image(preview.clone());
         }
     }
 
-    pub(super) fn take_original(self, window: &mut Window) -> Option<Arc<Image>> {
-        match self.content {
-            Content::Picture {
-                original, preview, ..
-            } => {
-                if let Some(preview) = preview {
-                    let _ = window.drop_image(preview);
-                }
-                Some(original)
-            }
-            Content::File(_) => None,
-        }
-    }
-
-    pub(super) fn render(&self, cx: &Context<MessageBox>) -> impl IntoElement {
+    pub(super) fn render(&self, number: usize, cx: &Context<MessageBox>) -> impl IntoElement {
         let palette = colours(cx);
         let id = self.id;
         let (content, remove_label) = match &self.content {
             Content::Picture { preview, .. } => (
                 div()
-                    .w(px(WIDTH))
-                    .h(px(HEIGHT))
-                    .overflow_hidden()
-                    .rounded(px(6.))
+                    .w(px(WIDTH as f32))
+                    .h(px(HEIGHT as f32))
+                    .relative()
+                    .rounded(px(RADIUS))
                     .bg(palette.selected)
                     .flex()
                     .items_center()
                     .justify_center()
                     .map(|tile| match preview {
-                        Some(preview) => tile.child(
-                            img(preview.clone())
-                                .size_full()
-                                .object_fit(ObjectFit::Cover),
-                        ),
-                        None => tile.child("Picture"),
+                        Preview::Ready(preview) => tile
+                            .child(
+                                img(preview.clone())
+                                    .size_full()
+                                    .rounded(px(RADIUS))
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                            .when(palette.theme == Theme::Light, |tile| {
+                                tile.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .rounded(px(RADIUS))
+                                        .border_1()
+                                        .border_color(palette.line),
+                                )
+                            }),
+                        Preview::Loading => tile.child("Picture"),
+                        Preview::Unavailable => {
+                            let label = "Cannot be shown";
+                            tile.child(
+                                div()
+                                    .id("preview-error")
+                                    .test_support()
+                                    .role(Role::Label)
+                                    .aria_label(label)
+                                    .child(label),
+                            )
+                        }
                     }),
-                format!("Remove picture {}", id + 1),
+                format!("Remove picture {number}"),
             ),
             Content::File(path) => {
                 let name = path
@@ -107,8 +130,8 @@ impl Attachment {
                 (
                     div()
                         .w(px(164.))
-                        .h(px(HEIGHT))
-                        .rounded(px(6.))
+                        .h(px(HEIGHT as f32))
+                        .rounded(px(RADIUS))
                         .bg(palette.selected)
                         .flex()
                         .items_center()
@@ -142,8 +165,10 @@ impl Attachment {
 
         div()
             .id(("attachment", id))
+            .test_support()
             .relative()
             .flex_none()
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .child(content)
             .child(
                 Button::new("remove-attachment")
@@ -168,8 +193,30 @@ impl Attachment {
 
 fn thumbnail(source: &Image) -> Option<Arc<RenderImage>> {
     let decoded = image::load_from_memory(source.bytes()).ok()?;
+    let (width, height) = (decoded.width(), decoded.height());
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    // Crop from the centre before shrinking, so the preview fills the tile.
+    let width_for_height = u64::from(height) * u64::from(WIDTH) / u64::from(HEIGHT);
+    let (crop_width, crop_height) = if u64::from(width) > width_for_height {
+        (width_for_height.max(1) as u32, height)
+    } else {
+        let height_for_width = u64::from(width) * u64::from(HEIGHT) / u64::from(WIDTH);
+        (width, height_for_width.max(1) as u32)
+    };
+    let cropped = decoded.crop_imm(
+        (width - crop_width) / 2,
+        (height - crop_height) / 2,
+        crop_width,
+        crop_height,
+    );
+
     // Keep only a 2× preview on the UI thread and in the texture atlas.
-    let mut buffer = decoded.thumbnail(176, 112).into_rgba8();
+    let mut buffer = cropped
+        .thumbnail_exact(crop_width.min(2 * WIDTH), crop_height.min(2 * HEIGHT))
+        .into_rgba8();
     for pixel in buffer.pixels_mut() {
         pixel.0.swap(0, 2);
     }

@@ -9,8 +9,8 @@ mod tests;
 use crate::look::{TEXT_FONT, Theme, colours};
 use attachments::{Attachment, Content};
 use gpui_kit::{
-    App, ClipboardEntry, Context, Entity, EventEmitter, Focusable, Image, IntoElement, KeyBinding,
-    Render, Role, SharedString, Subscription, Window,
+    App, ClipboardEntry, Context, Entity, EntityInputHandler, EventEmitter, Focusable, Image,
+    IntoElement, KeyBinding, MouseButton, Render, Role, SharedString, Subscription, Window,
     base::{
         Button, TestSupportExt as _,
         input::{Enter, InputAccessibility, InputEditorStyle, Paste, Textarea, TextareaState},
@@ -19,7 +19,7 @@ use gpui_kit::{
     prelude::*,
     px, svg,
 };
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone, PartialEq, gpui_kit::Action)]
 #[action(namespace = writing, no_json)]
@@ -51,6 +51,7 @@ pub fn init(cx: &mut App) {
 pub struct Message {
     pub text: String,
     pub pictures: Vec<Arc<Image>>,
+    pub files: Vec<PathBuf>,
 }
 
 pub struct MessageBox {
@@ -98,13 +99,13 @@ impl MessageBox {
     }
 
     fn can_send(&self, cx: &App) -> bool {
-        let text = self.text.read(cx);
-        !text.is_composing()
-            && (text.text().chars().any(|ch| !ch.is_whitespace())
-                || self
-                    .attachments
-                    .iter()
-                    .any(|item| item.original().is_some()))
+        !self.attachments.is_empty()
+            || self
+                .text
+                .read(cx)
+                .text()
+                .chars()
+                .any(|ch| !ch.is_whitespace())
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -112,18 +113,27 @@ impl MessageBox {
             return;
         }
 
-        let message = Message {
-            text: self.text.read(cx).value().to_string(),
-            pictures: self
-                .attachments
-                .drain(..)
-                .filter_map(|item| item.take_original(window))
-                .collect(),
-        };
-        self.text.update(cx, |state, cx| {
+        let text = self.text.update(cx, |state, cx| {
+            if state.is_composing() {
+                state.unmark_text(window, cx);
+            }
+            let text = state.value().to_string();
             state.set_value("", window, cx);
             state.focus(window, cx);
+            text
         });
+        let mut message = Message {
+            text,
+            pictures: Vec::new(),
+            files: Vec::new(),
+        };
+        for item in self.attachments.drain(..) {
+            item.drop_preview(window);
+            match item.content {
+                Content::Picture { original, .. } => message.pictures.push(original),
+                Content::File(path) => message.files.push(path),
+            }
+        }
         cx.emit(message);
         cx.notify();
     }
@@ -193,7 +203,7 @@ impl MessageBox {
 
     fn remove(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.attachments.iter().position(|item| item.id == id) {
-            let _ = self.attachments.remove(index).take_original(window);
+            self.attachments.remove(index).drop_preview(window);
             self.text.read(cx).focus_handle(cx).focus(window, cx);
             cx.notify();
         }
@@ -218,6 +228,15 @@ impl Render for MessageBox {
             .capture_action(cx.listener(Self::paste))
             .on_action(|_: &NextFocus, window, cx| window.focus_next(cx))
             .on_action(|_: &PreviousFocus, window, cx| window.focus_prev(cx))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !window.default_prevented() {
+                        this.text.read(cx).focus_handle(cx).focus(window, cx);
+                        window.prevent_default();
+                    }
+                }),
+            )
             .w_full()
             .max_w(px(710.))
             .mx_auto()
@@ -247,7 +266,12 @@ impl Render for MessageBox {
                         .pl(px(4.))
                         .pt(px(3.))
                         .pb(px(7.))
-                        .children(self.attachments.iter().map(|item| item.render(cx))),
+                        .children(
+                            self.attachments
+                                .iter()
+                                .enumerate()
+                                .map(|(index, item)| item.render(index + 1, cx)),
+                        ),
                 )
             })
             .child(

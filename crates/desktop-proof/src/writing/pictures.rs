@@ -1,5 +1,9 @@
 use super::{MessageBox, tests::LETTERS};
-use crate::{app, look::Theme, testing::Hidden};
+use crate::{
+    app,
+    look::{Theme, colours},
+    testing::Hidden,
+};
 use gpui_kit::{
     App, ClipboardEntry, ClipboardItem, Context, ExternalPaths, Image, ImageFormat, IntoElement,
     Render, Window, div, prelude::*, px, size, test::TestWindowExt as _,
@@ -28,7 +32,7 @@ fn open(theme: Theme) -> Hidden {
     })
 }
 
-fn check_and_save(hidden: &mut Hidden, name: &str, height: Option<f32>) {
+fn check_and_save(hidden: &mut Hidden, name: &str, height: Option<f32>) -> image::RgbaImage {
     hidden.update(|window, cx| {
         window.render_frame(cx);
         let bounds = window.find("message-box").bounds();
@@ -45,6 +49,7 @@ fn check_and_save(hidden: &mut Hidden, name: &str, height: Option<f32>) {
     });
     let image = hidden.picture(name);
     assert_eq!(image.dimensions(), (2880, 1800));
+    image
 }
 
 fn paste(window: &mut Window, cx: &mut App, item: ClipboardItem) {
@@ -133,6 +138,25 @@ fn writing_pictures_in_dark_and_light() {
                 cx,
             );
         });
-        check_and_save(&mut hidden, name, Some(112.));
+        let (origin, corner, edge) = hidden.update(|window, cx| {
+            window.render_frame(cx);
+            let origin = window.find(("attachment", 0_usize)).bounds().origin;
+            let palette = colours(cx);
+            let (corner, edge) = match theme {
+                Theme::Dark => (rgb(palette.raised), [255, 255, 255, 255]),
+                Theme::Light => (rgb(palette.background), rgb(palette.line)),
+            };
+            (origin, corner, edge)
+        });
+        let picture = check_and_save(&mut hidden, name, Some(112.));
+        let x = (2. * f32::from(origin.x)) as u32;
+        let y = (2. * f32::from(origin.y)) as u32;
+        assert_eq!(picture.get_pixel(x, y).0, corner);
+        assert_eq!(picture.get_pixel(x + 88, y).0, edge);
+        assert_eq!(picture.get_pixel(x + 88, y + 4).0, [255, 255, 255, 255]);
     }
+}
+
+fn rgb(colour: gpui_kit::Rgba) -> [u8; 4] {
+    [colour.r, colour.g, colour.b, colour.a].map(|channel| (channel * 255.).round() as u8)
 }
