@@ -18,6 +18,7 @@ mod stage;
 mod work;
 
 pub use git::spawn;
+pub use publish::{PushedBranch, PushedBranches, RemovedBranch};
 pub use pull_request::{PullRequest, harmless, quoted};
 
 #[cfg(debug_assertions)]
@@ -81,6 +82,14 @@ pub enum Error {
     /// The branch or the pull request did not get to the Git host.
     #[error("{0}")]
     NotPublished(String),
+    #[error(
+        "The remote of this project is not the one with which the run began. \
+         This try sent nothing. An earlier push may already be on the original remote. Set the old \
+         address again with git remote set-url."
+    )]
+    DifferentRemote,
+    #[error("The remote did not answer within {} seconds.", .0.as_secs())]
+    RemoteTimeout(std::time::Duration),
     #[error("the sandbox for commands does not work on this machine: {0}")]
     NoFence(String),
     #[error(transparent)]
@@ -325,8 +334,26 @@ impl Project {
         line: &str,
         commit: &str,
         longest: Duration,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         publish::push(self, remote, workspace, line, commit, longest).await
+    }
+
+    pub async fn pushed_branches(
+        &self,
+        remote: &Remote,
+        longest: Duration,
+    ) -> Result<PushedBranches> {
+        publish::pushed_branches(self, remote, longest).await
+    }
+
+    pub async fn remove_pushed(
+        &self,
+        remote: &Remote,
+        branch: &str,
+        commit: &str,
+        longest: Duration,
+    ) -> Result<RemovedBranch> {
+        publish::remove_pushed(self, remote, branch, commit, longest).await
     }
 
     /// Checks the head of the run's branch before opening a pull request.

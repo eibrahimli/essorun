@@ -223,8 +223,19 @@ pub enum JobCommand {
     Pause { job: String },
     /// Start new runs again, from the next time on
     Resume { job: String },
-    /// Remove a job for good. The sessions and branches of its runs stay
-    Remove { job: String },
+    /// Remove a job and stop its active run
+    Remove {
+        job: String,
+        /// Delete the job's sessions, workspaces and branches on this machine
+        #[arg(long)]
+        delete_here: bool,
+        /// Delete unchanged branches that Essorun pushed for this job
+        #[arg(long)]
+        delete_on_github: bool,
+        /// Skip warnings about work that can be lost
+        #[arg(long)]
+        anyway: bool,
+    },
     /// Repeat the last step of a failed run: the commit, the push or the pull
     /// request. After a failed commit, the check of the project comes first
     Retry {

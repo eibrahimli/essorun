@@ -448,8 +448,12 @@ pub fn show_status(status: &Status) {
 }
 
 /// Asks only a person. A script has to say `--anyway`.
-fn confirm(question: &str) -> bool {
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+pub(crate) fn can_confirm() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+pub(crate) fn confirm(question: &str) -> bool {
+    if !can_confirm() {
         return false;
     }
     screen::piece(question);

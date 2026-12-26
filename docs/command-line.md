@@ -96,7 +96,15 @@ essorun runs nightly
 | Repeat the last step of another run, also when its job is removed | `essorun job retry 4f7a` |
 | Stop a run that works | `essorun cancel 4f7a` |
 | Let a stopped or interrupted run go on | `essorun continue 4f7a` |
-| Remove the job, and keep its sessions and branches | `essorun job remove nightly` |
+| Remove the job and stop its active run | `essorun job remove nightly` |
+| Also delete its sessions, workspaces and branches here | `essorun job remove nightly --delete-here` |
+| Also delete its unchanged branches that Essorun pushed | `essorun job remove nightly --delete-on-github` |
+
+Removal keeps the work by default. In a terminal, Essorun asks about each available deletion choice. Scripts and `--json` use the flags. You can use both flags together. Essorun warns about work that may be lost and pull requests that would close. If a new warning comes up after you confirm, Essorun asks again. Use `--anyway` to skip the questions and use your flags. If removal fails after pausing the job, repeat the same command once the problem is fixed.
+
+If a session deletion has already begun, removal finishes it even without `--delete-here`.
+
+Essorun reports branches that may still be on GitHub when it cannot verify them for deletion. It shows the saved pull request address too.
 
 A run and its session have the same id. `essorun runs` and `essorun list` show its first letters.
 

@@ -2378,6 +2378,33 @@ async fn a_password_in_an_address_is_never_an_argument() {
     );
 }
 
+#[tokio::test]
+async fn removing_a_pushed_branch_keeps_its_password_out_of_errors_and_arguments() {
+    let sample = Sample::alone();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (written, meant) = (format!("pass%40{port}"), format!("pass@{port}"));
+    let address = format!("http://ada:{written}@127.0.0.1:{port}/x.git");
+    sample.git(&format!("remote add origin {address}"));
+    let login = sh(&sample.folder, &format!("printf 'ada:{meant}' | base64"));
+    let project = sample.open().await;
+    let remote = project.remote().await.unwrap().unwrap();
+    let watch =
+        std::thread::spawn(move || wait_for_login(&server, &[written.as_str(), meant.as_str()]));
+    let why = reason(
+        project
+            .remove_pushed(
+                &remote,
+                "essorun/nightly/one",
+                &sample.git("rev-parse HEAD"),
+                Duration::from_secs(5),
+            )
+            .await,
+    );
+    assert!(!why.contains("pass") && !why.contains("127.0.0.1"), "{why}");
+    assert_eq!(watch.join().unwrap(), (login, false));
+}
+
 /// The remote says that the project is on another machine now. That one must not get
 /// the password.
 #[tokio::test]

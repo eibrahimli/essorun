@@ -73,7 +73,7 @@ enum Work {
     Committed,
 }
 
-fn saved_remote(target: Target) -> Remote {
+pub fn saved_remote(target: Target) -> Remote {
     Remote {
         address: target.address,
         main_branch: target.main_branch,
@@ -425,10 +425,10 @@ impl Session {
         let mut outcome = pin!(outcome);
         let outcome = match self.patiently(&mut outcome).await {
             Ok(outcome) => outcome,
-            Err(Break::Cancelled(reply)) => {
+            Err(Break::Cancelled { wait, reply }) => {
                 let seat = self.seat.take();
                 return self
-                    .save_cancel(reply, async move {
+                    .save_cancel(wait, reply, async move {
                         let _ = stop.send(());
                         let _ = outcome.await;
                         drop(seat);
@@ -642,7 +642,7 @@ impl Session {
             hub.watched(&id, commit).await
         });
         let made = self.patiently(made).await;
-        if matches!(made, Err(Break::Cancelled(_))) {
+        if matches!(made, Err(Break::Cancelled { .. })) {
             *may_commit.lock().await = false;
         }
         let made = made?;
@@ -698,18 +698,27 @@ impl Session {
                 let pushed = hub.watched(&id, push).await;
                 pushed.map_err(|error| error.to_string())
             });
-            if let Err(reason) = pushed.await? {
-                log::session(&self.id, "the branch could not be pushed");
-                let reason = format!(
-                    "The branch could not be pushed. {}",
-                    words::sentence(&reason)
-                );
-                return self.step(self.failed_at(RunState::Pushing, reason)).await;
+            match pushed.await? {
+                Ok(created) => {
+                    if created {
+                        point("pushed");
+                    }
+                    let id = self.id.clone();
+                    self.save(move |store| store.set_pushed(&id, created))
+                        .await?;
+                    if created {
+                        point("push-saved");
+                    }
+                }
+                Err(reason) => {
+                    log::session(&self.id, "the branch could not be pushed");
+                    let reason = format!(
+                        "The branch could not be pushed. {}",
+                        words::sentence(&reason)
+                    );
+                    return self.step(self.failed_at(RunState::Pushing, reason)).await;
+                }
             }
-            point("pushed");
-            let id = self.id.clone();
-            self.save(move |store| store.set_pushed(&id)).await?;
-            point("push-saved");
         }
         let answer = self.look_up(|store, id| store.run_answer(id)).await?;
         let home = std::env::home_dir();

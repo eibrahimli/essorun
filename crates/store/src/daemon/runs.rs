@@ -34,7 +34,7 @@ pub struct Outcome {
 }
 
 /// Where the branch of a run goes, when it becomes a pull request.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Target {
     /// It can hold a password, so it is never shown.
     pub address: String,
@@ -64,8 +64,12 @@ pub struct Run {
     /// How long the agent worked, in milliseconds.
     pub worked: u64,
     pub target: Option<Target>,
-    /// The branch is on the remote.
+    /// A push was recorded, including before Essorun tracked who made it.
     pub pushed: bool,
+    /// Essorun created the branch, and removal confirmed it was gone.
+    pub branch_gone: bool,
+    /// The session is hidden but its deletion may still need to finish.
+    pub deleting: bool,
 }
 
 /// The next step of a run. What is `None` stays as it was, except for the reason
@@ -121,7 +125,8 @@ pub enum Retried {
 
 const COLUMNS: &str = "runs.id, job, planned, runs.created, ended, runs.state, reason, \
      sessions.id, sessions.branch, commit_id, pull_request, \
-     runs.settings, outcome, again, failed_checks, worked, remote, base, repository, pushed";
+     runs.settings, outcome, again, failed_checks, worked, remote, base, repository, pushed, \
+     runs.session IS NOT NULL AND sessions.id IS NULL";
 
 /// A session that is being deleted does not count any more.
 const TABLES: &str = "runs LEFT JOIN sessions \
@@ -148,7 +153,8 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
     let (again, failed_checks): (Option<String>, _) = (row.get(13)?, row.get(14)?);
     let (worked, remote, base): (i64, Option<_>, Option<_>) =
         (row.get(15)?, row.get(16)?, row.get(17)?);
-    let (repository, pushed): (Option<_>, _) = (row.get(18)?, row.get(19)?);
+    let (repository, pushed): (Option<_>, u32) = (row.get(18)?, row.get(19)?);
+    let deleting = row.get(20)?;
     let build = || {
         Ok(Run {
             info: RunInfo {
@@ -163,6 +169,7 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
                 branch,
                 commit,
                 pull_request,
+                pushed: pushed == 2,
             },
             settings: settings.map(|text| from_json(&text)).transpose()?,
             outcome: outcome.map(|text| from_json(&text)).transpose()?,
@@ -177,7 +184,9 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
                     main_branch,
                     repository,
                 }),
-            pushed,
+            pushed: matches!(pushed, 1 | 2),
+            branch_gone: pushed == 3,
+            deleting,
         })
     };
     Ok(build())
@@ -209,6 +218,19 @@ pub(super) fn newest(
     let before = before.map(Id::as_str);
     let all = all.query_map(params![job.as_str(), before, most], read)?;
     all.map(|run| Ok(run??.info)).collect()
+}
+
+/// Runs with a session to check, or that may have left a branch on GitHub.
+pub(super) fn for_removal(db: &Connection, job: &Id) -> Result<Vec<Run>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM {TABLES} WHERE job = ? AND
+           (runs.session IS NOT NULL OR
+            (pushed != 3 AND (pushed != 0 OR pull_request IS NOT NULL OR again = 'pushing')))
+         ORDER BY runs.key DESC"
+    );
+    let mut list = db.prepare_cached(&sql)?;
+    let rows = list.query_map([job.as_str()], read)?;
+    rows.map(|row| row?).collect()
 }
 
 /// The run that is not over. A job has at most one, and newer ones were skipped.
@@ -306,8 +328,10 @@ pub(super) fn change(db: &Connection, session: i64, next: &RunChange, at: Moment
     let sql = "UPDATE runs SET state = ?2, reason = ?3, ended = ?4, again = ?5,
             outcome = coalesce(?6, outcome), commit_id = coalesce(?7, commit_id),
             pull_request = coalesce(?8, pull_request), failed_checks = failed_checks + ?9,
-            restarts = 0, stopping = 0, wanted = wanted OR state = ?10,
-            check_prompt = CASE WHEN ?9 THEN ?11 ELSE check_prompt END
+            restarts = 0, stopping = CASE WHEN ?4 IS NULL THEN stopping ELSE 0 END,
+            wanted = wanted OR state = ?10,
+            check_prompt = CASE WHEN ?9 THEN ?11 ELSE check_prompt END,
+            pushed = CASE WHEN ?2 = 'pushing' AND pushed = 3 THEN 0 ELSE pushed END
         WHERE session = ?1";
     db.prepare_cached(sql)?.execute(params![
         session,
@@ -346,9 +370,15 @@ pub(super) fn tell_agent(db: &Connection, session: i64, text: &str, at: Moment) 
 
 /// The user deletes the session, so the run cannot go on.
 pub(super) fn end_with_session(db: &Connection, session: i64, at: Moment) -> Result<()> {
-    let goes_on = |run: RunState| !run.is_over() || run == RunState::Interrupted;
-    if state_of(db, session)?.is_some_and(goes_on) {
-        let end = RunChange::because(RunState::Failed, DELETED);
+    if let Some(state) = state_of(db, session)?
+        && (!state.is_over() || state == RunState::Interrupted)
+    {
+        let sql = "SELECT again = 'pushing' FROM runs WHERE session = ?";
+        let stopped: Option<bool> = db.query_row(sql, [session], |row| row.get(0))?;
+        let mut end = RunChange::because(RunState::Failed, DELETED);
+        // The branch may be on the remote, and the removal of the job says so.
+        end.again =
+            (state == RunState::Pushing || stopped == Some(true)).then_some(RunState::Pushing);
         change(db, session, &end, at)?;
     }
     Ok(())
@@ -431,11 +461,26 @@ impl DaemonStore {
         })
     }
 
-    /// The branch is on the remote.
-    pub fn set_pushed(&mut self, session: &Id) -> Result<()> {
+    /// The branch is on the remote. A 2 records that Essorun created it.
+    pub fn set_pushed(&mut self, session: &Id, created: bool) -> Result<()> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
-            db.execute("UPDATE runs SET pushed = 1 WHERE session = ?", [key])?;
+            let pushed = if created { 2 } else { 1 };
+            let sql =
+                "UPDATE runs SET pushed = CASE WHEN pushed = 3 THEN ?1 ELSE max(pushed, ?1) END
+                WHERE session = ?2";
+            db.execute(sql, params![pushed, key])?;
+            Ok(())
+        })
+    }
+
+    /// A 3 records that a branch Essorun created is gone from the remote.
+    pub fn set_branch_gone(&mut self, run: &Id) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            let sql = "UPDATE runs SET pushed = 3 WHERE id = ? AND pushed IN (2, 3)";
+            if db.execute(sql, [run.as_str()])? == 0 {
+                return Err(Error::WrongStep);
+            }
             Ok(())
         })
     }
