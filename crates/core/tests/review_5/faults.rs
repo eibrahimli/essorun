@@ -242,6 +242,7 @@ fn f08_the_words_and_a_new_device_say_when_a_key_is_missing() {
         w.mac.change(&mut w.server, Edit::NewMain);
     }
     w.phone.follow(&w.server).unwrap();
+    w.tablet.follow(&w.server).unwrap();
     let mut forged = Forged::of(&w.phone.make(Edit::Refresh));
     let main = main_secret(&w.phone.list);
     let mut copy = PrivateCopy::open(&main, &forged.copy);

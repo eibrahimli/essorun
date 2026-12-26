@@ -310,3 +310,30 @@ fn a_forgotten_command_of_a_removed_device_does_not_run() {
     assert!(run(&vps, &old, NOW, nothing).is_err());
     assert!(private(&vps.list).keys.is_empty());
 }
+
+/// The server has a backup from before the Mac was added. The lost phone is the
+/// only device in it, so for this server the Mac is a stranger. But the links of
+/// the Mac prove who it is. So the server must take them on a copy, and ask for
+/// the role after that.
+#[test]
+fn a_device_that_came_after_the_backup_can_repair_the_server() {
+    let mut w = World::new();
+    let backup = w.server.to_bytes();
+    let mut laptop = w.mac.pair(&mut w.server, Who::Device, "laptop");
+    let words = RecoveryKey::random();
+    let gone = [w.mac.signer(), w.phone.signer(), w.tablet.signer()];
+    remove_all(&mut laptop, &mut w.server, &gone, Some(&words));
+    w.vps.follow(&w.server).unwrap();
+    let copy = Copy::new(&w.vps, &["one"]);
+    let mut server = ServerState::from_bytes(&backup).unwrap();
+    assert_eq!(server.role(laptop.signer()), None);
+    let links = laptop.list.links(server.head().number());
+    server.catch_up(&links).unwrap();
+    assert!(matches!(
+        server.role(laptop.signer()),
+        Some(Role::Device(_))
+    ));
+    laptop.change(&mut server, Edit::Refresh);
+    assert_eq!(w.vps.follow(&server).unwrap().removed_by, None);
+    assert_eq!(copy.read(&laptop.list).unwrap(), ["one"]);
+}

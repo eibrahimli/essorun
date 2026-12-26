@@ -136,6 +136,9 @@ fn a_crash_after_a_new_start_loses_nothing() {
     for _ in 0..2 {
         restart(&mut w.mac);
         let start = Change::from_bytes(&saved).unwrap();
+        // `status` is not for this: "Different" would mean "forget it".
+        assert_eq!(w.mac.follow(&server), Err(Refused::OtherMembers));
+        assert_eq!(start.status(&w.mac.list), ChangeStatus::Different);
         let view = server.view(w.mac.signer(), 0);
         let new = DeviceList::started(&start, Some(&w.mac.list), &w.mac.keys, &view);
         let new = new.unwrap();
