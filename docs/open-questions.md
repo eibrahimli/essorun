@@ -36,6 +36,7 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - Does the phone get the same choice of [chat or terminal](decisions/0056-chat-or-terminal.md) as the Mac? Its drawings still show the first idea: the agent's terminal takes the place of the chat.
 - Does the phone get the checkbox for a [new worktree](decisions/0057-new-worktree-checkbox.md) and the [buttons below the box](decisions/0058-buttons-below-the-message-box.md)?
 - Can every agent open a copy of a conversation? Codex, Claude Code and OpenCode have a command for it. The help of Gemini CLI and Antigravity CLI names none. The suggestion is to show **Open a copy** only where it works. It was not tried with any agent yet.
+- How does each agent get the model, the reasoning and the permission mode when its [terminal](decisions/0056-chat-or-terminal.md) starts? According to their help, Claude Code and Antigravity CLI accept all three. Codex has no option for the reasoning, only a setting. For Gemini CLI, no option for the reasoning was found. For OpenCode, only the model was found. None of this was tried yet.
 - Can Essorun see that an agent in its own terminal waits for the user? Some agents can send a signal for this. It was not tried yet.
 - When a job is deleted, what happens to a run that is still working, and to the conversations of its earlier runs?
 

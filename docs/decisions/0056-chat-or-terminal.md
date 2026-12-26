@@ -8,7 +8,7 @@ In the Mac app, a new session has a switch: **Chat** or **Terminal**. Chat is ch
 
 With Terminal, the user chooses what runs in it:
 
-- **One of the five agents, in its own terminal.** It works in [its own workspace](0011-one-workspace-per-session.md), like a chat. The model and the permission mode are chosen in the agent itself.
+- **One of the five agents, in its own terminal.** It works in [its own workspace](0011-one-workspace-per-session.md), like a chat. The user also chooses the model, the reasoning and the [permission mode](0051-choose-the-permission-mode.md), and the agent starts with them.
 - **No agent.** This is a plain terminal for the user's own commands. It opens in the project's own folder.
 
 In a chat, the button **Terminal** offers two things:
@@ -36,4 +36,6 @@ A copy keeps two programs from writing into one conversation.
 - The daemon has to run terminals. This is built together with the apps ([plan](../plans/server-and-daemon.md#not-in-this-plan)).
 - A terminal shows a terminal icon instead of the [three bands](0038-bands-show-the-status.md), because Essorun does not know for sure what happens in it.
 - A copy works in the same workspace as its chat. If both change files at the same time, they can get in each other's way.
+- Essorun shows only the choices that the agent accepts when its terminal starts. The [open questions](../open-questions.md#apps) list what is known about each agent.
+- After the start, the user can change everything in the agent itself. Essorun does not see this, so it does not show the mode next to a terminal.
 - The rules of Essorun do not hold in a terminal. The [security page](../security.md#terminals) says what this means.
