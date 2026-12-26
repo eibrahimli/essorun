@@ -12,6 +12,7 @@ use essorun_core::{
     id::Id,
     schedule::Repeat,
 };
+use essorun_store::daemon::DaemonStore;
 use serde_json::json;
 
 use crate::{
@@ -481,17 +482,17 @@ fn killed_twice_in_a_row() {
             jobs.machine.settings["die_at"] = json!(second);
             jobs.machine.spawn();
             jobs.machine.settings["die_at"] = json!(null);
-            let mut waited = 0;
-            let died = loop {
-                std::thread::sleep(Duration::from_millis(50));
-                waited += 1;
+            // The daemon may be dead at any moment, so this asks the database.
+            let file = jobs.machine.folder().join("private/daemon.db");
+            let died = eventually("it dies or the run is over", || {
                 if !alive(jobs.machine.pid()) {
-                    break true;
+                    return Some(true);
                 }
-                if waited > 60 {
-                    break false;
-                }
-            };
+                let store = DaemonStore::open_to_read(&file).ok()?;
+                let runs = store.job(&job.id).ok()??.last_runs;
+                let is_over = runs.first().is_some_and(|run| run.state.is_over());
+                is_over.then_some(false)
+            });
             if died {
                 jobs.machine.wait_until_dead();
                 jobs.machine.start();
