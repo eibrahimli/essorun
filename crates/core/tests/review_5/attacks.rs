@@ -22,10 +22,10 @@ use crate::{
 /// Where the app of the Mac stops, and what the tablet does at the same time.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Stop {
-    BeforeItIsSent,
-    BeforeTheAnswer,
-    BeforeTheListIsSaved,
-    BeforeTheChangeIsThrownAway,
+    Unsent,
+    NoAnswer,
+    ListNotSaved,
+    ChangeStillThere,
 }
 
 /// The Mac makes a change and stops at any place. The tablet makes a change
@@ -33,12 +33,7 @@ enum Stop {
 #[test]
 fn a_crash_between_any_two_saves_loses_nothing() {
     use Stop::*;
-    let stops = [
-        BeforeItIsSent,
-        BeforeTheAnswer,
-        BeforeTheListIsSaved,
-        BeforeTheChangeIsThrownAway,
-    ];
+    let stops = [Unsent, NoAnswer, ListNotSaved, ChangeStillThere];
     for kind in 0..5 {
         for stop in stops {
             for tablet_is in ["off", "faster", "slower"] {
@@ -71,7 +66,7 @@ fn crash(kind: usize, stop: Stop, tablet_is: &str) {
     if tablet_is == "faster" {
         w.tablet.change(&mut w.server, Edit::NewMain);
     }
-    if stop != Stop::BeforeItIsSent {
+    if stop != Stop::Unsent {
         let _ = w.server.apply(&change.to_bytes());
         w.vps.follow(&w.server).unwrap();
     }
@@ -80,7 +75,7 @@ fn crash(kind: usize, stop: Stop, tablet_is: &str) {
         w.tablet.follow(&w.server).unwrap();
         w.tablet.change(&mut w.server, Edit::NewMain);
     }
-    if stop == Stop::BeforeTheChangeIsThrownAway {
+    if stop == Stop::ChangeStillThere {
         w.mac.own = Some(change.clone());
         w.mac.follow(&w.server).unwrap();
         disk.0 = w.mac.list.to_secret_bytes();
@@ -93,9 +88,9 @@ fn crash(kind: usize, stop: Stop, tablet_is: &str) {
     let own = w.mac.own.take().unwrap();
     let what = (kind, stop, tablet_is);
     match own.status(&w.mac.list) {
-        ChangeStatus::Accepted => assert_ne!(stop, Stop::BeforeItIsSent, "{what:?}"),
+        ChangeStatus::Accepted => assert_ne!(stop, Stop::Unsent, "{what:?}"),
         ChangeStatus::Pending => {
-            assert_eq!((stop, tablet_is), (Stop::BeforeItIsSent, "off"));
+            assert_eq!((stop, tablet_is), (Stop::Unsent, "off"));
             w.server.apply(&own.to_bytes()).unwrap();
         }
         ChangeStatus::Different => {
