@@ -464,9 +464,14 @@ mod tests {
         assert_eq!(welcome.join(&keys, &view, None), Err(Refused::OtherMembers));
         let view = mac.server.view(keys.id().signer, 0);
         assert!(welcome.join(&keys, &view, None).is_ok());
-        // With other keys, and after it was removed again.
-        let refused = welcome.join(&DeviceKeys::random(), &view, None);
-        assert_eq!(refused, Err(Refused::Removed));
+        // With other keys, or one other key, and after it was removed again.
+        let mut other = DeviceKeys::random();
+        for _ in 0..2 {
+            let refused = welcome.join(&other, &view, None);
+            assert_eq!(refused, Err(Refused::Removed));
+            let signing = keys.signing.to_secret_bytes();
+            other.signing = crate::keys::SigningKey::from_secret_bytes(&signing);
+        }
         let (signers, words) = (&[keys.id().signer][..], None);
         mac.change(Edit::Remove { signers, words });
         let view = mac.server.view(keys.id().signer, 0);
