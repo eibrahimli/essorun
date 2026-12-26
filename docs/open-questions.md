@@ -55,6 +55,14 @@ The [drawings of the apps](ui.md) also contain these suggestions. Which of them 
 - A part of the [split Mac window](decisions/0055-split-the-window-freely.md) is never smaller than about 280 × 160.
 - The Mac app opens with the same parts and tabs as last time.
 
+These questions came up in the [plan for the Mac app](plans/mac-app.md), which says before which step each one needs an answer:
+
+- Which earlier sessions does the list on the left show? The drawings show only the newest one of a project. The suggestion is every session that changed in the last 24 hours. The project page shows all of them.
+- When does a finished or failed job leave "Needs you"? The suggestion is when the user has opened the run, on any device. The daemon has to remember this.
+- How long does a terminal stay open? The suggestion is until the user closes it, its program ends, or the daemon stops. Closing the app does not end it.
+- Does the Mac app bring the daemon and the command-line tool with it? The suggestion is yes, because all three must have the same version.
+- Which Macs can use the app? The suggestion is macOS 15 or newer, because that is the oldest one that GitHub offers for tests, and only Apple chips at first.
+
 ## Logo and name
 
 - Who makes the editable vector version of the logo?

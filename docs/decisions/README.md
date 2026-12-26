@@ -42,7 +42,7 @@ One file for each important choice: what was chosen, why, what else was possible
 
 | Number | Decision | In short |
 | --- | --- | --- |
-| [0034](0034-design-the-apps-now.md) | Design the apps before the server and daemon are finished | The apps are still built after them |
+| [0034](0034-design-the-apps-now.md) | Design the apps before the server and daemon are finished | Replaced by [0059](0059-start-the-mac-app-now.md) |
 | [0035](0035-phone-for-quick-answers.md) | The phone is made for quick answers | "Needs you" first, and answers on the card |
 | [0036](0036-three-places-on-the-phone.md) | Three places at the bottom of the phone | Home, Projects and Jobs |
 | [0037](0037-tabs-on-the-mac.md) | Tabs on the Mac | Replaced by [0055](0055-split-the-window-freely.md) |
@@ -67,6 +67,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0056](0056-chat-or-terminal.md) | A new session is a chat or a terminal | An agent in its own terminal, or a plain one |
 | [0057](0057-new-worktree-checkbox.md) | The user can turn off the separate worktree | A checkbox in a new session, on at first |
 | [0058](0058-buttons-below-the-message-box.md) | On the Mac, the buttons are below the message box | Only the text, **+** and send stay inside |
+| [0059](0059-start-the-mac-app-now.md) | Start the Mac app before the server is finished | Its first three steps need neither the server nor the daemon |
 
 ## Adding a decision
 
