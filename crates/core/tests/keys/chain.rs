@@ -398,19 +398,23 @@ fn words_that_counted_once_never_come_back() {
     w.mac.remove(&mut w.server, laptop.signer());
     let second = RecoveryKey::random();
     w.mac.change(&mut w.server, Edit::NewWords(&second));
-    let again = w
-        .mac
-        .list
-        .change(&w.mac.keys.signing, Edit::NewWords(&w.words));
-    assert_eq!(again, Err(CannotLock::OtherWords));
+    let third = RecoveryKey::random();
+    w.mac.change(&mut w.server, Edit::NewWords(&third));
+    for old in [&w.words, &second, &third] {
+        let signing = &w.mac.keys.signing;
+        let again = w.mac.list.change(signing, Edit::NewWords(old));
+        assert_eq!(again, Err(CannotLock::OtherWords));
+    }
     let server = w.server.clone();
     for who in w.everybody() {
         who.follow(&server).unwrap();
     }
     let phone = &w.phone.keys.signing;
-    let mut forged = next(&w, Edit::NewMain);
-    forged.link.set_words(&w.words, phone);
-    refused(&w, forged, Some(&w.words), BAD);
+    for old in [&w.words, &second] {
+        let mut forged = next(&w, Edit::NewMain);
+        forged.link.set_words(old, phone);
+        refused(&w, forged, Some(old), BAD);
+    }
     let mut forged = next(&w, Edit::NewMain);
     let device = laptop.known.device;
     forged.link.words = device.signer.to_bytes();

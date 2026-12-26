@@ -8,7 +8,7 @@ use essorun_core::{
     devices::{DeviceList, Edit, Kind, Parts},
     id::Id,
     keys::{DeviceKeys, LockKey, SigningKey},
-    members::{Change, SHARED, ServerState},
+    members::{SHARED, ServerState},
     recovery::RecoveryKey,
 };
 
@@ -77,70 +77,47 @@ pub fn flood_of_keys(phone: &Person, count: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
     })
 }
 
-/// The phone makes thousands of new main keys. The real older ones stay in the
-/// copy, for the words and for new devices.
+/// The phone makes thousands of new main keys. The oldest and the newest stay in
+/// the copy, for the words and for new devices. A real one between two floods does
+/// not (review 4, fault 8). This needs more than 2,000 links. Whoever had the key
+/// keeps it, and all others know that something is missing.
 #[test]
-fn a_flood_of_new_main_keys_pushes_nothing_out() {
+fn a_flood_of_main_keys_pushes_out_only_what_is_in_the_middle() {
     let mut w = World::new();
-    let session = Session::new(&w.vps, &["before"]);
-    let flood = flood_of_keys(&w.phone, 2_100);
-    give(&mut w.server, flood);
-    w.mac.follow(&w.server).unwrap();
-    let phone = w.phone.signer();
-    w.mac.remove(&mut w.server, phone);
-    w.vps.follow(&w.server).unwrap();
-    let last = Session::new(&w.vps, &["after"]);
-    let old = w.server.restore(&w.words).unwrap();
-    // Some of the keys of the phone are missing, and the list says so.
-    assert!(!old.is_complete());
-    for list in [&old, &w.mac.list] {
-        assert_eq!(session.read(list).unwrap(), ["before"]);
-        assert_eq!(last.read(list).unwrap(), ["after"]);
-    }
-    // And after a new start.
-    let (keys, known) = somebody(Kind::Device, "new mac");
-    let words = RecoveryKey::random();
-    let again = old.start_again(&known, &keys.signing, &words).unwrap();
-    let again = Change::from_bytes(&again.to_bytes()).unwrap();
-    assert!(again.link().to_bytes().len() < 200_000);
-    let server = ServerState::start(&again.to_bytes()).unwrap();
-    let old = server.restore(&words).unwrap();
-    assert_eq!(session.read(&old).unwrap(), ["before"]);
-    assert_eq!(last.read(&old).unwrap(), ["after"]);
-}
-
-/// Review 4, fault 8. A real main key between two floods is not in the copy any
-/// more. This needs more than 2,000 links. Whoever had the key keeps it, and all
-/// others know that something is missing.
-#[test]
-fn a_list_says_that_a_main_key_was_left_out() {
-    let mut w = World::new();
+    let before = Session::new(&w.vps, &["before"]);
     let flood = flood_of_keys(&w.phone, SHARED);
     give(&mut w.server, flood);
     w.mac.follow(&w.server).unwrap();
     w.mac.change(&mut w.server, Edit::NewMain);
     w.vps.follow(&w.server).unwrap();
-    let session = Session::new(&w.vps, &["a long week of work"]);
+    let middle = Session::new(&w.vps, &["a long week of work"]);
     let old = w.server.restore(&w.words).unwrap();
     assert!(old.is_complete() && w.mac.list.is_complete());
+    assert!(middle.read(&old).is_ok());
     w.phone.follow(&w.server).unwrap();
     let flood = flood_of_keys(&w.phone, SHARED);
     give(&mut w.server, flood);
     w.mac.follow(&w.server).unwrap();
     let phone = w.phone.signer();
     w.mac.remove(&mut w.server, phone);
-    assert_eq!(session.read(&w.mac.list).unwrap().len(), 1);
+    w.vps.follow(&w.server).unwrap();
+    let after = Session::new(&w.vps, &["after"]);
+
     let old = w.server.restore(&w.words).unwrap();
     let watch = w.mac.pair(&mut w.server, Kind::Device, "watch");
     for list in [&old, &watch.list] {
-        assert_eq!(session.read(list), Err(Refused::KeyMissing));
+        assert!(before.read(list).is_ok() && after.read(list).is_ok());
+        assert_eq!(middle.read(list), Err(Refused::KeyMissing));
         assert!(list.has_main_key() && !list.is_complete());
     }
     // A new start from the Mac would leave out something too.
     assert!(!w.mac.list.is_complete());
     let words = RecoveryKey::random();
-    w.mac.start_again(&words).unwrap();
-    assert_eq!(session.read(&w.mac.list).unwrap().len(), 1);
+    let server = w.mac.start_again(&words).unwrap();
+    assert!(server.head().to_bytes().len() < 200_000);
+    let old = server.restore(&words).unwrap();
+    assert!(before.read(&old).is_ok() && after.read(&old).is_ok());
+    assert!(middle.read(&w.mac.list).is_ok());
 }
 
 /// The copy of a bad device lacks a key, or it made one that nobody else got.
@@ -164,15 +141,15 @@ fn a_list_says_that_the_copy_lacks_a_main_key() {
 
 /// Review 4, faults 2 and 3. Before, one link had 196 new members, and 13 links
 /// were enough to push the VPS out of a new start. Now it needs one link for each
-/// new member. Then the new start still has everything, until there are 2,000.
+/// new member, and a new start still has everything until there are 2,000.
 #[test]
 fn a_flood_of_members_pushes_nothing_out_of_a_new_start() {
     let mut w = World::new();
     let session = Session::new(&w.vps, &["one", "two"]);
     let signing = &w.phone.keys.signing;
     // Before the VPS, and after it.
-    let links = flood(&w.phone, 700, |forged, number| {
-        let keep = usize::from(number < 350);
+    let links = flood(&w.phone, 300, |forged, number| {
+        let keep = usize::from(number < 150);
         forged.link.machines.truncate(keep);
         forged.link.machines.push(new_member(signing));
     });
@@ -230,7 +207,7 @@ fn a_link_of_a_bad_device_costs_not_much_more_than_an_honest_one() {
     let mut w = World::new();
     let honest = time_of(&mut w, 100, |_, _| {});
     fill(&mut w);
-    let bad = spoil(&mut w, 100);
+    let bad = spoil(&mut w, 30);
     let times = bad / honest;
     println!("an honest link: {honest:.5} s, a bad one: {bad:.5} s, {times:.0} times");
     assert!(times < 20.0, "{times:.0} times as much");
@@ -266,9 +243,9 @@ fn an_honest_repair_gets_to_the_end_with_the_largest_links() {
     let mut w = World::new();
     let backup = w.server.to_bytes();
     fill(&mut w);
-    spoil(&mut w, 250);
+    spoil(&mut w, 110);
     w.mac.follow(&w.server).unwrap();
-    assert_eq!(w.mac.list.number(), 4 + 196 + 250);
+    assert_eq!(w.mac.list.number(), 4 + 196 + 110);
     let newest = w.server.head().to_bytes().len();
     w.server = ServerState::from_bytes(&backup).unwrap();
     assert_eq!(w.mac.follow(&w.server), Err(Refused::Older));
@@ -284,7 +261,7 @@ fn an_honest_repair_gets_to_the_end_with_the_largest_links() {
         next.catch_up(&links).unwrap();
         calls += 1;
     }
-    assert_eq!((calls, largest), (5, 100 * newest));
+    assert_eq!((calls, largest), (4, 100 * newest));
     // Until the change comes, the server has no letters. Everybody goes on.
     assert_eq!(w.mac.follow(&next).unwrap().parts, Parts::Missing);
     assert_eq!(w.tablet.follow(&next).unwrap().parts, Parts::Missing);

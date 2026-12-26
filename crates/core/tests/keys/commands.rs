@@ -6,7 +6,7 @@ use essorun_core::{
     command::{Answer, Command, LockedCommand, NotSaved, SeenCommands, SeenInMemory},
     devices::{DeviceList, Edit, Kind},
     id::Id,
-    keys::DeviceKeys,
+    keys::{DeviceKeys, Signer},
     sign::Label,
 };
 
@@ -117,23 +117,24 @@ fn a_removed_machine_obeys_nobody() {
 }
 
 /// Review 4, fault 14. An old tablet has a clock that is 5 years ahead, and the
-/// clock of the machine is wrong for a moment too. After that, everybody else can
-/// still give orders, and the refused ones never run.
+/// clock of the machine is wrong for a moment too, maybe in the same way. After
+/// that, everybody else can still give orders, and the old ones never run.
 #[test]
 fn a_wrong_clock_makes_no_machine_deaf() {
     let w = World::new();
     let year = 365 * 24 * 60 * MINUTE;
-    for own_clock in [0, 4, 6] {
+    for own_clock in [0, 4, 5, 6] {
         let seen = &mut SeenInMemory::default();
         let far = Moment(NOW.0 + 5 * year);
         let (id, early) = order_at(&w.tablet, &w.vps, far);
         let (_, late) = order_at(&w.mac, &w.vps, NOW);
-        let then = Moment(NOW.0 + own_clock * year);
-        let refused = run(&w.vps, &early, then, seen).unwrap_err();
-        assert_eq!(refused.sender().unwrap().command, id);
+        let read = run(&w.vps, &early, Moment(NOW.0 + own_clock * year), seen);
+        match read {
+            Ok(_) => assert_eq!(own_clock, 5),
+            Err(refused) => assert_eq!(refused.sender().unwrap().command, id),
+        }
         let refused = run(&w.vps, &late, Moment(NOW.0 + 6 * year), seen);
         assert!(matches!(refused, Err(Refused::TooOld(_))));
-        seen.forget_old(Moment(NOW.0 + 7 * year));
         // Both clocks are right again.
         let soon = Moment(NOW.0 + MINUTE);
         assert!(run(&w.vps, &order_at(&w.mac, &w.vps, soon).1, soon, seen).is_ok());
@@ -150,8 +151,8 @@ fn a_wrong_clock_makes_no_machine_deaf() {
 fn a_command_that_could_not_be_saved_does_not_run_later() {
     struct FullDisk(SeenInMemory);
     impl SeenCommands for FullDisk {
-        fn remember(&mut self, id: &Id, until: Moment) -> Result<bool, NotSaved> {
-            match self.0.remember(id, until)? {
+        fn remember(&mut self, id: &Id, from: Signer) -> Result<bool, NotSaved> {
+            match self.0.remember(id, from)? {
                 true => Err(NotSaved),
                 false => Ok(false),
             }

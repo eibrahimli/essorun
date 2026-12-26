@@ -85,8 +85,14 @@ fn a_server_from_a_backup_gets_everything_back() {
     let links = w.mac.list.links(w.server.head().number());
     assert_eq!(links.len(), 2);
     let before = w.server.clone();
-    let some = w.server.catch_up(&links[1..]);
-    assert_eq!((some, &w.server), (Err(Refused::OtherMembers), &before));
+    // A link is missing, or one of them is bad. Then none of them counts.
+    for (some, why) in [
+        (&links[1..], Refused::OtherMembers),
+        (&[links[0], b"nonsense"], Refused::UnknownVersion),
+    ] {
+        assert_eq!(w.server.catch_up(some), Err(why));
+        assert_eq!(w.server, before);
+    }
     // Links that the server has already do no harm.
     w.server.catch_up(&w.mac.list.links(0)).unwrap();
     w.server.apply(&change.to_bytes()).unwrap();

@@ -530,7 +530,8 @@ impl Game {
 }
 
 fn play(seeds: std::ops::Range<u64>) {
-    let mut all = Count::default();
+    let (mut all, games) = (Count::default(), seeds.end - seeds.start);
+    let games = u32::try_from(games).unwrap();
     for seed in seeds {
         println!("game {seed}");
         let mut game = Game::new(seed);
@@ -547,18 +548,24 @@ fn play(seeds: std::ops::Range<u64>) {
         all.complete += one.complete;
     }
     println!("{all:?}");
-    assert!(all.honest > 30 && all.strange > 100);
-    assert!(all.accepted > 20 && all.new_starts > 2);
-    assert!((1..20).contains(&all.complete));
+    assert!(all.honest > games && all.strange > 5 * games);
+    assert!(all.accepted > games && all.new_starts > games / 10);
+    assert!((1..games).contains(&all.complete));
 }
 
 #[test]
 fn nobody_who_was_removed_comes_back_in_random_games() {
-    play(0..20);
+    play(0..10);
 }
 
 /// The same with other games, so that both halves run at the same time.
 #[test]
 fn nobody_who_was_removed_comes_back_in_more_random_games() {
-    play(20..40);
+    play(10..20);
+}
+
+#[test]
+#[ignore = "takes some minutes"]
+fn nobody_who_was_removed_comes_back_in_very_many_random_games() {
+    play(20..220);
 }

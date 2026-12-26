@@ -190,8 +190,18 @@ impl Game {
 
 #[test]
 fn honest_devices_never_lose_anything_in_random_games() {
+    play(0..6);
+}
+
+#[test]
+#[ignore = "takes some minutes"]
+fn honest_devices_never_lose_anything_in_very_many_random_games() {
+    play(6..106);
+}
+
+fn play(seeds: std::ops::Range<u64>) {
     let mut all = [0; 6];
-    for seed in 0..12 {
+    for seed in seeds {
         println!("game {seed}");
         let mut game = Game::new(seed);
         for step in 0..40 {

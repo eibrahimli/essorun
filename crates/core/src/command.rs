@@ -33,10 +33,7 @@
 //! `essorun/answer/1`. Its content is the id of the command (16) and the reply
 //! as JSON.
 
-use std::{
-    collections::{BTreeMap, btree_map::Entry},
-    fmt,
-};
+use std::{collections::HashSet, fmt};
 
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -62,14 +59,6 @@ const MINUTE: i64 = 60 * 1000;
 const OLDEST: i64 = 10 * MINUTE;
 /// Two clocks are never exactly the same.
 const MOST_AHEAD: i64 = 10 * MINUTE;
-/// How long after `sent` a daemon remembers a command: 25 hours.
-///
-/// The command could count until 10 minutes after `sent`. When the daemon
-/// forgets it by its own clock, and this clock is then set back by up to a day,
-/// it shows a time that is still 1 hour after `sent`. So the command is too old,
-/// and 50 minutes are left for clocks that are a little wrong.
-const REMEMBERED: i64 = 25 * 60 * MINUTE;
-
 /// What a device asks of a machine.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Command {
@@ -190,15 +179,9 @@ impl LockedCommand {
             })
         };
         let age = now.0.saturating_sub(sent.0);
-        // A wrong time may be right some day, so this one is never forgotten. Its
-        // time also must not count as the last one of everything that was
-        // forgotten: with a time far ahead, nothing else would run until then.
-        let until = match (-MOST_AHEAD..=OLDEST).contains(&age) {
-            true => sent.0.saturating_add(REMEMBERED),
-            false => i64::MAX,
-        };
-        // It comes first, so that a refused command never runs later.
-        match seen.remember(&id, Moment(until)) {
+        // It comes first, so that a refused command never runs later. A wrong time
+        // may be right some day.
+        match seen.remember(&id, from) {
             Ok(true) => {}
             Ok(false) => return Err(Refused::Repeated(sender())),
             Err(NotSaved) => return Err(Refused::NotSaved(sender())),
@@ -230,10 +213,10 @@ impl LockedCommand {
 /// The commands that a daemon already received. The server could send an old
 /// one again, and a lost connection does the same by accident.
 ///
-/// A daemon may forget a command when its clock is after `until`. This is safe
-/// when the clock is set back later by up to a day. To be safe with any clock,
-/// it also saves the latest `until` that it ever forgot, and answers `false` for
-/// everything that is not later than that. [`SeenInMemory`] shows how.
+/// **A daemon does not forget one after some time**, because its clock can be
+/// wrong. Each needs about 50 bytes, so 1,000 commands on each day are less than
+/// 20 MB in a year. It may forget the ones from a device that is not in the list any
+/// more, because this device never comes back.
 ///
 /// **When the disk is full**, nothing can be saved, also not that a command was
 /// refused. So a daemon keeps the ids of these commands in memory, and answers
@@ -242,7 +225,7 @@ impl LockedCommand {
 pub trait SeenCommands {
     /// Saves the id, also when the command is refused after that. `false` when it
     /// is there already. It must be on the disk before this returns.
-    fn remember(&mut self, command: &Id, until: Moment) -> Result<bool, NotSaved>;
+    fn remember(&mut self, command: &Id, from: Signer) -> Result<bool, NotSaved>;
 }
 
 /// For example because the disk is full. The command does not run.
@@ -253,35 +236,11 @@ pub struct NotSaved;
 /// Forgets everything when the program ends. For tests and examples only: a
 /// daemon needs a saved list, or it runs a command again after a restart.
 #[derive(Debug, Default)]
-pub struct SeenInMemory {
-    until: BTreeMap<Id, Moment>,
-    /// The latest `until` of everything that was forgotten.
-    forgotten: Option<Moment>,
-}
-
-impl SeenInMemory {
-    pub fn forget_old(&mut self, now: Moment) {
-        let forgotten = &mut self.forgotten;
-        self.until.retain(|_, until| {
-            let keep = *until >= now;
-            if !keep {
-                *forgotten = (*forgotten).max(Some(*until));
-            }
-            keep
-        });
-    }
-}
+pub struct SeenInMemory(HashSet<Id>);
 
 impl SeenCommands for SeenInMemory {
-    fn remember(&mut self, command: &Id, until: Moment) -> Result<bool, NotSaved> {
-        if self.forgotten.is_some_and(|forgotten| until <= forgotten) {
-            return Ok(false);
-        }
-        let Entry::Vacant(slot) = self.until.entry(command.clone()) else {
-            return Ok(false);
-        };
-        slot.insert(until);
-        Ok(true)
+    fn remember(&mut self, command: &Id, _: Signer) -> Result<bool, NotSaved> {
+        Ok(self.0.insert(command.clone()))
     }
 }
 
@@ -600,67 +559,25 @@ mod tests {
         }
     }
 
-    /// Forgets by its clock only, without the safety net of [`SeenInMemory`].
-    #[derive(Default)]
-    struct ByClock(BTreeMap<Id, Moment>);
-
-    impl SeenCommands for ByClock {
-        fn remember(&mut self, command: &Id, until: Moment) -> Result<bool, NotSaved> {
-            Ok(self.0.insert(command.clone(), until).is_none())
-        }
-    }
-
-    /// Every 10 minutes for two days, the clock is set back by 0 to 24 hours,
-    /// and the server sends the command again.
     #[test]
-    fn a_repeated_command_is_refused_also_when_the_clock_is_set_back_by_a_day() {
-        let t = Try::new();
-        for ahead in [-10, 0, 10] {
-            let mut command = t.command();
-            command.sent = Moment(t.now.0 + ahead * MINUTE);
-            let locked = t.lock(&command);
-            let mut seen = ByClock::default();
-            let open = |now: i64, seen: &mut ByClock| {
-                let list = &t.phone.list;
-                locked.open(&t.daemon, &t.machine, list, Moment(now), seen)
-            };
-            assert!(open(t.now.0, &mut seen).is_ok());
-            for passed in 0..2 * 24 * 6 {
-                let now = t.now.0 + passed * 10 * MINUTE;
-                seen.0.retain(|_, until| until.0 >= now);
-                for back in [0, 1, 12, 23, 24] {
-                    let refused = open(now - back * 60 * MINUTE, &mut seen);
-                    assert!(refused.is_err(), "{ahead} {passed} {back}");
-                }
-            }
-            // The clock was 3 days ahead for a moment. Here time alone fails.
-            seen.0.clear();
-            assert!(open(t.now.0, &mut seen).is_ok());
-        }
-    }
-
-    #[test]
-    fn a_repeated_command_is_refused_with_any_clock() {
+    fn a_command_runs_only_once_whatever_the_clock_says() {
         let mut t = Try::new();
-        let command = t.command();
-        let locked = t.lock(&command);
+        let (start, command) = (t.now.0, t.command());
+        let (locked, sender) = (t.lock(&command), t.sender(&command));
         assert!(t.open(&locked).is_ok());
-        // The clock jumps ahead by a month, and back again.
-        t.seen.forget_old(Moment(t.now.0 + 30 * 24 * 60 * MINUTE));
-        assert!(t.seen.until.is_empty());
-        let repeated = Refused::Repeated(t.sender(&command));
-        assert_eq!(t.open(&locked), Err(repeated));
-        // A command that was made later still counts.
-        t.now.0 += 1;
-        let next = t.lock(&t.command());
-        assert!(t.open(&next).is_ok());
+        for later in [0, 10, 60, 365 * 24 * 60, -10, 0] {
+            t.now = Moment(start + later * MINUTE);
+            assert_eq!(t.open(&locked), Err(Refused::Repeated(sender.clone())));
+        }
+        // Another command from the same moment still counts.
+        assert!(t.open(&t.lock(&t.command())).is_ok());
     }
 
     #[test]
     fn a_command_that_cannot_be_saved_does_not_run() {
         struct FullDisk;
         impl SeenCommands for FullDisk {
-            fn remember(&mut self, _: &Id, _: Moment) -> Result<bool, NotSaved> {
+            fn remember(&mut self, _: &Id, _: Signer) -> Result<bool, NotSaved> {
                 Err(NotSaved)
             }
         }
