@@ -232,13 +232,16 @@ fn a_delete_that_fails_does_not_block_the_job() {
     }
     let limits = json!({ "disk": 0 });
     let machine = Machine::with_real_workspaces(false);
-    let jobs = Jobs::on(machine, Some("sleep 60"), limits);
+    let jobs = Jobs::on(machine, Some("touch began; sleep 60"), limits);
     let mut job = job("write new x");
     job.check = true;
     jobs.add(&job);
     jobs.set_clock(15);
     let run = jobs.wait_for(&job, RunState::Checking);
     let session = run.session.unwrap();
+    // Before the check begins, Essorun still has to save what the agent changed.
+    let began = jobs.machine.info(&session).workspace.join("began");
+    eventually("the check runs", || began.exists().then_some(()));
     let filled = fill(&jobs.machine);
     let refused = jobs.machine.ask(Request::Delete {
         session: session.clone(),
