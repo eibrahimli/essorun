@@ -1,4 +1,4 @@
-# 0057: The VPS alone cannot remove a phone
+# 0064: The VPS alone cannot remove a phone
 
 **Status:** accepted, 26 December 2026
 

@@ -40,8 +40,8 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0053](0053-only-continue-goes-on.md) | Only `essorun continue` lets a stopped run go on | A message to the agent is only a conversation |
 | [0054](0054-pull-requests-start-from-the-remote.md) | Runs with a pull request start from the remote | They always use the remote's main branch |
 | [0055](0055-what-stays-when-a-job-is-removed.md) | What stays when a job is removed | Keep everything by default, with separate choices to delete local work or GitHub branches |
-| [0056](0056-new-words-after-getting-back-in.md) | New words after getting back in | You get new 24 words when you get back in with the old ones |
-| [0057](0057-the-vps-alone-cannot-remove-a-phone.md) | The VPS alone cannot remove a phone | Use another device to remove a lost phone completely |
+| [0063](0063-new-words-after-getting-back-in.md) | New words after getting back in | You get new 24 words when you get back in with the old ones |
+| [0064](0064-the-vps-alone-cannot-remove-a-phone.md) | The VPS alone cannot remove a phone | Use another device to remove a lost phone completely |
 
 ## The apps
 
