@@ -409,3 +409,65 @@ fn a_first_link_cannot_make_every_later_change_impossible() {
     );
     assert!(removed.is_ok() || again.is_ok());
 }
+
+/// Everything that goes through the server or stays there, searched for names,
+/// texts and secret keys.
+#[test]
+fn nothing_that_the_server_sees_has_a_name_a_text_or_a_key() {
+    let mut w = World::new();
+    let code = PairingCode::random();
+    let (keys, new) = somebody(Who::Device, "Secretname");
+    let offer = new.offer(&code).unwrap();
+    w.mac.change(&mut w.server, Edit::Add(&new));
+    let welcome = Welcome::lock(&w.mac.list, &code, &new).unwrap();
+    let copy = Copy::new(&w.vps, &["Secrettext"]);
+    let command = essorun_core::command::Command {
+        id: Id::random(),
+        from: w.mac.signer(),
+        to: w.vps.id().clone(),
+        sent: NOW,
+        request: essorun_core::api::Request::Say {
+            id: Id::random(),
+            session: copy.id.clone(),
+            text: "Secrettext".to_owned(),
+        },
+    };
+    let command = command.lock(&w.mac.keys.signing, &w.mac.list).unwrap();
+    w.vps.follow(&w.server).unwrap();
+    let answer = essorun_core::command::Answer {
+        command: Id::random(),
+        reply: essorun_core::api::Reply::Problem(essorun_core::api::Problem::other("Secrettext")),
+    };
+    let answer = answer.lock(&w.vps.keys.signing, &w.vps.list, w.mac.signer());
+    let id = Id::random();
+    let guest = w
+        .server
+        .ask_to_be_let_in(&w.words, &id, RecoveryKey::random().public().signer);
+    let mut all = vec![
+        offer,
+        welcome,
+        command.to_bytes(),
+        answer.unwrap().to_bytes(),
+        guest.unwrap(),
+        w.vps.list.confirm(w.vps.id(), &w.vps.keys.signing),
+        w.server.to_bytes(),
+        code.slot().as_str().as_bytes().to_vec(),
+    ];
+    all.extend(copy.envelopes.iter().map(|envelope| envelope.to_bytes()));
+    all.extend(copy.entries.iter().map(|entry| entry.to_bytes()));
+    let all = all.concat();
+    let mut secrets = vec![b"Secret".to_vec(), b"tablet".to_vec()];
+    secrets.push(main_secret(&w.mac.list).to_vec());
+    secrets.push(w.words.to_secret_bytes().to_vec());
+    for keys in [&keys, &w.mac.keys, &w.vps.keys] {
+        secrets.push(keys.to_secret_bytes()[1..33].to_vec());
+        secrets.push(keys.to_secret_bytes()[33..].to_vec());
+    }
+    for (_, name) in private(&w.mac.list).names {
+        secrets.push(name.into_bytes());
+    }
+    // Three letters can be there by chance, for example in an id.
+    for secret in secrets.iter().filter(|secret| secret.len() > 4) {
+        assert!(!all.windows(secret.len()).any(|part| part == secret));
+    }
+}
