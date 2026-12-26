@@ -7,6 +7,8 @@ mod app;
 #[cfg(target_os = "macos")]
 mod look;
 #[cfg(target_os = "macos")]
+mod report;
+#[cfg(target_os = "macos")]
 mod terminal;
 #[cfg(all(test, target_os = "macos"))]
 mod testing;
@@ -17,9 +19,10 @@ mod writing;
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
+    let start = std::time::Instant::now();
     match app::Options::read(std::env::args().skip(1)) {
         Ok(options) => {
-            app::run(options);
+            app::run(options, start);
             std::process::ExitCode::SUCCESS
         }
         Err(problem) => {

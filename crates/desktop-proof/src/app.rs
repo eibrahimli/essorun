@@ -1,13 +1,15 @@
 //! Reads the options, opens the window and shows one page in it.
 
 use crate::look::{self, Assets, Theme};
+use crate::report::{self, Report};
 use crate::terminal::{self, Start, Terminal};
 use crate::window::{self, Example, MainWindow};
 use crate::writing::{self, MessageBox};
 use gpui_kit::{
     AnyView, App, AppContext as _, Bounds, TaskExt as _, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, point, px, size,
+    WindowOptions, WindowingRequest, point, px, size,
 };
+use std::time::{Duration, Instant};
 
 pub const HELP: &str = "\
 essorun-desktop-proof [page] [options]
@@ -23,6 +25,9 @@ Options:
   --entries <number>  A conversation with so many entries in each part
   --writing           The agent in each part writes all the time
   --folder <path>     Where the terminal starts
+  --report            Prints the measured times when the window closes
+  --hidden            Opens a window that nobody sees, to measure
+  --seconds <number>  Quits by itself after so many seconds
   -- <program> ...    What runs in the terminal, instead of your shell";
 
 /// The size of the drawings.
@@ -43,6 +48,9 @@ pub struct Options {
     pub theme: Theme,
     pub example: Example,
     pub start: Start,
+    pub report: bool,
+    pub hidden: bool,
+    pub seconds: Option<usize>,
 }
 
 impl Options {
@@ -63,6 +71,9 @@ impl Options {
                 "--entries" => {
                     options.example.entries = Some(number(&argument, arguments.next())?);
                 }
+                "--report" => options.report = true,
+                "--hidden" => options.hidden = true,
+                "--seconds" => options.seconds = Some(number(&argument, arguments.next())?),
                 "--writing" => options.example.writing = true,
                 "--folder" => {
                     let folder = arguments.next().ok_or("--folder needs a path")?;
@@ -106,7 +117,7 @@ pub fn page(options: &Options, window: &mut Window, cx: &mut App) -> AnyView {
     }
 }
 
-pub fn window_options(cx: &App) -> WindowOptions {
+fn window_options(hidden: bool, cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
@@ -119,29 +130,63 @@ pub fn window_options(cx: &App) -> WindowOptions {
             traffic_light_position: Some(point(px(14.), px(11.))),
         }),
         window_min_size: Some(size(px(800.), px(500.))),
+        show: !hidden,
+        focus: !hidden,
         ..Default::default()
     }
 }
 
-pub fn run(options: Options) {
-    gpui_kit::application()
-        .with_assets(Assets)
-        .run(move |cx: &mut App| {
-            prepare(options.theme, cx);
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
+pub fn run(options: Options, start: Instant) {
+    let mut app = gpui_kit::application().with_assets(Assets);
+    if options.hidden {
+        // No icon in the Dock, and the app never comes to the front.
+        app = app.with_windowing(WindowingRequest::Headless);
+    }
+    app.run(move |cx: &mut App| {
+        prepare(options.theme, cx);
+        cx.set_global(Report::new(start));
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        if options.report {
+            cx.on_app_quit(|cx| {
+                report::print(cx);
+                async {}
             })
             .detach();
-            let window_options = window_options(cx);
-            gpui_kit::open_window(window_options, cx, move |window, cx| {
+        }
+        if let Some(seconds) = options.seconds {
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(seconds as u64))
+                    .await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        }
+        if !options.hidden {
+            cx.activate(true);
+        }
+        let opening = gpui_kit::open_window(window_options(options.hidden, cx), cx, {
+            let options = options.clone();
+            move |window, cx| {
                 let view = page(&options, window, cx);
                 cx.new(|_| look::Surface::new(view))
-            })
-            .detach_and_log_err(cx);
-            cx.activate(true);
+            }
         });
+        cx.spawn(async move |cx| {
+            let (window, _) = opening.await?;
+            cx.update(|cx| cx.global_mut::<Report>().window_is_ready());
+            if options.report {
+                window.update(cx, |_, window, _| report::watch(window))?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    });
 }
 
 #[cfg(test)]
@@ -168,6 +213,7 @@ mod tests {
         assert_eq!(options.example.entries, Some(10_000));
         assert!(options.example.writing);
         assert!(read(&["--parts", "3"]).is_err());
+        assert_eq!(read(&["--seconds", "5"]).unwrap().seconds, Some(5));
         assert!(read(&["--entries"]).is_err());
     }
 
