@@ -983,12 +983,12 @@ impl Session {
         reopens_work: bool,
     ) -> Result<(), Break> {
         if self.live.is_none() {
-            let step = open::agent(
-                self.hub.clone(),
-                details.clone(),
-                reopens_work,
-                self.git.clone(),
-            );
+            if reopens_work {
+                let step = self.resume_work(&details);
+                let reused = self.patiently(step).await?.map_err(Break::Failed)?;
+                self.note_last_picture(reused);
+            }
+            let step = open::agent(self.hub.clone(), details.clone());
             let live = self.patiently(step).await?.map_err(Break::Failed)?;
             if live.began_again {
                 self.collector.push(notice(

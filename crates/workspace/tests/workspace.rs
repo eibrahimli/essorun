@@ -2568,3 +2568,283 @@ async fn staging_accepts_files_and_directories_replacing_each_other() {
     })
     .await;
 }
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn the_rest_of_the_agents_work_is_committed_after_a_partial_commit_by_hand() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(folder, "printf 'first\none\nlast\n' > file");
+        assert!(project.end_work(&workspace).await.unwrap());
+        // The user stops the check, and commits only one of the two new lines,
+        // as with "git add -p".
+        project.begin_work(&workspace, false).await.unwrap();
+        sh(
+            folder,
+            "blob=$(printf 'first\none\n' | git hash-object -w --stdin); \
+             git update-index --cacheinfo 100644,$blob,file; git commit -qm hand",
+        );
+        project.end_work(&workspace).await.unwrap();
+        let _ = project.commit(&workspace, "work").await.unwrap();
+        assert_eq!(sh(folder, "git show HEAD:file"), "first\none\nlast");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn work_stays_when_the_user_takes_a_commit_by_hand_back() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(
+            folder,
+            "echo agent > good; git add good; git commit -qm hand",
+        );
+        project.end_work(&workspace).await.unwrap();
+        // The user stops the check, takes the commit back, and continues.
+        project.begin_work(&workspace, false).await.unwrap();
+        sh(folder, "git reset -q --mixed HEAD~1");
+        assert!(project.end_work(&workspace).await.unwrap());
+        assert!(project.commit(&workspace, "work").await.unwrap().is_some());
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_git_project_in_place_of_a_file_stays_out() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(
+            folder,
+            "rm file; git init -q file; cd file; echo x > x; git add x; \
+             git -c user.name=a -c user.email=a@example.org commit -qm x",
+        );
+        let _ = project.commit(&workspace, "work").await.unwrap();
+        assert!(!sh(folder, "git ls-tree -r HEAD").contains("160000"));
+    })
+    .await;
+}
+
+/// A small random game. `wanted` is what the next commit has to hold: the last
+/// version by the agent or the user, and never one that only a command wrote.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn random_games_commit_exactly_the_work() {
+    let games: u64 = std::env::var("GAMES").map_or(12, |n| n.parse().unwrap());
+    essorun_workspace::testing::without_fence(async {
+        type Files = BTreeMap<&'static str, Option<&'static str>>;
+        const NAMES: [&str; 4] = ["file", "sub/file", "p", "q"];
+        const TEXTS: [&str; 3] = ["1", "2", "3"];
+        let mut bad = 0;
+        for game in 0..games {
+            let mut seed = game.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xABCD_1234;
+            let mut dice = |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                usize::try_from((seed >> 11) % n as u64).unwrap()
+            };
+            // Also commits of only a part of a file, as with "git add -p".
+            let partial = game % 2 == 1;
+            let sample = Sample::in_temp();
+            sh(&sample.project, "printf 1 > file; printf 1 > sub/file; git commit -qam numbers");
+            let (project, workspace) = sample.workspace(&[]).await;
+            let folder = &workspace.folder;
+            let mut now: Files = NAMES.map(|n| (n, n.ends_with("file").then_some("1"))).into();
+            let mut wanted = now.clone();
+            let mut head = now.clone();
+            let mut story = Vec::new();
+            let put = |now: &mut Files, name: &'static str, text: Option<&'static str>| {
+                now.insert(name, text);
+                let path = folder.join(name);
+                match text {
+                    Some(text) => {
+                        fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        let _ = fs::remove_file(&path);
+                        fs::write(path, text).unwrap();
+                    }
+                    None => {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            };
+            let by_hand = |name: &str, text: Option<&str>| {
+                let change = match text {
+                    Some(text) => format!(
+                        "git update-index --add --cacheinfo 100644,$(printf {text} | git hash-object -w --stdin),{name}"
+                    ),
+                    None => format!("git update-index --force-remove {name}"),
+                };
+                sh(folder, &format!("git reset -q; {change}; git commit -qm hand --allow-empty"));
+            };
+            let text = |dice: &mut dyn FnMut(usize) -> usize| match dice(4) {
+                0 => None,
+                n => Some(TEXTS[n - 1]),
+            };
+            if dice(2) == 0 {
+                for _ in 0..=dice(2) {
+                    let (name, text) = (NAMES[dice(4)], text(&mut dice));
+                    story.push(format!("setup {name}={text:?}"));
+                    put(&mut now, name, text);
+                }
+                project.begin_work(&workspace, true).await.unwrap();
+            }
+            let rounds = 1 + dice(3);
+            for round in 0..rounds {
+                let before = now.clone();
+                let old = head.clone();
+                for _ in 0..=dice(4) {
+                    let name = NAMES[dice(4)];
+                    if dice(3) == 0 {
+                        let text = if partial && dice(2) == 0 { text(&mut dice) } else { now[name] };
+                        story.push(format!("commit {name}={text:?}"));
+                        by_hand(name, text);
+                        head.insert(name, text);
+                    } else {
+                        let text = text(&mut dice);
+                        story.push(format!("agent {name}={text:?}"));
+                        put(&mut now, name, text);
+                    }
+                }
+                for name in NAMES {
+                    if now[name] != before[name] {
+                        wanted.insert(name, now[name]);
+                    } else if head[name] != old[name]
+                        && (wanted[name] != now[name] || head[name].is_none())
+                    {
+                        // Only what Git can see: the commit changed the file.
+                        wanted.insert(name, head[name]);
+                    }
+                }
+                let last = round + 1 == rounds;
+                if last && dice(3) == 0 {
+                    break;
+                }
+                story.push("end".into());
+                project.end_work(&workspace).await.unwrap();
+                let old = head.clone();
+                for _ in 0..dice(4) {
+                    let name = NAMES[dice(4)];
+                    let text = text(&mut dice);
+                    put(&mut now, name, text);
+                    if dice(3) == 0 {
+                        story.push(format!("user writes and commits {name}={text:?}"));
+                        by_hand(name, text);
+                        head.insert(name, text);
+                    } else {
+                        story.push(format!("check {name}={text:?}"));
+                    }
+                }
+                for name in NAMES {
+                    if head[name] != old[name] {
+                        wanted.insert(name, head[name]);
+                    }
+                }
+                if !last {
+                    story.push("begin".into());
+                    project.begin_work(&workspace, false).await.unwrap();
+                }
+            }
+            sh(folder, "git reset -q");
+            let _ = project.commit(&workspace, "work").await.unwrap();
+            let there: Files = NAMES
+                .map(|name| {
+                    let text = plain(folder, &format!("git show HEAD:{name}"));
+                    let text = text.status.success().then(|| String::from_utf8(text.stdout).unwrap());
+                    (name, text.map(|text| *TEXTS.iter().find(|one| **one == text).unwrap()))
+                })
+                .into();
+            if there != wanted {
+                bad += 1;
+                eprintln!("game {game} ({} steps): {}\n   there  {there:?}\n   wanted {wanted:?}", story.len(), story.join("; "));
+            }
+        }
+        assert_eq!(bad, 0, "of {games} games");
+    })
+    .await;
+}
+
+/// Our way to stage against `git add -A`.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn files_are_staged_as_git_add_does_it() {
+    let games: u64 = std::env::var("GAMES").map_or(12, |n| n.parse().unwrap());
+    essorun_workspace::testing::without_fence(async {
+        const NAMES: [&str; 12] = [
+            "a", "a/b", "a/b/c", "file", "sub", "sub/file", "sub/x y", "\u{fc}\"q", "new\nline", ":(top)x", "-n", "t\tb*",
+        ];
+        let mut bad = 0;
+        for game in 0..games {
+            let mut seed = game.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x77;
+            let mut dice = |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                usize::try_from((seed >> 11) % n as u64).unwrap()
+            };
+            let sample = Sample::in_temp();
+            let change = |folder: &Path, dice: &mut dyn FnMut(usize) -> usize| {
+                for _ in 0..6 {
+                    let path = folder.join(NAMES[dice(12)]);
+                    for above in path.ancestors().skip(1).take_while(|one| *one != folder) {
+                        if above.symlink_metadata().is_ok_and(|data| !data.is_dir()) {
+                            fs::remove_file(above).unwrap();
+                        }
+                    }
+                    if path.symlink_metadata().is_ok_and(|data| data.is_dir()) {
+                        fs::remove_dir_all(&path).unwrap();
+                    } else {
+                        let _ = fs::remove_file(&path);
+                    }
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    match dice(6) {
+                        0 => {}
+                        1 => symlink("file", &path).unwrap(),
+                        2 => symlink("sub", &path).unwrap(),
+                        kind => {
+                            fs::write(&path, ["one\r\ntwo\r\n", "one\ntwo\n", "x\r\ny\n"][dice(3)]).unwrap();
+                            let mode = if kind == 3 { 0o755 } else { 0o644 };
+                            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                        }
+                    }
+                }
+            };
+            change(&sample.project, &mut dice);
+            if dice(2) == 0 {
+                fs::write(sample.project.join(".gitattributes"), "* text=auto\n").unwrap();
+            }
+            sample.git("add -A");
+            sample.git("commit -qm more --allow-empty");
+            let ignores_rights = dice(2) == 0;
+            if ignores_rights {
+                sample.git("config core.fileMode false");
+            }
+            let (project, workspace) = sample.workspace(&[]).await;
+            let folder = &workspace.folder;
+            change(folder, &mut dice);
+            if dice(4) == 0 {
+                fs::write(folder.join(".gitattributes"), "* text=auto eol=crlf\n").unwrap();
+            }
+            let index = sample.folder.join("index");
+            let wanted = sh(
+                folder,
+                &format!("export GIT_INDEX_FILE={}; git read-tree HEAD; git add --sparse -A . 2>/dev/null; git write-tree", quoted(&index)),
+            );
+            let _ = project.commit(&workspace, "work").await.unwrap();
+            let there = sh(folder, "git rev-parse 'HEAD^{tree}'");
+            if there != wanted {
+                bad += 1;
+                eprintln!("game {game}, ignores rights: {ignores_rights}:\n{}", sh(folder, &format!("git diff --raw --no-renames {wanted} {there}")));
+            }
+        }
+        assert_eq!(bad, 0, "of {games} games");
+    })
+    .await;
+}

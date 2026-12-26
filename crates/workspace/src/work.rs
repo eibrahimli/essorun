@@ -31,9 +31,10 @@ pub struct State {
     before: Picture,
     /// The branch at the time of this picture.
     parent: String,
+    /// The start commit with every path of `touched` as the agent or the user left it.
     pub tree: String,
-    /// Edits back to the start that still differ from the branch in the picture.
-    taken_back: BTreeSet<Vec<u8>>,
+    /// The paths that the agent or the user changed. One of them can be back at its start.
+    touched: BTreeSet<Vec<u8>>,
     command_ignored: Ignored,
     ignored_at_end: Ignored,
 }
@@ -93,7 +94,7 @@ impl Work<'_> {
             Some(parent) => object(parent).ok_or_else(invalid)?,
             None => self.workspace.start.clone(),
         };
-        let taken_back = fields.map(<[u8]>::to_vec).collect();
+        let touched = fields.map(<[u8]>::to_vec).collect();
         let before = Picture {
             tree: before,
             large,
@@ -103,7 +104,7 @@ impl Work<'_> {
             before,
             parent,
             tree,
-            taken_back,
+            touched,
             command_ignored,
             ignored_at_end,
         }))
@@ -131,7 +132,7 @@ impl Work<'_> {
             file.write_all(b"\0")?;
         }
         write!(file, "{}\0", state.parent)?;
-        for path in &state.taken_back {
+        for path in &state.touched {
             file.write_all(path)?;
             file.write_all(b"\0")?;
         }
@@ -217,7 +218,7 @@ impl Work<'_> {
             before,
             parent: self.workspace.start.clone(),
             tree,
-            taken_back: BTreeSet::new(),
+            touched: BTreeSet::new(),
             command_ignored: Ignored::new(),
             ignored_at_end: Ignored::new(),
         })
@@ -266,9 +267,9 @@ impl Work<'_> {
                 }
             },
         };
-        let by_hand = self.edits(&state.parent, &parent).await?;
-        self.keep_hand_changes(&mut state, &by_hand).await?;
-        state.parent = parent;
+        // Until now, the setup or the check was at work.
+        state.phase = Phase::Closed;
+        self.take_over(&mut state, &parent, &now).await?;
         state.before = now;
         state.command_ignored = ignored;
         state.ignored_at_end.clear();
@@ -317,8 +318,7 @@ impl Work<'_> {
                 false,
             )
             .await?;
-        let by_hand = self.edits(&state.parent, &parent).await?;
-        self.keep_hand_changes(&mut state, &by_hand).await?;
+        self.take_over(&mut state, &parent, &now).await?;
         let mut edits = self.edits(&state.before.tree, &now.tree).await?;
         for (path, old) in &state.before.large {
             // An oversized file had no entry in the picture. Its deletion still counts.
@@ -331,21 +331,7 @@ impl Work<'_> {
         } else {
             self.apply(&state.tree, &edits).await?
         };
-        if parent != self.workspace.start {
-            // A file can be back at its starting point after a commit by hand.
-            // Remember that only when the change was seen during this round.
-            let left_out = self.edits(&state.tree, &now.tree).await?;
-            let undone = self.edits(&parent, &state.tree).await?;
-            state.taken_back.extend(undone.into_keys().filter(|path| {
-                (edits.contains_key(path) || by_hand.contains_key(path))
-                    && !left_out.contains_key(path)
-                    && !now
-                        .large
-                        .get(path)
-                        .is_some_and(|stamp| stamp.starts_with('!'))
-            }));
-        }
-        state.parent = parent;
+        state.touched.extend(edits.into_keys());
         state.before = now;
         state.phase = Phase::Closed;
         self.save(&state)?;
@@ -368,31 +354,61 @@ impl Work<'_> {
         .await
     }
 
-    pub async fn on_parent(&self, state: &State, parent: &str) -> Result<String> {
-        if parent == self.workspace.start && parent == state.parent {
+    /// The tree of the commit: the parent with every touched path as it is in the work.
+    pub async fn on_parent(&self, state: &mut State, parent: &str) -> Result<String> {
+        if parent != state.parent {
+            // The user committed by hand after the last picture.
+            let look = self.look().await?;
+            let now = look
+                .picture(
+                    self.project,
+                    &state.before,
+                    true,
+                    &state.command_ignored,
+                    false,
+                )
+                .await?;
+            self.take_over(state, parent, &now).await?;
+            self.save(state)?;
+        }
+        if parent == self.workspace.start {
             return Ok(state.tree.clone());
         }
-        let mut edits = self.edits(&self.workspace.start, &state.tree).await?;
-        if !state.taken_back.is_empty() {
-            let undone = self.edits(&state.parent, &state.tree).await?;
-            edits.extend(
-                undone
-                    .into_iter()
-                    .filter(|(path, _)| state.taken_back.contains(path)),
-            );
-        }
-        let newer = self.edits(&state.parent, parent).await?;
-        edits.retain(|path, _| !newer.contains_key(path));
-        self.apply(&self.tree_of(parent).await?, &edits).await
+        let parent = self.tree_of(parent).await?;
+        let mut edits = self.edits(&parent, &state.tree).await?;
+        edits.retain(|path, _| state.touched.contains(path));
+        self.apply(&parent, &edits).await
     }
 
-    async fn keep_hand_changes(&self, state: &mut State, by_hand: &Edits) -> Result<()> {
+    /// The user committed by hand since the last look. What they committed counts, and not
+    /// our older version of it. But when the workspace still holds our version, they
+    /// committed only a part of it, or they took it back, and our version is still work.
+    async fn take_over(&self, state: &mut State, parent: &str, now: &Picture) -> Result<()> {
+        let by_hand = self.edits(&state.parent, parent).await?;
         if !by_hand.is_empty() {
+            let git = Git::new(self.own);
+            let older = ["merge-base", "--is-ancestor", &state.parent, parent];
+            let goes_on = git.ask(&older).await?.is_some();
+            let elsewhere = self.edits(&state.tree, &now.tree).await?;
             let mut reset = self.edits(&state.tree, &self.workspace.start).await?;
-            reset.retain(|path, _| by_hand.contains_key(path));
+            let (mut theirs, mut ours) = (BTreeSet::new(), BTreeSet::new());
+            for (path, entry) in by_hand {
+                let large = now.large.get(&path);
+                let is_ours = !elsewhere.contains_key(&path)
+                    // A commit that deletes a file and leaves it in the workspace is on purpose.
+                    && (entry.is_some() || !goes_on)
+                    && !large.is_some_and(|stamp| stamp.starts_with('!'));
+                if is_ours { &mut ours } else { &mut theirs }.insert(path);
+            }
+            reset.retain(|path, _| theirs.contains(path));
             state.tree = self.apply(&state.tree, &reset).await?;
-            state.taken_back.retain(|path| !by_hand.contains_key(path));
+            state.touched.retain(|path| !theirs.contains(path));
+            // While work is closed, the check can have put an untouched file back.
+            if state.phase == Phase::Open {
+                state.touched.extend(ours);
+            }
         }
+        state.parent = parent.to_owned();
         Ok(())
     }
 

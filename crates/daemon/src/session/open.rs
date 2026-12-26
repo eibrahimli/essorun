@@ -105,12 +105,7 @@ fn with_start_times(numbers: &[i32]) -> Vec<Program> {
 
 /// Starts the agent and opens the conversation, or continues it. The errors are
 /// texts for the user. When this is dropped, the agent is killed.
-pub async fn agent(
-    hub: Arc<Hub>,
-    details: Details,
-    reopens_work: bool,
-    git: super::prepare::Git,
-) -> Result<Live, String> {
+pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
     let info = &details.info;
     let text = |error: Error| error.to_string();
     let kind = AgentKind::from_id(&info.agent).ok_or("Essorun does not know this agent")?;
@@ -118,19 +113,6 @@ pub async fn agent(
     let command = hub.agent_for_session(kind).await?;
     let project = open_project(&hub, &info.project, Needs::Nothing).await;
     let project = project.map_err(|error| error.to_string())?;
-    if reopens_work {
-        let workspace = super::prepare::workspace_of(&details);
-        let (hub, id, project) = (hub.clone(), info.id.clone(), project.clone());
-        let begins = essorun_workspace::spawn(async move {
-            let _until_it_is_done = git.lock_owned().await;
-            let begin = hub.workspaces.begin_work(&project, &workspace, false);
-            hub.watched(&id, begin).await
-        });
-        begins
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
-    }
     let start = details.start_commit.as_deref().unwrap_or_default();
     // From the commit and not from the workspace, which an agent can change.
     let rules = project

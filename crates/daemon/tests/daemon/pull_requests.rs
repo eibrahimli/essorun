@@ -1012,3 +1012,32 @@ fn a_failed_partial_picture_warns_that_check_files_can_be_committed() {
     let run = jobs.wait_for(&job, RunState::Finished);
     assert_eq!(jobs.files(&run), ["check-report", "fixed", "new"]);
 }
+
+/// The picture failed two times. The user removes the cause, and can talk to the
+/// agent again before the run goes on.
+#[test]
+fn the_user_can_talk_to_the_agent_after_a_failed_picture() {
+    let check = "test -e fixed || { echo x > broken; exit 1; }";
+    let jobs = Jobs::new(Some(check), json!({}));
+    jobs.git(&["config", "filter.broken.clean", "false"]);
+    jobs.git(&["config", "filter.broken.required", "true"]);
+    std::fs::write(
+        jobs.machine.project().join(".git/info/attributes"),
+        "broken filter=broken\n",
+    )
+    .unwrap();
+    let mut job = pull_request("write new x");
+    job.check = true;
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::Failed);
+    let folder = jobs.machine.info(&session).workspace;
+    std::fs::remove_file(folder.join("broken")).unwrap();
+    jobs.machine.say(&session, "write fixed by-agent");
+    let info = eventually("the message is over", || {
+        let info = jobs.machine.info(&session);
+        matches!(info.state, SessionState::Ready | SessionState::Failed).then_some(info)
+    });
+    assert_eq!(info.state, SessionState::Ready);
+    assert!(folder.join("fixed").exists());
+}

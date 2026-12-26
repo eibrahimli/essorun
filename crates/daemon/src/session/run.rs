@@ -105,6 +105,39 @@ impl Session {
         }
     }
 
+    /// Lets what comes now count as work. `true` when only the last picture could be used.
+    pub(super) fn resume_work(
+        &self,
+        details: &Details,
+    ) -> impl Future<Output = Result<bool, String>> + use<> {
+        let (hub, git, id) = (self.hub.clone(), self.git.clone(), self.id.clone());
+        let details = details.clone();
+        let resumes = essorun_workspace::spawn(async move {
+            let _until_it_is_done = git.lock_owned().await;
+            let resume = async {
+                let project = open_project(&hub, &details.info.project, Needs::Nothing).await;
+                let project = project.map_err(|error| error.to_string())?;
+                let workspace = workspace_of(&details);
+                let resumed = hub.workspaces.resume_work(&project, &workspace);
+                resumed.await.map_err(|error| error.to_string())
+            };
+            hub.watched(&id, resume).await
+        });
+        async move {
+            resumes
+                .await
+                .map_err(|_| "the work could not be reopened".to_owned())?
+        }
+    }
+
+    pub(super) fn note_last_picture(&mut self, reused: bool) {
+        if reused {
+            self.collector.push(notice(
+                "Essorun used the last saved picture, so files changed by the check can be in the commit.",
+            ));
+        }
+    }
+
     /// Do this before saving a user's request to take the step again. Recovery
     /// of an already saved check must keep using its closed picture.
     pub(super) async fn resume_work_on_request(&mut self, waiting: RunState) -> Result<(), String> {
@@ -122,21 +155,8 @@ impl Session {
             .details()
             .await
             .map_err(|_| "the session could not be read")?;
-        let reused = {
-            let _until_it_is_done = self.git.lock().await;
-            let project = open_project(&self.hub, &details.info.project, Needs::Nothing).await;
-            let project = project.map_err(|error| error.to_string())?;
-            self.hub
-                .workspaces
-                .resume_work(&project, &workspace_of(&details))
-                .await
-                .map_err(|error| error.to_string())?
-        };
-        if reused {
-            self.collector.push(notice(
-                "Essorun used the last saved picture, so files changed by the check can be in the commit.",
-            ));
-        }
+        let reused = self.resume_work(&details).await?;
+        self.note_last_picture(reused);
         self.flush()
             .await
             .map_err(|_| "the session could not be saved")?;

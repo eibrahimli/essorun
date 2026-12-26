@@ -435,7 +435,7 @@ pub async fn commit(
         )));
     };
     let (tree, staged) = match saved {
-        Some(state) => (work.on_parent(&state, &parent).await?, None),
+        Some(mut state) => (work.on_parent(&mut state, &parent).await?, None),
         None => {
             let staged = look(project, &folder, &own, &parent).await?.stage().await?;
             if !staged.changed {
