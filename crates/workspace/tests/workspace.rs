@@ -2848,3 +2848,55 @@ async fn files_are_staged_as_git_add_does_it() {
     })
     .await;
 }
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_rebase_conflict_that_the_user_solved_stays_solved() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(folder, "echo branch > file; git commit -qam branch");
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(folder, "echo agent > good");
+        sh(&sample.project, "echo main > file; git commit -qam main");
+        assert!(!plain(folder, "git rebase main").status.success());
+
+        assert!(project.commit(&workspace, "work").await.is_err());
+        // The daemon stopped before it could reopen the saved picture.
+        sh(
+            folder,
+            "echo branch > file; git add file; GIT_EDITOR=true git rebase --continue",
+        );
+        let project = sample.open().await;
+        project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(sh(folder, "git show HEAD:file"), "branch");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn nothing_is_committed_in_the_middle_of_a_merge_by_hand() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(folder, "echo agent > good");
+        sh(
+            &sample.project,
+            "echo main > upstream; git add upstream; git commit -qm upstream",
+        );
+        let parent = sh(folder, "git rev-parse HEAD");
+        sh(folder, "git merge -q --no-ff --no-commit main");
+        let result = project.commit(&workspace, "work").await;
+        assert_eq!(
+            sh(folder, "git rev-parse HEAD"),
+            parent,
+            "commit result: {result:?}; paths: {}",
+            sh(folder, "git diff --name-only HEAD^ HEAD"),
+        );
+    })
+    .await;
+}

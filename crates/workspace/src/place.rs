@@ -421,18 +421,14 @@ pub async fn commit(
     }
 
     let full_name = format!("refs/heads/{}", workspace.branch);
+    must_be_settled(&own, workspace)?;
     let work = work(project, workspace, &own);
     let saved = match work.load()? {
         Some(state) => Some(work.end(Some(state)).await?),
         None => None,
     };
-    let head = fs::read(own.join("HEAD"))?;
-    let parent = git.commit_of(&full_name).await?;
-    let Some(parent) = parent.filter(|_| line(&head) == format!("ref: {full_name}")) else {
-        return Err(cannot(format!(
-            "the workspace is not on its branch \"{}\" any more",
-            workspace.branch
-        )));
+    let Some(parent) = git.commit_of(&full_name).await? else {
+        return Err(not_on_branch(workspace));
     };
     let (tree, staged) = match saved {
         Some(mut state) => (work.on_parent(&mut state, &parent).await?, None),
@@ -487,6 +483,39 @@ pub async fn commit(
         }
     }
     Ok(Some(new))
+}
+
+fn not_on_branch(workspace: &Workspace) -> Error {
+    let branch = &workspace.branch;
+    Error::Git {
+        what: "commit",
+        reason: format!("the workspace is not on its branch \"{branch}\" any more"),
+    }
+}
+
+/// In the middle of a merge or a rebase by hand, files can hold both versions of a
+/// conflict. Nothing of that may count as work.
+pub fn must_be_settled(own: &Path, workspace: &Workspace) -> Result<()> {
+    const UNFINISHED: [&str; 5] = [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+    ];
+    if UNFINISHED.iter().any(|name| own.join(name).exists()) {
+        return Err(Error::Git {
+            what: "commit",
+            reason: "a merge or a rebase is not finished in the workspace. Finish it there or \
+                     take it back, and try again"
+                .into(),
+        });
+    }
+    let head = fs::read(own.join("HEAD"))?;
+    if line(&head) != format!("ref: refs/heads/{}", workspace.branch) {
+        return Err(not_on_branch(workspace));
+    }
+    Ok(())
 }
 
 fn work<'a>(project: &'a Project, workspace: &'a Workspace, own: &'a Path) -> Work<'a> {

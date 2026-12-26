@@ -11,6 +11,7 @@ use std::{
 use crate::{
     Project, Result, Workspace,
     git::{self, Git, Input, line, parts, problem},
+    place::must_be_settled,
     stage::{Ignored, Look, Picture, Scratch, look_with},
 };
 
@@ -306,6 +307,7 @@ impl Work<'_> {
         if state.phase != Phase::Open {
             return Ok(state);
         }
+        must_be_settled(self.own, self.workspace)?;
         let look = self.look().await?;
         let parent = look.parent().to_owned();
         state.ignored_at_end = look.ignored().await?;
