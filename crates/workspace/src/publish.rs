@@ -200,7 +200,7 @@ pub async fn push(
     text: &str,
     commit: &str,
     longest: Duration,
-) -> Result<()> {
+) -> Result<bool> {
     let git = Git::new(&project.git_folder);
     let now = saved_destination(project, remote).await?;
     pushes_to(&git, &now.tracking.name, &workspace.branch).await?;
@@ -211,7 +211,7 @@ pub async fn push(
     let look = ["ls-remote", "--quiet", "--", TARGET, &there, &base];
     let found = talk(project, address, &look, end, longest).await?;
     match branch_at(&found, &there) {
-        Some(known) if known == commit => return Ok(()),
+        Some(known) if known == commit => return Ok(false),
         Some(_) => return Err(Error::NotPublished(OTHER_COMMITS.into())),
         None => {}
     }
@@ -245,7 +245,7 @@ pub async fn push(
         "-c",
         "push.recurseSubmodules=no",
         "push",
-        "--quiet",
+        "--porcelain",
         "--no-verify",
         "--no-follow-tags",
         "--no-signed",
@@ -255,8 +255,12 @@ pub async fn push(
         TARGET,
         &what,
     ];
-    talk(project, address, &push, end, longest).await?;
-    Ok(())
+    let output = talk(project, address, &push, end, longest).await?;
+    // The branch could have appeared at this commit just before Git pushed.
+    // Only the report of a new branch says that Essorun created it.
+    Ok(String::from_utf8_lossy(&output)
+        .lines()
+        .any(|line| line.starts_with("*\t")))
 }
 
 pub async fn check_pushed(
@@ -280,6 +284,169 @@ pub async fn check_pushed(
         "The branch \"{branch}\" on the remote {why}. Restore it to the run's commit {commit}, then \
          try again."
     )))
+}
+
+/// What a removal can see or do on the remote.
+#[derive(Debug)]
+pub enum PushedBranch {
+    Gone,
+    Changed,
+    AtCommit {
+        main: Option<String>,
+        on_main: Option<bool>,
+    },
+}
+
+#[derive(Debug)]
+pub enum RemovedBranch {
+    Gone,
+    Changed,
+    Deleted,
+}
+
+pub async fn look_at_pushed(
+    project: &Project,
+    remote: &Remote,
+    branch: &str,
+    commit: &str,
+    longest: Duration,
+) -> Result<PushedBranch> {
+    let now = saved_destination(project, remote).await?;
+    let there = removable_ref(project, remote, &now.remote, branch, commit)?;
+    let base = format!("refs/heads/{}", remote.main_branch);
+    let look = ["ls-remote", "--quiet", "--", TARGET, &there, &base];
+    let refs = talk(
+        project,
+        &now.remote.address,
+        &look,
+        Instant::now() + longest,
+        longest,
+    )
+    .await?;
+    match branch_at(&refs, &there) {
+        None => return Ok(PushedBranch::Gone),
+        Some(at) if at != commit => return Ok(PushedBranch::Changed),
+        Some(_) => {}
+    }
+    let main = branch_at(&refs, &base).map(str::to_owned);
+    let git = Git::new(&project.git_folder);
+    let on_main = match &main {
+        Some(main) if main == commit => Some(true),
+        Some(main)
+            if git.ask(&["cat-file", "-e", main]).await?.is_some()
+                && git.ask(&["cat-file", "-e", commit]).await?.is_some() =>
+        {
+            let yes = git
+                .ask(&[
+                    "--no-replace-objects",
+                    "merge-base",
+                    "--is-ancestor",
+                    commit,
+                    main,
+                ])
+                .await?
+                .is_some();
+            // A shallow repository may lack the part of the history that joins them.
+            let shallow = git
+                .run(
+                    "look for shallow history",
+                    &["rev-parse", "--is-shallow-repository"],
+                )
+                .await?;
+            (yes || line(&shallow) == "false").then_some(yes)
+        }
+        _ => None,
+    };
+    Ok(PushedBranch::AtCommit { main, on_main })
+}
+
+pub async fn remove_pushed(
+    project: &Project,
+    remote: &Remote,
+    branch: &str,
+    commit: &str,
+    longest: Duration,
+) -> Result<RemovedBranch> {
+    let now = saved_destination(project, remote).await?;
+    let there = removable_ref(project, remote, &now.remote, branch, commit)?;
+    let address = &now.remote.address;
+    let end = Instant::now() + longest;
+    let look = [
+        "ls-remote",
+        "--symref",
+        "--quiet",
+        "--",
+        TARGET,
+        "HEAD",
+        &there,
+    ];
+    let refs = talk(project, address, &look, end, longest).await?;
+    let default = format!("ref: {there}\tHEAD");
+    if String::from_utf8_lossy(&refs)
+        .lines()
+        .any(|line| line == default)
+    {
+        return Err(Error::NotPublished(
+            "This branch is the main branch of the remote.".into(),
+        ));
+    }
+    match branch_at(&refs, &there) {
+        None => return Ok(RemovedBranch::Gone),
+        Some(at) if at != commit => return Ok(RemovedBranch::Changed),
+        Some(_) => {}
+    }
+    let what = format!(":{there}");
+    let lease = format!("--force-with-lease={there}:{commit}");
+    let push = [
+        "-c",
+        "push.recurseSubmodules=no",
+        "push",
+        "--quiet",
+        "--no-verify",
+        "--no-follow-tags",
+        "--no-signed",
+        "--recurse-submodules=no",
+        &lease,
+        "--",
+        TARGET,
+        &what,
+    ];
+    let Err(error) = talk(project, address, &push, end, longest).await else {
+        return Ok(RemovedBranch::Deleted);
+    };
+    // A concurrent push can win after the first look, or the answer can get lost.
+    // The lease above is the only permission to delete the branch.
+    if let Ok(refs) = talk(project, address, &look, end, longest).await {
+        match branch_at(&refs, &there) {
+            None => return Ok(RemovedBranch::Gone),
+            Some(at) if at != commit => return Ok(RemovedBranch::Changed),
+            Some(_) => {}
+        }
+    }
+    Err(error)
+}
+
+fn removable_ref(
+    project: &Project,
+    saved: &Remote,
+    now: &Remote,
+    branch: &str,
+    commit: &str,
+) -> Result<String> {
+    if !branch.starts_with("essorun/")
+        || [
+            project.main_branch.as_str(),
+            &saved.main_branch,
+            &now.main_branch,
+        ]
+        .contains(&branch)
+        || !valid_commit(commit)
+    {
+        return Err(Error::NotPublished(
+            "Essorun could not verify the branch of this run.".into(),
+        ));
+    }
+    Ok(format!("refs/heads/{branch}"))
 }
 
 /// Everything that a push sends is either on the main branch of the remote, or it is
@@ -319,11 +486,12 @@ async fn only_the_run(
 fn branch_at<'a>(refs: &'a [u8], branch: &str) -> Option<&'a str> {
     std::str::from_utf8(refs).ok()?.lines().find_map(|line| {
         let (commit, name) = line.split_once('\t')?;
-        (name == branch
-            && matches!(commit.len(), 40 | 64)
-            && commit.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then_some(commit)
+        (name == branch && valid_commit(commit)).then_some(commit)
     })
+}
+
+fn valid_commit(commit: &str) -> bool {
+    matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 const OTHER_REMOTE: &str = "The remote of this project is not the one with which the run began. \

@@ -114,9 +114,8 @@ fn a_job_from_the_first_day_to_the_last() {
     assert!(machine.essorun(&["list"]).good().contains(run));
 }
 
-/// When a job is removed, its run goes on, and the user hears how to stop it.
 #[test]
-fn removing_a_job_does_not_stop_its_run() {
+fn removing_a_job_stops_its_run() {
     let machine = Machine::running();
     let new = [&NIGHTLY[..], &["--time", "07:15", "wait 60000"]].concat();
     at_home(&machine, &new).good();
@@ -129,9 +128,16 @@ fn removing_a_job_does_not_stop_its_run() {
     let busy = machine.essorun(&["job", "run", "nightly"]).bad();
     assert!(busy.contains("still busy"), "{busy}");
     let removed = machine.essorun(&["job", "remove", "nightly"]).good();
-    let cancel = removed.split("essorun cancel ").nth(1).unwrap().trim();
-    machine.essorun(&["cancel", cancel]).good();
-    let open = machine.settled(cancel);
+    assert!(removed.contains("was stopped"), "{removed}");
+    assert!(!removed.contains("[y/N]"), "{removed}");
+    let run = removed
+        .split("The run ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let open = machine.settled(run);
     assert!(open.contains("You stopped the agent"), "{open}");
 }
 
@@ -270,9 +276,9 @@ fn commits_work(machine: &Machine, work: bool) {
 fn the_last_step_can_be_tried_again_after_the_job_is_removed() {
     let machine = Machine::running();
     let run = run_without_a_commit(&machine, "nightly", 0);
-    let removed = machine.essorun(&["job", "remove", "nightly"]).good();
-    assert!(removed.contains("goes on to its end"), "{removed}");
     let open = machine.settled(&run);
+    let removed = machine.essorun(&["job", "remove", "nightly"]).good();
+    assert!(removed.contains("sessions and branches"), "{removed}");
     let retry = format!("essorun job retry {run}");
     assert!(open.contains(&retry), "{open}");
 
@@ -328,4 +334,121 @@ fn letters_that_fit_several_runs_do_nothing() {
     assert!(several.contains("Write more letters"), "{several}");
     assert_eq!(states(), before);
     assert!(!before.contains("finished"), "{before}");
+}
+
+#[test]
+fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
+    use std::{fs::File, io::Read, os::unix::net::UnixListener, process::Stdio};
+
+    for (json_mode, answers, delete, confirm) in [
+        (false, "\n\n", false, false),
+        (false, "y\ny\n\n", true, false),
+        (false, "y\ny\ny\n", true, true),
+        (true, "", false, false),
+    ] {
+        let machine = Machine::new();
+        let private = machine.folder().join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        let listener = UnixListener::bind(private.join("daemon.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let talk = |request: Value, reply: Value| {
+                let mut stream = eventually("the CLI connects", || listener.accept().ok()).0;
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), request);
+                stream.write_all(format!("{reply}\n").as_bytes()).unwrap();
+            };
+            let job = Id::random();
+            let id = Id::random();
+            talk(
+                json!("jobs"),
+                json!({"jobs": [{
+                    "job": {
+                        "id": job, "name": "nightly", "project": "my-app", "agent": "codex",
+                        "message": "Do work", "result": "pull-request", "check": false,
+                        "schedule": {"repeat": {"hours": {"every": 1, "start": 0}}, "zone": "Europe/Berlin"}
+                    },
+                    "paused": false, "next": null, "last_runs": []
+                }]}),
+            );
+            if !json_mode {
+                talk(
+                    json!({"runs": {"job": job, "before": null, "most": 200}}),
+                    json!({"runs": [{
+                        "id": id, "job": job, "created": 0, "ended": 1, "state": "finished",
+                        "session": id, "branch": "essorun/nightly/one", "pushed": true
+                    }]}),
+                );
+                talk(
+                    json!({"runs": {"job": job, "before": id, "most": 200}}),
+                    json!({"runs": []}),
+                );
+            }
+            let request = |anyway| {
+                json!({"remove-job": {
+                    "job": job, "delete-here": delete, "delete-pushed": delete, "anyway": anyway,
+                }})
+            };
+            let removed = json!({"job-removed": {
+                "stopped": null, "push-may-have-finished": false,
+                "deleted-here": usize::from(delete), "kept-here": usize::from(!delete),
+                "deleted-pushed": [], "kept-pushed": [], "unverified-pushed": [],
+            }});
+            if delete {
+                talk(
+                    request(false),
+                    json!({"problem": {"job-removal-warning": {
+                        "warnings": ["The branch has work that is not merged yet."]
+                    }}}),
+                );
+                if confirm {
+                    talk(request(true), removed);
+                }
+            } else {
+                talk(request(false), removed);
+            }
+        });
+
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let (mut master, slave) = (File::from(pty.master), File::from(pty.slave));
+        let mut args = vec!["job", "remove", "nightly"];
+        if json_mode {
+            args.push("--json");
+        }
+        let child = machine
+            .command(&args)
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        master.write_all(answers.as_bytes()).unwrap();
+        drop(slave);
+        let result = child.wait_with_output().unwrap();
+        server.join().unwrap();
+        let mut shown = String::new();
+        // On Linux the master ends with EIO when the slave closes.
+        let _ = master.read_to_string(&mut shown);
+        assert_eq!(result.status.success(), !delete || confirm);
+        if json_mode {
+            assert!(
+                shown.contains("job-removed") && !shown.contains("[y/N]"),
+                "{shown}"
+            );
+        } else {
+            assert!(shown.contains("branches on this machine? [y/N]"), "{shown}");
+            assert!(
+                shown.contains("pushed to GitHub for this job? [y/N]"),
+                "{shown}"
+            );
+            assert_eq!(shown.contains("Remove it anyway? [y/N]"), delete, "{shown}");
+            if delete && !confirm {
+                assert!(String::from_utf8_lossy(&result.stderr).contains("The job stays."));
+            }
+        }
+    }
 }

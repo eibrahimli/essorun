@@ -115,10 +115,15 @@ pub enum Request {
         job: Id,
         paused: bool,
     },
-    /// The job never runs again. A run that is still working goes on, and the
-    /// sessions of all its runs stay.
+    /// Stops the active run and removes the job. Work stays unless requested.
     RemoveJob {
         job: Id,
+        #[serde(default)]
+        delete_here: bool,
+        #[serde(default)]
+        delete_pushed: bool,
+        #[serde(default)]
+        anyway: bool,
     },
     /// Starts the job now, whatever its schedule says. The device makes the id
     /// of the run, so the same request starts only one.
@@ -157,6 +162,7 @@ pub enum Reply {
     },
     Job(JobInfo),
     Jobs(Vec<JobInfo>),
+    JobRemoved(JobRemoval),
     Run(RunInfo),
     Runs(Vec<RunInfo>),
     /// The session is deleted, but the agent could not delete its own copy.
@@ -180,6 +186,13 @@ pub enum Problem {
     QuestionGone,
     #[error("the workspace has work that is not merged yet: {what}")]
     UnmergedWork { what: String },
+    #[error("{}", warnings.join("\n"))]
+    JobRemovalWarning { warnings: Vec<String> },
+    #[error("{}", remaining.join("\n"))]
+    JobRemovalIncomplete {
+        remaining: Vec<String>,
+        removal: Box<JobRemoval>,
+    },
     #[error("the project still has sessions or jobs")]
     ProjectInUse,
     #[error("the last run of this job is still busy")]
@@ -344,6 +357,19 @@ pub struct JobInfo {
     pub active_run: Option<Box<RunInfo>>,
 }
 
+/// What happened to the work of a removed job, or of a removal that can be retried.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct JobRemoval {
+    pub stopped: Option<Id>,
+    pub push_may_have_finished: bool,
+    pub deleted_here: usize,
+    pub kept_here: usize,
+    pub deleted_pushed: Vec<String>,
+    pub kept_pushed: Vec<String>,
+    pub unverified_pushed: Vec<String>,
+}
+
 /// One time that a job was carried out, or should have been.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunInfo {
@@ -361,6 +387,9 @@ pub struct RunInfo {
     pub session: Option<Id>,
     pub branch: Option<String>,
     pub commit: Option<String>,
+    /// Essorun recorded that it created the branch on the remote.
+    #[serde(default)]
+    pub pushed: bool,
     /// The web address of the pull request.
     pub pull_request: Option<String>,
 }

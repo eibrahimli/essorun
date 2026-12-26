@@ -183,7 +183,7 @@ impl DaemonStore {
                 && run.restarts >= MOST_RESTARTS
                 && matches!(run.state, RunState::Checking | RunState::Committing)
             {
-                stop_at_step(db, key, id, run.state, at)?;
+                stop_at_step(db, key, id, run.state, run.stopping, at)?;
             }
             Ok(())
         })
@@ -214,11 +214,11 @@ fn recover_run(
         run.state,
         RunState::Checking | RunState::Committing | RunState::Pushing
     ) {
-        if too_often {
-            if run.state != RunState::Pushing {
+        if run.stopping || too_often {
+            if run.state != RunState::Pushing && !run.stopping {
                 return Ok(Next::Reopen);
             }
-            stop_at_step(db, key, id, run.state, at)?;
+            stop_at_step(db, key, id, run.state, run.stopping, at)?;
             return Ok(Next::Wait);
         }
         note(RUN_GOES_ON)?;
@@ -238,8 +238,16 @@ fn recover_run(
         let next = Change::because(SessionState::Working, RUN_GOES_ON);
         save_state(db, key, &next.with_run(step), at)?;
         Next::GoOn
-    } else if too_often {
-        interrupt(db, key, stopped_too_often("continue", id), at)?;
+    } else if run.stopping || too_often {
+        let text = if run.stopping {
+            format!(
+                "The run was stopped. Run essorun continue {} to go on with it.",
+                id.short()
+            )
+        } else {
+            stopped_too_often("continue", id)
+        };
+        interrupt(db, key, text, at)?;
         return Ok(Next::Wait);
     } else if has_begun(db, key)? {
         note(RUN_GOES_ON)?;
@@ -277,15 +285,39 @@ fn interrupt(db: &Connection, key: i64, text: String, at: Moment) -> Result<()> 
 /// The text in the list of runs. It holds nothing from the session.
 const STOPPED: &str = "Essorun or this machine stopped in the middle. The run waits for you.";
 
-fn stop_at_step(db: &Connection, key: i64, id: &Id, state: RunState, at: Moment) -> Result<()> {
+fn stop_at_step(
+    db: &Connection,
+    key: i64,
+    id: &Id,
+    state: RunState,
+    stopping: bool,
+    at: Moment,
+) -> Result<()> {
     // After the work, there is no conversation that could go on.
     let (end, session, command) = match state {
         RunState::Checking => (RunState::Interrupted, SessionState::Interrupted, "continue"),
         _ => (RunState::Failed, SessionState::Failed, "job retry"),
     };
-    let mut step = RunChange::because(end, TOO_OFTEN);
+    let (short, text) = if stopping {
+        let short = "The run was stopped.";
+        let more = if state == RunState::Pushing {
+            " Its branch or pull request may already be on the remote."
+        } else {
+            ""
+        };
+        (
+            short,
+            format!(
+                "{short}{more} Run essorun {command} {} to go on with it.",
+                id.short()
+            ),
+        )
+    } else {
+        (TOO_OFTEN, stopped_too_often(command, id))
+    };
+    let mut step = RunChange::because(end, short);
     step.again = Some(state);
-    let next = Change::because(session, stopped_too_often(command, id));
+    let next = Change::because(session, text);
     save_state(db, key, &next.with_run(step), at)
 }
 

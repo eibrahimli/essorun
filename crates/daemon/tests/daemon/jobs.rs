@@ -34,8 +34,24 @@ echo "$@" >> gh.log
 [ -e gh-says ] && { cat gh-says >&2; exit 1; }
 for arg; do case "$arg" in --head=*) head=${arg#--head=};; esac; done
 case "$1" in
-  pr) grep -qxF "$head" pulls.log 2>/dev/null && echo "https://github.com/ada/my-app/pull/1" ;;
-  api) all=$(cat); printf '%s\n' "$all" > pull-text
+  pr) case "$*" in
+      *headRefOid*)
+        if grep -qxF "$head" pulls.log 2>/dev/null; then
+          oid=$(git --git-dir=remote.git rev-parse "refs/heads/$head")
+          printf '[{"url":"https://github.com/ada/my-app/pull/1","state":"%s","headRefOid":"%s"}]\n' "${GH_PULL_STATE:-OPEN}" "$oid"
+        else echo '[]'; fi
+        exit 0 ;;
+    esac
+    grep -qxF "$head" pulls.log 2>/dev/null && echo "https://github.com/ada/my-app/pull/1" ;;
+  api) case "$2" in
+      */compare/*)
+        range=${2##*/}
+        if git --git-dir=remote.git merge-base --is-ancestor "${range##*...}" "${range%%...*}"; then
+          echo behind
+        else echo ahead; fi
+        exit 0 ;;
+    esac
+    all=$(cat); printf '%s\n' "$all" > pull-text
     head=$(printf '%s\n' "$all" | sed -n 's/.*"head":"\([^"]*\)".*/\1/p')
     if grep -qxF "$head" pulls.log 2>/dev/null; then
       echo "$head" >> refused.log; echo "a pull request already exists" >&2; exit 1
@@ -508,24 +524,41 @@ fn a_paused_or_removed_job_starts_nothing() {
     let paused = job("say paused");
     jobs.add(&paused);
     assert_eq!(jobs.pause(&paused, true).next, None);
-    let mut removed = job("wait 500\nwrite new x");
+    let mut removed = job("write new x\nwait 60000");
     removed.name = "removed".into();
     jobs.add(&removed);
     jobs.set_clock(15);
     let run = jobs.wait_for(&removed, RunState::Working);
+    eventually("the run wrote its work", || {
+        let session = run.session.as_ref().unwrap();
+        jobs.machine
+            .info(session)
+            .workspace
+            .join("new")
+            .exists()
+            .then_some(())
+    });
     let remove = || {
-        let job = removed.id.clone();
-        jobs.machine.ask(Request::RemoveJob { job })
+        jobs.machine.ask(Request::RemoveJob {
+            job: removed.id.clone(),
+            delete_here: false,
+            delete_pushed: false,
+            anyway: false,
+        })
     };
-    assert_eq!((remove(), remove()), (Reply::Done, Reply::Done));
+    let Reply::JobRemoved(result) = remove() else {
+        panic!("could not remove the job")
+    };
+    let session = run.session.clone().unwrap();
+    assert_eq!(result.stopped.as_ref(), Some(&session));
+    assert!(matches!(remove(), Reply::JobRemoved(_)));
     assert!(matches!(
         jobs.try_to_add(&removed),
         Reply::Problem(Problem::NotFound { .. })
     ));
-    // Its run goes on to the end, and everything of it stays.
-    let session = run.session.clone().unwrap();
     jobs.machine.wait_for(&session, SessionState::Ready);
-    assert_eq!(jobs.files(&run), ["new"]);
+    assert!(jobs.files(&run).is_empty());
+    assert!(jobs.machine.info(&session).workspace.exists());
     assert_eq!(jobs.last_run(&paused), None);
 
     jobs.set_clock(DAY);
@@ -533,6 +566,10 @@ fn a_paused_or_removed_job_starts_nothing() {
     jobs.set_clock(DAY + 15);
     jobs.wait_for(&paused, RunState::NothingChanged);
     assert_eq!(jobs.machine.messages().len(), 2);
+    jobs.go_on(&session);
+    jobs.machine
+        .wait_for_word(&session, "The work is committed on the branch");
+    assert_eq!(jobs.files(&run), ["new"]);
 }
 
 /// The check asks the fake agent to do something, so that the next one passes.

@@ -21,18 +21,18 @@ use std::{pin::pin, sync::Arc, time::Duration};
 
 use essorun_agent::AgentKind;
 use essorun_core::{
-    api::{JobInfo, JobResult, JobSettings, Moment, Problem, Reply},
+    api::{JobInfo, JobRemoval, JobResult, JobSettings, Moment, Problem, Reply, RunState},
     id::Id,
     schedule::Skipped,
 };
-use essorun_store::daemon::{Added, Changed, DaemonStore, Decided, Planned, RunNow};
-use essorun_workspace::PullRequest;
-use tokio::time::sleep;
+use essorun_store::daemon::{Added, Changed, DaemonStore, Decided, Planned, Run, RunNow};
+use essorun_workspace::{Project, PullRequest, PushedBranch, Remote, RemovedBranch};
+use tokio::time::{Instant, sleep};
 
 use crate::{
     daemon::{Daemon, check_message, not_found, other},
     log, point,
-    session::{Command, Needs, open_project, stopping},
+    session::{Command, Needs, deletion_warning, open_project, saved_remote, stopping},
     words,
 };
 
@@ -75,7 +75,12 @@ impl Daemon {
         let now = hub.clock.now();
         let due = hub.database.read(move |store| store.due_jobs(now)).await?;
         let mut trouble = None;
+        let mut deferred = false;
         for job in due {
+            let Some(_job) = self.try_lock_job(&job) else {
+                deferred = true;
+                continue;
+            };
             let full = hub.disk_warning();
             let (id, plan) = (Id::random(), self.plan());
             let run = id.clone();
@@ -98,7 +103,17 @@ impl Daemon {
         }
         match trouble {
             Some(trouble) => Err(trouble),
-            None => hub.database.read(|store| store.next_time()).await,
+            None => {
+                let next = hub.database.read(|store| store.next_time()).await?;
+                // A removal can be waiting on GitHub. Give other jobs their turn.
+                Ok(next.map(|next| {
+                    if deferred && next <= now {
+                        Moment(now.0.saturating_add(100))
+                    } else {
+                        next
+                    }
+                }))
+            }
         }
     }
 
@@ -149,6 +164,7 @@ impl Daemon {
     }
 
     pub(crate) async fn change_job(&self, job: JobSettings) -> Reply {
+        let _job = self.lock_job(&job.id).await;
         let id = job.id.clone();
         let old = match self.hub.database.read(move |store| store.job(&id)).await {
             Ok(Some(old)) => old,
@@ -234,6 +250,7 @@ impl Daemon {
     }
 
     pub(crate) async fn pause_job(&self, job: Id, paused: bool) -> Reply {
+        let _job = self.lock_job(&job).await;
         let (id, now) = (job.clone(), self.hub.clock.now());
         let done = self
             .hub
@@ -248,17 +265,326 @@ impl Daemon {
         }
     }
 
-    pub(crate) async fn remove_job(&self, job: Id) -> Reply {
+    pub(crate) async fn remove_job(
+        &self,
+        job: Id,
+        delete_here: bool,
+        delete_pushed: bool,
+        anyway: bool,
+    ) -> Reply {
+        let _job = self.lock_job(&job).await;
+        let database = &self.hub.database;
+        let mut removal = JobRemoval::default();
+        let mut remaining = Vec::new();
+
+        if (delete_here || delete_pushed) && !anyway {
+            let id = job.clone();
+            let found = database
+                .read(move |store| Ok((store.job(&id)?, store.runs_to_remove(&id)?)))
+                .await;
+            let (info, runs) = match found {
+                Ok((info, runs)) => (info, runs),
+                Err(error) => return other(error),
+            };
+            if let Some(info) = info {
+                let mut warnings = match self
+                    .removal_warnings(&runs, delete_here, delete_pushed)
+                    .await
+                {
+                    Ok(warnings) => warnings,
+                    Err(error) => return other(error),
+                };
+                if let Some(run) = info.active_run {
+                    warnings.push(format!("The active run {} will stop.", run.id.short()));
+                }
+                if !warnings.is_empty() {
+                    return Reply::Problem(Problem::JobRemovalWarning { warnings });
+                }
+            }
+        }
+
         let id = job.clone();
-        let removed = self.hub.database.change(move |store| store.remove_job(&id));
-        match removed.await {
-            Ok(true) => Reply::Done,
+        let paused = database
+            .change(move |store| store.pause_for_removal(&id))
+            .await;
+        let active = match paused {
+            Ok(Some(info)) => info.active_run,
+            Ok(None) => return self.finish_removal(job, removal).await,
+            Err(error) => return other(error),
+        };
+        self.hub.jobs_changed.notify_one();
+        point("job-removal-paused");
+
+        if let Some(run) = active {
+            let id = &run.id;
+            let requested = Instant::now();
+            let stopped = self
+                .ask_session(id, |reply| Command::Cancel {
+                    requested,
+                    wait: true,
+                    reply,
+                })
+                .await;
+            let find = id.clone();
+            let state = database.read(move |store| store.run(&find)).await;
+            match state {
+                Ok(found)
+                    if found.as_ref().is_none_or(|run| run.info.state.is_over())
+                        && matches!(
+                            stopped,
+                            Reply::Done | Reply::Problem(Problem::NotFound { .. })
+                        ) =>
+                {
+                    removal.stopped = Some(id.clone());
+                    removal.push_may_have_finished = run.state == RunState::Pushing
+                        || found.is_some_and(|run| {
+                            run.again == Some(RunState::Pushing) || run.info.pull_request.is_some()
+                        });
+                }
+                Ok(_) => remaining.push(format!("The run {} could not be stopped.", id.short())),
+                Err(error) => remaining.push(error.to_string()),
+            }
+        }
+        if !remaining.is_empty() {
+            return incomplete(removal, remaining);
+        }
+        point("job-removal-stopped");
+
+        let id = job.clone();
+        let runs = match database.read(move |store| store.runs_to_remove(&id)).await {
+            Ok(runs) => runs,
+            Err(error) => return incomplete(removal, vec![error.to_string()]),
+        };
+        removal.kept_here = runs.len();
+        let mut keep_here = Vec::new();
+        for run in &runs {
+            // A marked session has already passed this step. An independent
+            // session deletion also surrenders the saved address.
+            if run.info.session.is_none() {
+                continue;
+            }
+            let branch = run.info.branch.as_deref().unwrap_or_default();
+            if !run.info.pushed {
+                if delete_pushed && (run.pushed || run.info.pull_request.is_some()) {
+                    removal.unverified_pushed.push(branch.into());
+                }
+                continue;
+            }
+            if !delete_pushed {
+                removal.kept_pushed.push(branch.into());
+                continue;
+            }
+            match self.remove_remote_branch(run).await {
+                Ok(RemovedBranch::Gone) => {}
+                Ok(RemovedBranch::Changed) => removal.kept_pushed.push(branch.into()),
+                Ok(RemovedBranch::Deleted) => removal.deleted_pushed.push(branch.into()),
+                Err(error) => {
+                    remaining.push(format!(
+                        "Could not confirm removal of {branch} on GitHub. {error}"
+                    ));
+                    keep_here.push(&run.info.id);
+                }
+            }
+        }
+        point("job-removal-remote");
+
+        if delete_here {
+            for run in &runs {
+                let id = &run.info.id;
+                if keep_here.contains(&id) {
+                    remaining.push(format!(
+                        "Session {} stays here for the next try.",
+                        id.short()
+                    ));
+                    continue;
+                }
+                let deleted = self
+                    .send_to_session(id, |reply| Command::DeleteWithJob { reply })
+                    .await;
+                let gone = match deleted {
+                    Reply::Done => true,
+                    Reply::DeletedExceptAgentCopy => {
+                        remaining.push(format!(
+                            "The agent's copy of session {} stays here.",
+                            id.short()
+                        ));
+                        true
+                    }
+                    Reply::Problem(Problem::NotFound { .. }) => {
+                        let find = id.clone();
+                        matches!(
+                            database.read(move |store| store.details(&find)).await,
+                            Ok(None)
+                        )
+                    }
+                    Reply::Problem(problem) => {
+                        remaining.push(problem.to_string());
+                        false
+                    }
+                    _ => false,
+                };
+                if gone {
+                    removal.kept_here -= 1;
+                    removal.deleted_here += 1;
+                } else {
+                    remaining.push(format!("Session {} could not be deleted.", id.short()));
+                }
+            }
+        }
+        point("job-removal-local");
+        if !remaining.is_empty() {
+            return incomplete(removal, remaining);
+        }
+        self.finish_removal(job, removal).await
+    }
+
+    async fn finish_removal(&self, job: Id, removal: JobRemoval) -> Reply {
+        let id = job.clone();
+        match self
+            .hub
+            .database
+            .change(move |store| store.remove_job(&id))
+            .await
+        {
+            Ok(true) => {
+                point("job-removal-done");
+                Reply::JobRemoved(removal)
+            }
             Ok(false) => not_found("job", job.as_str()),
-            Err(error) => other(error),
+            Err(error) => incomplete(removal, vec![error.to_string()]),
         }
     }
 
+    async fn removal_warnings(
+        &self,
+        runs: &[Run],
+        delete_here: bool,
+        delete_pushed: bool,
+    ) -> essorun_store::Result<Vec<String>> {
+        let mut local = 0;
+        let mut names = Vec::new();
+        let mut warnings = Vec::new();
+        for run in runs.iter().filter(|run| run.info.session.is_some()) {
+            let id = run.info.id.clone();
+            if delete_here
+                && let Some(details) = self
+                    .hub
+                    .database
+                    .read(move |store| store.details(&id))
+                    .await?
+                && let Some(Problem::UnmergedWork { what }) =
+                    deletion_warning(&self.hub, &details).await
+            {
+                local += 1;
+                if names.len() < 3 {
+                    names.push(format!("{} ({what})", details.info.id.short()));
+                }
+            }
+            if delete_pushed && run.info.pushed {
+                match self.remote_warnings(run).await {
+                    Ok(found) => warnings.extend(found),
+                    Err(error) => {
+                        let branch = run.info.branch.as_deref().unwrap_or_default();
+                        warnings.push(format!(
+                            "Could not check the branch {branch} on GitHub. {error}"
+                        ));
+                    }
+                }
+            }
+        }
+        if local != 0 {
+            let how_many = words::number_of(local, "session");
+            warnings.insert(
+                0,
+                format!(
+                    "{how_many} may have work that is not merged yet. {}.",
+                    names.join(", ")
+                ),
+            );
+        }
+        Ok(warnings)
+    }
+
+    async fn remote_warnings(&self, run: &Run) -> Result<Vec<String>, String> {
+        let (project, remote, branch, commit) = self.pushed_branch(run).await?;
+        let look = project.look_at_pushed(&remote, branch, commit, self.hub.limits.push);
+        let PushedBranch::AtCommit { main, on_main } = self
+            .hub
+            .watched(&Id::random(), look)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(Vec::new());
+        };
+        let request = PullRequest::new(&remote, branch).ok_or(words::NO_HOST)?;
+        let (open, merged) = self
+            .hub
+            .watched(&Id::random(), request.before_removal(commit))
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut warnings: Vec<_> = open
+            .into_iter()
+            .map(|url| format!("Deleting {branch} on GitHub will close the pull request {url}."))
+            .collect();
+        if !merged {
+            let on_main = match (on_main, main) {
+                (Some(known), _) => known,
+                (None, Some(main)) => match self
+                    .hub
+                    .watched(&Id::random(), request.is_on_main(&main, commit))
+                    .await
+                {
+                    Ok(known) => known,
+                    Err(error) => {
+                        warnings.push(format!(
+                            "Could not compare {branch} with the main branch. {error}"
+                        ));
+                        return Ok(warnings);
+                    }
+                },
+                (None, None) => {
+                    warnings.push(format!(
+                        "Could not find the main branch of {branch} on GitHub."
+                    ));
+                    return Ok(warnings);
+                }
+            };
+            if !on_main {
+                warnings.push(format!("The commit on {branch} is not merged on GitHub."));
+            }
+        }
+        Ok(warnings)
+    }
+
+    async fn remove_remote_branch(&self, run: &Run) -> Result<RemovedBranch, String> {
+        let (project, remote, branch, commit) = self.pushed_branch(run).await?;
+        let remove = project.remove_pushed(&remote, branch, commit, self.hub.limits.push);
+        self.hub
+            .watched(&Id::random(), remove)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn pushed_branch<'a>(
+        &self,
+        run: &'a Run,
+    ) -> Result<(Project, Remote, &'a str, &'a str), String> {
+        let (Some(settings), Some(target), Some(branch), Some(commit)) = (
+            &run.settings,
+            &run.target,
+            run.info.branch.as_deref(),
+            run.info.commit.as_deref(),
+        ) else {
+            return Err("The branch, commit or saved remote of this run is missing.".into());
+        };
+        let project = open_project(&self.hub, &settings.project, Needs::Nothing)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok((project, saved_remote(target.clone()), branch, commit))
+    }
+
     pub(crate) async fn run_job(&self, id: Id, job: Id) -> Reply {
+        let _job = self.lock_job(&job).await;
         if *self.hub.stopping.borrow() {
             return stopping();
         }
@@ -306,6 +632,10 @@ impl Daemon {
     }
 
     pub(crate) async fn retry_run(&self, run: Id) -> Reply {
+        let _job = match self.lock_job_of_run(&run).await {
+            Ok(lock) => lock,
+            Err(error) => return other(error),
+        };
         let find = run.clone();
         match self.hub.database.read(move |store| store.run(&find)).await {
             Ok(Some(found)) if found.info.session.is_some() => {
@@ -331,6 +661,14 @@ impl Daemon {
         };
         jobs.unwrap_or_default().iter().filter_map(waits).collect()
     }
+}
+
+fn incomplete(removal: JobRemoval, mut remaining: Vec<String>) -> Reply {
+    remaining.push("The job stays paused. Repeat the same command to finish removing it.".into());
+    Reply::Problem(Problem::JobRemovalIncomplete {
+        remaining,
+        removal: Box::new(removal),
+    })
 }
 
 fn name_in_use(name: String) -> Reply {

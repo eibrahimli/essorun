@@ -4,7 +4,10 @@
 //! one does all steps again. A step that was already done changes nothing.
 
 use essorun_agent::AgentKind;
-use essorun_core::api::{Problem, Reply};
+use essorun_core::{
+    api::{Problem, Reply},
+    id::Id,
+};
 use essorun_store::daemon::Details;
 use essorun_workspace::Error;
 
@@ -31,7 +34,8 @@ pub async fn reason_against(hub: &Hub, details: &Details) -> Option<Problem> {
     };
     let workspace = workspace_of(details);
     let look = hub.workspaces.unmerged(&project, &workspace);
-    let unmerged = match hub.watched(&info.id, look).await {
+    // A job can ask while this session is still tracking its own programs.
+    let unmerged = match hub.watched(&Id::random(), look).await {
         Ok(unmerged) => unmerged,
         Err(error) => return nobody_knows(error.to_string()),
     };
@@ -54,6 +58,11 @@ pub async fn go_on(hub: &Hub, details: &Details) -> Reply {
         (Some(conversation), Some(kind)) => short_visit::delete(hub, kind, conversation).await,
         _ => true,
     };
+    if details.delete_with_job && !copy_is_gone {
+        return Reply::Problem(Problem::other(
+            "The agent could not delete its copy of the session.",
+        ));
+    }
     point("copy-deleted");
     let removed =
         essorun_workspace::with_temp(hub.folders.temp(&info.id), remove_folders(hub, details));

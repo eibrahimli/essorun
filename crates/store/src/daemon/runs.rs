@@ -64,7 +64,7 @@ pub struct Run {
     /// How long the agent worked, in milliseconds.
     pub worked: u64,
     pub target: Option<Target>,
-    /// The branch is on the remote.
+    /// A push was recorded, including before Essorun tracked who made it.
     pub pushed: bool,
 }
 
@@ -148,7 +148,7 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
     let (again, failed_checks): (Option<String>, _) = (row.get(13)?, row.get(14)?);
     let (worked, remote, base): (i64, Option<_>, Option<_>) =
         (row.get(15)?, row.get(16)?, row.get(17)?);
-    let (repository, pushed): (Option<_>, _) = (row.get(18)?, row.get(19)?);
+    let (repository, pushed): (Option<_>, u32) = (row.get(18)?, row.get(19)?);
     let build = || {
         Ok(Run {
             info: RunInfo {
@@ -163,6 +163,7 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
                 branch,
                 commit,
                 pull_request,
+                pushed: pushed == 2,
             },
             settings: settings.map(|text| from_json(&text)).transpose()?,
             outcome: outcome.map(|text| from_json(&text)).transpose()?,
@@ -177,7 +178,7 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
                     main_branch,
                     repository,
                 }),
-            pushed,
+            pushed: pushed != 0,
         })
     };
     Ok(build())
@@ -209,6 +210,17 @@ pub(super) fn newest(
     let before = before.map(Id::as_str);
     let all = all.query_map(params![job.as_str(), before, most], read)?;
     all.map(|run| Ok(run??.info)).collect()
+}
+
+/// Runs whose workspace or saved remote may still need to be removed.
+pub(super) fn with_sessions(db: &Connection, job: &Id) -> Result<Vec<Run>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM {TABLES} WHERE job = ? AND runs.session IS NOT NULL
+         ORDER BY runs.key DESC"
+    );
+    let mut list = db.prepare_cached(&sql)?;
+    let rows = list.query_map([job.as_str()], read)?;
+    rows.map(|row| row?).collect()
 }
 
 /// The run that is not over. A job has at most one, and newer ones were skipped.
@@ -306,7 +318,8 @@ pub(super) fn change(db: &Connection, session: i64, next: &RunChange, at: Moment
     let sql = "UPDATE runs SET state = ?2, reason = ?3, ended = ?4, again = ?5,
             outcome = coalesce(?6, outcome), commit_id = coalesce(?7, commit_id),
             pull_request = coalesce(?8, pull_request), failed_checks = failed_checks + ?9,
-            restarts = 0, stopping = 0, wanted = wanted OR state = ?10,
+            restarts = 0, stopping = CASE WHEN ?4 IS NULL THEN stopping ELSE 0 END,
+            wanted = wanted OR state = ?10,
             check_prompt = CASE WHEN ?9 THEN ?11 ELSE check_prompt END
         WHERE session = ?1";
     db.prepare_cached(sql)?.execute(params![
@@ -431,11 +444,12 @@ impl DaemonStore {
         })
     }
 
-    /// The branch is on the remote.
+    /// Essorun created the branch. Older rows with 1 recorded that the branch
+    /// was on the remote, including when somebody else had already pushed it.
     pub fn set_pushed(&mut self, session: &Id) -> Result<()> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
-            db.execute("UPDATE runs SET pushed = 1 WHERE session = ?", [key])?;
+            db.execute("UPDATE runs SET pushed = 2 WHERE session = ?", [key])?;
             Ok(())
         })
     }

@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     path::{Component, Path},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
 use essorun_agent::AgentKind;
@@ -19,7 +19,7 @@ use essorun_core::{
 };
 use essorun_store::daemon::{Details, Planned, Recovery, Removed, Started};
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, oneshot, watch},
     task::JoinSet,
     time::{Instant, timeout},
 };
@@ -41,6 +41,7 @@ pub struct Daemon {
     /// The tasks of the sessions that had something to do since the start.
     sessions: Mutex<HashMap<Id, mpsc::Sender<Command>>>,
     tasks: Mutex<JoinSet<()>>,
+    job_locks: Mutex<HashMap<Id, Weak<AsyncMutex<()>>>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -64,6 +65,7 @@ impl Daemon {
             hub,
             sessions: Mutex::default(),
             tasks: Mutex::default(),
+            job_locks: Mutex::default(),
         })
     }
 
@@ -76,15 +78,43 @@ impl Daemon {
             let _ = self.session(&id).send(Command::Go).await;
         }
         for id in recovery.delete {
-            let hub = self.hub.clone();
-            locked(&self.tasks).spawn(async move {
-                let find = id.clone();
-                let details = hub.database.read(move |store| store.details(&find)).await;
-                if let Ok(Some(details)) = details {
-                    session::go_on_deleting(&hub, &details).await;
-                }
-            });
+            let (reply, _) = oneshot::channel();
+            let command = Command::Delete {
+                anyway: true,
+                reply,
+            };
+            let _ = self.session(&id).send(command).await;
         }
+    }
+
+    pub(crate) async fn lock_job(&self, id: &Id) -> OwnedMutexGuard<()> {
+        self.job_lock(id).lock_owned().await
+    }
+
+    pub(crate) fn try_lock_job(&self, id: &Id) -> Option<OwnedMutexGuard<()>> {
+        self.job_lock(id).try_lock_owned().ok()
+    }
+
+    fn job_lock(&self, id: &Id) -> Arc<AsyncMutex<()>> {
+        let mut locks = locked(&self.job_locks);
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        locks.get(id).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let lock = Arc::new(AsyncMutex::new(()));
+            locks.insert(id.clone(), Arc::downgrade(&lock));
+            lock
+        })
+    }
+
+    pub(crate) async fn lock_job_of_run(
+        &self,
+        id: &Id,
+    ) -> essorun_store::Result<Option<OwnedMutexGuard<()>>> {
+        let run = id.clone();
+        let found = self.hub.database.read(move |store| store.run(&run)).await?;
+        Ok(match found {
+            Some(run) => Some(self.lock_job(&run.info.job).await),
+            None => None,
+        })
     }
 
     /// Waits until all sessions are saved and all agents have ended, but not
@@ -147,6 +177,15 @@ impl Daemon {
             Ok(None) => return no_session(id),
             Err(error) => return other(error),
         }
+        self.send_to_session(id, command).await
+    }
+
+    /// Also used for a session whose deletion was already saved.
+    pub(crate) async fn send_to_session(
+        &self,
+        id: &Id,
+        command: impl FnOnce(session::Answer) -> Command,
+    ) -> Reply {
         let (reply, answer) = oneshot::channel();
         // An error means that the task has ended in the meantime.
         let _ = self.session(id).send(command(reply)).await;
@@ -202,10 +241,18 @@ impl Daemon {
             }
             Request::Cancel { session } => {
                 let requested = Instant::now();
-                self.ask_session(&session, |reply| Command::Cancel { requested, reply })
-                    .await
+                self.ask_session(&session, |reply| Command::Cancel {
+                    requested,
+                    wait: false,
+                    reply,
+                })
+                .await
             }
             Request::Continue { session } => {
+                let _job = match self.lock_job_of_run(&session).await {
+                    Ok(lock) => lock,
+                    Err(error) => return other(error),
+                };
                 self.ask_session(&session, |reply| Command::Continue { reply })
                     .await
             }
@@ -234,7 +281,15 @@ impl Daemon {
             Request::Jobs => self.jobs().await,
             Request::ChangeJob(job) => self.change_job(job).await,
             Request::PauseJob { job, paused } => self.pause_job(job, paused).await,
-            Request::RemoveJob { job } => self.remove_job(job).await,
+            Request::RemoveJob {
+                job,
+                delete_here,
+                delete_pushed,
+                anyway,
+            } => {
+                self.remove_job(job, delete_here, delete_pushed, anyway)
+                    .await
+            }
             Request::RunJob { id, job } => self.run_job(id, job).await,
             Request::Runs { job, before, most } => self.runs(job, before, most).await,
             Request::RetryRun { run } => self.retry_run(run).await,

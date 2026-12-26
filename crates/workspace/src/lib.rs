@@ -18,6 +18,7 @@ mod stage;
 mod work;
 
 pub use git::spawn;
+pub use publish::{PushedBranch, RemovedBranch};
 pub use pull_request::{PullRequest, harmless, quoted};
 
 #[cfg(debug_assertions)]
@@ -325,11 +326,31 @@ impl Project {
         line: &str,
         commit: &str,
         longest: Duration,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         publish::push(self, remote, workspace, line, commit, longest).await
     }
 
     /// Checks the head of the run's branch before opening a pull request.
+    pub async fn look_at_pushed(
+        &self,
+        remote: &Remote,
+        branch: &str,
+        commit: &str,
+        longest: Duration,
+    ) -> Result<PushedBranch> {
+        publish::look_at_pushed(self, remote, branch, commit, longest).await
+    }
+
+    pub async fn remove_pushed(
+        &self,
+        remote: &Remote,
+        branch: &str,
+        commit: &str,
+        longest: Duration,
+    ) -> Result<RemovedBranch> {
+        publish::remove_pushed(self, remote, branch, commit, longest).await
+    }
+
     pub async fn check_pushed(
         &self,
         remote: &Remote,

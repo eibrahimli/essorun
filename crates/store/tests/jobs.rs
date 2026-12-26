@@ -412,7 +412,7 @@ fn a_change_does_not_touch_a_run_that_works() {
     assert_eq!(change(&mut place, &changed).unwrap(), Changed::Missing);
 }
 
-/// The sessions of a removed job stay, and its run goes on.
+/// The store removes the job row after the daemon has stopped its run.
 #[test]
 fn a_removed_job_does_not_come_back() {
     let (mut place, job) = Place::with_job("nightly");
@@ -435,6 +435,20 @@ fn a_removed_job_does_not_come_back() {
     let same_name = self::job("nightly");
     let added = place.store.add_job(&same_name, at(0)).unwrap();
     assert!(matches!(added, Added::New(_)));
+}
+
+#[test]
+fn the_pause_saved_for_removal_stops_a_planned_run_after_a_crash() {
+    let (mut place, job) = Place::with_job("nightly");
+    let run = place.started(&job, at(15));
+    assert_eq!(place.state(&run).0, RunState::Planned);
+    let paused = place.store.pause_for_removal(&job.id).unwrap().unwrap();
+    assert!(paused.paused && paused.next.is_none());
+    assert!(place.open_again(at(16)).resume.is_empty());
+    assert_eq!(place.state(&run).0, RunState::Interrupted);
+    let next = Change::to(SessionState::Working);
+    place.store.go_on(&run, &next, "go on", at(17)).unwrap();
+    assert_eq!(place.send(&run).text, job.message);
 }
 
 /// While the agent works, the run says the same as its session.
@@ -548,7 +562,7 @@ fn the_steps_after_the_work_are_kept() {
     place.set(&run, &step(SessionState::Ready, end));
     let found = place.store.run(&run).unwrap().unwrap();
     assert_eq!(found.outcome, committing.outcome);
-    assert!(found.pushed);
+    assert!(found.info.pushed);
     let info = found.info;
     assert_eq!(info.commit.as_deref(), Some("abc"));
     assert_eq!(info.pull_request.as_deref(), Some("https://example.org/1"));

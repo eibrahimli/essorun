@@ -94,6 +94,60 @@ impl PullRequest {
         Ok(answer.lines().next().and_then(web_address))
     }
 
+    /// Open pull requests from this branch, and whether its commit was merged.
+    pub async fn before_removal(&self, commit: &str) -> Result<(Vec<String>, bool)> {
+        let args = [
+            "pr".into(),
+            "list".into(),
+            format!("--repo={}/{}", self.host, self.path),
+            format!("--head={}", self.branch),
+            "--state=all".into(),
+            "--limit=1000".into(),
+            "--json=url,state,headRefOid,isCrossRepository".into(),
+            "--jq=map(select(.isCrossRepository | not))".into(),
+        ];
+        let answer = self.gh(&args, Input::Nothing).await?;
+        let pulls: Vec<serde_json::Value> = serde_json::from_str(&answer)
+            .map_err(|_| Error::NotPublished("GitHub did not list the pull requests.".into()))?;
+        let mut open = Vec::new();
+        let mut merged = false;
+        for pull in pulls {
+            match pull["state"].as_str() {
+                Some("OPEN") => {
+                    let url = pull["url"].as_str().and_then(web_address).ok_or_else(|| {
+                        Error::NotPublished("GitHub did not say where a pull request is.".into())
+                    })?;
+                    open.push(url);
+                }
+                Some("MERGED") => merged |= pull["headRefOid"].as_str() == Some(commit),
+                Some("CLOSED") => {}
+                _ => {
+                    return Err(Error::NotPublished(
+                        "GitHub did not say if a pull request is open.".into(),
+                    ));
+                }
+            }
+        }
+        Ok((open, merged))
+    }
+
+    /// The main commit might be too new to be in the local repository.
+    pub async fn is_on_main(&self, main: &str, commit: &str) -> Result<bool> {
+        let args = [
+            "api".into(),
+            format!("repos/{}/compare/{main}...{commit}", self.path),
+            format!("--hostname={}", self.host),
+            "--jq=.status".into(),
+        ];
+        match self.gh(&args, Input::Nothing).await?.trim() {
+            "identical" | "behind" => Ok(true),
+            "ahead" | "diverged" => Ok(false),
+            _ => Err(Error::NotPublished(
+                "GitHub did not compare the commits.".into(),
+            )),
+        }
+    }
+
     /// Makes it and returns its web address. Look with [`Self::find`] first.
     pub async fn create(&self, title: &str, text: &str) -> Result<String> {
         let args = [

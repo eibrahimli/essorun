@@ -42,13 +42,15 @@ pub struct Details {
     pub talked: bool,
     /// The user wants it deleted, also when work could be lost.
     pub delete_anyway: bool,
+    pub deleting: bool,
+    pub delete_with_job: bool,
 }
 
 const COLUMNS: &str = "id, project, agent, title, state, archived, created, changed, branch, \
      workspace, newest, settings, start_commit, conversation, \
      EXISTS (SELECT 1 FROM messages WHERE session = sessions.key \
         AND state IN ('sending', 'done', 'unknown')), \
-     deleting = 2, (SELECT id FROM runs WHERE session = sessions.key)";
+     deleting, (SELECT id FROM runs WHERE session = sessions.key)";
 
 /// SQLite and our own words can both be wrong, so there are two kinds of errors.
 fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
@@ -58,7 +60,7 @@ fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
     let (archived, created, changed) = (row.get(5)?, row.get(6)?, row.get(7)?);
     let (branch, newest) = (row.get(8)?, row.get(10)?);
     let (start_commit, conversation) = (row.get(12)?, row.get(13)?);
-    let (talked, delete_anyway) = (row.get(14)?, row.get(15)?);
+    let (talked, deleting): (_, u32) = (row.get(14)?, row.get(15)?);
     let run: Option<String> = row.get(16)?;
     let build = || {
         Ok(Details {
@@ -80,7 +82,9 @@ fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
             start_commit,
             conversation,
             talked,
-            delete_anyway,
+            delete_anyway: deleting >= 2,
+            deleting: deleting != 0,
+            delete_with_job: deleting == 3,
         })
     };
     Ok(build())
@@ -273,10 +277,17 @@ impl DaemonStore {
     /// before [`Self::forget`], the next one goes on with deleting.
     /// `anyway`: the user knows that work could be lost.
     pub fn start_deleting(&mut self, session: &Id, anyway: bool, at: Moment) -> Result<()> {
+        self.mark_deleting(session, if anyway { 2 } else { 1 }, at)
+    }
+
+    pub fn start_deleting_with_job(&mut self, session: &Id, at: Moment) -> Result<()> {
+        self.mark_deleting(session, 3, at)
+    }
+
+    fn mark_deleting(&mut self, session: &Id, how: u32, at: Moment) -> Result<()> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
             runs::end_with_session(db, key, at)?;
-            let how = if anyway { 2 } else { 1 };
             let sql = "UPDATE sessions SET deleting = ? WHERE key = ?";
             db.execute(sql, params![how, key])?;
             Ok(())

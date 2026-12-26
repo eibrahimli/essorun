@@ -247,8 +247,31 @@ impl DaemonStore {
         })
     }
 
-    /// The sessions of its runs stay, and a run that works goes on. `false` when
-    /// there was never such a job.
+    /// Pauses the schedule and tells recovery to stop the active run if the
+    /// daemon dies before its cancellation ends.
+    pub fn pause_for_removal(&mut self, job: &Id) -> Result<Option<JobInfo>> {
+        self.change(Safety::OnDisk, |db| {
+            let Some(mut found) = find(db, job)? else {
+                return Ok(None);
+            };
+            let id = job.as_str();
+            db.execute("UPDATE jobs SET paused = 1, next = NULL WHERE id = ?", [id])?;
+            db.execute(
+                "UPDATE runs SET stopping = 1 WHERE job = ? AND ended IS NULL",
+                [id],
+            )?;
+            found.paused = true;
+            found.next = None;
+            found.info(db).map(Some)
+        })
+    }
+
+    pub fn runs_to_remove(&self, job: &Id) -> Result<Vec<runs::Run>> {
+        runs::with_sessions(&self.db, job)
+    }
+
+    /// The job has been paused and its run stopped. `false` when there was never
+    /// such a job.
     pub fn remove_job(&mut self, job: &Id) -> Result<bool> {
         let removed = self.change(Safety::OnDisk, |db| {
             let id = job.as_str();

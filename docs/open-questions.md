@@ -39,7 +39,6 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - Can every agent open a copy of a conversation? Codex, Claude Code and OpenCode have a command for it. The help of Gemini CLI and Antigravity CLI names none. The suggestion is to show **Open a copy** only where it works. It was not tried with any agent yet.
 - How does each agent get the model, the reasoning and the permission mode when its [terminal](decisions/0056-chat-or-terminal.md) starts? According to their help, Claude Code and Antigravity CLI accept all three. Codex has no option for the reasoning, only a setting. For Gemini CLI, no option for the reasoning was found. For OpenCode, only the model was found. None of this was tried yet.
 - Can Essorun see that an agent in its own terminal waits for the user? Some agents can send a signal for this. It was not tried yet.
-- When a job is deleted, what happens to a run that is still working? Today it goes on to its end.
 
 The [drawings of the apps](ui.md) also contain these suggestions. Which of them do we want?
 

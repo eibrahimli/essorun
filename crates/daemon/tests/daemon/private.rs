@@ -527,8 +527,11 @@ fn a_removed_job_leaves_no_text_in_the_database() {
     assert!(database_has(&jobs, "secret-customer"));
     let remove = Request::RemoveJob {
         job: job.id.clone(),
+        delete_here: false,
+        delete_pushed: false,
+        anyway: false,
     };
-    assert_eq!(jobs.machine.ask(remove), Reply::Done);
+    assert!(matches!(jobs.machine.ask(remove), Reply::JobRemoved(_)));
     assert!(!database_has(&jobs, "secret-customer"));
 }
 
@@ -568,8 +571,11 @@ fn a_reader_does_not_keep_the_text_of_a_removed_job() {
     assert_eq!(read, Ok(1));
     let remove = Request::RemoveJob {
         job: job.id.clone(),
+        delete_here: false,
+        delete_pushed: false,
+        anyway: false,
     };
-    assert_eq!(jobs.machine.ask(remove), Reply::Done);
+    assert!(matches!(jobs.machine.ask(remove), Reply::JobRemoved(_)));
     assert!(database_has(&jobs, "secret-customer"));
     drop(reads);
     eventually("the text is gone", || {

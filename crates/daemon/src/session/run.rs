@@ -73,7 +73,7 @@ enum Work {
     Committed,
 }
 
-fn saved_remote(target: Target) -> Remote {
+pub fn saved_remote(target: Target) -> Remote {
     Remote {
         address: target.address,
         main_branch: target.main_branch,
@@ -698,18 +698,23 @@ impl Session {
                 let pushed = hub.watched(&id, push).await;
                 pushed.map_err(|error| error.to_string())
             });
-            if let Err(reason) = pushed.await? {
-                log::session(&self.id, "the branch could not be pushed");
-                let reason = format!(
-                    "The branch could not be pushed. {}",
-                    words::sentence(&reason)
-                );
-                return self.step(self.failed_at(RunState::Pushing, reason)).await;
+            match pushed.await? {
+                Ok(true) => {
+                    point("pushed");
+                    let id = self.id.clone();
+                    self.save(move |store| store.set_pushed(&id)).await?;
+                    point("push-saved");
+                }
+                Ok(false) => {}
+                Err(reason) => {
+                    log::session(&self.id, "the branch could not be pushed");
+                    let reason = format!(
+                        "The branch could not be pushed. {}",
+                        words::sentence(&reason)
+                    );
+                    return self.step(self.failed_at(RunState::Pushing, reason)).await;
+                }
             }
-            point("pushed");
-            let id = self.id.clone();
-            self.save(move |store| store.set_pushed(&id)).await?;
-            point("push-saved");
         }
         let answer = self.look_up(|store, id| store.run_answer(id)).await?;
         let home = std::env::home_dir();

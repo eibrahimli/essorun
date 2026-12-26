@@ -40,6 +40,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0060](0060-only-continue-goes-on.md) | Only `essorun continue` lets a stopped run go on | A message to the agent is only a conversation |
 | [0061](0061-pull-requests-start-from-the-remote.md) | Runs with a pull request start from the remote | They always use the remote's main branch |
 | [0062](0062-what-stays-when-a-job-is-removed.md) | What stays when a job is removed | Keep everything by default, with separate choices to delete local work or GitHub branches |
+| [0065](0065-removing-a-job-stops-its-run.md) | Removing a job stops its run | Stop the active run when the user removes its job |
 
 ## The apps
 
