@@ -56,7 +56,7 @@ impl Game {
             dice: Noise(20_000_000 + 1_000_000 * seed),
             backup: w.server.to_bytes(),
             sessions: vec![Session::new(&w.vps, &["hello"])],
-            people: vec![w.mac, w.phone, w.tablet],
+            people: vec![w.mac, w.phone, w.office],
             vps: w.vps,
             words: w.words,
             server: w.server,

@@ -158,12 +158,12 @@ impl Person {
     }
 }
 
-/// A Mac that starts, and then a phone, a tablet and one machine. All of them
+/// A Mac that starts, and then a phone, an office computer and one machine. All of them
 /// have list 4. The Mac set the words.
 pub struct World {
     pub mac: Person,
     pub phone: Person,
-    pub tablet: Person,
+    pub office: Person,
     pub vps: Person,
     pub server: ServerState,
     pub words: RecoveryKey,
@@ -189,14 +189,14 @@ impl World {
         let words = RecoveryKey::random();
         let (mut mac, mut server) = start("mac", &words);
         let mut phone = mac.pair(&mut server, Kind::Device, "phone");
-        let mut tablet = mac.pair(&mut server, Kind::Device, "tablet");
+        let mut office = mac.pair(&mut server, Kind::Device, "office");
         let vps = mac.pair(&mut server, Kind::Machine, "vps");
         phone.follow(&server).unwrap();
-        tablet.follow(&server).unwrap();
+        office.follow(&server).unwrap();
         Self {
             mac,
             phone,
-            tablet,
+            office,
             vps,
             server,
             words,
@@ -207,7 +207,7 @@ impl World {
         [
             &mut self.mac,
             &mut self.phone,
-            &mut self.tablet,
+            &mut self.office,
             &mut self.vps,
         ]
     }

@@ -146,21 +146,21 @@ fn a_list_says_that_the_copy_lacks_a_main_key() {
 fn a_flood_of_members_pushes_nothing_out_of_a_new_start() {
     let mut w = World::new();
     let session = Session::new(&w.vps, &["one", "two"]);
-    let signing = &w.phone.keys.signing;
+    let signing = &w.office.keys.signing;
     // Before the VPS, and after it.
-    let links = flood(&w.phone, 300, |forged, number| {
+    let links = flood(&w.office, 300, |forged, number| {
         let keep = usize::from(number < 150);
         forged.link.machines.truncate(keep);
         forged.link.machines.push(new_member(signing));
     });
     give(&mut w.server, links);
-    w.phone.follow(&w.server).unwrap();
+    w.office.follow(&w.server).unwrap();
     let theirs = RecoveryKey::random();
-    let (signers, words) = (&[w.mac.signer(), w.tablet.signer()][..], Some(&theirs));
-    w.phone
+    let (signers, words) = (&[w.mac.signer(), w.phone.signer()][..], Some(&theirs));
+    w.office
         .change(&mut w.server, Edit::Remove { signers, words });
     let news = w.mac.follow(&w.server).unwrap();
-    assert_eq!(news.removed_by, Some(w.phone.signer()));
+    assert_eq!(news.removed_by, Some(w.office.signer()));
     w.mac.start_again(&w.words).unwrap();
     assert_eq!(session.read(&w.mac.list).unwrap(), ["one", "two"]);
 }
@@ -168,17 +168,17 @@ fn a_flood_of_members_pushes_nothing_out_of_a_new_start() {
 /// The time for one link. A flood is given in the largest calls that the server
 /// takes.
 fn time_of(w: &mut World, count: usize, each: impl FnMut(&mut Forged, usize)) -> f64 {
-    let links = flood(&w.phone, count, each);
+    let links = flood(&w.office, count, each);
     let start = Instant::now();
     give(&mut w.server, links);
     let time = start.elapsed().as_secs_f64() / count as f64;
-    w.phone.follow(&w.server).unwrap();
+    w.office.follow(&w.server).unwrap();
     time
 }
 
 /// Fills the list, so that every link is as large as it can be.
 fn fill(w: &mut World) {
-    let signing = SigningKey::from_secret_bytes(&w.phone.keys.signing.to_secret_bytes());
+    let signing = SigningKey::from_secret_bytes(&w.office.keys.signing.to_secret_bytes());
     time_of(w, 99 + 97, |forged, number| {
         let new = new_member(&signing);
         match number < 99 {
@@ -191,7 +191,7 @@ fn fill(w: &mut World) {
 /// A link that is as large and as slow as possible: somebody goes at the
 /// beginning, somebody comes at the end, and there is a new main key.
 fn spoil(w: &mut World, count: usize) -> f64 {
-    let signing = SigningKey::from_secret_bytes(&w.phone.keys.signing.to_secret_bytes());
+    let signing = SigningKey::from_secret_bytes(&w.office.keys.signing.to_secret_bytes());
     time_of(w, count, |forged, _| {
         forged.link.machines.remove(0);
         forged.link.machines.push(new_member(&signing));
@@ -264,14 +264,14 @@ fn an_honest_repair_gets_to_the_end_with_the_largest_links() {
     assert_eq!((calls, largest), (4, 100 * newest));
     // Until the change comes, the server has no letters. Everybody goes on.
     assert_eq!(w.mac.follow(&next).unwrap().parts, Parts::Missing);
-    assert_eq!(w.tablet.follow(&next).unwrap().parts, Parts::Missing);
+    assert_eq!(w.phone.follow(&next).unwrap().parts, Parts::Missing);
     assert_eq!(w.vps.follow(&next).unwrap().parts, Parts::Good);
     assert_eq!(next.restore(&w.words), Err(Refused::PartMissing));
     let saved = next.to_bytes();
     assert_eq!(ServerState::from_bytes(&saved).unwrap(), next);
     w.mac.change(&mut next, Edit::Refresh);
     w.server = next;
-    assert_eq!(w.tablet.follow(&w.server).unwrap().parts, Parts::Good);
+    assert_eq!(w.phone.follow(&w.server).unwrap().parts, Parts::Good);
     assert!(w.server.restore(&w.words).unwrap().has_main_key());
 }
 

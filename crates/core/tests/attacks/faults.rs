@@ -15,38 +15,38 @@ use essorun_core::{
 use crate::{
     forge::{Copy as PrivateCopy, Forged, LETTER, M, main_secret, private},
     steps::{
-        Copy, MINUTE, NOW, flood, key, lock, obeys, order, phone_signs, remove_all, restart, run,
+        Copy, MINUTE, NOW, flood, key, lock, obeys, order, remove_all, restart, run, signs,
         stranger,
     },
     world::{Person, World, somebody, start},
 };
 
-/// The phone tries to take over the id of a machine that is there, of one that
+/// The office computer tries to take over the id of a machine that is there, of one that
 /// left, and of one that left in the same link. Then it does the most that it
 /// still can: a machine with a new id, which uses the ids of all sessions.
 #[test]
-fn f01_a_machine_of_the_phone_spoils_no_session_of_another_machine() {
+fn f01_a_machine_of_a_bad_computer_spoils_no_session_of_another_machine() {
     let mut w = World::new();
     let pi = w.mac.pair(&mut w.server, Who::Machine, "pi");
     let of_pi = Copy::new(&pi, &["sold"]);
     let of_vps = Copy::new(&w.vps, &["one", "two"]);
     w.mac.remove(&mut w.server, pi.signer());
-    w.phone.follow(&w.server).unwrap();
+    w.office.follow(&w.server).unwrap();
     for id in [w.vps.id().clone(), pi.id().clone()] {
         for keep in [false, true] {
-            let mut forged = Forged::of(&w.phone.make(Edit::NewMain));
+            let mut forged = Forged::of(&w.office.make(Edit::NewMain));
             forged
                 .link
                 .machines
                 .retain(|m| keep || m.id != id.as_str().as_bytes());
-            let mut fake = stranger(&w.phone);
+            let mut fake = stranger(&w.office);
             fake.id = id.as_str().as_bytes().try_into().unwrap();
             forged.link.machines.push(fake);
-            let taken = phone_signs(&mut w, &mut forged);
+            let taken = signs(&mut w.office, &mut w.server, &mut forged);
             assert_eq!(taken, Err(Refused::BadChange));
         }
     }
-    let fake = w.phone.pair(&mut w.server, Who::Machine, "vps");
+    let fake = w.office.pair(&mut w.server, Who::Machine, "vps");
     let mut heaps = Vec::new();
     for good in [&of_pi, &of_vps] {
         let theirs = Copy::with_id(&fake, &good.id, &["lie", "lie", "lie"]);
@@ -59,7 +59,7 @@ fn f01_a_machine_of_the_phone_spoils_no_session_of_another_machine() {
         heap.entries = good.entries.clone();
         heaps.push(heap);
     }
-    let gone = [fake.signer(), w.phone.signer(), w.vps.signer()];
+    let gone = [fake.signer(), w.office.signer(), w.vps.signer()];
     remove_all(&mut w.mac, &mut w.server, &gone, None);
     let watch = w.mac.pair(&mut w.server, Who::Device, "watch");
     let old = w.server.restore(&w.words).unwrap();
@@ -69,20 +69,20 @@ fn f01_a_machine_of_the_phone_spoils_no_session_of_another_machine() {
     }
 }
 
-/// Everybody is honest, and the tablet pairs the VPS twice before it removes the
+/// Everybody is honest, and the office computer pairs the VPS twice before it removes the
 /// Mac.
 #[test]
 fn f02a_a_new_start_keeps_the_sessions_of_machines_that_it_never_met() {
     let mut w = World::new();
     let first = Copy::new(&w.vps, &["one"]);
-    let mut second = w.tablet.pair_again(&mut w.server, &w.vps);
+    let mut second = w.office.pair_again(&mut w.server, &w.vps);
     let of_second = Copy::with_id(&second, &first.id, &["one", "two"]);
-    let third = w.tablet.pair_again(&mut w.server, &second);
+    let third = w.office.pair_again(&mut w.server, &second);
     second.follow(&w.server).unwrap();
     let of_third = Copy::with_id(&third, &first.id, &["one", "two", "three"]);
     let words = RecoveryKey::random();
     let mac = [w.mac.signer()];
-    remove_all(&mut w.tablet, &mut w.server, &mac, Some(&words));
+    remove_all(&mut w.office, &mut w.server, &mac, Some(&words));
     w.mac.follow(&w.server).unwrap();
     w.mac.start_again(&RecoveryKey::random()).unwrap();
     // No main key changed before the Mac went, so it reads all three.
@@ -91,7 +91,7 @@ fn f02a_a_new_start_keeps_the_sessions_of_machines_that_it_never_met() {
     }
 }
 
-/// The phone needs one link for each member. The VPS stays in a new start until
+/// The office computer needs one link for each member. The VPS stays in a new start until
 /// there are 1,000 before and 1,000 after it, and then the list says so before.
 #[test]
 fn f02b_a_new_start_after_a_flood_says_that_something_is_missing() {
@@ -100,12 +100,12 @@ fn f02b_a_new_start_after_a_flood_says_that_something_is_missing() {
     let mut spare = Vec::new();
     for turn in 0..2 {
         let list = Person {
-            list: w.phone.list.clone(),
+            list: w.office.list.clone(),
             keys: essorun_core::keys::DeviceKeys::from_secret_bytes(
-                &w.phone.keys.to_secret_bytes(),
+                &w.office.keys.to_secret_bytes(),
             )
             .unwrap(),
-            known: w.phone.known.clone(),
+            known: w.office.known.clone(),
             own: None,
         };
         let mut last = None;
@@ -122,7 +122,7 @@ fn f02b_a_new_start_after_a_flood_says_that_something_is_missing() {
             spare.push(w.mac.list.is_complete());
             let vps = [w.vps.signer()];
             remove_all(&mut w.mac, &mut w.server, &vps, None);
-            w.phone.follow(&w.server).unwrap();
+            w.office.follow(&w.server).unwrap();
         }
     }
     assert_eq!(spare, [true]);
@@ -132,21 +132,21 @@ fn f02b_a_new_start_after_a_flood_says_that_something_is_missing() {
     println!("after the new start: {:?}", copy.read(&w.mac.list));
 }
 
-/// Every way in which somebody outside can know the words: the phone set them,
+/// Every way in which somebody outside can know the words: the office computer set them,
 /// it set them for one link only, or it set them after the Mac.
 #[test]
-fn f04_a_new_start_takes_no_words_that_the_phone_set() {
+fn f04_a_new_start_takes_no_words_that_somebody_else_set() {
     let mut w = World::new();
     let first = RecoveryKey::random();
     let second = RecoveryKey::random();
-    w.phone.change(&mut w.server, Edit::NewWords(&first));
-    w.phone.change(&mut w.server, Edit::NewWords(&second));
-    w.tablet.follow(&w.server).unwrap();
+    w.office.change(&mut w.server, Edit::NewWords(&first));
+    w.office.change(&mut w.server, Edit::NewWords(&second));
+    w.phone.follow(&w.server).unwrap();
     let mac = w.mac.signer();
-    w.phone.remove(&mut w.server, mac);
+    w.office.remove(&mut w.server, mac);
     w.mac.follow(&w.server).unwrap();
     for words in [&first, &second] {
-        for who in [&w.mac, &w.tablet] {
+        for who in [&w.mac, &w.phone] {
             let start = who
                 .list
                 .start_again(&who.known, &who.keys.signing, words)
@@ -161,10 +161,10 @@ fn f04_a_new_start_takes_no_words_that_the_phone_set() {
     }
     // The first device of all made the words, and is gone since then.
     let words = RecoveryKey::random();
-    let (mut phone, mut server) = start("phone", &words);
-    let mut mac = phone.pair(&mut server, Who::Device, "mac");
+    let (mut office, mut server) = start("office", &words);
+    let mut mac = office.pair(&mut server, Who::Device, "mac");
     let own = RecoveryKey::random();
-    remove_all(&mut mac, &mut server, &[phone.signer()], Some(&own));
+    remove_all(&mut mac, &mut server, &[office.signer()], Some(&own));
     let again = mac.start_again(&words).map(drop);
     assert_eq!(again, Err(CannotLock::WordsNeeded));
     let server = mac.start_again(&own).unwrap();
@@ -199,12 +199,12 @@ fn f06_a_device_that_is_paired_again_keeps_every_key() {
     w.vps.follow(&w.server).unwrap();
     let copy = Copy::new(&w.vps, &["only the Mac had this key"]);
     w.server = ServerState::from_bytes(&backup).unwrap();
-    w.tablet.change(&mut w.server, Edit::Refresh);
+    w.office.change(&mut w.server, Edit::Refresh);
     let words = RecoveryKey::random();
     let gone = [w.mac.signer()];
-    remove_all(&mut w.tablet, &mut w.server, &gone, Some(&words));
-    let mac = w.tablet.pair_again(&mut w.server, &w.mac);
-    let mut mac = w.tablet.pair_again(&mut w.server, &mac);
+    remove_all(&mut w.office, &mut w.server, &gone, Some(&words));
+    let mac = w.office.pair_again(&mut w.server, &w.mac);
+    let mut mac = w.office.pair_again(&mut w.server, &mac);
     assert_eq!(copy.read(&mac.list).unwrap().len(), 1);
     restart(&mut mac);
     mac.start_again(&RecoveryKey::random()).unwrap();
@@ -212,7 +212,7 @@ fn f06_a_device_that_is_paired_again_keeps_every_key() {
     assert_eq!(copy.read(&mac.list).unwrap().len(), 1);
 }
 
-/// The Mac made a main key, and in the next link the phone removes the Mac. Its
+/// The Mac made a main key, and in the next link the office computer removes the Mac. Its
 /// app also stopped in between.
 #[test]
 fn f07_a_removed_device_still_gets_the_main_key_that_it_made() {
@@ -223,11 +223,11 @@ fn f07_a_removed_device_still_gets_the_main_key_that_it_made() {
     w.vps.follow(&w.server).unwrap();
     let copy = Copy::new(&w.vps, &["one"]);
     let words = RecoveryKey::random();
-    let gone = [w.mac.signer(), w.tablet.signer()];
-    remove_all(&mut w.phone, &mut w.server, &gone, Some(&words));
+    let gone = [w.mac.signer(), w.phone.signer()];
+    remove_all(&mut w.office, &mut w.server, &gone, Some(&words));
     restart(&mut w.mac);
     let news = w.mac.follow(&w.server).unwrap();
-    assert_eq!(news.removed_by, Some(w.phone.signer()));
+    assert_eq!(news.removed_by, Some(w.office.signer()));
     assert_eq!(copy.read(&w.mac.list).unwrap(), ["one"]);
     w.mac.start_again(&w.words).unwrap();
     assert_eq!(copy.read(&w.mac.list).unwrap(), ["one"]);
@@ -241,7 +241,7 @@ fn f08_the_words_and_a_new_device_say_when_a_key_is_missing() {
         w.mac.change(&mut w.server, Edit::NewMain);
     }
     w.phone.follow(&w.server).unwrap();
-    w.tablet.follow(&w.server).unwrap();
+    w.office.follow(&w.server).unwrap();
     let mut forged = Forged::of(&w.phone.make(Edit::Refresh));
     let main = main_secret(&w.phone.list);
     let mut copy = PrivateCopy::open(&main, &forged.copy);
@@ -251,8 +251,8 @@ fn f08_the_words_and_a_new_device_say_when_a_key_is_missing() {
     w.server.apply(&change).unwrap();
     let old = w.server.restore(&w.words).unwrap();
     assert!(old.has_main_key() && !old.is_complete());
-    assert!(w.tablet.follow(&w.server).unwrap().refresh);
-    assert!(w.tablet.list.is_complete());
+    assert!(w.office.follow(&w.server).unwrap().refresh);
+    assert!(w.office.list.is_complete());
 }
 
 /// The app stops after each save, and the user sees each link once.
@@ -295,7 +295,7 @@ fn f10_a_device_that_was_off_hears_that_somebody_used_the_words() {
         .change(&mut w.server, Edit::NewWords(&RecoveryKey::random()));
     w.server = ServerState::from_bytes(&w.server.to_bytes()).unwrap();
     let who = LetIn { id, signer, number };
-    for person in [&mut w.tablet, &mut w.phone] {
+    for person in [&mut w.office, &mut w.phone] {
         assert_eq!(
             person.follow(&w.server).unwrap().let_ins,
             [who.clone()].to_vec()
@@ -433,7 +433,7 @@ fn f17_a_removed_device_is_no_stranger_also_after_a_new_start() {
     remove_all(&mut w.mac, &mut w.server, &gone, None);
     let server = w.mac.start_again(&w.words).unwrap();
     let server = ServerState::from_bytes(&server.to_bytes()).unwrap();
-    for signer in gone.into_iter().chain([w.tablet.signer()]) {
+    for signer in gone.into_iter().chain([w.office.signer()]) {
         assert_eq!(server.role(signer), Some(Role::Removed));
     }
     let nobody = somebody(Who::Device, "x").1.device.signer;
@@ -456,8 +456,8 @@ fn f18_no_log_shows_a_name() {
     let offer = UnconfirmedOffer::open(&code, Who::Device, &offer);
     let change = w.mac.make(Edit::Add(&new));
     w.mac.change(&mut w.server, Edit::Add(&new));
-    let view = w.tablet.view(&w.server);
-    let followed = w.tablet.list.follow(&w.tablet.keys, &view, None).unwrap();
+    let view = w.office.view(&w.server);
+    let followed = w.office.list.follow(&w.office.keys, &view, None).unwrap();
     let shown = [
         format!("{:?}", w.mac.list),
         format!("{:?}", w.mac.list.changes_since(0)),
@@ -470,7 +470,7 @@ fn f18_no_log_shows_a_name() {
     let main = main_secret(&w.mac.list);
     let key = format!("{:?}", &main[..8]);
     for text in shown {
-        assert!(!text.contains("secretname") && !text.contains("tablet"));
+        assert!(!text.contains("secretname") && !text.contains("office"));
         assert!(!text.contains(key.trim_matches(['[', ']'])));
     }
     assert!(!private(&w.mac.list).names.is_empty());

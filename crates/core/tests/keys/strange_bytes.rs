@@ -58,7 +58,7 @@ impl Noise {
 
 struct Try {
     w: World,
-    /// The next change. The tablet does not have it yet.
+    /// The next change. The office computer does not have it yet.
     change: Change,
     session: Session,
     keys: SessionKeys,
@@ -71,10 +71,10 @@ struct Try {
 type Reads = fn(&Try, &[u8]) -> Result<(), Refused>;
 
 fn good_part(t: &Try, letter: Option<&[u8]>, copy: Option<&[u8]>) -> Result<(), Refused> {
-    let mut tablet = t.w.tablet.view(&t.w.server);
-    tablet.links.push(t.change.link().to_bytes());
-    (tablet.letter, tablet.copy) = (letter, copy);
-    let followed = t.w.tablet.list.follow(&t.w.tablet.keys, &tablet, None)?;
+    let mut office = t.w.office.view(&t.w.server);
+    office.links.push(t.change.link().to_bytes());
+    (office.letter, office.copy) = (letter, copy);
+    let followed = t.w.office.list.follow(&t.w.office.keys, &office, None)?;
     (followed.parts == Parts::Good)
         .then_some(())
         .ok_or(Refused::CannotOpen)
@@ -122,7 +122,7 @@ const READERS: &[(&str, Reads)] = &[
         good_part(t, Some(bytes), Some(t.change.copy()))
     }),
     ("copy", |t, bytes| {
-        let letter = t.change.letter_for(t.w.tablet.signer());
+        let letter = t.change.letter_for(t.w.office.signer());
         good_part(t, letter, Some(bytes))
     }),
     ("confirmation", |t, bytes| {
@@ -173,7 +173,7 @@ impl Try {
             session,
             command: Id::random(),
             code: PairingCode::random(),
-            new: w.tablet.known.clone(),
+            new: w.office.known.clone(),
             w,
         }
     }
@@ -203,7 +203,7 @@ impl Try {
         };
         let first = DeviceList::start(&first, &phone.keys.signing, words).unwrap();
         let (guest, signer) = (Id::random(), SigningKey::random().signer());
-        let letter = self.change.letter_for(self.w.tablet.signer());
+        let letter = self.change.letter_for(self.w.office.signer());
         vec![
             ("command", command.unwrap().to_bytes()),
             ("answer", answer.unwrap().to_bytes()),
@@ -537,7 +537,7 @@ fn strange_content_with_a_good_code_is_refused() {
         &signer.to_bytes(),
         &receiver.to_bytes(),
         &[2, 0, 6],
-        b"tablet",
+        b"office",
     ];
     let offer = hash("essorun/offer-hash/1", &offer.concat());
     let read = |plain: &[u8]| reader("welcome")(&t, &lock("essorun/welcome/1", plain));
@@ -603,7 +603,7 @@ fn a_secret_is_never_shown() {
     let changes = phone.list.changes_since(0);
     let shown = format!("{shown} {changes:?} {:?} {:?}", phone.known, t.new);
     assert!(shown.contains("Name(private)"));
-    for name in ["phone", "tablet", "vps"] {
+    for name in ["phone", "office", "vps"] {
         assert!(!shown.contains(name), "{name}");
     }
 }

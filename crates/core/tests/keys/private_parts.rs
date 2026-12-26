@@ -41,25 +41,25 @@ fn a_removed_phone_cannot_open_the_new_main_key() {
     });
     w.server.apply(&change.to_bytes()).unwrap();
     w.mac.follow(&w.server).unwrap();
-    w.tablet.follow(&w.server).unwrap();
+    w.office.follow(&w.server).unwrap();
     assert_eq!(change.letter_for(phone), None);
     let new = main_secret(&w.mac.list);
-    assert_eq!(main_secret(&w.tablet.list), new);
+    assert_eq!(main_secret(&w.office.list), new);
     let theirs = private(&w.phone.list).keys;
     assert!(!theirs.iter().any(|(_, key)| *key == new));
     for letter in &Forged::of(&change).letters {
         assert!(w.phone.keys.lock.open(LETTER, letter).is_err());
     }
-    let letter = change.letter_for(w.tablet.signer()).unwrap();
-    let opened = w.tablet.keys.lock.open(LETTER, letter).unwrap();
+    let letter = change.letter_for(w.office.signer()).unwrap();
+    let opened = w.office.keys.lock.open(LETTER, letter).unwrap();
     assert_eq!(opened.as_slice(), new);
 }
 
-/// Somebody would remove the tablet instead of the phone.
+/// Somebody would remove the office computer instead of the phone.
 #[test]
 fn a_bad_phone_cannot_swap_names() {
     let mut w = World::new();
-    // The Mac adds two new ones. The tablet did not see them yet.
+    // The Mac adds two new ones. The office computer did not see them yet.
     let [watch, laptop] = ["watch", "laptop"].map(|name| somebody(Kind::Device, name));
     for new in [&watch.1, &laptop.1] {
         w.mac.change(&mut w.server, Edit::Add(new));
@@ -70,8 +70,8 @@ fn a_bad_phone_cannot_swap_names() {
         before = copy.names.len();
         for (_, name) in &mut copy.names {
             *name = match name.as_str() {
-                "phone" => "tablet",
-                "tablet" => "phone",
+                "phone" => "office",
+                "office" => "phone",
                 "watch" => "laptop",
                 "laptop" => "watch",
                 other => other,
@@ -81,23 +81,23 @@ fn a_bad_phone_cannot_swap_names() {
     });
     assert_eq!(before, 6);
     send(&mut w, forged);
-    let news = w.tablet.follow(&w.server).unwrap();
+    let news = w.office.follow(&w.server).unwrap();
     assert!(news.refresh, "the copy lacks the right names");
     let phone = w.phone.signer();
-    assert_eq!(w.tablet.name_of(phone), "phone");
-    assert_eq!(w.tablet.name_of(w.tablet.signer()), "tablet");
+    assert_eq!(w.office.name_of(phone), "phone");
+    assert_eq!(w.office.name_of(w.office.signer()), "office");
     // It never heard of these, so it says that it does not know them.
     for new in [&watch.1, &laptop.1] {
-        let shown = w.tablet.name_of(new.device.signer);
+        let shown = w.office.name_of(new.device.signer);
         assert_eq!(shown, new.id.short());
     }
     // A device that knows them makes it good again.
     w.mac.follow(&w.server).unwrap();
     w.mac.remove(&mut w.server, phone);
-    let news = w.tablet.follow(&w.server).unwrap();
+    let news = w.office.follow(&w.server).unwrap();
     assert_eq!((news.parts, news.refresh), (Parts::Good, false));
     assert_eq!(news.changes[0].removed[0], w.phone.known);
-    assert_eq!(w.tablet.name_of(watch.1.device.signer), "watch");
+    assert_eq!(w.office.name_of(watch.1.device.signer), "watch");
 }
 
 /// The hash of a name in the chain has a salt. So the server cannot try out
@@ -106,7 +106,7 @@ fn a_bad_phone_cannot_swap_names() {
 fn the_server_learns_no_name() {
     let w = World::new();
     let bytes = w.server.to_bytes();
-    for name in ["mac", "phone", "tablet", "vps"] {
+    for name in ["mac", "phone", "office", "vps"] {
         let shown = bytes
             .windows(name.len())
             .any(|part| part == name.as_bytes());
@@ -179,7 +179,7 @@ fn a_device_takes_only_what_the_chain_names() {
     let after = private(&w.mac.list);
     assert_eq!(after.keys, before.keys);
     assert_eq!(after.names.len(), before.names.len() + 1);
-    // The tablet has the older main key. Somebody new does not take the wrong
+    // The office computer has the older main key. Somebody new does not take the wrong
     // one, and gets the right one later.
     let head = w.mac.list.members().name();
     let view = w.server.view(watch.1.device.signer, 0);
@@ -212,18 +212,18 @@ fn join(
 }
 
 /// Everybody is honest, but the Mac did not get its letter.
-/// The tablet had it.
+/// The office computer had it.
 #[test]
 fn a_device_goes_on_without_its_letter_and_nobody_loses_a_key() {
     let mut w = World::new();
-    w.tablet.change(&mut w.server, Edit::NewMain);
+    w.office.change(&mut w.server, Edit::NewMain);
     w.vps.follow(&w.server).unwrap();
     let session = Session::new(&w.vps, &["hello"]);
     let mut view = w.mac.view(&w.server);
     view.letter = None;
     let news = w.mac.follow_view(&view).unwrap();
     assert_eq!((news.parts, news.refresh), (Parts::Missing, false));
-    assert_eq!(w.mac.list.members(), w.tablet.list.members());
+    assert_eq!(w.mac.list.members(), w.office.list.members());
     assert!(!w.mac.list.has_main_key());
     assert_eq!(session.read(&w.mac.list), Err(Refused::KeyMissing));
     // It still says so when there is no newer link.
@@ -237,11 +237,11 @@ fn a_device_goes_on_without_its_letter_and_nobody_loses_a_key() {
     let watch = somebody(Kind::Device, "watch").1;
     w.mac.change(&mut w.server, Edit::Add(&watch));
     assert!(w.mac.list.has_main_key() && w.mac.list.main() != old);
-    // The tablet still has the key, and knows that the copy lacks it now.
-    let news = w.tablet.follow(&w.server).unwrap();
+    // The office computer still has the key, and knows that the copy lacks it now.
+    let news = w.office.follow(&w.server).unwrap();
     assert_eq!((news.parts, news.refresh), (Parts::Good, true));
-    assert_eq!(session.read(&w.tablet.list).unwrap(), ["hello"]);
-    w.tablet.change(&mut w.server, Edit::Refresh);
+    assert_eq!(session.read(&w.office.list).unwrap(), ["hello"]);
+    w.office.change(&mut w.server, Edit::Refresh);
     let news = w.mac.follow(&w.server).unwrap();
     assert!(!news.refresh);
     assert_eq!(session.read(&w.mac.list).unwrap(), ["hello"]);
@@ -253,7 +253,7 @@ fn a_device_goes_on_without_its_letter_and_nobody_loses_a_key() {
 #[test]
 fn a_part_that_was_missing_can_come_later() {
     let mut w = World::new();
-    w.tablet.change(&mut w.server, Edit::NewMain);
+    w.office.change(&mut w.server, Edit::NewMain);
     let mut view = w.mac.view(&w.server);
     view.copy = None;
     let news = w.mac.follow_view(&view).unwrap();
@@ -261,7 +261,7 @@ fn a_part_that_was_missing_can_come_later() {
     assert!(w.mac.list.has_main_key(), "the letter was there");
     let news = w.mac.follow(&w.server).unwrap();
     assert_eq!((news.parts, news.changes.len()), (Parts::Good, 0));
-    assert_eq!(w.mac.list, w.tablet.list);
+    assert_eq!(w.mac.list, w.office.list);
 }
 
 /// The server mixes two changes. That is not the fault of the one who signed.
@@ -292,11 +292,11 @@ fn a_mixed_part_comes_from_the_server_and_a_bad_one_from_the_device() {
 
     w.server.apply(&good.to_bytes()).unwrap();
     let mac = w.mac.signer();
-    let (own, tablet) = (good.letter_for(mac), good.letter_for(w.tablet.signer()));
+    let (own, office) = (good.letter_for(mac), good.letter_for(w.office.signer()));
     let (letter, copy) = (other.letter_for(mac), Some(other.copy()));
     for (letter, copy) in [
         (letter, Some(good.copy())),
-        (tablet, Some(good.copy())),
+        (office, Some(good.copy())),
         (own, copy),
         (None, None),
     ] {
@@ -351,13 +351,13 @@ fn a_bad_part_names_the_device_that_signed_it() {
         let phone = w.phone.signer();
         w.mac.remove(&mut w.server, phone);
         assert!(w.mac.list.has_main_key());
-        for who in [&mut w.tablet, &mut w.vps] {
+        for who in [&mut w.office, &mut w.vps] {
             let news = who.follow(&w.server).unwrap();
             assert_eq!(news.parts, Parts::Good, "{number}");
         }
-        assert_eq!(w.tablet.list.members(), w.mac.list.members());
-        assert_eq!(w.tablet.list.has_main_key(), w.mac.list.has_main_key());
-        for who in [&w.mac, &w.tablet] {
+        assert_eq!(w.office.list.members(), w.mac.list.members());
+        assert_eq!(w.office.list.has_main_key(), w.mac.list.has_main_key());
+        for who in [&w.mac, &w.office] {
             assert_eq!(session.read(&who.list).unwrap(), ["hello"]);
         }
         let old = w.server.restore(&w.words).unwrap();
@@ -380,7 +380,7 @@ fn a_machine_never_gets_anything_private() {
     let saved = w.vps.list.to_secret_bytes();
     let main = main_secret(&w.mac.list);
     assert!(!saved.windows(32).any(|part| part == main));
-    for name in ["phone", "tablet"] {
+    for name in ["phone", "office"] {
         assert!(
             !saved
                 .windows(name.len())
@@ -407,7 +407,7 @@ fn keys_that_are_spread_over_devices_come_together() {
     let mut sessions = vec![Session::new(&w.vps, &["0"])];
     // Each of the three makes a key that the other two never get a letter for.
     for turn in 0..3 {
-        let who = [&mut w.mac, &mut w.phone, &mut w.tablet];
+        let who = [&mut w.mac, &mut w.phone, &mut w.office];
         let who = who.into_iter().nth(turn).unwrap();
         let mut view = who.view(&w.server);
         (view.letter, view.copy) = (None, None);
@@ -416,7 +416,7 @@ fn keys_that_are_spread_over_devices_come_together() {
         w.vps.follow(&w.server).unwrap();
         sessions.push(Session::new(&w.vps, &["x"]));
     }
-    for (who, at) in [(&w.mac, 1), (&w.phone, 2), (&w.tablet, 3)] {
+    for (who, at) in [(&w.mac, 1), (&w.phone, 2), (&w.office, 3)] {
         let opens = sessions.iter().map(|s| s.read(&who.list).is_ok());
         let opens = opens.collect::<Vec<_>>();
         assert_eq!(opens, (0..4).map(|n| n == 0 || n == at).collect::<Vec<_>>());
@@ -424,14 +424,14 @@ fn keys_that_are_spread_over_devices_come_together() {
         assert_eq!(who.list.is_complete(), at == 1);
     }
     for _ in 0..4 {
-        for who in [&mut w.mac, &mut w.phone, &mut w.tablet] {
+        for who in [&mut w.mac, &mut w.phone, &mut w.office] {
             if who.follow(&w.server).unwrap().refresh {
                 who.change(&mut w.server, Edit::Refresh);
             }
         }
     }
     let old = w.server.restore(&w.words).unwrap();
-    for list in [&w.mac.list, &w.phone.list, &w.tablet.list, &old] {
+    for list in [&w.mac.list, &w.phone.list, &w.office.list, &old] {
         assert!(list.is_complete());
         assert!(sessions.iter().all(|session| session.read(list).is_ok()));
     }

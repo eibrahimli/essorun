@@ -201,9 +201,9 @@ fn a_machine_that_is_paired_again_sends_its_sessions_again() {
         assert_eq!(who.list.removed_machine(&new.machine), None);
     }
     // A device is no machine, also not one that was removed.
-    let tablet = w.tablet.signer();
-    w.mac.remove(&mut w.server, tablet);
-    for id in [w.phone.id(), w.tablet.id(), &Id::random()] {
+    let office = w.office.signer();
+    w.mac.remove(&mut w.server, office);
+    for id in [w.phone.id(), w.office.id(), &Id::random()] {
         assert_eq!(w.mac.list.removed_machine(id), None);
         let keys = SessionKeys::new(&w.mac.list, id, &old.id, &old.envelopes);
         assert_eq!(keys.err(), Some(Refused::UnknownDevice));

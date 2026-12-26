@@ -111,12 +111,12 @@ fn a_bad_phone_cannot_make_the_words_useless() {
             }
         }
         let phone = w.phone.signer();
-        w.tablet.follow(&w.server).unwrap();
-        w.tablet.remove(&mut w.server, phone);
+        w.office.follow(&w.server).unwrap();
+        w.office.remove(&mut w.server, phone);
         let old = w.server.restore(&w.words).unwrap();
         assert!(old.is_complete());
         assert_eq!(session.read(&old).unwrap(), ["hello"]);
-        assert_eq!(old, w.tablet.list);
+        assert_eq!(old, w.office.list);
     }
 }
 
@@ -240,10 +240,10 @@ fn everybody_hears_that_somebody_used_the_words() {
     };
     let first = use_words(&mut w);
     let words = RecoveryKey::random();
-    w.tablet.change(&mut w.server, Edit::NewWords(&words));
+    w.office.change(&mut w.server, Edit::NewWords(&words));
     w.words = words;
     let second = use_words(&mut w);
-    w.tablet.change(&mut w.server, Edit::NewMain);
+    w.office.change(&mut w.server, Edit::NewMain);
     w.server = ServerState::from_bytes(&w.server.to_bytes()).unwrap();
     let server = w.server.clone();
     for person in w.everybody() {

@@ -90,7 +90,7 @@ impl Game {
         let backup = w.server.clone();
         w.mac.remove(&mut w.server, laptop.signer());
         let mut names = HashMap::new();
-        for person in [&w.mac, &w.phone, &w.tablet, &w.vps, &laptop] {
+        for person in [&w.mac, &w.phone, &w.office, &w.vps, &laptop] {
             names.insert(person.signer(), person.known.name.as_str().to_owned());
         }
         let mut game = Self {
@@ -108,7 +108,7 @@ impl Game {
         };
         for (person, kind) in [
             (w.mac, Kind::Device),
-            (w.tablet, Kind::Device),
+            (w.office, Kind::Device),
             (w.vps, Kind::Machine),
         ] {
             let (gone, opened) = (HashSet::new(), HashSet::new());

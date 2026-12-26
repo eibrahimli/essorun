@@ -32,7 +32,7 @@ fn start_with(old: &DeviceList, words: &RecoveryKey) -> (Person, ServerState) {
     (person, server)
 }
 
-/// Section 9 of the third design. The phone was faster than the user: it removed
+/// Section 9 of the third design. The office computer was faster than the user: it removed
 /// all others and set new words. A good device that was removed starts again.
 #[test]
 fn a_removed_good_device_starts_again_with_everything() {
@@ -41,20 +41,20 @@ fn a_removed_good_device_starts_again_with_everything() {
     w.mac.change(&mut w.server, Edit::NewMain);
     w.vps.follow(&w.server).unwrap();
     let second = Session::new(&w.vps, &["second"]);
-    w.phone.follow(&w.server).unwrap();
+    w.office.follow(&w.server).unwrap();
     let theirs = RecoveryKey::random();
-    let gone = [w.mac.signer(), w.tablet.signer()];
+    let gone = [w.mac.signer(), w.phone.signer()];
     let (signers, words) = (&gone[..], Some(&theirs));
-    w.phone
+    w.office
         .change(&mut w.server, Edit::Remove { signers, words });
     // It goes on alone. The others do not hear of this any more.
     let removed = w.server.head().number();
-    w.phone.change(&mut w.server, Edit::NewMain);
+    w.office.change(&mut w.server, Edit::NewMain);
     let had = private(&w.mac.list);
-    for who in [&mut w.mac, &mut w.tablet] {
+    for who in [&mut w.mac, &mut w.phone] {
         for _ in 0..2 {
             let news = who.follow(&w.server).unwrap();
-            assert_eq!(news.removed_by, Some(w.phone.signer()));
+            assert_eq!(news.removed_by, Some(w.office.signer()));
             assert_eq!(news.parts, Parts::Good);
             assert_eq!(who.list.number(), removed);
         }
@@ -68,25 +68,25 @@ fn a_removed_good_device_starts_again_with_everything() {
     let before = w.mac.list.main().epoch;
     let mut server = w.mac.start_again(&w.words).unwrap();
     assert_eq!(w.mac.list.main().epoch, before + 1);
-    let mut tablet = w.mac.pair_again(&mut server, &w.tablet);
+    let mut phone = w.mac.pair_again(&mut server, &w.phone);
     let vps = w.mac.pair_again(&mut server, &w.vps);
     let third = Session::new(&vps, &["third"]);
-    tablet.follow(&server).unwrap();
+    phone.follow(&server).unwrap();
     let words = server.restore(&w.words).unwrap();
-    for list in [&w.mac.list, &tablet.list, &words] {
+    for list in [&w.mac.list, &phone.list, &words] {
         for (session, text) in [(&first, "first"), (&second, "second"), (&third, "third")] {
             assert_eq!(session.read(list).unwrap(), [text]);
         }
     }
-    // The phone is not in it, and cannot come with its old keys.
-    assert_eq!(server.role(w.phone.signer()), Some(Role::Removed));
-    let again = Edit::Add(&w.phone.known);
+    // The office computer is not in it, and cannot come with its old keys.
+    assert_eq!(server.role(w.office.signer()), Some(Role::Removed));
+    let again = Edit::Add(&w.office.known);
     let again = w.mac.list.change(&w.mac.keys.signing, again);
     assert_eq!(again, Err(CannotLock::AlreadyKnown));
-    assert_eq!(w.phone.follow(&server), Err(Refused::OtherMembers));
+    assert_eq!(w.office.follow(&server), Err(Refused::OtherMembers));
     // It does not have the new main key.
     let new = main_secret(&w.mac.list);
-    let theirs = private(&w.phone.list).keys;
+    let theirs = private(&w.office.list).keys;
     assert!(theirs.iter().all(|(_, key)| *key != new));
 }
 
@@ -122,32 +122,32 @@ fn a_new_start_with_the_words_keeps_everything() {
     );
 }
 
-/// The phone was the first device of the user, so its program
+/// The office computer was the first device of the user, so its program
 /// made the words. It is not in the new chain, but the words open everything.
 #[test]
 fn a_new_start_does_not_take_words_that_somebody_outside_knows() {
     let words = RecoveryKey::random();
-    let (mut phone, mut server) = start("phone", &words);
-    let mut mac = phone.pair(&mut server, Kind::Device, "mac");
-    let mut tablet = phone.pair(&mut server, Kind::Device, "tablet");
+    let (mut office, mut server) = start("office", &words);
+    let mut mac = office.pair(&mut server, Kind::Device, "mac");
+    let mut phone = office.pair(&mut server, Kind::Device, "phone");
     let refused = Err(CannotLock::WordsNeeded);
     assert_eq!(mac.start_again(&words).map(drop), refused);
-    // The Mac takes new ones. Then the tablet cannot start with them, and
+    // The Mac takes new ones. Then the phone cannot start with them, and
     // nobody else with the first ones.
     let second = RecoveryKey::random();
     mac.follow(&server).unwrap();
     mac.change(&mut server, Edit::NewWords(&second));
+    office.follow(&server).unwrap();
+    office.remove(&mut server, phone.signer());
     phone.follow(&server).unwrap();
-    phone.remove(&mut server, tablet.signer());
-    tablet.follow(&server).unwrap();
     for words in [&words, &second] {
-        assert_eq!(tablet.start_again(words).map(drop), refused);
+        assert_eq!(phone.start_again(words).map(drop), refused);
     }
     assert_eq!(mac.start_again(&words).map(drop), refused);
     // Whoever typed the words is another device than the one that set them.
     let mut thief = Person {
         list: server.restore(&second).unwrap(),
-        ..phone
+        ..office
     };
     (thief.keys, thief.known) = somebody(Kind::Device, "new mac");
     assert_eq!(thief.start_again(&second).map(drop), refused);
@@ -155,22 +155,22 @@ fn a_new_start_does_not_take_words_that_somebody_outside_knows() {
     assert!(mac.start_again(&second).is_ok());
 }
 
-/// Everybody is honest. The Mac was off when the tablet set
-/// the VPS up again and removed the Mac. Then the tablet breaks. The Mac could
+/// Everybody is honest. The Mac was off when the office computer set
+/// the VPS up again and removed the Mac. Then the office computer breaks. The Mac could
 /// read the session, and starts again with everything that it had.
 #[test]
 fn a_new_start_keeps_a_session_that_a_later_machine_has_too() {
     let mut w = World::new();
     let old = Session::new(&w.vps, &["one", "two"]);
-    let vps = w.tablet.pair_again(&mut w.server, &w.vps);
+    let vps = w.office.pair_again(&mut w.server, &w.vps);
     let later = Session::with_id(&vps, &old.id, &["one", "two", "three"]);
     let new = RecoveryKey::random();
     let (signers, words) = (&[w.mac.signer()][..], Some(&new));
-    w.tablet
+    w.office
         .change(&mut w.server, Edit::Remove { signers, words });
     // The Mac learns of the new VPS, but it never got its main key.
     let news = w.mac.follow(&w.server).unwrap();
-    assert_eq!(news.removed_by, Some(w.tablet.signer()));
+    assert_eq!(news.removed_by, Some(w.office.signer()));
     assert_eq!(old.read(&w.mac.list).unwrap(), ["one", "two"]);
 
     let mut server = w.mac.start_again(&RecoveryKey::random()).unwrap();
@@ -186,23 +186,23 @@ fn a_new_start_keeps_a_session_that_a_later_machine_has_too() {
     assert_eq!(old.read(&watch.list).unwrap(), ["one", "two"]);
 }
 
-/// The same with a phone in the wrong hands and an honest server: in one link it
-/// puts a machine of its own there, and removes all others.
+/// The same with an office computer in the wrong hands and an honest server: in one
+/// link it puts a machine of its own there, and removes all others.
 #[test]
-fn a_new_start_after_a_bad_phone_opens_the_old_sessions() {
+fn a_new_start_after_a_bad_computer_opens_the_old_sessions() {
     let mut w = World::new();
     let mut session = Session::new(&w.vps, &["one", "two"]);
     let theirs = RecoveryKey::random();
-    let signers = &[w.mac.signer(), w.tablet.signer(), w.vps.signer()][..];
+    let signers = &[w.mac.signer(), w.phone.signer(), w.vps.signer()][..];
     let words = Some(&theirs);
-    let mut forged = Forged::of(&w.phone.make(Edit::Remove { signers, words }));
+    let mut forged = Forged::of(&w.office.make(Edit::Remove { signers, words }));
     let (keys, known) = somebody(Kind::Machine, "vps");
-    let new = crate::forge::M::new(known.id.as_str(), keys.id(), &w.phone.keys.signing);
+    let new = crate::forge::M::new(known.id.as_str(), keys.id(), &w.office.keys.signing);
     forged.link.machines.push(new);
-    let change = forged.sign(&w.phone.keys.signing, words);
+    let change = forged.sign(&w.office.keys.signing, words);
     w.server.apply(&change).unwrap();
-    w.phone.follow(&w.server).unwrap();
-    let (list, own) = (w.phone.list.clone(), None);
+    w.office.follow(&w.server).unwrap();
+    let (list, own) = (w.office.list.clone(), None);
     let fake = Person {
         keys,
         known,
@@ -216,13 +216,13 @@ fn a_new_start_after_a_bad_phone_opens_the_old_sessions() {
     assert_eq!(session.read(&w.mac.list).unwrap(), ["one", "two"]);
     // What the fake machine says is another session, and says who added it.
     let gone = w.mac.list.removed_machine(&lie.machine).unwrap();
-    assert_eq!(gone.added_by, w.phone.signer());
+    assert_eq!(gone.added_by, w.office.signer());
     assert_eq!(lie.read(&w.mac.list), Err(Refused::KeyMissing));
     assert_eq!(server.role(fake.signer()), Some(Role::Removed));
 }
 
 /// Everybody is honest. The server comes back from a backup,
-/// and the tablet, which was off, makes a change first. The Mac must pair again.
+/// and the office computer, which was off, makes a change first. The Mac must pair again.
 /// It could read the session before.
 #[test]
 fn a_device_that_is_paired_again_keeps_what_it_could_open() {
@@ -234,29 +234,29 @@ fn a_device_that_is_paired_again_keeps_what_it_could_open() {
     let lost = main_secret(&w.mac.list);
 
     w.server = ServerState::from_bytes(&backup).unwrap();
-    w.tablet.change(&mut w.server, Edit::NewMain);
+    w.office.change(&mut w.server, Edit::NewMain);
     assert_eq!(w.mac.follow(&w.server), Err(Refused::OtherMembers));
     let new = RecoveryKey::random();
     let (signers, words) = (&[w.mac.signer()][..], Some(&new));
-    w.tablet
+    w.office
         .change(&mut w.server, Edit::Remove { signers, words });
-    let mut mac = w.tablet.pair_again(&mut w.server, &w.mac);
+    let mut mac = w.office.pair_again(&mut w.server, &w.mac);
     assert_eq!(session.read(&mac.list).unwrap(), ["one", "two"]);
     // The chain does not name this key. So it stays on the Mac, and nobody hears
     // that something is missing.
     mac.change(&mut w.server, Edit::Refresh);
-    w.tablet.follow(&w.server).unwrap();
+    w.office.follow(&w.server).unwrap();
     let has = |list: &DeviceList| private(list).keys.iter().any(|(_, key)| *key == lost);
     let old = w.server.restore(&new).unwrap();
-    assert!(has(&mac.list) && !has(&w.tablet.list) && !has(&old));
+    assert!(has(&mac.list) && !has(&w.office.list) && !has(&old));
     assert!(old.is_complete() && mac.list.is_complete());
     // The VPS saw the lost link too. It is paired again, and sends its session
     // to everybody.
     assert_eq!(w.vps.follow(&w.server), Err(Refused::OtherMembers));
     let vps = mac.pair_again(&mut w.server, &w.vps);
     let again = Session::with_id(&vps, &session.id, &["one", "two"]);
-    w.tablet.follow(&w.server).unwrap();
-    assert_eq!(again.read(&w.tablet.list).unwrap(), ["one", "two"]);
+    w.office.follow(&w.server).unwrap();
+    assert_eq!(again.read(&w.office.list).unwrap(), ["one", "two"]);
 }
 
 /// The list of somebody else comes along by mistake. Nothing of it goes further.
@@ -290,7 +290,7 @@ fn a_strange_old_list_gives_nothing_to_others() {
 }
 
 fn somebody_with(like: &Person) -> Person {
-    let (keys, known) = somebody(Kind::Device, "tablet");
+    let (keys, known) = somebody(Kind::Device, "office");
     let (list, own) = (like.list.clone(), None);
     Person {
         keys,
@@ -320,7 +320,7 @@ fn whoever_made_a_main_key_does_not_lose_it() {
     let without = w.mac.list.follow(&w.mac.keys, &view, None).unwrap();
     assert_eq!(session.read(&without.list), Err(Refused::KeyMissing));
     // A change that the chain does not have gives nothing.
-    let other = w.tablet.make(Edit::NewMain);
+    let other = w.office.make(Edit::NewMain);
     let without = w.mac.list.follow(&w.mac.keys, &view, Some(&other));
     assert_eq!(private(&without.unwrap().list).keys.len(), 2);
 
@@ -330,8 +330,8 @@ fn whoever_made_a_main_key_does_not_lose_it() {
     assert_eq!(session.read(&w.mac.list).unwrap(), ["one", "two"]);
     let phone = w.phone.signer();
     w.mac.remove(&mut w.server, phone);
-    w.tablet.follow(&w.server).unwrap();
-    for list in [&w.tablet.list, &w.server.restore(&w.words).unwrap()] {
+    w.office.follow(&w.server).unwrap();
+    for list in [&w.office.list, &w.server.restore(&w.words).unwrap()] {
         assert_eq!(session.read(list).unwrap(), ["one", "two"]);
     }
 }
