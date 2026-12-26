@@ -1,6 +1,7 @@
-//! The rules of the chain. The office computer is in the wrong hands, before and after its
-//! removal, and signs links that break one rule each. The server and everybody
-//! else must refuse them.
+//! The rules of the chain that count for every device. The office computer is in the
+//! wrong hands, before and after its removal, and signs links that break one rule
+//! each. The server and everybody else must refuse them. What a phone may not do
+//! besides is in [`phone`](crate::phone).
 
 use essorun_core::{
     CannotLock, Refused,

@@ -166,12 +166,19 @@ fn a_flood_of_members_pushes_nothing_out_of_a_new_start() {
 }
 
 /// The time for one link. A flood is given in the largest calls that the server
-/// takes.
+/// takes. The shortest of three times counts, because other programs run on the
+/// machine too.
 fn time_of(w: &mut World, count: usize, each: impl FnMut(&mut Forged, usize)) -> f64 {
     let links = flood(&w.office, count, each);
-    let start = Instant::now();
-    give(&mut w.server, links);
-    let time = start.elapsed().as_secs_f64() / count as f64;
+    let before = w.server.clone();
+    let times = (0..3).map(|_| {
+        w.server = before.clone();
+        let links = links.clone();
+        let start = Instant::now();
+        give(&mut w.server, links);
+        start.elapsed().as_secs_f64() / count as f64
+    });
+    let time = times.fold(f64::MAX, f64::min);
     w.office.follow(&w.server).unwrap();
     time
 }
