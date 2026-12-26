@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use essorun_agent::process;
 use essorun_core::{
     api::{Item, JobResult, JobSettings, Problem, Reply, Request, RunInfo, RunState, SessionState},
     id::Id,
@@ -385,13 +386,21 @@ fn a_stopped_check_leaves_nothing_running() {
     jobs.set_clock(15);
     let run = jobs.wait_for(&job, RunState::Checking);
     let session = run.session.unwrap();
-    eventually("the check runs", || {
-        (!jobs.machine.programs().is_empty()).then_some(())
+    // Nothing else runs so long: a shell and two times "sleep".
+    let daemon = jobs.machine.pid();
+    let check = eventually("the check runs", || {
+        let first = process::family(daemon);
+        std::thread::sleep(Duration::from_millis(500));
+        let mut stay = process::family(daemon);
+        stay.retain(|one| one.pid != daemon && first.contains(one));
+        (stay.len() >= 3).then_some(stay)
     });
     jobs.cancel(&session);
     jobs.wait_for(&job, RunState::Interrupted);
     eventually("the check has ended", || {
-        jobs.machine.programs().is_empty().then_some(())
+        let now = process::list();
+        let gone = check.iter().all(|one| !now.contains(one));
+        (gone && jobs.machine.programs().is_empty()).then_some(())
     });
 }
 
