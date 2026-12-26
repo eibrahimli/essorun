@@ -17,7 +17,7 @@
 //!
 //! [`Schedule::step`]: essorun_core::schedule::Schedule::step
 
-use std::{pin::pin, sync::Arc, time::Duration};
+use std::{collections::HashSet, pin::pin, sync::Arc, time::Duration};
 
 use essorun_agent::AgentKind;
 use essorun_core::{
@@ -26,8 +26,8 @@ use essorun_core::{
     schedule::Skipped,
 };
 use essorun_store::daemon::{Added, Changed, DaemonStore, Decided, Planned, Run, RunNow};
-use essorun_workspace::{Project, PullRequest, PushedBranch, Remote, RemovedBranch};
-use tokio::time::{Instant, sleep};
+use essorun_workspace::{Error, Project, PullRequest, PushedBranch, Remote, RemovedBranch};
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::{
     daemon::{Daemon, check_message, not_found, other},
@@ -40,6 +40,13 @@ const LONGEST_NAME: usize = 64;
 const MOST_RUNS: u32 = 1000;
 /// When the database does not work, the next try comes after this time.
 const PAUSE: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct RemovalWarnings {
+    messages: Vec<String>,
+    local: HashSet<Id>,
+    unnamed_remote: HashSet<Id>,
+}
 
 /// Runs until the daemon ends.
 pub async fn keep_time(daemon: Arc<Daemon>) {
@@ -271,11 +278,13 @@ impl Daemon {
         delete_here: bool,
         delete_pushed: bool,
         anyway: bool,
+        agreed: &[String],
     ) -> Reply {
         let _job = self.lock_job(&job).await;
         let database = &self.hub.database;
         let mut removal = JobRemoval::default();
         let mut remaining = Vec::new();
+        let mut checked = RemovalWarnings::default();
 
         if (delete_here || delete_pushed) && !anyway {
             let id = job.clone();
@@ -287,17 +296,20 @@ impl Daemon {
                 Err(error) => return other(error),
             };
             if let Some(info) = info {
-                let mut warnings = match self
-                    .removal_warnings(&runs, delete_here, delete_pushed)
+                let active = info.active_run.as_ref().map(|run| &run.id);
+                checked = match self
+                    .removal_warnings(&runs, active, delete_here, delete_pushed)
                     .await
                 {
                     Ok(warnings) => warnings,
                     Err(error) => return other(error),
                 };
-                if let Some(run) = info.active_run {
-                    warnings.push(format!("The active run {} will stop.", run.id.short()));
-                }
-                if !warnings.is_empty() {
+                if checked
+                    .messages
+                    .iter()
+                    .any(|warning| !agreed.contains(warning))
+                {
+                    let warnings = checked.messages;
                     return Reply::Problem(Problem::JobRemovalWarning { warnings });
                 }
             }
@@ -357,6 +369,7 @@ impl Daemon {
         };
         removal.kept_here = runs.len();
         let mut keep_here = Vec::new();
+        let mut remote_timed_out = false;
         for run in &runs {
             // A marked session has already passed this step. An independent
             // session deletion also surrenders the saved address.
@@ -374,11 +387,19 @@ impl Daemon {
                 removal.kept_pushed.push(branch.into());
                 continue;
             }
+            if remote_timed_out || checked.unnamed_remote.contains(&run.info.id) {
+                remaining.push(format!(
+                    "The branch {branch} on GitHub stays for the next try."
+                ));
+                keep_here.push(&run.info.id);
+                continue;
+            }
             match self.remove_remote_branch(run).await {
                 Ok(RemovedBranch::Gone) => {}
                 Ok(RemovedBranch::Changed) => removal.kept_pushed.push(branch.into()),
                 Ok(RemovedBranch::Deleted) => removal.deleted_pushed.push(branch.into()),
                 Err(error) => {
+                    remote_timed_out = matches!(error, Error::RemoteTimeout(_));
                     remaining.push(format!(
                         "Could not confirm removal of {branch} on GitHub. {error}"
                     ));
@@ -398,16 +419,14 @@ impl Daemon {
                     ));
                     continue;
                 }
+                let anyway = anyway || checked.local.contains(id);
                 let deleted = self
-                    .send_to_session(id, |reply| Command::DeleteWithJob { reply })
+                    .send_to_session(id, |reply| Command::DeleteWithJob { anyway, reply })
                     .await;
                 let gone = match deleted {
                     Reply::Done => true,
                     Reply::DeletedExceptAgentCopy => {
-                        remaining.push(format!(
-                            "The agent's copy of session {} stays here.",
-                            id.short()
-                        ));
+                        removal.kept_agent_copy.push(id.clone());
                         true
                     }
                     Reply::Problem(Problem::NotFound { .. }) => {
@@ -418,8 +437,11 @@ impl Daemon {
                         )
                     }
                     Reply::Problem(problem) => {
-                        remaining.push(problem.to_string());
-                        false
+                        remaining.push(format!(
+                            "Could not finish deleting session {}. {problem}",
+                            id.short()
+                        ));
+                        continue;
                     }
                     _ => false,
                 };
@@ -458,15 +480,29 @@ impl Daemon {
     async fn removal_warnings(
         &self,
         runs: &[Run],
+        active: Option<&Id>,
         delete_here: bool,
         delete_pushed: bool,
-    ) -> essorun_store::Result<Vec<String>> {
-        let mut local = 0;
-        let mut names = Vec::new();
-        let mut warnings = Vec::new();
+    ) -> essorun_store::Result<RemovalWarnings> {
+        let mut warnings = RemovalWarnings::default();
+        if let Some(id) = active {
+            let mut warning = format!("The active run {id} will stop.");
+            if delete_here {
+                warning.push_str(" Its work here will be deleted.");
+                warnings.local.insert(id.clone());
+            }
+            if delete_pushed {
+                warning.push_str(
+                    " Its branch on GitHub can be deleted, even if it is pushed just before the run stops. \
+                     Deleting the branch will close any pull request from it.",
+                );
+            }
+            warnings.messages.push(warning);
+        }
         for run in runs.iter().filter(|run| run.info.session.is_some()) {
             let id = run.info.id.clone();
             if delete_here
+                && Some(&id) != active
                 && let Some(details) = self
                     .hub
                     .database
@@ -475,111 +511,115 @@ impl Daemon {
                 && let Some(Problem::UnmergedWork { what }) =
                     deletion_warning(&self.hub, &details).await
             {
-                local += 1;
-                if names.len() < 3 {
-                    names.push(format!("{} ({what})", details.info.id.short()));
-                }
-            }
-            if delete_pushed && run.info.pushed {
-                match self.remote_warnings(run).await {
-                    Ok(found) => warnings.extend(found),
-                    Err(error) => {
-                        let branch = run.info.branch.as_deref().unwrap_or_default();
-                        warnings.push(format!(
-                            "Could not check the branch {branch} on GitHub. {error}"
-                        ));
-                    }
-                }
+                warnings.local.insert(details.info.id.clone());
+                warnings.messages.push(format!(
+                    "Session {} may have work that is not merged yet ({what}).",
+                    details.info.id
+                ));
             }
         }
-        if local != 0 {
-            let how_many = words::number_of(local, "session");
-            warnings.insert(
-                0,
-                format!(
-                    "{how_many} may have work that is not merged yet. {}.",
-                    names.join(", ")
-                ),
-            );
+        if !delete_pushed {
+            return Ok(warnings);
+        }
+        let mut unchecked = Vec::new();
+        let mut pushed = runs
+            .iter()
+            .filter(|run| run.info.session.is_some() && run.info.pushed);
+        let mut current = None;
+        let look = async {
+            for run in pushed.by_ref() {
+                current = Some(run);
+                match self.remote_warnings(run, &mut warnings.messages).await {
+                    Ok(()) => {}
+                    Err(Error::RemoteTimeout(_)) => break,
+                    Err(_) => unchecked.push(run),
+                }
+                current = None;
+            }
+        };
+        let _ = self
+            .hub
+            .watched(&Id::random(), timeout(self.hub.limits.removal_look, look))
+            .await;
+        // The current branch and any later ones could still be unchecked.
+        unchecked.extend(current);
+        unchecked.extend(pushed);
+        if !unchecked.is_empty() {
+            let count = unchecked.len();
+            let branches = if count == 1 { "branch" } else { "branches" };
+            let names: Vec<_> = unchecked
+                .iter()
+                .take(3)
+                .map(|run| run.info.branch.as_deref().unwrap_or(run.info.id.as_str()))
+                .collect();
+            warnings.messages.push(format!(
+                "Could not check {count} {branches} on GitHub. {}.",
+                names.join(", ")
+            ));
+            // Agreement can only cover the branches named in the warning.
+            warnings
+                .unnamed_remote
+                .extend(unchecked.iter().skip(3).map(|run| run.info.id.clone()));
         }
         Ok(warnings)
     }
 
-    async fn remote_warnings(&self, run: &Run) -> Result<Vec<String>, String> {
+    async fn remote_warnings(&self, run: &Run, warnings: &mut Vec<String>) -> Result<(), Error> {
         let (project, remote, branch, commit) = self.pushed_branch(run).await?;
-        let look = project.look_at_pushed(&remote, branch, commit, self.hub.limits.push);
-        let PushedBranch::AtCommit { main, on_main } = self
-            .hub
-            .watched(&Id::random(), look)
-            .await
-            .map_err(|error| error.to_string())?
+        let PushedBranch::AtCommit { main, on_main } = project
+            .look_at_pushed(&remote, branch, commit, self.hub.limits.removal_look)
+            .await?
         else {
-            return Ok(Vec::new());
+            return Ok(());
         };
-        let request = PullRequest::new(&remote, branch).ok_or(words::NO_HOST)?;
-        let (open, merged) = self
-            .hub
-            .watched(&Id::random(), request.before_removal(commit))
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut warnings: Vec<_> = open
-            .into_iter()
-            .map(|url| format!("Deleting {branch} on GitHub will close the pull request {url}."))
-            .collect();
+        let request = PullRequest::new(&remote, branch)
+            .ok_or_else(|| Error::NotPublished(words::NO_HOST.into()))?;
+        let (open, merged) = request.before_removal(commit).await?;
+        warnings.extend(
+            open.into_iter().map(|url| {
+                format!("Deleting {branch} on GitHub will close the pull request {url}.")
+            }),
+        );
         if !merged {
             let on_main = match (on_main, main) {
                 (Some(known), _) => known,
-                (None, Some(main)) => match self
-                    .hub
-                    .watched(&Id::random(), request.is_on_main(&main, commit))
-                    .await
-                {
-                    Ok(known) => known,
-                    Err(error) => {
-                        warnings.push(format!(
-                            "Could not compare {branch} with the main branch. {error}"
-                        ));
-                        return Ok(warnings);
-                    }
-                },
+                (None, Some(main)) => request.is_on_main(&main, commit).await?,
                 (None, None) => {
-                    warnings.push(format!(
-                        "Could not find the main branch of {branch} on GitHub."
+                    return Err(Error::NotPublished(
+                        "Could not find the main branch on GitHub.".into(),
                     ));
-                    return Ok(warnings);
                 }
             };
             if !on_main {
                 warnings.push(format!("The commit on {branch} is not merged on GitHub."));
             }
         }
-        Ok(warnings)
+        Ok(())
     }
 
-    async fn remove_remote_branch(&self, run: &Run) -> Result<RemovedBranch, String> {
+    async fn remove_remote_branch(&self, run: &Run) -> Result<RemovedBranch, Error> {
         let (project, remote, branch, commit) = self.pushed_branch(run).await?;
         let remove = project.remove_pushed(&remote, branch, commit, self.hub.limits.push);
-        self.hub
-            .watched(&Id::random(), remove)
-            .await
-            .map_err(|error| error.to_string())
+        self.hub.watched(&Id::random(), remove).await
     }
 
     async fn pushed_branch<'a>(
         &self,
         run: &'a Run,
-    ) -> Result<(Project, Remote, &'a str, &'a str), String> {
+    ) -> Result<(Project, Remote, &'a str, &'a str), Error> {
         let (Some(settings), Some(target), Some(branch), Some(commit)) = (
             &run.settings,
             &run.target,
             run.info.branch.as_deref(),
             run.info.commit.as_deref(),
         ) else {
-            return Err("The branch, commit or saved remote of this run is missing.".into());
+            return Err(Error::NotPublished(
+                "The branch, commit or saved remote of this run is missing.".into(),
+            ));
         };
         let project = open_project(&self.hub, &settings.project, Needs::Nothing)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| Error::NotPublished(error.to_string()))?;
         Ok((project, saved_remote(target.clone()), branch, commit))
     }
 

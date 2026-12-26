@@ -556,7 +556,11 @@ fn the_steps_after_the_work_are_kept() {
     let mut pushing = RunChange::to(RunState::Pushing);
     pushing.commit = Some("abc".into());
     place.set(&run, &step(SessionState::Working, pushing));
-    place.store.set_pushed(&run).unwrap();
+    place.store.set_pushed(&run, false).unwrap();
+    let found = place.store.run(&run).unwrap().unwrap();
+    assert!(found.pushed && !found.info.pushed);
+    place.store.set_pushed(&run, true).unwrap();
+    place.store.set_pushed(&run, false).unwrap();
     let mut end = RunChange::because(RunState::Failed, "too long");
     end.pull_request = Some("https://example.org/1".into());
     place.set(&run, &step(SessionState::Ready, end));

@@ -544,6 +544,7 @@ fn a_paused_or_removed_job_starts_nothing() {
             delete_here: false,
             delete_pushed: false,
             anyway: false,
+            agreed: vec![],
         })
     };
     let Reply::JobRemoved(result) = remove() else {
