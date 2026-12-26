@@ -49,7 +49,7 @@ The new phone joins your private network first. Then there are three ways back:
 | Way | What you do | What returns |
 | --- | --- | --- |
 | Another device | Scan the QR code that it shows | All history |
-| Recovery key | Type the 24 words | All history. Pair your machines again |
+| Recovery key | Type the 24 words | All history. You get new words, and pair your machines again |
 | Your VPS | Log in to the VPS, run `essorun pair` and scan the QR code | Sessions from that VPS only. Pair your other machines again |
 
 When all three are gone, old chats stay locked. Your code is still in your folders and in Git.
@@ -67,11 +67,11 @@ The VPS alone cannot remove a phone completely, because it never has your main k
 
 ### If the lost phone was faster than you
 
-Somebody with your unlocked phone can remove your other devices or set new words before you act. Then log in to the machine of the server and allow a new start there. You can make it with any good device, also with one that was removed, or with your 24 words when the phone did not replace them. Everything that this device or the words could open stays open. Pair your other devices and machines again.
+Somebody with your unlocked phone can remove your other devices or set new words before you act. Then log in to the machine of the server and allow a new start there. You can make it with any good device, also with one that was removed, or with your 24 words when the phone did not replace them. Everything that this device or the words could open stays open. You get new words, unless this device set the old ones itself. Pair your other devices and machines again. Your machines then send their sessions again.
 
 ### If somebody finds your 24 words
 
-They also need your private network. Then they can read all your sessions until you take new words. They cannot give orders to your machines, and they cannot add or remove devices. They may only read, and your other devices show that somebody uses the words. If they also control the server, or have a copy of its data, you will not see it.
+They also need your private network. Then they can read all your sessions until you take new words. They cannot give orders to your machines, and they cannot add or remove devices. They may only read, and your other devices show that somebody used the words, also when they were off at that time. If they also control the server, or have a copy of its data, you will not see it.
 
 ## Notifications
 
@@ -111,9 +111,10 @@ How many devices and machines you have, their public keys, who added or removed 
 - Somebody who controls the server **and** has a phone that you removed can still use a machine that has not heard of the removal. Essorun notices this only when the confirmation of that machine arrives.
 - The server can hold messages back. A new device cannot tell whether the newest ones are missing.
 - A machine that comes back from an old backup is like one that has not heard of a removal yet, until it reaches the server.
-- Somebody with your unlocked phone can put another machine in the place of yours. Essorun shows this change on your other devices.
-- Somebody with your unlocked phone can spoil what your 24 words open. The next change from another device repairs it.
-- After the server comes back from a backup, connect the device that you used last first. It gives the server what is missing.
+- Somebody with your unlocked phone can add a machine with the name of yours. Essorun shows this on your other devices. It cannot write into the sessions of your machine.
+- Somebody with your unlocked phone can spoil what your 24 words open. The next change from another device repairs it. What a machine wrote in that time may open only after the machine sends it again.
+- After the server comes back from a backup, connect the device that you used last first. It gives the server what is missing. When a removed device connects first, you must make a new start.
+- When a machine comes back from an old backup and the server hides its newest messages, one message can have two texts.
 - Somebody who takes over a machine can read and change the sessions of that machine, also after you removed it.
 - Whoever gets a main key can read everything from its time and before.
 
