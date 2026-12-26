@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 /// The times of the pictures that the screen asked for.
 pub struct Report {
     start: Instant,
-    ready: Option<Duration>,
     last: Option<Instant>,
     gaps: Vec<Duration>,
 }
@@ -18,15 +17,14 @@ impl Report {
     pub fn new(start: Instant) -> Self {
         Self {
             start,
-            ready: None,
             last: None,
             gaps: Vec::new(),
         }
     }
 
-    /// The window has drawn its first picture.
-    pub fn window_is_ready(&mut self) {
-        self.ready = Some(self.start.elapsed());
+    /// The window is there and has drawn its first picture.
+    pub fn window_is_ready(&self) {
+        println!("Window ready after {} ms", self.start.elapsed().as_millis());
     }
 
     fn picture(&mut self, now: Instant) {
@@ -49,9 +47,6 @@ pub fn print(cx: &App) {
     let Some(report) = cx.try_global::<Report>() else {
         return;
     };
-    if let Some(ready) = report.ready {
-        println!("Window ready after {} ms", ready.as_millis());
-    }
     match Summary::of(&report.gaps) {
         Some(summary) => println!("Time between two pictures: {summary}"),
         None => println!("The screen asked for no pictures, because the window was hidden."),

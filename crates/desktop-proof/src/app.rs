@@ -179,8 +179,8 @@ pub fn run(options: Options, start: Instant) {
         });
         cx.spawn(async move |cx| {
             let (window, _) = opening.await?;
-            cx.update(|cx| cx.global_mut::<Report>().window_is_ready());
             if options.report {
+                cx.update(|cx| cx.global::<Report>().window_is_ready());
                 window.update(cx, |_, window, _| report::watch(window))?;
             }
             anyhow::Ok(())
