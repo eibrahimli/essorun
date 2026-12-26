@@ -29,7 +29,7 @@ The font is IBM Plex Sans. Code, commands, pairing codes and the terminal use IB
 | Buttons | 28 high | 44 to 48 high |
 | Row in a list | 28 high in the list on the left | 55 high |
 | List on the left | 264 wide | |
-| Message box in a conversation | 96 high, and it grows with the text | 84 high, and it grows with the text |
+| Message box in a conversation | 46 high, and it grows with the text. The buttons are in a row [below it](decisions/0058-buttons-below-the-message-box.md) | 84 high, and it grows with the text |
 | Rounded corners | 6 to 14 | 6 to 20 |
 
 Small things such as buttons have the small corners, and large things such as a window on top of the page have the large ones.
@@ -108,7 +108,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 - Each tab is a session, a terminal, the changed files of a session, a project, the jobs or the settings.
 - Dragging a tab, or a session from the list, [splits the window](decisions/0055-split-the-window-freely.md). An outline shows where it will land.
 - The button **Terminal** of a chat [opens a copy of the conversation](decisions/0056-chat-or-terminal.md) in the agent's own terminal, or a plain terminal below the chat.
-- The message box shows the machine, the permission mode, the model and the reasoning. It is the same on the phone, without the machine.
+- A row [below the message box](decisions/0058-buttons-below-the-message-box.md) shows the machine, the permission mode, the model and the reasoning. On the phone they are inside the box, without the machine.
 
 ## The phone app
 
@@ -146,7 +146,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 | Pictures and files | You can [add them to a message](decisions/0053-pictures-and-files-in-a-message.md) with **+**. They appear above the text |
 | A working agent | You see what it is doing, and you can [stop it](decisions/0049-stop-a-working-agent.md) |
 | Menu of a session | [Rename, archive or delete it](decisions/0054-rename-a-session.md). It opens with a right click on the Mac, and by holding a finger on the session on the phone |
-| New session | [One message box](decisions/0042-one-message-box.md), with buttons for the project, machine, agent, model, reasoning and [permission mode](#permission-modes). They are already filled in. On the Mac, a switch above it changes from Chat to [Terminal](decisions/0056-chat-or-terminal.md) |
+| New session | [One message box](decisions/0042-one-message-box.md), with buttons for the project, machine, agent, model, reasoning and [permission mode](#permission-modes). They are already filled in. On the Mac, they are [below the box](decisions/0058-buttons-below-the-message-box.md), a switch above it changes from Chat to [Terminal](decisions/0056-chat-or-terminal.md), and a checkbox decides about a [new worktree](decisions/0057-new-worktree-checkbox.md) |
 | A machine that is asleep | [Nothing is sent to it](decisions/0043-no-work-for-a-sleeping-machine.md), and the VPS is offered |
 | Jobs | [One row for each job](decisions/0044-one-row-for-each-job.md). Its page shows all runs, and there you can [pause or delete the job](decisions/0050-pause-or-delete-a-job.md). An open lock marks a job [with YOLO](decisions/0052-permission-modes-for-jobs.md) |
 | Changed files | You can [comment on a line](decisions/0045-comment-on-a-line.md). There is no code editor |
@@ -178,12 +178,12 @@ This list was checked on 25 December 2026. OpenCode and Antigravity CLI were ask
 
 ## Which screens are drawn
 
-There are 59 screens for the phone and 42 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
+There are 59 screens for the phone and 43 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
 
 | Group | Phone | Mac |
 | --- | --- | --- |
 | Main | Home, home with a long question, conversation, more choices, add a picture or file, a message with pictures and a file, a working agent, changed files, comment on a line, terminal, terminal with keyboard | Main window, more choices, a message with pictures and a file, two agents, four parts, drag a session to split, menu of a tab, changed files, terminal button of a chat, copy of a chat in a terminal, plain terminal below a chat |
-| New session | New session, choose a machine, an agent, a model and the reasoning, permission modes of each of the five agents, warning before YOLO, new session with YOLO | New session with the list of models, choose the reasoning, choose the permission mode, warning before YOLO, new session with Terminal, an agent in its own terminal, plain terminal |
+| New session | New session, choose a machine, an agent, a model and the reasoning, permission modes of each of the five agents, warning before YOLO, new session with YOLO | New session with the list of models and the reasoning, new session in the project's own folder, warning when another session works there, choose the permission mode, warning before YOLO, new session with Terminal, an agent in its own terminal, plain terminal |
 | Projects | Projects, menu of a session, rename a session, delete a session, project settings | Project, project settings, menu of a session, rename a session |
 | Jobs | Jobs, one job, pause or delete a job, a failed run, new job, permission mode of a job, save a job with YOLO | Jobs, new job, save a job with YOLO |
 | First start | Welcome, recovery key, check the words, add a machine with the camera, add a machine with a typed code, machine added | Welcome, recovery key, check the words, add a machine, connect this Mac |
