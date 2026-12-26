@@ -422,7 +422,7 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
         });
 
         let pty = nix::pty::openpty(None, None).unwrap();
-        let (mut master, slave) = (File::from(pty.master), File::from(pty.slave));
+        let (mut master, mut slave) = (File::from(pty.master), File::from(pty.slave));
         let mut args = vec!["job", "remove", "nightly"];
         if json_mode {
             args.push("--json");
@@ -441,12 +441,22 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
             .spawn()
             .unwrap();
         master.write_all(answers.as_bytes()).unwrap();
-        drop(slave);
+        // A Mac forgets what nobody has read when the terminal closes. So it stays
+        // open here, and a last word says that everything was read.
+        let screen = std::thread::spawn(move || {
+            let mut shown = Vec::new();
+            let mut part = [0; 1024];
+            while !shown.ends_with(b"THE END") {
+                let size = master.read(&mut part).unwrap();
+                assert_ne!(size, 0, "{}", String::from_utf8_lossy(&shown));
+                shown.extend_from_slice(&part[..size]);
+            }
+            String::from_utf8(shown).unwrap()
+        });
         let result = child.wait_with_output().unwrap();
+        slave.write_all(b"THE END").unwrap();
+        let shown = screen.join().unwrap();
         server.join().unwrap();
-        let mut shown = String::new();
-        // On Linux the master ends with EIO when the slave closes.
-        let _ = master.read_to_string(&mut shown);
         assert_eq!(result.status.success(), prompts == 0 || confirm);
         if json_mode {
             assert!(
