@@ -7,6 +7,7 @@ use std::{
     io::ErrorKind,
     os::unix::fs::{DirBuilderExt, symlink},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use agent_client_protocol::v1::schema::Meta;
@@ -121,6 +122,17 @@ const MOST_RULES: usize = 48 * 1024;
 
 const CODEX_PROFILE: &str = "permission-profile:essorun";
 
+/// The connector offers a mode only for a profile that is in the settings file of
+/// Codex. What the profile really allows comes with each conversation, see
+/// [`codex`]. If that were missing one day, this one lets the agent change nothing.
+/// Codex refuses the file when it does not name a profile to start with.
+const CODEX_FILE: &str = "\
+default_permissions = \"essorun\"
+
+[permissions.essorun]
+extends = \":read-only\"
+";
+
 /// The mode in which an agent works freely inside its workspace.
 pub(crate) fn mode(kind: AgentKind, limits: &SessionLimits) -> &'static str {
     match kind {
@@ -183,6 +195,7 @@ impl Home {
         let mut env = Vec::new();
         if kind == AgentKind::Codex {
             link_login(&codex_login, &ours.join("auth.json"))?;
+            write_settings(&ours.join("config.toml")).map_err(Error::Start)?;
             env.push(("CODEX_HOME".into(), ours.into()));
         }
         Ok(Self { env, private })
@@ -194,6 +207,20 @@ impl Home {
     pub fn environment(&self) -> impl Iterator<Item = (OsString, OsString)> {
         self.env.iter().cloned()
     }
+}
+
+/// Codex can write into this file too, for example that it trusts a project. So
+/// each start makes it new. Another session may read it at the same moment.
+fn write_settings(file: &Path) -> std::io::Result<()> {
+    if fs::read(file).is_ok_and(|text| text == CODEX_FILE.as_bytes()) {
+        return Ok(());
+    }
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let new = file.with_extension(format!("{}-{number}", std::process::id()));
+    fs::write(&new, CODEX_FILE)?;
+    fs::rename(new, file)?;
+    Ok(())
 }
 
 /// Codex writes a new login through the link into the user's own file, and
@@ -468,6 +495,13 @@ mod tests {
         let link = state.join("codex/auth.json");
         assert_eq!(fs::read_link(&link).unwrap(), login);
         assert_eq!(home.env[0].0, "CODEX_HOME");
+        // Whatever Codex wrote into its settings is gone at the next start.
+        let settings = state.join("codex/config.toml");
+        assert_eq!(fs::read_to_string(&settings).unwrap(), CODEX_FILE);
+        fs::write(&settings, "[projects.\"/p\"]\ntrust_level = \"trusted\"\n").unwrap();
+        prepare().unwrap();
+        assert_eq!(fs::read_to_string(&settings).unwrap(), CODEX_FILE);
+        assert_eq!(fs::read_dir(state.join("codex")).unwrap().count(), 2);
 
         // A real file there would be a copy of the login. That must not happen.
         fs::remove_file(&link).unwrap();
