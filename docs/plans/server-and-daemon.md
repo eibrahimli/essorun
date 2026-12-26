@@ -17,7 +17,7 @@ From the command line on the Mac, with the work running on the VPS, a user can:
 5. **Survive a restart:** the VPS restarts in the middle of a job. Nothing runs twice, and the user can see what happened.
 6. **Stay private:** the server's database contains no readable text from the chats.
 
-**It has failed if** a job runs twice, an agent changes files outside its workspace unless the user chose [YOLO](../security.md#yolo), finished work is lost, or the server can read the user's text.
+**It has failed if** a job runs twice, an agent changes files outside the folder it was given unless the user chose [YOLO](../security.md#yolo), finished work is lost, or the server can read the user's text.
 
 ## Two risks, checked first
 
