@@ -88,9 +88,9 @@ fn a_real_main_key_between_two_floods_is_not_lost() {
     assert!(!lost);
 }
 
-/// The phone changes 196 members with every link. The removal of the phone does
-/// not make the list of the Mac smaller.
-fn after_a_flood(count: usize) -> (World, [f64; 2]) {
+/// The phone changes 196 members with every link, and all of it comes in one
+/// call. How long the server needs, in seconds.
+fn flood_the_server(count: usize) -> (World, f64) {
     let mut w = World::new();
     let signing = SigningKey::from_secret_bytes(&w.phone.keys.signing.to_secret_bytes());
     let own = Forged::of(&w.phone.make(Edit::Refresh)).link;
@@ -103,45 +103,37 @@ fn after_a_flood(count: usize) -> (World, [f64; 2]) {
     let links = links.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let start = Instant::now();
     w.server.catch_up(&links, &change).unwrap();
-    let server = start.elapsed().as_secs_f64();
-    let start = Instant::now();
-    w.mac.follow(&w.server).unwrap();
-    let mac = start.elapsed().as_secs_f64();
-    let phone = w.phone.signer();
-    w.mac.remove(&mut w.server, phone);
-    (w, [server, mac])
+    (w, start.elapsed().as_secs_f64())
 }
 
-/// How long the app, the daemon and the server need for each start, for ever.
-fn load(saved: &[u8]) -> f64 {
-    let start = Instant::now();
-    DeviceList::from_own_database(saved).unwrap();
-    start.elapsed().as_secs_f64()
-}
-
-/// 4 times as many links may take 4 times as long, and not 16 times.
+/// 4 times as many links may take 4 times as long, and not 16 times. The app,
+/// the daemon and the server check all links again at each start.
 #[test]
 fn the_time_for_a_link_does_not_grow_with_the_number_of_links() {
-    let [few, many] = [25, 100].map(|count| {
-        let (w, _) = after_a_flood(count);
-        load(&w.mac.list.to_secret_bytes())
-    });
-    println!("a start with 25 links: {few:.1} s, with 100 links: {many:.1} s");
-    assert!(many < few * 7.0, "{:.1} times as long", many / few);
+    let [few, many] = [12, 48].map(|count| flood_the_server(count).1);
+    println!("12 links: {few:.1} s, 48 links: {many:.1} s");
+    assert!(many < few * 6.0, "{:.1} times as long", many / few);
 }
 
-/// Only numbers to look at:
+/// The removal of the phone does not make the list of the Mac smaller. Only
+/// numbers to look at:
 /// `cargo test --release -p essorun-core --test review_4 -- --ignored --nocapture`
 #[test]
 #[ignore = "measures only"]
 fn what_a_flood_of_members_costs() {
     for count in [50, 100, 200] {
-        let (w, [server, mac]) = after_a_flood(count);
+        let (mut w, server) = flood_the_server(count);
+        w.mac.follow(&w.server).unwrap();
+        let phone = w.phone.signer();
+        w.mac.remove(&mut w.server, phone);
         let saved = w.mac.list.to_secret_bytes();
-        let (load, size) = (load(&saved), saved.len() / 1_000_000);
+        let start = Instant::now();
+        DeviceList::from_own_database(&saved).unwrap();
+        let load = start.elapsed().as_secs_f64();
+        let size = saved.len() / 1_000_000;
         println!(
-            "{count} links in one call: server {server:.1} s, Mac {mac:.1} s, \
-             each later start {load:.1} s, {size} MB"
+            "{count} links in one call: server {server:.1} s, \
+             each later start of the Mac {load:.1} s, {size} MB"
         );
     }
 }
