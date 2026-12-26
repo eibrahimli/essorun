@@ -31,6 +31,7 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - Which terminal component does the desktop app use?
 - How are the apps signed and updated?
 - How do people who run their own server get phone notifications?
+- How large may a [picture in a message](decisions/0053-pictures-in-a-message.md) be, and how many can one message have?
 - When a job is deleted, what happens to a run that is still working, and to the conversations of its earlier runs?
 
 The [drawings of the apps](ui.md) also contain these suggestions. Which of them do we want?

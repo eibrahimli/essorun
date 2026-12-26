@@ -25,9 +25,11 @@ The font is IBM Plex Sans. Code, commands, pairing codes and the terminal use IB
 | --- | --- | --- |
 | Page title | 20 | 20 |
 | Conversation | 13 | 15 |
-| Lists | 12 | 15, with details in 13 |
+| Lists | 13 in the list on the left, 12 in others | 15, with details in 13 |
 | Buttons | 28 high | 44 to 48 high |
-| Row in a list | 24 high | 55 high |
+| Row in a list | 28 high in the list on the left | 55 high |
+| List on the left | 264 wide | |
+| Message box in a conversation | 96 high, and it grows with the text | 84 high, and it grows with the text |
 | Rounded corners | 6 to 14 | 6 to 20 |
 
 Small things such as buttons have the small corners, and large things such as a window on top of the page have the large ones.
@@ -137,6 +139,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 | --- | --- |
 | Conversation | The steps of an agent are folded into one line, such as "Worked for 4 min". One tap opens them |
 | Questions and permissions | The question, the full command and the buttons are together. [**Allow** counts once](decisions/0041-allow-means-once.md), and the conversation has **More choices**: deny and say why, or change the permission mode |
+| Pictures | You can [add them to a message](decisions/0053-pictures-in-a-message.md) with **+**. They appear above the text |
 | A working agent | You see what it is doing, and you can [stop it](decisions/0049-stop-a-working-agent.md) |
 | New session | [One message box](decisions/0042-one-message-box.md), with buttons for the project, machine, agent, model, reasoning and [permission mode](#permission-modes). They are already filled in |
 | A machine that is asleep | [Nothing is sent to it](decisions/0043-no-work-for-a-sleeping-machine.md), and the VPS is offered |
@@ -170,11 +173,11 @@ This list was checked on 25 December 2026. OpenCode and Antigravity CLI were ask
 
 ## Which screens are drawn
 
-There are 56 screens for the phone and 31 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
+There are 57 screens for the phone and 32 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
 
 | Group | Phone | Mac |
 | --- | --- | --- |
-| Main | Home, home with a long question, conversation, more choices, a working agent, changed files, comment on a line, terminal, terminal with keyboard | Main window, more choices, two agents, changed files, terminal |
+| Main | Home, home with a long question, conversation, more choices, a message with pictures, a working agent, changed files, comment on a line, terminal, terminal with keyboard | Main window, more choices, a message with pictures, two agents, changed files, terminal |
 | New session | New session, choose a machine, an agent, a model and the reasoning, permission modes of each of the five agents, warning before YOLO, new session with YOLO | New session with the list of models, choose the reasoning, choose the permission mode, warning before YOLO |
 | Projects | Projects, earlier sessions with a menu, delete a session, project settings | Project, project settings |
 | Jobs | Jobs, one job, pause or delete a job, a failed run, new job, permission mode of a job, save a job with YOLO | Jobs, new job, save a job with YOLO |
@@ -189,4 +192,4 @@ The names, texts, codes and models in the drawings are examples. Buttons, colour
 ## Not decided or not drawn
 
 - Some buttons and settings in the drawings are only suggestions. They are listed in the [open questions](open-questions.md#apps).
-- Not drawn: messages for a wrong code or a wrong word, the small menus for choosing a number, and how the bands move.
+- Not drawn: messages for a wrong code or a wrong word, the small menus for choosing a number, dragging a picture into the window, and how the bands move.
