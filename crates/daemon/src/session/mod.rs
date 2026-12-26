@@ -105,7 +105,6 @@ use crate::{
 pub use self::{
     delete::go_on as go_on_deleting,
     open::{Needs, open_project},
-    run::reopen_paused_work,
 };
 
 pub type Answer = oneshot::Sender<Reply>;
@@ -131,6 +130,7 @@ pub enum Command {
         reply: Answer,
     },
     Cancel {
+        requested: Instant,
         reply: Answer,
     },
     /// Send what still waits, or go on with an interrupted run.
@@ -177,6 +177,7 @@ pub struct Session {
     id: Id,
     hub: Arc<Hub>,
     inbox: mpsc::Receiver<Command>,
+    cancel_finished: Option<Instant>,
     git: Git,
     /// What the agent said and what is not in `debts` yet.
     collector: Collector,
@@ -201,6 +202,23 @@ fn tell(reply: Answer, what: Reply) {
     let _ = reply.send(what);
 }
 
+async fn next_command(
+    inbox: &mut mpsc::Receiver<Command>,
+    cancel_finished: Option<Instant>,
+) -> Option<Command> {
+    loop {
+        match inbox.recv().await? {
+            // A second cancel during reopening belongs to the same stop.
+            Command::Cancel { requested, reply }
+                if cancel_finished.is_some_and(|finished| requested <= finished) =>
+            {
+                tell(reply, Reply::Done);
+            }
+            command => return Some(command),
+        }
+    }
+}
+
 fn problem(problem: Problem) -> Reply {
     Reply::Problem(problem)
 }
@@ -211,6 +229,7 @@ impl Session {
             id,
             hub,
             inbox,
+            cancel_finished: None,
             git: Git::default(),
             collector: Collector::default(),
             debts: Debts::default(),
@@ -223,7 +242,10 @@ impl Session {
     }
 
     /// Runs until the session is deleted or the daemon ends.
-    pub async fn run(mut self) {
+    pub async fn run(mut self, reopen_work: bool) {
+        if reopen_work {
+            self.reopen_stopped_work().await;
+        }
         let mut next = Next::Rest;
         loop {
             next = match next {
@@ -377,7 +399,7 @@ impl Session {
             let is_open = self.live.is_some();
             tokio::select! {
                 () = &mut stopped => return Next::End,
-                command = self.inbox.recv() => {
+                command = next_command(&mut self.inbox, self.cancel_finished) => {
                     let Some(command) = command else { return Next::End };
                     if let Some(next) = self.answer_at_rest(command).await {
                         return next;
@@ -446,6 +468,10 @@ impl Session {
                     .await;
             }
             Command::Continue { reply } => {
+                if let Err(reason) = self.resume_work_on_request(RunState::Interrupted).await {
+                    tell(reply, problem(Problem::other(reason)));
+                    return None;
+                }
                 return self
                     .start_work(reply, |store, session, next, now| {
                         store.go_on(session, next, words::GO_ON, now)
@@ -453,13 +479,17 @@ impl Session {
                     .await;
             }
             Command::Retry { reply } => {
+                if let Err(reason) = self.resume_work_on_request(RunState::Failed).await {
+                    tell(reply, problem(Problem::other(reason)));
+                    return None;
+                }
                 if self.retry(reply).await {
                     return Some(Next::Work);
                 }
             }
             Command::Delete { anyway, reply } => return Some(Next::Delete { anyway, reply }),
             Command::Answer { reply, .. } => tell(reply, problem(Problem::QuestionGone)),
-            Command::Cancel { reply } => match self.cancel_at_rest().await {
+            Command::Cancel { reply, .. } => match self.cancel_at_rest().await {
                 Ok(answer) => tell(reply, answer),
                 Err(_) => return Some(Next::End),
             },
@@ -501,8 +531,11 @@ impl Session {
             // was not sent yet. This is still the time before sending.
             self.run = run.filter(|run| !run.info.state.is_over());
             let stopped = self.stopped_before_sending().await;
+            if matches!(stopped, Ok(true)) {
+                self.reopen_after_cancel().await;
+            }
             self.run = None;
-            return stopped.map(|()| Reply::Done);
+            return stopped.map(stop_reply);
         }
         let run_waits = run.is_some_and(|run| run.info.state == RunState::Interrupted);
         let from_user = self.waiting_from_user().await?;
@@ -519,12 +552,11 @@ impl Session {
             .await)
     }
 
-    async fn stopped_before_sending(&mut self) -> Result<(), Break> {
+    async fn stopped_before_sending(&mut self) -> Result<bool, Break> {
         let state = self.run.as_ref().map(|run| run.info.state);
         if state.is_some_and(RunState::is_over) {
             // It was at its end already, and only the disk was full.
-            self.settle().await?;
-            return Ok(());
+            return self.settle().await;
         }
         let what = match state {
             Some(RunState::Checking) => "You stopped the check.",
@@ -533,20 +565,50 @@ impl Session {
         };
         let next = self.stop_here(what, words::YOU_STOPPED_IT).await?;
         self.owe(|items| Owed::State { items, next });
-        self.settle().await?;
-        Ok(())
+        self.settle().await
+    }
+
+    async fn save_cancel(
+        &mut self,
+        reply: Answer,
+        finish_check: impl Future<Output = ()> + Send,
+    ) -> Result<(), Break> {
+        match self.stopped_before_sending().await {
+            Ok(true) => {
+                finish_check.await;
+                self.reopen_after_cancel().await;
+                tell(reply, Reply::Done);
+                Ok(())
+            }
+            saved => {
+                tell(
+                    reply,
+                    saved
+                        .as_ref()
+                        .map_or_else(|_| stopping(), |saved| stop_reply(*saved)),
+                );
+                finish_check.await;
+                saved.map(|_| ())
+            }
+        }
+    }
+
+    async fn reopen_after_cancel(&mut self) {
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|run| matches!(run.info.state, RunState::Checking | RunState::Committing))
+        {
+            self.reopen_stopped_work().await;
+            let _ = self.flush().await;
+            self.cancel_finished = Some(Instant::now());
+        }
     }
 
     /// The end of the present step, when it does not come to its own end. `what` is
     /// for the history, and `short` for the list of runs.
     async fn stop_here(&mut self, what: &str, short: &str) -> Result<Change, Break> {
         let (step, retry) = self.stopped_step(short).unzip();
-        if let Some(RunState::Checking | RunState::Committing) =
-            self.run.as_ref().map(|run| run.info.state)
-        {
-            let details = self.details().await?;
-            self.reopen_after_failure(&details).await;
-        }
         let how = match retry.flatten() {
             Some(retry) => {
                 let waiting = self.waiting_from_user().await?;
@@ -657,7 +719,7 @@ impl Session {
                     _ => tell(reply, self.choose(setting, value).await),
                 }
             }
-            Command::Cancel { reply } => return Some(Break::Cancelled(reply)),
+            Command::Cancel { reply, .. } => return Some(Break::Cancelled(reply)),
             Command::Archive {
                 archived: true,
                 reply,
@@ -714,7 +776,9 @@ impl Session {
             let command = tokio::select! {
                 done = &mut step => return Ok(done),
                 () = &mut stopped => return Err(Break::Stopping),
-                command = self.inbox.recv() => command.ok_or(Break::Stopping)?,
+                command = next_command(&mut self.inbox, self.cancel_finished) => {
+                    command.ok_or(Break::Stopping)?
+                }
             };
             if let Some(end) = self.answer_while_busy(command).await {
                 return Err(end);
@@ -733,11 +797,7 @@ impl Session {
                 log::session(&self.id, "a message could not be sent");
                 self.not_sent(&reason).await
             }
-            Err(Break::Cancelled(reply)) => {
-                let stopped = self.stopped_before_sending().await;
-                tell(reply, Reply::Done);
-                stopped
-            }
+            Err(Break::Cancelled(reply)) => self.save_cancel(reply, async {}).await,
             Err(Break::Delete(reply)) => {
                 return Next::Delete {
                     anyway: true,
@@ -993,6 +1053,14 @@ fn broken(error: &essorun_store::Error) -> Break {
     Break::Broken
 }
 
+fn stop_reply(saved: bool) -> Reply {
+    if saved {
+        Reply::Done
+    } else {
+        problem(Problem::other(essorun_store::Error::Full))
+    }
+}
+
 fn reply_to_say(said: Result<Said>, session: &Id) -> Reply {
     match said {
         Ok(Said::New | Said::Again) => Reply::Done,
@@ -1042,5 +1110,38 @@ async fn at(moment: Option<Instant>) {
     match moment {
         Some(moment) => sleep_until(moment).await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn another_cancel_during_reopening_stops_nothing_else() {
+        let finished = Instant::now();
+        let (send, mut inbox) = mpsc::channel(2);
+        let (reply, duplicate) = oneshot::channel();
+        send.send(Command::Cancel {
+            requested: finished,
+            reply,
+        })
+        .await
+        .unwrap();
+        let (reply, later) = oneshot::channel();
+        let requested = finished + Duration::from_secs(1);
+        send.send(Command::Cancel { requested, reply })
+            .await
+            .unwrap();
+
+        let command = next_command(&mut inbox, Some(finished)).await;
+        assert_eq!(duplicate.await.unwrap(), Reply::Done);
+        let Some(Command::Cancel { reply, .. }) = command else {
+            panic!("the later cancel must still be carried out");
+        };
+        tell(reply, Reply::Done);
+        assert_eq!(later.await.unwrap(), Reply::Done);
     }
 }

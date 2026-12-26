@@ -1,8 +1,8 @@
 //! What all sessions share.
 
 use std::{
-    pin::pin,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use essorun_agent::{AgentKind, process};
@@ -13,7 +13,8 @@ use essorun_core::{
 use essorun_store::{Result, daemon::Program};
 use tokio::{
     sync::{Notify, Semaphore, watch},
-    time::interval,
+    task::spawn_blocking,
+    time::{MissedTickBehavior, interval},
 };
 
 use crate::{
@@ -105,23 +106,12 @@ impl Hub {
     /// Does a step in which Git or a setup command runs, and remembers what it
     /// starts. A step that is dropped ends its programs itself.
     pub async fn watched<T>(&self, session: &Id, step: impl Future<Output = T>) -> T {
-        let mut step = pin!(step);
-        let mut look = interval(self.limits.look);
-        let mut known = Vec::new();
-        let done = loop {
-            tokio::select! {
-                done = &mut step => break done,
-                _ = look.tick() => {
-                    // It may include agents of other sessions. All of them have
-                    // to end when this daemon is gone.
-                    let now = own_programs();
-                    if now != known {
-                        self.remember_programs(session, now.clone()).await;
-                        known = now;
-                    }
-                }
-            }
-        };
+        // The list can include agents of other sessions. All of them have to
+        // end when this daemon is gone.
+        let done = watched_step(step, self.limits.look, own_programs, |programs| {
+            self.remember_programs(session, programs)
+        })
+        .await;
         self.remember_programs(session, Vec::new()).await;
         done
     }
@@ -136,6 +126,32 @@ impl Hub {
         if let Err(error) = saved.await {
             crate::log::store("the programs of an agent could not be saved", &error);
         }
+    }
+}
+
+async fn watched_step<T, Remember: Future<Output = ()>>(
+    step: impl Future<Output = T>,
+    every: Duration,
+    scan: impl Fn() -> Vec<Program> + Clone + Send + 'static,
+    mut remember: impl FnMut(Vec<Program>) -> Remember,
+) -> T {
+    let watch = async {
+        let mut look = interval(every);
+        look.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut known = Vec::new();
+        loop {
+            look.tick().await;
+            if let Ok(now) = spawn_blocking(scan.clone()).await
+                && now != known
+            {
+                remember(now.clone()).await;
+                known = now;
+            }
+        }
+    };
+    tokio::select! {
+        done = step => done,
+        () = watch => unreachable!(),
     }
 }
 
@@ -157,4 +173,35 @@ fn own_programs() -> Vec<Program> {
 /// A message of Essorun itself in the history.
 pub fn notice(text: impl Into<String>) -> Item {
     Item::Notice { text: text.into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use tokio::{sync::Semaphore, time::timeout};
+
+    use super::watched_step;
+
+    #[tokio::test]
+    async fn a_watched_step_makes_progress_during_a_slow_look() {
+        let began = Arc::new(Semaphore::new(0));
+        let finished = Arc::new(Semaphore::new(0));
+        let step = async {
+            began.acquire().await.unwrap().forget();
+            assert_eq!(finished.available_permits(), 0);
+        };
+        let scan = {
+            let (began, finished) = (began.clone(), finished.clone());
+            move || {
+                began.add_permits(1);
+                std::thread::sleep(Duration::from_millis(200));
+                finished.add_permits(1);
+                Vec::new()
+            }
+        };
+        let watched = watched_step(step, Duration::from_millis(5), scan, |_| async {});
+        timeout(Duration::from_secs(2), watched).await.unwrap();
+        finished.acquire().await.unwrap().forget();
+    }
 }

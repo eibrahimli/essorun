@@ -4,14 +4,14 @@ use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fs::{self, File},
-    io::{ErrorKind, Write},
+    io::{BufWriter, ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
 use crate::{
     Project, Result, Workspace,
     git::{self, Git, Input, line, parts, problem},
-    stage::{Picture, Scratch, look_with},
+    stage::{Ignored, Look, Picture, Scratch, look_with},
 };
 
 const STATE: &str = "essorun-run-state";
@@ -25,9 +25,18 @@ pub struct Work<'a> {
 }
 
 pub struct State {
-    open: bool,
+    phase: Phase,
     before: Picture,
     pub tree: String,
+    command_ignored: Ignored,
+    ignored_at_end: Ignored,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Open,
+    Closed,
+    ReopenFailed,
 }
 
 impl Work<'_> {
@@ -37,11 +46,18 @@ impl Work<'_> {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let invalid = || problem(WHAT, b"the saved state is invalid");
-        let mut fields = parts(&saved);
-        let open = match fields.next() {
-            Some(b"open") => true,
-            Some(b"closed") => false,
+        let invalid = || {
+            problem(
+                "read the saved work",
+                b"the saved picture is damaged. Your work is still in the workspace",
+            )
+        };
+        let saved = saved.strip_suffix(b"\0").ok_or_else(invalid)?;
+        let mut fields = saved.split(|byte| *byte == 0);
+        let phase = match fields.next() {
+            Some(b"open") => Phase::Open,
+            Some(b"closed") => Phase::Closed,
+            Some(b"reopen-failed") => Phase::ReopenFailed,
             _ => return Err(invalid()),
         };
         let mut tree = || {
@@ -55,33 +71,62 @@ impl Work<'_> {
                 .ok_or_else(invalid)
         };
         let (before, tree) = (tree()?, tree()?);
-        let files: Vec<_> = fields.collect();
-        let (files, rest) = files.as_chunks::<2>();
-        if !rest.is_empty() {
+        let mut read_list = || -> Result<Ignored> {
+            let mut list = Ignored::new();
+            loop {
+                let path = fields.next().ok_or_else(invalid)?;
+                if path.is_empty() {
+                    return Ok(list);
+                }
+                let stamp = fields
+                    .next()
+                    .filter(|stamp| !stamp.is_empty())
+                    .ok_or_else(invalid)?;
+                list.insert(path.to_vec(), line(stamp));
+            }
+        };
+        let large = read_list()?;
+        let command_ignored = read_list()?;
+        let ignored_at_end = read_list()?;
+        if fields.next().is_some() {
             return Err(invalid());
         }
-        let large = files
-            .iter()
-            .map(|[path, stamp]| (path.to_vec(), line(stamp)))
-            .collect();
         let before = Picture {
             tree: before,
             large,
         };
-        Ok(Some(State { open, before, tree }))
+        Ok(Some(State {
+            phase,
+            before,
+            tree,
+            command_ignored,
+            ignored_at_end,
+        }))
     }
 
     fn save(&self, state: &State) -> Result<()> {
         let scratch = Scratch::new(self.own)?;
         let path = scratch.0.join(STATE);
-        let mut file = File::create(&path)?;
-        let mode = if state.open { "open" } else { "closed" };
+        let mut file = BufWriter::new(File::create(&path)?);
+        let mode = match state.phase {
+            Phase::Open => "open",
+            Phase::Closed => "closed",
+            Phase::ReopenFailed => "reopen-failed",
+        };
         write!(file, "{mode}\0{}\0{}\0", state.before.tree, state.tree)?;
-        for (path, stamp) in &state.before.large {
-            file.write_all(path)?;
-            write!(file, "\0{stamp}\0")?;
+        for list in [
+            &state.before.large,
+            &state.command_ignored,
+            &state.ignored_at_end,
+        ] {
+            for (path, stamp) in list {
+                file.write_all(path)?;
+                write!(file, "\0{stamp}\0")?;
+            }
+            file.write_all(b"\0")?;
         }
-        file.sync_all()?;
+        file.flush()?;
+        file.get_ref().sync_all()?;
         fs::rename(path, self.own.join(STATE))?;
         Ok(())
     }
@@ -158,33 +203,72 @@ impl Work<'_> {
             large: Default::default(),
         };
         Ok(State {
-            open: true,
+            phase: Phase::Open,
             before,
             tree,
+            command_ignored: Ignored::new(),
+            ignored_at_end: Ignored::new(),
         })
     }
 
-    async fn picture(&self, before: &Picture, from_command: bool) -> Result<Picture> {
+    async fn look(&self) -> Result<Look<'_>> {
         self.make_store()?;
         let branch = format!("refs/heads/{}", self.workspace.branch);
         let git = self.git();
         let parent = git.commit_of(&branch).await?;
         let parent = parent.as_deref().unwrap_or(&self.workspace.start);
-        look_with(self.project, &self.workspace.folder, self.own, parent, git)
-            .await?
-            .picture(self.project, Some(before), from_command)
-            .await
+        look_with(self.project, &self.workspace.folder, self.own, parent, git).await
     }
 
     pub async fn begin(&self, after_setup: bool) -> Result<()> {
         let mut state = match self.load()? {
-            Some(state) if !state.open => state,
+            Some(state) if state.phase != Phase::Open => state,
             None if after_setup => self.initial().await?,
             _ => return Ok(()),
         };
-        state.before = self.picture(&state.before, true).await?;
-        state.open = true;
+        let picture = async {
+            let look = self.look().await?;
+            if state.phase != Phase::ReopenFailed {
+                let mut ignored = look.ignored().await?;
+                // An unchanged file from the previous round keeps its author.
+                ignored.retain(|path, stamp| {
+                    state.ignored_at_end.get(path) != Some(stamp)
+                        || state.command_ignored.get(path) == Some(stamp)
+                });
+                state.command_ignored = ignored;
+                state.ignored_at_end.clear();
+            }
+            look.picture(self.project, &state.before, true, &state.command_ignored)
+                .await
+        };
+        match picture.await {
+            Ok(now) => {
+                // After a failed reopen, the user may have repaired the files
+                // before the daemon started again. Keep the last good picture.
+                if state.phase != Phase::ReopenFailed {
+                    state.before = now;
+                }
+            }
+            Err(error) => {
+                if state.phase == Phase::Closed {
+                    state.phase = Phase::ReopenFailed;
+                    let _ = self.save(&state);
+                }
+                return Err(error);
+            }
+        }
+        state.phase = Phase::Open;
         self.save(&state)
+    }
+
+    pub fn resume(&self) -> Result<()> {
+        if let Some(mut state) = self.load()?.filter(|state| state.phase != Phase::Open) {
+            // The user may already have repaired the files. Keep the last
+            // picture so those repairs are seen when work closes again.
+            state.phase = Phase::Open;
+            self.save(&state)?;
+        }
+        Ok(())
     }
 
     pub async fn end(&self, saved: Option<State>) -> Result<State> {
@@ -192,10 +276,14 @@ impl Work<'_> {
             Some(state) => state,
             None => self.initial().await?,
         };
-        if !state.open {
+        if state.phase != Phase::Open {
             return Ok(state);
         }
-        let now = self.picture(&state.before, false).await?;
+        let look = self.look().await?;
+        state.ignored_at_end = look.ignored().await?;
+        let now = look
+            .picture(self.project, &state.before, false, &state.command_ignored)
+            .await?;
         state.tree = if state.tree == state.before.tree {
             now.tree.clone()
         } else {
@@ -209,13 +297,13 @@ impl Work<'_> {
             self.apply(&state.tree, &edits).await?
         };
         state.before = now;
-        state.open = false;
+        state.phase = Phase::Closed;
         self.save(&state)?;
         Ok(state)
     }
 
     pub async fn left_out(&self, commit: &str) -> Result<Vec<PathBuf>> {
-        let Some(state) = self.load()?.filter(|state| !state.open) else {
+        let Some(state) = self.load()?.filter(|state| state.phase != Phase::Open) else {
             return Ok(Vec::new());
         };
         look_with(
@@ -226,16 +314,30 @@ impl Work<'_> {
             self.git(),
         )
         .await?
-        .left_out(&state.before, &state.tree, commit)
+        .left_out(&state.before, &state.tree, commit, &state.command_ignored)
         .await
     }
 
-    pub async fn on_parent(&self, tree: &str, parent: &str) -> Result<String> {
+    pub async fn on_parent(&self, state: &State, parent: &str) -> Result<String> {
+        let tree = &state.tree;
         if parent == self.workspace.start {
-            return Ok(tree.to_owned());
+            return Ok(tree.clone());
         }
-        let edits = self.edits(&self.workspace.start, tree).await?;
-        self.apply(&self.tree_of(parent).await?, &edits).await
+        let parent = self.tree_of(parent).await?;
+        let mut edits = self.edits(&self.workspace.start, tree).await?;
+        let left_out = self.edits(tree, &state.before.tree).await?;
+        for (path, entry) in self.edits(&parent, tree).await? {
+            // The final picture also shows changes back to the start.
+            let oversized = state
+                .before
+                .large
+                .get(&path)
+                .is_some_and(|stamp| stamp.starts_with('!'));
+            if !left_out.contains_key(&path) && !oversized {
+                edits.insert(path, entry);
+            }
+        }
+        self.apply(&parent, &edits).await
     }
 
     async fn edits(&self, before: &str, now: &str) -> Result<Edits> {

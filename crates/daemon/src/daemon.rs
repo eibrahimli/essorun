@@ -21,7 +21,7 @@ use essorun_store::daemon::{Details, Planned, Recovery, Removed, Started};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
-    time::timeout,
+    time::{Instant, timeout},
 };
 
 use crate::{
@@ -70,21 +70,7 @@ impl Daemon {
     /// Goes on with what the last daemon could not finish.
     pub async fn resume(&self, recovery: Recovery) {
         for id in recovery.reopen_work {
-            let find = id.clone();
-            let details = self
-                .hub
-                .database
-                .read(move |store| store.details(&find))
-                .await;
-            if let Ok(Some(details)) = details {
-                let opens = session::reopen_paused_work(&self.hub, &details);
-                if essorun_workspace::with_temp(self.hub.folders.temp(&id), opens)
-                    .await
-                    .is_err()
-                {
-                    log::session(&id, "the work of the paused run could not be reopened");
-                }
-            }
+            self.session_task(&id, true);
         }
         for id in recovery.resume {
             let _ = self.session(&id).send(Command::Go).await;
@@ -117,6 +103,10 @@ impl Daemon {
 
     /// The task of a session. It is started when there is none.
     pub(crate) fn session(&self, id: &Id) -> mpsc::Sender<Command> {
+        self.session_task(id, false)
+    }
+
+    fn session_task(&self, id: &Id, reopen_work: bool) -> mpsc::Sender<Command> {
         let mut sessions = locked(&self.sessions);
         if let Some(sender) = sessions.get(id)
             && !sender.is_closed()
@@ -130,7 +120,7 @@ impl Daemon {
         while tasks.try_join_next().is_some() {}
         tasks.spawn(essorun_workspace::with_temp(
             self.hub.folders.temp(id),
-            session.run(),
+            session.run(reopen_work),
         ));
         sessions.retain(|_, sender| !sender.is_closed());
         sessions.insert(id.clone(), sender.clone());
@@ -211,7 +201,8 @@ impl Daemon {
                 self.ask_session(&session, command).await
             }
             Request::Cancel { session } => {
-                self.ask_session(&session, |reply| Command::Cancel { reply })
+                let requested = Instant::now();
+                self.ask_session(&session, |reply| Command::Cancel { requested, reply })
                     .await
             }
             Request::Continue { session } => {

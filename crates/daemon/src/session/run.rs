@@ -34,7 +34,7 @@
 //! Its session becomes a normal one. The user can write to it, but nothing is
 //! checked, committed or pushed by itself any more.
 
-use std::{path::PathBuf, pin::pin, time::Duration};
+use std::{path::PathBuf, pin::pin, sync::Arc, time::Duration};
 
 use essorun_core::api::{JobResult, RunState, SessionState};
 use essorun_store::daemon::{Change, Details, Outcome, Run, RunChange, Target};
@@ -42,7 +42,7 @@ use essorun_workspace::{
     Error, Project, PullRequest, Remote, Workspace,
     fence::{Cache, Ended, Fence},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex, oneshot};
 
 use super::{
     Break, Session, broken,
@@ -103,6 +103,39 @@ impl Session {
                 .await
                 .map_err(|_| "the work could not be reopened".to_owned())?
         }
+    }
+
+    pub(super) async fn reopen_stopped_work(&mut self) {
+        if let Ok(details) = self.details().await {
+            self.reopen_after_failure(&details).await;
+        }
+    }
+
+    /// Do this before saving a user's request to take the step again. Recovery
+    /// of an already saved check must keep using its closed picture.
+    pub(super) async fn resume_work_on_request(&self, waiting: RunState) -> Result<(), String> {
+        let run = self
+            .look_up(|store, id| store.run(id))
+            .await
+            .map_err(|_| "the run could not be read")?;
+        if !run.is_some_and(|run| {
+            run.info.state == waiting
+                && matches!(run.again, Some(RunState::Checking | RunState::Committing))
+        }) {
+            return Ok(());
+        }
+        let details = self
+            .details()
+            .await
+            .map_err(|_| "the session could not be read")?;
+        let _until_it_is_done = self.git.lock().await;
+        let project = open_project(&self.hub, &details.info.project, Needs::Nothing).await;
+        let project = project.map_err(|error| error.to_string())?;
+        let workspace = workspace_of(&details);
+        project
+            .resume_work(&workspace)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// Sends what waits, and then takes all steps of the run, if this session
@@ -361,6 +394,16 @@ impl Session {
         let mut outcome = pin!(outcome);
         let outcome = match self.patiently(&mut outcome).await {
             Ok(outcome) => outcome,
+            Err(Break::Cancelled(reply)) => {
+                let seat = self.seat.take();
+                return self
+                    .save_cancel(reply, async move {
+                        let _ = stop.send(());
+                        let _ = outcome.await;
+                        drop(seat);
+                    })
+                    .await;
+            }
             Err(end) => {
                 let _ = stop.send(());
                 let _ = outcome.await;
@@ -493,8 +536,8 @@ impl Session {
         }
     }
 
-    /// Git is never stopped in the middle, so this goes on when the user stops
-    /// the run. The inner error is for the user.
+    /// Lets Git finish its current work, and stops before it commits if it can.
+    /// The inner error is for the user.
     async fn commit_once(
         &mut self,
         project: &str,
@@ -504,6 +547,8 @@ impl Session {
     ) -> Result<Result<(Committed, Vec<PathBuf>), String>, Break> {
         let (hub, git) = (self.hub.clone(), self.git.clone());
         let (id, project) = (self.id.clone(), project.to_owned());
+        let may_commit = Arc::new(Mutex::new(true));
+        let allowed = may_commit.clone();
         let made = essorun_workspace::spawn(async move {
             let _until_it_is_done = git.lock_owned().await;
             let commit = async {
@@ -513,7 +558,9 @@ impl Session {
                 let commit = match project.find_commit(&workspace, &line).await.map_err(text)? {
                     Some(known) => Some(known),
                     None => {
-                        let made = hub.workspaces.commit_run(&project, &workspace, &message);
+                        let made = hub
+                            .workspaces
+                            .commit_run(&project, &workspace, &message, allowed);
                         match made.await.map_err(text)? {
                             Some(new) => Some(new),
                             // Perhaps the user committed it by hand.
@@ -530,7 +577,11 @@ impl Session {
             };
             hub.watched(&id, commit).await
         });
-        let made = self.patiently(made).await?;
+        let made = self.patiently(made).await;
+        if matches!(made, Err(Break::Cancelled(_))) {
+            *may_commit.lock().await = false;
+        }
+        let made = made?;
         let made = made.unwrap_or_else(|_| Err("it was not carried out".into()));
         Ok(made.map_err(|error: String| words::sentence(&error)))
     }
@@ -687,7 +738,7 @@ impl Session {
     }
 }
 
-pub async fn reopen_paused_work(hub: &Hub, details: &Details) -> Result<(), String> {
+async fn reopen_paused_work(hub: &Hub, details: &Details) -> Result<(), String> {
     let project = open_project(hub, &details.info.project, Needs::Nothing).await;
     let project = project.map_err(|error| error.to_string())?;
     hub.workspaces

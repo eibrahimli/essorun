@@ -7,7 +7,10 @@ use essorun_core::api::{Moment, Problem, Reply, RunState, SessionState};
 use essorun_store::daemon::{Change, MessageEnd, Receipt, RunChange};
 use tokio::time::{Duration, Instant, MissedTickBehavior, interval};
 
-use super::{Answer, Break, Command, Session, at, broken, next_event, owed::Owed, problem, tell};
+use super::{
+    Answer, Break, Command, Session, at, broken, next_command, next_event, owed::Owed, problem,
+    tell,
+};
 use crate::{log, places::Rest, point, words};
 
 /// Why the answer is over.
@@ -310,7 +313,7 @@ impl Session {
                         }
                     }
                 },
-                command = self.inbox.recv() => match command {
+                command = next_command(&mut self.inbox, self.cancel_finished) => match command {
                     Some(command) => self.answer_during_turn(turn, command).await,
                     None => return Over::Stopping,
                 },
@@ -340,7 +343,10 @@ impl Session {
 
     /// Remembers what the agent has started, so that it can always be ended.
     async fn look(&mut self) {
-        if let Some(programs) = self.live.as_mut().and_then(|live| live.look()) {
+        // The scan needs the live agent. Let another worker run while it reads.
+        let programs =
+            tokio::task::block_in_place(|| self.live.as_mut().and_then(|live| live.look()));
+        if let Some(programs) = programs {
             self.hub.remember_programs(&self.id, programs).await;
         }
     }
@@ -403,7 +409,7 @@ impl Session {
                 choice,
                 reply,
             } => self.decide(turn, question, choice, reply).await,
-            Command::Cancel { reply } => {
+            Command::Cancel { reply, .. } => {
                 if self.run.is_some() {
                     self.save_stop().await;
                 }

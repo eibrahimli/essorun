@@ -49,8 +49,11 @@ use std::{
     fs, io,
     os::{fd::AsFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
+
+use tokio::sync::Mutex;
 
 /// What can go wrong. The texts are shown to the user.
 #[derive(Debug, thiserror::Error)]
@@ -235,34 +238,37 @@ impl Project {
         place::unmerged(self, workspace).await
     }
 
-    /// Commits everything in the workspace on its branch, as the user of this
-    /// machine. `None` when nothing changed. The files that were copied from the
-    /// user's folder are never committed. Git projects inside of the workspace
-    /// are left out too, and [`Self::unmerged`] still counts them.
+    /// Commits changes on the workspace branch as the user of this machine.
+    /// Uses saved work when there is a picture of the run. Copied files and
+    /// nested Git projects are left out. Returns `None` when nothing changed.
     pub async fn commit(&self, workspace: &Workspace, message: &str) -> Result<Option<String>> {
-        self.commit_changes(workspace, message, false).await
+        self.commit_if_running(workspace, message, Arc::new(Mutex::new(true)))
+            .await
     }
 
-    /// Commits the work of a run onto its current parent.
-    pub async fn commit_run(&self, workspace: &Workspace, message: &str) -> Result<Option<String>> {
-        self.commit_changes(workspace, message, true).await
-    }
-
-    async fn commit_changes(
+    /// Also returns `None` if the run stopped before Git began to write the commit.
+    pub async fn commit_if_running(
         &self,
         workspace: &Workspace,
         message: &str,
-        is_run: bool,
+        may_commit: Arc<Mutex<bool>>,
     ) -> Result<Option<String>> {
         let (project, workspace) = (self.clone(), workspace.clone());
         let message = message.to_owned();
-        to_the_end(async move { place::commit(&project, &workspace, &message, is_run).await }).await
+        to_the_end(async move { place::commit(&project, &workspace, &message, may_commit).await })
+            .await
     }
 
     /// Opens work after setup, or opens it again after a check.
     pub async fn begin_work(&self, workspace: &Workspace, after_setup: bool) -> Result<()> {
         let (project, workspace) = (self.clone(), workspace.clone());
         to_the_end(async move { place::begin_work(&project, &workspace, after_setup).await }).await
+    }
+
+    /// Resumes closed work after a user's request, keeping the last picture.
+    pub async fn resume_work(&self, workspace: &Workspace) -> Result<()> {
+        let (project, workspace) = (self.clone(), workspace.clone());
+        blocking(move || place::resume_work(&project, &workspace)).await
     }
 
     /// Closes work before the check. Reports whether it differs from the start.

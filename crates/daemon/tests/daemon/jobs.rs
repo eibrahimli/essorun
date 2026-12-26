@@ -55,7 +55,15 @@ impl Jobs {
         Self::on(Machine::new(), check, limits)
     }
 
-    pub fn on(mut machine: Machine, check: Option<&str>, limits: Value) -> Self {
+    pub fn on(machine: Machine, check: Option<&str>, limits: Value) -> Self {
+        let project = ProjectSettings {
+            check: check.map(Into::into),
+            ..machine.project_settings()
+        };
+        Self::with_project(machine, project, limits)
+    }
+
+    pub fn with_project(mut machine: Machine, settings: ProjectSettings, limits: Value) -> Self {
         for (name, value) in limits.as_object().unwrap() {
             machine.settings["limits"][name] = value.clone();
         }
@@ -76,10 +84,6 @@ impl Jobs {
         let mut jobs = Self { machine };
         jobs.set_clock(0);
         jobs.machine.start();
-        let settings = ProjectSettings {
-            check: check.map(Into::into),
-            ..jobs.machine.project_settings()
-        };
         let added = jobs.machine.ask(Request::AddProject(settings));
         assert_eq!(added, Reply::Done);
         jobs
@@ -202,6 +206,14 @@ impl Jobs {
             anyway: true,
         };
         assert_eq!(self.machine.ask(delete), Reply::Done);
+    }
+
+    /// The run is at its end, or waits for the user.
+    pub fn over_or_stopped(&self, job: &JobSettings) -> RunInfo {
+        eventually("the run is over or stopped", || {
+            self.last_run(job)
+                .filter(|run| run.state.is_over() || run.state == RunState::Interrupted)
+        })
     }
 
     /// Waits until nothing more happens in the newest run.
@@ -534,7 +546,7 @@ fn the_agent_gets_two_chances_to_correct_a_failed_check() {
     jobs.add(&job);
     jobs.set_clock(15);
     let run = jobs.wait_for(&job, RunState::Finished);
-    assert_eq!(jobs.files(&run), ["checks", "corrected", "new"]);
+    assert_eq!(jobs.files(&run), ["corrected", "new"]);
     let messages = jobs.machine.messages();
     assert_eq!(messages.len(), 3, "{messages:#?}");
     let told = &messages[1];
@@ -623,9 +635,8 @@ fn an_interrupted_run_goes_on_only_after_continue() {
         folder.join("check-report.txt").exists().then_some(())
     });
     jobs.cancel(&session);
-    jobs.wait_for(&job, RunState::Interrupted);
     // Only the check runs again, and the agent is not asked.
-    std::fs::write(jobs.machine.info(&session).workspace.join("checked"), "").unwrap();
+    std::fs::write(folder.join("checked"), "").unwrap();
     jobs.go_on(&session);
     let run = jobs.wait_for(&job, RunState::Finished);
     assert_eq!(jobs.files(&run), ["checked", "more", "new"]);
@@ -694,34 +705,30 @@ fn a_run_goes_on_after_a_restart() {
     assert!(messages[1].contains("Do not repeat what is done"));
 }
 
-/// Git goes on when the user stops the run in the middle of the commit. The agent
-/// must not change the files while Git still reads them.
+/// A stopped commit leaves the branch alone and takes hand edits on retry.
 #[test]
-fn the_agent_waits_for_a_commit_that_was_stopped() {
+fn a_stopped_commit_includes_hand_edits_on_retry() {
     let jobs = Jobs::new(None, json!({}));
     let job = job("write .gitattributes new filter=slow\nwrite new first");
-    jobs.git(&["config", "filter.slow.clean", "sleep 1; cat"]);
+    let begun = jobs.machine.folder().join("commit-begun");
+    let slow = format!("touch '{}'; sleep 2; cat", begun.display());
+    jobs.git(&["config", "filter.slow.clean", &slow]);
     jobs.add(&job);
     jobs.set_clock(15);
     let run = jobs.wait_for(&job, RunState::Committing);
     let session = run.session.clone().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    let cancel = Request::Cancel {
-        session: session.clone(),
-    };
-    assert_eq!(jobs.machine.ask(cancel), Reply::Done);
+    let folder = jobs.machine.info(&session).workspace;
+    eventually("the commit has begun", || begun.exists().then_some(()));
+    jobs.cancel(&session);
+    std::fs::write(folder.join("new"), "second\n").unwrap();
     let run = jobs.wait_for(&job, RunState::Failed);
     assert_eq!(reason(&run), "You stopped it.");
-    // The run is over, so this is a normal message.
-    jobs.machine.say(&session, "write new second");
-    jobs.machine.wait_for_word(&session, "new");
-    jobs.machine.wait_for(&session, SessionState::Ready);
+    assert!(jobs.files(&run).is_empty());
     let branch = run.branch.as_deref().unwrap();
-    assert_eq!(jobs.git(&["show", &format!("{branch}:new")]), "first");
-    // The commit is there already, and only once.
     assert!(matches!(jobs.retry(&run), Reply::Run(_)));
     let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
     assert_eq!(run.commit, Some(jobs.git(&["rev-parse", branch])));
+    assert_eq!(jobs.git(&["show", &format!("{branch}:new")]), "second");
     let new = format!("main..{branch}");
     assert_eq!(jobs.git(&["rev-list", "--count", &new]), "1");
 }

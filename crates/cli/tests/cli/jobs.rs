@@ -255,15 +255,13 @@ fn run_without_a_commit(machine: &Machine, job: &str, before: usize) -> String {
 }
 
 fn commits_work(machine: &Machine, work: bool) {
-    for setting in [
-        ["commit.gpgSign", if work { "false" } else { "true" }],
-        ["gpg.program", "/bin/false"],
-    ] {
-        let mut git = Command::new("git");
-        git.arg("config").args(setting);
-        let git = git.current_dir(machine.home().join("my-app")).status();
-        assert!(git.unwrap().success());
-    }
+    // Git cannot commit without a name. An explicit empty value
+    // also overrides any identity in the configuration outside this sample.
+    let git = Command::new("git")
+        .args(["config", "user.name", if work { "Test" } else { "" }])
+        .current_dir(machine.home().join("my-app"))
+        .status();
+    assert!(git.unwrap().success());
 }
 
 /// The history of a run says how its last step can be tried again. This must also

@@ -68,7 +68,7 @@ planned → preparing workspace → agent working → check (optional) → commi
 
 Each step is saved before it starts. A job can also end as failed, skipped or interrupted, or wait for you. The rules for times and missed jobs are in [decision 0015](decisions/0015-schedule-rules.md), and what happens with the result is in [decision 0016](decisions/0016-job-results.md).
 
-The commit holds what the agent changed, and what you changed by hand after the run stopped. Files that the setup or the check made stay in the workspace. So a check can pass because of a file that is not in the commit.
+The commit holds what the agent changed and what you changed by hand while the agent worked or after the run stopped. Files that the setup or the check made stay in the workspace. So a check can pass because of a file that is not in the commit.
 
 ## When something goes wrong
 

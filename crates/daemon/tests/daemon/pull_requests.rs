@@ -542,10 +542,10 @@ fn what_the_check_leaves_behind_is_not_the_work_of_the_agent() {
 
 #[test]
 fn setup_output_alone_makes_no_pull_request() {
-    let jobs = Jobs::new(None, json!({}));
-    let mut project = jobs.machine.project_settings();
+    let machine = Machine::new();
+    let mut project = machine.project_settings();
     project.setup = Some("echo x > setup-report.txt".into());
-    assert_eq!(jobs.machine.ask(Request::AddProject(project)), Reply::Done);
+    let jobs = Jobs::with_project(machine, project, json!({}));
     let job = pull_request("say there is nothing to do");
     jobs.add(&job);
     let session = jobs.run_now(&job);
@@ -556,6 +556,209 @@ fn setup_output_alone_makes_no_pull_request() {
     let workspace = jobs.machine.info(&session).workspace;
     assert!(workspace.join("setup-report.txt").exists());
     jobs.machine.wait_for_word(&session, "setup-report.txt");
+}
+
+#[test]
+fn newly_visible_setup_files_stay_out_of_the_pull_request() {
+    let machine = Machine::new();
+    let folder = machine.project();
+    std::fs::write(folder.join(".gitignore"), ".env\ndata/\n").unwrap();
+    git(&folder, &["add", ".gitignore"]);
+    git(&folder, &["commit", "-m", "Ignore setup data"]);
+    let mut project = machine.project_settings();
+    project.setup = Some("mkdir data; echo setup > data/from-setup".into());
+    let jobs = Jobs::with_project(machine, project, json!({}));
+
+    let job = pull_request("write .gitignore .env");
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(run.pull_request.as_deref(), Some(PULL));
+    let remote = jobs.machine.home().join("remote.git");
+    let commit = run.commit.as_deref().unwrap();
+    assert_eq!(
+        git(
+            &remote,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", commit]
+        ),
+        ".gitignore"
+    );
+    jobs.machine.wait_for_word(
+        &session,
+        "Changes from setup or checks stayed in the workspace (\"data/from-setup\").",
+    );
+}
+
+/// With a file `slow`, Git needs five seconds more to read a changed file.
+fn slow_git(jobs: &Jobs) {
+    let slow = jobs.machine.home().join("slow");
+    let started = jobs.machine.home().join("slow-git-started");
+    let clean = format!(
+        "if test -e '{}'; then touch '{}'; sleep 5; fi; cat",
+        slow.display(),
+        started.display()
+    );
+    jobs.git(&["config", "filter.slow.clean", &clean]);
+    let info = jobs.machine.project().join(".git/info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("attributes"), "* filter=slow\n").unwrap();
+}
+
+#[test]
+fn a_hand_edit_right_after_cancel_is_in_the_commit() {
+    let check = "echo x > check-report; test -e checked || sleep 60";
+    let jobs = Jobs::new(Some(check), json!({}));
+    slow_git(&jobs);
+    let mut job = pull_request("write new x");
+    job.check = true;
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::Checking);
+    let folder = jobs.machine.info(&session).workspace;
+    eventually("the check wrote its report", || {
+        folder.join("check-report").exists().then_some(())
+    });
+    let slow = jobs.write("slow", "");
+
+    jobs.cancel(&session);
+    std::fs::write(folder.join("checked"), "by hand\n").unwrap();
+    std::fs::remove_file(slow).unwrap();
+    jobs.go_on(&session);
+
+    let run = jobs.wait_for(&job, RunState::Finished);
+    assert_eq!(jobs.files(&run), ["checked", "new"]);
+}
+
+/// The user stops the check, and the daemon dies before the answer. The work of
+/// Git after the stop can take minutes in a large project.
+#[test]
+fn a_stopped_check_never_publishes_when_the_daemon_dies_during_the_stop() {
+    for crash in [true, false] {
+        let machine = Machine::new();
+        let home = machine.home().to_owned();
+        let check = format!(
+            "echo x > check-report; test -e {}/passes || sleep 60",
+            home.display()
+        );
+        let mut jobs = Jobs::on(machine, Some(&check), json!({"stop": 1000}));
+        slow_git(&jobs);
+
+        let mut job = pull_request("write new x");
+        job.check = true;
+        jobs.add(&job);
+        let session = jobs.run_now(&job);
+        jobs.wait_for(&job, RunState::Checking);
+        let folder = jobs.machine.info(&session).workspace;
+        eventually("the check runs", || {
+            folder.join("check-report").exists().then_some(())
+        });
+        jobs.write("slow", "");
+        let mut device = jobs.machine.device();
+        let cancel = serde_json::to_string(&Request::Cancel { session }).unwrap();
+        device.send(format!("{cancel}\n").as_bytes());
+        eventually("Git reads the workspace", || {
+            home.join("slow-git-started").exists().then_some(())
+        });
+        assert_eq!(jobs.last_run(&job).unwrap().state, RunState::Interrupted);
+        if crash {
+            jobs.machine.kill();
+        } else {
+            let (ended, time) = jobs.machine.stop();
+            assert!(
+                ended.success() && time < std::time::Duration::from_secs(4),
+                "{ended} after {time:?}"
+            );
+        }
+        std::fs::remove_file(home.join("slow")).unwrap();
+        jobs.write("passes", "");
+        jobs.machine.start();
+        let run = jobs.over_or_stopped(&job);
+        assert_eq!((run.state, jobs.pushed().len()), (RunState::Interrupted, 0));
+        assert!(jobs.files(&run).is_empty());
+        assert!(jobs.read("pulls.log").is_empty());
+        jobs.go_on(&run.session.unwrap());
+        let run = jobs.wait_for(&job, RunState::Finished);
+        assert_eq!(jobs.files(&run), ["new"]);
+    }
+}
+
+#[test]
+fn the_daemon_answers_while_it_opens_the_work_of_old_runs() {
+    let check = "echo x > locked; chmod 000 locked; exit 1";
+    let mut jobs = Jobs::new(Some(check), json!({}));
+    slow_git(&jobs);
+    let mut job = pull_request("write new x");
+    job.check = true;
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::Failed);
+    let folder = jobs.machine.info(&session).workspace;
+    std::fs::remove_file(folder.join("locked")).unwrap();
+    jobs.machine.stop();
+    jobs.write("slow", "");
+    let began = std::time::Instant::now();
+    jobs.machine.start();
+    let time = began.elapsed();
+    assert!(time < std::time::Duration::from_secs(4), "{time:?}");
+}
+
+/// The check leaves a file that Git cannot read, so the work cannot be opened
+/// again at once. The user removes it, repairs the rest by hand, and tries again.
+#[test]
+fn what_the_user_repairs_before_a_retry_is_in_the_commit() {
+    let check = "test -e fixed || { echo x > locked; chmod 000 locked; exit 1; }";
+    let jobs = Jobs::new(Some(check), json!({}));
+    let mut job = pull_request("write new x");
+    job.check = true;
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    let folder = jobs.machine.info(&session).workspace;
+    std::fs::remove_file(folder.join("locked")).unwrap();
+    std::fs::write(folder.join("fixed"), "by hand\n").unwrap();
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    let run = jobs.wait_for(&job, RunState::Finished);
+    assert_eq!(jobs.files(&run), ["fixed", "new"]);
+}
+
+#[test]
+fn continue_counts_hand_repairs_when_the_stopped_check_left_work_closed() {
+    for still_locked in [false, true] {
+        let check = "test -e fixed || { echo x > locked; chmod 000 locked; sleep 60; }";
+        let jobs = Jobs::new(Some(check), json!({}));
+        let mut job = pull_request("write new x");
+        job.check = true;
+        jobs.add(&job);
+        let session = jobs.run_now(&job);
+        jobs.wait_for(&job, RunState::Checking);
+        let folder = jobs.machine.info(&session).workspace;
+        eventually("the check made an unreadable file", || {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = folder.join("locked").metadata().ok()?.permissions().mode();
+            (mode & 0o777 == 0).then_some(())
+        });
+        jobs.cancel(&session);
+        jobs.wait_for(&job, RunState::Interrupted);
+        jobs.machine
+            .wait_for_word(&session, "could not reopen the work");
+
+        // A retry of the step must fail before the check runs while Git cannot read it.
+        std::fs::write(folder.join("fixed"), "by hand\n").unwrap();
+        if still_locked {
+            jobs.go_on(&session);
+            let failed = jobs.wait_for(&job, RunState::Failed);
+            assert!(reason(&failed).contains("locked"), "{failed:?}");
+            assert!(jobs.pushed().is_empty());
+            assert!(failed.commit.is_none());
+            std::fs::remove_file(folder.join("locked")).unwrap();
+            assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+        } else {
+            std::fs::remove_file(folder.join("locked")).unwrap();
+            jobs.go_on(&session);
+        }
+        let run = jobs.wait_for(&job, RunState::Finished);
+        assert_eq!(jobs.files(&run), ["fixed", "new"]);
+    }
 }
 
 #[test]

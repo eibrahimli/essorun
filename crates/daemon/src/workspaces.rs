@@ -6,13 +6,14 @@
 use std::{
     path::{Path, PathBuf},
     pin::Pin,
+    sync::Arc,
 };
 
 use essorun_workspace::{
     Project, Remote, Result, Source, Unmerged, Workspace,
     fence::{Fence, Outcome},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex, oneshot};
 
 pub async fn stop_when_asked(stop: Option<oneshot::Receiver<()>>) {
     if let Some(stop) = stop {
@@ -62,6 +63,7 @@ pub trait Workspaces: Send + Sync {
         project: &'a Project,
         workspace: &'a Workspace,
         message: &'a str,
+        may_commit: Arc<Mutex<bool>>,
     ) -> Later<'a, Option<String>>;
 
     fn run<'a>(
@@ -125,8 +127,9 @@ impl Workspaces for RealWorkspaces {
         project: &'a Project,
         workspace: &'a Workspace,
         message: &'a str,
+        may_commit: Arc<Mutex<bool>>,
     ) -> Later<'a, Option<String>> {
-        Box::pin(project.commit_run(workspace, message))
+        Box::pin(project.commit_if_running(workspace, message, may_commit))
     }
 
     fn run<'a>(

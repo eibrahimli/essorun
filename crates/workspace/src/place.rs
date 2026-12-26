@@ -12,7 +12,10 @@ use std::{
         fs::{DirBuilderExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
+
+use tokio::sync::Mutex;
 
 use crate::{
     Error, Project, Result, Source, Unmerged, Workspace, blocking,
@@ -395,7 +398,7 @@ pub async fn commit(
     project: &Project,
     workspace: &Workspace,
     message: &str,
-    is_run: bool,
+    may_commit: Arc<Mutex<bool>>,
 ) -> Result<Option<String>> {
     let what = "commit";
     let cannot = |reason: String| Error::Git { what, reason };
@@ -426,16 +429,11 @@ pub async fn commit(
             workspace.branch
         )));
     };
-    let work = Work {
-        project,
-        workspace,
-        own: &own,
-    };
-    let saved = if is_run { work.load()? } else { None };
-    let (tree, staged) = match saved {
+    let work = work(project, workspace, &own);
+    let (tree, staged) = match work.load()? {
         Some(state) => {
             let state = work.end(Some(state)).await?;
-            (work.on_parent(&state.tree, &parent).await?, None)
+            (work.on_parent(&state, &parent).await?, None)
         }
         None => {
             let staged = look(project, &folder, &own, &parent).await?.stage().await?;
@@ -444,11 +442,7 @@ pub async fn commit(
                 return Ok(None);
             }
             staged.keep(project).await?;
-            if is_run && parent != workspace.start {
-                (work.on_parent(&staged.tree, &parent).await?, None)
-            } else {
-                (staged.tree.clone(), Some(staged))
-            }
+            (staged.tree.clone(), Some(staged))
         }
     };
     if staged.is_none() {
@@ -458,6 +452,11 @@ pub async fn commit(
         work.keep_tree(&tree, &parent).await?;
     }
 
+    // Saving a stop and writing the commit cannot overlap.
+    let may_commit = may_commit.lock().await;
+    if !*may_commit {
+        return Ok(None);
+    }
     let mut message = message.replace('\0', "");
     if !message.ends_with('\n') {
         message.push('\n');
@@ -473,6 +472,7 @@ pub async fn commit(
         &["update-ref", "-m", "commit", &full_name, &new, &parent],
     )
     .await?;
+    drop(may_commit);
     // The commit is done, and the next one does not need this. So a problem here
     // does not matter.
     match staged {
@@ -488,24 +488,27 @@ pub async fn commit(
     Ok(Some(new))
 }
 
-pub async fn begin_work(project: &Project, workspace: &Workspace, after_setup: bool) -> Result<()> {
-    let own = find(project, workspace)?;
+fn work<'a>(project: &'a Project, workspace: &'a Workspace, own: &'a Path) -> Work<'a> {
     Work {
         project,
         workspace,
-        own: &own,
+        own,
     }
-    .begin(after_setup)
-    .await
+}
+
+pub async fn begin_work(project: &Project, workspace: &Workspace, after_setup: bool) -> Result<()> {
+    let own = find(project, workspace)?;
+    work(project, workspace, &own).begin(after_setup).await
+}
+
+pub fn resume_work(project: &Project, workspace: &Workspace) -> Result<()> {
+    let own = find(project, workspace)?;
+    work(project, workspace, &own).resume()
 }
 
 pub async fn end_work(project: &Project, workspace: &Workspace) -> Result<bool> {
     let own = find(project, workspace)?;
-    let work = Work {
-        project,
-        workspace,
-        own: &own,
-    };
+    let work = work(project, workspace, &own);
     let state = work.end(work.load()?).await?;
     Ok(state.tree != work.start_tree().await?)
 }
@@ -516,13 +519,7 @@ pub async fn left_out(
     commit: &str,
 ) -> Result<Vec<PathBuf>> {
     let own = find(project, workspace)?;
-    Work {
-        project,
-        workspace,
-        own: &own,
-    }
-    .left_out(commit)
-    .await
+    work(project, workspace, &own).left_out(commit).await
 }
 
 pub async fn remove(project: &Project, workspace: &Workspace) -> Result<()> {

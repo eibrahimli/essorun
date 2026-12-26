@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicU32, Ordering},
     },
     time::Duration,
@@ -28,7 +28,7 @@ use nix::{
     unistd::Pid,
 };
 use serde::Deserialize;
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex, oneshot};
 
 use crate::{
     agents::Agents,
@@ -204,8 +204,11 @@ impl Workspaces for PlainWorkspaces {
         project: &'a Project,
         workspace: &'a Workspace,
         message: &'a str,
+        may_commit: Arc<Mutex<bool>>,
     ) -> Later<'a, Option<String>> {
-        Box::pin(without_fence(project.commit_run(workspace, message)))
+        Box::pin(without_fence(
+            project.commit_if_running(workspace, message, may_commit),
+        ))
     }
 
     fn run<'a>(

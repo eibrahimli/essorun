@@ -10,14 +10,15 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
-    fs::{self, File},
-    io::{Read, Seek},
+    fs::{self, File, Metadata},
+    io::{Read, Seek, Write},
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -187,7 +188,6 @@ impl<'a> Fenced<'a> {
             .try_with(|plain| *plain)
             .unwrap_or(false)
         {
-            use std::io::Write;
             let mut command = git::clean_command(&inside.program);
             command
                 .args(&inside.args)
@@ -414,6 +414,49 @@ async fn entries(git: &Git, tree: &str) -> Result<HashMap<Vec<u8>, Vec<u8>>> {
 }
 
 impl<'a> Look<'a> {
+    pub async fn ignored(&self) -> Result<Ignored> {
+        let script = r#""$0" ls-files -o -i --exclude-standard -z"#;
+        let names = self.git.read(READ, script, &[]).await?;
+        if names.is_empty() {
+            return Ok(Ignored::new());
+        }
+        let folder = self.git.fence.workspace.clone();
+        let mark = self.git.scratch.0.join("tick");
+        crate::blocking(move || {
+            let ignored = parts(&names)
+                .filter_map(|path| Some((path.to_vec(), ignored_stamp(&folder, path)?)))
+                .collect();
+            wait_for_tick(&mark, &ignored)?;
+            Ok(ignored)
+        })
+        .await
+    }
+
+    async fn omit_ignored(&mut self, known: &Ignored, before: &Picture) -> Result<Vec<Vec<u8>>> {
+        if known.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut omitted: HashSet<_> = self
+            .new
+            .iter()
+            .filter(|path| {
+                known.get(*path).is_some_and(|old| {
+                    ignored_stamp(&self.git.fence.workspace, path).as_ref() == Some(old)
+                })
+            })
+            .cloned()
+            .collect();
+        if omitted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let before = entries(&self.store, &before.tree).await?;
+        omitted.retain(|path| !before.contains_key(path));
+        self.new.retain(|path| !omitted.contains(path));
+        self.large.retain(|path, _| !omitted.contains(path));
+        self.without.extend(omitted.iter().cloned());
+        Ok(omitted.into_iter().collect())
+    }
+
     /// How many files would be lost with the workspace. Reads only files that
     /// were touched and are not large.
     pub async fn count(self) -> Result<u32> {
@@ -470,12 +513,16 @@ impl<'a> Look<'a> {
     }
 
     pub async fn picture(
-        self,
+        mut self,
         project: &Project,
-        previous: Option<&Picture>,
+        previous: &Picture,
         from_command: bool,
+        command_ignored: &Ignored,
     ) -> Result<Picture> {
-        let staged = self.stage_with(previous, from_command).await?;
+        if !from_command {
+            self.omit_ignored(command_ignored, previous).await?;
+        }
+        let staged = self.stage_with(Some(previous), from_command).await?;
         staged.keep(project).await?;
         Ok(Picture {
             tree: staged.tree,
@@ -484,11 +531,13 @@ impl<'a> Look<'a> {
     }
 
     pub async fn left_out(
-        self,
+        mut self,
         previous: &Picture,
         work: &str,
         committed: &str,
+        command_ignored: &Ignored,
     ) -> Result<Vec<PathBuf>> {
+        let omitted = self.omit_ignored(command_ignored, previous).await?;
         let staged = self.stage_with(Some(previous), true).await?;
         let script = r#"
             diff() { "$0" diff-tree -r --no-commit-id --name-only --no-renames --ignore-submodules=all -z "$1" "$2"; }
@@ -507,6 +556,7 @@ impl<'a> Look<'a> {
         let mut names: Vec<_> = names
             .filter(|path| work.contains(path))
             .chain(opaque.map(|(path, _)| path.as_slice()))
+            .chain(omitted.iter().map(Vec::as_slice))
             .map(|path| PathBuf::from(OsStr::from_bytes(path)))
             .collect();
         names.sort_unstable();
@@ -625,6 +675,47 @@ async fn only_known_filters(git: &Git) -> Result<bool> {
 /// to see that nothing changed takes too long. The list is in the Git folder of
 /// the project, which agents cannot change.
 pub type Large = HashMap<Vec<u8>, String>;
+
+pub type Ignored = HashMap<Vec<u8>, String>;
+
+fn ignored_stamp(folder: &Path, path: &[u8]) -> Option<String> {
+    let data = folder
+        .join(OsStr::from_bytes(path))
+        .symlink_metadata()
+        .ok()?;
+    (!data.is_dir()).then(|| {
+        format!(
+            "{}\t{} {} {} {} {}",
+            tick(&data),
+            data.ino(),
+            data.mode(),
+            data.len(),
+            data.mtime(),
+            data.mtime_nsec()
+        )
+    })
+}
+
+fn tick(data: &Metadata) -> String {
+    format!("{} {} {}", data.dev(), data.ctime(), data.ctime_nsec())
+}
+
+/// Wait out a shared timestamp tick on the same file system.
+fn wait_for_tick(path: &Path, ignored: &Ignored) -> Result<()> {
+    let mut mark = File::create(path)?;
+    let end = Instant::now() + Duration::from_secs(2);
+    let times: HashSet<_> = ignored
+        .values()
+        .filter_map(|stamp| stamp.split_once('\t').map(|(time, _)| time))
+        .collect();
+    let mut time = tick(&mark.metadata()?);
+    while times.contains(time.as_str()) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+        mark.write_all(b"\0")?;
+        time = tick(&mark.metadata()?);
+    }
+    Ok(())
+}
 
 pub struct Picture {
     pub tree: String,
