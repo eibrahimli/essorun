@@ -163,6 +163,7 @@ The phone apps, versions for Windows and Linux, moving a running session between
 - M1 tried these libraries, and the maintainer [chose them](../decisions/0065-gpui-kit-and-alacritty-terminal.md). Both have the Apache-2.0 licence:
   - [GPUI Kit](https://github.com/longbridge/gpui-kit) 1.1, without its ready-made look. It brings GPUI 0.3, the text box, long lists, tabs and splitting, Markdown, and tools that click through a window and take pictures.
   - [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) 0.26. It understands what a program writes into a terminal, and Essorun draws it. The other option, [`libghostty-vt`](https://github.com/uzaaft/libghostty-rs), needs one more compiler.
+- Dictation starts only in a real Mac app (`.app`), as the [proof](../results/mac-app-proof.md#tried-by-hand) showed. A test by hand that needs dictation has to use an `.app`.
 - The tools that click through the app are never in the installed version. With them, another program on the Mac could control the app.
 - The app never writes the text of a conversation into a log.
 - The libraries of the app are only for the Mac, so builds on Linux leave them out. On GitHub, the app gets a check of its own, which runs only when the app or a crate that it uses has changed. The general check leaves the app out.

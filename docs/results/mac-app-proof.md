@@ -8,10 +8,10 @@ Step M1 of the [plan](../plans/mac-app.md) asks [four questions](../plans/mac-ap
 | --- | --- |
 | **Look and speed.** Can GPUI draw the screens as they are in Figma, and does a long conversation move smoothly? | Yes. The main window is almost the same as its drawing. With four parts, 10,000 entries in each and four writing agents, the processor needs less than 8.3 ms for every picture, which is enough for 120 pictures a second |
 | **Terminals.** Do the agents' own terminals look right and react without a delay? | Yes. Codex and Claude Code both worked in it. The program itself adds about half a millisecond between a key and the finished picture |
-| **Writing.** Can the message box handle all letters, different keyboards and a pasted picture? | Letters and pictures: yes. Keyboards: the tests pass, but nobody has tried a real one yet. [Four points](#writing) are open |
-| **Resources.** Memory, opening and building? | Good. The window opens in about 0.1 s and the app needs 54 to 91 MB, both measured with a hidden window. A small change is built in 2 seconds |
+| **Writing.** Can the message box handle all letters, different keyboards and a pasted picture? | Letters and pictures: yes. Dictation starts, but only when the program is a real Mac app (`.app`). Other keyboards pass the tests, but nobody has tried one by hand. [Four points](#writing) are open |
+| **Resources.** Memory, opening and building? | Good. The window opens in 0.1 to 0.5 s. The app needs 54 to 91 MB, measured with a hidden window. A small change is built in 2 seconds |
 
-**No window was visible during these tests**, so that they did not disturb the work on this Mac. What this leaves open is in [Not tested](#not-tested), and the maintainer can [try it by hand](#try-it-yourself) in five minutes.
+**The measurements used a hidden window**, so that they did not disturb the work on this Mac. After that, the maintainer [tried the program by hand](#tried-by-hand). What is still open is in [Not tested](#not-tested).
 
 ## What was used
 
@@ -98,7 +98,7 @@ The text box of GPUI Kit is used, with a frame of our own. All of this passes in
 Four points are open. They come from reading the source of the libraries, and nobody has tried them on a real keyboard:
 
 1. **Hold a key for an accent.** While the small menu is open, Return sends the message too early.
-2. **Korean and dictation.** macOS changes text that was already written. This can put the cursor or a syllable in the wrong place.
+2. **Korean and dictation.** Dictation starts, but macOS changes text that was already written. This can put the cursor or a syllable in the wrong place.
 3. **Arabic and Hebrew.** The left and right arrows go the wrong way for the eye.
 4. **Text and picture together.** When a website copies both, only the text arrives. From several pictures copied at once, only the first arrives.
 
@@ -106,7 +106,7 @@ Four points are open. They come from reading the source of the libraries, and no
 
 | What | Result |
 | --- | --- |
-| Until the window is there | median 0.10 to 0.13 s, the first start after a build about 0.5 s |
+| Until the window is there, hidden | median 0.10 to 0.13 s, the first start after a build about 0.5 s |
 | Memory, one part | 54 MB |
 | Memory, four parts | 57 MB |
 | Memory, one part with 10,000 entries | 78 MB |
@@ -124,11 +124,33 @@ Four points are open. They come from reading the source of the libraries, and no
 
 **Suggested limits for the later steps**, all for the optimised build: 8.3 ms for a picture, 5 ms from a key to the finished picture in the program itself, 0.5 s until the window is there, and 200 MB with four long conversations. They leave room for the real pages.
 
+## Tried by hand
+
+The maintainer tried the optimised build in a visible window, with four parts and 10,000 entries in each.
+
+| What | Result |
+| --- | --- |
+| Scroll with the trackpad | Smooth |
+| Paste a real screenshot | Works. The small preview cannot be opened large. This is not needed for now |
+| Drag a session from the list, or a tab of a lower part | Splits the window |
+| Drag a tab of the top row | At first, the whole window moved. This is repaired |
+| Drag the empty place beside the top tabs | Moves the window |
+| Dictation, with the plain program started from a terminal | Does not start, although the **Edit** menu shows it |
+| Dictation, with the same program as a real Mac app (`.app`) | Starts |
+| Time until the window is there | 0.41 s at the first start, then 0.14 and 0.18 s |
+| Time between two pictures | Median 8.3 ms, which is 120 pictures a second |
+
+- **The top row of tabs** lies where macOS moves a window. Now the app decides itself what is moved. A hidden window cannot show this kind of mistake.
+- **Dictation needs a real Mac app.** So a later test of it has to use an `.app`, not the plain program. The program also has an **Edit** menu now. Whether dictation needs this menu too was not tried.
+- **Some pictures came after 33 ms.** GPUI draws only 30 pictures a second while another window is in front. This is probably the reason, because the numbers also count that time.
+- **One pause of 2.7 s** without a new picture was measured. Its reason is not known. Moving the window or another window in front of it could be the reason.
+
 ## Not tested
 
-- **A visible window:** how smooth it feels, a real trackpad, and how much memory the pictures of the window need.
-- **A real keyboard:** other keyboards, Pinyin, accents, dictation and the emoji picker.
-- **The clipboard of the Mac:** a real screenshot, and files from the Finder.
+- **Memory of a visible window.**
+- **A real keyboard:** other keyboards, Pinyin, accents and the emoji picker.
+- **Dictation of a longer text,** and whether the cursor stays in the right place.
+- **Files from the Finder** on the real clipboard.
 - **The screen reader.** The parts of the message box have names, but VoiceOver was not tried.
 - **Other Macs,** older versions of macOS, and a screen with 60 pictures a second.
 - **Long work** of an agent in the terminal, and four terminals at once.
@@ -153,6 +175,8 @@ cargo run --release -- terminal --report
 cargo run --release -- terminal --folder <a small test project> -- codex -m gpt-6-luna
 cargo run --release -- terminal --folder <a small test project> -- claude --model haiku
 ```
+
+Dictation needs a real Mac app: a folder `Proof.app/Contents` with an `Info.plist`, and with the built program in `MacOS`. The proof does not make it by itself.
 
 `--light` shows the light version. These commands repeat the measurements:
 
