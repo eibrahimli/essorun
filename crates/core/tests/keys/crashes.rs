@@ -130,6 +130,8 @@ fn every_older_server_can_be_repaired() {
         assert_eq!(read, Err(Refused::Older));
         let links = w.mac.list.links(server.head().number());
         server.catch_up(&links).unwrap();
+        // It can stop here too.
+        let mut server = ServerState::from_bytes(&server.to_bytes()).unwrap();
         server.apply(&change).unwrap();
         for who in [&w.mac, &w.tablet, &w.vps] {
             let read = who.list.follow(&who.keys, &who.view(&server), None);

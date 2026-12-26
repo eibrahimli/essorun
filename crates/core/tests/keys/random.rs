@@ -302,7 +302,7 @@ impl Game {
                     _ => link.devices.push(new),
                 }
             }
-            4 => drop(link.devices.remove(one)),
+            4 if link.devices.len() > 1 => drop(link.devices.remove(one)),
             5 => link.machines.clear(),
             6 => {
                 let new = RecoveryKey::random();
@@ -332,7 +332,7 @@ impl Game {
                 link.before = self.branches[other].head().name().to_bytes();
             }
             10 => link.number += 1,
-            11 => {
+            11 if link.devices.len() > 1 => {
                 let device = link.devices.remove(one);
                 link.machines.push(device);
             }
