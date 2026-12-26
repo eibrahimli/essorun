@@ -226,7 +226,7 @@ fn a_new_member_names_who_added_it() {
     }
 }
 
-/// Review 3, fault 1. The phone puts its own lock key next to the tablet, and
+/// The phone puts its own lock key next to the tablet, and
 /// would read the letters for the tablet after its removal.
 #[test]
 fn a_member_never_changes() {
@@ -269,7 +269,7 @@ fn main_again(edit: &Edit<'_>) -> Edit<'static> {
     }
 }
 
-/// Review 4, fault 1. One id belongs to one signer for ever, and somebody who
+/// One id belongs to one signer for ever, and somebody who
 /// left does not come back: not with the old keys, not with the old id, and also
 /// not when a device in the wrong hands wants it.
 #[test]
@@ -334,7 +334,7 @@ fn an_id_and_keys_count_only_once() {
     refused(&w, forged, None, BAD);
 }
 
-/// Review 4, faults 2 and 3. A link with many new members costs everybody much
+/// A link with many new members costs everybody much
 /// time, for ever.
 #[test]
 fn a_link_brings_at_most_one_new_member() {
@@ -498,7 +498,7 @@ fn a_chain_begins_with_link_1() {
     assert_eq!(with(&[]), Err(Refused::NotReadable));
 }
 
-/// Review 4, fault 19, and the rule of one id and one signer in a new start.
+/// Also the rule of one id and one signer in a new start.
 #[test]
 fn the_first_link_has_rules_too() {
     let mut w = World::new();
@@ -565,7 +565,7 @@ fn a_single_changed_bit_in_a_link_is_noticed() {
     assert!(w.mac.list.follow(&w.mac.keys, &show(good), None).is_ok());
 }
 
-/// Old fault 1. The phone and the server use the tablet, which was off. The
+/// The phone and the server use the tablet, which was off. The
 /// tablet is honest, and only adds a watch.
 #[test]
 fn a_removed_phone_does_not_come_back_through_a_device_that_was_off() {
@@ -595,7 +595,7 @@ fn a_removed_phone_does_not_come_back_through_a_device_that_was_off() {
     }
 }
 
-/// From the fourth review. The removed phone adds the same new one in its own
+/// The removed phone adds the same new one in its own
 /// branch, and the server shows this one, or both of them mixed.
 #[test]
 fn a_new_member_cannot_be_shown_a_branch_with_a_removed_phone() {
@@ -642,7 +642,7 @@ fn the_server_alone_cannot_undo_a_removal() {
     }
 }
 
-/// Review 3, faults 8 and 8b. The phone fills everything that has an end. Its
+/// The phone fills everything that has an end. Its
 /// removal still works, together with everybody that it added.
 #[test]
 fn a_bad_phone_cannot_make_a_removal_impossible() {
@@ -747,7 +747,7 @@ fn an_honest_device_is_told_what_does_not_work() {
     let stranger = w.mac.list.change(&SigningKey::random(), Edit::NewMain);
     assert_eq!(stranger, Err(CannotLock::OtherSigner));
 
-    // Old fault 12: the signer of the words. More in the test for used ids.
+    // The signer of the words. More in the test for used ids.
     let words = Known {
         device: w.words.public(),
         ..new
@@ -757,7 +757,7 @@ fn an_honest_device_is_told_what_does_not_work() {
     w.mac.follow(&w.server).unwrap();
 }
 
-/// Old fault 11. The old chain does not count in the new one, and the other way
+/// The old chain does not count in the new one, and the other way
 /// round.
 #[test]
 fn a_new_start_is_another_chain() {

@@ -599,7 +599,7 @@ fn a_secret_is_never_shown() {
     let shown = format!("{:?} {:?}", phone.list, t.keys);
     assert!(shown.contains("LockKey(secret)"));
     assert!(shown.contains("SessionKey(secret)"));
-    // Review 4, fault 18. The names are private too.
+    // The names are private too.
     let changes = phone.list.changes_since(0);
     let shown = format!("{shown} {changes:?} {:?} {:?}", phone.known, t.new);
     assert!(shown.contains("Name(private)"));

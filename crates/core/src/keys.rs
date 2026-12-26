@@ -30,8 +30,9 @@ use crate::{
     sign::Label,
 };
 
-/// Each change goes up by one at most, so nobody can ever reach this.
-const MOST_EPOCHS: u64 = u64::MAX / 2;
+/// Each change goes up by one at most, so only somebody who begins a chain with a
+/// very large number reaches this. A new start begins again with 1 then.
+pub(crate) const MOST_EPOCHS: u64 = u64::MAX / 2;
 
 const MAIN_NAME: Label = Label::new("essorun/main-name/1");
 

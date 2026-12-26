@@ -72,7 +72,7 @@ pub fn runs(from: &Person, on: &Person) -> Result<Command, Refused> {
     run(on, &order, NOW, &mut SeenInMemory::default())
 }
 
-/// Review 3, fault 9. The machine starts again at night. The job of 07:15 can
+/// The machine starts again at night. The job of 07:15 can
 /// write, and a command counts.
 #[test]
 fn a_daemon_goes_on_after_a_restart_with_nobody_near() {
@@ -83,7 +83,7 @@ fn a_daemon_goes_on_after_a_restart_with_nobody_near() {
     assert_eq!(session.read(&w.mac.list).unwrap(), ["the job of 07:15"]);
 }
 
-/// Review 4, fault 11. The machine was off. First the phone was removed, and then
+/// The machine was off. First the phone was removed, and then
 /// the machine. It obeys nobody any more, also after a restart, and also when a
 /// bad server passes on what an old device sends.
 #[test]
@@ -116,7 +116,7 @@ fn a_removed_machine_obeys_nobody() {
     assert_eq!(refused, Err(CannotLock::OtherSigner));
 }
 
-/// Review 4, fault 14. An old tablet has a clock that is 5 years ahead, and the
+/// An old tablet has a clock that is 5 years ahead, and the
 /// clock of the machine is wrong for a moment too, maybe in the same way. After
 /// that, everybody else can still give orders, and the old ones never run.
 #[test]
@@ -145,7 +145,7 @@ fn a_wrong_clock_makes_no_machine_deaf() {
     }
 }
 
-/// Review 4, fault 12. The disk was full. The daemon does what the comment of
+/// The disk was full. The daemon does what the comment of
 /// [`SeenCommands`] says: it keeps the id in memory.
 #[test]
 fn a_command_that_could_not_be_saved_does_not_run_later() {
@@ -169,7 +169,7 @@ fn a_command_that_could_not_be_saved_does_not_run_later() {
     assert!(matches!(again, Err(Refused::Repeated(_))));
 }
 
-/// Review 3, fault 10, and old fault 16. Nothing vouches for a machine from a
+/// Nothing vouches for a machine from a
 /// backup. It is like a machine that did not hear of the removal yet, until the
 /// server shows it the links that it had already.
 #[test]
@@ -192,7 +192,7 @@ fn a_daemon_from_a_backup_hears_of_the_removal_again() {
     assert!(runs(&w.mac, &w.vps).is_ok());
 }
 
-/// Review 3, fault 17. The Mac has a newer list, so the machine refuses. The
+/// The Mac has a newer list, so the machine refuses. The
 /// server keeps the command, and sends it again when the machine has the list.
 #[test]
 fn a_command_that_was_refused_does_not_run_later() {

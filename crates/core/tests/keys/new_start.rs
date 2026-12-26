@@ -122,7 +122,7 @@ fn a_new_start_with_the_words_keeps_everything() {
     );
 }
 
-/// Review 4, fault 4. The phone was the first device of the user, so its program
+/// The phone was the first device of the user, so its program
 /// made the words. It is not in the new chain, but the words open everything.
 #[test]
 fn a_new_start_does_not_take_words_that_somebody_outside_knows() {
@@ -155,7 +155,7 @@ fn a_new_start_does_not_take_words_that_somebody_outside_knows() {
     assert!(mac.start_again(&second).is_ok());
 }
 
-/// Review 4, fault 2. Everybody is honest. The Mac was off when the tablet set
+/// Everybody is honest. The Mac was off when the tablet set
 /// the VPS up again and removed the Mac. Then the tablet breaks. The Mac could
 /// read the session, and starts again with everything that it had.
 #[test]
@@ -221,7 +221,7 @@ fn a_new_start_after_a_bad_phone_opens_the_old_sessions() {
     assert_eq!(server.role(fake.signer()), Some(Role::Removed));
 }
 
-/// Review 4, fault 6. Everybody is honest. The server comes back from a backup,
+/// Everybody is honest. The server comes back from a backup,
 /// and the tablet, which was off, makes a change first. The Mac must pair again.
 /// It could read the session before.
 #[test]
@@ -300,7 +300,7 @@ fn somebody_with(like: &Person) -> Person {
     }
 }
 
-/// Review 4, fault 7. The Mac makes a new main key, and the answer of the server
+/// The Mac makes a new main key, and the answer of the server
 /// gets lost. The VPS uses the key at once. The phone makes the next link, and
 /// leaves this key out.
 #[test]

@@ -67,7 +67,10 @@ use crate::{
     CannotLock, Refused,
     bytes::{ID, Reader, VERSION, Writer, random},
     id::Id,
-    keys::{DeviceId, DeviceKeys, KeyName, LockKey, MainKey, MainPublic, Signer, SigningKey},
+    keys::{
+        DeviceId, DeviceKeys, KeyName, LockKey, MOST_EPOCHS, MainKey, MainPublic, Signer,
+        SigningKey,
+    },
     lock::{derive, hash, lock_shared, open_shared},
     members::{
         Chain, Change, LETTER, LetIn, MOST_LINKS, MOST_MEMBERS, Member, Members, MembersName, Past,
@@ -205,6 +208,7 @@ pub enum Edit<'a> {
         words: Option<&'a RecoveryKey>,
     },
     NewMain,
+    /// The user has to write them down before the change is sent.
     NewWords(&'a RecoveryKey),
     /// Writes the copy and all letters again.
     Refresh,
@@ -393,8 +397,9 @@ impl DeviceList {
     /// - [`Refused::Older`]: the server came back from a backup. Give it the
     ///   [`links`](Self::links) that it lacks, and then a new change.
     /// - [`Refused::OtherMembers`]: the server shows something that does not
-    ///   follow from the list of this device. Pair it again. Until then a machine
-    ///   takes no command, also after a restart.
+    ///   follow from the list of this device. Show the user the list of the server
+    ///   before you pair it again. Until then a machine takes no command, also
+    ///   after a restart. The list does not remember this, so the daemon saves it.
     pub fn follow(
         &self,
         keys: &DeviceKeys,
@@ -668,12 +673,18 @@ impl Private {
             if !old.can_start(&this.id, signer) {
                 return Err(CannotLock::AlreadyKnown);
             }
-            let mut before = old.links().iter().map(|link| &link.roster);
-            if before.any(|old| old.words == words.public() && old.words_by != signer) {
+            // Of all words of the old chain, only the last ones that this device
+            // set itself.
+            let mut newest = old.links().iter().rev().map(|link| &link.roster);
+            let own = newest.find(|old| old.words_by == signer);
+            let is_own = own.is_some_and(|own| own.words == words.public());
+            if old.knows_signer(words.public().signer) && !is_own {
                 return Err(CannotLock::WordsNeeded);
             }
         }
+        // Names of keys have no order, so a number that is too large begins again.
         let epoch = old.map_or(0, |old| old.head().main().epoch);
+        let epoch = if epoch < MOST_EPOCHS { epoch } else { 0 };
         let mut first = Roster {
             before: MembersName::FIRST,
             number: 1,

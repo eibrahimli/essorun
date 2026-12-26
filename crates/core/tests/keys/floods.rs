@@ -79,7 +79,7 @@ pub fn flood_of_keys(phone: &Person, count: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
 
 /// The phone makes thousands of new main keys. The oldest and the newest stay in
 /// the copy, for the words and for new devices. A real one between two floods does
-/// not (review 4, fault 8). This needs more than 2,000 links. Whoever had the key
+/// not. This needs more than 2,000 links. Whoever had the key
 /// keeps it, and all others know that something is missing.
 #[test]
 fn a_flood_of_main_keys_pushes_out_only_what_is_in_the_middle() {
@@ -139,7 +139,7 @@ fn a_list_says_that_the_copy_lacks_a_main_key() {
     assert!(!w.vps.list.is_complete());
 }
 
-/// Review 4, faults 2 and 3. Before, one link had 196 new members, and 13 links
+/// Before, one link had 196 new members, and 13 links
 /// were enough to push the VPS out of a new start. Now it needs one link for each
 /// new member, and a new start still has everything until there are 2,000.
 #[test]
@@ -200,7 +200,7 @@ fn spoil(w: &mut World, count: usize) -> f64 {
     })
 }
 
-/// Review 4, fault 3. The app, the daemon and the server check all links again at
+/// The app, the daemon and the server check all links again at
 /// each start, also long after the phone was removed.
 #[test]
 fn a_link_of_a_bad_device_costs_not_much_more_than_an_honest_one() {

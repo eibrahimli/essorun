@@ -84,6 +84,10 @@ pub enum Refused {
     /// again.
     #[error("one of your devices wrote something that nobody can open")]
     BadPartFrom(Box<Signer>),
+    /// The server came back from a backup, or it hides something. Connect a
+    /// device that is still in the list.
+    #[error("the server does not have everything. Connect one of your devices first")]
+    PartMissing,
     #[error("this is meant for a machine and not for a device, or the other way round")]
     OtherKind,
     /// The code was used by two. The connected device has just added the other

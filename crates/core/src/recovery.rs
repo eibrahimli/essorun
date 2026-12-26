@@ -10,7 +10,8 @@
 //!
 //! So the words open everything at any time, and nobody has to type them after
 //! a change. When the user takes new words, the old ones open nothing that is
-//! written later. Words that counted once never count again.
+//! written later. A new start
+//! may take the last words that the same device set, and no older ones.
 //!
 //! How to use them: the device gets the bytes of the
 //! [`ServerState`](crate::members::ServerState) from the server, and opens them

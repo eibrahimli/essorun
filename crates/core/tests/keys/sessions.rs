@@ -129,7 +129,7 @@ fn every_entry_opens_with_the_key_that_it_names() {
     assert_eq!(session.read(&w.mac.list), Err(Refused::KeyMissing));
 }
 
-/// Review 4, fault 1. For one minute, the phone has a machine of its own. The
+/// For one minute, the phone has a machine of its own. The
 /// honest server took its envelopes, and the old sessions were closed for ever.
 /// Now this machine has another id, and nothing that it says counts for the VPS.
 #[test]
@@ -215,7 +215,7 @@ fn a_machine_that_is_paired_again_sends_its_sessions_again() {
     assert_eq!(mixed.read(&w.mac.list), Err(Refused::BadSignature));
 }
 
-/// Review 4, fault 5. The daemon still has its session keys from before. A
+/// The daemon still has its session keys from before. A
 /// machine that was removed also locks nothing any more, and neither does a
 /// daemon that did not see a removal of a device in time.
 #[test]
@@ -279,7 +279,7 @@ fn what_was_locked_for_a_lost_main_key_can_be_locked_again() {
     assert!(!w.mac.list.is_complete());
 }
 
-/// Review 3, fault 12. The daemon does not know whether entry 5 arrived, so it
+/// The daemon does not know whether entry 5 arrived, so it
 /// sends it again, maybe with another key.
 #[test]
 fn the_same_text_sent_again_is_no_conflict() {
@@ -324,7 +324,7 @@ fn the_state_from_before_a_restart_still_opens() {
     assert_eq!(keys.open_info(&old, &mut seen), Err(Refused::Older));
 }
 
-/// Review 3, fault 13. The VPS made a session just before it heard of the
+/// The VPS made a session just before it heard of the
 /// removal.
 #[test]
 fn a_new_session_from_just_before_a_removal_opens() {
@@ -335,7 +335,7 @@ fn a_new_session_from_just_before_a_removal_opens() {
     assert_eq!(late.read(&w.mac.list).unwrap(), ["late"]);
 }
 
-/// Old fault 13, and review 4, fault 11. With its newest list, the own program of
+/// With its newest list, the own program of
 /// the machine refuses everything. Its history stays readable.
 #[test]
 fn a_removed_machine_makes_nothing_new() {

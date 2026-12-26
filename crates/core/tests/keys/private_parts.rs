@@ -30,7 +30,7 @@ fn change_copy(w: &World, change: impl FnOnce(&mut Copy)) -> Forged {
     forged
 }
 
-/// Review 3, fault 1, to the end: the removed phone opens no letter.
+/// To the end: the removed phone opens no letter.
 #[test]
 fn a_removed_phone_cannot_open_the_new_main_key() {
     let mut w = World::new();
@@ -55,7 +55,7 @@ fn a_removed_phone_cannot_open_the_new_main_key() {
     assert_eq!(opened.as_slice(), new);
 }
 
-/// Review 3, fault 2. Somebody would remove the tablet instead of the phone.
+/// Somebody would remove the tablet instead of the phone.
 #[test]
 fn a_bad_phone_cannot_swap_names() {
     let mut w = World::new();
@@ -124,7 +124,7 @@ fn the_server_learns_no_name() {
     assert_eq!(link.machines[0].name, expected);
 }
 
-/// Review 3, fault 4. The phone sends a copy without older main keys.
+/// The phone sends a copy without older main keys.
 #[test]
 fn nobody_can_take_older_main_keys_away() {
     let mut w = World::new();
@@ -211,7 +211,7 @@ fn join(
     welcome.join(keys, view, None).unwrap().list
 }
 
-/// Review 3, fault 5. Everybody is honest, but the Mac did not get its letter.
+/// Everybody is honest, but the Mac did not get its letter.
 /// The tablet had it.
 #[test]
 fn a_device_goes_on_without_its_letter_and_nobody_loses_a_key() {
@@ -399,7 +399,7 @@ fn a_machine_never_gets_anything_private() {
     assert_eq!(added.name.as_str(), added.id.short());
 }
 
-/// From the fourth review: each device lacks another key, and all of them are
+/// Each device lacks another key, and all of them are
 /// honest. After some rounds everybody has everything.
 #[test]
 fn keys_that_are_spread_over_devices_come_together() {
@@ -437,7 +437,7 @@ fn keys_that_are_spread_over_devices_come_together() {
     }
 }
 
-/// From the fourth review. A laptop was removed long ago and knows an older main
+/// A laptop was removed long ago and knows an older main
 /// key. The phone makes this key the present one again. It goes with the phone.
 #[test]
 fn an_older_main_key_that_comes_back_goes_with_the_phone() {

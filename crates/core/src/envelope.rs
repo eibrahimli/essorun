@@ -88,6 +88,7 @@ secret!(SessionKey);
 impl SessionKey {
     /// For the daemon, with its newest list. Save the key before you send its
     /// [`envelope`](Self::envelope), and send the envelope before the first entry.
+    /// Send it again after each start, because the server may come from a backup.
     pub fn new(list: &DeviceList, session: &Id, signing: &SigningKey) -> Result<Self, CannotLock> {
         let Some(Role::Machine(machine)) = list.members().role(signing.signer()) else {
             return Err(CannotLock::NotInList);

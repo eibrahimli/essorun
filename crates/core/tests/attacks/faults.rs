@@ -1,5 +1,4 @@
-//! The 19 faults of the fourth review, each tried in another way than the tests
-//! of the builder do. `f03` and the sizes of `f02` and `f08` are measured only.
+//! Faults of an earlier version, each tried in another way than in `tests/keys`.
 
 use essorun_core::{
     CannotLock, Refused,

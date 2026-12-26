@@ -20,8 +20,9 @@
 //! ([`ServerState::start`]), which the user allows on the machine of the
 //! server. It can be made with any good device, also with one that was removed,
 //! or with the 24 words. It carries over the older main keys and everybody who
-//! left, as far as [`SHARED`] allows. [`DeviceList::is_complete`] says before
-//! whether something will be missing.
+//! left, as far as [`SHARED`] allows. For a device
+//! that is still in the list, [`DeviceList::is_complete`] says before whether
+//! something will be missing.
 //!
 //! A link:
 //!
@@ -729,7 +730,8 @@ pub enum ChangeStatus {
     /// The server did not show it yet. Send the same one again. Do not make
     /// another one instead, because this one may still arrive.
     Pending,
-    /// Somebody else was faster. Forget it, and make a new one. New words in it
+    /// Somebody else was faster, or this is a new start, which is another chain (see
+    /// [`DeviceList::started`]). Forget it, and make a new one. New words in it
     /// do not count: tell the user to throw them away.
     Different,
 }
@@ -842,15 +844,22 @@ impl Change {
 /// - Take only a few changes in a minute, and after a change of one device let
 ///   the others go first. Otherwise a device in the wrong hands makes one change
 ///   after the other, and nobody has the time to remove it.
-/// - Take entries and envelopes only from the machine that they name. An entry
-///   that is sent again takes the place of the old one with the same number.
+/// - Take an envelope only from the machine that it names, and an entry only from
+///   the machine whose session it is. An entry that is sent again takes the place
+///   of the old one with the same number.
 /// - Keep what a former machine wrote, until a device wants it to go.
 /// - Slow down everybody who proves to have the words, before it checks a
 ///   signature.
 /// - After a start from a backup, take no change until the user agreed on the
-///   machine of the server. Somebody who was removed since then is still in the
-///   old list. When this one is faster than a device with the newest list, only
-///   a new start helps.
+///   machine of the server, and ask everybody for the number of their newest link
+///   first. **Whoever makes the first change decides.** Somebody who was removed
+///   since then is still in the old list. And a good device that was off undoes
+///   the removal, without knowing it: the lost phone is a device again, and old
+///   words count again. The others notice it and refuse. So show the list to the
+///   user before anybody is paired again.
+/// - Allow [`catch_up`](Self::catch_up) only then. Somebody who was added after
+///   the backup is a stranger to this server. So take the links on a copy, and ask
+///   for the role in the copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerState {
     chain: Chain,
@@ -915,7 +924,14 @@ impl ServerState {
     pub fn view(&self, member: Signer, number: u64) -> ServerView<'_> {
         let links = self.chain.links();
         let known = usize::try_from(number).unwrap_or(usize::MAX);
-        let links = links[known.min(links.len() - 1)..].iter();
+        // Whoever left sees the link that says so, and none after it.
+        let is_there = |link: &Arc<Members>| {
+            let mut all = link.roster.everybody();
+            all.any(|m| m.device.signer == member)
+        };
+        let last = links.iter().rposition(is_there);
+        let end = last.map_or(links.len(), |last| links.len().min(last + 2));
+        let links = links[known.min(end - 1)..end].iter();
         let parts = self.parts.as_ref();
         let letter = parts.and_then(|parts| parts.letter_for(self.head(), member));
         ServerView {
@@ -1000,7 +1016,7 @@ impl ServerState {
             return Err(Refused::OtherKey);
         }
         let bad = || Refused::BadPartFrom(Box::new(head.by));
-        let parts = self.parts.as_ref().ok_or_else(bad)?;
+        let parts = self.parts.as_ref().ok_or(Refused::PartMissing)?;
         let main = open_main(&words.lock_key(), head, &parts.for_words).map_err(|_| bad())?;
         Ok(DeviceList::recover(self.chain.clone(), main, &parts.copy))
     }

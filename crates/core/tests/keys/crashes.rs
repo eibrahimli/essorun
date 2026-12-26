@@ -12,7 +12,7 @@ use crate::{
     world::{World, somebody},
 };
 
-/// Old faults 5 and 7. The device stops after each step, and starts again with
+/// The device stops after each step, and starts again with
 /// what it saved.
 #[test]
 fn a_device_knows_after_a_crash_what_became_of_its_change() {
@@ -65,7 +65,7 @@ fn of_two_changes_at_the_same_time_only_the_first_counts() {
     assert_eq!(w.mac.list, w.tablet.list);
 }
 
-/// Review 3, fault 16, and the way out: a device has all links, and gives them
+/// The way out after a backup: a device has all links, and gives them
 /// back.
 #[test]
 fn a_server_from_a_backup_gets_everything_back() {
@@ -113,7 +113,7 @@ fn a_server_from_a_backup_gets_everything_back() {
     assert_eq!(refused, Err(Refused::OtherMembers));
 }
 
-/// From the fourth review: a server that lost some or all of the last three
+/// A server that lost some or all of the last three
 /// links.
 #[test]
 fn every_older_server_can_be_repaired() {
@@ -141,7 +141,7 @@ fn every_older_server_can_be_repaired() {
     }
 }
 
-/// Review 4, fault 9. The app saves the list, and then it stops, before the user
+/// The app saves the list, and then it stops, before the user
 /// saw that the phone added somebody.
 #[test]
 fn a_change_is_still_shown_after_a_crash() {
@@ -170,7 +170,7 @@ fn a_change_is_still_shown_after_a_crash() {
     assert_eq!(w.mac.list.changes_since(u64::MAX), []);
 }
 
-/// From the fourth review. What a bad server can do alone, without any bad
+/// What a bad server can do alone, without any bad
 /// device: it shows the Mac and the tablet only what each of them made itself. No
 /// rule can prevent this. Both then say that the other one must be paired again,
 /// and nobody else reads anything.
@@ -195,7 +195,7 @@ fn a_server_alone_can_split_two_honest_devices_but_reads_nothing() {
     assert!(runs(&w.mac, &vps).is_ok());
 }
 
-/// From the fourth review. The phone removes the Mac, and then the tablet makes
+/// The phone removes the Mac, and then the tablet makes
 /// the newest link. The Mac must not blame the tablet.
 #[test]
 fn a_removed_device_hears_who_removed_it_and_not_who_came_later() {
@@ -241,7 +241,7 @@ fn a_device_that_was_off_goes_over_many_links() {
     assert_eq!(read, Err(Refused::NotReadable));
 }
 
-/// Review 3, fault 15. The phone sets new words, and then the Mac adds a watch.
+/// The phone sets new words, and then the Mac adds a watch.
 /// The tablet was off.
 #[test]
 fn a_device_says_who_did_what() {
@@ -269,7 +269,6 @@ fn a_device_says_who_did_what() {
     assert!(news.changes[0].new_words);
 }
 
-/// Old fault 6 and attack h01.
 #[test]
 fn a_confirmation_says_which_list_somebody_has() {
     let mut w = World::new();

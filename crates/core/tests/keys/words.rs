@@ -16,7 +16,7 @@ use crate::{
     world::{World, somebody, start},
 };
 
-/// Old faults 3 and 8. Nobody types the words after the removal.
+/// Nobody types the words after the removal.
 #[test]
 fn the_words_open_what_is_before_and_after_a_removal() {
     let mut w = World::new();
@@ -81,7 +81,7 @@ fn the_server_cannot_make_up_a_chain_for_the_words() {
     assert_eq!(main_secret(&old), secret);
 }
 
-/// Review 3, faults 6 and 7. Nobody else sees what is in the letter for the
+/// Nobody else sees what is in the letter for the
 /// words. The next change writes it again.
 #[test]
 fn a_bad_phone_cannot_make_the_words_useless() {
@@ -120,7 +120,6 @@ fn a_bad_phone_cannot_make_the_words_useless() {
     }
 }
 
-/// Old fault 5 and attack h04.
 #[test]
 fn new_words_end_the_old_ones() {
     let mut w = World::new();
@@ -141,7 +140,7 @@ fn new_words_end_the_old_ones() {
     assert_eq!(taken, Err(Refused::BadChange));
 }
 
-/// Review 3, fault 14. Each start and each change has the letter for the words.
+/// Each start and each change has the letter for the words.
 #[test]
 fn a_server_never_starts_without_the_letter_for_the_words() {
     let words = RecoveryKey::random();
@@ -160,7 +159,7 @@ fn guest() -> (Id, Signer) {
     (Id::random(), DeviceKeys::random().id().signer)
 }
 
-/// Old faults 2 and 15. It names one link and one device, changes nothing, and
+/// It names one link and one device, changes nothing, and
 /// stands in the way of nobody.
 #[test]
 fn whoever_has_the_words_may_look_until_the_next_change() {
@@ -227,7 +226,7 @@ fn whoever_has_the_words_may_look_until_the_next_change() {
     assert_eq!(news.let_ins[1], who);
 }
 
-/// Review 4, fault 10. Everybody hears of it, also when a change came before they
+/// Everybody hears of it, also when a change came before they
 /// asked, and also after new words. The server keeps the last 10.
 #[test]
 fn everybody_hears_that_somebody_used_the_words() {
@@ -329,7 +328,7 @@ fn a_removed_device_is_not_let_in_under_its_old_name() {
     assert!(before.ask_to_be_let_in(&w.words, &id, new).is_ok());
 }
 
-/// From the fourth review. A let-in that was saved with an old server state counts
+/// A let-in that was saved with an old server state counts
 /// there again, and ends with the repair.
 #[test]
 fn an_old_guest_does_not_survive_a_repaired_server() {
@@ -347,7 +346,7 @@ fn an_old_guest_does_not_survive_a_repaired_server() {
     assert_eq!(w.server.let_in(&let_in), Err(Refused::ListChanged));
 }
 
-/// Review 4, fault 17. The server tells a removed device that it was removed, and
+/// The server tells a removed device that it was removed, and
 /// a stranger nothing.
 #[test]
 fn a_server_can_tell_somebody_who_was_removed_from_a_stranger() {

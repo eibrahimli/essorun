@@ -27,7 +27,6 @@ fn within<T>(limit: u64, what: &str, work: impl FnOnce() -> T) -> T {
     result
 }
 
-/// Review 3, fault 18.
 #[test]
 fn a_long_session_with_many_keys_opens_in_a_few_seconds() {
     let w = World::new();
