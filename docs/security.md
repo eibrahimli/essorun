@@ -17,14 +17,16 @@ The choices behind this page are [0008](decisions/0008-private-server.md), [0013
 
 | Key | Where it is | What it does |
 | --- | --- | --- |
-| Main key | On your devices ([where exactly](decisions/0031-where-the-main-key-is.md)), plus a locked backup on the server | Opens all your sessions |
-| Session key | One for each session: on the machine that runs it, and on the server, locked for your main key | Opens that one session |
+| Main key | On your devices ([where exactly](decisions/0031-where-the-main-key-is.md)), and on the server, locked for each of your devices and for your recovery key | Opens all your sessions |
+| Session key | One for each session: on the machine that runs it, and on the server, locked for your main key. It is replaced when your main key changes | Opens that one session |
 | Device key | One for each phone, computer app and daemon | Proves who sent a message |
-| Recovery key | Only with you, for example in a password manager | Opens the backup of your main key |
+| Recovery key | Only with you, for example in a password manager | Opens your main key, and proves to the server that you have the words |
 
 A daemon never gets your main key. It gets only the public half: enough to lock new sessions for you, but not to open sessions from other machines.
 
-A daemon accepts a command only when one of your devices signed it. So the server, or someone who breaks into it, cannot start agents in your name.
+A daemon accepts a command only when one of your devices signed it, and only for 10 minutes. So the server, or someone who breaks into it, cannot start agents in your name, and cannot keep a command and use it later.
+
+A daemon also signs everything that it writes. So the server cannot make up an answer of an agent.
 
 ## Setting up
 
@@ -34,7 +36,9 @@ A daemon accepts a command only when one of your devices signed it. So the serve
 4. To add a machine, run `essorun pair` on it and scan the QR code with a connected device.
 5. To add a phone or computer app, scan a QR code shown by a connected device.
 
-A QR code works once and expires after a few minutes. Every pairing screen also shows a one-time code to type or paste, which follows the same rules ([decision 0046](decisions/0046-qr-code-and-one-time-code.md)). You can create a new recovery key at any time, and the old one then stops working. Until the apps exist, the command-line tool creates the main key and uses a one-time code instead of a QR code.
+A QR code works once and expires after a few minutes. Every pairing screen also shows a one-time code to type or paste, which follows the same rules ([decision 0046](decisions/0046-qr-code-and-one-time-code.md)). Both screens then show the same 6 words, once before the new one is added and once at the end. When somebody else may have seen the code, compare them both times. If they differ, stop and start again with a new code.
+
+You can create a new recovery key at any time. It always comes with a new main key, so the old words open nothing that is written later. Until the apps exist, the command-line tool creates the main key and uses a one-time code instead of a QR code.
 
 When a device is not on the private network, Essorun says so instead of showing a general connection error.
 
@@ -45,12 +49,29 @@ The new phone joins your private network first. Then there are three ways back:
 | Way | What you do | What returns |
 | --- | --- | --- |
 | Another device | Scan the QR code that it shows | All history |
-| Recovery key | Type the 24 words | All history |
+| Recovery key | Type the 24 words. To go on working, also allow a new start on the machine of the server | All history. You get new words, and pair your machines again |
 | Your VPS | Log in to the VPS, run `essorun pair` and scan the QR code | Sessions from that VPS only. Pair your other machines again |
 
 When all three are gone, old chats stay locked. Your code is still in your folders and in Git.
 
-Remove the lost phone with the desktop app or a command on the VPS. It can no longer send commands, and your other devices switch to a new main key, so it cannot read new messages. Old messages that it already downloaded may still be on it, protected by the phone's own screen lock.
+### Removing the lost phone
+
+Remove it with another device. The server cuts it off at once, and your other devices switch to a new main key, so it cannot read new messages. Old messages that it already downloaded may still be on it, protected by the phone's own screen lock.
+
+- Each machine confirms that it knows about the removal. Essorun shows which machines have not confirmed yet. Until then, the phone still counts there.
+- If Essorun says "Pair this machine again", do it soon. Somebody else may still have access to that machine.
+- Your 24 words still open everything. You need new words only when the lost phone was the device that set them. Essorun tells you.
+- Look at the devices and machines that the lost phone added. Essorun shows them, so that you can remove them too.
+
+The VPS alone cannot remove a phone completely, because it never has your main key. When you have no other device, get back in with one of the three ways first.
+
+### If the lost phone was faster than you
+
+Somebody with your unlocked phone can remove your other devices or set new words before you act. Then log in to the machine of the server and allow a new start there. You can make it with any good device, also with one that was removed, or with your 24 words when the phone did not replace them. Everything that this device or the words could open stays open. You get new words, or keep the last ones that this device set itself. Pair your other devices and machines again. Your machines then send their sessions again.
+
+### If somebody finds your 24 words
+
+They also need your private network. Then they can read all your sessions until you take new words. They cannot give orders to your machines, and they cannot add or remove devices. They may only read, and your other devices show when somebody read sessions with the words, also when they were off at that time. If they also control the server, or have a copy of its data, you will not see it.
 
 ## Notifications
 
@@ -69,7 +90,7 @@ Remove the lost phone with the desktop app or a command on the VPS. It can no lo
 
 ## What the server can still see
 
-Your devices, which machines are online, when messages are sent and how large they are, the kind of event, and the agent's name. Project names, machine names, file names and all text are locked.
+How many devices and machines you have, their public keys, who added or removed them and when, which machines are online, how many sessions each has, how many messages are in them, when they are sent and how large they are, the kind of event, the agent's name, when your main key changes, and when somebody uses the 24 words. Project names, machine names, file names and all text are locked.
 
 ## Protecting the server
 
@@ -83,6 +104,19 @@ Your devices, which machines are online, when messages are sent and how large th
 | An old version has a known weakness | Updates are signed, and you are told when one is ready |
 
 **The VPS itself:** someone who takes over the whole VPS can read the code and sessions on it. Encryption cannot prevent that. During setup, Essorun checks the VPS and warns about SSH login with a password, a firewall that is too open, missing security updates, and agents that run as the administrator.
+
+**What stays possible:**
+
+- Somebody with your unlocked phone can do everything that you can, until you remove it.
+- Somebody who controls the server **and** has a phone that you removed can still use a machine that has not heard of the removal. Essorun notices this only when the confirmation of that machine arrives.
+- The server can hold messages back. A new device cannot tell whether the newest ones are missing.
+- A device or machine that comes back from an old backup is like one that has not heard of a removal yet, until the server shows it the newest list. A bad server can hide it, also when a machine confirmed the removal before.
+- Somebody with your unlocked phone can add a machine with the name of yours. Essorun shows this on your other devices. It cannot write into the sessions of your machine.
+- Somebody with your unlocked phone can spoil what your 24 words open. The next change from another device repairs it. What a machine wrote in that time may open only after the machine sends it again.
+- After the server comes back from a backup, connect the device that you used last first. It gives the server what is missing. When another device connects first, everything since the backup is undone. A device that you removed can be back, and old 24 words can count again. Look at the list, remove the lost device again, and take new words. When the removed device itself was first, you must make a new start.
+- When a machine comes back from an old backup and the server hides its newest messages, one message can have two texts.
+- Somebody who takes over a machine can read and change the sessions of that machine, also after you removed it.
+- Whoever gets a main key can read everything from its time and before.
 
 ## Setup commands
 
@@ -112,12 +146,22 @@ Someone who gets the keys of the daemon can read the sessions of that machine, b
 
 An agent can be tricked by a text that it reads, for example on a website. In YOLO, no question stops it then. So YOLO is safest on a machine that holds nothing important.
 
+## Were the libraries checked by others?
+
+| Library | What it does | Outside review |
+| --- | --- | --- |
+| `crypto_box` | Locks something for one receiver | [Cure53, 2022](https://cure53.de/pentest-report_rust-libs_2022.pdf), version 0.7.1. No significant findings. We use 0.9 |
+| `chacha20poly1305` | Locks text | [NCC Group, 2020](https://web.archive.org/web/20200606025324/https://research.nccgroup.com/2020/02/26/public-report-rustcrypto-aes-gcm-and-chacha20poly1305-implementation-review/). No significant findings. We use a newer version |
+| `ed25519-dalek` | Signs | Only a short look by [Quarkslab, 2019](https://blog.quarkslab.com/security-audit-of-dalek-libraries.html), which checked the mathematics below it (`curve25519-dalek`) in depth. Minor issues only. We found no outside review of the version that we use |
+
+The way in which Essorun puts them together was not reviewed by an outside expert.
+
 ## How we check it
 
 1. While a session runs, the server's database and logs contain no readable question, answer, code or project name.
 2. The daemon refuses a command that the server made up.
 3. A new phone gets back in through each of the three ways, and the VPS way shows only the sessions of that VPS.
-4. A removed phone cannot read new messages or send commands.
+4. A removed phone cannot read new messages. It cannot send commands to a machine that has confirmed the removal.
 5. A notification contains no private text.
 6. The server does not answer from the public internet, and refuses to start on a public address.
 7. A device that was never added is refused, and repeated attempts are blocked.

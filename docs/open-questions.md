@@ -37,6 +37,7 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 The [drawings of the apps](ui.md) also contain these suggestions. Which of them do we want?
 
 - A phone cannot remove other devices, so someone who takes the phone cannot lock the user out. The Mac app and the command on the VPS can.
+- After the user got back in with the 24 words, setup shows new ones and asks for three of them. The drawings have no screen for this yet.
 - Making a new recovery key asks for the screen lock, fingerprint or password of the device first.
 - Each of the four [notifications](security.md#notifications) can be turned off, and the Mac shows them too.
 - Jobs have the buttons **Run now**, **Run again** and **Edit**. The daemon has to support them.

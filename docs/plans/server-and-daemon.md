@@ -62,7 +62,7 @@ Each step has its own pull request, and each one builds on the one before it.
 | 1. Proof | Built, and tested on Ubuntu and on the Mac ([results](../results/step-1-proof.md)) |
 | 2. Daemon | Built, reviewed, and tried with real agents on Ubuntu. On the Mac only the automatic tests ran. How to use it is on the [page about the command-line tool](../command-line.md) |
 | 3. Jobs | Built, reviewed three times, and tried on Ubuntu with real Codex, Claude Code and GitHub. Not tried yet: real agents on a Mac, and many nights in a row |
-| 4. Shared core | Built. Findings of the review are being fixed |
+| 4. Shared core | Built and reviewed ([what it protects](../security.md)). The server and the daemon use it from step 5 on |
 | 5. Server | Not started |
 | 6. Trouble test | Not started |
 | 7. More agents and permission modes | Not started |
