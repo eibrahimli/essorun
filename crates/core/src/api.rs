@@ -24,9 +24,11 @@ impl Moment {
     }
 }
 
-/// What a device can ask.
+/// What a device can ask. A part that this version does not know is an error:
+/// a request is never carried out only in part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+#[serde(deny_unknown_fields)]
 pub enum Request {
     /// Is everything all right on this machine?
     Status,
@@ -202,6 +204,7 @@ impl Problem {
 /// A project on one machine. The commands come only from the user, never from
 /// a file in the project, because an agent could change such a file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectSettings {
     pub name: String,
     pub folder: PathBuf,
@@ -217,6 +220,7 @@ pub struct ProjectSettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewSession {
     /// Made by the device. When the same request comes twice, because an
     /// answer got lost, there is still only one session.
@@ -306,6 +310,7 @@ pub enum SessionState {
 
 /// Work that starts by itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobSettings {
     pub id: Id,
     /// Also a part of the names of its branches.

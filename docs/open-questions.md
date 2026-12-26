@@ -43,7 +43,8 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 
 The [drawings of the apps](ui.md) also contain these suggestions. Which of them do we want?
 
-- A phone cannot remove other devices, so someone who takes the phone cannot lock the user out. The Mac app and the command on the VPS can.
+- A phone cannot remove other devices, so someone who takes the phone cannot lock the user out. The Mac app can. A command on the VPS [cannot remove a lost phone completely on its own](decisions/0064-the-vps-alone-cannot-remove-a-phone.md). The keys as they are built today do not have this limit yet: an [unlocked phone can remove other devices](security.md#if-the-lost-phone-was-faster-than-you).
+- You [get new words after getting back in with the old ones](decisions/0063-new-words-after-getting-back-in.md). Should setup ask for three of the new words there? The drawings have no screen for this yet.
 - Making a new recovery key asks for the screen lock, fingerprint or password of the device first.
 - Each of the four [notifications](security.md#notifications) can be turned off, and the Mac shows them too.
 - Jobs have the buttons **Run now**, **Run again** and **Edit**. The daemon has to support them.
