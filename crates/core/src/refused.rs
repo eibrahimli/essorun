@@ -96,8 +96,8 @@ pub enum Refused {
     /// The code was used by two. The connected device has just added the other
     /// one, so the user must act there.
     #[error(
-        "somebody else also used your code. Remove the device or machine that was just added, and \
-         start again with a new code"
+        "somebody else also used your code. With a computer, remove the device or machine that was \
+         just added. Then start again with a new code"
     )]
     OtherOffer,
 }
