@@ -13,7 +13,7 @@ In the Mac app, the message box holds only the text, the **+** for pictures and 
 
 The model and the reasoning are one button with one menu.
 
-With [Terminal](0056-chat-or-terminal.md) there is no text to write. The row stands in a slim box of its own, with **Open** at the end.
+With [Terminal](0056-chat-or-terminal.md) there is no text to write. The same row stands in a slim box of its own, with **Open** at the end. Without an agent, the model, the reasoning and the permission mode are not there.
 
 A new session still starts with [one message box](0042-one-message-box.md), and the buttons are still filled in. The phone stays as it is.
 
