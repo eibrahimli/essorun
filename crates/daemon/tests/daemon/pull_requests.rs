@@ -1,0 +1,479 @@
+//! What a run publishes, and where. A second repository on this machine is the
+//! remote, and a small script stands in for GitHub's `gh`.
+
+use std::os::unix::fs::PermissionsExt;
+
+use essorun_core::api::{Problem, Reply, RunState, SessionState};
+use serde_json::json;
+
+use crate::{
+    jobs::{DAY, Jobs, PULL, pull_request, reason},
+    machine::{Machine, alive, eventually, git},
+};
+
+#[test]
+fn a_push_that_fails_is_tried_again_by_the_user() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    jobs.git(&["fetch", "--quiet", "origin"]);
+    let remote = jobs.machine.home().join("remote.git");
+    let away = jobs.machine.home().join("away.git");
+    std::fs::rename(&remote, &away).unwrap();
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    assert!(reason(&run).contains("could not be pushed"), "{run:?}");
+    // It could not fetch either, so it started from what Git knew.
+    let story = jobs.machine.story(run.session.as_ref().unwrap()).join("\n");
+    assert!(
+        story.contains("last version of \"main\" that Git has"),
+        "{story}"
+    );
+    // The commit stays.
+    assert_eq!(jobs.files(&run), ["new"]);
+
+    std::fs::rename(&away, &remote).unwrap();
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(run.pull_request.as_deref(), Some(PULL));
+    assert_eq!(jobs.pushed().len(), 1);
+    assert_eq!(jobs.retry(&run), Reply::Problem(Problem::NothingToRetry));
+    assert_eq!(jobs.machine.messages().len(), 1);
+}
+
+#[test]
+fn there_is_only_one_pull_request_after_a_failure() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let says = jobs.write("gh-says", "To get started, please run:  gh auth login\n");
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    assert!(reason(&run).contains("not signed in"), "{run:?}");
+    assert_eq!(jobs.pushed().len(), 1);
+
+    // This time it makes one, but the answer gets lost.
+    std::fs::remove_file(says).unwrap();
+    jobs.write("gh-forgets", "");
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(run.pull_request.as_deref(), Some(PULL));
+    assert_eq!(jobs.read("pulls.log").lines().count(), 1);
+    assert_eq!(jobs.read("refused.log"), "");
+}
+
+/// The user changes the remote while the agent works. Nobody knows then which place
+/// is meant, so nothing goes to either.
+#[test]
+fn a_changed_remote_stops_the_push() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x\nask Ready to publish?");
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    let question = jobs.machine.wait_for_question(&session);
+    let change = |address: &str| jobs.git(&["remote", "set-url", "origin", address]);
+    let old = jobs.git(&["config", "remote.origin.url"]);
+    change("https://github.com/eve/other.git");
+    let answered = jobs.machine.answer(&session, question, "yes");
+    assert_eq!(answered, Reply::Done);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    assert!(reason(&run).contains("git remote set-url"), "{run:?}");
+    assert_eq!(jobs.pushed(), [] as [String; 0]);
+    assert_eq!(jobs.read("pulls.log"), "");
+    assert!(!jobs.read("gh.log").contains("eve"));
+
+    change(&old);
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(jobs.pushed(), [run.branch.unwrap()]);
+}
+
+/// The same, when only the address for a push is another one.
+#[test]
+fn a_changed_push_url_stops_publication() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x\nask Ready to publish?");
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    let question = jobs.machine.wait_for_question(&session);
+    let home = jobs.machine.home();
+    git(home, &["clone", "-q", "--bare", "remote.git", "copy.git"]);
+    let copy = home.join("copy.git");
+    jobs.git(&[
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        copy.to_str().unwrap(),
+    ]);
+    assert_eq!(jobs.machine.answer(&session, question, "yes"), Reply::Done);
+
+    let run = jobs.over(&job);
+    assert_eq!(run.state, RunState::Failed, "{run:?}");
+    assert!(jobs.pushed().is_empty());
+    assert!(jobs.read("pulls.log").is_empty());
+}
+
+/// Essorun sends the work to one place, and Git of the user sends it to two.
+#[test]
+fn a_remote_with_two_push_destinations_is_refused() {
+    let jobs = Jobs::new(None, json!({}));
+    let home = jobs.machine.home();
+    let remote = home.join("remote.git");
+    let copy = home.join("copy.git");
+    git(home, &["clone", "-q", "--bare", "remote.git", "copy.git"]);
+    for path in [&remote, &copy] {
+        jobs.git(&[
+            "config",
+            "--add",
+            "remote.origin.pushurl",
+            path.to_str().unwrap(),
+        ]);
+    }
+
+    let job = pull_request("write new x");
+    let Reply::Problem(problem) = jobs.try_to_add(&job) else {
+        panic!("it was added")
+    };
+    let problem = problem.to_string();
+    assert!(problem.contains("2 places at once"), "{problem}");
+
+    // It becomes so after the job was added.
+    let add_or_remove = |how: &str| {
+        jobs.git(&["config", how, "remote.origin.pushurl", "copy.git"]);
+    };
+    jobs.git(&["config", "--unset", "remote.origin.pushurl", "copy.git"]);
+    jobs.add(&job);
+    let mut later = job.clone();
+    later.message = "write new x\nask Ready to publish?".into();
+    later.name = "later".into();
+    later.id = essorun_core::id::Id::random();
+    jobs.add(&later);
+    let session = jobs.run_now(&later);
+    let question = jobs.machine.wait_for_question(&session);
+    add_or_remove("--add");
+    let answered = jobs.machine.answer(&session, question, "yes");
+    assert_eq!(answered, Reply::Done);
+    let run = jobs.wait_for(&later, RunState::Failed);
+    assert!(reason(&run).contains("2 places at once"), "{run:?}");
+    assert_eq!(jobs.pushed(), [] as [String; 0]);
+}
+
+/// Git would push to both of two remotes with the same name.
+#[test]
+fn an_existing_remote_with_the_temporary_name_receives_nothing() {
+    let jobs = Jobs::new(None, json!({}));
+    let home = jobs.machine.home();
+    git(home, &["clone", "-q", "--bare", "remote.git", "copy.git"]);
+    let copy = home.join("copy.git");
+    let address = copy.to_str().unwrap();
+    jobs.git(&["remote", "add", "essorun-target", address]);
+    jobs.git(&["remote", "set-url", "--push", "essorun-target", address]);
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    jobs.run_now(&job);
+
+    let run = jobs.over(&job);
+    assert_eq!(run.state, RunState::FinishedNotChecked, "{run:?}");
+    let copied = git(&copy, &["for-each-ref", "refs/heads/essorun"]);
+    assert!(copied.is_empty(), "the other remote received {copied}");
+}
+
+/// Without an answer of the remote, Git still knows some of its branches.
+#[test]
+fn an_offline_run_avoids_a_branch_git_already_knows_about() {
+    let jobs = Jobs::new(None, json!({}));
+    let taken = "essorun/nightly/2026-12-24-0715";
+    jobs.git(&["push", "-q", "origin", &format!("HEAD:refs/heads/{taken}")]);
+    jobs.git(&["fetch", "-q", "origin"]);
+    assert!(
+        !jobs
+            .git(&["rev-parse", &format!("refs/remotes/origin/{taken}")])
+            .is_empty()
+    );
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let remote = jobs.machine.home().join("remote.git");
+    let away = remote.with_extension("away");
+    std::fs::rename(&remote, &away).unwrap();
+    jobs.set_clock(15);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    std::fs::rename(away, remote).unwrap();
+    assert!(
+        reason(&failed).contains("could not be pushed"),
+        "{failed:?}"
+    );
+
+    let alternate = format!("{taken}-2");
+    assert_eq!(failed.branch.as_deref(), Some(alternate.as_str()));
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+}
+
+/// The user writes to the agent, and the message cannot be sent. Then they try the
+/// failed commit again, and the agent has to repair its work. The message is no part
+/// of the run, so it waits until the run is over.
+#[test]
+fn a_pending_talk_after_a_failed_commit_stays_private_during_retry() {
+    let check = "test ! -e retry-needed || test -e private-reply";
+    let mut jobs = Jobs::new(Some(check), json!({}));
+    let mut job = pull_request("write new x\nsay I made the requested change");
+    job.check = true;
+    jobs.git(&["config", "commit.gpgSign", "true"]);
+    jobs.git(&["config", "gpg.program", "/bin/false"]);
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    assert!(failed.commit.is_none());
+
+    jobs.machine.settings["agent_problem"] = json!("The agent is temporarily unavailable");
+    jobs.machine.restart();
+    let talk = "write private-reply x\nsay this was only a private conversation";
+    jobs.machine.say(&session, talk);
+    jobs.machine.wait_for(&session, SessionState::Failed);
+    assert_eq!(jobs.machine.messages().len(), 1);
+
+    let workspace = jobs.machine.info(&session).workspace;
+    std::fs::write(workspace.join("retry-needed"), "").unwrap();
+    jobs.git(&["config", "commit.gpgSign", "false"]);
+    jobs.machine.settings["agent_problem"] = json!(null);
+    // A check repair can finish quietly. Keep the text of the user's talk.
+    jobs.machine
+        .set_agent_behind(r#""$@" | sed -u '/you said: /d'"#);
+    jobs.machine.stop();
+    jobs.machine.start_and_die_at("check-saved");
+    jobs.machine.wait_until_answers();
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    jobs.machine.wait_until_dead();
+    jobs.machine.start_and_die_at("done-saved");
+    jobs.machine.wait_until_dead();
+    jobs.machine.start();
+
+    let run = jobs.over(&job);
+    let text = jobs.read("pull-text");
+    assert!(
+        !text.contains("only a private conversation"),
+        "{run:?} {text}"
+    );
+    assert!(
+        !jobs.machine.messages().contains(&talk.replace('\n', " | ")),
+        "job retry sent the waiting talk: {run:?} {text}"
+    );
+
+    // The conversation says so, and now it is sent, once.
+    let story = jobs.machine.story(&session);
+    let end = story.last().unwrap();
+    assert!(
+        end.contains("private-reply") && end.contains("still waits"),
+        "{end}"
+    );
+    jobs.go_on(&session);
+    jobs.machine.wait_for_word(&session, "text: this was only");
+    jobs.machine.wait_for(&session, SessionState::Ready);
+    let talks = jobs.machine.messages().into_iter();
+    let talks = talks.filter(|text| *text == talk.replace('\n', " | "));
+    assert_eq!(talks.count(), 1);
+    assert_eq!(jobs.last_run(&job).unwrap(), run);
+}
+
+/// Many people fetch from the project of somebody else and push to a copy of their
+/// own. The user can begin with that after the job was added.
+#[test]
+fn nothing_goes_to_a_project_to_which_the_user_does_not_push() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x\nwait 60000");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let session = jobs.wait_for(&job, RunState::Working).session.unwrap();
+    jobs.machine.wait_for_word(&session, "new");
+    jobs.git(&["config", "remote.pushDefault", "copy"]);
+    jobs.cancel(&session);
+    jobs.wait_for(&job, RunState::Interrupted);
+    jobs.go_on(&session);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    assert!(reason(&run).contains("remote.pushDefault"), "{run:?}");
+    assert_eq!(jobs.pushed(), [] as [String; 0]);
+
+    // The next run does not even begin.
+    jobs.set_clock(DAY + 15);
+    let next = eventually("the next run", || {
+        let next = jobs.over(&job);
+        (next.id != run.id).then_some(next)
+    });
+    assert!(reason(&next).contains("remote.pushDefault"), "{next:?}");
+    let tasks = jobs.machine.messages().into_iter();
+    let tasks = tasks.filter(|text| text.starts_with("write new x"));
+    assert_eq!(tasks.count(), 1);
+
+    jobs.git(&["config", "--unset", "remote.pushDefault"]);
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    eventually("it is published", || {
+        (jobs.pushed().len() == 1).then_some(())
+    });
+}
+
+/// The user has commits on the main branch of this machine that nobody else has. The
+/// branch of the run does not start from them.
+#[test]
+fn a_pull_request_does_not_publish_commits_of_the_user() {
+    let jobs = Jobs::on(Machine::with_real_workspaces(true), None, json!({}));
+    let project = jobs.machine.project();
+    std::fs::write(project.join("private-notes"), "not for others\n").unwrap();
+    jobs.git(&["add", "private-notes"]);
+    jobs.git(&["commit", "-q", "-m", "not ready for others"]);
+    let private = jobs.git(&["rev-parse", "HEAD"]);
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.over(&job);
+    let remote = jobs.machine.home().join("remote.git");
+    let there = git(&remote, &["log", "--all", "--format=%H %s"]);
+    assert_eq!(run.state, RunState::FinishedNotChecked, "{run:?}");
+    assert!(!there.contains(&private), "{run:?}\n{there}");
+}
+
+/// The user writes a commit into the workspace, and the last step failed before. This
+/// commit was not made by the run, so only the user can publish it.
+#[test]
+fn a_commit_by_hand_is_not_published() {
+    let jobs = Jobs::on(Machine::with_real_workspaces(true), None, json!({}));
+    let job = pull_request("write new x\nwait 60000");
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    jobs.machine.wait_for_word(&session, "new");
+    jobs.cancel(&session);
+    jobs.wait_for(&job, RunState::Interrupted);
+    jobs.machine.wait_for(&session, SessionState::Ready);
+    let workspace = jobs.machine.info(&session).workspace;
+    git(
+        &workspace,
+        &["commit", "-q", "--allow-empty", "-m", "by hand"],
+    );
+    jobs.go_on(&session);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    assert!(reason(&run).contains("this run did not make"), "{run:?}");
+    assert_eq!(jobs.pushed(), [] as [String; 0]);
+
+    // As the text says, the user can do it, and then try again.
+    let branch = run.branch.clone().unwrap();
+    let remote = jobs.machine.home().join("remote.git");
+    jobs.git(&["push", "-q", remote.to_str().unwrap(), &branch]);
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(run.pull_request.as_deref(), Some(PULL));
+}
+
+/// A push fails, the user talks with the agent about something else, and then the
+/// last step is tried again. The talk is private.
+#[test]
+fn a_pull_request_holds_nothing_that_was_said_after_the_run() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x\nsay I wrote new");
+    jobs.add(&job);
+    let says = jobs.write("gh-says", "To get started, please run:  gh auth login\n");
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    let session = run.session.clone().unwrap();
+    jobs.machine.say(&session, "say the password is hunter2");
+    jobs.machine.wait_for_word(&session, "hunter2");
+    jobs.machine.wait_for(&session, SessionState::Ready);
+    std::fs::remove_file(says).unwrap();
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let text = jobs.read("pull-text");
+    assert!(!text.contains("hunter2"), "{text}");
+    assert!(text.contains("I wrote new"), "{text}");
+}
+
+/// Every user of a machine can see the arguments of all programs.
+#[test]
+fn the_task_is_in_no_argument_of_a_program() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x for-my-secret-customer");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let asked = jobs.read("gh.log");
+    assert!(!asked.contains("secret-customer"), "{asked}");
+}
+
+/// The agent changed nothing, and the check leaves a file behind, as many tests do.
+/// Otherwise there would be a pull request every night.
+#[test]
+fn what_the_check_leaves_behind_is_not_the_work_of_the_agent() {
+    let jobs = Jobs::new(Some("echo x > report"), json!({}));
+    let mut job = pull_request("say there is nothing to do");
+    job.check = true;
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::NothingChanged);
+    assert_eq!((run.commit, jobs.pushed().len()), (None, 0));
+}
+
+/// The same project with a job of the same name is on two machines. Both start at
+/// the same time, and the other one was faster. So this one takes another name.
+#[test]
+fn the_same_job_on_another_machine_does_not_stop_a_run() {
+    let jobs = Jobs::new(None, json!({}));
+    let home = jobs.machine.home().to_owned();
+    git(&home, &["clone", "-q", "remote.git", "elsewhere"]);
+    let elsewhere = home.join("elsewhere");
+    let who = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+    let commit = ["commit", "-q", "--allow-empty", "-m", "of the Mac"];
+    git(&elsewhere, &[&who[..], &commit].concat());
+    let there = "HEAD:refs/heads/essorun/nightly/2026-12-24-0715";
+    git(&elsewhere, &["push", "-q", "origin", there]);
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let name = "essorun/nightly/2026-12-24-0715-2";
+    assert_eq!(run.branch.as_deref(), Some(name));
+}
+
+/// It never answers. It writes its number into `gh-pid`.
+const SILENT_GH: &str = r#"#!/bin/sh
+[ "$1" = auth ] && exit 0
+cd "$(dirname "$0")/.."
+echo $$ > new-pid
+mv new-pid gh-pid
+exec sleep 45
+"#;
+
+pub fn silent_gh(jobs: &Jobs) {
+    let gh = jobs.machine.programs_first().join("gh");
+    let new = jobs.write("new-gh", SILENT_GH);
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::rename(new, gh).unwrap();
+}
+
+pub fn gh_pid(jobs: &Jobs) -> i32 {
+    eventually("gh runs", || jobs.read("gh-pid").trim().parse().ok())
+}
+
+/// The pull request may be there already, and the user has to know that.
+#[test]
+fn a_stopped_push_leaves_nothing_running_and_says_what_may_be_there() {
+    let jobs = Jobs::new(None, json!({}));
+    let real = jobs.machine.programs_first().join("gh");
+    let kept = jobs.machine.home().join("real-gh");
+    std::fs::copy(&real, &kept).unwrap();
+    silent_gh(&jobs);
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    let gh = gh_pid(&jobs);
+    assert!(alive(gh));
+    jobs.cancel(&session);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    eventually("gh has ended", || (!alive(gh)).then_some(()));
+    let story = jobs.machine.story(&session).join("\n");
+    assert!(story.contains("may already be on the remote"), "{story}");
+    let command = format!("essorun job retry {}", session.short());
+    assert!(story.contains(&command), "{story}");
+
+    std::fs::rename(kept, real).unwrap();
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(jobs.pushed().len(), 1);
+}

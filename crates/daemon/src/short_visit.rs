@@ -87,6 +87,6 @@ impl Visit {
 impl Drop for Visit {
     fn drop(&mut self) {
         // It is empty or nearly empty. What stays, the next daemon removes.
-        let _ = std::fs::remove_dir_all(&self.folder);
+        let _ = essorun_workspace::remove_tree(&self.folder);
     }
 }

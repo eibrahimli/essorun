@@ -655,6 +655,7 @@ dependencies = [
  "essorun-core",
  "essorun-daemon",
  "essorun-fake-agent",
+ "jiff 1.1.1",
  "nix",
  "serde",
  "serde_json",
@@ -693,6 +694,7 @@ dependencies = [
  "essorun-store",
  "essorun-workspace",
  "nix",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -738,6 +740,7 @@ name = "essorun-workspace"
 version = "0.1.0"
 dependencies = [
  "nix",
+ "serde_json",
  "sha2",
  "tempfile",
  "thiserror",

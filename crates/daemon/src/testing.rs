@@ -17,6 +17,7 @@ use std::{
 };
 
 use essorun_agent::{AgentCommand, AgentKind};
+use essorun_core::api::Moment;
 use essorun_workspace::{
     Error, Project, Result, Source, Unmerged, Workspace,
     fence::{Ended, Fence, Outcome},
@@ -25,6 +26,7 @@ use serde::Deserialize;
 
 use crate::{
     agents::Agents,
+    clock::Clock,
     limits::Limits,
     workspaces::{Later, Workspaces},
 };
@@ -40,6 +42,9 @@ pub struct TestSettings {
     pub plain_workspaces: bool,
     /// Numbers and milliseconds, by the names in [`Limits`].
     pub limits: BTreeMap<String, u64>,
+    /// A file with the time in milliseconds. The clock of the jobs shows exactly
+    /// this, and the test moves it.
+    pub clock: Option<PathBuf>,
     /// The name of a [`point`]. `name:3` means the third time.
     pub die_at: Option<String>,
     /// The same, but there our own code has a fault.
@@ -90,12 +95,29 @@ impl TestSettings {
                 "idle" => limits.idle = time,
                 "cancel" => limits.cancel = time,
                 "setup" => limits.setup = time,
+                "work" => limits.work = time,
+                "check" => limits.check = time,
+                "push" => limits.push = time,
+                "clock" => limits.clock = time,
+                "disk" => limits.disk = value,
+                "disk_percent" => limits.disk_percent = value,
                 "collect" => limits.collect = time,
                 "look" => limits.look = time,
                 "stop" => limits.stop = time,
                 other => panic!("there is no limit {other}"),
             }
         }
+    }
+}
+
+/// A clock that stands still until the test moves it.
+pub struct FileClock(pub PathBuf);
+
+impl Clock for FileClock {
+    fn now(&self) -> Moment {
+        // The test replaces the whole file at once, so it is never half written.
+        let text = std::fs::read_to_string(&self.0).expect("the test made the clock");
+        Moment(text.trim().parse().expect("the clock shows a number"))
     }
 }
 
@@ -175,10 +197,16 @@ impl Workspaces for PlainWorkspaces {
         folder: &'a Path,
         branch: &'a str,
         copy: &'a [PathBuf],
+        remote_only: bool,
     ) -> Later<'a, (Workspace, Source)> {
         Box::pin(async move {
-            let main = project.main_branch.as_str();
-            let add = ["worktree", "add", "-b", branch, text(folder), main];
+            let (start, source) = if remote_only {
+                project.remote_start().await?
+            } else {
+                let start = git(&project.folder, &["rev-parse", &project.main_branch]).await?;
+                (start, Source::LocalNoRemote)
+            };
+            let add = ["worktree", "add", "-b", branch, text(folder), &start];
             // Several sessions can start at the same time, and Git locks its files.
             let mut tries = 0;
             while let Err(error) = git(&project.folder, &add).await {
@@ -194,9 +222,9 @@ impl Workspaces for PlainWorkspaces {
             let workspace = Workspace {
                 folder: folder.into(),
                 branch: branch.into(),
-                start: git(folder, &["rev-parse", "HEAD"]).await?,
+                start,
             };
-            Ok((workspace, Source::LocalNoRemote))
+            Ok((workspace, source))
         })
     }
 
@@ -222,6 +250,35 @@ impl Workspaces for PlainWorkspaces {
                 commits: commits.parse().unwrap_or(0),
                 files: u32::try_from(files.lines().count()).unwrap_or(u32::MAX),
             })
+        })
+    }
+
+    fn commit<'a>(
+        &'a self,
+        _: &'a Project,
+        workspace: &'a Workspace,
+        message: &'a str,
+    ) -> Later<'a, Option<String>> {
+        Box::pin(async move {
+            let folder = &workspace.folder;
+            // A daemon that was killed can leave the lock of Git behind.
+            let lock = git(folder, &["rev-parse", "--git-path", "index.lock"]).await?;
+            let _ = std::fs::remove_file(folder.join(lock));
+            git(folder, &["add", "--all"]).await?;
+            let same = output(folder, &["diff", "--cached", "--quiet"]).await?;
+            if same.status.success() {
+                return Ok(None);
+            }
+            let commit = [
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--quiet",
+                "-m",
+                message,
+            ];
+            git(folder, &commit).await?;
+            git(folder, &["rev-parse", "HEAD"]).await.map(Some)
         })
     }
 

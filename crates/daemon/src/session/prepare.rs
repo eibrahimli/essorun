@@ -1,6 +1,6 @@
 //! Making the workspace of a new session.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use essorun_agent::AgentKind;
 use essorun_core::api::Item;
@@ -26,11 +26,27 @@ pub struct Prepared {
     pub start_commit: Result<String, String>,
 }
 
-/// Makes the workspace and runs the setup command in it. Until this is done, no
-/// agent was ever in the workspace, so an earlier try can simply be removed.
-pub async fn workspace(hub: Arc<Hub>, git: Git, details: Details, is_new_try: bool) -> Prepared {
+/// Until the workspace is ready, no agent was ever in it. So what an earlier try
+/// left behind can simply be removed.
+pub async fn remove_old_try(hub: Arc<Hub>, git: Git, details: Details) -> Result<(), String> {
+    let project = open_project(&hub, &details.info.project, Needs::Nothing).await;
+    let project = project.map_err(|error| error.to_string())?;
+    let (git, hub_too) = (git.lock_owned().await, hub.clone());
+    let workspace = workspace_of(&details);
+    let removed = essorun_workspace::spawn(async move {
+        let _until_it_is_done = git;
+        remove_half_made(&*hub_too.workspaces, &project, &workspace).await
+    });
+    let removed = hub.watched(&details.info.id, removed).await;
+    let removed = removed.map_err(|error| error.to_string())?;
+    removed.map_err(|error| error.to_string())
+}
+
+/// Makes the workspace and runs the setup command in it. With `remote_only`, the
+/// work starts from what the remote has, because it is published later.
+pub async fn workspace(hub: Arc<Hub>, git: Git, details: Details, remote_only: bool) -> Prepared {
     let mut notices = Vec::new();
-    let step = make(&hub, git, &details, is_new_try, &mut notices);
+    let step = make(&hub, git, &details, &mut notices, remote_only);
     let start_commit = hub.watched(&details.info.id, step).await;
     Prepared {
         notices,
@@ -42,8 +58,8 @@ async fn make(
     hub: &Arc<Hub>,
     git: Git,
     details: &Details,
-    is_new_try: bool,
     notices: &mut Vec<Item>,
+    remote_only: bool,
 ) -> Result<String, String> {
     let info = &details.info;
     let _place = hub.preparing.acquire().await;
@@ -57,19 +73,23 @@ async fn make(
     let project = project.map_err(|error| error.to_string())?;
     let git = git.lock_owned().await;
     let (hub_too, plan, copy) = (hub.clone(), workspace_of(details), settings.copy.clone());
-    let made = tokio::spawn(async move {
+    let made = essorun_workspace::spawn(async move {
         let _until_it_is_done = git;
         let workspaces = &hub_too.workspaces;
-        if is_new_try {
-            remove_half_made(&**workspaces, &project, &plan).await?;
-        }
-        let made = workspaces.create(&project, &plan.folder, &plan.branch, &copy);
-        made.await.map(|made| (made, project.main_branch))
+        let (workspace, source) = workspaces
+            .create(&project, &plan.folder, &plan.branch, &copy, remote_only)
+            .await?;
+        let submodules = project
+            .submodules(&workspace.start)
+            .await
+            .unwrap_or_default();
+        Ok::<_, Error>((workspace, source, project.main_branch, submodules))
     });
     let made = made.await.map_err(|error| error.to_string())?;
-    let ((workspace, source), main_branch) = made.map_err(|error| error.to_string())?;
+    let (workspace, source, main_branch, submodules) = made.map_err(|error| error.to_string())?;
     point("workspace-made");
     notices.extend(where_from(&source, &main_branch).map(notice));
+    notices.extend(empty_submodules(&submodules).map(notice));
     if let Some(setup) = &settings.setup {
         run_setup(hub, details, setup, notices).await?;
     }
@@ -116,7 +136,35 @@ fn where_from(source: &Source, main_branch: &str) -> Option<String> {
             "The newest version could not be fetched, so the session starts from the branch \
              \"{main_branch}\" on this machine. The reason: {reason}"
         )),
+        Source::LastKnownRemote(reason) => Some(format!(
+            "The newest version could not be fetched, so the run starts from the last version of \
+             \"{main_branch}\" that Git has from the remote. The reason: {reason}"
+        )),
     }
+}
+
+fn empty_submodules(paths: &[PathBuf]) -> Option<String> {
+    const MOST: usize = 3;
+    const LONGEST_NAME: usize = 80;
+    if paths.is_empty() {
+        return None;
+    }
+    let names = paths.iter().take(MOST).map(|path| {
+        let path = path.to_string_lossy();
+        let mut letters = path.chars().filter(|letter| !letter.is_control());
+        let mut name: String = letters.by_ref().take(LONGEST_NAME).collect();
+        if letters.next().is_some() {
+            name.push('…');
+        }
+        format!("{name:?}")
+    });
+    let mut list = names.collect::<Vec<_>>().join(", ");
+    if paths.len() > MOST {
+        list.push_str(&format!(" and {} more", paths.len() - MOST));
+    }
+    Some(format!(
+        "Submodule folders stay empty ({list}). The setup command cannot fill them with \"git submodule update\"."
+    ))
 }
 
 async fn run_setup(

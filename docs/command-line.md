@@ -13,6 +13,8 @@ essorun daemon install
 essorun status
 ```
 
+The first build takes about 20 minutes on a small server. Later ones are much faster.
+
 `essorun daemon install` does two things, and needs no `sudo`:
 
 1. It installs [the connectors](results/step-1-proof.md) for the agents with `npm`, into the folder of Essorun. `essorun connectors install` does only this.
@@ -38,6 +40,8 @@ essorun project add ~/code/my-app --copy .env --setup "npm install" --check "npm
 
 These settings stay on this machine and are [never read from the project](decisions/0018-project-settings-on-the-machine.md).
 
+Git submodule folders stay empty in a new workspace. The setup command cannot fill them with `git submodule update`.
+
 ## Work with an agent
 
 ```
@@ -48,6 +52,7 @@ essorun open 4f7a
 
 - `start` makes a workspace with a branch of its own, starts the agent and sends your message.
 - `open` shows the conversation and follows it. You can type messages, and answer a question with the number of a choice. Closing it or pressing Ctrl+C does not stop the agent.
+- A text with several lines can be pasted into `open`. Press Enter to send it as one message. A few old terminals do not tell programs what is pasted. There it is sent at once, and a slow connection can split it.
 - A session can be named by the first letters of its id.
 - `essorun agents` lists the models and settings. Choose one with `--set`, for example `--set model=haiku`.
 
@@ -61,8 +66,49 @@ essorun open 4f7a
 | Remove a session for good | `essorun delete 4f7a` |
 
 - `open` shows the number of each question, so that you never answer one that you did not read.
-- You can send several messages. Each one goes to the agent when it is done with the one before. After you stop the agent, or after a failure, nothing goes by itself: the conversation names what still waits. `continue` sends it, and a second `cancel` drops it.
+- While the agent works, it takes no new message. Wait for its answer, or stop it with `cancel`.
+- Sometimes a message could not be sent, for example because the agent did not start. Then it waits, and the conversation says so. It goes to the agent before your next message. `continue` sends it at once, and `cancel` drops it.
 - `delete` refuses when the workspace has work that is not merged yet. `--anyway` removes it all the same. It also deletes the agent's own copy of the conversation. [Codex can keep old text](open-questions.md) in unused parts of its database files for a while.
+
+## Plan a job
+
+A job is a message that Essorun sends to an agent at the times that you choose. Each run gets a session, a workspace and a branch of its own.
+
+```
+essorun schedule --project my-app --agent codex --days mon-fri --time 07:15 --name nightly --check --pull-request "Run the tests and fix errors"
+essorun jobs
+essorun runs nightly
+```
+
+- **When:** `--daily --time 02:30`, `--days mon-fri --time 07:15`, `--once 2026-12-24 --time 07:15` or `--every 6h`. `--zone Europe/Berlin` chooses a time zone. Without it, the one of this machine counts.
+- **What happens with the work:** Essorun commits it on the branch of the run. With `--pull-request` it also pushes this branch and opens a pull request. [Read first what this can publish](security.md#jobs-that-make-a-pull-request).
+- **`--pull-request`** needs [GitHub's program `gh`](https://cli.github.com), signed in on this machine with `gh auth login`. Essorun looks at this when you add the job. The run starts from the main branch of the remote, so commits that only this machine has are never in it. When the remote does not answer, it starts from the last version that Git has from there. It does not work when you fetch from one project and push to another one, such as your own copy, or to several at once. When you change the remote while a run works, nothing is pushed.
+- **`--check`** runs the check command of the project when the agent is done. When it fails, the agent tries to repair its work. After three failed checks the run has failed, and its work is still committed.
+- When the agent changed nothing, there is no check, no commit and no pull request.
+- The agent can ask you something, as in every session. Then the run waits for your answer.
+
+| You want to | Command |
+| --- | --- |
+| Start a run now | `essorun job run nightly` |
+| Start no new runs for a while | `essorun job pause nightly` |
+| Go on with it | `essorun job resume nightly` |
+| Repeat the last step of the newest run, for example when `gh` was not signed in | `essorun job retry nightly` |
+| Repeat the last step of another run, also when its job is removed | `essorun job retry 4f7a` |
+| Stop a run that works | `essorun cancel 4f7a` |
+| Let a stopped or interrupted run go on | `essorun continue 4f7a` |
+| Remove the job, and keep its sessions and branches | `essorun job remove nightly` |
+
+A run and its session have the same id. `essorun runs` and `essorun list` show its first letters.
+
+**After you stop a run, or when it could not go on, it waits for you.** You can write to the agent, but that is only a talk: nothing is checked, committed or published. Only `continue` lets the run go on to its end. When a message of yours still waits, `continue` sends this message first, and the run goes on when you continue once more. While a run works, such a message waits until the run is over, so the answer to it is never published.
+
+`job retry` repeats a failed commit, push or pull request. When the commit failed and the job has a check, it begins with the check. When you stopped a run during the push, the branch or the pull request may already be there. `job retry` looks for both and never makes a second one.
+
+Essorun pushes only the commit that it made itself. When you committed something by hand in the workspace of the run, push the branch yourself, and then use `job retry`.
+
+A run is skipped when the one before still works or waits for you, when it would start more than 10 minutes late, or when the disk is almost full. `essorun runs` says why.
+
+A run never starts twice. When the machine or the daemon stops in the middle, Essorun looks at what is already done before it goes on.
 
 ## What the states mean
 
@@ -73,7 +119,7 @@ essorun open 4f7a
 | Working | The agent works |
 | Needs you | The agent asked something |
 | Ready | The agent is done. You can send another message |
-| Interrupted | The machine or the agent stopped in the middle. Your message is [never sent again by itself](architecture.md#when-something-goes-wrong), so look at what was done first |
+| Interrupted | The machine or the agent stopped in the middle. Your message is [never sent again by itself](architecture.md#when-something-goes-wrong), so look at what was done first. The run of a job goes on with `essorun continue` |
 | Failed | It did not work. The history says why |
 
 ## Get the work

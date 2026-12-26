@@ -171,6 +171,33 @@ impl DaemonStore {
         })
     }
 
+    /// The last text that the agent wrote without a break while it worked on this
+    /// run. What it said to the user in between or later does not count. Empty when
+    /// it wrote nothing.
+    pub fn run_answer(&self, run: &Id) -> Result<String> {
+        let sql = "SELECT item FROM entries JOIN runs USING (session)
+            WHERE runs.id = ? AND number > answer_after AND number <= answer_through
+            ORDER BY number DESC";
+        let mut read = self.db.prepare_cached(sql)?;
+        let mut rows = read.query([run.as_str()])?;
+        let (mut pieces, mut size) = (Vec::new(), 0);
+        while let Some(row) = rows.next()? {
+            match from_json(&row.get::<_, String>(0)?)? {
+                Item::Text { text } => {
+                    size += text.len();
+                    pieces.push(text);
+                    if size > LARGE_PART {
+                        break;
+                    }
+                }
+                _ if pieces.is_empty() => {}
+                _ => break,
+            }
+        }
+        pieces.reverse();
+        Ok(pieces.concat())
+    }
+
     /// The session as it is now, and at most `most` entries after the number
     /// `after`. There are fewer when they are large, but at least one if there
     /// is one.

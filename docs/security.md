@@ -2,7 +2,7 @@
 
 Everything you send to an agent, and everything it answers, is locked before it leaves your device or the machine that runs the agent. This is called end-to-end encryption. The server passes messages along but cannot read them.
 
-The choices behind this page are [0008](decisions/0008-private-server.md), [0012](decisions/0012-workspace-permissions.md), [0013](decisions/0013-end-to-end-encryption.md) and [0014](decisions/0014-notifications-without-private-text.md).
+The choices behind this page are [0008](decisions/0008-private-server.md), [0013](decisions/0013-end-to-end-encryption.md), [0014](decisions/0014-notifications-without-private-text.md), [0051](decisions/0051-choose-the-permission-mode.md) and [0052](decisions/0052-permission-modes-for-jobs.md).
 
 ## What must be true
 
@@ -11,7 +11,7 @@ The choices behind this page are [0008](decisions/0008-private-server.md), [0012
 - Losing a phone does not mean losing your history.
 - A notification never shows private text.
 - We use [well-known, reviewed encryption libraries](decisions/0032-encryption-library.md) and never invent our own encryption.
-- An agent cannot read the daemon's keys, although both run as the same user ([decision 0030](decisions/0030-daemon-runs-as-the-user.md)).
+- An agent cannot read the daemon's keys, although both run as the same user ([decision 0030](decisions/0030-daemon-runs-as-the-user.md)). [YOLO](#yolo) is an exception, and the other permission modes still [have to be tested](open-questions.md#safety).
 
 ## Keys
 
@@ -36,7 +36,7 @@ A daemon also signs everything that it writes. So the server cannot make up an a
 4. To add a machine, run `essorun pair` on it and scan the QR code with a connected device.
 5. To add a phone or computer app, scan a QR code shown by a connected device.
 
-A QR code works once and expires after a few minutes. Both screens then show the same 6 words. When somebody else may have seen the code, compare them. If they differ, stop and start again with a new code.
+A QR code works once and expires after a few minutes. Every pairing screen also shows a one-time code to type or paste, which follows the same rules ([decision 0046](decisions/0046-qr-code-and-one-time-code.md)). Both screens then show the same 6 words. When somebody else may have seen the code, compare them. If they differ, stop and start again with a new code.
 
 You can create a new recovery key at any time. It always comes with a new main key, so the old words open nothing that is written later. Until the apps exist, the command-line tool creates the main key and uses a one-time code instead of a QR code.
 
@@ -116,6 +116,34 @@ How many devices and machines you have, their public keys, who added or removed 
 - After the server comes back from a backup, connect the device that you used last first. It gives the server what is missing.
 - Somebody who takes over a machine can read and change the sessions of that machine, also after you removed it.
 - Whoever gets a main key can read everything from its time and before.
+
+## Setup commands
+
+On a Mac, a project's setup command can ask a system service outside the sandbox to check HTTPS certificates.
+
+## Jobs that make a pull request
+
+A job with `--pull-request` publishes its work without a look by you. Everybody who can see the project on GitHub can read it.
+
+- The branch and the text of the pull request can hold everything that the agent could read in the workspace. This includes what stands in ignored files that you let Essorun copy there, such as `.env`. Today an agent can also [read most other files of your user](open-questions.md#safety).
+- The agent can change workflow files, and GitHub can run them as soon as the branch is there, with the rights and secrets that your project gives them.
+- Text that the agent reads, for example on a web page, can try to make it do such things.
+
+So use it only when all of this is fine for the project. Without `--pull-request`, the work stays on this machine until you push it.
+
+Essorun itself sends only the one commit of the run, and only to the remote of the project. The text is what the agent said during the run. What you talk about with it later is not in it.
+
+## YOLO
+
+YOLO is a [permission mode](ui.md#permission-modes) that the user can choose for a session or a job. The agent never asks, and nothing keeps it inside its workspace. It can do everything that the user can do on that machine:
+
+- change or delete files in other projects,
+- use the internet,
+- read passwords and keys, also the keys of the daemon.
+
+Someone who gets the keys of the daemon can read the sessions of that machine, but not those of other machines. The main key is not on a VPS. On a computer with the desktop app, YOLO can also put the main key at risk.
+
+An agent can be tricked by a text that it reads, for example on a website. In YOLO, no question stops it then. So YOLO is safest on a machine that holds nothing important.
 
 ## Were the libraries checked by others?
 

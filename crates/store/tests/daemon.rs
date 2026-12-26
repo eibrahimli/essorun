@@ -25,7 +25,7 @@ impl Place {
     fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
         let mut store = DaemonStore::open(&folder.path().join("daemon.db")).unwrap();
-        assert!(store.add_project(&project("my-app")).unwrap());
+        assert_eq!(store.add_project(&project("my-app")).unwrap(), None);
         Self { folder, store }
     }
 
@@ -67,7 +67,7 @@ impl Place {
 }
 
 /// The daemon writes the real text.
-fn reason(unknown: &str, waiting: &[String]) -> String {
+fn reason(unknown: &str, waiting: &[String], _: Option<&Id>) -> String {
     format!("unknown: {unknown}, waiting: {waiting:?}")
 }
 
@@ -76,10 +76,7 @@ fn at(number: i64) -> Moment {
 }
 
 fn to(state: SessionState) -> Change {
-    Change {
-        state,
-        reason: None,
-    }
+    Change::to(state)
 }
 
 fn change(title: &str) -> essorun_store::daemon::Planned {
@@ -142,7 +139,14 @@ fn a_newer_database_is_refused_and_not_changed() {
 #[test]
 fn projects_are_kept_until_they_are_removed() {
     let mut place = Place::new();
-    assert!(!place.store.add_project(&project("my-app")).unwrap());
+    assert_eq!(
+        place
+            .store
+            .add_project(&project("my-app"))
+            .unwrap()
+            .as_deref(),
+        Some("my-app")
+    );
     place.open_again();
     assert_eq!(place.store.projects().unwrap(), [project("my-app")]);
     assert_eq!(place.store.project("other").unwrap(), None);
@@ -158,6 +162,36 @@ fn projects_are_kept_until_they_are_removed() {
     place.store.forget(&id).unwrap();
     assert_eq!(place.store.remove_project("my-app").unwrap(), Removed::Done);
     assert!(place.store.projects().unwrap().is_empty());
+}
+
+#[test]
+fn projects_refuse_names_that_differ_only_in_case() {
+    let place = Place::new();
+    let race = std::sync::Barrier::new(2);
+    let names = ["App", "app"];
+    let results = std::thread::scope(|scope| {
+        names
+            .map(|name| {
+                let mut store = DaemonStore::open(&place.file()).unwrap();
+                let race = &race;
+                scope.spawn(move || {
+                    race.wait();
+                    store.add_project(&project(name)).unwrap()
+                })
+            })
+            .map(|request| request.join().unwrap())
+    });
+    let present = names
+        .into_iter()
+        .filter(|name| place.store.project(name).unwrap().is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(present.len(), 1, "{present:?}");
+    for (name, conflict) in names.into_iter().zip(results) {
+        assert_eq!(
+            conflict.as_deref(),
+            (name != present[0]).then_some(present[0])
+        );
+    }
 }
 
 #[test]
@@ -283,10 +317,7 @@ fn a_message_that_did_not_reach_the_agent_can_be_given_back() {
 fn a_dropped_message_is_never_sent() {
     let mut place = Place::new();
     let id = place.start("one");
-    let next = Change {
-        state: SessionState::Ready,
-        reason: Some("You stopped it.".into()),
-    };
+    let next = Change::because(SessionState::Ready, "You stopped it.");
     assert_eq!(place.store.drop_waiting(&id, &next, at(2)).unwrap(), 1);
     assert!(place.store.take_message(&id, at(3)).unwrap().is_none());
     assert!(place.open_again().resume.is_empty());
@@ -340,7 +371,7 @@ fn an_interruption_names_what_is_unknown_and_what_still_waits() {
     assert_eq!(place.state(&id), SessionState::Interrupted);
     // The user says so.
     place.store.archive(&id, true, at(6)).unwrap();
-    assert_eq!(place.store.go_on(&id, &next, at(7)).unwrap(), Said::New);
+    assert_eq!(place.store.go_on(&id, &next, "", at(7)).unwrap(), Said::New);
     let info = place.store.session(&id).unwrap().unwrap();
     assert_eq!((info.state, info.archived), (SessionState::Working, false));
     let message = place.store.take_message(&id, at(8)).unwrap().unwrap();
@@ -351,7 +382,7 @@ fn an_interruption_names_what_is_unknown_and_what_still_waits() {
         .store
         .finish(&message.receipt, end, &[], &ready, at(9))
         .unwrap();
-    let nothing = place.store.go_on(&id, &next, at(10)).unwrap();
+    let nothing = place.store.go_on(&id, &next, "", at(10)).unwrap();
     assert_eq!(nothing, Said::NothingWaits);
     assert_eq!(place.state(&id), SessionState::Ready, "nothing waits");
 }
@@ -552,7 +583,7 @@ fn a_second_try_to_make_the_workspace_is_known() {
 fn a_delete_that_was_interrupted_goes_on() {
     let mut place = Place::new();
     let id = place.start("one");
-    place.store.start_deleting(&id, false).unwrap();
+    place.store.start_deleting(&id, false, at(4)).unwrap();
     assert!(place.store.sessions(false).unwrap().is_empty());
     assert_eq!(
         place.store.session_ids().unwrap(),
@@ -575,7 +606,7 @@ fn a_delete_remembers_what_the_user_said() {
     let mut place = Place::new();
     for anyway in [false, true] {
         let id = place.start("one");
-        place.store.start_deleting(&id, anyway).unwrap();
+        place.store.start_deleting(&id, anyway, at(4)).unwrap();
         place.open_again();
         let details = place.store.details(&id).unwrap().unwrap();
         assert_eq!(details.delete_anyway, anyway);

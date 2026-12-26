@@ -27,6 +27,21 @@ use tokio::{
 
 use crate::{Error, Result, program};
 
+tokio::task_local! {
+    /// The folder for temporary files that the programs get. By this folder, a new
+    /// daemon finds the programs that a killed one has left behind.
+    pub static TEMP: Option<PathBuf>;
+}
+
+/// Like `tokio::spawn`, but the programs that this work starts keep the folder of
+/// [`with_temp`](crate::with_temp).
+pub fn spawn<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let temp = TEMP.try_with(Clone::clone).unwrap_or_default();
+    tokio::spawn(TEMP.scope(temp, work))
+}
+
 /// For one Git command. Large projects need time.
 pub const LONGEST: Duration = Duration::from_secs(10 * 60);
 
@@ -132,8 +147,16 @@ impl Git {
     /// The Git folder is named, and there is no work tree. So the current folder
     /// is one in which nothing can be found.
     pub fn command<A: AsRef<OsStr>>(&self, args: &[A]) -> Result<Command> {
+        self.command_with(args, &[])
+    }
+
+    pub fn command_with<A: AsRef<OsStr>>(
+        &self,
+        args: &[A],
+        settings: &[(&str, &OsStr)],
+    ) -> Result<Command> {
         let mut command = clean_command("/bin/sh".as_ref());
-        command.envs(environment(&self.folder, &[]));
+        command.envs(environment(&self.folder, settings));
         // The daemon closes everything that it makes to other users. In the
         // folder of the user, Git has to do what it does for the user.
         command.args(["-c", r#"umask "$0" && exec "$@""#, &self.umask()]);
@@ -212,7 +235,7 @@ pub fn plain_command() -> Result<Command> {
     Ok(clean_command(&path()?))
 }
 
-fn clean_command(program: &Path) -> Command {
+pub fn clean_command(program: &Path) -> Command {
     let mut command = Command::new(program);
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"GIT_") {
@@ -220,6 +243,11 @@ fn clean_command(program: &Path) -> Command {
         }
     }
     command.env_remove("EMAIL");
+    let _ = TEMP.try_with(|temp| {
+        if let Some(temp) = temp {
+            command.env("TMPDIR", temp);
+        }
+    });
     command
 }
 
@@ -233,10 +261,25 @@ pub async fn run(command: Command, input: Input) -> Result<Answer> {
 
 /// `None` when the time was over. Then the command and everything in its group
 /// was stopped.
-pub async fn run_for(
+pub async fn run_for(longest: Duration, command: Command, input: Input) -> Result<Option<Answer>> {
+    start(longest, command, input, false).await
+}
+
+/// The same for a command that goes to another machine with the login of the
+/// user. Nothing that it started may stay behind.
+pub async fn run_alone(
+    longest: Duration,
+    command: Command,
+    input: Input,
+) -> Result<Option<Answer>> {
+    start(longest, command, input, true).await
+}
+
+async fn start(
     longest: Duration,
     mut command: Command,
     input: Input,
+    end_all: bool,
 ) -> Result<Option<Answer>> {
     let (stdin, text) = match input {
         Input::Nothing => (Stdio::null(), None),
@@ -262,6 +305,11 @@ pub async fn run_for(
         let _ = timeout(Duration::from_secs(3), child.wait()).await;
         return Ok(None);
     };
+    if end_all {
+        // The system gives a number to somebody else only after it went through
+        // all others, so this can only reach what is left of the group.
+        group.signal(Signal::SIGKILL);
+    }
     // The number belongs to nobody any more.
     group.0 = None;
     Ok(Some(Answer {

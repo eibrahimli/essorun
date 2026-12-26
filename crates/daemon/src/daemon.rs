@@ -25,7 +25,6 @@ use tokio::{
 };
 
 use crate::{
-    folders,
     hub::Hub,
     log, point,
     session::{self, Command, Session, no_session, stopping},
@@ -38,7 +37,7 @@ const MOST_ENTRIES: u32 = 1000;
 const LONGEST_NAME: usize = 64;
 
 pub struct Daemon {
-    hub: Arc<Hub>,
+    pub(crate) hub: Arc<Hub>,
     /// The tasks of the sessions that had something to do since the start.
     sessions: Mutex<HashMap<Id, mpsc::Sender<Command>>>,
     tasks: Mutex<JoinSet<()>>,
@@ -48,11 +47,11 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn other(text: impl ToString) -> Reply {
+pub(crate) fn other(text: impl ToString) -> Reply {
     Reply::Problem(Problem::other(text))
 }
 
-fn not_found(what: &str, name: &str) -> Reply {
+pub(crate) fn not_found(what: &str, name: &str) -> Reply {
     Reply::Problem(Problem::NotFound {
         what: what.into(),
         name: name.into(),
@@ -100,7 +99,7 @@ impl Daemon {
     }
 
     /// The task of a session. It is started when there is none.
-    fn session(&self, id: &Id) -> mpsc::Sender<Command> {
+    pub(crate) fn session(&self, id: &Id) -> mpsc::Sender<Command> {
         let mut sessions = locked(&self.sessions);
         if let Some(sender) = sessions.get(id)
             && !sender.is_closed()
@@ -112,14 +111,17 @@ impl Daemon {
         let mut tasks = locked(&self.tasks);
         // Forget the tasks that have ended.
         while tasks.try_join_next().is_some() {}
-        tasks.spawn(session.run());
+        tasks.spawn(essorun_workspace::with_temp(
+            self.hub.folders.temp(id),
+            session.run(),
+        ));
         sessions.retain(|_, sender| !sender.is_closed());
         sessions.insert(id.clone(), sender.clone());
         sender
     }
 
     /// Passes a request on to the task of the session.
-    async fn ask_session(
+    pub(crate) async fn ask_session(
         &self,
         id: &Id,
         command: impl FnOnce(session::Answer) -> Command,
@@ -220,6 +222,14 @@ impl Daemon {
                 self.ask_session(&session, |reply| Command::Delete { anyway, reply })
                     .await
             }
+            Request::AddJob(job) => self.add_job(job).await,
+            Request::Jobs => self.jobs().await,
+            Request::ChangeJob(job) => self.change_job(job).await,
+            Request::PauseJob { job, paused } => self.pause_job(job, paused).await,
+            Request::RemoveJob { job } => self.remove_job(job).await,
+            Request::RunJob { id, job } => self.run_job(id, job).await,
+            Request::Runs { job, before, most } => self.runs(job, before, most).await,
+            Request::RetryRun { run } => self.retry_run(run).await,
         }
     }
 
@@ -240,7 +250,8 @@ impl Daemon {
         let (working, open) = self.hub.places.count();
         let mut warnings = locked(&self.hub.warnings).clone();
         warnings.extend(self.hub.agents.warning());
-        warnings.extend(folders::disk_warning(self.hub.folders.base()));
+        warnings.extend(self.hub.disk_warning());
+        warnings.extend(self.clock_warnings().await);
         let small = |number| u32::try_from(number).unwrap_or(u32::MAX);
         Reply::Status(Status {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -283,14 +294,13 @@ impl Daemon {
             }
             Err(error) => return other(error),
         }
-        let name = settings.name.clone();
         let added = self
             .hub
             .database
             .change(move |store| store.add_project(&settings));
         match added.await {
-            Ok(true) => Reply::Done,
-            Ok(false) => Reply::Problem(Problem::Exists {
+            Ok(None) => Reply::Done,
+            Ok(Some(name)) => Reply::Problem(Problem::Exists {
                 what: "project".into(),
                 name,
             }),
@@ -309,7 +319,8 @@ impl Daemon {
                 // Only packages that can be downloaded again. The name is a
                 // name of a project, so it was checked before.
                 let cache = self.hub.folders.cache(&project);
-                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(cache)).await;
+                let _ = tokio::task::spawn_blocking(move || essorun_workspace::remove_tree(&cache))
+                    .await;
                 Reply::Done
             }
             Ok(Removed::Missing) => not_found("project", &project),
@@ -438,7 +449,7 @@ impl Follower {
     }
 }
 
-fn check_message(text: &str) -> Option<Reply> {
+pub(crate) fn check_message(text: &str) -> Option<Reply> {
     if text.trim().is_empty() {
         return Some(other("the message is empty"));
     }
@@ -484,7 +495,8 @@ pub async fn clean_temp(hub: &Hub) {
             hub.database.read(move |store| store.details(&id)).await;
         if matches!(found, Ok(None)) {
             let folder = entry.path();
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(folder)).await;
+            let _ =
+                tokio::task::spawn_blocking(move || essorun_workspace::remove_tree(&folder)).await;
         }
     }
 }

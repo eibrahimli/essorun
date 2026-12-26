@@ -9,11 +9,16 @@
 //!    explained at the top of that module.**
 //! 4. `news` wakes up the devices that follow the session.
 //!
+//! `jobs` starts sessions at their planned times. **Why no planned time runs
+//! twice is explained at the top of that module.** What comes after the work of
+//! the agent, such as the check and the commit, is in `session::run`.
+//!
 //! What they need:
 //!
 //! - `folders`: where everything is, and who may open it. `database`: the
 //!   threads around `essorun_store`.
 //! - `places`: how many agents may work and be open. `limits`: the numbers.
+//!   `clock`: the time.
 //! - `agents` and `workspaces`: the seams to `essorun_agent` and
 //!   `essorun_workspace`, where the tests put in something simple.
 //! - `short_visit`: starts an agent without a message.
@@ -22,10 +27,12 @@
 //! - `log`: the only place that writes to the log.
 
 mod agents;
+mod clock;
 mod daemon;
 mod database;
 mod folders;
 mod hub;
+mod jobs;
 mod leftovers;
 mod limits;
 mod line;
@@ -47,11 +54,10 @@ use std::{
     time::Duration,
 };
 
-use essorun_core::api::Moment;
 use nix::sys::stat::{Mode, umask};
 use tokio::{
     signal::unix::{SignalKind, signal},
-    sync::{Semaphore, watch},
+    sync::{Notify, Semaphore, watch},
 };
 
 #[cfg(debug_assertions)]
@@ -59,6 +65,7 @@ use testing::point;
 
 use crate::{
     agents::{Agents, InstalledAgents},
+    clock::{Clock, RealClock},
     daemon::Daemon,
     database::Database,
     folders::Folders,
@@ -93,6 +100,7 @@ struct Parts {
     limits: Limits,
     agents: Arc<dyn Agents>,
     workspaces: Arc<dyn Workspaces>,
+    clock: Arc<dyn Clock>,
 }
 
 impl Parts {
@@ -101,6 +109,7 @@ impl Parts {
             limits: Limits::default(),
             agents: Arc::new(InstalledAgents::new(folders.connectors())),
             workspaces: Arc::new(RealWorkspaces),
+            clock: Arc::new(RealClock),
         }
     }
 
@@ -114,6 +123,9 @@ impl Parts {
             }
             if settings.plain_workspaces {
                 parts.workspaces = Arc::new(testing::PlainWorkspaces);
+            }
+            if let Some(clock) = &settings.clock {
+                parts.clock = Arc::new(testing::FileClock(clock.clone()));
             }
         }
         parts
@@ -177,15 +189,18 @@ async fn run() -> Result<(), Error> {
         boot: leftovers::this_boot(),
         agents: parts.agents,
         workspaces: parts.workspaces,
+        clock: parts.clock,
+        jobs_changed: Notify::new(),
         limits: parts.limits,
         folders,
         database,
         stopping,
     });
     end_leftovers(&hub).await?;
-    let recovery = hub.database.change(|store| {
-        store.recover(Moment::now(), &|unknown, waiting| {
-            words::interrupted(words::STOPPED, unknown, waiting)
+    let now = hub.clock.now();
+    let recovery = hub.database.change(move |store| {
+        store.recover(now, &|unknown, waiting, run| {
+            words::interrupted(words::STOPPED, unknown, waiting, run)
         })
     });
     let recovery = recovery.await?;
@@ -194,6 +209,7 @@ async fn run() -> Result<(), Error> {
     let daemon = Daemon::new(hub.clone());
     daemon.resume(recovery).await;
     let devices = tokio::spawn(line::serve(daemon.clone(), listener));
+    let jobs = tokio::spawn(jobs::keep_time(daemon.clone()));
     log::line("ready");
 
     // After a fault, a part of the daemon is missing, and nobody knows what else is
@@ -205,6 +221,8 @@ async fn run() -> Result<(), Error> {
     };
     log::line("stopping");
     let _ = stop.send(true);
+    // No new run after this. One that is just being saved starts next time.
+    let _ = jobs.await;
     daemon.finish().await;
     devices.abort();
     let _ = std::fs::remove_file(hub.folders.socket());

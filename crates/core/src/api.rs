@@ -136,7 +136,8 @@ pub enum Request {
         most: u32,
     },
     /// Repeats the last step of a failed run: the commit, the push or the pull
-    /// request. The agent does not work again.
+    /// request. A run with a check begins with the check again when the commit
+    /// failed. The agent works only when that check fails.
     RetryRun {
         run: Id,
     },
@@ -342,6 +343,10 @@ pub struct JobInfo {
     pub next: Option<Moment>,
     /// The newest one first, at most five.
     pub last_runs: Vec<RunInfo>,
+    /// The run that is not over. It may be older than all of these, because the
+    /// newer ones were skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run: Option<Box<RunInfo>>,
 }
 
 /// One time that a job was carried out, or should have been.
@@ -387,7 +392,8 @@ pub enum RunState {
     Failed,
     /// It never started. `reason` says why.
     Skipped,
-    /// It may have reached the agent and could not go on. It waits for the user.
+    /// It could not begin or go on, and waits for the user. Only [`Request::Continue`]
+    /// goes on with it. A message is just a talk.
     Interrupted,
 }
 

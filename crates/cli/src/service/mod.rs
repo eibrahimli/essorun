@@ -95,12 +95,12 @@ trait Service {
     /// The file that describes our service.
     fn file(&self) -> &Path;
     fn describe(&self, installation: &Installation) -> Result<String>;
-    /// The commands for a service whose file was just written.
-    fn after_install(&self) -> Vec<Vec<String>>;
-    fn before_uninstall(&self) -> Vec<Vec<String>>;
-    fn after_uninstall(&self) -> Vec<Vec<String>>;
-    fn start(&self) -> Vec<Vec<String>>;
-    fn stop(&self) -> Vec<Vec<String>>;
+    /// Updates a service whose file was just written.
+    fn after_install(&self) -> Result<()>;
+    fn before_uninstall(&self) -> Result<()>;
+    fn after_uninstall(&self) -> Result<()>;
+    fn start(&self) -> Result<()>;
+    fn stop(&self) -> Result<()>;
 }
 
 fn command(words: &[&str]) -> Vec<String> {
@@ -114,12 +114,12 @@ pub async fn run(command: DaemonCommand, line: &Line) -> Result<()> {
         DaemonCommand::Uninstall => uninstall(&*service),
         DaemonCommand::Start => {
             needs_file(&*service)?;
-            run_all(&service.start())?;
+            service.start()?;
             wait_for_daemon(line).await
         }
         DaemonCommand::Stop => {
             needs_file(&*service)?;
-            run_all(&service.stop())?;
+            service.stop()?;
             screen::line("Essorun is stopped. It starts again with: essorun daemon start");
             Ok(())
         }
@@ -189,7 +189,7 @@ async fn install(service: &dyn Service, line: &Line) -> Result<()> {
     // before the daemon could make it.
     connectors::install(line).await?;
     write(service, &installation)?;
-    run_all(&service.after_install())?;
+    service.after_install()?;
     if cfg!(target_os = "linux") {
         stay_after_logout();
     }
@@ -208,9 +208,9 @@ fn stay_after_logout() {
 
 fn uninstall(service: &dyn Service) -> Result<()> {
     needs_file(service)?;
-    run_all(&service.before_uninstall())?;
+    service.before_uninstall()?;
     std::fs::remove_file(service.file()).map_err(Trouble::text)?;
-    run_all(&service.after_uninstall())?;
+    service.after_uninstall()?;
     screen::line("Essorun does not start by itself any more. Your sessions stay on this machine.");
     Ok(())
 }

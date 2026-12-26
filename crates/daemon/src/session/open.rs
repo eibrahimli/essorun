@@ -23,6 +23,8 @@ pub struct Live {
     set: BTreeMap<String, String>,
     /// Everything that the agent started, as far as we know.
     programs: Vec<Program>,
+    /// The agent did not know the old conversation, so this is a new one.
+    pub began_again: bool,
 }
 
 /// A choice of the user that the agent does not accept.
@@ -137,12 +139,13 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
     point("agent-started");
     log::session(&info.id, "the agent is open");
     match conversation(&hub, &details, &mut agent, &mut events).await {
-        Ok(opened) => Ok(Live {
+        Ok((opened, began_again)) => Ok(Live {
             agent,
             events,
             settings: opened.settings,
             set: BTreeMap::new(),
             programs,
+            began_again,
         }),
         Err(error) => {
             let report = agent.stop().await;
@@ -152,13 +155,15 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
     }
 }
 
+/// The value is true when a new conversation takes the place of an old one.
 async fn conversation(
     hub: &Hub,
     details: &Details,
     agent: &mut Agent,
     events: &mut UnboundedReceiver<AgentEvent>,
-) -> Result<OpenedSession, String> {
+) -> Result<(OpenedSession, bool), String> {
     let id = &details.info.id;
+    let mut began_again = false;
     if let Some(known) = &details.conversation {
         let opened = agent.continue_session(known).await;
         // Some agents send the whole old conversation again. We have it already.
@@ -167,7 +172,15 @@ async fn conversation(
             // An agent may not keep a conversation without a message. When we
             // never sent one, nothing is lost with a new conversation.
             Err(Error::ConversationMissing | Error::CannotContinue) if !details.talked => {}
-            opened => return opened.map_err(|error| error.to_string()),
+            // The last daemon died just when it sent the first message, so the
+            // agent never kept anything of it.
+            Err(Error::ConversationMissing) if may_begin_again(hub, id).await? => {
+                began_again = true;
+            }
+            opened => {
+                let opened = opened.map_err(|error| error.to_string())?;
+                return Ok((opened, false));
+            }
         }
     }
     let opened = agent.open().await.map_err(|error| error.to_string())?;
@@ -179,7 +192,13 @@ async fn conversation(
         .change(move |store| store.set_conversation(&session, &conversation));
     saved.await.map_err(|error| error.to_string())?;
     point("conversation-saved");
-    Ok(opened)
+    Ok((opened, began_again))
+}
+
+async fn may_begin_again(hub: &Hub, id: &Id) -> Result<bool, String> {
+    let id = id.clone();
+    let may = hub.database.change(move |store| store.may_begin_again(&id));
+    may.await.map_err(|error| error.to_string())
 }
 
 /// Why a project cannot be opened. The texts are for the user.

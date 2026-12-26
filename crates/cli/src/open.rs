@@ -15,6 +15,7 @@ use crate::{
     line::{Line, Result, Trouble},
     screen, story,
     story::Story,
+    typing::Mode,
 };
 
 /// So many entries of a long history are shown at first.
@@ -65,7 +66,13 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
         screen::line(HELP);
     }
     let mut follow = line.follow(session, after).await?;
-    let mut typed = read_input();
+    let (sender, mut typed) = mpsc::channel(1);
+    let _mode = if is_terminal {
+        Some(Mode::begin(sender).map_err(Trouble::text)?)
+    } else {
+        read_lines(sender);
+        None
+    };
     let mut input_is_open = true;
     loop {
         tokio::select! {
@@ -116,9 +123,8 @@ async fn look(line: &Line, session: &Id) -> Result<SessionInfo> {
     }
 }
 
-/// Reading from a terminal cannot be stopped, so it has a thread of its own.
-fn read_input() -> mpsc::Receiver<String> {
-    let (sender, receiver) = mpsc::channel(1);
+/// Reading cannot be stopped, so it has a thread of its own.
+fn read_lines(sender: mpsc::Sender<String>) {
     std::thread::spawn(move || {
         for text in std::io::stdin().lock().lines() {
             let Ok(text) = text else { break };
@@ -127,7 +133,6 @@ fn read_input() -> mpsc::Receiver<String> {
             }
         }
     });
-    receiver
 }
 
 struct View<'a> {
@@ -194,7 +199,7 @@ impl View<'_> {
             _ => match self.understand(text) {
                 Typed::Answer { request, said } => {
                     done = Some(said);
-                    request
+                    *request
                 }
                 Typed::Unclear(help) => {
                     self.tell(&help);
@@ -270,11 +275,11 @@ impl View<'_> {
             ));
         }
         Typed::Answer {
-            request: Request::Answer {
+            request: Box::new(Request::Answer {
                 session: self.session.clone(),
                 question: question.number,
                 choice: choice.id.clone(),
-            },
+            }),
             said: question.you_answered(choice),
         }
     }
@@ -304,7 +309,7 @@ impl View<'_> {
 enum Typed {
     Message,
     Answer {
-        request: Request,
+        request: Box<Request>,
         /// Repeats what was answered.
         said: String,
     },

@@ -159,11 +159,13 @@ async fn an_unknown_conversation_is_not_started_again() {
 async fn claude_code_gets_its_sandbox_settings_both_times() {
     let place = Place::new();
     let options = place.options(AgentKind::ClaudeCode);
-    let (mut agent, _events) = Agent::start(&place.command(&[]), options.clone())
+    let (mut agent, mut events) = Agent::start(&place.command(&[]), options.clone())
         .await
         .unwrap();
     let id = agent.open().await.unwrap().id;
     let first = place.state_of(&id);
+    agent.send("say one").await.unwrap();
+    turn(&mut events).await;
     agent.stop().await;
     let (mut agent, _events) = Agent::start(&place.command(&[]), options).await.unwrap();
     agent.continue_session(&id).await.unwrap();
@@ -752,6 +754,19 @@ async fn codex_itself_deletes_its_copy_of_a_conversation() {
     assert!(essorun_fake_agent::messages(codex.place.state.path()).is_empty());
     // Once more: there is nothing left to delete.
     assert!(codex.delete(TALK).await.unwrap());
+}
+
+/// Codex removes this file only when it ends in the normal way.
+#[tokio::test]
+async fn what_a_killed_codex_left_is_deleted_too() {
+    let codex = FakeCodex::new(DELETES);
+    let folder = codex.home().join("shell_snapshots");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (ours, other) = (format!("{TALK}.17982.sh"), "another.17982.sh");
+    std::fs::write(folder.join(&ours), "shopt -s checkwinsize").unwrap();
+    std::fs::write(folder.join(other), "shopt -s checkwinsize").unwrap();
+    assert!(codex.delete(TALK).await.unwrap());
+    assert!(!folder.join(&ours).exists() && folder.join(other).exists());
 }
 
 /// The real one says "failed" for a conversation that it does not know.

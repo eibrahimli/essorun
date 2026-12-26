@@ -7,13 +7,17 @@ use jiff::{
     tz::{AmbiguousOffset, TimeZone, TimeZoneDatabase},
 };
 
-use super::{Clock, Day, WEEK};
+use super::{Clock, Day, Shown, WEEK};
 
 /// A chosen day comes again after a week. When exactly that day is missing in
 /// the calendar of the zone, it takes one week more.
 const DAYS_TO_LOOK_AT: usize = 3 * WEEK.len();
 
 pub(crate) struct Wall(TimeZone);
+
+fn day_of(date: Date) -> Day {
+    WEEK[usize::from(date.weekday().to_monday_zero_offset().unsigned_abs())]
+}
 
 impl Wall {
     /// Finds a zone by its exact name in the database that is built into the
@@ -40,7 +44,7 @@ impl Wall {
         // day, it already showed every time before it, or jumped over it.
         let mut day = self.0.to_datetime(near).date();
         for _ in 0..DAYS_TO_LOOK_AT {
-            if wanted(WEEK[day.weekday().to_monday_zero_offset() as usize])
+            if wanted(day_of(day))
                 && let Some(planned) = self.planned(day, time)
                 && planned > after
                 && self.has(day)
@@ -66,6 +70,19 @@ impl Wall {
             planned = changes.find(|change| change.offset() == after)?.timestamp();
         }
         Some(Moment(planned.as_millisecond()))
+    }
+
+    pub fn shown(&self, at: Moment) -> Option<Shown> {
+        let at = Timestamp::from_millisecond(at.0).ok()?;
+        let at = self.0.to_datetime(at);
+        Some(Shown {
+            date: at.date().to_string(),
+            day: day_of(at.date()),
+            time: Clock {
+                hour: at.hour().unsigned_abs(),
+                minute: at.minute().unsigned_abs(),
+            },
+        })
     }
 
     /// False for a day that the zone left out completely, such as 30 December

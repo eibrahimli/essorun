@@ -1,7 +1,7 @@
 //! The most important rule: a message never reaches an agent twice, and
 //! finished work is never lost. The daemon is killed at every step.
 
-use std::time::Duration;
+use std::{os::unix::fs::PermissionsExt, time::Duration};
 
 use essorun_agent::process;
 use essorun_core::{
@@ -282,6 +282,42 @@ fn a_delete_goes_on_after_every_kill() {
     }
 }
 
+#[test]
+fn an_interrupted_delete_removes_read_only_temp_files_on_restart() {
+    let mut machine = Machine::running();
+    let id = machine.start_session(
+        "run mkdir \"$TMPDIR/stuck\" && touch \"$TMPDIR/stuck/file\" && chmod 555 \"$TMPDIR/stuck\"",
+    );
+    machine.wait_for(&id, SessionState::Ready);
+    let temp = machine.folder().join("temp").join(id.as_str());
+    let stuck = temp.join("stuck");
+    assert!(stuck.join("file").is_file());
+    assert_eq!(
+        stuck.metadata().unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+    machine.stop();
+    machine.start_and_die_at("copy-deleted");
+    machine.wait_until_answers();
+    let request = Request::Delete {
+        session: id.clone(),
+        anyway: true,
+    };
+    let line = serde_json::to_string(&request).unwrap() + "\n";
+    machine.device().send(line.as_bytes());
+    machine.wait_until_dead();
+    assert!(temp.join("stuck/file").is_file());
+
+    machine.start();
+    eventually("the temporary files are gone after restart", || {
+        (!temp.exists()).then_some(())
+    });
+    machine.stop();
+    let database = machine.folder().join("private/daemon.db");
+    let store = essorun_store::daemon::DaemonStore::open(&database).unwrap();
+    assert!(!store.session_ids().unwrap().contains(&id));
+}
+
 /// Two messages wait, because the agent could not start. Then it can.
 fn two_messages(first: &str, second: &str) -> (Machine, Id) {
     let mut machine = Machine::new();
@@ -339,7 +375,7 @@ fn what_waits_behind_an_interrupted_message_is_named_and_not_sent() {
         machine.wait_for(&id, SessionState::Interrupted);
         let told = machine.story(&id).pop().unwrap();
         for part in [
-            "your message \"say one\"",
+            "the message \"say one\"",
             "\"say pay the bill\" was not sent and still waits",
             "goes to the agent before your next one",
         ] {
@@ -378,7 +414,7 @@ fn after_a_cancel_nothing_is_sent_by_itself() {
         "user: say three",
         "Working",
         "text: two",
-        "Working: Now your message \"say three\" is sent.",
+        "Working: Now the message \"say three\" is sent.",
         "text: three",
         "Ready",
     ];
@@ -483,7 +519,7 @@ fn killed_while_git_makes_the_workspace() {
         std::fs::read_to_string(&first).ok()?.trim().parse().ok()
     });
     let runs = || process::list().iter().any(|one| one.pid == hook);
-    std::thread::sleep(Duration::from_millis(300));
+    machine.wait_until_saved(hook);
     machine.kill();
     assert!(runs(), "the test proves something");
     machine.start();
