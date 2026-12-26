@@ -2,7 +2,7 @@
 //!
 //! [UI page]: ../../../../docs/ui.md
 
-use gpui_kit::{App, Global, Rgba, rgb};
+use gpui_kit::{App, Global, Rgba, base, rgb};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Theme {
@@ -89,7 +89,34 @@ impl Colours {
 }
 
 pub fn init(theme: Theme, cx: &mut App) {
-    cx.set_global(Colours::new(theme));
+    let colours = Colours::new(theme);
+    cx.set_global(colours);
+    tell_library(&colours, cx);
+}
+
+/// Scroll bars, selected text and the like are drawn by the library, which
+/// has colours of its own.
+fn tell_library(colours: &Colours, cx: &mut App) {
+    let library = base::Theme::global_mut(cx);
+    library.appearance = match colours.theme {
+        Theme::Dark => base::ThemeAppearance::Dark,
+        Theme::Light => base::ThemeAppearance::Light,
+    };
+    let to = &mut library.tokens.colors;
+    to.background = colours.background.into();
+    to.foreground = colours.text.into();
+    to.muted = colours.raised.into();
+    to.muted_foreground = colours.text_faint.into();
+    to.border = colours.line.into();
+    to.ring = colours.text_faint.into();
+    to.selection = colours.band_middle.opacity(0.45).into();
+    let (rest, used) = (colours.band_off, colours.band_middle);
+    library.scrollbar = base::ScrollbarTheme::new().with_styles(
+        base::ScrollbarStyles::default()
+            .thumb(|thumb| thumb.bg(rest))
+            .thumb_hover(|thumb| thumb.bg(used))
+            .thumb_active(|thumb| thumb.bg(used)),
+    );
 }
 
 /// The colours that the app uses now.
