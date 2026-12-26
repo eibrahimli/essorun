@@ -1,6 +1,6 @@
 //! Draws box characters up to cell edges, including at fractional scales.
 
-use gpui_kit::{Bounds, PathBuilder, Pixels, Rgba, Window, fill, point, px, size};
+use gpui_kit::{Bounds, PathBuilder, Pixels, Point, Rgba, Window, fill, point, px, size};
 
 // U+2500 through U+257F. Each digit gives the stroke reaching towards
 // the top, right, bottom or left: 0 none, 1 light, 2 heavy, 3 double.
@@ -19,10 +19,16 @@ const ARMS: [u16; 128] = [
 ];
 
 pub(super) fn is_box(c: char) -> bool {
-    ('\u{2500}'..='\u{257f}').contains(&c)
+    ('\u{2500}'..='\u{259f}').contains(&c)
 }
 
 pub(super) fn paint(c: char, bounds: Bounds<Pixels>, colour: Rgba, window: &mut Window) {
+    if c >= '\u{2580}' {
+        blocks(c, bounds, window.scale_factor(), |bounds, opacity| {
+            window.paint_quad(fill(bounds, colour.opacity(opacity)));
+        });
+        return;
+    }
     let index = c as usize - 0x2500;
     let left = bounds.left();
     let top = bounds.top();
@@ -30,38 +36,13 @@ pub(super) fn paint(c: char, bounds: Bounds<Pixels>, colour: Rgba, window: &mut 
     let bottom = bounds.bottom();
     let centre = bounds.center();
     if (0x6d..=0x73).contains(&index) {
-        let edges = [
-            point(centre.x, top),
-            point(right, centre.y),
-            point(centre.x, bottom),
-            point(left, centre.y),
-        ];
         let mut path = PathBuilder::stroke(px(1.));
         if index <= 0x70 {
-            let code = ARMS[index];
-            let mut ends = edges
-                .into_iter()
-                .enumerate()
-                .filter(|(direction, _)| code & (0xf000 >> (direction * 4)) != 0)
-                .map(|(_, p)| p);
-            if let (Some(a), Some(b)) = (ends.next(), ends.next()) {
-                let corner = point(
-                    if a.y == centre.y { a.x } else { b.x },
-                    if a.x == centre.x { a.y } else { b.y },
-                );
-                let start = centre + (a - centre) * 0.6;
-                let end = centre + (b - centre) * 0.6;
-                path.move_to(a);
-                path.line_to(start);
-                path.curve_to(
-                    end,
-                    point(
-                        corner.x + (centre.x - corner.x) * 0.4,
-                        corner.y + (centre.y - corner.y) * 0.4,
-                    ),
-                );
-                path.line_to(b);
-            }
+            let [a, start, centre, end, b] = corner(bounds, index, window.scale_factor());
+            path.move_to(a);
+            path.line_to(start);
+            path.curve_to(end, centre);
+            path.line_to(b);
         } else {
             if index != 0x72 {
                 path.move_to(point(left, bottom));
@@ -167,6 +148,87 @@ pub(super) fn paint(c: char, bounds: Bounds<Pixels>, colour: Rgba, window: &mut 
     }
 }
 
+fn corner(bounds: Bounds<Pixels>, index: usize, scale: f32) -> [Point<Pixels>; 5] {
+    let (left, top, right, bottom) = (
+        snap(bounds.left(), scale),
+        snap(bounds.top(), scale),
+        snap(bounds.right(), scale),
+        snap(bounds.bottom(), scale),
+    );
+    let centre = bounds
+        .center()
+        .map(|p| light_stroke_edge(p, scale) + px(0.5));
+    let radius = px(3.6);
+    let approach = [
+        (
+            point(centre.x, top),
+            point(centre.x, snap(centre.y - radius, scale).max(top)),
+        ),
+        (
+            point(right, centre.y),
+            point(snap(centre.x + radius, scale).min(right), centre.y),
+        ),
+        (
+            point(centre.x, bottom),
+            point(centre.x, snap(centre.y + radius, scale).min(bottom)),
+        ),
+        (
+            point(left, centre.y),
+            point(snap(centre.x - radius, scale).max(left), centre.y),
+        ),
+    ];
+    let (first, last) = match index {
+        0x6d => (1, 2),
+        0x6e => (2, 3),
+        0x6f => (0, 3),
+        _ => (0, 1),
+    };
+    let (a, start) = approach[first];
+    let (b, end) = approach[last];
+    [a, start, centre, end, b]
+}
+
+// Rectangles use eighths of the cell and do not overlap.
+fn blocks(c: char, bounds: Bounds<Pixels>, scale: f32, mut paint: impl FnMut(Bounds<Pixels>, f32)) {
+    let at = |x, y| {
+        let x = bounds.left() + bounds.size.width * (f32::from(x) / 8.);
+        let y = bounds.top() + bounds.size.height * (f32::from(y) / 8.);
+        point(snap(x, scale), snap(y, scale))
+    };
+    let mut rect = |x, y, w, h, opacity| {
+        let start = at(x, y);
+        let end = at(x + w, y + h);
+        paint(Bounds::from_corners(start, end), opacity);
+    };
+    let index = (c as u32 - 0x2580) as u8;
+    match index {
+        0 => rect(0, 0, 8, 4, 1.),
+        1..=8 => rect(0, 8 - index, 8, index, 1.),
+        9..=15 => rect(0, 0, 16 - index, 8, 1.),
+        16 => rect(4, 0, 4, 8, 1.),
+        17..=19 => rect(0, 0, 8, 8, f32::from(index - 16) / 4.),
+        20 => rect(0, 0, 8, 1, 1.),
+        21 => rect(7, 0, 1, 8, 1.),
+        _ => {
+            // Bits are upper left, upper right, lower left and lower right.
+            let quadrants = [4, 8, 1, 13, 9, 7, 11, 6, 2, 14][usize::from(index - 22)];
+            for quadrant in 0..4 {
+                if quadrants & (1 << quadrant) != 0 {
+                    rect(quadrant % 2 * 4, quadrant / 2 * 4, 4, 4, 1.);
+                }
+            }
+        }
+    }
+}
+
+fn snap(p: Pixels, scale: f32) -> Pixels {
+    px((f32::from(p) * scale).round() / scale)
+}
+
+fn light_stroke_edge(centre: Pixels, scale: f32) -> Pixels {
+    snap(centre - px(0.5), scale)
+}
+
 fn stroke(
     vertical: bool,
     a: Pixels,
@@ -177,13 +239,84 @@ fn stroke(
     window: &mut Window,
 ) {
     let scale = window.scale_factor();
-    let snap = |p: Pixels| px((f32::from(p) * scale).round() / scale);
-    let cross = snap(cross - thickness / 2.);
-    let (a, b) = (snap(a), snap(b));
+    let cross = snap(cross - thickness / 2., scale);
+    let (a, b) = (snap(a, scale), snap(b, scale));
     let bounds = if vertical {
         Bounds::new(point(cross, a), size(thickness, b - a))
     } else {
         Bounds::new(point(a, cross), size(b - a, thickness))
     };
     window.paint_quad(fill(bounds, colour));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounded_corners_use_tangents_that_line_up_with_straight_strokes() {
+        let bounds = Bounds::new(point(px(31.2), px(18.)), size(px(7.2), px(20.)));
+        for scale in [1., 2.] {
+            for index in 0x6d..=0x70 {
+                let [a, start, centre, end, b] = corner(bounds, index, scale);
+                assert_eq!(centre.x - px(0.5), snap(bounds.center().x - px(0.5), scale));
+                assert_eq!(centre.y - px(0.5), snap(bounds.center().y - px(0.5), scale));
+                for (edge, tangent) in [(a, start), (b, end)] {
+                    if edge.y == centre.y {
+                        assert_eq!(edge.y, tangent.y);
+                        assert_eq!(edge.x, snap(edge.x, scale));
+                        assert_eq!(tangent.x, snap(tangent.x, scale));
+                        assert!((edge.x - centre.x).abs() >= (tangent.x - centre.x).abs());
+                    } else {
+                        assert_eq!(edge.x, tangent.x);
+                        assert_eq!(edge.x, centre.x);
+                        assert_eq!(edge.y, snap(edge.y, scale));
+                        assert_eq!(tangent.y, snap(tangent.y, scale));
+                        assert!(((tangent.y - centre.y).abs() - px(3.6)).abs() <= px(0.5));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_elements_snap_to_shared_edges_and_keep_shade_opacity() {
+        let area = Bounds::new(point(px(24.), px(18.)), size(px(7.2), px(20.)));
+        for scale in [1., 2.] {
+            let mut last_edge = None;
+            for column in 0..192 {
+                let left = area.left() + area.size.width * column as f32;
+                let right = area.left() + area.size.width * (column + 1) as f32;
+                let cell =
+                    Bounds::from_corners(point(left, area.top()), point(right, area.bottom()));
+                blocks('█', cell, scale, |region, opacity| {
+                    assert_eq!(last_edge.unwrap_or(region.left()), region.left());
+                    assert_eq!(region.right(), snap(right, scale));
+                    assert_eq!(opacity, 1.);
+                    last_edge = Some(region.right());
+                });
+            }
+        }
+
+        let area = Bounds::new(point(px(0.), px(0.)), size(px(8.), px(8.)));
+        let coverage = [
+            32, 8, 16, 24, 32, 40, 48, 56, 64, 56, 48, 40, 32, 24, 16, 8, 32, 64, 64, 64, 8, 8, 16,
+            16, 16, 48, 32, 48, 48, 32, 16, 48,
+        ];
+        for (c, area_covered) in ('\u{2580}'..='\u{259f}').zip(coverage) {
+            assert!(is_box(c));
+            let mut sum = px(0.);
+            let opacity_expected = match c {
+                '░' => 0.25,
+                '▒' => 0.5,
+                '▓' => 0.75,
+                _ => 1.,
+            };
+            blocks(c, area, 1., |region, opacity| {
+                sum += region.size.width * f32::from(region.size.height);
+                assert_eq!(opacity, opacity_expected, "{c}");
+            });
+            assert_eq!(sum, px(area_covered as f32), "{c}");
+        }
+    }
 }

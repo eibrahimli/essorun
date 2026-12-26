@@ -15,15 +15,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn open(theme: Theme, script: &str) -> (Hidden, Entity<Terminal>) {
+pub(super) fn open(theme: Theme, script: &str) -> (Hidden, Entity<Terminal>) {
+    open_start(
+        theme,
+        Start {
+            program: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            folder: Some("/tmp".into()),
+        },
+    )
+}
+
+fn open_start(theme: Theme, start: Start) -> (Hidden, Entity<Terminal>) {
     let terminal = Rc::new(OnceCell::new());
     let capture = terminal.clone();
-    let script = script.to_owned();
     let hidden = Hidden::open(theme, WIDTH, HEIGHT, move |window, cx| {
-        let start = Start {
-            program: vec!["/bin/sh".into(), "-c".into(), script],
-            folder: Some("/tmp".into()),
-        };
         let entity = cx.new(|cx| Terminal::new(start, window, cx));
         let _ = capture.set(entity.clone());
         entity.into()
@@ -32,7 +37,7 @@ fn open(theme: Theme, script: &str) -> (Hidden, Entity<Terminal>) {
     (hidden, entity)
 }
 
-fn wait(hidden: &mut Hidden, mut check: impl FnMut(&mut gpui_kit::App) -> bool) {
+pub(super) fn wait(hidden: &mut Hidden, mut check: impl FnMut(&mut gpui_kit::App) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !hidden.update(|window, cx| {
         window.render_frame(cx);
@@ -46,14 +51,12 @@ fn wait(hidden: &mut Hidden, mut check: impl FnMut(&mut gpui_kit::App) -> bool) 
     }
 }
 
-fn output(terminal: &Entity<Terminal>, cx: &gpui_kit::App) -> String {
+pub(super) fn output(terminal: &Entity<Terminal>, cx: &gpui_kit::App) -> String {
     use alacritty_terminal::grid::Dimensions as _;
     let Some(session) = &terminal.read(cx).session else {
         return String::new();
     };
-    let Some(term) = session.grid.try_lock_unfair() else {
-        return String::new();
-    };
+    let term = session.grid.lock();
     let mut text = String::new();
     for row in 0..term.screen_lines() {
         let line = &term.grid()[alacritty_terminal::index::Line(row as i32)];
@@ -79,6 +82,9 @@ const STYLE_SCRIPT: &str = r#"
     printf '┌───────┬────────┐  ╭──────╮  ╔═══════╗   ┏━━━━━━━┓\n'
     printf '│ A😀B  │ C界D   │  │ əğş  │  ║   ╳   ║   ┃  ─┼─  ┃\n'
     printf '└───────┴────────┘  ╰──────╯  ╚═══════╝   ┗━━━━━━━┛\n'
+    printf '▀▁▂▃▄▅▆▇█▉▊▋▌▍▎▏▐░▒▓▔▕▖▗▘▙▚▛▜▝▞▟\n'
+    printf '████████  ░░▒▒▓▓\n'
+    printf '████████  ░░▒▒▓▓\n'
     printf '\033[6 qReady '
     /bin/cat >/dev/null
 "#;
@@ -96,6 +102,93 @@ fn terminal_styles() {
         let bg = picture.get_pixel(4, 4);
         assert!(picture.pixels().any(|pixel| pixel != bg));
     }
+}
+
+#[test]
+fn glyphs_decorations_and_cursor_fit_the_row() {
+    let (mut hidden, terminal) = open(
+        Theme::Dark,
+        r#"
+        printf 'gy\r\n\033[4;9mXX\033[0m\r\n'
+        printf '\033[2 q'
+        exec /bin/cat
+        "#,
+    );
+    wait(&mut hidden, |cx| output(&terminal, cx).contains("XX"));
+    hidden.update(|_, cx| {
+        let area = terminal.read(cx).area.unwrap();
+        assert_eq!(area.origin.y, px(18.));
+    });
+    let picture = hidden.picture("terminal-glyphs");
+    let bg = *picture.get_pixel(4, 4);
+    let covered = |y| (48..76).any(|x| *picture.get_pixel(x, y) != bg);
+    let glyph_rows: Vec<_> = (36..76).filter(|&y| covered(y)).collect();
+    let top = *glyph_rows.first().unwrap() - 36;
+    let bottom = *glyph_rows.last().unwrap() - 36;
+    assert!((7..=16).contains(&top), "glyph top at {top} device pixels");
+    assert!(
+        (29..=35).contains(&bottom),
+        "glyph bottom at {bottom} device pixels"
+    );
+    assert!(covered(96)); // Strikeout at 10 pt into the second cell.
+    assert!(covered(108)); // Underline at 16 pt.
+    assert!(!covered(115));
+    assert!(!covered(121));
+    assert!(covered(122)); // Block cursor starts at 3 pt into the third cell.
+    assert!(covered(149));
+    assert!(!covered(150));
+}
+
+#[test]
+fn block_elements_fill_cells_and_rounded_corners_join_straight_lines() {
+    let (mut hidden, terminal) = open(
+        Theme::Dark,
+        r#"
+        printf '\033[?25l████░▒▓\r\n████▀▌▗\r\n'
+        printf '╭─╮\r\n│ │\r\n╰─╯\r\nready'
+        exec /bin/cat
+        "#,
+    );
+    wait(&mut hidden, |cx| output(&terminal, cx).contains("ready"));
+    let picture = hidden.picture("terminal-geometry");
+    let pixel = |x, y| picture.get_pixel(x, y).0[0];
+    let bg = pixel(4, 4);
+    let fg = pixel(48, 36);
+    assert!(fg > 200);
+    for y in 36..116 {
+        for x in 48..106 {
+            assert_eq!(pixel(x, y), fg, "seam at ({x}, {y})");
+        }
+    }
+    let shades = [pixel(113, 48), pixel(127, 48), pixel(141, 48)];
+    assert!(bg < shades[0] && shades[0] < shades[1] && shades[1] < shades[2] && shades[2] < fg);
+    for (x, y, filled) in [
+        (110, 82, true),
+        (110, 109, false), // Top half.
+        (123, 82, true),
+        (132, 82, false), // Left half.
+        (138, 82, false),
+        (144, 110, true), // Lower right quadrant.
+    ] {
+        assert_eq!(
+            pixel(x, y),
+            if filled { fg } else { bg },
+            "block at ({x}, {y})"
+        );
+    }
+    // The top-left corner turns near the centre, then meets the vertical below.
+    assert!(
+        pixel(56, 138) > 100,
+        "rounded corner should bend towards the centre"
+    );
+    assert!(
+        pixel(54, 155) > 100 && pixel(54, 156) > 100,
+        "vertical join"
+    );
+    assert!(
+        pixel(61, 136) > 100 && pixel(62, 136) > 100,
+        "horizontal join"
+    );
 }
 
 #[test]
@@ -129,10 +222,7 @@ fn tab_stays_in_the_terminal_and_native_text_is_committed_once() {
     });
     wait(&mut hidden, |cx| output(&terminal, cx).contains("a你 əğş"));
     hidden.update(|_, cx| {
-        let terminal = terminal.read(cx);
-        let delays = terminal.delays();
-        assert_eq!(delays.keys.len(), 4);
-        assert!(delays.keys.iter().any(Option::is_some));
+        let delays = terminal.read(cx).delays();
         assert!(
             delays
                 .frames
@@ -143,17 +233,43 @@ fn tab_stays_in_the_terminal_and_native_text_is_committed_once() {
 }
 
 #[test]
-fn replies_to_program_queries() {
-    // Read exactly the bytes in the expected replies, then display them in hex.
-    let (mut hidden, terminal) = open(
-        Theme::Dark,
+fn replies_to_program_queries_even_when_the_terminal_is_not_painted() {
+    struct Covered;
+    impl gpui_kit::Render for Covered {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            gpui_kit::div()
+        }
+    }
+
+    const EXPECTED: &[u8] =
+        b"\x1b[?1u\x1b[1;1R\x1b[?6c\x1b[8;43;193t\x1b[4;860;1390t\x1b]10;rgb:1212/3434/5656\x07";
+    let script = format!(
         r#"
         /bin/stty raw -echo
-        printf '\033[>1u\033[?u\033[6n\033[c\033[18t\033]10;?\007'
-        /bin/dd bs=1 count=51 2>/dev/null | /usr/bin/od -An -tx1
+        printf 'ready'
+        /bin/dd bs=1 count=1 of=/dev/null 2>/dev/null
+        printf '\r\033[2K\033[>1u\033[?u\033[6n\033[c\033[18t\033[14t\033]10;#123456\007\033]10;?\007'
+        /bin/dd bs=1 count={} 2>/dev/null | /usr/bin/od -An -tx1
         printf '\r\nreplied'
-    "#,
+        "#,
+        EXPECTED.len()
     );
+    let (mut hidden, terminal) = open(Theme::Dark, &script);
+    wait(&mut hidden, |cx| output(&terminal, cx).contains("ready"));
+    let initial_frames = hidden.update(|window, cx| {
+        window.replace_root(cx, |_, _| Covered);
+        terminal
+            .read(cx)
+            .session
+            .as_ref()
+            .unwrap()
+            .write(vec![b'x']);
+        terminal.read(cx).delays().frames.len()
+    });
     wait(&mut hidden, |cx| output(&terminal, cx).contains("replied"));
     hidden.update(|_, cx| {
         let text = output(&terminal, cx);
@@ -161,11 +277,87 @@ fn replies_to_program_queries() {
             .split_whitespace()
             .filter_map(|word| u8::from_str_radix(word, 16).ok())
             .collect();
-        assert_eq!(
-            bytes,
-            b"\x1b[?1u\x1b[1;1R\x1b[?6c\x1b[8;43;193t\x1b]10;rgb:f4f4/f5f5/f6f6\x07"
-        );
+        assert_eq!(bytes, EXPECTED);
+        assert_eq!(terminal.read(cx).delays().frames.len(), initial_frames);
     });
+}
+
+#[test]
+fn samples_typed_input_but_skips_release_and_paste() {
+    use gpui_kit::{ClipboardItem, KeyUpEvent, PlatformInput};
+
+    let (mut hidden, terminal) = open(
+        Theme::Dark,
+        r#"
+        /bin/stty raw -echo
+        printf '\033[>2uready'
+        exec /bin/cat
+        "#,
+    );
+    wait(&mut hidden, |cx| output(&terminal, cx).contains("ready"));
+    thread::sleep(Duration::from_millis(110));
+    hidden.update(|window, cx| {
+        assert!(window.dispatch_keystroke(Keystroke::parse("x").unwrap(), cx));
+    });
+    wait(&mut hidden, |cx| {
+        super::delays(cx).keys.iter().any(Option::is_some)
+    });
+    hidden.update(|window, cx| {
+        window.dispatch_event(
+            PlatformInput::KeyUp(KeyUpEvent {
+                keystroke: Keystroke::parse("up").unwrap(),
+            }),
+            cx,
+        );
+        let mut input = NativeInput(terminal.clone());
+        input.paste(ClipboardItem::new_string("pasted".into()), window, cx);
+    });
+    wait(&mut hidden, |cx| output(&terminal, cx).contains("pasted"));
+    hidden.update(|_, cx| {
+        let delays = super::delays(cx);
+        assert_eq!(delays.keys.len(), 1);
+        assert_eq!(delays.skipped, 0);
+        assert_eq!(delays.unanswered, 0);
+    });
+}
+
+#[test]
+fn prepares_and_reads_mode_while_the_grid_is_busy() {
+    use alacritty_terminal::{term::TermMode, vte::ansi::Processor};
+    use std::sync::mpsc;
+
+    let (mut hidden, terminal) = open(Theme::Dark, "printf 'ready\\n'; exec /bin/cat");
+    wait(&mut hidden, |cx| output(&terminal, cx).contains("ready"));
+    let grid = hidden.update(|_, cx| terminal.read(cx).session.as_ref().unwrap().grid.clone());
+    for read_mode in [true, false] {
+        let grid = grid.clone();
+        thread::scope(|scope| {
+            let (locked, wait) = mpsc::channel();
+            scope.spawn(move || {
+                let mut term = grid.lock();
+                locked.send(()).unwrap();
+                thread::sleep(Duration::from_millis(50));
+                let mut parser: Processor = Processor::new();
+                parser.advance(&mut *term, b"\x1b[?1hchanged");
+            });
+            wait.recv().unwrap();
+            hidden.update(|window, cx| {
+                terminal.update(cx, |terminal, cx| {
+                    if read_mode {
+                        assert!(terminal.mode().contains(TermMode::APP_CURSOR));
+                    } else {
+                        terminal.needs_grid = true;
+                        let bounds = Bounds::new(
+                            point(px(0.), px(0.)),
+                            gpui_kit::size(px(WIDTH), px(HEIGHT)),
+                        );
+                        terminal.prepare(bounds, window, cx);
+                        assert!(!terminal.needs_grid);
+                    }
+                });
+            });
+        });
+    }
 }
 
 #[test]
@@ -206,6 +398,11 @@ fn copies_a_drag_selection_from_scrollback() {
     );
     wait(&mut hidden, |cx| output(&terminal, cx).contains("bottom"));
     let (left, right) = hidden.update(|window, cx| {
+        let palette = super::palette::Palette::new(cx);
+        assert_eq!(
+            palette.selection,
+            crate::look::colours(cx).band_middle.opacity(0.45)
+        );
         let area = terminal.read(cx).area.unwrap();
         let left = area.cell(0, 0, 1).origin + point(px(1.), px(4.));
         let right = area.cell(4, 0, 1).origin + point(px(6.), px(4.));

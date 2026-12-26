@@ -29,7 +29,10 @@ pub(super) const CELL_WIDTH: Pixels = px(CELL_WIDTH_POINTS);
 pub(super) const ROW_HEIGHT: Pixels = px(ROW_HEIGHT_POINTS as f32);
 pub(super) const FONT_SIZE: Pixels = px(12.);
 const PADDING_X: Pixels = px(24.);
-const PADDING_Y: Pixels = px(17.);
+const PADDING_Y: Pixels = px(18.);
+const UNDERLINE_Y: Pixels = px(16.);
+const STRIKE_Y: Pixels = px(10.);
+const CURSOR_INSET_Y: Pixels = px(3.);
 
 #[derive(Clone, Copy)]
 pub(super) struct Area {
@@ -52,13 +55,18 @@ impl Area {
     }
 
     pub fn cell(self, column: usize, row: usize, width: usize) -> Bounds<Pixels> {
-        let start = CELL_WIDTH * column as f32;
-        let end = CELL_WIDTH * (column + width) as f32;
-        Bounds::new(
-            self.origin + point(start, ROW_HEIGHT * row as f32),
-            size(end - start, ROW_HEIGHT),
+        cell_bounds(
+            self.origin + point(px(0.), ROW_HEIGHT * row as f32),
+            column,
+            width,
         )
     }
+}
+
+fn cell_bounds(origin: Point<Pixels>, column: usize, count: usize) -> Bounds<Pixels> {
+    let left = origin.x + CELL_WIDTH * column as f32;
+    let right = origin.x + CELL_WIDTH * (column + count) as f32;
+    Bounds::new(point(left, origin.y), size(right - left, ROW_HEIGHT))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -277,7 +285,7 @@ impl Drawing {
             }
             let len = text.len() - start;
             columns.resize(text.len(), column);
-            let font = cell_font(cell.flags, text_system);
+            let font = cell_font(cell.flags);
             if let Some(run) = runs.last_mut()
                 && run.font == font
             {
@@ -290,8 +298,8 @@ impl Drawing {
         let mut glyphs = Vec::new();
         if !text.is_empty() {
             let line = text_system.shape_line(text.into(), FONT_SIZE, &runs, None);
-            let regular = text_system.resolve_font(&cell_font(Flags::empty(), text_system));
-            let baseline = text_system.baseline_offset(regular, FONT_SIZE, ROW_HEIGHT);
+            let regular = text_system.resolve_font(&cell_font(Flags::empty()));
+            let baseline = baseline_offset(text_system, regular);
             let mut anchors = vec![None; cells.len()];
             for shaped in line.runs.iter().flat_map(|run| run.glyphs.iter()) {
                 if let Some(&column) = columns.get(shaped.index) {
@@ -407,24 +415,20 @@ impl Drawing {
             {
                 continue;
             }
-            let at = origin + point(CELL_WIDTH * column as f32, px(0.));
+            let count = 1 + usize::from(ink.flags.contains(Flags::WIDE_CHAR));
+            let bounds = cell_bounds(origin, column, count);
             let fg = fg(column);
-            let width = if ink.flags.contains(Flags::WIDE_CHAR) {
-                CELL_WIDTH * 2.
-            } else {
-                CELL_WIDTH
-            };
             if let Some(c) = ink.box_char {
-                boxes::paint(c, Bounds::new(at, size(width, ROW_HEIGHT)), fg, window);
+                boxes::paint(c, bounds, fg, window);
             }
-            decoration(ink, at, width, fg, window);
+            decoration(ink, bounds.origin, bounds.size.width, fg, window);
         }
     }
 }
 
 fn decoration(ink: &Ink, origin: Point<Pixels>, width: Pixels, fg: Rgba, window: &mut Window) {
     if ink.flags.intersects(Flags::ALL_UNDERLINES) {
-        let y = origin.y + px(16.);
+        let y = origin.y + UNDERLINE_Y;
         let colour = ink.underline.unwrap_or(fg);
         let style = UnderlineStyle {
             thickness: px(1.),
@@ -453,24 +457,19 @@ fn decoration(ink: &Ink, origin: Point<Pixels>, width: Pixels, fg: Rgba, window:
     }
     if ink.flags.contains(Flags::STRIKEOUT) {
         window.paint_quad(fill(
-            Bounds::new(origin + point(px(0.), px(10.)), size(width, px(1.))),
+            Bounds::new(origin + point(px(0.), STRIKE_Y), size(width, px(1.))),
             fg,
         ));
     }
 }
 
 fn rectangle(origin: Point<Pixels>, start: usize, count: usize, colour: Rgba, window: &mut Window) {
-    let x = CELL_WIDTH * start as f32;
-    let end = CELL_WIDTH * (start + count) as f32;
-    window.paint_quad(fill(
-        Bounds::new(origin + point(x, px(0.)), size(end - x, ROW_HEIGHT)),
-        colour,
-    ));
+    window.paint_quad(fill(cell_bounds(origin, start, count), colour));
 }
 
 fn paint_cursor(cursor: Cursor, origin: Point<Pixels>, colour: Rgba, window: &mut Window) {
-    let at = origin + point(CELL_WIDTH * cursor.point.column.0 as f32, px(3.));
-    let height = ROW_HEIGHT - px(6.);
+    let at = origin + point(CELL_WIDTH * cursor.point.column.0 as f32, CURSOR_INSET_Y);
+    let height = ROW_HEIGHT - 2. * CURSOR_INSET_Y;
     let width = CELL_WIDTH * cursor.width as f32;
     let mut rect =
         |x, y, w, h| window.paint_quad(fill(Bounds::new(at + point(x, y), size(w, h)), colour));
@@ -502,7 +501,14 @@ fn cell_width(cell: &Cell) -> usize {
     1 + usize::from(cell.flags.contains(Flags::WIDE_CHAR))
 }
 
-fn cell_font(flags: Flags, text: &WindowTextSystem) -> Font {
+fn baseline_offset(text: &WindowTextSystem, regular: FontId) -> Pixels {
+    // GPUI 0.3 expects positive descent here, but the Mac returns it signed.
+    let ascent = text.ascent(regular, FONT_SIZE);
+    let descent = text.descent(regular, FONT_SIZE).abs();
+    (ROW_HEIGHT - ascent - descent) / 2. + ascent
+}
+
+fn cell_font(flags: Flags) -> Font {
     static FEATURES: LazyLock<FontFeatures> = LazyLock::new(|| {
         FontFeatures(Arc::new(
             ["liga", "clig", "calt", "dlig"]
@@ -510,7 +516,7 @@ fn cell_font(flags: Flags, text: &WindowTextSystem) -> Font {
                 .to_vec(),
         ))
     });
-    let mut font = Font {
+    Font {
         weight: if flags.contains(Flags::BOLD) {
             FontWeight::SEMIBOLD
         } else {
@@ -523,18 +529,7 @@ fn cell_font(flags: Flags, text: &WindowTextSystem) -> Font {
         },
         features: FEATURES.clone(),
         ..font(CODE_FONT)
-    };
-    if flags.contains(Flags::ITALIC) {
-        let normal = Font {
-            style: FontStyle::Normal,
-            ..font.clone()
-        };
-        if text.resolve_font(&font) == text.resolve_font(&normal) {
-            // The proof embeds only upright IBM Plex faces.
-            font.family = "Menlo".into();
-        }
     }
-    font
 }
 
 fn text_run(len: usize, font: Font, colour: Rgba) -> TextRun {
@@ -549,11 +544,7 @@ fn text_run(len: usize, font: Font, colour: Rgba) -> TextRun {
 }
 
 pub(super) fn shape_label(text: &str, colour: Rgba, window: &Window) -> ShapedLine {
-    let run = text_run(
-        text.len(),
-        cell_font(Flags::empty(), window.text_system()),
-        colour,
-    );
+    let run = text_run(text.len(), cell_font(Flags::empty()), colour);
     window
         .text_system()
         .shape_line(text.to_owned().into(), FONT_SIZE, &[run], None)
@@ -574,6 +565,7 @@ mod tests {
         fonts
             .add_fonts(vec![
                 Cow::Borrowed(include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf")),
+                Cow::Borrowed(include_bytes!("../../assets/fonts/IBMPlexMono-Italic.ttf")),
                 Cow::Borrowed(include_bytes!(
                     "../../assets/fonts/IBMPlexMono-SemiBold.ttf"
                 )),
@@ -587,6 +579,25 @@ mod tests {
             quiet: rgb(0xa3a8b2),
             selection: rgb(0x1f232a),
         };
+        let descenders = Drawing::new(
+            &[
+                Cell {
+                    c: 'g',
+                    ..Cell::default()
+                },
+                Cell {
+                    c: 'y',
+                    ..Cell::default()
+                },
+            ],
+            &palette,
+            &Colors::default(),
+            &text,
+        );
+        assert_eq!(descenders.glyphs.len(), 2);
+        for glyph in descenders.glyphs {
+            assert!((glyph.offset.y - px(14.5)).abs() < px(0.05));
+        }
         let mut term = Term::new(
             Config::default(),
             &Size {
@@ -610,13 +621,16 @@ mod tests {
         assert_eq!(cell_width(&screen.rows[0].cells[4]), 2);
         assert_eq!(screen.rows[0].cells[11].zerowidth(), Some(&['\u{301}'][..]));
         assert!(screen.rows[1].cells[0].flags.contains(Flags::ITALIC));
-        let regular = cell_font(Flags::empty(), &text);
-        let italic = cell_font(Flags::ITALIC, &text);
+        let regular = cell_font(Flags::empty());
+        let italic = cell_font(Flags::ITALIC);
+        assert_eq!(italic.family.as_ref(), CODE_FONT);
         assert_ne!(text.resolve_font(&regular), text.resolve_font(&italic));
 
         for row in &mut screen.rows {
             row.drawing = Some(Drawing::new(&row.cells, &palette, &screen.overrides, &text));
         }
+        let italics = screen.rows[1].drawing.as_ref().unwrap();
+        assert_eq!(italics.glyphs[0].font, text.resolve_font(&italic));
         let drawing = screen.rows[0].drawing.as_ref().unwrap();
         for column in [0, 1, 3, 4, 6, 8, 9, 10, 11] {
             let at = drawing

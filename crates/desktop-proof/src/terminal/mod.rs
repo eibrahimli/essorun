@@ -10,6 +10,8 @@ mod screen;
 mod timing;
 
 #[cfg(test)]
+mod measure;
+#[cfg(test)]
 mod pictures;
 
 use alacritty_terminal::{event::Event, grid::Scroll, term::TermMode};
@@ -30,18 +32,26 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-use timing::Timing;
 pub use timing::{Delays, FrameTime};
+use timing::{Samples, Timing};
 
 actions!(terminal, [Copy, Paste]);
 
 pub fn init(cx: &mut App) {
+    cx.set_global(Samples::default());
     cx.bind_keys([
         KeyBinding::new("tab", NoAction, Some("Terminal")),
         KeyBinding::new("shift-tab", NoAction, Some("Terminal")),
         KeyBinding::new("cmd-c", Copy, Some("Terminal")),
         KeyBinding::new("cmd-v", Paste, Some("Terminal")),
     ]);
+}
+
+/// Key and frame timings from all terminals, including closed ones.
+#[allow(dead_code, reason = "Exposed to the proof's quit report")]
+pub fn delays(cx: &App) -> Delays {
+    cx.try_global::<Samples>()
+        .map_or_else(Delays::default, Samples::all)
 }
 
 /// What runs in a terminal, and where.
@@ -61,9 +71,7 @@ pub struct Terminal {
     area: Option<Area>,
     screen: Screen,
     needs_grid: bool,
-    new_output: bool,
-    mode: TermMode,
-    replies: Vec<Event>,
+    seen_output: Option<Instant>,
     end: Option<String>,
     focused: bool,
     blink_epoch: Instant,
@@ -94,9 +102,7 @@ impl Terminal {
             area: None,
             screen: Screen::default(),
             needs_grid: true,
-            new_output: false,
-            mode: TermMode::NONE,
-            replies: Vec::new(),
+            seen_output: None,
             end: None,
             focused: false,
             blink_epoch: Instant::now(),
@@ -113,7 +119,7 @@ impl Terminal {
             pending_scroll: 0,
             selection_edits: Vec::new(),
             copy_pending: false,
-            timing: Timing::default(),
+            timing: Timing::new(cx),
         }
     }
 
@@ -151,7 +157,6 @@ impl Terminal {
                     session.read_wakeup();
                 }
                 self.needs_grid = true;
-                self.new_output = true;
                 cx.notify();
             }
             Notice::Terminal(Event::ChildExit(status)) => {
@@ -168,9 +173,9 @@ impl Terminal {
             }
             Notice::Stopped => {}
             Notice::Terminal(event) => {
-                self.replies.push(event);
-                self.needs_grid = true;
-                cx.notify();
+                if let (Some(session), Some(area)) = (&self.session, self.area) {
+                    session.answer(event, area.size, &Palette::new(cx));
+                }
             }
         }
     }
@@ -179,15 +184,13 @@ impl Terminal {
         self.end = Some(message);
         self.composition = Composition::default();
         self.needs_grid = true;
-        self.new_output = true;
         cx.notify();
     }
 
     fn mode(&self) -> TermMode {
         self.session
             .as_ref()
-            .and_then(|session| session.grid.try_lock_unfair())
-            .map_or(self.mode, |term| *term.mode())
+            .map_or(TermMode::NONE, |session| *session.grid.lock().mode())
     }
 
     fn prepare(
@@ -204,7 +207,7 @@ impl Terminal {
             self.area = Some(area);
         }
         let resized = self.area.is_some_and(|previous| previous.size != area.size);
-        let mut response = false;
+        let mut response = None;
         let mut focused = self.focus.is_focused(window) && window.is_window_active();
         // Headless windows also retain a logical focus for text and key tests.
         focused |= cfg!(test) && self.focus.is_focused(window);
@@ -213,56 +216,40 @@ impl Terminal {
         }
         if let Some(session) = &self.session {
             if resized || self.needs_grid || focused != self.focused {
-                if let Some(mut term) = session.grid.try_lock_unfair() {
-                    if resized {
-                        term.resize(area.size);
-                        session.resize(area.size);
-                    }
-                    if self.pending_scroll != 0 {
-                        term.scroll_display(Scroll::Delta(std::mem::take(
-                            &mut self.pending_scroll,
-                        )));
-                    }
-                    for edit in self.selection_edits.drain(..) {
-                        edit.apply(&mut term);
-                    }
-                    if std::mem::take(&mut self.copy_pending)
-                        && let Some(text) = term.selection_to_string()
-                    {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    }
-                    self.mode = *term.mode();
-                    if self.mode.contains(TermMode::FOCUS_IN_OUT) && focused != self.focused {
-                        let event = if focused { b"\x1b[I" } else { b"\x1b[O" };
-                        session.write(event.to_vec());
-                    }
-                    if focused != self.focused {
-                        self.blink_epoch = started;
-                    }
-                    self.focused = focused;
-                    let changed = self.screen.read(&term);
-                    response = self.new_output && changed;
-                    self.area = Some(area);
-                    self.needs_grid = false;
-                    self.new_output = false;
-                } else {
-                    let view = cx.weak_entity();
-                    window.on_next_frame(move |_, cx| {
-                        let _ = view.update(cx, |_, cx| cx.notify());
-                    });
+                let mut term = session.grid.lock();
+                if resized {
+                    term.resize(area.size);
+                    session.resize(area.size);
                 }
+                if self.pending_scroll != 0 {
+                    term.scroll_display(Scroll::Delta(std::mem::take(&mut self.pending_scroll)));
+                }
+                for edit in self.selection_edits.drain(..) {
+                    edit.apply(&mut term);
+                }
+                if std::mem::take(&mut self.copy_pending)
+                    && let Some(text) = term.selection_to_string()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                if term.mode().contains(TermMode::FOCUS_IN_OUT) && focused != self.focused {
+                    let event = if focused { b"\x1b[I" } else { b"\x1b[O" };
+                    session.write(event.to_vec());
+                }
+                if focused != self.focused {
+                    self.blink_epoch = started;
+                }
+                self.focused = focused;
+                let changed = self.screen.read(&term);
+                let output = session.last_output();
+                if changed && output != self.seen_output {
+                    response = output;
+                }
+                self.seen_output = output;
+                self.area = Some(area);
+                self.needs_grid = false;
             } else {
                 self.area = Some(area);
-            }
-
-            if !self.needs_grid {
-                for reply in self.replies.drain(..) {
-                    if let Some(text) =
-                        pty::answer(reply, area.size, &palette, &self.screen.overrides)
-                    {
-                        session.write(text.into_bytes());
-                    }
-                }
             }
         }
         let blink_visible = self.blink(started, cx);
@@ -366,14 +353,16 @@ impl Terminal {
             self.mode(),
             self.option_as_meta,
         ) {
-            self.send_key(text, Instant::now(), cx);
+            self.send_input(text.into_bytes(), cx);
             cx.stop_propagation();
         }
     }
 
     fn send_key(&mut self, text: String, now: Instant, cx: &mut Context<Self>) {
+        let output = self.session.as_ref().and_then(Session::last_output);
+        let sent = Instant::now();
         if self.send_input(text.into_bytes(), cx) {
-            self.timing.key(now);
+            self.timing.key(now, sent, output);
         }
     }
 
@@ -406,13 +395,13 @@ impl Terminal {
     }
 
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.send_key(keys::paste(text, self.mode()), Instant::now(), cx);
+        self.send_input(keys::paste(text, self.mode()).into_bytes(), cx);
     }
 }
 
 struct Prepared {
     palette: Palette,
-    response: bool,
+    response: Option<Instant>,
     blink_visible: bool,
     prepare: Duration,
 }

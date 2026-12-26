@@ -88,7 +88,9 @@ pub(super) fn encode(
         Key::Control(c) => {
             if all
                 || (disambiguate && (c == '\x1b' || parameter != 1))
-                || (c == '\r' && modifiers.shift)
+                || (c == '\r'
+                    && modifiers.shift
+                    && mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL))
             {
                 if kind == Kind::Release && !all && matches!(c, '\r' | '\t' | '\x7f') {
                     return None;
@@ -113,7 +115,7 @@ pub(super) fn encode(
             } else {
                 c
             };
-            Some(meta(modifiers.alt, c))
+            Some(meta(modifiers.alt || (c == '\r' && modifiers.shift), c))
         }
         Key::Cursor(final_byte) => Some(ending(
             1,
@@ -278,7 +280,7 @@ mod tests {
     fn legacy_xterm_keys() {
         for (input, output) in [
             ("enter", "\r"),
-            ("shift-enter", "\x1b[13;2u"),
+            ("shift-enter", "\x1b\r"),
             ("tab", "\t"),
             ("shift-tab", "\x1b[Z"),
             ("escape", "\x1b"),
@@ -326,6 +328,7 @@ mod tests {
         assert_eq!(key("escape", mode).as_deref(), Some("\x1b[27u"));
         assert_eq!(key("ctrl-i", mode).as_deref(), Some("\x1b[105;5u"));
         assert_eq!(key("enter", mode).as_deref(), Some("\r"));
+        assert_eq!(key("shift-enter", mode).as_deref(), Some("\x1b[13;2u"));
         let up = Keystroke::parse("up").unwrap();
         assert_eq!(
             encode(&up, Kind::Repeat, mode, false).as_deref(),

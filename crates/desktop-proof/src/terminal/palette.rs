@@ -35,7 +35,7 @@ impl Palette {
             background: c.list_background,
             foreground: c.text,
             quiet: c.text_quiet,
-            selection: c.selected,
+            selection: c.band_middle.opacity(0.45),
         }
     }
 

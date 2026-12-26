@@ -9,18 +9,25 @@ use alacritty_terminal::{
     event_loop::{EventLoop, EventLoopSender, Msg},
     grid::Dimensions,
     sync::FairMutex,
-    term::{Config, Osc52, Term, color::Colors},
+    term::{Config, Osc52, Term},
     tty,
 };
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use std::{
-    env, io,
+    env,
+    ffi::OsString,
+    fs::File,
+    io,
+    io::{ErrorKind, Read},
     path::PathBuf,
+    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc as thread_channel,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 pub(super) const CELL_WIDTH_POINTS: f32 = 7.2;
@@ -67,15 +74,25 @@ pub(super) enum Notice {
 #[derive(Clone)]
 pub(super) struct Listener {
     notices: UnboundedSender<Notice>,
-    wakeup: Arc<AtomicBool>,
+    output: Arc<Output>,
+}
+
+#[derive(Default)]
+struct Output {
+    queued: AtomicBool,
+    latest: Mutex<Option<Instant>>,
 }
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         match event {
-            Event::Wakeup if self.wakeup.swap(true, Ordering::AcqRel) => return,
-            Event::Wakeup
-            | Event::ChildExit(_)
+            Event::Wakeup => {
+                *self.output.latest.lock().unwrap() = Some(Instant::now());
+                if self.output.queued.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+            }
+            Event::ChildExit(_)
             | Event::ColorRequest(..)
             | Event::TextAreaSizeRequest(_)
             | Event::PtyWrite(_) => {}
@@ -95,17 +112,17 @@ pub(super) type Grid = Arc<FairMutex<Term<Listener>>>;
 
 pub(super) struct Session {
     pub grid: Grid,
-    wakeup: Arc<AtomicBool>,
+    output: Arc<Output>,
     connection: Arc<Mutex<Connection>>,
 }
 
 impl Session {
     pub fn open(start: Start, size: Size) -> (Self, UnboundedReceiver<Notice>) {
         let (notices, receive) = mpsc::unbounded();
-        let wakeup = Arc::new(AtomicBool::new(false));
+        let output = Arc::new(Output::default());
         let listener = Listener {
             notices: notices.clone(),
-            wakeup: wakeup.clone(),
+            output: output.clone(),
         };
         let config = Config {
             kitty_keyboard: true,
@@ -119,7 +136,7 @@ impl Session {
         }));
         let session = Self {
             grid: grid.clone(),
-            wakeup,
+            output,
             connection: connection.clone(),
         };
         if thread::Builder::new()
@@ -141,7 +158,11 @@ impl Session {
     }
 
     pub fn read_wakeup(&self) {
-        self.wakeup.store(false, Ordering::Release);
+        self.output.queued.store(false, Ordering::Release);
+    }
+
+    pub fn last_output(&self) -> Option<Instant> {
+        *self.output.latest.lock().unwrap()
     }
 
     pub fn write(&self, bytes: Vec<u8>) -> bool {
@@ -154,6 +175,25 @@ impl Session {
             }
             Connection::Closed => false,
         }
+    }
+
+    pub fn answer(&self, event: Event, size: Size, palette: &Palette) {
+        let reply = match event {
+            Event::PtyWrite(text) => text,
+            Event::ColorRequest(index, reply) => {
+                // The event only gives the index. Read the parser's latest colour.
+                let colour = palette.resolve(index, self.grid.lock().colors());
+                reply(palette::as_rgb(colour))
+            }
+            Event::TextAreaSizeRequest(_) => {
+                // The PTY's integer cell width rounds down. CSI 14 t asks for the whole area.
+                let width = (CELL_WIDTH_POINTS * f32::from(size.columns)).round() as u32;
+                let height = u32::from(ROW_HEIGHT_POINTS) * u32::from(size.lines);
+                format!("\x1b[4;{height};{width}t")
+            }
+            _ => return,
+        };
+        self.write(reply.into_bytes());
     }
 
     pub fn resize(&self, size: Size) {
@@ -188,6 +228,8 @@ fn run(
         _ => return Ok(()),
     };
     let pty = tty::new(&options(start)?, size.window(), 0)?;
+    let reader = pty.file().try_clone()?;
+    let pid = pty.child().id();
     let event_loop = EventLoop::new(grid, listener.clone(), pty, true, false)?;
     let sender = event_loop.channel();
     {
@@ -206,16 +248,60 @@ fn run(
                 *state = Connection::Open(sender);
                 let _ = listener.notices.unbounded_send(Notice::Started);
             }
-            _ => return Ok(()),
+            _ => {
+                let _ = sender.send(Msg::Shutdown);
+            }
         }
     }
-    // Joining also drops the PTY, hangs up the child and reaps it.
-    drop(event_loop.spawn().join());
+    let stopped = event_loop.spawn().join();
+    // Only read the clone once the event loop has stopped reading.
+    drain_while_closing(reader, pid, || drop(stopped));
     Ok(())
 }
 
+fn drain_while_closing(mut reader: File, pid: u32, close: impl FnOnce()) {
+    let (closed, wait) = thread_channel::channel();
+    thread::scope(move |scope| {
+        scope.spawn(move || {
+            const GRACE: Duration = Duration::from_secs(2);
+            const POLL: Duration = Duration::from_millis(5);
+            let deadline = Instant::now() + GRACE;
+            let mut buffer = [0; 8192];
+            let mut eof = false;
+            let mut killed = false;
+            loop {
+                if wait.try_recv() != Err(thread_channel::TryRecvError::Empty) {
+                    break;
+                }
+                if !killed && Instant::now() >= deadline {
+                    // Alacritty starts a new session with the child's PID as its group ID.
+                    let _ = Command::new("/bin/kill")
+                        .args(["-KILL", "--", &format!("-{pid}")])
+                        .output();
+                    killed = true;
+                }
+                if !eof {
+                    match reader.read(&mut buffer) {
+                        Ok(0) => {}
+                        Ok(_) => continue,
+                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+                        Err(_) => eof = true,
+                    }
+                }
+                // The cloned descriptor shares the master's non-blocking mode.
+                if wait.recv_timeout(POLL) != Err(thread_channel::RecvTimeoutError::Timeout) {
+                    break;
+                }
+            }
+        });
+        close();
+        let _ = closed.send(());
+    });
+}
+
 fn options(start: Start) -> io::Result<tty::Options> {
-    let mut args = start.program.into_iter();
+    let unset = unset_args(env::vars_os().map(|(key, _)| key))?;
     let folder = start
         .folder
         .or_else(|| env::var_os("HOME").map(PathBuf::from));
@@ -225,50 +311,66 @@ fn options(start: Start) -> io::Result<tty::Options> {
         return Err(io::Error::from(io::ErrorKind::NotADirectory));
     }
     let mut options = tty::Options {
-        shell: args
-            .next()
-            .map(|program| tty::Shell::new(program, args.collect())),
+        shell: shell(start.program, unset),
         working_directory: folder,
         drain_on_exit: true,
         ..tty::Options::default()
     };
     options.env.insert("TERM".into(), "xterm-256color".into());
     options.env.insert("COLORTERM".into(), "truecolor".into());
+    options.env.insert("TERM_PROGRAM".into(), "essorun".into());
+    options.env.insert(
+        "TERM_PROGRAM_VERSION".into(),
+        env!("CARGO_PKG_VERSION").into(),
+    );
     if env::var_os("LANG").is_none_or(|value| value.is_empty()) {
         options.env.insert("LANG".into(), "en_US.UTF-8".into());
     }
     Ok(options)
 }
 
-pub(super) fn answer(
-    event: Event,
-    size: Size,
-    palette: &Palette,
-    overrides: &Colors,
-) -> Option<String> {
-    Some(match event {
-        Event::PtyWrite(text) => text,
-        Event::ColorRequest(index, reply) => {
-            reply(palette::as_rgb(palette.resolve(index, overrides)))
+fn unset_args(keys: impl IntoIterator<Item = OsString>) -> io::Result<Vec<String>> {
+    const PREFIXES: [&[u8]; 4] = [b"CLAUDE_CODE_", b"CLAUDECODE", b"CODEX_", b"ITERM_"];
+    let mut unset = Vec::new();
+    for key in keys {
+        if PREFIXES
+            .iter()
+            .any(|prefix| key.as_encoded_bytes().starts_with(prefix))
+        {
+            unset.push("-u".into());
+            unset.push(key.into_string().map_err(|_| {
+                io::Error::new(ErrorKind::InvalidInput, "invalid terminal environment name")
+            })?);
         }
-        Event::TextAreaSizeRequest(_) => {
-            // The PTY's integer cell width rounds down. CSI 14 t asks for the whole area.
-            let width = (CELL_WIDTH_POINTS * f32::from(size.columns)).round() as u32;
-            let height = u32::from(ROW_HEIGHT_POINTS) * u32::from(size.lines);
-            format!("\x1b[4;{height};{width}t")
-        }
-        _ => return None,
-    })
+    }
+    Ok(unset)
+}
+
+fn shell(program: Vec<String>, mut unset: Vec<String>) -> Option<tty::Shell> {
+    let mut program = program.into_iter();
+    if unset.is_empty() {
+        return program
+            .next()
+            .map(|name| tty::Shell::new(name, program.collect()));
+    }
+
+    // Alacritty only adds environment entries. Start the shell through env to remove them.
+    unset.push("--".into());
+    if let Some(name) = program.next() {
+        unset.push(name);
+        unset.extend(program);
+    } else {
+        unset.push(env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()));
+        unset.push("-l".into());
+    }
+    Some(tty::Shell::new("/usr/bin/env".into(), unset))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alacritty_terminal::index::{Column, Line, Point};
-    use std::{
-        process::Command,
-        time::{Duration, Instant},
-    };
+    use std::fs;
 
     pub(super) const SIZE: Size = Size {
         columns: 120,
@@ -305,8 +407,9 @@ mod tests {
     #[test]
     fn child_uses_the_folder_and_environment_and_leaves_final_output() {
         let folder = tempfile::tempdir().unwrap();
-        let mut start =
-            script("printf '%s\\n' \"$TERM $COLORTERM\"; pwd -P; printf 'last line'; exit 7");
+        let mut start = script(
+            "printf '%s\\n' \"$TERM $COLORTERM $TERM_PROGRAM $TERM_PROGRAM_VERSION\"; pwd -P; printf 'last line'; exit 7",
+        );
         start.folder = Some(folder.path().into());
         let (session, mut notices) = Session::open(start, SIZE);
         let mut code = None;
@@ -322,7 +425,13 @@ mod tests {
             false
         });
         assert_eq!(code, Some(7));
-        assert_eq!(row(&session, 0), "xterm-256color truecolor");
+        assert_eq!(
+            row(&session, 0),
+            concat!(
+                "xterm-256color truecolor essorun ",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
         assert_eq!(
             row(&session, 1),
             folder.path().canonicalize().unwrap().to_str().unwrap()
@@ -376,40 +485,128 @@ mod tests {
             selection: rgb(0x1f232a),
         };
         let (session, mut notices) = Session::open(script(&program), SIZE);
-        let mut bytes = Vec::new();
         until(|| {
             while let Ok(notice) = notices.try_recv() {
                 if let Notice::Terminal(event) = notice {
-                    let overrides = *session.grid.lock().colors();
-                    if let Some(text) = answer(event, SIZE, &palette, &overrides) {
-                        bytes.extend_from_slice(text.as_bytes());
-                        assert!(session.write(text.into_bytes()));
-                    }
+                    session.answer(event, SIZE, &palette);
                 }
             }
             row(&session, 0) == "replies arrived"
         });
-        assert_eq!(bytes, EXPECTED);
     }
 
     #[test]
-    fn dropping_the_terminal_reaps_the_child() {
-        let (session, _) = Session::open(script("printf '%s\\n' \"$$\"; exec /bin/cat"), SIZE);
-        let mut pid = String::new();
+    fn env_removes_only_the_requested_prefixes() {
+        let keys = [
+            "CLAUDE_CODE_TEST",
+            "CLAUDECODE",
+            "CLAUDECODE_TEST",
+            "CODEX_TEST",
+            "ITERM_TEST",
+            "ESSORUN_KEEP",
+        ];
+        let unset = unset_args(keys.map(OsString::from)).unwrap();
+        let program = vec!["/usr/bin/printenv".to_owned()];
+        let mut args = unset.clone();
+        args.extend(["--".to_owned(), program[0].clone()]);
+        assert_eq!(
+            shell(program, unset),
+            Some(tty::Shell::new("/usr/bin/env".into(), args.clone()))
+        );
+        let output = Command::new("/usr/bin/env")
+            .env_clear()
+            .envs(keys.map(|key| (key, "example")))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"ESSORUN_KEEP=example\n");
+    }
+
+    fn alive(pid: &str) -> bool {
+        Command::new("/bin/kill")
+            .args(["-0", pid])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    fn wait_for_stop(notices: &mut UnboundedReceiver<Notice>) {
         until(|| {
-            pid = row(&session, 0);
-            pid.parse::<u32>().is_ok()
+            while let Ok(notice) = notices.try_recv() {
+                match notice {
+                    Notice::Stopped => return true,
+                    Notice::Failed => panic!("terminal failed"),
+                    _ => {}
+                }
+            }
+            false
         });
-        let exists = || {
-            Command::new("/bin/kill")
-                .args(["-0", &pid])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        };
-        assert!(exists());
+    }
+
+    #[test]
+    fn closing_drains_a_program_that_prints_on_hangup() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut start = script(
+            r#"
+            trap 'printf "%262144s" x; printf done > finished; exit' HUP
+            printf '%s\n' "$$"
+            read -r line
+        "#,
+        );
+        start.folder = Some(folder.path().into());
+        let (session, mut notices) = Session::open(start, SIZE);
+        until(|| row(&session, 0).parse::<u32>().is_ok());
+        let pid = row(&session, 0);
         drop(session);
-        until(|| !exists());
+        wait_for_stop(&mut notices);
+        assert!(!alive(&pid));
+        assert_eq!(fs::read(folder.path().join("finished")).unwrap(), b"done");
+    }
+
+    #[test]
+    fn closing_kills_the_process_group_if_it_ignores_hangup() {
+        let (session, mut notices) = Session::open(
+            script(
+                r#"
+                trap '' HUP
+                /bin/sleep 120 &
+                printf '%s %s\n' "$$" "$!"
+                wait
+            "#,
+            ),
+            SIZE,
+        );
+        until(|| row(&session, 0).split_whitespace().count() == 2);
+        let pids = row(&session, 0);
+        assert!(pids.split_whitespace().all(alive));
+        let closing = Instant::now();
+        drop(session);
+        wait_for_stop(&mut notices);
+        assert!(closing.elapsed() >= Duration::from_secs(2));
+        until(|| pids.split_whitespace().all(|pid| !alive(pid)));
+    }
+
+    #[test]
+    fn closing_drains_output_already_waiting_in_the_pty() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut start = script(
+            r#"
+            trap 'printf done > finished; exit' HUP
+            printf ready > ready
+            while :; do printf "%65536s\n" x; done
+        "#,
+        );
+        start.folder = Some(folder.path().into());
+        // No event loop reads this PTY. Its buffer fills before shutdown.
+        let pty = tty::new(&options(start).unwrap(), SIZE.window(), 0).unwrap();
+        let reader = pty.file().try_clone().unwrap();
+        let pid = pty.child().id();
+        until(|| folder.path().join("ready").exists());
+        thread::sleep(Duration::from_millis(50));
+        drain_while_closing(reader, pid, || drop(pty));
+        assert_eq!(fs::read(folder.path().join("finished")).unwrap(), b"done");
+        assert!(!alive(&pid.to_string()));
     }
 }
