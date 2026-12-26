@@ -217,6 +217,66 @@ fn removing_a_job_can_retry_when_the_remote_is_unavailable() {
 }
 
 #[test]
+fn removal_does_not_name_branches_it_already_deleted() {
+    removal_after_one_branch_was_refused(false);
+}
+
+#[test]
+fn removal_does_not_name_a_branch_somebody_else_deleted() {
+    removal_after_one_branch_was_refused(true);
+}
+
+fn removal_after_one_branch_was_refused(already_gone: bool) {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let mut branches = Vec::new();
+    for _ in 0..3 {
+        jobs.run_now(&job);
+        let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+        branches.push(run.branch.unwrap());
+    }
+    let remote = jobs.machine.home().join("remote.git");
+    if already_gone {
+        git(&remote, &["branch", "-D", &branches[0]]);
+    }
+    let refused = &branches[2];
+    let hook = remote.join("hooks/update");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntest \"$1\" != 'refs/heads/{refused}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let first = remove_job(&jobs, &job, true, true, true).unwrap();
+    let Reply::Problem(Problem::JobRemovalIncomplete { removal, remaining }) = first else {
+        panic!("{first:?}");
+    };
+    assert!(remaining.iter().any(|reason| reason.contains(refused)));
+    assert_eq!((removal.deleted_here, removal.kept_here), (2, 1));
+    assert_eq!(
+        removal.deleted_pushed,
+        if already_gone {
+            vec![branches[1].clone()]
+        } else {
+            vec![branches[1].clone(), branches[0].clone()]
+        }
+    );
+    assert_eq!(jobs.pushed(), std::slice::from_ref(refused));
+
+    std::fs::remove_file(hook).unwrap();
+    let second = remove_job(&jobs, &job, true, true, true).unwrap();
+    let Reply::JobRemoved(removal) = second else {
+        panic!("{second:?}");
+    };
+    assert_eq!((removal.deleted_here, removal.kept_here), (1, 0));
+    assert_eq!(removal.deleted_pushed, std::slice::from_ref(refused));
+    assert!(jobs.pushed().is_empty());
+    assert!(removal.unverified_pushed.is_empty(), "{removal:?}");
+}
+
+#[test]
 fn removing_a_job_can_be_repeated_after_each_saved_step() {
     for point in [
         "job-removal-paused",
@@ -1627,6 +1687,56 @@ fn a_job_can_be_removed_when_the_agent_keeps_its_copy() {
     assert!(!folder.exists());
     assert_eq!(result.deleted_here, 1);
     assert_eq!(result.kept_agent_copy, [id]);
+}
+
+#[test]
+fn removal_finishes_a_started_session_deletion_without_delete_here() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = super::jobs::job("write new x");
+    jobs.add(&job);
+    let stuck = jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let stuck_workspace = jobs.machine.info(&stuck).workspace;
+    // Deletion can fix permissions inside the workspace, but cannot enter it
+    // without search permission on its parent.
+    let parent = stuck_workspace.parent().unwrap();
+    let permissions = parent.metadata().unwrap().permissions();
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let first = remove_job(&jobs, &job, true, false, true);
+    std::fs::set_permissions(parent, permissions).unwrap();
+
+    let first = first.unwrap();
+    let Reply::Problem(Problem::JobRemovalIncomplete { removal, remaining }) = first else {
+        panic!("{first:?}");
+    };
+    assert!(remaining.iter().any(|reason| {
+        reason.contains("Could not finish deleting session") && reason.contains(stuck.short())
+    }));
+    assert_eq!((removal.deleted_here, removal.kept_here), (0, 1));
+    assert!(stuck_workspace.join("new").exists());
+    assert!(jobs.info(&job).paused);
+    assert!(jobs.last_run(&job).unwrap().session.is_none());
+
+    let kept = jobs.run_now(&job);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let kept_workspace = jobs.machine.info(&kept).workspace;
+    let second = remove_job(&jobs, &job, false, false, false).unwrap();
+    let Reply::JobRemoved(removal) = second else {
+        panic!("{second:?}");
+    };
+    assert_eq!((removal.deleted_here, removal.kept_here), (1, 1));
+    assert!(!stuck_workspace.exists());
+    assert!(matches!(
+        jobs.machine.ask(Request::Read {
+            session: stuck,
+            after: 0,
+            most: 1,
+        }),
+        Reply::Problem(Problem::NotFound { .. })
+    ));
+    assert!(kept_workspace.exists());
+    assert_eq!(jobs.machine.info(&kept).workspace, kept_workspace);
+    assert_eq!(jobs.machine.ask(Request::Jobs), Reply::Jobs(vec![]));
 }
 
 /// Only the warnings are looked for, so the job stays as it was.

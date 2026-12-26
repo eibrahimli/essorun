@@ -437,6 +437,9 @@ impl Daemon {
         };
         let mut remote_timed_out = false;
         for run in &runs {
+            if run.branch_gone {
+                continue;
+            }
             let Some(pushed) = PushedRun::of(run) else {
                 if run.pushed
                     || run.again == Some(RunState::Pushing)
@@ -451,12 +454,29 @@ impl Daemon {
                 removal.kept_pushed.push(branch.into());
                 continue;
             }
-            let look = match pushed.checked(&remotes) {
-                Ok(Some((look, PushedBranch::AtCommit))) => look,
-                Ok(Some((_, PushedBranch::Gone))) => continue,
-                Ok(Some((_, PushedBranch::Changed))) => {
-                    removal.kept_pushed.push(branch.into());
-                    continue;
+            let removed = match pushed.checked(&remotes) {
+                Ok(Some((_, PushedBranch::Gone))) => Ok(RemovedBranch::Gone),
+                Ok(Some((_, PushedBranch::Changed))) => Ok(RemovedBranch::Changed),
+                Ok(Some((look, PushedBranch::AtCommit))) => {
+                    if remote_timed_out || checked.unnamed_remote.contains(&run.info.id) {
+                        remaining.push(format!(
+                            "The branch {branch} on GitHub stays for the next try."
+                        ));
+                        keep_here.insert(&run.info.id);
+                        continue;
+                    }
+                    let remove = async {
+                        let project = self.removal_project(pushed.project).await?;
+                        project
+                            .remove_pushed(
+                                &look.remote,
+                                branch,
+                                pushed.commit,
+                                self.hub.limits.push,
+                            )
+                            .await
+                    };
+                    self.hub.watched(&Id::random(), remove).await
                 }
                 Ok(None) => {
                     removal.unverified_pushed.push(unverified_branch(run));
@@ -470,23 +490,23 @@ impl Daemon {
                     continue;
                 }
             };
-            if remote_timed_out || checked.unnamed_remote.contains(&run.info.id) {
-                remaining.push(format!(
-                    "The branch {branch} on GitHub stays for the next try."
-                ));
-                keep_here.insert(&run.info.id);
-                continue;
-            }
-            let remove = async {
-                let project = self.removal_project(pushed.project).await?;
-                project
-                    .remove_pushed(&look.remote, branch, pushed.commit, self.hub.limits.push)
-                    .await
-            };
-            match self.hub.watched(&Id::random(), remove).await {
-                Ok(RemovedBranch::Gone) => {}
+            match removed {
+                Ok(state @ (RemovedBranch::Gone | RemovedBranch::Deleted)) => {
+                    if matches!(state, RemovedBranch::Deleted) {
+                        removal.deleted_pushed.push(branch.into());
+                    }
+                    let id = run.info.id.clone();
+                    if let Err(error) = database
+                        .change(move |store| store.set_branch_gone(&id))
+                        .await
+                    {
+                        remaining.push(format!(
+                            "Could not save that {branch} is gone from GitHub. {error}"
+                        ));
+                        keep_here.insert(&run.info.id);
+                    }
+                }
                 Ok(RemovedBranch::Changed) => removal.kept_pushed.push(branch.into()),
-                Ok(RemovedBranch::Deleted) => removal.deleted_pushed.push(branch.into()),
                 Err(Error::DifferentRemote) => {
                     removal.unverified_pushed.push(unverified_branch(run))
                 }
@@ -502,48 +522,46 @@ impl Daemon {
         }
         point("job-removal-remote");
 
-        if delete_here {
-            for run in local {
-                let id = &run.info.id;
-                if keep_here.contains(&id) {
+        for run in local.filter(|run| delete_here || run.deleting) {
+            let id = &run.info.id;
+            if keep_here.contains(&id) {
+                remaining.push(format!(
+                    "Session {} stays here for the next try.",
+                    id.short()
+                ));
+                continue;
+            }
+            let anyway = anyway || checked.local.contains(id);
+            let deleted = self
+                .send_to_session(id, |reply| Command::DeleteWithJob { anyway, reply })
+                .await;
+            let gone = match deleted {
+                Reply::Done => true,
+                Reply::DeletedExceptAgentCopy => {
+                    removal.kept_agent_copy.push(id.clone());
+                    true
+                }
+                Reply::Problem(Problem::NotFound { .. }) => {
+                    let find = id.clone();
+                    matches!(
+                        database.read(move |store| store.details(&find)).await,
+                        Ok(None)
+                    )
+                }
+                Reply::Problem(problem) => {
                     remaining.push(format!(
-                        "Session {} stays here for the next try.",
+                        "Could not finish deleting session {}. {problem}",
                         id.short()
                     ));
                     continue;
                 }
-                let anyway = anyway || checked.local.contains(id);
-                let deleted = self
-                    .send_to_session(id, |reply| Command::DeleteWithJob { anyway, reply })
-                    .await;
-                let gone = match deleted {
-                    Reply::Done => true,
-                    Reply::DeletedExceptAgentCopy => {
-                        removal.kept_agent_copy.push(id.clone());
-                        true
-                    }
-                    Reply::Problem(Problem::NotFound { .. }) => {
-                        let find = id.clone();
-                        matches!(
-                            database.read(move |store| store.details(&find)).await,
-                            Ok(None)
-                        )
-                    }
-                    Reply::Problem(problem) => {
-                        remaining.push(format!(
-                            "Could not finish deleting session {}. {problem}",
-                            id.short()
-                        ));
-                        continue;
-                    }
-                    _ => false,
-                };
-                if gone {
-                    removal.kept_here -= 1;
-                    removal.deleted_here += 1;
-                } else {
-                    remaining.push(format!("Session {} could not be deleted.", id.short()));
-                }
+                _ => false,
+            };
+            if gone {
+                removal.kept_here -= 1;
+                removal.deleted_here += 1;
+            } else {
+                remaining.push(format!("Session {} could not be deleted.", id.short()));
             }
         }
         point("job-removal-local");

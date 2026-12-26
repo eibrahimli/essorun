@@ -340,16 +340,17 @@ fn letters_that_fit_several_runs_do_nothing() {
 fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
     use std::{fs::File, io::Read, os::unix::net::UnixListener, process::Stdio};
 
-    for (json_mode, answers, delete, prompts, anyway, unverified) in [
-        (false, "\n\n", false, 0, false, false),
-        (false, "y\ny\n\n", true, 1, false, false),
-        (false, "y\ny\ny\n", true, 1, false, false),
-        (false, "y\ny\ny\ny\n", true, 2, false, false),
-        (false, "", false, 0, true, false),
-        (false, "", true, 0, true, false),
-        (true, "", false, 0, false, false),
-        (false, "\n", false, 0, false, true),
-        (false, "y\n", true, 0, false, true),
+    for (json_mode, answers, delete, prompts, anyway, unverified, finishing) in [
+        (false, "\n\n", false, 0, false, false, false),
+        (false, "y\ny\n\n", true, 1, false, false, false),
+        (false, "y\ny\ny\n", true, 1, false, false, false),
+        (false, "y\ny\ny\ny\n", true, 2, false, false, false),
+        (false, "", false, 0, true, false, false),
+        (false, "", true, 0, true, false, false),
+        (true, "", false, 0, false, false, false),
+        (false, "\n", false, 0, false, true, false),
+        (false, "y\n", true, 0, false, true, false),
+        (false, "", false, 0, false, false, true),
     ] {
         let confirm = answers.ends_with("y\n");
         let machine = Machine::new();
@@ -384,10 +385,12 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
             if !json_mode && !anyway {
                 talk(
                     json!({"runs": {"job": job, "before": null, "most": 200}}),
-                    json!({"runs": [{
+                    json!({"runs": [if finishing { json!({
+                        "id": id, "job": job, "created": 0, "ended": 1, "state": "finished"
+                    }) } else { json!({
                         "id": id, "job": job, "created": 0, "ended": 1, "state": "finished",
                         "session": id, "branch": "essorun/nightly/one", "pushed": !unverified
-                    }]}),
+                    }) }]}),
                 );
                 talk(
                     json!({"runs": {"job": job, "before": id, "most": 200}}),
@@ -402,7 +405,8 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
             };
             let removed = json!({"job-removed": {
                 "stopped": null,
-                "deleted-here": usize::from(delete), "kept-here": usize::from(!delete),
+                "deleted-here": usize::from(delete || finishing),
+                "kept-here": usize::from(!delete && !finishing),
                 "kept-agent-copy": if delete { vec![&id] } else { vec![] },
                 "deleted-pushed": [], "kept-pushed": [],
                 "unverified-pushed": if unverified { vec![json!({
@@ -469,7 +473,7 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
                 shown.contains("job-removed") && !shown.contains("[y/N]"),
                 "{shown}"
             );
-        } else if anyway {
+        } else if anyway || finishing {
             assert!(!shown.contains("[y/N]"), "{shown}");
         } else {
             assert!(shown.contains("branches on this machine? [y/N]"), "{shown}");
@@ -492,6 +496,13 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
         }
         if delete && (confirm || anyway) {
             assert!(shown.contains("The agent's copy of session"), "{shown}");
+        }
+        if finishing {
+            assert!(shown.contains("One session was deleted here"), "{shown}");
+            assert!(
+                !shown.contains("The sessions and branches of its runs stay."),
+                "{shown}"
+            );
         }
         if unverified {
             assert!(

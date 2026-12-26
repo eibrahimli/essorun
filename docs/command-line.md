@@ -102,6 +102,8 @@ essorun runs nightly
 
 Removal keeps the work by default. In a terminal, Essorun asks about each available deletion choice. Scripts and `--json` use the flags. You can use both flags together. Essorun warns about work that may be lost and pull requests that would close. If a new warning comes up after you confirm, Essorun asks again. Use `--anyway` to skip the questions and use your flags. If removal fails after pausing the job, repeat the same command once the problem is fixed.
 
+If a session deletion has already begun, removal finishes it even without `--delete-here`.
+
 Essorun reports branches that may still be on GitHub when it cannot verify them for deletion. It shows the saved pull request address too.
 
 A run and its session have the same id. `essorun runs` and `essorun list` show its first letters.

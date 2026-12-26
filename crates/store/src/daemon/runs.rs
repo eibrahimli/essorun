@@ -66,6 +66,8 @@ pub struct Run {
     pub target: Option<Target>,
     /// A push was recorded, including before Essorun tracked who made it.
     pub pushed: bool,
+    /// Essorun created the branch, and removal confirmed it was gone.
+    pub branch_gone: bool,
     /// The session is hidden but its deletion may still need to finish.
     pub deleting: bool,
 }
@@ -182,7 +184,8 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
                     main_branch,
                     repository,
                 }),
-            pushed: pushed != 0,
+            pushed: matches!(pushed, 1 | 2),
+            branch_gone: pushed == 3,
             deleting,
         })
     };
@@ -221,7 +224,8 @@ pub(super) fn newest(
 pub(super) fn for_removal(db: &Connection, job: &Id) -> Result<Vec<Run>> {
     let sql = format!(
         "SELECT {COLUMNS} FROM {TABLES} WHERE job = ? AND
-           (runs.session IS NOT NULL OR pushed != 0 OR pull_request IS NOT NULL OR again = 'pushing')
+           (runs.session IS NOT NULL OR
+            (pushed != 3 AND (pushed != 0 OR pull_request IS NOT NULL OR again = 'pushing')))
          ORDER BY runs.key DESC"
     );
     let mut list = db.prepare_cached(&sql)?;
@@ -326,7 +330,8 @@ pub(super) fn change(db: &Connection, session: i64, next: &RunChange, at: Moment
             pull_request = coalesce(?8, pull_request), failed_checks = failed_checks + ?9,
             restarts = 0, stopping = CASE WHEN ?4 IS NULL THEN stopping ELSE 0 END,
             wanted = wanted OR state = ?10,
-            check_prompt = CASE WHEN ?9 THEN ?11 ELSE check_prompt END
+            check_prompt = CASE WHEN ?9 THEN ?11 ELSE check_prompt END,
+            pushed = CASE WHEN ?2 = 'pushing' AND pushed = 3 THEN 0 ELSE pushed END
         WHERE session = ?1";
     db.prepare_cached(sql)?.execute(params![
         session,
@@ -461,8 +466,21 @@ impl DaemonStore {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
             let pushed = if created { 2 } else { 1 };
-            let sql = "UPDATE runs SET pushed = max(pushed, ?) WHERE session = ?";
+            let sql =
+                "UPDATE runs SET pushed = CASE WHEN pushed = 3 THEN ?1 ELSE max(pushed, ?1) END
+                WHERE session = ?2";
             db.execute(sql, params![pushed, key])?;
+            Ok(())
+        })
+    }
+
+    /// A 3 records that a branch Essorun created is gone from the remote.
+    pub fn set_branch_gone(&mut self, run: &Id) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            let sql = "UPDATE runs SET pushed = 3 WHERE id = ? AND pushed IN (2, 3)";
+            if db.execute(sql, [run.as_str()])? == 0 {
+                return Err(Error::WrongStep);
+            }
             Ok(())
         })
     }

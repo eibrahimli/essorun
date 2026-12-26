@@ -330,7 +330,7 @@ fn show_removal(removal: &JobRemoval, delete_here: bool, delete_pushed: bool) {
             screen::line(&format!("Pull request {url}"));
         }
     }
-    if !delete_here && !delete_pushed {
+    if !delete_here && !delete_pushed && removal.deleted_here == 0 {
         screen::line("The sessions and branches of its runs stay.");
         return;
     }

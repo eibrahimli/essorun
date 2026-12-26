@@ -574,6 +574,62 @@ fn the_steps_after_the_work_are_kept() {
 }
 
 #[test]
+fn a_gone_branch_leaves_its_pull_request_in_the_run_history() {
+    let (mut place, job) = Place::with_job("nightly");
+    let run = place.started(&job, at(15));
+    place.store.set_pushed(&run, true).unwrap();
+    let mut end = RunChange::to(RunState::Finished);
+    end.pull_request = Some("https://example.org/1".into());
+    place.set(&run, &step(SessionState::Ready, end));
+    place.store.set_branch_gone(&run).unwrap();
+
+    let found = place.store.run(&run).unwrap().unwrap();
+    assert!(found.branch_gone);
+    assert!(!found.pushed && !found.info.pushed, "{found:?}");
+    assert_eq!(
+        found.info.pull_request.as_deref(),
+        Some("https://example.org/1")
+    );
+    place.store.start_deleting(&run, true, at(21)).unwrap();
+    place.store.forget(&run).unwrap();
+    assert!(place.store.runs_to_remove(&job.id).unwrap().is_empty());
+    let history = place.store.runs(&job.id, None, 1).unwrap().unwrap();
+    assert_eq!(history[0].pull_request, found.info.pull_request);
+}
+
+#[test]
+fn a_new_push_can_leave_a_branch_again_before_it_is_saved() {
+    for stopped in [RunState::Failed, RunState::Interrupted] {
+        let (mut place, job) = Place::with_job("nightly");
+        let run = place.started(&job, at(15));
+        place.store.set_pushed(&run, true).unwrap();
+        let mut stop = RunChange::because(stopped, "it stopped");
+        stop.again = Some(RunState::Pushing);
+        place.set(&run, &step(SessionState::Ready, stop.clone()));
+        place.store.set_branch_gone(&run).unwrap();
+
+        if stopped == RunState::Failed {
+            assert!(matches!(
+                place.store.retry_run(&run, "again", at(21)).unwrap(),
+                Retried::Yes(_)
+            ));
+        } else {
+            assert_eq!(place.go_on(&run), Said::New);
+        }
+        let found = place.store.run(&run).unwrap().unwrap();
+        assert_eq!(found.info.state, RunState::Pushing);
+        assert!(!found.branch_gone, "{stopped:?}");
+        assert!(!found.pushed && !found.info.pushed, "{found:?}");
+        place.set(&run, &step(SessionState::Ready, stop));
+        place.store.start_deleting(&run, true, at(22)).unwrap();
+        place.store.forget(&run).unwrap();
+        let runs = place.store.runs_to_remove(&job.id).unwrap();
+        assert_eq!(runs[0].info.id, run);
+        assert_eq!(runs[0].again, Some(RunState::Pushing));
+    }
+}
+
+#[test]
 fn only_a_failed_last_step_can_be_repeated() {
     let (mut place, job) = Place::with_job("nightly");
     let run = place.started(&job, at(15));
