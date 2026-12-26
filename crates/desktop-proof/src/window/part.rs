@@ -57,6 +57,9 @@ impl SessionPart {
             if !message.pictures.is_empty() {
                 words.push_str(&format!(" (pictures: {})", message.pictures.len()));
             }
+            if !message.files.is_empty() {
+                words.push_str(&format!(" (files: {})", message.files.len()));
+            }
             part.conversation
                 .update(cx, |conversation, cx| conversation.say(words, cx));
         })

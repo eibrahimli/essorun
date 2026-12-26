@@ -436,6 +436,7 @@ fn a_sent_message_becomes_an_entry() {
             cx.emit(Message {
                 text: "Größe, café, 東京".into(),
                 pictures: Vec::new(),
+                files: Vec::new(),
             });
         });
     });

@@ -31,7 +31,9 @@ pub struct Colours {
     pub needs_you: Rgba,
     pub failed: Rgba,
     pub passed: Rgba,
+    #[allow(dead_code, reason = "changed files are not part of this program")]
     pub new_line: Rgba,
+    #[allow(dead_code, reason = "changed files are not part of this program")]
     pub removed_line: Rgba,
 }
 
