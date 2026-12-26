@@ -192,8 +192,8 @@ fn a_phone_that_started_again_is_not_stuck() {
     let words = [(); 3].map(|()| RecoveryKey::random());
     let old = w.server.restore(&w.words).unwrap();
     let (mut phone, mut server) = start_with(Kind::Phone, &old, &words[0]);
-    let vps = phone.pair_again(&mut server, &w.vps);
     phone.pair(&mut server, Kind::Phone, "watch");
+    let vps = phone.pair_again(&mut server, &w.vps);
     assert!(runs(&phone, &vps).is_ok());
 
     let mut server = phone.start_again(&words[1]).unwrap();

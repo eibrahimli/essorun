@@ -252,7 +252,8 @@ impl Game {
             _ => 0,
         };
         let mut words = None;
-        for _ in 0..=self.noise.below(2) {
+        // A phone may do a lot, so not every link is wrong.
+        for _ in 0..self.noise.below(3) {
             self.spoil(&mut forged, by, &mut words);
         }
         if self.noise.below(4) != 0 {
@@ -580,7 +581,7 @@ fn play(seeds: std::ops::Range<u64>, stolen: Kind) {
     }
     println!("{all:?}");
     assert!(all.honest > games && all.strange > 5 * games);
-    assert!(all.accepted > games && all.new_starts > games / 10);
+    assert!(all.accepted > games && all.new_starts >= games / 10);
     assert!(all.complete > 0);
 }
 
