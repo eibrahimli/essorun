@@ -141,6 +141,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 | Questions and permissions | The question, the full command and the buttons are together. [**Allow** counts once](decisions/0041-allow-means-once.md), and the conversation has **More choices**: deny and say why, or change the permission mode |
 | Pictures and files | You can [add them to a message](decisions/0053-pictures-and-files-in-a-message.md) with **+**. They appear above the text |
 | A working agent | You see what it is doing, and you can [stop it](decisions/0049-stop-a-working-agent.md) |
+| Menu of a session | [Rename, archive or delete it](decisions/0054-rename-a-session.md). It opens with a right click on the Mac, and by holding a finger on the session on the phone |
 | New session | [One message box](decisions/0042-one-message-box.md), with buttons for the project, machine, agent, model, reasoning and [permission mode](#permission-modes). They are already filled in |
 | A machine that is asleep | [Nothing is sent to it](decisions/0043-no-work-for-a-sleeping-machine.md), and the VPS is offered |
 | Jobs | [One row for each job](decisions/0044-one-row-for-each-job.md). Its page shows all runs, and there you can [pause or delete the job](decisions/0050-pause-or-delete-a-job.md). An open lock marks a job [with YOLO](decisions/0052-permission-modes-for-jobs.md) |
@@ -173,13 +174,13 @@ This list was checked on 25 December 2026. OpenCode and Antigravity CLI were ask
 
 ## Which screens are drawn
 
-There are 58 screens for the phone and 32 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
+There are 59 screens for the phone and 34 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
 
 | Group | Phone | Mac |
 | --- | --- | --- |
 | Main | Home, home with a long question, conversation, more choices, add a picture or file, a message with pictures and a file, a working agent, changed files, comment on a line, terminal, terminal with keyboard | Main window, more choices, a message with pictures and a file, two agents, changed files, terminal |
 | New session | New session, choose a machine, an agent, a model and the reasoning, permission modes of each of the five agents, warning before YOLO, new session with YOLO | New session with the list of models, choose the reasoning, choose the permission mode, warning before YOLO |
-| Projects | Projects, earlier sessions with a menu, delete a session, project settings | Project, project settings |
+| Projects | Projects, menu of a session, rename a session, delete a session, project settings | Project, project settings, menu of a session, rename a session |
 | Jobs | Jobs, one job, pause or delete a job, a failed run, new job, permission mode of a job, save a job with YOLO | Jobs, new job, save a job with YOLO |
 | First start | Welcome, recovery key, check the words, add a machine with the camera, add a machine with a typed code, machine added | Welcome, recovery key, check the words, add a machine, connect this Mac |
 | Getting back in | The three ways, type the 24 words | The three ways, type the 24 words |
