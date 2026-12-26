@@ -34,6 +34,9 @@ pub enum Owed {
         items: Vec<Item>,
         next: Change,
     },
+    Recovered {
+        items: Vec<Item>,
+    },
     /// The end of a message.
     End {
         message: Receipt,
@@ -53,6 +56,7 @@ impl Owed {
         match self {
             Self::Pieces { items } => store.add(session, items, now).map(|_| ()),
             Self::State { items, next } => store.set_state(session, next, items, now),
+            Self::Recovered { items } => store.finish_reopening(session, items, now),
             Self::End {
                 message,
                 end,

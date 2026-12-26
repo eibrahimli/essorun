@@ -61,13 +61,13 @@ impl Pointer {
 /// the project already.
 pub async fn keep(
     project: &Project,
+    git: &Git,
     folder: &Path,
     from: &Path,
     parent: &str,
     tree: &str,
 ) -> Result<()> {
-    let git = Git::new(&project.git_folder);
-    let pointers = pointers(&git, folder, parent, tree).await?;
+    let pointers = pointers(git, folder, parent, tree).await?;
     if pointers.is_empty() {
         return Ok(());
     }

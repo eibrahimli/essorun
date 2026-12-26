@@ -479,6 +479,36 @@ async fn everything_ends_when_the_time_is_over() {
     assert!(!runs(&sleep));
 }
 
+#[tokio::test]
+async fn everything_ends_when_it_is_stopped() {
+    needs_fence!();
+    for closes_output in [false, true] {
+        let (_temp, folder) = folder();
+        let place = Place::new(&folder);
+        let sleep = long_sleep();
+        let close = if closes_output { "exec >&- 2>&-;" } else { "" };
+        let command = format!(
+            "trap '' TERM INT HUP; {close} {ALONE} sleep {sleep}; touch ready; sleep {sleep}"
+        );
+        let fence = place.fence();
+        let stop = async {
+            while !place.workspace.join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let began = Instant::now();
+        let outcome = fence.run_until(&command, stop).await.unwrap();
+        assert_eq!(outcome.ended, Ended::TooLate);
+        assert!(began.elapsed() < Duration::from_secs(20));
+        assert!(!runs(&sleep));
+    }
+    // Asked before it starts.
+    let (_temp, folder) = folder();
+    let place = Place::new(&folder);
+    let outcome = place.fence().run_until("sleep 60", async {}).await.unwrap();
+    assert_eq!(outcome.ended, Ended::TooLate);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn everything_ends_when_nobody_waits_any_more() {
     needs_fence!();

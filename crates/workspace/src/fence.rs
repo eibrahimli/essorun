@@ -18,6 +18,7 @@ use std::{
     io::{ErrorKind, PipeWriter, Write},
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
+    pin::{Pin, pin},
     process::{ExitStatus, Stdio},
     time::Duration,
 };
@@ -269,6 +270,15 @@ impl Fence {
     /// Runs the command in a shell. An error means that the fence itself does
     /// not work. Then nothing was started.
     pub async fn run(&self, command: &str) -> Result<Outcome> {
+        self.run_until(command, std::future::pending()).await
+    }
+
+    /// Also stops the command when asked, and waits for its programs to end.
+    pub async fn run_until(
+        &self,
+        command: &str,
+        stop: impl Future<Output = ()> + Send,
+    ) -> Result<Outcome> {
         let inside = Inside {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), RUN.into()],
@@ -276,10 +286,18 @@ impl Fence {
             may_write: true,
             output: None,
         };
-        self.run_inside(&inside).await
+        self.run_inside_until(&inside, stop).await
     }
 
     pub(crate) async fn run_inside(&self, inside: &Inside) -> Result<Outcome> {
+        self.run_inside_until(inside, std::future::pending()).await
+    }
+
+    async fn run_inside_until(
+        &self,
+        inside: &Inside,
+        stop: impl Future<Output = ()> + Send,
+    ) -> Result<Outcome> {
         let values = inside.env.iter().map(|(_, value)| value);
         let mut texts = values.chain(&inside.args);
         if texts.any(|text| text.as_encoded_bytes().contains(&0)) {
@@ -287,8 +305,9 @@ impl Fence {
         }
         let end = Instant::now() + self.longest;
         let mut problem = String::new();
+        let mut stop = pin!(stop);
         for _ in 0..TRIES {
-            match self.attempt(inside, end).await? {
+            match self.attempt(inside, end, stop.as_mut()).await? {
                 Ok(outcome) => return Ok(outcome),
                 Err(why) => problem = why,
             }
@@ -297,7 +316,12 @@ impl Fence {
     }
 
     /// The inner error says why the fence does not work.
-    async fn attempt(&self, inside: &Inside, end: Instant) -> Result<Result<Outcome, String>> {
+    async fn attempt(
+        &self,
+        inside: &Inside,
+        end: Instant,
+        mut stop: Pin<&mut (dyn Future<Output = ()> + Send)>,
+    ) -> Result<Result<Outcome, String>> {
         let may_write = inside.may_write;
         let plan = self.plan(may_write)?;
         let first_step: Vec<OsString> = ["/bin/sh", "-c", FIRST_STEP, "sh"]
@@ -353,8 +377,12 @@ impl Fence {
         let mut tail = Tail::default();
         let status = tokio::select! {
             status = group.wait() => Some(status?),
-            () = tail.fill(&mut all) => timeout_at(end, group.wait()).await.ok().transpose()?,
+            () = tail.fill(&mut all) => tokio::select! {
+                status = timeout_at(end, group.wait()) => status.ok().transpose()?,
+                () = &mut stop => None,
+            },
             () = tokio::time::sleep_until(end) => None,
+            () = &mut stop => None,
         };
         let mut reported = Vec::new();
         group.stop(&mut report, &mut reported).await;

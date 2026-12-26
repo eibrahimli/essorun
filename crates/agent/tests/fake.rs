@@ -159,11 +159,13 @@ async fn an_unknown_conversation_is_not_started_again() {
 async fn claude_code_gets_its_sandbox_settings_both_times() {
     let place = Place::new();
     let options = place.options(AgentKind::ClaudeCode);
-    let (mut agent, _events) = Agent::start(&place.command(&[]), options.clone())
+    let (mut agent, mut events) = Agent::start(&place.command(&[]), options.clone())
         .await
         .unwrap();
     let id = agent.open().await.unwrap().id;
     let first = place.state_of(&id);
+    agent.send("say one").await.unwrap();
+    turn(&mut events).await;
     agent.stop().await;
     let (mut agent, _events) = Agent::start(&place.command(&[]), options).await.unwrap();
     agent.continue_session(&id).await.unwrap();

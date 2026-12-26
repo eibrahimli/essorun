@@ -6,6 +6,7 @@
 //! - `typing`: reads what the user types into a terminal.
 //! - `screen` and `clean`: the only way to the terminal, which makes every text
 //!   safe.
+//! - `jobs`: the commands for work that starts by itself.
 //! - `connectors`: installs what Essorun needs to talk to the agents.
 //! - `service`: starts the daemon together with the machine.
 
@@ -13,6 +14,7 @@ mod arguments;
 mod clean;
 mod commands;
 mod connectors;
+mod jobs;
 mod line;
 mod open;
 mod question;

@@ -5,13 +5,16 @@ use std::{os::unix::fs::PermissionsExt, path::Path, process::Command, time::Dura
 
 use essorun_agent::process;
 use essorun_core::{
-    api::{Problem, Reply, Request, SessionState},
+    api::{Problem, Reply, Request, RunState, SessionState},
     id::Id,
 };
 use essorun_store::daemon::{DaemonStore, Program};
 use serde_json::json;
 
-use crate::machine::{Machine, boot, eventually, git};
+use crate::{
+    jobs::{Jobs, job, pull_request, reason},
+    machine::{Machine, boot, eventually, git},
+};
 
 fn mode(path: &Path) -> u32 {
     std::fs::symlink_metadata(path)
@@ -465,4 +468,111 @@ fn new_folders_in_the_git_folder_can_be_read_as_before() {
         }
     }
     assert!(closed.is_empty(), "closed for others: {closed:?}");
+}
+
+/// Everything in the database, also what is only in its extra files.
+fn database_has(jobs: &Jobs, word: &str) -> bool {
+    let folder = jobs.machine.folder().join("private");
+    let files = std::fs::read_dir(folder).unwrap().flatten();
+    let files = files.filter(|file| file.file_name().to_string_lossy().starts_with("daemon.db"));
+    files.into_iter().any(|file| {
+        let bytes = std::fs::read(file.path()).unwrap();
+        bytes
+            .windows(word.len())
+            .any(|part| part == word.as_bytes())
+    })
+}
+
+/// Changes the remote to an address with a password. Without the rules of the user it
+/// still leads to the second repository on this machine.
+fn with_a_password(jobs: &Jobs) -> &'static str {
+    let there = jobs.machine.home().join("remote.git");
+    let real = format!(
+        "url.file://me:hunter2@localhost{}.insteadOf",
+        there.display()
+    );
+    let address = "https://github.com/ada/my-app.git";
+    jobs.git(&[
+        "config",
+        "--remove-section",
+        &format!("url.{}", there.display()),
+    ]);
+    jobs.git(&["config", &real, address]);
+    "hunter2"
+}
+
+/// The address of the remote can hold a password.
+#[test]
+fn a_deleted_session_leaves_no_password_in_the_database() {
+    let jobs = Jobs::new(None, json!({}));
+    let secret = with_a_password(&jobs);
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert!(
+        database_has(&jobs, secret),
+        "the test looks in the wrong place"
+    );
+    jobs.delete(&run.session.unwrap());
+    assert!(!database_has(&jobs, secret));
+}
+
+/// "Removed for good" is also true for its message.
+#[test]
+fn a_removed_job_leaves_no_text_in_the_database() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = job("say for-my-secret-customer");
+    jobs.add(&job);
+    assert!(database_has(&jobs, "secret-customer"));
+    let remove = Request::RemoveJob {
+        job: job.id.clone(),
+    };
+    assert_eq!(jobs.machine.ask(remove), Reply::Done);
+    assert!(!database_has(&jobs, "secret-customer"));
+}
+
+/// A text of `gh` or of the agent can be the reason why a run failed.
+#[test]
+fn deleting_a_session_removes_private_text_from_its_failed_run_reason() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write new x");
+    jobs.add(&job);
+    let private = "a private part of a rejected request";
+    jobs.write(
+        "gh-says",
+        &format!("GitHub rejected this value: {private}\n"),
+    );
+    let session = jobs.run_now(&job);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    assert!(failed.pull_request.is_none());
+    jobs.delete(&session);
+
+    let remaining = jobs.last_run(&job).unwrap();
+    assert!(remaining.session.is_none(), "{remaining:?}");
+    assert!(!reason(&remaining).contains(private), "{remaining:?}");
+    assert!(!database_has(&jobs, private));
+}
+
+/// A long read stops SQLite from emptying the file in which the text still is. The
+/// daemon does it later by itself.
+#[test]
+fn a_reader_does_not_keep_the_text_of_a_removed_job() {
+    let jobs = Jobs::new(None, json!({}));
+    let job = job("say for-my-secret-customer");
+    jobs.add(&job);
+    let file = jobs.machine.folder().join("private/daemon.db");
+    let mut reader = rusqlite::Connection::open(file).unwrap();
+    let reads = reader.transaction().unwrap();
+    let read = reads.query_row("SELECT count(*) FROM jobs", [], |row| row.get(0));
+    assert_eq!(read, Ok(1));
+    let remove = Request::RemoveJob {
+        job: job.id.clone(),
+    };
+    assert_eq!(jobs.machine.ask(remove), Reply::Done);
+    assert!(database_has(&jobs, "secret-customer"));
+    drop(reads);
+    eventually("the text is gone", || {
+        (!database_has(&jobs, "secret-customer")).then_some(())
+    });
 }

@@ -19,6 +19,7 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - Which private folders of the user may an agent not read? Today it can read almost everything, as agents normally can. The builder suggests hiding `.ssh`, `.aws`, `.gnupg`, the logins of other programs, and the user's own conversations with the agents.
 - Is it enough how Codex deletes a conversation? Its files are gone at once, but old text can stay in unused parts of two of its database files until Codex writes over them. Only deleting these databases would be stricter, and they belong to all conversations of Codex in Essorun.
 - May an agent use the user's own skills, hooks and servers again? They are [off](results/step-1-proof.md#what-this-costs), because they run outside the sandbox.
+- Should a run whose work changes workflow files wait for the user before it is pushed? Today it does not wait, and GitHub can [run these files](security.md#jobs-that-make-a-pull-request) as soon as the branch is there.
 - Can the daemon's keys be protected while an agent runs in [YOLO](security.md#yolo)?
 - Can the daemon's keys be protected from an agent in [its own terminal](security.md#terminals)?
 - Do the walls of Essorun stay in every other [permission mode](ui.md#permission-modes)? Step 1 tested only one mode of Codex and one of Claude Code.
@@ -38,7 +39,7 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - Can every agent open a copy of a conversation? Codex, Claude Code and OpenCode have a command for it. The help of Gemini CLI and Antigravity CLI names none. The suggestion is to show **Open a copy** only where it works. It was not tried with any agent yet.
 - How does each agent get the model, the reasoning and the permission mode when its [terminal](decisions/0056-chat-or-terminal.md) starts? According to their help, Claude Code and Antigravity CLI accept all three. Codex has no option for the reasoning, only a setting. For Gemini CLI, no option for the reasoning was found. For OpenCode, only the model was found. None of this was tried yet.
 - Can Essorun see that an agent in its own terminal waits for the user? Some agents can send a signal for this. It was not tried yet.
-- When a job is deleted, what happens to a run that is still working, and to the conversations of its earlier runs?
+- When a job is deleted, what happens to a run that is still working? Today it goes on to its end.
 
 The [drawings of the apps](ui.md) also contain these suggestions. Which of them do we want?
 

@@ -68,7 +68,8 @@ impl Machine {
         let mut machine = Self {
             _folder: temporary,
             home,
-            settings: json!({ "plain_workspaces": !real, "limits": {} }),
+            // The disk of the machine that tests must not decide about a test.
+            settings: json!({ "plain_workspaces": !real, "limits": { "disk_percent": 0 } }),
             started_with: String::new(),
             daemon: None,
         };
@@ -135,7 +136,6 @@ impl Machine {
     /// we cannot look at. It must work in every state, so nothing here can fail.
     fn describe(&self) -> String {
         let mut text = format!("\n=== the machine ===\nsettings: {}\n", self.started_with);
-        let alive = |pid| process::list().iter().any(|one| one.pid == pid);
         text += &match self.daemon.as_ref().map(|daemon| daemon.id() as i32) {
             Some(pid) => format!("the daemon: {pid}, alive: {}\n", alive(pid)),
             None => "the daemon: not running\n".into(),
@@ -176,6 +176,9 @@ impl Machine {
         }
         let store = DaemonStore::open_to_read(&file)?;
         let mut text = String::new();
+        for job in store.jobs()? {
+            text += &format!("job: {job:?}\n");
+        }
         for info in [store.sessions(false)?, store.sessions(true)?].concat() {
             let details = store.details(&info.id)?;
             text += &format!("session: {details:?}\n");
@@ -272,6 +275,16 @@ impl Machine {
 
     pub fn pid(&self) -> i32 {
         self.daemon.as_ref().unwrap().id() as i32
+    }
+
+    /// Waits until the daemon has written down this program of its own.
+    pub fn wait_until_saved(&self, pid: i32) {
+        let file = self.folder().join("private/daemon.db");
+        eventually("the program is written down", || {
+            let store = DaemonStore::open_to_read(&file).ok()?;
+            let saved = store.programs(&boot()).ok()?;
+            saved.iter().any(|one| one.pid == pid).then_some(())
+        });
     }
 
     /// `kill -9`, as when the system has no memory left.
@@ -617,9 +630,21 @@ pub fn boot() -> String {
     name.trim().to_owned()
 }
 
+pub fn alive(pid: i32) -> bool {
+    process::list().iter().any(|one| one.pid == pid)
+}
+
 /// Tries again and again until there is an answer.
-pub fn eventually<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
-    let end = Instant::now() + PATIENCE;
+pub fn eventually<T>(what: &str, look: impl FnMut() -> Option<T>) -> T {
+    eventually_within(PATIENCE, what, look)
+}
+
+pub fn eventually_within<T>(
+    patience: Duration,
+    what: &str,
+    mut look: impl FnMut() -> Option<T>,
+) -> T {
+    let end = Instant::now() + patience;
     loop {
         if let Some(found) = look() {
             return found;

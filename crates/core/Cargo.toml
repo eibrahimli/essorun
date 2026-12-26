@@ -13,6 +13,9 @@ workspace = true
 
 [dependencies]
 getrandom.workspace = true
+# The time zone rules are built into the program, so nothing is read from disk
+# and every machine calculates the same times.
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

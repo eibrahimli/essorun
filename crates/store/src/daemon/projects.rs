@@ -9,7 +9,7 @@ use crate::{Result, file::Safety};
 pub enum Removed {
     Done,
     Missing,
-    /// It still has sessions, perhaps archived ones.
+    /// It still has jobs or sessions, perhaps archived ones.
     InUse,
 }
 
@@ -52,7 +52,8 @@ impl DaemonStore {
 
     pub fn remove_project(&mut self, name: &str) -> Result<Removed> {
         self.change(Safety::OnDisk, |db| {
-            let sql = "SELECT EXISTS (SELECT 1 FROM sessions WHERE project = ?)";
+            let sql = "SELECT EXISTS (SELECT 1 FROM sessions WHERE project = ?1)
+                OR EXISTS (SELECT 1 FROM jobs WHERE project = ?1)";
             if db.query_row(sql, [name], |row| row.get(0))? {
                 return Ok(Removed::InUse);
             }
