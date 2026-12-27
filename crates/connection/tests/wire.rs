@@ -142,3 +142,81 @@ async fn partial_frames_time_out_only_when_bytes_stop() {
     let (written, ()) = tokio::join!(write(&mut send, &frame), slow);
     written.unwrap();
 }
+
+#[test]
+fn too_many_distinct_news_marks_are_refused() {
+    let mut news = essorun_connection::News::default();
+    for number in 0..100_000u64 {
+        let mut body = vec![0; 24];
+        body.extend_from_slice(&number.to_be_bytes());
+        assert!(
+            news.mark(Frame::new(Kind::CopyChanged, body))
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        news.mark(Frame::new(Kind::CopyChanged, vec![0; 32]))
+            .is_ok()
+    );
+    assert!(
+        news.mark(Frame::new(Kind::CopyChanged, vec![1; 32]))
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn heartbeats_do_not_keep_an_unanswered_request_alive() {
+    use essorun_connection::Client;
+    use std::time::Duration;
+    use tokio::{
+        net::TcpListener,
+        time::{Instant, sleep, timeout},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (input, mut output) = stream.into_split();
+        let mut reader = Reader::new(input);
+        write(
+            &mut output,
+            &Frame::new(
+                Kind::Challenge,
+                [&login::VERSION.to_be_bytes()[..], &[0; 32]].concat(),
+            ),
+        )
+        .await
+        .unwrap();
+        reader.read(State::Small).await.unwrap();
+        write(&mut output, &Frame::new(Kind::Identity, vec![1]))
+            .await
+            .unwrap();
+        assert_eq!(reader.read(State::Member).await.unwrap().kind, Kind::Begin);
+        loop {
+            sleep(Duration::from_secs(5)).await;
+            if write(&mut output, &Frame::empty(Kind::Ping)).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut client = Client::connect(address, &SigningKey::random())
+        .await
+        .unwrap();
+    tokio::time::pause();
+    let start = Instant::now();
+    let result = timeout(
+        Duration::from_secs(61),
+        client.ask(Frame::empty(Kind::Begin)),
+    )
+    .await
+    .unwrap();
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("outcome is not known")
+    );
+    assert!(start.elapsed() >= Duration::from_secs(60));
+    peer.abort();
+}

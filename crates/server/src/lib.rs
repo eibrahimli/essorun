@@ -146,10 +146,23 @@ impl Server {
         let mut local = JoinSet::new();
         let mut next_tcp = Instant::now();
         let mut next_local = next_tcp;
+        let mut clean_up = next_tcp;
         loop {
             tokio::select! {
                 Some(result) = tcp.join_next(), if !tcp.is_empty() => worker_result(result)?,
                 Some(result) = local.join_next(), if !local.is_empty() => worker_result(result)?,
+                _ = sleep_until(clean_up) => {
+                    let result = self.service.lock().map_err(|_| stopped())?.maintain();
+                    let pause = match result {
+                        Ok(true) => limits::CLEANUP_PAUSE,
+                        Ok(false) | Err(essorun_connection::Problem::DiskFull) => limits::CLEANUP_RETRY,
+                        Err(problem) => {
+                            log(format_args!("Could not clean up deleted copies. {}", problem.text()));
+                            limits::CLEANUP_RETRY
+                        }
+                    };
+                    clean_up = Instant::now() + pause;
+                }
                 accepted = async { sleep_until(next_tcp).await; self.tcp.accept().await } => {
                     let (stream, address) = match accepted {
                         Ok(connection) => connection,
@@ -162,7 +175,7 @@ impl Server {
                     let service = self.service.clone();
                     let permit = service.lock().map_err(|_| stopped())?.accept(address.ip());
                     if let Some((permit, close)) = permit {
-                        tcp.spawn(peers::serve(service, stream, address.ip(), permit, close));
+                        tcp.spawn(peers::serve(service, stream, permit, close));
                     }
                 }
                 accepted = async { sleep_until(next_local).await; self.local.accept().await } => {

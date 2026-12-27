@@ -1,8 +1,10 @@
 use std::{
     io,
-    net::IpAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -27,19 +29,19 @@ struct Pending {
 
 pub(crate) struct Outbox {
     control: mpsc::Sender<Pending>,
-    bulk: mpsc::Sender<Pending>,
+    replies: mpsc::Sender<Pending>,
     control_bytes: Arc<Semaphore>,
-    bulk_bytes: Arc<Semaphore>,
+    reply_bytes: Arc<Semaphore>,
     page: Arc<Semaphore>,
     news: Arc<PendingNews>,
-    _close: watch::Sender<()>,
+    close: watch::Sender<Vec<[u8; 16]>>,
 }
 
 struct Inbox {
     control: mpsc::Receiver<Pending>,
-    bulk: mpsc::Receiver<Pending>,
+    replies: mpsc::Receiver<Pending>,
     news: Arc<PendingNews>,
-    close: watch::Receiver<()>,
+    close: watch::Receiver<Vec<[u8; 16]>>,
 }
 
 #[derive(Default)]
@@ -62,48 +64,62 @@ impl PendingNews {
 impl Outbox {
     fn new() -> (Self, Inbox) {
         let (control, control_rx) = mpsc::channel(limits::WAITING_FRAMES);
-        let (bulk, bulk_rx) = mpsc::channel(1);
-        let (close, close_rx) = watch::channel(());
+        let (replies, reply_rx) = mpsc::channel(limits::REPLY_FRAMES);
+        let (close, close_rx) = watch::channel(Vec::new());
         let news = Arc::new(PendingNews::default());
         (
             Self {
                 control,
-                bulk,
+                replies,
                 news: news.clone(),
-                _close: close,
+                close,
                 control_bytes: Arc::new(Semaphore::new(limits::CONTROL_BYTES)),
-                bulk_bytes: Arc::new(Semaphore::new(limits::BULK_BYTES)),
+                reply_bytes: Arc::new(Semaphore::new(limits::REPLY_BYTES)),
                 page: Arc::new(Semaphore::new(1)),
             },
             Inbox {
                 control: control_rx,
-                bulk: bulk_rx,
+                replies: reply_rx,
                 news,
                 close: close_rx,
             },
         )
     }
 
-    pub fn mark(&self, frame: Frame) {
-        let result = self.news.marks.lock().unwrap().mark(frame);
-        debug_assert!(matches!(result, Ok(None)));
+    pub fn finish_routes(&self, tokens: Vec<[u8; 16]>) {
+        self.close.send_replace(tokens);
+    }
+
+    pub fn mark(&self, frame: Frame) -> Result<(), Problem> {
+        let result = self
+            .news
+            .marks
+            .lock()
+            .unwrap()
+            .mark(frame)
+            .map_err(|_| Problem::Busy)?;
+        debug_assert!(result.is_none());
         self.news.changed.notify_one();
+        Ok(())
     }
 
     pub fn send(&self, frame: Frame, bulk: bool) -> Result<(), Problem> {
-        let (queue, allowance, page) = if bulk {
-            (
-                &self.bulk,
-                &self.bulk_bytes,
-                Some(
-                    self.page
-                        .clone()
-                        .try_acquire_owned()
-                        .map_err(|_| Problem::Busy)?,
-                ),
+        let reply =
+            frame.kind.is_reply() || (frame.kind == Kind::ForwardAnswer && frame.body.len() == 16);
+        let (queue, allowance) = if reply {
+            (&self.replies, &self.reply_bytes)
+        } else {
+            (&self.control, &self.control_bytes)
+        };
+        let page = if reply && bulk {
+            Some(
+                self.page
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| Problem::Busy)?,
             )
         } else {
-            (&self.control, &self.control_bytes, None)
+            None
         };
         let bytes = allowance
             .clone()
@@ -125,7 +141,6 @@ impl Outbox {
 pub(crate) async fn serve(
     service: Shared,
     stream: TcpStream,
-    address: IpAddr,
     peer: u64,
     mut tentative: watch::Receiver<()>,
 ) {
@@ -133,7 +148,7 @@ pub(crate) async fn serve(
     tokio::select! {
         biased;
         _ = tentative.changed() => {}
-        _ = talk(&guard, stream, address) => {}
+        _ = talk(&guard, stream) => {}
     }
 }
 
@@ -150,7 +165,7 @@ impl Drop for PeerGuard {
     }
 }
 
-async fn talk(guard: &PeerGuard, stream: TcpStream, address: IpAddr) -> Result<(), Error> {
+async fn talk(guard: &PeerGuard, stream: TcpStream) -> Result<(), Error> {
     stream.set_nodelay(true)?;
     let called = stream.local_addr()?;
     let (read, mut send) = stream.into_split();
@@ -180,7 +195,7 @@ async fn talk(guard: &PeerGuard, stream: TcpStream, address: IpAddr) -> Result<(
             .service
             .lock()
             .unwrap()
-            .proof_delay(verified.as_ref().ok().copied(), address);
+            .proof_delay(guard.peer, verified.as_ref().ok().copied());
         let Some(pause) = pause else {
             return Err(Error::Invalid);
         };
@@ -202,22 +217,40 @@ async fn talk(guard: &PeerGuard, stream: TcpStream, address: IpAddr) -> Result<(
     let (access, inbox) = access;
     let Inbox {
         control,
-        bulk,
+        replies,
         news,
         mut close,
     } = inbox;
     let receive = read_messages(guard, read);
-    let output = FencedWriter {
+    let partial = AtomicBool::new(false);
+    let mut output = FencedWriter {
         peer: guard,
         stream: send,
+        partial: &partial,
     };
-    let send = write_messages(output, access, control, bulk, news);
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         _ = close.changed() => Ok(()),
         result = receive => result,
-        result = send => result,
+        result = write_messages(&mut output, access, control, replies, news, &partial) => result,
+    };
+    // These notices contain only the old device's own route tags. Once fenced,
+    // a socket can send them only if doing so would begin at a frame boundary.
+    let tokens = close.borrow().clone();
+    if !tokens.is_empty() && !partial.load(Ordering::Relaxed) {
+        let _ = timeout(wire::PROGRESS, async {
+            for token in tokens {
+                write(
+                    &mut output.stream,
+                    &Frame::new(Kind::ForwardAnswer, token.to_vec()),
+                )
+                .await?;
+            }
+            Ok::<_, Error>(())
+        })
+        .await;
     }
+    result
 }
 
 async fn read_messages(
@@ -245,6 +278,7 @@ async fn read_messages(
 struct FencedWriter<'a, W> {
     peer: &'a PeerGuard,
     stream: W,
+    partial: &'a AtomicBool,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for FencedWriter<'_, W> {
@@ -260,7 +294,11 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for FencedWriter<'_, W> {
         if service.read_state(this.peer.peer).is_none() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        Pin::new(&mut this.stream).poll_write(cx, bytes)
+        let result = Pin::new(&mut this.stream).poll_write(cx, bytes);
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+            this.partial.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -276,25 +314,29 @@ async fn write_messages(
     mut stream: impl AsyncWrite + Unpin,
     access: Access,
     mut control: mpsc::Receiver<Pending>,
-    mut bulk: mpsc::Receiver<Pending>,
+    mut replies: mpsc::Receiver<Pending>,
     news: Arc<PendingNews>,
+    partial: &AtomicBool,
 ) -> Result<(), Error> {
     write(
         &mut stream,
         &Frame::new(Kind::Identity, vec![access.role() as u8]),
     )
     .await?;
+    partial.store(false, Ordering::Relaxed);
     loop {
         let next = tokio::select! {
             biased;
+            frame = replies.recv() => frame,
             frame = control.recv() => frame,
-            frame = bulk.recv() => frame,
             frame = news.next() => {
                 write(&mut stream, &frame).await?;
+                partial.store(false, Ordering::Relaxed);
                 continue;
             }
             _ = sleep(wire::HEARTBEAT) => {
                 write(&mut stream, &Frame::empty(Kind::Ping)).await?;
+                partial.store(false, Ordering::Relaxed);
                 continue;
             }
         };
@@ -310,6 +352,7 @@ async fn write_messages(
         // Progress on this byte stream counts as a sign of life. The other
         // direction keeps reading and writing its own heartbeat independently.
         write(&mut stream, &next.frame).await?;
+        partial.store(false, Ordering::Relaxed);
         drop(next);
         tokio::task::yield_now().await;
     }
@@ -327,19 +370,59 @@ mod tests {
         let mut pending = inbox.control.try_recv().unwrap();
         pending.expires = Some(Instant::now() - limits::COMMAND_LIFE);
         assert!(out.control.try_send(pending).is_ok());
-        out.send(Frame::empty(Kind::Ok), false).unwrap();
+        out.send(Frame::new(Kind::ForwardCommand, vec![2]), false)
+            .unwrap();
         let (send, read) = tokio::io::duplex(128);
-        let write = tokio::spawn(write_messages(
-            send,
-            Access::Unknown,
-            inbox.control,
-            inbox.bulk,
-            inbox.news,
-        ));
+        let write = tokio::spawn(async move {
+            write_messages(
+                send,
+                Access::Unknown,
+                inbox.control,
+                inbox.replies,
+                inbox.news,
+                &AtomicBool::new(false),
+            )
+            .await
+        });
         let mut read = Reader::new(read);
         assert_eq!(read.read(State::Small).await.unwrap().kind, Kind::Identity);
-        assert_eq!(read.read(State::Small).await.unwrap().kind, Kind::Ok);
+        assert_eq!(read.read(State::Small).await.unwrap().body, [2]);
         write.abort();
         let _ = write.await;
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    #[test]
+    fn replies_have_space_when_forwarding_is_full() {
+        let (out, _inbox) = Outbox::new();
+        let fixed = Frame::empty(Kind::ForwardCommand).wire_len();
+        let first = wire::COMMAND - 1;
+        let second = limits::CONTROL_BYTES - first - 2 * fixed;
+        for size in [first, second] {
+            out.send(Frame::new(Kind::ForwardCommand, vec![0; size]), false)
+                .unwrap();
+        }
+        assert!(out.send(Frame::empty(Kind::ForwardCommand), false).is_err());
+        out.send(Frame::empty(Kind::Ok), false).unwrap();
+
+        let (out, _inbox) = Outbox::new();
+        for _ in 0..limits::WAITING_FRAMES {
+            out.send(Frame::empty(Kind::ForwardCommand), false).unwrap();
+        }
+        out.send(Frame::problem(Problem::Busy), false).unwrap();
+    }
+}
+
+#[cfg(test)]
+impl Outbox {
+    pub(crate) fn recorded() -> (Self, impl FnMut() -> Option<Frame>) {
+        let (out, mut inbox) = Self::new();
+        (out, move || {
+            inbox.replies.try_recv().ok().map(|pending| pending.frame)
+        })
     }
 }

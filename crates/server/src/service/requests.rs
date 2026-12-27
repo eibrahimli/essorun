@@ -52,7 +52,11 @@ impl Service {
             WordsState,
         };
         let result = if frame.kind == Ping {
-            self.peers.get(&peer).unwrap().out.mark(Frame::empty(Pong));
+            self.peers
+                .get(&peer)
+                .unwrap()
+                .out
+                .mark(Frame::empty(Pong))?;
             None
         } else if frame.kind == Pong {
             None
@@ -129,7 +133,7 @@ impl Service {
                     Some(data(self.db.confirmations()?))
                 }
                 (Access::Unknown, Offer) => {
-                    self.offer(signer, self.sockets[&peer].0, frame.body)?;
+                    self.offer(signer, self.sockets[&peer].address, frame.body)?;
                     Some(done())
                 }
                 (Access::Device(_), TakeOffer | PairWelcome) => Some(self.welcome(signer, frame)?),
@@ -282,30 +286,55 @@ impl Service {
                 if links.is_empty() {
                     return Err(Problem::Invalid);
                 }
-                let (mut stage, used) = approval
-                    .staged
-                    .get(&peer)
-                    .cloned()
-                    .unwrap_or_else(|| (original.clone(), 0));
+                let current = approval.staged.get(&signer);
+                if current.is_some_and(|stage| stage.peer != peer) {
+                    approval.turned_away.send_replace(());
+                    return Err(Problem::Busy);
+                }
+                let mut stage =
+                    current.map_or_else(|| original.clone(), |stage| stage.state.clone());
                 let head = stage.head().name();
                 stage.catch_up(&links).map_err(refused)?;
                 if stage.head().name() != head {
-                    let used = used + frame.body.len();
-                    if used > limits::STAGED_BYTES
-                        || (!approval.staged.contains_key(&peer)
-                            && approval.staged.len() >= limits::RESTORE_STAGES)
-                    {
+                    let used = current.map_or(0, |stage| stage.used) + frame.body.len();
+                    if used > limits::STAGED_BYTES {
+                        approval.turned_away.send_replace(());
                         return Err(Problem::Busy);
                     }
-                    approval.staged.insert(peer, (stage, used));
+                    if current.is_none() && approval.staged.len() >= limits::RESTORE_STAGES {
+                        approval.turned_away.send_replace(());
+                        let displaced = approval
+                            .staged
+                            .iter()
+                            .filter(|(who, stage)| !computer(&stage.state, **who))
+                            .min_by_key(|(_, stage)| stage.peer)
+                            .map(|(&who, _)| who);
+                        match displaced {
+                            Some(who) if computer(&stage, signer) => {
+                                approval.staged.remove(&who);
+                            }
+                            _ => return Err(Problem::Busy),
+                        }
+                    }
+                    approval.staged.insert(
+                        signer,
+                        Stage {
+                            peer,
+                            state: stage,
+                            used,
+                        },
+                    );
                 }
                 Ok(Some(done()))
             }
             (StartMode::Restore, Kind::RestoreChange) => {
-                let mut state = approval
-                    .staged
-                    .get(&peer)
-                    .map(|(state, _)| state)
+                let staged = approval.staged.get(&signer);
+                if staged.is_some_and(|stage| stage.peer != peer) {
+                    approval.turned_away.send_replace(());
+                    return Err(Problem::Busy);
+                }
+                let mut state = staged
+                    .map(|stage| &stage.state)
                     .or(self.members.as_ref())
                     .ok_or(Problem::Missing)?
                     .clone();
@@ -487,6 +516,10 @@ impl Service {
         if !letter(fields.rest()) {
             return Err(Problem::Invalid);
         }
+        self.expire_routes();
+        if !self.peers.contains_key(&device) {
+            return Err(Problem::Closed);
+        }
         let Some((id, peer)) = self
             .peers
             .iter()
@@ -499,7 +532,6 @@ impl Service {
         }
         let connection = *id;
         let now = Instant::now();
-        self.routes.retain(|_, route| now < route.until);
         if self
             .routes
             .values()
@@ -544,6 +576,7 @@ impl Service {
         if !letter(fields.rest()) {
             return Err(Problem::Invalid);
         }
+        self.expire_routes();
         let peer = self.peers.get(&machine).ok_or(Problem::Missing)?;
         let Access::Machine(machine) = &peer.access else {
             return Err(Problem::Forbidden);
@@ -661,6 +694,10 @@ fn check_final_page(change: &Change) -> Result<(), Problem> {
     } else {
         Ok(())
     }
+}
+
+fn computer(state: &ServerState, signer: Signer) -> bool {
+    device_kind(state, signer) == Ok(MemberKind::Computer)
 }
 
 fn device_kind(state: &ServerState, signer: Signer) -> Result<MemberKind, Problem> {

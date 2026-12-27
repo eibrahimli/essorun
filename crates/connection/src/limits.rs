@@ -32,8 +32,14 @@ pub const RETRY_FIRST: Duration = Duration::from_secs(1);
 pub const RETRY_LAST: Duration = Duration::from_secs(30);
 /// Leave time for the person at the server to compare the words.
 pub const APPROVAL: Duration = Duration::from_secs(10 * 60);
-/// How long a device can still get an answer on its original connection.
+/// A live connection can still stop answering requests.
+pub const REPLY: Duration = Duration::from_secs(60);
+/// Give the terminal time to close an expired approval and report the result.
+pub const APPROVAL_REPLY: Duration = Duration::from_secs(10 * 60 + 10);
+/// Allow a machine to reconnect and answer an earlier request.
 pub const ROUTE_LIFE: Duration = Duration::from_secs(10 * 60);
+/// Bound how many different places can wait for a reader to catch up.
+pub const NEWS_MARKS: usize = 100_000;
 /// Bound asynchronous messages retained during one client request.
 pub const CLIENT_NEWS: usize = 32;
 /// Allow a command and a page while the caller waits for a reply.
