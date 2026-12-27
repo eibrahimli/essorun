@@ -2,7 +2,9 @@ use super::*;
 use essorun_connection::{Reader, State, put_part, write};
 use essorun_core::sign::Label;
 use sha2::{Digest, Sha256};
-use tokio::net::{TcpSocket, TcpStream};
+#[cfg(target_os = "linux")]
+use tokio::net::TcpSocket;
+use tokio::net::TcpStream;
 
 fn labelled(label: &str, bytes: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -62,6 +64,7 @@ async fn raw(stream: TcpStream, address: SocketAddr, key: &SigningKey) -> Raw {
     Raw { read, send }
 }
 
+#[cfg(target_os = "linux")]
 async fn from_address(last: u8, address: SocketAddr) -> std::io::Result<TcpStream> {
     let socket = TcpSocket::new_v4()?;
     socket.bind(SocketAddr::from(([127, 0, 0, last], 0)))?;
@@ -267,6 +270,8 @@ async fn an_invalid_proof_does_not_spend_the_words_window() {
     );
 }
 
+// A Mac has only one address of its own at first, and this needs several.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_silent_crowd_leaves_room_for_a_known_device() {
     let s = setup().await;
@@ -496,6 +501,8 @@ async fn admission_and_a_replaced_machine_cut_old_connections() {
     );
 }
 
+// A Mac has only one address of its own at first, and this needs several.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_pairing_slot_has_one_device_and_addresses_have_a_share() {
     let mut s = setup().await;
@@ -680,6 +687,8 @@ fn tentative_connections_are_bounded_by_address_and_in_total() {
     );
 }
 
+// A Mac has only one address of its own at first, and this needs several.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn local_listener_survives_an_unwritable_log_and_tcp_accept_recovers() {
     async fn child(folder: &Path, stderr: Stdio, limited: bool) -> ChildServer {
