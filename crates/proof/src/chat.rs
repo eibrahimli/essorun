@@ -90,6 +90,7 @@ async fn chat(
             workspace,
             temp,
             read_only,
+            attached: None,
             hidden: vec![hidden],
         },
         state: crate::state(home)?,

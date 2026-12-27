@@ -27,6 +27,9 @@ pub struct SessionLimits {
     /// would allow it. This is the Git folder of the project: with it, an agent
     /// could change the user's own branches. Essorun makes the commits.
     pub read_only: Vec<PathBuf>,
+    /// The folder with the files that the user attached to messages. The agent
+    /// may read them without a question, and never change them.
+    pub attached: Option<PathBuf>,
     /// Folders that the agent may not read, such as the keys of the daemon.
     pub hidden: Vec<PathBuf>,
 }
@@ -45,8 +48,10 @@ impl SessionLimits {
             workspace: real(&self.workspace)?,
             temp: real(&self.temp)?,
             read_only: all(&self.read_only)?,
+            attached: self.attached.as_deref().map(real).transpose()?,
             hidden: all(&self.hidden)?,
         };
+        limits.read_only.extend(limits.attached.clone());
         if limits.hidden.is_empty() {
             return Err(Error::Limits("there is no hidden folder".into()));
         }
@@ -71,9 +76,15 @@ impl SessionLimits {
             }
         }
         if kind == AgentKind::ClaudeCode {
-            for path in limits.protected_inside_workspace() {
+            for path in limits
+                .protected_inside_workspace()
+                .chain(limits.attached.as_deref())
+            {
                 if text(path).contains(['(', ')']) {
-                    return Err(wrong(path, "Claude Code cannot safely protect this path"));
+                    return Err(wrong(
+                        path,
+                        "Claude Code cannot have a safe rule for this path",
+                    ));
                 }
             }
         }
@@ -379,17 +390,18 @@ pub(crate) fn meta(kind: AgentKind, limits: &SessionLimits, rules: Option<&str>)
 /// That is why Essorun sends the text of it.
 fn claude_code(limits: &SessionLimits) -> Value {
     let hidden = limits.hidden.iter().map(|folder| text(folder));
-    let deny = |tool: &str, path: &Path| {
+    let rule = |tool: &str, path: &Path| {
         // Two slashes mean "from the root of the disk".
         [
             format!("{tool}(/{})", text(path)),
             format!("{tool}(/{}/**)", text(path)),
         ]
     };
-    let no_reading = limits.hidden.iter().flat_map(|path| deny("Read", path));
+    let no_reading = limits.hidden.iter().flat_map(|path| rule("Read", path));
     let no_editing = limits
         .protected_inside_workspace()
-        .flat_map(|path| deny("Edit", path));
+        .flat_map(|path| rule("Edit", path));
+    let reading = limits.attached.iter().flat_map(|path| rule("Read", path));
     let read_only = limits.read_only.iter().map(|folder| text(folder));
     // Claude Code itself opens this folder, which belongs to all projects.
     let read_only = read_only.chain(["~/.npm/_logs".into()]);
@@ -413,6 +425,7 @@ fn claude_code(limits: &SessionLimits) -> Value {
                 },
                 "permissions": {
                     "blockWritesOutsideWorkingDirectories": true,
+                    "allow": reading.collect::<Vec<_>>(),
                     "deny": no_reading.chain(no_editing).collect::<Vec<_>>(),
                 },
             },
@@ -440,6 +453,7 @@ mod tests {
             workspace: make("workspace"),
             temp: make("temp"),
             read_only: vec![make("project/.git")],
+            attached: None,
             hidden: vec![make("keys")],
         };
         let home = Home {

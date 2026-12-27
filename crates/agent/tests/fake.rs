@@ -52,6 +52,7 @@ impl Place {
                 workspace: self.workspace.path().into(),
                 temp: self.temp.path().into(),
                 read_only: vec![self.folder("project.git")],
+                attached: None,
                 hidden: vec![self.folder("keys")],
             },
             state: self.folder("state"),
@@ -866,4 +867,21 @@ async fn a_separate_worktree_supports_a_project_path_with_parentheses() {
         agent.open().await.unwrap();
         agent.stop().await;
     }
+}
+
+#[tokio::test]
+async fn attached_files_are_read_without_a_question_and_never_changed() {
+    let place = Place::new();
+    let attached = place.folder("attachments").canonicalize().unwrap();
+    let mut options = place.options(AgentKind::ClaudeCode);
+    options.limits.attached = Some(attached.clone());
+    let (mut agent, _) = Agent::start(&place.command(&[]), options).await.unwrap();
+    let id = agent.open().await.unwrap().id;
+    let settings = &place.state_of(&id)["meta"]["claudeCode"]["options"]["settings"];
+    agent.stop().await;
+    let path = attached.to_str().unwrap();
+    let allow = settings["permissions"]["allow"].as_array().unwrap();
+    assert!(allow.contains(&format!("Read(/{path}/**)").into()));
+    let closed = settings["sandbox"]["filesystem"]["denyWrite"].as_array();
+    assert!(closed.unwrap().contains(&path.into()));
 }

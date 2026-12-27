@@ -114,7 +114,7 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
     let start = details.start_commit.as_deref().unwrap_or_default();
     // From the commit and not from the workspace, which an agent can change.
     let file = kind.rules_file();
-    let (rules, mut read_only) = if info.new_worktree {
+    let (rules, read_only) = if info.new_worktree {
         let project = open_project(&hub, &info.project, Needs::Nothing).await;
         let project = project.map_err(|error| error.to_string())?;
         (project.read(start, file).await, vec![project.git_folder])
@@ -122,7 +122,6 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
         let checkout = saved_checkout(&hub, &info.workspace).await?;
         (checkout.read(start, file).await, checkout.git_paths)
     };
-    read_only.push(hub.folders.attachments());
     let rules = rules.map_err(|error| error.to_string())?;
     let temp = hub.folders.temp(&info.id);
     folders::make(&temp).map_err(|error| error.to_string())?;
@@ -132,6 +131,7 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
             workspace: info.workspace.clone(),
             temp,
             read_only,
+            attached: Some(hub.folders.attachments()),
             hidden: vec![hub.folders.private()],
         },
         state: hub.folders.agents(),
