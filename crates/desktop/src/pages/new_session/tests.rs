@@ -260,6 +260,8 @@ fn the_new_session_buttons_leave_a_closed_unconfirmed_draft_in_the_list() {
         attempt: Some(Attempt::Start {
             machine: example::key(Scene::Login).machine,
             request: NewSession {
+                files: Vec::new(),
+                new_worktree: true,
                 id: Id::random(),
                 project: "shop".into(),
                 agent: "codex".into(),

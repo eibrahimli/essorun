@@ -263,7 +263,7 @@ impl History {
         let number = entry.number;
         let at = entry.at;
         Ok(match entry.item {
-            Item::User { text } => {
+            Item::User { text, .. } => {
                 let mut changed = Changed::default();
                 if let Some(turn) = self.active.take() {
                     self.agent_at(turn).rest(at);

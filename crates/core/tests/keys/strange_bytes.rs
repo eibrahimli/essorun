@@ -604,7 +604,8 @@ fn a_secret_is_never_shown() {
     let shown = format!("{shown} {changes:?} {:?} {:?}", phone.known, t.new);
     assert!(shown.contains("Name(private)"));
     for name in ["phone", "tablet", "vps"] {
-        assert!(!shown.contains(name), "{name}");
+        // With its quotes, because a random id can have the same letters.
+        assert!(!shown.contains(&format!("{name:?}")), "{name}");
     }
 }
 

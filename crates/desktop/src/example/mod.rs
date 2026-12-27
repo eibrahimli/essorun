@@ -115,7 +115,7 @@ impl Example {
                             .entries
                             .iter()
                             .filter_map(|entry| match &entry.item {
-                                Item::User { text } => Some(text.clone()),
+                                Item::User { text, .. } => Some(text.clone()),
                                 _ => None,
                             })
                             .collect();
@@ -877,7 +877,9 @@ impl Machine {
                 }
             }
             Request::Start(request) => return self.start(request, now),
-            Request::Say { id, session, text } => return self.say(id, session, text, now),
+            Request::Say {
+                id, session, text, ..
+            } => return self.say(id, session, text, now),
             Request::Answer {
                 session,
                 question,
@@ -1068,6 +1070,7 @@ impl Machine {
         config.extend(request.settings);
         let mut story = Story::new(
             SessionInfo {
+                new_worktree: true,
                 id: request.id.clone(),
                 project: request.project,
                 agent: request.agent,
@@ -1087,6 +1090,7 @@ impl Machine {
         story.emit(
             now,
             Item::User {
+                files: Vec::new(),
                 text: request.message,
             },
         );
@@ -1116,7 +1120,7 @@ impl Machine {
                 if *owner == session
                     && matches!(
                         story.entries.get(*index).map(|entry| &entry.item),
-                        Some(Item::User { text: old }) if *old == text
+                        Some(Item::User { text: old, .. }) if *old == text
                     )
                 {
                     Reply::Done
@@ -1140,7 +1144,13 @@ impl Machine {
             story.waiting = Some(text.clone());
         }
         story.session.info.archived = false;
-        story.emit(now, Item::User { text });
+        story.emit(
+            now,
+            Item::User {
+                text,
+                files: Vec::new(),
+            },
+        );
         story.state(now, SessionState::Working, None);
         if let Some(waiting) = waiting {
             story.send_waiting(now, &waiting);
@@ -1253,6 +1263,8 @@ mod tests {
         );
         let start = |settings: &[(&str, &str)]| {
             let request = Request::Start(NewSession {
+                files: Vec::new(),
+                new_worktree: true,
                 id: Id::random(),
                 project: "shop".into(),
                 agent: "codex".into(),

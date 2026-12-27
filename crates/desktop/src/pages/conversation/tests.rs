@@ -779,7 +779,10 @@ fn only_the_newest_rest_offers_to_continue_and_only_until_it_is_sent() {
     });
     talk.rest(WAITS);
     assert!(talk.shows("continue"));
-    talk.add([Item::User { text: "No.".into() }]);
+    talk.add([Item::User {
+        text: "No.".into(),
+        files: Vec::new(),
+    }]);
     assert!(!talk.shows("continue"));
 }
 
@@ -817,6 +820,7 @@ fn a_session_that_waits_for_a_place_can_be_stopped() {
     let mut talk = Talk::open(session(8));
     talk.add([
         Item::User {
+            files: Vec::new(),
             text: "Test it.".into(),
         },
         Item::State {
@@ -855,7 +859,10 @@ fn a_question_with_only_allow_and_nothing_to_read_can_be_stopped() {
 fn a_message_of_the_user_is_copied_as_it_was_written() {
     let mut talk = Talk::open(session(8));
     let words = "def f():\n    return *1*\n\n\n    x = \"a_b\"";
-    talk.add([Item::User { text: words.into() }]);
+    talk.add([Item::User {
+        text: words.into(),
+        files: Vec::new(),
+    }]);
     talk.frame(|window, cx| {
         let rows = (0..).map_while(|row| window.try_find(("row", row as usize)));
         let bounds = rows.last().unwrap().bounds();
@@ -911,6 +918,7 @@ fn an_open_step_shows_its_newest_command_and_output() {
     };
     talk.add([
         Item::User {
+            files: Vec::new(),
             text: "Build it.".into(),
         },
         run("make", "10%"),
@@ -1120,6 +1128,7 @@ fn states_that_are_not_drawn() {
         let text = |text: &str| Item::Text { text: text.into() };
         let items = vec![
             Item::User {
+                files: Vec::new(),
                 text: "def f():\n    return *1*".into(),
             },
             state(SessionState::Working, None),

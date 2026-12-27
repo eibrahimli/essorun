@@ -41,6 +41,7 @@ fn joins_text_only_when_adjacent_and_updates_the_turn_of_an_old_tool() {
     put(
         &mut history,
         Item::User {
+            files: Vec::new(),
             text: "Check the login.".into(),
         },
         0,
@@ -73,6 +74,7 @@ fn joins_text_only_when_adjacent_and_updates_the_turn_of_an_old_tool() {
     put(
         &mut history,
         Item::User {
+            files: Vec::new(),
             text: "Check the tests.".into(),
         },
         5,
@@ -158,6 +160,7 @@ fn stale_and_missing_entries_never_create_text() {
         number,
         at: Moment(0),
         item: Item::User {
+            files: Vec::new(),
             text: "Extra text".into(),
         },
     };
@@ -209,6 +212,7 @@ fn a_notice_at_rest_is_no_work_and_a_message_ends_what_is_open() {
     let change = put(
         &mut history,
         Item::User {
+            files: Vec::new(),
             text: "Go on.".into(),
         },
         3,
