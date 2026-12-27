@@ -1036,7 +1036,10 @@ async fn full_disk_in_child() {
     );
     let disk = statvfs("/tmp").unwrap();
     let block = disk.fragment_size();
-    assert_eq!(disk.blocks(), 100_000_000u64.div_ceil(block));
+    // A Mac counts blocks with a smaller type.
+    #[allow(clippy::useless_conversion)]
+    let blocks = u64::from(disk.blocks());
+    assert_eq!(blocks, 100_000_000u64.div_ceil(block));
     let folder = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")
@@ -1110,7 +1113,9 @@ async fn full_disk_in_child() {
         .unwrap();
     ok(&mut writer, Kind::Delete, big.as_str().as_bytes()).await;
     let free = statvfs("/tmp").unwrap();
-    assert!(free.blocks_available() * free.fragment_size() < crate::limits::DISK_FLOOR);
+    #[allow(clippy::useless_conversion)]
+    let free = u64::from(free.blocks_available()) * free.fragment_size();
+    assert!(free < crate::limits::DISK_FLOOR);
     ok(&mut writer, Kind::Entry, entry).await;
     ok(&mut writer, Kind::Delete, session.as_str().as_bytes()).await;
     fs::remove_file(filler).unwrap();
