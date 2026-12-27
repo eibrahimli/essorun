@@ -13,7 +13,7 @@ use std::{
     fs::{self, File, Metadata},
     io::{Read, Seek, Write},
     os::unix::{
-        ffi::{OsStrExt, OsStringExt},
+        ffi::OsStrExt,
         fs::{MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
@@ -99,7 +99,6 @@ struct Fenced<'a> {
     own: &'a Path,
     scratch: Scratch,
     count_only: bool,
-    excludes: Option<OsString>,
 }
 
 impl<'a> Fenced<'a> {
@@ -123,27 +122,28 @@ impl<'a> Fenced<'a> {
             own,
             scratch,
             count_only: false,
-            excludes: None,
         })
     }
 
-    fn for_count(project: &Project, folder: &Path, own: &'a Path, start: &str) -> Result<Self> {
+    async fn for_count(
+        project: &Project,
+        folder: &Path,
+        own: &'a Path,
+        head: &str,
+    ) -> Result<Self> {
         let mut git = Self::new(project, folder, own, &project.git_folder.join("objects"))?;
         git.count_only = true;
         // A separate Git directory keeps every configured filter out. Git
         // still reads the workspace's ignore and attribute files in the fence.
         fs::create_dir_all(git.file("refs"))?;
-        fs::write(git.file("HEAD"), format!("{start}\n"))?;
-        if start.len() == 64 {
-            fs::write(
-                git.file("config"),
-                "[core]\nrepositoryformatversion = 1\n[extensions]\nobjectFormat = sha256\n",
-            )?;
-        }
-        let exclude = project.git_folder.join("info/exclude");
-        if exclude.metadata().is_ok_and(|data| data.is_file()) {
-            fs::create_dir(git.file("info"))?;
-            fs::copy(exclude, git.file("info/exclude"))?;
+        fs::write(git.file("HEAD"), format!("{head}\n"))?;
+        fs::write(git.file("config"), count_config(own, head).await?)?;
+        for name in ["info/exclude", "info/attributes"] {
+            let source = project.git_folder.join(name);
+            if source.metadata().is_ok_and(|data| data.is_file()) {
+                fs::create_dir_all(git.file("info"))?;
+                fs::copy(source, git.file(name))?;
+            }
         }
         let index = own.join("index");
         if index.symlink_metadata().is_ok_and(|data| data.is_file())
@@ -174,11 +174,7 @@ impl<'a> Fenced<'a> {
         let large = self.file(LARGE);
         let own = self.scratch.inside();
         let git_dir = if self.count_only { &own } else { self.own };
-        let mut settings = vec![("lfs.storage", large.as_os_str())];
-        if let Some(excludes) = &self.excludes {
-            settings.push(("core.excludesFile", excludes.as_os_str()));
-        }
-        let mut env = git::environment(git_dir, &settings);
+        let mut env = git::environment(git_dir, &[("lfs.storage", large.as_os_str())]);
         let mut set = |name: &str, value: OsString| env.push((name.into(), value));
         if self.count_only {
             set("GIT_CONFIG_GLOBAL", "/dev/null".into());
@@ -291,6 +287,41 @@ impl<'a> Fenced<'a> {
         output.read_to_end(&mut text)?;
         Ok(text)
     }
+}
+
+async fn count_config(own: &Path, head: &str) -> Result<Vec<u8>> {
+    const KEYS: &str = concat!(
+        r"^core\.(attributesfile|autocrlf|checkstat|eol|excludesfile|filemode|",
+        r"ignorecase|precomposeunicode|symlinks|trustctime)$",
+    );
+    let args = ["config", "--null", "--includes", "--get-regexp", KEYS];
+    let settings = Git::local(own).ask(&args).await?.unwrap_or_default();
+    let mut config = Vec::new();
+    if head.len() == 64 {
+        config
+            .extend(b"[core]\nrepositoryformatversion = 1\n[extensions]\nobjectFormat = sha256\n");
+    }
+    config.extend(b"[core]\n");
+    // Keep Git's order and the difference between a bare key and an empty value.
+    // Git itself reads the booleans, paths and other values in the scratch repo.
+    for setting in parts(&settings) {
+        let mut fields = setting.splitn(2, |byte| *byte == b'\n');
+        let name = fields.next().unwrap();
+        config.extend(&name[b"core.".len()..]);
+        if let Some(value) = fields.next() {
+            config.extend(b" = \"");
+            for byte in value {
+                match *byte {
+                    b'"' | b'\\' => config.extend([b'\\', *byte]),
+                    b'\n' => config.extend(b"\\n"),
+                    _ => config.push(*byte),
+                }
+            }
+            config.push(b'"');
+        }
+        config.push(b'\n');
+    }
+    Ok(config)
 }
 
 fn alternate(from: &Path) -> Vec<u8> {
@@ -449,12 +480,7 @@ pub async fn changed_files(
     start: &str,
     head: &str,
 ) -> Result<u32> {
-    let mut git = Fenced::for_count(project, folder, own, head)?;
-    let config = ["config", "--null", "--path", "--get", "core.excludesFile"];
-    if let Some(mut path) = Git::local(own).ask(&config).await? {
-        path.pop_if(|last| *last == 0);
-        git.excludes = Some(OsString::from_vec(path));
-    }
+    let git = Fenced::for_count(project, folder, own, head).await?;
     // The copied index is only a shortcut for the files whose stat data
     // already matches HEAD. A split index, for example, needs a fresh copy.
     let script = r#"{ "$0" read-tree -i --reset "$2" ||
