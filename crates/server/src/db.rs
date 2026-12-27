@@ -228,7 +228,14 @@ impl Db {
                 .db
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
             self.db.busy_timeout(limits::DB_WAIT).map_err(problem)?;
-            result.map_err(problem)?;
+            // A full disk can prevent writing the checkpoint back to the
+            // database. Check the actual WAL size below and let a critical
+            // change use the reserve if the WAL still has room.
+            if let Err(error) = result
+                && error.sqlite_error_code() != Some(ErrorCode::DiskFull)
+            {
+                return Err(problem(error));
+            }
         }
         self.wal_bytes()
     }
