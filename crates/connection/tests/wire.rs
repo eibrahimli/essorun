@@ -100,3 +100,45 @@ fn the_setup_check_uses_three_distinct_words_and_checks_each_answer() {
         assert!(!check.matches(&key, wrong));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn partial_frames_time_out_only_when_bytes_stop() {
+    use std::time::Duration;
+    use tokio::{io::AsyncReadExt, time::sleep};
+
+    let (mut send, recv) = duplex(1);
+    let frame = Frame::new(Kind::Offer, vec![8; 3]);
+    let expected = frame.clone();
+    let mut reader = Reader::new(recv);
+    let progress = async { reader.read(State::Small).await.unwrap() };
+    let chunks = async {
+        for byte in [0, 0, 0, 4, Kind::Offer as u8, 8, 8, 8] {
+            send.write_u8(byte).await.unwrap();
+            sleep(Duration::from_secs(8)).await;
+        }
+    };
+    let (got, ()) = tokio::join!(progress, chunks);
+    assert_eq!(got, expected);
+
+    let (mut send, recv) = duplex(1);
+    send.write_u8(0).await.unwrap();
+    let mut reader = Reader::new(recv);
+    assert!(matches!(
+        reader.read(State::Small).await,
+        Err(essorun_connection::Error::Timeout)
+    ));
+    assert!(matches!(
+        write(&mut send, &frame).await,
+        Err(essorun_connection::Error::Timeout)
+    ));
+
+    let (mut send, mut recv) = duplex(1);
+    let slow = async {
+        for _ in 0..8 {
+            sleep(Duration::from_secs(8)).await;
+            recv.read_u8().await.unwrap();
+        }
+    };
+    let (written, ()) = tokio::join!(write(&mut send, &frame), slow);
+    written.unwrap();
+}

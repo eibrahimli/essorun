@@ -2,18 +2,18 @@ use std::{
     io,
     net::IpAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
 use essorun_connection::{
-    Error, Frame, Kind, Problem, Reader, State, limits as wire, login, write,
+    Error, Frame, Kind, News, Problem, Reader, State, limits as wire, login, write,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
-    time::{Instant, sleep, timeout, timeout_at},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    time::{Instant, sleep, timeout},
 };
 
 use crate::{Shared, limits, service::Access};
@@ -31,13 +31,32 @@ pub(crate) struct Outbox {
     control_bytes: Arc<Semaphore>,
     bulk_bytes: Arc<Semaphore>,
     page: Arc<Semaphore>,
+    news: Arc<PendingNews>,
     _close: watch::Sender<()>,
 }
 
 struct Inbox {
     control: mpsc::Receiver<Pending>,
     bulk: mpsc::Receiver<Pending>,
+    news: Arc<PendingNews>,
     close: watch::Receiver<()>,
+}
+
+#[derive(Default)]
+struct PendingNews {
+    marks: Mutex<News>,
+    changed: Notify,
+}
+
+impl PendingNews {
+    async fn next(&self) -> Frame {
+        loop {
+            if let Some(frame) = self.marks.lock().unwrap().take() {
+                return frame;
+            }
+            self.changed.notified().await;
+        }
+    }
 }
 
 impl Outbox {
@@ -45,10 +64,12 @@ impl Outbox {
         let (control, control_rx) = mpsc::channel(limits::WAITING_FRAMES);
         let (bulk, bulk_rx) = mpsc::channel(1);
         let (close, close_rx) = watch::channel(());
+        let news = Arc::new(PendingNews::default());
         (
             Self {
                 control,
                 bulk,
+                news: news.clone(),
                 _close: close,
                 control_bytes: Arc::new(Semaphore::new(limits::CONTROL_BYTES)),
                 bulk_bytes: Arc::new(Semaphore::new(limits::BULK_BYTES)),
@@ -57,9 +78,16 @@ impl Outbox {
             Inbox {
                 control: control_rx,
                 bulk: bulk_rx,
+                news,
                 close: close_rx,
             },
         )
+    }
+
+    pub fn mark(&self, frame: Frame) {
+        let result = self.news.marks.lock().unwrap().mark(frame);
+        debug_assert!(matches!(result, Ok(None)));
+        self.news.changed.notify_one();
     }
 
     pub fn send(&self, frame: Frame, bulk: bool) -> Result<(), Problem> {
@@ -94,9 +122,19 @@ impl Outbox {
     }
 }
 
-pub(crate) async fn serve(service: Shared, stream: TcpStream, address: IpAddr, peer: u64) {
+pub(crate) async fn serve(
+    service: Shared,
+    stream: TcpStream,
+    address: IpAddr,
+    peer: u64,
+    mut tentative: watch::Receiver<()>,
+) {
     let guard = PeerGuard { service, peer };
-    let _ = talk(&guard, stream, address).await;
+    tokio::select! {
+        biased;
+        _ = tentative.changed() => {}
+        _ = talk(&guard, stream, address) => {}
+    }
 }
 
 struct PeerGuard {
@@ -106,7 +144,9 @@ struct PeerGuard {
 
 impl Drop for PeerGuard {
     fn drop(&mut self) {
-        self.service.lock().unwrap().disconnect(self.peer);
+        if let Ok(mut service) = self.service.lock() {
+            service.disconnect(self.peer);
+        }
     }
 }
 
@@ -135,19 +175,19 @@ async fn talk(guard: &PeerGuard, stream: TcpStream, address: IpAddr) -> Result<(
             return Err(Error::Invalid);
         }
         let proof = &proof.body[2..];
-        let signer = login::signer(proof)?;
+        let verified = login::check(proof, &challenge, version, called);
         let pause = guard
             .service
             .lock()
             .unwrap()
-            .proof_delay(signer, address, guard.peer);
+            .proof_delay(verified.as_ref().ok().copied(), address);
         let Some(pause) = pause else {
             return Err(Error::Invalid);
         };
         if !pause.is_zero() {
             sleep(pause).await;
         }
-        login::check(proof, &challenge, version, called)?;
+        let signer = verified?;
         let (out, inbox) = Outbox::new();
         let access = guard
             .service
@@ -163,6 +203,7 @@ async fn talk(guard: &PeerGuard, stream: TcpStream, address: IpAddr) -> Result<(
     let Inbox {
         control,
         bulk,
+        news,
         mut close,
     } = inbox;
     let receive = read_messages(guard, read);
@@ -170,7 +211,7 @@ async fn talk(guard: &PeerGuard, stream: TcpStream, address: IpAddr) -> Result<(
         peer: guard,
         stream: send,
     };
-    let send = write_messages(output, access, control, bulk);
+    let send = write_messages(output, access, control, bulk, news);
     tokio::select! {
         biased;
         _ = close.changed() => Ok(()),
@@ -190,9 +231,7 @@ async fn read_messages(
             .unwrap()
             .read_state(guard.peer)
             .ok_or(Error::Invalid)?;
-        let frame = timeout(wire::IDLE, reader.read(state))
-            .await
-            .map_err(|_| Error::Timeout)??;
+        let frame = reader.read(state).await?;
         if !guard.service.lock().unwrap().handle(guard.peer, frame) {
             return Ok(());
         }
@@ -215,7 +254,9 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for FencedWriter<'_, W> {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let service = this.peer.service.lock().unwrap();
+        let Ok(service) = this.peer.service.lock() else {
+            return Poll::Ready(Err(io::Error::other("Server state is unavailable.")));
+        };
         if service.read_state(this.peer.peer).is_none() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
@@ -236,8 +277,9 @@ async fn write_messages(
     access: Access,
     mut control: mpsc::Receiver<Pending>,
     mut bulk: mpsc::Receiver<Pending>,
+    news: Arc<PendingNews>,
 ) -> Result<(), Error> {
-    send(
+    write(
         &mut stream,
         &Frame::new(Kind::Identity, vec![access.role() as u8]),
     )
@@ -247,31 +289,57 @@ async fn write_messages(
             biased;
             frame = control.recv() => frame,
             frame = bulk.recv() => frame,
+            frame = news.next() => {
+                write(&mut stream, &frame).await?;
+                continue;
+            }
             _ = sleep(wire::HEARTBEAT) => {
-                send(&mut stream, &Frame::empty(Kind::Ping)).await?;
+                write(&mut stream, &Frame::empty(Kind::Ping)).await?;
                 continue;
             }
         };
         let Some(next) = next else {
             return Ok(());
         };
-        if let Some(deadline) = next.expires {
-            if Instant::now() >= deadline {
-                continue;
-            }
-            timeout_at(deadline, send(&mut stream, &next.frame))
-                .await
-                .map_err(|_| Error::Timeout)??;
-        } else {
-            send(&mut stream, &next.frame).await?;
+        if next
+            .expires
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            continue;
         }
+        // Progress on this byte stream counts as a sign of life. The other
+        // direction keeps reading and writing its own heartbeat independently.
+        write(&mut stream, &next.frame).await?;
         drop(next);
         tokio::task::yield_now().await;
     }
 }
 
-async fn send(stream: &mut (impl AsyncWrite + Unpin), frame: &Frame) -> Result<(), Error> {
-    timeout(wire::WRITE, write(stream, frame))
-        .await
-        .map_err(|_| Error::Timeout)?
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_expired_command_is_not_written() {
+        let (out, mut inbox) = Outbox::new();
+        out.send(Frame::new(Kind::ForwardCommand, vec![1]), false)
+            .unwrap();
+        let mut pending = inbox.control.try_recv().unwrap();
+        pending.expires = Some(Instant::now() - limits::COMMAND_LIFE);
+        assert!(out.control.try_send(pending).is_ok());
+        out.send(Frame::empty(Kind::Ok), false).unwrap();
+        let (send, read) = tokio::io::duplex(128);
+        let write = tokio::spawn(write_messages(
+            send,
+            Access::Unknown,
+            inbox.control,
+            inbox.bulk,
+            inbox.news,
+        ));
+        let mut read = Reader::new(read);
+        assert_eq!(read.read(State::Small).await.unwrap().kind, Kind::Identity);
+        assert_eq!(read.read(State::Small).await.unwrap().kind, Kind::Ok);
+        write.abort();
+        let _ = write.await;
+    }
 }

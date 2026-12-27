@@ -123,7 +123,7 @@ impl Db {
             .map_err(io_error)?;
         db.pragma_update(None, "foreign_keys", true)
             .map_err(io_error)?;
-        db.pragma_update(None, "secure_delete", true)
+        db.pragma_update(None, "secure_delete", false)
             .map_err(io_error)?;
         for (index, step) in STEPS.iter().enumerate().skip(version) {
             let tx = db.transaction().map_err(io_error)?;
@@ -190,8 +190,18 @@ impl Db {
         }
     }
 
-    fn room_for_copy(&self) -> Result<(), Problem> {
-        if self.free().unwrap_or(0) < limits::DISK_FLOOR {
+    fn room_for_copy(&self, bytes: usize) -> Result<(), Problem> {
+        let disk = self.free().unwrap_or(0);
+        let pragma = |name| {
+            self.db
+                .pragma_query_value(None, name, |row| row.get::<_, i64>(0))
+                .map_err(problem)
+                .and_then(|value| u64::try_from(value).map_err(|_| Problem::Storage))
+        };
+        let reusable = pragma("freelist_count")?.saturating_mul(pragma("page_size")?);
+        if disk.saturating_add(reusable) < limits::DISK_FLOOR
+            || disk < (bytes as u64).saturating_add(limits::WAL_ROOM)
+        {
             return Err(Problem::DiskFull);
         }
         self.prepare_reserve();
@@ -344,7 +354,7 @@ impl Db {
                 Err(Problem::Invalid)
             };
         }
-        self.room_for_copy()?;
+        self.room_for_copy(bytes.len())?;
         self.change(false, |tx| {
             tx.execute(
                 "INSERT OR IGNORE INTO sessions(machine, session) VALUES (?1, ?2)",
@@ -385,16 +395,16 @@ impl Db {
             .optional()
             .map_err(problem)?
             .flatten();
+        let latest = latest.map_or(0, u64::from_be_bytes);
+        if state && entry.number < latest {
+            return Err(Problem::OlderState);
+        }
         let has_key: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM envelopes WHERE machine = ?1 AND session = ?2 AND key = ?3)",
             params![machine.as_str(), session.as_str(), key], |row| row.get(0),
         ).map_err(problem)?;
         if !has_key {
             return Err(Problem::Missing);
-        }
-        let latest = latest.map_or(0, u64::from_be_bytes);
-        if state && entry.number < latest {
-            return Ok(false);
         }
         if !state && entry.number > latest.saturating_add(1) {
             return Err(Problem::Gap);
@@ -417,7 +427,7 @@ impl Db {
             }
         }
 
-        self.room_for_copy()?;
+        self.room_for_copy(bytes.len())?;
         #[cfg(test)]
         test_cut("entry/before-write");
         self.change(false, |tx| {
@@ -575,10 +585,10 @@ impl Db {
                 .map_err(problem)?
                 .as_blob()
                 .map_err(|_| Problem::Storage)?;
-            if count == wire::PAGE_ROWS || out.len() + 4 + bytes.len() > wire::PAGE {
-                if count == 0 {
-                    return Err(Problem::Storage);
-                }
+            if bytes.len() > wire::ENTRY {
+                return Err(Problem::Storage);
+            }
+            if count > 0 && (count == wire::PAGE_ROWS || out.len() + 4 + bytes.len() > wire::PAGE) {
                 out[0] = 1;
                 break;
             }
@@ -598,5 +608,14 @@ fn test_cut(step: &str) {
     // The test process is the only one stopped here. Its parent kills it.
     loop {
         std::thread::park();
+    }
+}
+
+#[cfg(test)]
+impl Db {
+    pub(crate) fn synchronous_for_test(&self) -> i64 {
+        self.db
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap()
     }
 }

@@ -2124,6 +2124,7 @@ dependencies = [
  "essorun-core",
  "nix",
  "rusqlite",
+ "sha2",
  "tempfile",
  "tokio",
 ]

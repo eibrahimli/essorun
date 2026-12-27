@@ -106,7 +106,16 @@ They also need your private network. Then they can read all your sessions until 
 
 ## What the server can still see
 
-How many devices and machines you have, which of the devices are phones, their public keys, who added or removed them and when, which machines are online, how many sessions each has, how many messages are in them, when they are sent and how large they are, the kind of event, the agent's name, when your main key changes, and when somebody uses the 24 words. Project names, machine names, file names and all text are locked.
+The server sees the addresses on the private network and when devices and
+machines connect or disconnect. It sees their public keys, which devices are
+phones, who added or removed them, and when. It sees which device sends to
+which machine and when.
+
+It sees session IDs, which session somebody reads, which machine wrote each
+copy, and when a copy is deleted. It sees how many messages there are, when
+they arrive, their size, and whether they are history or a session state. It
+also sees when your main key changes and when somebody uses the 24 words.
+Project names, machine names, file names and all text are locked.
 
 ## Protecting the server
 

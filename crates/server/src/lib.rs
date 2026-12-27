@@ -8,7 +8,7 @@ mod service;
 
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
-    io,
+    io::{self, Write},
     net::{IpAddr, SocketAddr},
     os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -18,7 +18,8 @@ use std::{
 use nix::fcntl::{Flock, FlockArg};
 use tokio::{
     net::{TcpListener, UnixListener},
-    task::JoinSet,
+    task::{JoinError, JoinSet},
+    time::{Instant, sleep_until},
 };
 
 use crate::{db::Db, service::Service};
@@ -134,29 +135,62 @@ impl Server {
     }
 
     pub async fn run(self) -> io::Result<()> {
-        eprintln!("Server listening.");
+        log(format_args!("Server listening."));
         let mut tcp = JoinSet::new();
         let mut local = JoinSet::new();
+        let mut next_tcp = Instant::now();
+        let mut next_local = next_tcp;
         loop {
             tokio::select! {
-                Some(_) = tcp.join_next(), if !tcp.is_empty() => {}
-                Some(_) = local.join_next(), if !local.is_empty() => {}
-                accepted = self.tcp.accept() => {
-                    let (stream, address) = accepted?;
+                Some(result) = tcp.join_next(), if !tcp.is_empty() => worker_result(result)?,
+                Some(result) = local.join_next(), if !local.is_empty() => worker_result(result)?,
+                accepted = async { sleep_until(next_tcp).await; self.tcp.accept().await } => {
+                    let (stream, address) = match accepted {
+                        Ok(connection) => connection,
+                        Err(error) => {
+                            log(format_args!("TCP accept failed. {error}. Retrying."));
+                            next_tcp = Instant::now() + limits::ACCEPT_PAUSE;
+                            continue;
+                        }
+                    };
                     let service = self.service.clone();
-                    let permit = service.lock().unwrap().accept(address.ip());
-                    if let Some(permit) = permit {
-                        tcp.spawn(peers::serve(service, stream, address.ip(), permit));
+                    let permit = service.lock().map_err(|_| stopped())?.accept(address.ip());
+                    if let Some((permit, close)) = permit {
+                        tcp.spawn(peers::serve(service, stream, address.ip(), permit, close));
                     }
                 }
-                accepted = self.local.accept() => {
-                    let (stream, _) = accepted?;
-                    if local.len() < limits::ADMIN_CONNECTIONS {
-                        local.spawn(admin::serve(self.service.clone(), stream));
+                accepted = async { sleep_until(next_local).await; self.local.accept().await } => {
+                    match accepted {
+                        Ok((stream, _)) if local.len() < limits::ADMIN_CONNECTIONS => {
+                            local.spawn(admin::serve(self.service.clone(), stream));
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            log(format_args!("Local accept failed. {error}. Retrying."));
+                            next_local = Instant::now() + limits::ACCEPT_PAUSE;
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+pub(crate) fn log(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr(), "{message}");
+}
+
+fn stopped() -> io::Error {
+    io::Error::other("A server worker failed. Restart to load the committed database.")
+}
+
+fn worker_result(result: Result<(), JoinError>) -> io::Result<()> {
+    // A panic may poison the live state after a commit. Stop all workers and
+    // use SQLite recovery on restart rather than continuing with that state.
+    if result.is_err_and(|error| error.is_panic()) {
+        Err(stopped())
+    } else {
+        Ok(())
     }
 }
 

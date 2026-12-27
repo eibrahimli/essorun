@@ -2,7 +2,6 @@ use std::{collections::VecDeque, net::SocketAddr, time::Duration};
 
 use essorun_core::{keys::SigningKey, members::Change, recovery::RecoveryKey};
 use tokio::{
-    io::AsyncWriteExt,
     net::{
         TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
@@ -10,7 +9,9 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 
-use crate::{Error, Fields, Frame, Kind, Reader, Role, State, limits, login, write};
+use crate::{
+    Error, Fields, Frame, Kind, News, Reader, Role, State, limits, login, write, write_part,
+};
 
 /// One connection. Drive `receive` while idle to answer heartbeats and get news.
 /// When a request is interrupted, reconnect and check its outcome before retrying.
@@ -19,12 +20,12 @@ pub struct Client {
     write: OwnedWriteHalf,
     role: Role,
     state: State,
-    last_read: Instant,
     last_write: Instant,
     waiting: bool,
     heartbeat: Option<([u8; 5], usize)>,
-    news: VecDeque<Frame>,
-    news_bytes: usize,
+    news: News,
+    reliable: VecDeque<Frame>,
+    reliable_bytes: usize,
 }
 
 impl Client {
@@ -83,12 +84,12 @@ impl Client {
                 Role::Machine | Role::Device => State::Member,
                 Role::Words | Role::LetIn | Role::Removed => State::Setup,
             },
-            last_read: Instant::now(),
             last_write: Instant::now(),
             waiting: false,
             heartbeat: None,
-            news: VecDeque::new(),
-            news_bytes: 0,
+            news: News::default(),
+            reliable: VecDeque::new(),
+            reliable_bytes: 0,
         })
     }
 
@@ -114,28 +115,9 @@ impl Client {
         self.role
     }
 
-    async fn send(&mut self, frame: &Frame) -> Result<(), Error> {
-        timeout(limits::WRITE, write(&mut self.write, frame))
-            .await
-            .map_err(|_| Error::Timeout)??;
-        self.last_write = Instant::now();
-        Ok(())
-    }
-
     async fn flush_heartbeat(&mut self) -> Result<(), Error> {
         if let Some((header, used)) = self.heartbeat.as_mut() {
-            timeout(limits::WRITE, async {
-                while *used < header.len() {
-                    let written = self.write.write(&header[*used..]).await?;
-                    if written == 0 {
-                        return Err(std::io::ErrorKind::WriteZero.into());
-                    }
-                    *used += written;
-                }
-                Ok::<_, std::io::Error>(())
-            })
-            .await
-            .map_err(|_| Error::Timeout)??;
+            write_part(&mut self.write, header, used).await?;
             self.heartbeat = None;
             self.last_write = Instant::now();
         }
@@ -151,13 +133,11 @@ impl Client {
             self.flush_heartbeat().await?;
             let frame = tokio::select! {
                 frame = self.read.read(self.state) => frame?,
-                _ = sleep_until(self.last_read + limits::IDLE) => return Err(Error::Timeout),
                 _ = sleep_until(self.last_write + limits::HEARTBEAT) => {
                     self.heartbeat(Kind::Ping);
                     continue;
                 }
             };
-            self.last_read = Instant::now();
             match frame.kind {
                 Kind::Ping => self.heartbeat(Kind::Pong),
                 Kind::Pong => {}
@@ -170,8 +150,11 @@ impl Client {
         if self.waiting {
             return Err(Error::Invalid);
         }
-        if let Some(frame) = self.news.pop_front() {
-            self.news_bytes -= frame.wire_len();
+        if let Some(frame) = self.reliable.pop_front() {
+            self.reliable_bytes -= frame.wire_len();
+            return Ok(frame);
+        }
+        if let Some(frame) = self.news.take() {
             return Ok(frame);
         }
         let frame = self.incoming().await?;
@@ -201,19 +184,40 @@ impl Client {
         }
         self.waiting = true;
         self.flush_heartbeat().await?;
-        self.send(&frame).await?;
-        let duration = match frame.kind {
-            Kind::Start | Kind::RestoreChange => limits::APPROVAL,
-            _ => limits::IDLE,
+        let reply = match self.send_while_reading(&frame).await? {
+            Some(reply) => reply,
+            None => self.reply().await?,
         };
-        let reply = timeout(duration, self.reply())
-            .await
-            .map_err(|_| Error::Timeout)??;
         self.waiting = false;
         if frame.kind == Kind::Begin && reply.kind == Kind::Ok && matches!(self.state, State::Small)
         {
             self.state = State::Setup;
         }
+        Ok(reply)
+    }
+
+    async fn send_while_reading(&mut self, frame: &Frame) -> Result<Option<Frame>, Error> {
+        let send = write(&mut self.write, frame);
+        tokio::pin!(send);
+        let mut reply = None;
+        loop {
+            let frame = tokio::select! {
+                sent = &mut send => { sent?; break; }
+                frame = self.read.read(self.state) => frame?,
+            };
+            match frame.kind {
+                Kind::Ping => self.heartbeat = Some(([0, 0, 0, 1, Kind::Pong as u8], 0)),
+                Kind::Pong => {}
+                _ if frame.kind.is_reply() && reply.is_none() => reply = Some(frame),
+                _ => remember(
+                    &mut self.news,
+                    &mut self.reliable,
+                    &mut self.reliable_bytes,
+                    frame,
+                )?,
+            }
+        }
+        self.last_write = Instant::now();
         Ok(reply)
     }
 
@@ -223,16 +227,35 @@ impl Client {
             if frame.kind.is_reply() {
                 return Ok(frame);
             }
-            if !frame.kind.is_news()
-                || self.news.len() == limits::CLIENT_NEWS
-                || self.news_bytes + frame.wire_len() > limits::CLIENT_WAITING
-            {
-                return Err(Error::Invalid);
-            }
-            self.news_bytes += frame.wire_len();
-            self.news.push_back(frame);
+            remember(
+                &mut self.news,
+                &mut self.reliable,
+                &mut self.reliable_bytes,
+                frame,
+            )?;
         }
     }
+}
+
+fn remember(
+    news: &mut News,
+    reliable: &mut VecDeque<Frame>,
+    bytes: &mut usize,
+    frame: Frame,
+) -> Result<(), Error> {
+    if !frame.kind.is_news() {
+        return Err(Error::Invalid);
+    }
+    if let Some(frame) = news.mark(frame)? {
+        if reliable.len() == limits::CLIENT_NEWS
+            || *bytes + frame.wire_len() > limits::CLIENT_WAITING
+        {
+            return Err(Error::Invalid);
+        }
+        *bytes += frame.wire_len();
+        reliable.push_back(frame);
+    }
+    Ok(())
 }
 
 pub struct Backoff(Duration);

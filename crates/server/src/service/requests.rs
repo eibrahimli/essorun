@@ -30,7 +30,7 @@ impl Service {
             Ok(None) => self.peers.contains_key(&peer),
             Err(problem) => {
                 if matches!(problem, Problem::DiskFull | Problem::Storage) {
-                    eprintln!("{}", problem.text());
+                    crate::log(format_args!("{}", problem.text()));
                 }
                 self.send(peer, Frame::problem(problem))
             }
@@ -51,7 +51,8 @@ impl Service {
             Pong, RestoreChange, SessionState, Start, TakeOffer, TakeWelcome, WordsState,
         };
         let result = if frame.kind == Ping {
-            Some(Frame::empty(Pong))
+            self.peers.get(&peer).unwrap().out.mark(Frame::empty(Pong));
+            None
         } else if frame.kind == Pong {
             None
         } else if frame.kind == Begin {
@@ -62,7 +63,7 @@ impl Service {
             let approval = self
                 .approval
                 .as_ref()
-                .filter(|a| Instant::now() < a.until)
+                .filter(|a| Instant::now() < a.until && !a.declined.contains(&signer))
                 .ok_or(Problem::Forbidden)?;
             self.peers.get_mut(&peer).unwrap().setup = Some(approval.ticket);
             Some(done())
@@ -70,11 +71,24 @@ impl Service {
             return self.setup_request(peer, signer, frame);
         } else if self.restoring {
             if setup && frame.kind == Links {
-                Some(data(self.links(signer, &frame.body, true)?))
+                if matches!(access, Access::Device(_)) {
+                    Some(data(self.links(signer, &frame.body, true)?))
+                } else {
+                    number(&frame.body)?;
+                    Some(data(self.head_news().body))
+                }
             } else {
                 return Err(Problem::Closed);
             }
         } else {
+            if matches!(frame.kind, Change | LetIn)
+                && self
+                    .approval
+                    .as_ref()
+                    .is_some_and(|approval| approval.proposal.is_some())
+            {
+                return Err(Problem::Busy);
+            }
             match (access, frame.kind) {
                 (
                     Access::Device(_) | Access::Machine(_) | Access::LetIn | Access::Removed,
@@ -98,7 +112,7 @@ impl Service {
                     self.members = Some(state);
                     self.fence(false);
                     self.members_news();
-                    eprintln!("Recovery access recorded.");
+                    crate::log(format_args!("Recovery access recorded."));
                     Some(done())
                 }
                 (Access::Device(_), Change) => {
@@ -114,14 +128,14 @@ impl Service {
                     Some(data(self.db.confirmations()?))
                 }
                 (Access::Unknown, Offer) => {
-                    self.offer(signer, frame.body)?;
+                    self.offer(signer, self.sockets[&peer].0, frame.body)?;
                     Some(done())
                 }
                 (Access::Device(_), TakeOffer | PairWelcome) => Some(self.welcome(signer, frame)?),
                 (Access::Unknown | Access::Device(_) | Access::Machine(_), TakeWelcome) => {
                     Some(self.take_welcome(signer, &frame.body)?)
                 }
-                (Access::Device(_), Command) => Some(self.command(peer, frame.body)?),
+                (Access::Device(_), Command) => Some(self.command(peer, signer, frame.body)?),
                 (Access::Machine(_), Answer) => {
                     self.answer(peer, frame.body)?;
                     Some(done())
@@ -152,6 +166,9 @@ impl Service {
                     Some(done())
                 }
                 (Access::Device(_), Forget) => {
+                    if device_kind(self.saved()?, signer)? != MemberKind::Computer {
+                        return Err(Problem::Forbidden);
+                    }
                     let mut fields = Fields::new(&frame.body);
                     let machine = fields.id()?;
                     let session = fields.id()?;
@@ -195,38 +212,22 @@ impl Service {
 
     fn links(&self, signer: Signer, body: &[u8], public: bool) -> Result<Vec<u8>, Problem> {
         let number = number(body)?;
-        let (view, more) = self.saved()?.view_page(signer, number, limits::LINK_ROWS);
-        let mut out = vec![u8::from(more)];
-        put_part(
-            &mut out,
-            if public {
-                &[]
-            } else {
-                view.letter.unwrap_or_default()
-            },
-        );
-        put_part(
-            &mut out,
-            if public {
-                &[]
-            } else {
-                view.copy.unwrap_or_default()
-            },
-        );
-        let mut let_ins = Vec::new();
-        if !public {
-            for entry in view.let_ins {
-                put_part(&mut let_ins, entry);
-            }
+        let saved = self.saved()?;
+        let (view, more) = saved.view_page(signer, number, limits::LINK_ROWS);
+        let last = link_page(&view, more, public);
+        if last.len() < wire::CHANGE {
+            return Ok(last);
         }
-        put_part(&mut out, &let_ins);
-        for link in view.links {
-            put_part(&mut out, link);
+        if view.links.len() > 1 {
+            let (early, more) = saved.view_page(signer, number, view.links.len() - 1);
+            return Ok(link_page(&early, more, public));
         }
-        if out.len() >= wire::CHANGE {
-            return Err(Problem::Storage);
+        // Older databases may already have a slightly larger final page.
+        if last.len() < wire::DATA {
+            Ok(last)
+        } else {
+            Err(Problem::Storage)
         }
-        Ok(out)
     }
 
     fn setup_request(
@@ -236,16 +237,15 @@ impl Service {
         frame: Frame,
     ) -> Result<Option<Frame>, Problem> {
         let approval = self.approval.as_mut().ok_or(Problem::Forbidden)?;
-        if approval.show.is_none() {
+        if approval.proposal.is_some() || approval.declined.contains(&signer) {
             return Err(Problem::Busy);
         }
         match (approval.mode, frame.kind) {
             (StartMode::First | StartMode::New, Kind::Start) => {
+                let draft = Change::from_bytes(&frame.body).map_err(refused)?;
+                check_final_page(&draft)?;
                 let state = ServerState::start(&frame.body).map_err(refused)?;
                 let kind = device_kind(&state, signer)?;
-                if state.head().signer() != signer {
-                    return Err(Problem::Forbidden);
-                }
                 self.show_proposal(peer, state, kind)?;
                 Ok(None)
             }
@@ -262,27 +262,40 @@ impl Service {
                 if links.is_empty() {
                     return Err(Problem::Invalid);
                 }
-                let mut stage = match &approval.staged {
-                    Some((owner, state)) if *owner == peer => state.clone(),
-                    Some(_) => return Err(Problem::Busy),
-                    None => original.clone(),
-                };
+                let (mut stage, used) = approval
+                    .staged
+                    .get(&peer)
+                    .cloned()
+                    .unwrap_or_else(|| (original.clone(), 0));
+                let head = stage.head().name();
                 stage.catch_up(&links).map_err(refused)?;
-                approval.staged = Some((peer, stage));
+                if stage.head().name() != head {
+                    let used = used + frame.body.len();
+                    if used > limits::STAGED_BYTES
+                        || (!approval.staged.contains_key(&peer)
+                            && approval.staged.len() >= limits::RESTORE_STAGES)
+                    {
+                        return Err(Problem::Busy);
+                    }
+                    approval.staged.insert(peer, (stage, used));
+                }
                 Ok(Some(done()))
             }
             (StartMode::Restore, Kind::RestoreChange) => {
-                let mut state = match &approval.staged {
-                    Some((owner, state)) if *owner == peer => state.clone(),
-                    Some(_) => return Err(Problem::Busy),
-                    None => self.members.as_ref().ok_or(Problem::Missing)?.clone(),
-                };
+                let mut state = approval
+                    .staged
+                    .get(&peer)
+                    .map(|(state, _)| state)
+                    .or(self.members.as_ref())
+                    .ok_or(Problem::Missing)?
+                    .clone();
                 let draft = Change::from_bytes(&frame.body).map_err(refused)?;
                 if draft.link().signer() != signer || draft.link().number() <= state.head().number()
                 {
                     return Err(Problem::Forbidden);
                 }
                 device_kind(&state, signer)?;
+                check_final_page(&draft)?;
                 state.apply(&frame.body).map_err(refused)?;
                 let kind = device_kind(&state, signer)?;
                 self.show_proposal(peer, state, kind)?;
@@ -321,13 +334,14 @@ impl Service {
         if self.changes.len() >= ceiling || (share && own >= limits::CHANGES_PER_SIGNER) {
             return Err(Problem::Busy);
         }
+        check_final_page(&change)?;
         state.apply(bytes).map_err(refused)?;
         self.db.save_members(&state, false, false)?;
         self.changes.push_back((now, signer));
         self.members = Some(state);
         self.fence(false);
         self.members_news();
-        eprintln!("Membership change saved.");
+        crate::log(format_args!("Membership change saved."));
         Ok(())
     }
 
@@ -350,7 +364,7 @@ impl Service {
         Ok(())
     }
 
-    fn offer(&mut self, signer: Signer, body: Vec<u8>) -> Result<(), Problem> {
+    fn offer(&mut self, signer: Signer, address: IpAddr, body: Vec<u8>) -> Result<(), Problem> {
         let mut fields = Fields::new(&body);
         let slot = fields.id()?;
         let offer = fields.rest();
@@ -371,7 +385,15 @@ impl Service {
             .values()
             .filter(|pair| pair.owner == signer)
             .count();
-        if self.pairs.len() >= limits::PAIRS || own >= limits::PAIRS_PER_SIGNER {
+        if self.pairs.len() >= limits::PAIRS
+            || own >= limits::PAIRS_PER_SIGNER
+            || self
+                .pairs
+                .values()
+                .filter(|pair| pair.address == address)
+                .count()
+                >= limits::PAIRS_PER_ADDRESS
+        {
             return Err(Problem::Busy);
         }
         self.pairs.insert(
@@ -382,7 +404,7 @@ impl Service {
                 offer: offer.to_vec(),
                 device: None,
                 welcome: None,
-                taken: false,
+                address,
             },
         );
         Ok(())
@@ -407,7 +429,7 @@ impl Service {
             .get_mut(&slot)
             .filter(|pair| Instant::now() < pair.until)
             .ok_or(Problem::Missing)?;
-        if pair.taken || pair.device.is_some_and(|device| device != signer) {
+        if pair.device.is_some_and(|device| device != signer) {
             return Err(Problem::Missing);
         }
         if read {
@@ -433,12 +455,10 @@ impl Service {
             .get_mut(&slot)
             .filter(|pair| pair.owner == signer && Instant::now() < pair.until)
             .ok_or(Problem::Missing)?;
-        let welcome = pair.welcome.take().ok_or(Problem::Missing)?;
-        pair.taken = true;
-        Ok(data(welcome))
+        Ok(data(pair.welcome.clone().ok_or(Problem::Missing)?))
     }
 
-    fn command(&mut self, device: u64, body: Vec<u8>) -> Result<Frame, Problem> {
+    fn command(&mut self, device: u64, signer: Signer, body: Vec<u8>) -> Result<Frame, Problem> {
         let mut fields = Fields::new(&body);
         if fields.array::<1>()? != [1] {
             return Err(Problem::Invalid);
@@ -463,7 +483,7 @@ impl Service {
         if self
             .routes
             .values()
-            .filter(|route| route.device == device)
+            .filter(|route| route.signer == signer)
             .count()
             >= limits::COMMANDS_PER_DEVICE
         {
@@ -483,13 +503,14 @@ impl Service {
         if outgoing.len() >= wire::COMMAND {
             return Err(Problem::Invalid);
         }
-        if !self.send(machine, Frame::new(Kind::ForwardCommand, outgoing)) {
-            return Err(Problem::MachineOff);
-        }
+        self.peers[&machine]
+            .out
+            .send(Frame::new(Kind::ForwardCommand, outgoing), false)?;
         self.routes.insert(
             token,
             Route {
                 device,
+                signer,
                 machine,
                 until: now + limits::ROUTE_LIFE,
             },
@@ -517,7 +538,7 @@ impl Service {
     fn delete(&mut self, machine: &Id, session: &Id) -> Result<(), Problem> {
         if self.db.delete(machine, session)? {
             self.copy_news(machine, session);
-            eprintln!("A session copy was deleted.");
+            crate::log(format_args!("A session copy was deleted."));
         }
         Ok(())
     }
@@ -558,6 +579,60 @@ impl Service {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+fn link_page(view: &essorun_core::members::ServerView<'_>, more: bool, public: bool) -> Vec<u8> {
+    let mut out = vec![u8::from(more)];
+    put_part(
+        &mut out,
+        if public {
+            &[]
+        } else {
+            view.letter.unwrap_or_default()
+        },
+    );
+    put_part(
+        &mut out,
+        if public {
+            &[]
+        } else {
+            view.copy.unwrap_or_default()
+        },
+    );
+    let mut records = Vec::new();
+    if !public {
+        for entry in &view.let_ins {
+            put_part(&mut records, entry);
+        }
+    }
+    put_part(&mut out, &records);
+    for link in &view.links {
+        put_part(&mut out, link);
+    }
+    out
+}
+
+fn check_final_page(change: &Change) -> Result<(), Problem> {
+    let head = change.link();
+    let letter = head
+        .devices()
+        .iter()
+        .filter_map(|member| change.letter_for(member.device.signer))
+        .map(<[u8]>::len)
+        .max()
+        .unwrap_or(0);
+    // Flag and four parts, including space for future recovery-use records.
+    let bytes = 1
+        + 4 * 4
+        + head.to_bytes().len()
+        + change.copy().len()
+        + letter
+        + limits::RECOVERY_RECORDS_BYTES;
+    if bytes >= wire::CHANGE {
+        Err(Problem::Invalid)
+    } else {
+        Ok(())
     }
 }
 

@@ -12,8 +12,10 @@ pub const COMMAND: usize = essorun_core::lock::MOST_BYTES + SMALL;
 pub const PAGE: usize = 1024 * 1024;
 /// A small row count also bounds database work and empty-item overhead.
 pub const PAGE_ROWS: usize = 200;
-/// Every stored entry must fit in a page with its length and flags.
-pub const ENTRY: usize = PAGE - 6;
+/// An encoded entry this large gets a page to itself.
+pub const ENTRY: usize = 4 * 1024 * 1024;
+/// Room for a large entry with its page header, or a saved legacy membership page.
+pub const DATA: usize = CHANGE + SMALL;
 /// A pairing message fits in the same bound as an unknown peer.
 pub const PAIR: usize = SMALL - 1;
 /// Stop an unfinished proof quickly.
@@ -22,8 +24,8 @@ pub const LOGIN: Duration = Duration::from_secs(10);
 pub const HEARTBEAT: Duration = Duration::from_secs(20);
 /// A connection with no traffic for this long is gone.
 pub const IDLE: Duration = Duration::from_secs(60);
-/// Release a socket that will not finish writing a frame.
-pub const WRITE: Duration = Duration::from_secs(10);
+/// A partial frame must move bytes in either direction within this time.
+pub const PROGRESS: Duration = Duration::from_secs(20);
 /// Retry a lost connection quickly at first.
 pub const RETRY_FIRST: Duration = Duration::from_secs(1);
 /// Keep retries infrequent during a long outage.

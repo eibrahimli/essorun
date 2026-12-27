@@ -39,7 +39,7 @@ enum Command {
 
 fn main() -> std::process::ExitCode {
     if let Err(error) = run(Args::parse()) {
-        eprintln!("{error}");
+        let _ = writeln!(io::stderr(), "{error}");
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
@@ -71,15 +71,27 @@ fn run(args: Args) -> io::Result<()> {
     writeln!(socket, "{command}")?;
     let mut reader = io::BufReader::new(socket.try_clone()?);
     let mut line = String::new();
+    let mut accepted = false;
     while reader.read_line(&mut line)? != 0 {
+        accepted |= line.starts_with("Saved.")
+            || (command == "status"
+                && ["Ready.", "Empty.", "Closed for restore."]
+                    .iter()
+                    .any(|prefix| line.starts_with(prefix)));
         print!("{line}");
         if line.starts_with("Type ") {
             let mut answer = String::new();
             io::stdout().flush()?;
-            io::stdin().read_line(&mut answer)?;
+            if io::stdin().read_line(&mut answer)? == 0 {
+                break;
+            }
             socket.write_all(answer.as_bytes())?;
         }
         line.clear();
     }
-    Ok(())
+    if accepted {
+        Ok(())
+    } else {
+        Err(io::Error::other("The local command did not finish."))
+    }
 }

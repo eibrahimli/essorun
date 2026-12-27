@@ -288,13 +288,14 @@ async fn two_devices_two_machines_pair_relay_and_cut_off_a_removed_phone() {
             .body,
         welcome
     );
-    problem(
-        &mut phone_peer,
-        Kind::TakeWelcome,
-        slot_bytes,
-        Problem::Missing,
-    )
-    .await;
+    drop(phone_peer);
+    let mut phone_peer = phone.connect(running.address).await;
+    assert_eq!(
+        ask(&mut phone_peer, Kind::TakeWelcome, slot_bytes)
+            .await
+            .body,
+        welcome
+    );
     members.add(&mut owner, &mac).await;
     members.add(&mut owner, &vps).await;
     let mut mac_peer = members.ready(&mac, running.address).await;
@@ -415,7 +416,13 @@ async fn stored_copy_is_ordered_durable_bounded_and_can_be_deleted() {
     news(&mut owner, Kind::CopyChanged).await;
     let state = seal(EntryKind::Info, 5);
     ok(&mut writer, Kind::Entry, state.clone()).await;
-    ok(&mut writer, Kind::Entry, seal(EntryKind::Info, 3)).await;
+    problem(
+        &mut writer,
+        Kind::Entry,
+        seal(EntryKind::Info, 3),
+        Problem::OlderState,
+    )
+    .await;
     assert_eq!(
         ask(&mut owner, Kind::SessionState, place.clone())
             .await
@@ -753,6 +760,9 @@ async fn restore_stages_the_newest_list_while_every_copy_stays_closed() {
     let mut new_owner = second.connect(backup.address).await;
     assert_eq!(new_owner.role(), essorun_connection::Role::Unknown);
     ok(&mut new_owner, Kind::Begin, []).await;
+    let mut another = members.owner.connect(backup.address).await;
+    ok(&mut another, Kind::Begin, []).await;
+    ok(&mut another, Kind::CatchUp, staged.clone()).await;
     ok(&mut new_owner, Kind::CatchUp, staged).await;
     problem(
         &mut removed,
@@ -795,7 +805,7 @@ async fn a_slow_machine_does_not_hold_up_other_clients() {
     let fast = Person::new(MemberKind::Machine);
     members.add(&mut owner, &slow).await;
     members.add(&mut owner, &fast).await;
-    let _slow_reader = members.ready(&slow, running.address).await;
+    let mut slow_reader = members.ready(&slow, running.address).await;
     let mut fast_reader = members.ready(&fast, running.address).await;
     let request = |machine: &Person, text: String| {
         Command {
@@ -817,7 +827,11 @@ async fn a_slow_machine_does_not_hold_up_other_clients() {
     let fast = request(&fast, TEXT.into());
     tokio::time::timeout(Duration::from_secs(8), async {
         ok(&mut owner, Kind::Command, large.clone()).await;
-        problem(&mut owner, Kind::Command, large, Problem::MachineOff).await;
+        problem(&mut owner, Kind::Command, large.clone(), Problem::Busy).await;
+        assert_eq!(
+            &news(&mut slow_reader, Kind::ForwardCommand).await.body[16..],
+            large
+        );
         let token = ok(&mut owner, Kind::Command, fast.clone()).await;
         assert_eq!(
             news(&mut fast_reader, Kind::ForwardCommand).await.body,
@@ -980,7 +994,7 @@ fn a_really_full_disk() {
             "/",
             "/",
             "--size",
-            "40000000",
+            "100000000",
             "--tmpfs",
             "/tmp",
         ])
@@ -1022,12 +1036,12 @@ async fn full_disk_in_child() {
     );
     let disk = statvfs("/tmp").unwrap();
     let block = disk.fragment_size();
-    assert_eq!(disk.blocks(), 40_000_000u64.div_ceil(block));
+    assert_eq!(disk.blocks(), 100_000_000u64.div_ceil(block));
     let folder = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")
         .unwrap();
-    let running = Running::start(folder.path()).await;
+    let mut running = Running::start(folder.path()).await;
     let mut members = Members::start(folder.path(), &running).await;
     let daemon = Person::new(MemberKind::Machine);
     let mut owner = members.owner.connect(running.address).await;
@@ -1046,6 +1060,39 @@ async fn full_disk_in_child() {
     .unwrap()
     .to_bytes();
     ok(&mut writer, Kind::Envelope, key.envelope().to_bytes()).await;
+    let big = Id::random();
+    let big_key = SessionKey::new(&members.list, &big, &daemon.keys.signing).unwrap();
+    ok(&mut writer, Kind::Envelope, big_key.envelope().to_bytes()).await;
+    // Seed a 42 MiB copy in one transaction. Other tests exercise individual
+    // uploads. This fixture measures deleting large blobs and reusing pages.
+    running.task.abort();
+    let _ = (&mut running.task).await;
+    drop(running);
+    drop((owner, writer));
+    {
+        let bytes = SealedEntry::lock(
+            &big_key,
+            EntryKind::Entry,
+            1,
+            &vec![7; 3 * 1024 * 1024],
+            &members.list,
+            &daemon.keys.signing,
+        )
+        .unwrap()
+        .to_bytes();
+        let mut db = crate::Db::open(folder.path()).unwrap();
+        db.page_fixture(
+            &daemon.known.id,
+            &big,
+            big_key.envelope().key,
+            1..=14,
+            |_| bytes.clone(),
+        )
+        .unwrap();
+    }
+    let running = Running::start(folder.path()).await;
+    let mut owner = members.owner.connect(running.address).await;
+    let mut writer = daemon.connect(running.address).await;
     let filler = folder.path().join("fill");
     let mut file = fs::File::create(&filler).unwrap();
     for size in [64 * 1024, 4096, 512, 1] {
@@ -1053,12 +1100,18 @@ async fn full_disk_in_child() {
         while file.write_all(&data).is_ok() {}
     }
     assert_eq!(statvfs("/tmp").unwrap().blocks_available(), 0);
-    problem(&mut writer, Kind::Entry, entry, Problem::DiskFull).await;
+    problem(&mut writer, Kind::Entry, entry.clone(), Problem::DiskFull).await;
     let refresh = members
         .list
         .change(&members.owner.keys.signing, Edit::Refresh)
         .unwrap();
     members.change(&mut owner, &refresh).await;
+    file.set_len(file.metadata().unwrap().len() - 3 * 1024 * 1024)
+        .unwrap();
+    ok(&mut writer, Kind::Delete, big.as_str().as_bytes()).await;
+    let free = statvfs("/tmp").unwrap();
+    assert!(free.blocks_available() * free.fragment_size() < crate::limits::DISK_FLOOR);
+    ok(&mut writer, Kind::Entry, entry).await;
     ok(&mut writer, Kind::Delete, session.as_str().as_bytes()).await;
     fs::remove_file(filler).unwrap();
 }
@@ -1395,3 +1448,5 @@ async fn a_new_start_keeps_old_copies_and_their_machine_identity() {
         Some(entry.as_slice())
     );
 }
+
+mod repairs;

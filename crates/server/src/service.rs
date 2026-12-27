@@ -3,7 +3,7 @@
 mod requests;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     net::IpAddr,
     time::{Duration, Instant},
@@ -16,7 +16,7 @@ use essorun_core::{
     keys::Signer,
     members::{Role as CoreRole, ServerState},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, watch};
 
 use crate::{db::Db, limits, peers::Outbox};
 
@@ -73,11 +73,12 @@ struct Pair {
     until: Instant,
     offer: Vec<u8>,
     welcome: Option<Vec<u8>>,
-    taken: bool,
+    address: IpAddr,
 }
 
 struct Route {
     device: u64,
+    signer: Signer,
     machine: u64,
     until: Instant,
 }
@@ -92,16 +93,17 @@ pub(crate) enum StartMode {
 struct Proposal {
     peer: u64,
     state: ServerState,
-    base: Option<[u8; 32]>,
+    signer: Signer,
     phone: bool,
 }
 
 struct Approval {
     ticket: u64,
     mode: StartMode,
-    show: Option<oneshot::Sender<String>>,
+    show: mpsc::Sender<String>,
     proposal: Option<Proposal>,
-    staged: Option<(u64, ServerState)>,
+    staged: HashMap<u64, (ServerState, usize)>,
+    declined: HashSet<Signer>,
     until: Instant,
 }
 
@@ -110,7 +112,7 @@ pub(crate) struct Service {
     members: Option<ServerState>,
     restoring: bool,
     serial: u64,
-    sockets: HashMap<u64, IpAddr>,
+    sockets: HashMap<u64, (IpAddr, watch::Sender<()>)>,
     peers: HashMap<u64, Peer>,
     strangers: HashMap<IpAddr, Attempts>,
     word_try: Option<Instant>,
@@ -146,18 +148,46 @@ impl Service {
         self.serial
     }
 
-    pub fn accept(&mut self, address: IpAddr) -> Option<u64> {
-        let same = self.sockets.values().filter(|ip| **ip == address).count();
-        if self.sockets.len() >= limits::CONNECTIONS || same >= limits::PER_ADDRESS {
-            return None;
+    pub fn accept(&mut self, address: IpAddr) -> Option<(u64, watch::Receiver<()>)> {
+        let tentative = |id| {
+            self.peers
+                .get(id)
+                .is_none_or(|peer| peer.access == Access::Unknown)
+        };
+        let same = self
+            .sockets
+            .values()
+            .filter(|(ip, _)| *ip == address)
+            .count();
+        let same_unknown = self
+            .sockets
+            .iter()
+            .filter(|(id, (ip, _))| *ip == address && tentative(id))
+            .count();
+        let unknown = self.sockets.keys().filter(|id| tentative(id)).count();
+        let address_full =
+            same >= limits::PER_ADDRESS || same_unknown >= limits::UNKNOWN_PER_ADDRESS;
+        if address_full || self.sockets.len() >= limits::CONNECTIONS || unknown >= limits::UNKNOWN {
+            // A new connection has not had a chance to prove it is known yet.
+            // Replace an older tentative socket while preserving known peers.
+            let old = self
+                .sockets
+                .iter()
+                .filter(|(id, (ip, _))| tentative(id) && (!address_full || *ip == address))
+                .map(|(&id, _)| id)
+                .min_by_key(|id| (self.peers.contains_key(id), *id))?;
+            self.disconnect(old);
         }
         let peer = self.next();
-        self.sockets.insert(peer, address);
-        Some(peer)
+        let (close, receiver) = watch::channel(());
+        self.sockets.insert(peer, (address, close));
+        Some((peer, receiver))
     }
 
-    pub fn proof_delay(&mut self, signer: Signer, address: IpAddr, peer: u64) -> Option<Duration> {
-        match Access::from(self.members.as_ref(), signer) {
+    pub fn proof_delay(&mut self, signer: Option<Signer>, address: IpAddr) -> Option<Duration> {
+        match signer.map_or(Access::Unknown, |signer| {
+            Access::from(self.members.as_ref(), signer)
+        }) {
             Access::Words => {
                 let now = Instant::now();
                 if self
@@ -170,20 +200,6 @@ impl Service {
                 Some(limits::WORDS_PAUSE)
             }
             Access::Unknown => {
-                if self
-                    .peers
-                    .values()
-                    .filter(|p| p.access == Access::Unknown)
-                    .count()
-                    + self
-                        .sockets
-                        .keys()
-                        .filter(|id| !self.peers.contains_key(id) && **id != peer)
-                        .count()
-                    >= limits::UNKNOWN
-                {
-                    return None;
-                }
                 let now = Instant::now();
                 self.strangers
                     .retain(|_, hit| now.duration_since(hit.at) < limits::STRANGER_WINDOW);
@@ -208,6 +224,9 @@ impl Service {
     }
 
     pub fn attach(&mut self, id: u64, signer: Signer, out: Outbox) -> Result<Access, Problem> {
+        if !self.sockets.contains_key(&id) {
+            return Err(Problem::Closed);
+        }
         let access = Access::from(self.members.as_ref(), signer);
         if let Access::Machine(machine) = &access
             && !self.restoring
@@ -238,7 +257,7 @@ impl Service {
             Access::Device(_) | Access::Machine(_) | Access::LetIn
         ) && !self.restoring
         {
-            self.send(id, self.head_news());
+            self.peers[&id].out.mark(self.head_news());
         }
         if matches!(access, Access::Device(_)) && !self.restoring {
             let present = self
@@ -255,7 +274,7 @@ impl Service {
             }
             self.send(id, Frame::new(Kind::OnlineMachines, online));
         }
-        eprintln!("Peer connected as {:?}.", access.role());
+        crate::log(format_args!("Peer connected as {:?}.", access.role()));
         Ok(access)
     }
 
@@ -271,20 +290,7 @@ impl Service {
         self.routes
             .retain(|_, route| route.device != id && route.machine != id);
         if let Some(approval) = self.approval.as_mut() {
-            if approval
-                .staged
-                .as_ref()
-                .is_some_and(|(owner, _)| *owner == id)
-            {
-                approval.staged = None;
-            }
-            if approval
-                .proposal
-                .as_ref()
-                .is_some_and(|proposal| proposal.peer == id)
-            {
-                approval.proposal = None;
-            }
+            approval.staged.remove(&id);
         }
         if let Access::Machine(machine) = peer.access
             && peer.confirmed.is_some()
@@ -292,7 +298,7 @@ impl Service {
         {
             self.machine_news(&machine, false);
         }
-        eprintln!("Peer disconnected.");
+        crate::log(format_args!("Peer disconnected."));
     }
 
     fn fence(&mut self, all: bool) {
@@ -333,20 +339,16 @@ impl Service {
         if peer.out.send(frame, bulk).is_ok() {
             return true;
         }
-        eprintln!("Peer could not receive messages in time.");
+        crate::log(format_args!("Peer could not receive messages in time."));
         self.cut(id);
         false
     }
 
     fn broadcast(&mut self, frame: Frame, allow: impl Fn(&Access) -> bool) {
-        let mut slow = Vec::new();
-        for (&id, peer) in &self.peers {
-            if allow(&peer.access) && peer.out.send(frame.clone(), false).is_err() {
-                slow.push(id);
+        for peer in self.peers.values() {
+            if allow(&peer.access) {
+                peer.out.mark(frame.clone());
             }
-        }
-        for id in slow {
-            self.cut(id);
         }
     }
 
@@ -395,7 +397,9 @@ impl Service {
 
     fn has_setup(&self, peer: &Peer) -> bool {
         self.approval.as_ref().is_some_and(|approval| {
-            peer.setup == Some(approval.ticket) && Instant::now() < approval.until
+            peer.setup == Some(approval.ticket)
+                && !approval.declined.contains(&peer.signer)
+                && Instant::now() < approval.until
         })
     }
 
@@ -417,7 +421,7 @@ impl Service {
     pub fn open_approval(
         &mut self,
         mode: StartMode,
-    ) -> Result<(u64, oneshot::Receiver<String>), &'static str> {
+    ) -> Result<(u64, mpsc::Receiver<String>), &'static str> {
         if self.approval.is_some() {
             return Err("Another terminal is already waiting.\n");
         }
@@ -432,16 +436,17 @@ impl Service {
                 .map_err(|_| "The server could not save restore mode.\n")?;
             self.restoring = true;
             self.fence(true);
-            eprintln!("Server closed for restore.");
+            crate::log(format_args!("Server closed for restore."));
         }
         let ticket = self.next();
-        let (show, receive) = oneshot::channel();
+        let (show, receive) = mpsc::channel(1);
         self.approval = Some(Approval {
             ticket,
             mode,
-            show: Some(show),
+            show,
             proposal: None,
-            staged: None,
+            staged: HashMap::new(),
+            declined: HashSet::new(),
             until: Instant::now() + wire::APPROVAL,
         });
         Ok((ticket, receive))
@@ -460,41 +465,46 @@ impl Service {
         }
     }
 
-    pub fn approve(&mut self, ticket: u64, consent: &[u8]) -> &'static str {
+    pub fn approve(&mut self, ticket: u64, consent: &[u8]) -> (&'static str, bool) {
         let Some(approval) = self
             .approval
-            .take()
+            .as_mut()
             .filter(|approval| approval.ticket == ticket)
         else {
-            return "The approval ended.\n";
+            return ("The approval ended.\n", false);
         };
-        let Some(proposal) = approval.proposal else {
-            return "The device disconnected.\n";
+        let Some(proposal) = approval.proposal.take() else {
+            return ("The approval ended.\n", false);
         };
         let positive = if approval.mode == StartMode::Restore && proposal.phone {
             b"yes phone".as_slice()
         } else {
             b"yes"
         };
-        if consent != positive || Instant::now() >= approval.until {
+        if consent != positive {
+            approval.declined.insert(proposal.signer);
+            let signer = proposal.signer;
+            approval
+                .staged
+                .retain(|id, _| self.peers.get(id).is_some_and(|p| p.signer != signer));
             self.send(proposal.peer, Frame::problem(Problem::Forbidden));
-            return "Declined.\n";
+            return ("Declined. Waiting for another device.\n", true);
         }
-        if proposal.base != self.head() || !self.peers.contains_key(&proposal.peer) {
-            self.send(proposal.peer, Frame::problem(Problem::ListChanged));
-            return "The list changed. Start again.\n";
+        if Instant::now() >= approval.until || !self.peers.contains_key(&proposal.peer) {
+            return ("The device disconnected or the approval ended.\n", false);
         }
         if let Err(problem) = self.db.save_members(&proposal.state, true, true) {
             self.send(proposal.peer, Frame::problem(problem));
-            return "The server could not save the list.\n";
+            return ("The server could not save the list.\n", false);
         }
+        self.approval = None;
         self.members = Some(proposal.state);
         self.fence(true);
         self.restoring = false;
         self.pairs.clear();
         self.changes.clear();
-        eprintln!("Approved list saved.");
-        "Saved. The device can reconnect.\n"
+        crate::log(format_args!("Approved list saved."));
+        ("Saved. The device can reconnect.\n", false)
     }
 
     fn show_proposal(
@@ -503,9 +513,11 @@ impl Service {
         state: ServerState,
         kind: MemberKind,
     ) -> Result<(), Problem> {
-        let base = self.head();
+        let signer = self.peers.get(&peer).ok_or(Problem::Closed)?.signer;
         let approval = self.approval.as_mut().ok_or(Problem::Forbidden)?;
-        let show = approval.show.take().ok_or(Problem::Busy)?;
+        if approval.proposal.is_some() {
+            return Err(Problem::Busy);
+        }
         let phone = kind == MemberKind::Phone;
         let words = login::approval_words(state.head().to_bytes());
         let mut text = format!("{kind:?} asks. Compare these words: {words}.\n");
@@ -522,11 +534,11 @@ impl Service {
         } else {
             text.push_str("Type yes to save this list, or no to decline.\n");
         }
-        show.send(text).map_err(|_| Problem::Closed)?;
+        approval.show.try_send(text).map_err(|_| Problem::Closed)?;
         approval.proposal = Some(Proposal {
             peer,
             state,
-            base,
+            signer,
             phone,
         });
         Ok(())

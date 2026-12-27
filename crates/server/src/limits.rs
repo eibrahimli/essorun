@@ -8,6 +8,8 @@ pub const CONNECTIONS: usize = 64;
 pub const PER_ADDRESS: usize = 16;
 /// Keep slots free for known peers when strangers open connections.
 pub const UNKNOWN: usize = 16;
+/// Keep tentative slots available across addresses.
+pub const UNKNOWN_PER_ADDRESS: usize = 4;
 /// Remember recent callers with bounded space.
 pub const ADDRESSES: usize = 1024;
 /// Let ordinary pairing and recovery reconnect a few times.
@@ -24,6 +26,14 @@ pub const WORDS_WINDOW: Duration = Duration::from_secs(3);
 pub const PAIRS: usize = 16;
 /// A stranger can post one offer without taking all the slots.
 pub const PAIRS_PER_SIGNER: usize = 1;
+/// One address cannot claim every pairing slot.
+pub const PAIRS_PER_ADDRESS: usize = 4;
+/// Bound the number of copies of the list held during a restore.
+pub const RESTORE_STAGES: usize = 4;
+/// Bound the extra links a peer can stage before local review.
+pub const STAGED_BYTES: usize = 16 * 1024 * 1024;
+/// Leave room for ten signed recovery-use records on a final links page.
+pub const RECOVERY_RECORDS_BYTES: usize = 10 * (145 + 4);
 /// Match the lifetime of a core pairing code.
 pub const PAIR_LIFE: Duration = Duration::from_millis(essorun_core::pairing::COUNTS_FOR as u64);
 /// Allow ordinary pairing while giving others time to remove a device.
@@ -39,7 +49,7 @@ pub const CATCH_UP_LINKS: usize = 100;
 /// Give smaller control messages room alongside one large command.
 pub const CONTROL_BYTES: usize = essorun_connection::limits::COMMAND + 32 * 1024;
 /// Leave room for one change-sized reply or several small replies.
-pub const BULK_BYTES: usize = essorun_connection::limits::CHANGE + 4;
+pub const BULK_BYTES: usize = essorun_connection::limits::DATA + 4;
 /// Bound the overhead of many small messages for one reader.
 pub const WAITING_FRAMES: usize = 32;
 /// Limit outstanding commands per device without storing their bodies.
@@ -50,6 +60,10 @@ pub const COMMAND_LIFE: Duration = Duration::from_secs(30);
 pub const ROUTE_LIFE: Duration = Duration::from_secs(10 * 60);
 /// Leave room for SQLite to write locked entries and its journal.
 pub const DISK_FLOOR: u64 = 24 * 1024 * 1024;
+/// The WAL still needs physical space for new bytes and index pages.
+pub const WAL_ROOM: u64 = 1024 * 1024;
+/// Retry a listener after temporary resource exhaustion.
+pub const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// This allocated file can be freed for changes and deletions in an emergency.
 pub const DISK_RESERVE: u64 = 8 * 1024 * 1024;
 /// Allocate the reserve without making an equally large memory buffer.

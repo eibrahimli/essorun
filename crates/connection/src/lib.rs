@@ -13,10 +13,13 @@
 //! before sending another. News may arrive between a request and its reply.
 //! Commands carry an entire core locked command. Ok gives a 16-byte route.
 //! ForwardCommand, Answer, and ForwardAnswer put that route before locked bytes.
+//! The server cannot promise the deadline of a command.
+//! Bytes arriving on a slow frame also show that the other end is alive.
 //!
 //! Links takes a link number. Data contains a more flag, parts for the letter,
 //! copy, and packed recovery-use records, then parts for the links. Only the
-//! last page has private parts. Advance by the number of links read. WordsState
+//! last page has private parts. Advance by the number of links read. An unknown
+//! restore applicant gets only the head number and hash from Links. WordsState
 //! takes an offset; Data contains a more flag and raw ServerState bytes.
 //! Change, LetIn, Confirm, Envelope and Entry take their core encodings.
 //! Confirmations gives a Page of signed confirmations.
@@ -40,6 +43,7 @@
 mod client;
 pub mod limits;
 pub mod login;
+mod news;
 
 use std::io;
 
@@ -47,6 +51,8 @@ use essorun_core::id::Id;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub use client::{Backoff, Client};
+pub use news::News;
+use tokio::time::{Instant, timeout, timeout_at};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -102,7 +108,7 @@ numbers!(Role {
 numbers!(Problem {
     Forbidden = 1, Invalid = 2, Busy = 3, MachineOff = 4, ListChanged = 5,
     DiskFull = 6, Gap = 7, Missing = 8, Deleted = 9, Closed = 10,
-    OlderServer = 11, OlderClient = 12, Storage = 13, OutcomeUnknown = 14,
+    OlderServer = 11, OlderClient = 12, Storage = 13, OlderState = 14,
 });
 
 impl Problem {
@@ -121,7 +127,7 @@ impl Problem {
             Self::OlderServer => "The server program is older than this client.",
             Self::OlderClient => "The client program is older than this server.",
             Self::Storage => "The server could not save the change.",
-            Self::OutcomeUnknown => "It is not known whether the command arrived.",
+            Self::OlderState => "The server already has a newer state.",
         }
     }
 }
@@ -138,7 +144,8 @@ impl Kind {
             Links | WordsState => 8,
             LetIn | Confirm | Envelope => limits::SMALL - 1,
             Offer | PairWelcome => limits::PAIR,
-            Start | CatchUp | RestoreChange | Change | Data => limits::CHANGE - 1,
+            Start | CatchUp | RestoreChange | Change => limits::CHANGE - 1,
+            Data => limits::DATA - 1,
             Command | Answer | ForwardCommand | ForwardAnswer => limits::COMMAND - 1,
             Entry => limits::ENTRY,
             Forget | SessionState | CopyChanged | Inventory => 32,
@@ -180,7 +187,7 @@ impl State {
     fn limit(self) -> usize {
         match self {
             Self::Small => limits::SMALL,
-            Self::Setup => limits::CHANGE,
+            Self::Setup => limits::DATA,
             Self::Member => limits::COMMAND,
         }
     }
@@ -226,6 +233,7 @@ pub struct Reader<R> {
     header_read: usize,
     body: Vec<u8>,
     body_read: usize,
+    progress: Instant,
 }
 
 impl<R: AsyncRead + Unpin> Reader<R> {
@@ -236,6 +244,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             header_read: 0,
             body: Vec::new(),
             body_read: 0,
+            progress: Instant::now(),
         }
     }
 
@@ -244,13 +253,22 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             &mut self.stream,
             &mut self.header[..4],
             &mut self.header_read,
+            &mut self.progress,
+            limits::IDLE,
         )
         .await?;
         let size = u32::from_be_bytes(self.header[..4].try_into().unwrap()) as usize;
         if size == 0 || size > state.limit() {
             return Err(Error::Invalid);
         }
-        fill(&mut self.stream, &mut self.header, &mut self.header_read).await?;
+        fill(
+            &mut self.stream,
+            &mut self.header,
+            &mut self.header_read,
+            &mut self.progress,
+            limits::PROGRESS,
+        )
+        .await?;
         let kind = Kind::try_from(self.header[4])?;
         let body_size = size - 1;
         if body_size > kind.body_limit() {
@@ -259,7 +277,14 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         if self.body.len() != body_size {
             self.body = vec![0; body_size];
         }
-        fill(&mut self.stream, &mut self.body, &mut self.body_read).await?;
+        fill(
+            &mut self.stream,
+            &mut self.body,
+            &mut self.body_read,
+            &mut self.progress,
+            limits::PROGRESS,
+        )
+        .await?;
         self.header_read = 0;
         self.body_read = 0;
         Ok(Frame::new(kind, std::mem::take(&mut self.body)))
@@ -270,13 +295,19 @@ async fn fill(
     stream: &mut (impl AsyncRead + Unpin),
     bytes: &mut [u8],
     used: &mut usize,
-) -> io::Result<()> {
+    progress: &mut Instant,
+    first: std::time::Duration,
+) -> Result<(), Error> {
     while *used < bytes.len() {
-        let n = stream.read(&mut bytes[*used..]).await?;
+        let wait = if *used == 0 { first } else { limits::PROGRESS };
+        let n = timeout_at(*progress + wait, stream.read(&mut bytes[*used..]))
+            .await
+            .map_err(|_| Error::Timeout)??;
         if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
         *used += n;
+        *progress = Instant::now();
     }
     Ok(())
 }
@@ -285,9 +316,27 @@ pub async fn write(stream: &mut (impl AsyncWrite + Unpin), frame: &Frame) -> Res
     if frame.body.len() > frame.kind.body_limit() {
         return Err(Error::Invalid);
     }
-    stream.write_u32((frame.body.len() + 1) as u32).await?;
-    stream.write_u8(frame.kind as u8).await?;
-    stream.write_all(&frame.body).await?;
+    let mut header = [0; 5];
+    header[..4].copy_from_slice(&((frame.body.len() + 1) as u32).to_be_bytes());
+    header[4] = frame.kind as u8;
+    write_part(stream, &header, &mut 0).await?;
+    write_part(stream, &frame.body, &mut 0).await
+}
+
+async fn write_part(
+    stream: &mut (impl AsyncWrite + Unpin),
+    bytes: &[u8],
+    used: &mut usize,
+) -> Result<(), Error> {
+    while *used < bytes.len() {
+        let count = timeout(limits::PROGRESS, stream.write(&bytes[*used..]))
+            .await
+            .map_err(|_| Error::Timeout)??;
+        if count == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+        }
+        *used += count;
+    }
     Ok(())
 }
 

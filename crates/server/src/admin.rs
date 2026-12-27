@@ -59,23 +59,28 @@ pub(crate) async fn serve(service: Shared, mut stream: UnixStream) {
 async fn review(
     guard: &ApprovalGuard,
     stream: &mut UnixStream,
-    mut receiver: tokio::sync::oneshot::Receiver<String>,
+    mut receiver: tokio::sync::mpsc::Receiver<String>,
 ) -> io::Result<()> {
     stream
         .write_all(b"Waiting for a device. Connect a computer first when restoring.\n")
         .await?;
-    let review = tokio::select! {
-        result = &mut receiver => result.map_err(io::Error::other)?,
-        _ = stream.read_u8() => return Ok(()),
-    };
-    stream.write_all(review.as_bytes()).await?;
-    let consent = line(stream).await?;
-    let result = guard
-        .service
-        .lock()
-        .unwrap()
-        .approve(guard.ticket, &consent);
-    stream.write_all(result.as_bytes()).await
+    loop {
+        let review = tokio::select! {
+            result = receiver.recv() => result.ok_or(io::ErrorKind::BrokenPipe)?,
+            _ = stream.read_u8() => return Ok(()),
+        };
+        stream.write_all(review.as_bytes()).await?;
+        let consent = line(stream).await?;
+        let (result, another) = guard
+            .service
+            .lock()
+            .unwrap()
+            .approve(guard.ticket, &consent);
+        stream.write_all(result.as_bytes()).await?;
+        if !another {
+            return Ok(());
+        }
+    }
 }
 
 struct ApprovalGuard {
@@ -85,6 +90,8 @@ struct ApprovalGuard {
 
 impl Drop for ApprovalGuard {
     fn drop(&mut self) {
-        self.service.lock().unwrap().cancel_approval(self.ticket);
+        if let Ok(mut service) = self.service.lock() {
+            service.cancel_approval(self.ticket);
+        }
     }
 }
