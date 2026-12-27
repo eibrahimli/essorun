@@ -158,7 +158,8 @@ impl SessionEnvelope {
             .ok_or(Refused::OtherKey)
     }
 
-    fn is_from(&self, daemon: Signer) -> bool {
+    /// Checks the signature without opening the envelope.
+    pub fn is_from(&self, daemon: Signer) -> bool {
         let checked = daemon.check(ENVELOPE, &self.signed(), &self.signature);
         checked.is_ok()
     }

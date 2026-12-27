@@ -144,23 +144,23 @@ fn whoever_was_removed_can_do_nothing_with_the_own_program() {
     let own_key = key(&w.vps, &copy.id);
     let words = RecoveryKey::random();
     let gone = [w.mac.signer(), w.vps.signer()];
-    remove_all(&mut w.tablet, &mut w.server, &gone, Some(&words));
+    remove_all(&mut w.office, &mut w.server, &gone, Some(&words));
     let closed_at = w.server.head().number();
     for _ in 0..2 {
-        w.tablet.change(&mut w.server, Edit::NewMain);
+        w.office.change(&mut w.server, Edit::NewMain);
     }
     let mut branch = older.clone();
-    w.phone.change(&mut branch, Edit::NewMain);
+    w.phone.change(&mut branch, Edit::Refresh);
     for round in 0..3 {
         for who in [&mut w.mac, &mut w.vps] {
             let news = who.follow(&w.server).unwrap();
-            assert_eq!(news.removed_by, Some(w.tablet.signer()));
+            assert_eq!(news.removed_by, Some(w.office.signer()));
             assert_eq!(who.list.number(), closed_at, "round {round}");
             restart(who);
             // An older server, and a branch from before the removal.
             assert_eq!(who.follow(&older), Err(Refused::Older));
             let news = who.follow(&branch).unwrap();
-            assert_eq!(news.removed_by, Some(w.tablet.signer()));
+            assert_eq!(news.removed_by, Some(w.office.signer()));
             assert_eq!(who.list.number(), closed_at);
         }
         for edit in [Edit::Refresh, Edit::NewMain] {
@@ -168,7 +168,7 @@ fn whoever_was_removed_can_do_nothing_with_the_own_program() {
             assert_eq!(made, Err(CannotLock::OtherSigner));
         }
         assert_eq!(obeys(&w.vps, &w.phone.keys.signing), Err(Refused::Removed));
-        assert_eq!(obeys(&w.vps, &w.tablet.keys.signing), Err(Refused::Removed));
+        assert_eq!(obeys(&w.vps, &w.office.keys.signing), Err(Refused::Removed));
         let locked = lock(&w.vps, &own_key, Kind::Entry, 1, "after");
         assert_eq!(locked, Err(CannotLock::OtherKey));
         let new = SessionKey::new(&w.vps.list, &copy.id, &w.vps.keys.signing);
@@ -204,8 +204,8 @@ fn a_new_start_does_not_take_words_that_the_user_replaced() {
     let second = RecoveryKey::random();
     w.mac.change(&mut w.server, Edit::NewWords(&second));
     let theirs = RecoveryKey::random();
-    let gone = [w.mac.signer(), w.tablet.signer()];
-    remove_all(&mut w.phone, &mut w.server, &gone, Some(&theirs));
+    let gone = [w.mac.signer(), w.phone.signer()];
+    remove_all(&mut w.office, &mut w.server, &gone, Some(&theirs));
     w.mac.follow(&w.server).unwrap();
     // The last ones that the Mac set itself are fine.
     let good = w
@@ -232,16 +232,16 @@ fn a_repair_that_stopped_in_the_middle_blames_no_device() {
     server.catch_up(&links).unwrap();
     let server = ServerState::from_bytes(&server.to_bytes()).unwrap();
     // A device says that the part is missing, and blames nobody.
-    let view = w.tablet.view(&server);
-    let followed = w.tablet.list.follow(&w.tablet.keys, &view, None).unwrap();
+    let view = w.office.view(&server);
+    let followed = w.office.list.follow(&w.office.keys, &view, None).unwrap();
     assert_eq!(followed.parts, Parts::Missing);
     let refused = server.restore(&w.words).unwrap_err();
     let blames_the_mac = refused == Refused::BadPartFrom(Box::new(w.mac.signer()));
     assert!(!blames_the_mac, "it says: {refused}");
 }
 
-/// The Mac has the newest list. The tablet was off, and does not know that the
-/// phone was removed. Everybody is honest but the phone, and the tablet repairs
+/// The Mac has the newest list. The office computer was off, and does not know that the
+/// phone was removed. Everybody is honest but the phone, and the office computer repairs
 /// the server first. The comments and docs/security.md speak only of a removed
 /// device that is first.
 #[test]
@@ -254,7 +254,7 @@ fn after_a_backup_a_good_device_can_undo_a_removal_and_others_notice_it() {
     w.mac.change(&mut w.server, Edit::NewWords(&second));
     w.vps.follow(&w.server).unwrap();
     w.server = ServerState::from_bytes(&backup).unwrap();
-    w.tablet.change(&mut w.server, Edit::Refresh);
+    w.office.change(&mut w.server, Edit::Refresh);
     for who in [&mut w.mac, &mut w.vps] {
         assert_eq!(who.follow(&w.server), Err(Refused::OtherMembers));
     }
@@ -266,29 +266,29 @@ fn after_a_backup_a_good_device_can_undo_a_removal_and_others_notice_it() {
     assert!(w.server.restore(&w.words).is_ok());
 }
 
-/// The phone calls `catch_up` with a link of its own, although the server lost
+/// The office computer calls `catch_up` with a link of its own, although the server lost
 /// nothing. Nobody gets a letter. The next change of anybody repairs it.
 #[test]
 fn a_link_without_its_parts_does_no_lasting_harm() {
     let mut w = World::new();
     let copy = Copy::new(&w.vps, &["one"]);
-    let change = w.phone.make(Edit::NewMain);
+    let change = w.office.make(Edit::NewMain);
     w.server.catch_up(&[change.link().to_bytes()]).unwrap();
-    for who in [&mut w.mac, &mut w.tablet] {
+    for who in [&mut w.mac, &mut w.phone] {
         let news = who.follow(&w.server).unwrap();
         assert_eq!((news.parts, news.refresh), (Parts::Missing, false));
         assert!(!who.list.has_main_key());
     }
-    let watch = somebody(Who::Device, "watch").1;
+    let watch = somebody(Who::Phone, "watch").1;
     w.mac.change(&mut w.server, Edit::Add(&watch));
-    let news = w.tablet.follow(&w.server).unwrap();
+    let news = w.phone.follow(&w.server).unwrap();
     assert_eq!(news.parts, Parts::Good);
     let old = w.server.restore(&w.words).unwrap();
-    for list in [&w.mac.list, &w.tablet.list, &old] {
+    for list in [&w.mac.list, &w.phone.list, &old] {
         assert_eq!(copy.read(list).unwrap(), ["one"]);
     }
     // An own change with the same link brings the parts too.
-    let change = w.phone.make(Edit::Refresh);
+    let change = w.office.make(Edit::Refresh);
     let mut server = w.server.clone();
     assert_eq!(server.apply(&change.to_bytes()), Err(Refused::OtherMembers));
 }
@@ -319,9 +319,9 @@ fn a_forgotten_command_of_a_removed_device_does_not_run() {
 fn a_device_that_came_after_the_backup_can_repair_the_server() {
     let mut w = World::new();
     let backup = w.server.to_bytes();
-    let mut laptop = w.mac.pair(&mut w.server, Who::Device, "laptop");
+    let mut laptop = w.mac.pair(&mut w.server, Who::Computer, "laptop");
     let words = RecoveryKey::random();
-    let gone = [w.mac.signer(), w.phone.signer(), w.tablet.signer()];
+    let gone = [w.mac.signer(), w.phone.signer(), w.office.signer()];
     remove_all(&mut laptop, &mut w.server, &gone, Some(&words));
     w.vps.follow(&w.server).unwrap();
     let copy = Copy::new(&w.vps, &["one"]);

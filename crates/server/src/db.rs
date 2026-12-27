@@ -1,0 +1,701 @@
+//! All SQLite access. Each write finishes before the server replies.
+
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+
+use essorun_connection::{Problem, limits as wire, put_part};
+use essorun_core::{
+    entry::{Kind, SealedEntry},
+    envelope::SessionEnvelope,
+    id::Id,
+    members::ServerState,
+};
+use rusqlite::{Connection, Error, ErrorCode, OptionalExtension, Transaction, params};
+
+use crate::limits;
+
+const STEPS: &[&str] = &[
+    "
+    CREATE TABLE members (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        bytes BLOB NOT NULL
+    ) STRICT;
+    CREATE TABLE settings (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        restoring INTEGER NOT NULL
+    ) STRICT;
+    INSERT INTO settings VALUES (1, 0);
+    CREATE TABLE machine_owners (
+        machine TEXT NOT NULL UNIQUE, signer BLOB NOT NULL UNIQUE,
+        PRIMARY KEY (machine, signer)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE confirmations (
+        member TEXT PRIMARY KEY, bytes BLOB NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    ",
+    "
+    CREATE TABLE sessions (
+        machine TEXT, session TEXT,
+        tip BLOB, tip_key BLOB, state_number BLOB, state_key BLOB,
+        PRIMARY KEY (machine, session)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE envelopes (
+        machine TEXT, session TEXT, key BLOB, bytes BLOB NOT NULL,
+        PRIMARY KEY (machine, session, key),
+        FOREIGN KEY (machine, session) REFERENCES sessions ON DELETE CASCADE
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE entries (
+        machine TEXT, session TEXT, number BLOB, bytes BLOB NOT NULL,
+        PRIMARY KEY (machine, session, number),
+        FOREIGN KEY (machine, session) REFERENCES sessions ON DELETE CASCADE
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE states (
+        machine TEXT, session TEXT, bytes BLOB NOT NULL,
+        PRIMARY KEY (machine, session),
+        FOREIGN KEY (machine, session) REFERENCES sessions ON DELETE CASCADE
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE deleted (
+        machine TEXT, session TEXT, PRIMARY KEY (machine, session)
+    ) STRICT, WITHOUT ROWID;
+    ",
+];
+
+pub(crate) struct Db {
+    db: Connection,
+    folder: PathBuf,
+}
+
+fn io_error(error: Error) -> io::Error {
+    io::Error::other(match error.sqlite_error_code() {
+        Some(ErrorCode::DiskFull) => "The server disk is full.",
+        _ => "The server could not open or upgrade its database.",
+    })
+}
+
+fn problem(error: Error) -> Problem {
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DiskFull) => Problem::DiskFull,
+        Some(ErrorCode::ConstraintViolation) => Problem::Invalid,
+        _ => Problem::Storage,
+    }
+}
+
+impl Db {
+    pub fn open(folder: &Path) -> io::Result<Self> {
+        let path = folder.join("server.db");
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other(
+                "The server database must be a regular file.",
+            ));
+        }
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        let mut db = Connection::open(path).map_err(io_error)?;
+        db.busy_timeout(limits::DB_WAIT).map_err(io_error)?;
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(io_error)?;
+        let version = usize::try_from(version).unwrap_or(usize::MAX);
+        if version > STEPS.len() {
+            return Err(io::Error::other(
+                "This database needs a newer server program.",
+            ));
+        }
+        db.pragma_update(None, "journal_mode", "WAL")
+            .map_err(io_error)?;
+        db.pragma_update(None, "journal_size_limit", limits::WAL_BYTES)
+            .map_err(io_error)?;
+        db.pragma_update(None, "synchronous", "FULL")
+            .map_err(io_error)?;
+        db.pragma_update(None, "fullfsync", true)
+            .map_err(io_error)?;
+        db.pragma_update(None, "checkpoint_fullfsync", true)
+            .map_err(io_error)?;
+        db.pragma_update(None, "foreign_keys", true)
+            .map_err(io_error)?;
+        db.pragma_update(None, "secure_delete", false)
+            .map_err(io_error)?;
+        for (index, step) in STEPS.iter().enumerate().skip(version) {
+            let tx = db.transaction().map_err(io_error)?;
+            tx.execute_batch(step).map_err(io_error)?;
+            tx.pragma_update(None, "user_version", (index + 1) as i64)
+                .map_err(io_error)?;
+            tx.commit().map_err(io_error)?;
+        }
+        let this = Self {
+            db,
+            folder: folder.into(),
+        };
+        this.prepare_reserve();
+        Ok(this)
+    }
+
+    pub fn load(&self) -> io::Result<(Option<ServerState>, bool)> {
+        let bytes: Option<Vec<u8>> = self
+            .db
+            .query_row("SELECT bytes FROM members", [], |row| row.get(0))
+            .optional()
+            .map_err(io_error)?;
+        let state = bytes
+            .as_deref()
+            .map(ServerState::from_bytes)
+            .transpose()
+            .map_err(|_| io::Error::other("The saved list of devices cannot be read."))?;
+        let restoring = self
+            .db
+            .query_row("SELECT restoring FROM settings", [], |row| row.get(0))
+            .map_err(io_error)?;
+        Ok((state, restoring))
+    }
+
+    #[allow(clippy::useless_conversion)]
+    fn free(&self) -> Option<u64> {
+        let disk = nix::sys::statvfs::statvfs(&self.folder).ok()?;
+        Some(u64::from(disk.fragment_size()).saturating_mul(u64::from(disk.blocks_available())))
+    }
+
+    fn reserve_path(&self) -> PathBuf {
+        self.folder.join("reserve")
+    }
+
+    fn prepare_reserve(&self) {
+        let path = self.reserve_path();
+        if path.exists() || self.free().unwrap_or(0) < limits::DISK_FLOOR + limits::DISK_RESERVE {
+            return;
+        }
+        let result = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)?;
+            let zeros = [0; limits::RESERVE_CHUNK];
+            for _ in 0..limits::DISK_RESERVE / zeros.len() as u64 {
+                file.write_all(&zeros)?;
+            }
+            file.sync_all()
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn wal_bytes(&self) -> Result<u64, Problem> {
+        match fs::metadata(self.folder.join("server.db-wal")) {
+            Ok(file) => Ok(file.len()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(_) => Err(Problem::Storage),
+        }
+    }
+
+    fn trim_wal(&self) -> Result<u64, Problem> {
+        let wal = self.wal_bytes()?;
+        let limit = limits::WAL_BYTES as u64;
+        if wal >= limit || (wal > 0 && self.free().unwrap_or(0) < limit) {
+            // A backup may hold a read transaction. Never wait for it with
+            // the service lock held.
+            self.db
+                .busy_timeout(std::time::Duration::ZERO)
+                .map_err(problem)?;
+            let result = self
+                .db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            self.db.busy_timeout(limits::DB_WAIT).map_err(problem)?;
+            result.map_err(problem)?;
+        }
+        self.wal_bytes()
+    }
+
+    fn room_in_wal(&self, bytes: usize, ceiling: u64) -> Result<u64, Problem> {
+        let wal = self.trim_wal()?;
+        if wal.saturating_add(bytes as u64) >= ceiling {
+            return Err(Problem::DiskFull);
+        }
+        Ok(wal)
+    }
+
+    fn room_for_copy(&self, bytes: usize) -> Result<(), Problem> {
+        let wal = self.room_in_wal(bytes, limits::COPY_WAL_LIMIT)?;
+        // Until a checkpoint succeeds these bytes can occupy both files.
+        let disk = self.free().unwrap_or(0).saturating_sub(wal);
+        let pragma = |name| {
+            self.db
+                .pragma_query_value(None, name, |row| row.get::<_, i64>(0))
+                .map_err(problem)
+                .and_then(|value| u64::try_from(value).map_err(|_| Problem::Storage))
+        };
+        let reusable = pragma("freelist_count")?.saturating_mul(pragma("page_size")?);
+        if disk.saturating_add(reusable) < limits::DISK_FLOOR
+            || disk < (bytes as u64).saturating_add(limits::WAL_ROOM)
+        {
+            return Err(Problem::DiskFull);
+        }
+        self.prepare_reserve();
+        Ok(())
+    }
+
+    fn change<T>(
+        &mut self,
+        critical: bool,
+        operation: impl Fn(&Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, Problem> {
+        let reserve = self.reserve_path();
+        let mut apply = || -> rusqlite::Result<T> {
+            let tx = self.db.transaction()?;
+            let result = operation(&tx)?;
+            tx.commit()?;
+            Ok(result)
+        };
+        match apply() {
+            Err(error) if critical && error.sqlite_error_code() == Some(ErrorCode::DiskFull) => {
+                let _ = fs::remove_file(reserve);
+                apply().map_err(problem)
+            }
+            result => result.map_err(problem),
+        }
+    }
+
+    pub fn close_for_restore(&mut self) -> Result<(), Problem> {
+        self.change(true, |tx| {
+            tx.execute("UPDATE settings SET restoring = 1", [])?;
+            Ok(())
+        })
+    }
+
+    pub fn save_members(
+        &mut self,
+        state: &ServerState,
+        open: bool,
+        reset: bool,
+    ) -> Result<(), Problem> {
+        let bytes = state.to_bytes();
+        #[cfg(test)]
+        test_cut("members/before-write");
+        self.change(true, |tx| {
+            for machine in state.head().machines() {
+                tx.execute(
+                    "INSERT INTO machine_owners VALUES (?1, ?2) ON CONFLICT(machine, signer) DO NOTHING",
+                    params![machine.id.as_str(), machine.device.signer.to_bytes()],
+                )?;
+            }
+            tx.execute("INSERT OR REPLACE INTO members VALUES (1, ?1)", [&bytes])?;
+            if reset {
+                tx.execute("DELETE FROM confirmations", [])?;
+            } else {
+                let mut query = tx.prepare_cached("SELECT member FROM confirmations")?;
+                let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+                let roster = state.head();
+                let mut stale = Vec::new();
+                for row in rows {
+                    let member = row?;
+                    if !roster
+                        .devices()
+                        .iter()
+                        .chain(roster.machines())
+                        .any(|m| m.id.as_str() == member)
+                    {
+                        stale.push(member);
+                    }
+                }
+                for member in stale {
+                    tx.execute("DELETE FROM confirmations WHERE member = ?1", [member])?;
+                }
+            }
+            if open {
+                tx.execute("UPDATE settings SET restoring = 0", [])?;
+            }
+            #[cfg(test)]
+            test_cut("members/before-commit");
+            Ok(())
+        })?;
+        #[cfg(test)]
+        test_cut("members/after-commit");
+        Ok(())
+    }
+
+    pub fn words_page(&self, offset: u64) -> Result<Vec<u8>, Problem> {
+        let start = i64::try_from(offset)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Problem::Invalid)?;
+        let bytes: Vec<u8> = self
+            .db
+            .query_row(
+                "SELECT substr(bytes, ?1, ?2) FROM members",
+                params![start, wire::PAGE as i64],
+                |row| row.get(0),
+            )
+            .map_err(problem)?;
+        let mut page = Vec::with_capacity(bytes.len() + 1);
+        let more = bytes.len() == wire::PAGE;
+        page.push(u8::from(more));
+        page.extend_from_slice(&bytes[..bytes.len() - usize::from(more)]);
+        Ok(page)
+    }
+
+    pub fn confirm(&mut self, member: &Id, bytes: &[u8]) -> Result<(), Problem> {
+        self.room_in_wal(bytes.len(), limits::COPY_WAL_LIMIT + limits::WAL_ROOM)?;
+        self.change(false, |tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO confirmations VALUES (?1, ?2)",
+                params![member.as_str(), bytes],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn confirmations(&self) -> Result<Vec<u8>, Problem> {
+        self.page("SELECT bytes FROM confirmations ORDER BY member", [])
+    }
+
+    fn deleted(&self, machine: &Id, session: &Id) -> Result<bool, Problem> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM deleted WHERE machine = ?1 AND session = ?2)",
+                params![machine.as_str(), session.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(problem)
+    }
+
+    pub fn envelope(&mut self, envelope: &SessionEnvelope, bytes: &[u8]) -> Result<bool, Problem> {
+        let (machine, session) = (&envelope.machine, &envelope.session);
+        if self.deleted(machine, session)? {
+            return Err(Problem::Deleted);
+        }
+        let key = envelope.key.to_bytes();
+        let args = params![machine.as_str(), session.as_str(), key];
+        let saved: Option<Vec<u8>> = self
+            .db
+            .query_row(
+                "SELECT bytes FROM envelopes WHERE machine = ?1 AND session = ?2 AND key = ?3",
+                args,
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(problem)?;
+        if let Some(saved) = saved {
+            return if saved == bytes {
+                Ok(false)
+            } else {
+                Err(Problem::Invalid)
+            };
+        }
+        self.room_for_copy(bytes.len())?;
+        self.change(false, |tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO sessions(machine, session) VALUES (?1, ?2)",
+                params![machine.as_str(), session.as_str()],
+            )?;
+            tx.execute(
+                "INSERT INTO envelopes VALUES (?1, ?2, ?3, ?4)",
+                params![machine.as_str(), session.as_str(), key, bytes],
+            )?;
+            Ok(true)
+        })
+    }
+
+    pub fn entry(
+        &mut self,
+        machine: &Id,
+        entry: &SealedEntry,
+        bytes: &[u8],
+    ) -> Result<bool, Problem> {
+        let session = &entry.session;
+        if self.deleted(machine, session)? {
+            return Err(Problem::Deleted);
+        }
+        if entry.number == 0 {
+            return Err(Problem::Invalid);
+        }
+        let number = entry.number.to_be_bytes();
+        let key = entry.key.to_bytes();
+        let state = entry.kind == Kind::Info;
+        let cursor = if state { "state_number" } else { "tip" };
+        let latest: Option<[u8; 8]> = self
+            .db
+            .query_row(
+                &format!("SELECT {cursor} FROM sessions WHERE machine = ?1 AND session = ?2"),
+                params![machine.as_str(), session.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(problem)?
+            .flatten();
+        let latest = latest.map_or(0, u64::from_be_bytes);
+        if state && entry.number < latest {
+            return Err(Problem::OlderState);
+        }
+        let has_key: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM envelopes WHERE machine = ?1 AND session = ?2 AND key = ?3)",
+            params![machine.as_str(), session.as_str(), key], |row| row.get(0),
+        ).map_err(problem)?;
+        if !has_key {
+            return Err(Problem::Missing);
+        }
+        if !state && entry.number > latest.saturating_add(1) {
+            return Err(Problem::Gap);
+        }
+
+        if entry.number <= latest {
+            let unchanged = if state {
+                self.db.query_row(
+                    "SELECT bytes = ?3 FROM states WHERE machine = ?1 AND session = ?2",
+                    params![machine.as_str(), session.as_str(), bytes], |row| row.get(0),
+                )
+            } else {
+                self.db.query_row(
+                    "SELECT bytes = ?4 FROM entries WHERE machine = ?1 AND session = ?2 AND number = ?3",
+                    params![machine.as_str(), session.as_str(), number, bytes], |row| row.get(0),
+                )
+            }.map_err(problem)?;
+            if unchanged {
+                return Ok(false);
+            }
+        }
+
+        self.room_for_copy(bytes.len())?;
+        #[cfg(test)]
+        test_cut("entry/before-write");
+        self.change(false, |tx| {
+            if state {
+                tx.execute("INSERT OR REPLACE INTO states VALUES (?1, ?2, ?3)",
+                    params![machine.as_str(), session.as_str(), bytes])?;
+                tx.execute("UPDATE sessions SET state_number = ?3, state_key = ?4 WHERE machine = ?1 AND session = ?2",
+                    params![machine.as_str(), session.as_str(), number, key])?;
+            } else {
+                tx.execute("INSERT OR REPLACE INTO entries VALUES (?1, ?2, ?3, ?4)",
+                    params![machine.as_str(), session.as_str(), number, bytes])?;
+                if entry.number >= latest {
+                    tx.execute("UPDATE sessions SET tip = ?3, tip_key = ?4 WHERE machine = ?1 AND session = ?2",
+                        params![machine.as_str(), session.as_str(), number, key])?;
+                }
+            }
+            #[cfg(test)]
+            test_cut("entry/before-commit");
+            Ok(())
+        })?;
+        #[cfg(test)]
+        test_cut("entry/after-commit");
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_fixture(
+        &mut self,
+        machine: &Id,
+        session: &Id,
+        key: essorun_core::keys::KeyName,
+        numbers: std::ops::RangeInclusive<u64>,
+        seal: impl Fn(u64) -> Vec<u8>,
+    ) -> Result<(), Problem> {
+        self.change(false, |tx| {
+            let mut insert = tx.prepare_cached("INSERT INTO entries VALUES (?1, ?2, ?3, ?4)")?;
+            for number in numbers.clone() {
+                insert.execute(params![
+                    machine.as_str(),
+                    session.as_str(),
+                    number.to_be_bytes(),
+                    seal(number)
+                ])?;
+            }
+            tx.execute(
+                "UPDATE sessions SET tip = ?3, tip_key = ?4 WHERE machine = ?1 AND session = ?2",
+                params![
+                    machine.as_str(),
+                    session.as_str(),
+                    numbers.end().to_be_bytes(),
+                    key.to_bytes()
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn knows_session(&self, machine: &Id, session: &Id) -> Result<bool, Problem> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE machine = ?1 AND session = ?2
+              UNION ALL SELECT 1 FROM deleted WHERE machine = ?1 AND session = ?2)",
+                params![machine.as_str(), session.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(problem)
+    }
+
+    pub fn delete(&mut self, machine: &Id, session: &Id) -> Result<bool, Problem> {
+        if self.deleted(machine, session)? {
+            return Ok(false);
+        }
+        self.room_in_wal(0, limits::COPY_WAL_LIMIT + limits::WAL_ROOM)?;
+        self.change(false, |tx| {
+            tx.execute(
+                "INSERT INTO deleted VALUES (?1, ?2)",
+                params![machine.as_str(), session.as_str()],
+            )?;
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE machine = ?1 AND session = ?2)",
+                params![machine.as_str(), session.as_str()],
+                |row| row.get(0),
+            )
+        })
+    }
+
+    pub fn clean_up(&mut self) -> Result<bool, Problem> {
+        let place: Option<(String, String)> = self.db.query_row(
+            "SELECT machine, session FROM sessions JOIN deleted USING (machine, session) LIMIT 1",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(problem)?;
+        let Some((machine, session)) = place else {
+            return Ok(false);
+        };
+        self.room_in_wal(0, limits::COPY_WAL_LIMIT)?;
+        self.change(false, |tx| {
+            let entries = tx.execute(
+                "DELETE FROM entries WHERE machine = ?1 AND session = ?2 AND number IN
+                    (SELECT number FROM entries WHERE machine = ?1 AND session = ?2 ORDER BY number LIMIT ?3)",
+                params![machine, session, limits::DELETE_BATCH as i64],
+            )?;
+            let left = limits::DELETE_BATCH - entries;
+            if left > 0 {
+                let envelopes = tx.execute(
+                    "DELETE FROM envelopes WHERE machine = ?1 AND session = ?2 AND key IN
+                        (SELECT key FROM envelopes WHERE machine = ?1 AND session = ?2 ORDER BY key LIMIT ?3)",
+                    params![machine, session, left as i64],
+                )?;
+                if envelopes < left {
+                    // With the history and envelopes gone, only the saved state can cascade.
+                    tx.execute("DELETE FROM sessions WHERE machine = ?1 AND session = ?2", params![machine, session])?;
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    pub fn entries(&self, machine: &Id, session: &Id, after: u64) -> Result<Vec<u8>, Problem> {
+        if self.deleted(machine, session)? {
+            return Ok(vec![0]);
+        }
+        self.page("SELECT bytes FROM entries WHERE machine = ?1 AND session = ?2 AND number > ?3 ORDER BY number",
+            params![machine.as_str(), session.as_str(), after.to_be_bytes()])
+    }
+
+    pub fn envelopes(&self, machine: &Id, session: &Id, after: &[u8]) -> Result<Vec<u8>, Problem> {
+        if self.deleted(machine, session)? {
+            return Ok(vec![0]);
+        }
+        self.page("SELECT bytes FROM envelopes WHERE machine = ?1 AND session = ?2 AND key > ?3 ORDER BY key",
+            params![machine.as_str(), session.as_str(), after])
+    }
+
+    pub fn state(&self, machine: &Id, session: &Id) -> Result<Vec<u8>, Problem> {
+        if self.deleted(machine, session)? {
+            return Err(Problem::Missing);
+        }
+        self.db
+            .query_row(
+                "SELECT bytes FROM states WHERE machine = ?1 AND session = ?2",
+                params![machine.as_str(), session.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(problem)?
+            .ok_or(Problem::Missing)
+    }
+
+    pub fn inventory(&self, machine: &Id, after: &str) -> Result<Vec<u8>, Problem> {
+        let mut query = self
+            .db
+            .prepare_cached(
+                "SELECT session, tip, tip_key, state_number, state_key FROM sessions
+             WHERE machine = ?1 AND session > ?2 AND NOT EXISTS
+                (SELECT 1 FROM deleted WHERE deleted.machine = sessions.machine AND deleted.session = sessions.session)
+             ORDER BY session",
+            )
+            .map_err(problem)?;
+        let mut rows = query
+            .query(params![machine.as_str(), after])
+            .map_err(problem)?;
+        let mut out = vec![0];
+        let mut count = 0;
+        while let Some(row) = rows.next().map_err(problem)? {
+            if count == wire::PAGE_ROWS {
+                out[0] = 1;
+                break;
+            }
+            let mut item = row
+                .get_ref(0)
+                .map_err(problem)?
+                .as_str()
+                .map_err(|_| Problem::Storage)?
+                .as_bytes()
+                .to_vec();
+            for column in [1, 3] {
+                let number: Option<[u8; 8]> = row.get(column).map_err(problem)?;
+                let key: Option<[u8; 24]> = row.get(column + 1).map_err(problem)?;
+                item.extend_from_slice(&number.unwrap_or_default());
+                item.extend_from_slice(&key.unwrap_or_default());
+            }
+            put_part(&mut out, &item);
+            count += 1;
+        }
+        Ok(out)
+    }
+
+    fn page(&self, sql: &str, args: impl rusqlite::Params) -> Result<Vec<u8>, Problem> {
+        let mut query = self.db.prepare_cached(sql).map_err(problem)?;
+        let mut rows = query.query(args).map_err(problem)?;
+        let mut out = vec![0];
+        for count in 0..=wire::PAGE_ROWS {
+            let Some(row) = rows.next().map_err(problem)? else {
+                break;
+            };
+            let bytes = row
+                .get_ref(0)
+                .map_err(problem)?
+                .as_blob()
+                .map_err(|_| Problem::Storage)?;
+            if bytes.len() > wire::ENTRY {
+                return Err(Problem::Storage);
+            }
+            if count > 0 && (count == wire::PAGE_ROWS || out.len() + 4 + bytes.len() > wire::PAGE) {
+                out[0] = 1;
+                break;
+            }
+            put_part(&mut out, bytes);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+fn test_cut(step: &str) {
+    if std::env::var("ESSORUN_FIXTURE_CUT").as_deref() != Ok(step) {
+        return;
+    }
+    let folder = PathBuf::from(std::env::var_os("ESSORUN_FIXTURE_FOLDER").unwrap());
+    fs::write(folder.join("cut"), step).unwrap();
+    // The test process is the only one stopped here. Its parent kills it.
+    loop {
+        std::thread::park();
+    }
+}
+
+#[cfg(test)]
+impl Db {
+    pub(crate) fn synchronous_for_test(&self) -> i64 {
+        self.db
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap()
+    }
+}

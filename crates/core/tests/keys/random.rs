@@ -1,7 +1,8 @@
-//! Games with random steps. The bad side has a phone of the user, a laptop that
-//! was removed before, everybody that these two add, and the server. It shows
-//! branches, goes back to backups, and signs strange links. After each step the
-//! goals must hold. The seeds are fixed, so a failed game fails again.
+//! Games with random steps. The bad side has a computer or a phone of the user,
+//! one of the same kind that was removed before, everybody that these two add, and
+//! the server. It shows branches, goes back to backups, and signs strange links.
+//! After each step the goals must hold. The seeds are fixed, so a failed game fails
+//! again.
 
 use std::collections::{HashMap, HashSet};
 
@@ -10,14 +11,14 @@ use essorun_core::{
     devices::{DeviceList, Edit, Kind},
     id::Id,
     keys::{DeviceKeys, Signer},
-    members::{Members, ServerState, ServerView},
+    members::{ServerState, ServerView},
     recovery::RecoveryKey,
 };
 
 use crate::{
     commands::{obeys, runs},
     floods::new_member,
-    forge::{Forged, LETTER, Link, M, main_secret, private},
+    forge::{COMPUTER, Cut, Forged, LETTER, Link, M, MACHINE, PHONE, main_secret, private},
     sessions::Session,
     strange_bytes::Noise,
     world::{Person, World, somebody},
@@ -28,7 +29,6 @@ const STEPS: usize = 25;
 /// A device or machine that is not in the wrong hands.
 struct Good {
     person: Person,
-    kind: Kind,
     /// Everybody who was in the list once, and then not.
     gone: HashSet<[u8; 32]>,
     /// The sessions that it could open once.
@@ -40,9 +40,11 @@ struct Game {
     /// All that the server can show. The first one is what it goes on with.
     branches: Vec<ServerState>,
     good: Vec<Good>,
-    phone: Person,
+    stolen: Person,
     bad: Vec<DeviceKeys>,
     bad_words: Vec<RecoveryKey>,
+    /// All words that the user ever had.
+    words: Vec<RecoveryKey>,
     /// Every main key that the bad side knows.
     secrets: HashSet<[u8; 32]>,
     changes: Vec<Vec<u8>>,
@@ -57,6 +59,10 @@ struct Count {
     honest: u32,
     strange: u32,
     accepted: u32,
+    /// Links of a phone that a computer may make, and how many of them came after
+    /// more than 20 others.
+    only_for_phones: u32,
+    in_long_chains: u32,
     new_starts: u32,
     complete: u32,
 }
@@ -67,8 +73,22 @@ fn signers(list: &DeviceList) -> HashSet<Signer> {
     everybody.map(|m| m.device.signer).collect()
 }
 
-/// A link that follows this one and changes nothing.
-fn after(head: &Members) -> Forged {
+/// The letter for the words that this server has.
+fn letter_for_words(server: &ServerState) -> Vec<u8> {
+    let bytes = server.to_bytes();
+    let mut cut = Cut(&bytes[1..]);
+    for _ in 0..cut.number(4) {
+        cut.part();
+    }
+    let mut parts = Cut(cut.part());
+    parts.part();
+    parts.part().to_vec()
+}
+
+/// A link that follows the newest one and changes nothing. Everything private in it
+/// is rubbish, but not the letter for the words.
+fn after(server: &ServerState) -> Forged {
+    let head = server.head();
     let link = Link::read(head.to_bytes());
     Forged {
         link: Link {
@@ -78,50 +98,54 @@ fn after(head: &Members) -> Forged {
             ..link
         },
         copy: vec![1; 50],
-        words_letter: vec![1; 50],
+        words_letter: letter_for_words(server),
         letters: Vec::new(),
     }
 }
 
 impl Game {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, stolen: Kind) -> Self {
         let mut w = World::new();
-        let laptop = w.mac.pair(&mut w.server, Kind::Device, "laptop");
+        if seed % 2 == 1 {
+            // A rule must also hold after a long time.
+            (0..20).for_each(|_| w.mac.change(&mut w.server, Edit::Refresh));
+        }
+        let old = w.mac.pair(&mut w.server, stolen, "old");
         let backup = w.server.clone();
-        w.mac.remove(&mut w.server, laptop.signer());
+        w.mac.remove(&mut w.server, old.signer());
         let mut names = HashMap::new();
-        for person in [&w.mac, &w.phone, &w.tablet, &w.vps, &laptop] {
+        for person in [&w.mac, &w.phone, &w.office, &w.vps, &old] {
             names.insert(person.signer(), person.known.name.as_str().to_owned());
         }
+        let (stolen, other) = match stolen {
+            Kind::Phone => (w.phone, w.office),
+            _ => (w.office, w.phone),
+        };
         let mut game = Self {
             noise: Noise(10_000_000 * (seed + 1)),
             secrets: HashSet::new(),
             sessions: vec![Session::new(&w.vps, &["hello"])],
             bad: Vec::new(),
             bad_words: Vec::new(),
+            words: vec![w.words],
             branches: vec![w.server, backup],
             changes: Vec::new(),
             names,
             good: Vec::new(),
-            phone: w.phone,
+            stolen,
             count: Count::default(),
         };
-        for (person, kind) in [
-            (w.mac, Kind::Device),
-            (w.tablet, Kind::Device),
-            (w.vps, Kind::Machine),
-        ] {
+        for person in [w.mac, other, w.vps] {
             let (gone, opened) = (HashSet::new(), HashSet::new());
             game.good.push(Good {
                 person,
-                kind,
                 gone,
                 opened,
             });
         }
-        let copy = DeviceKeys::from_secret_bytes(&game.phone.keys.to_secret_bytes());
-        game.steal(copy.unwrap(), &game.phone.list.clone());
-        game.steal(laptop.keys, &laptop.list);
+        let copy = DeviceKeys::from_secret_bytes(&game.stolen.keys.to_secret_bytes());
+        game.steal(copy.unwrap(), &game.stolen.list.clone());
+        game.steal(old.keys, &old.list);
         for at in 0..game.good.len() {
             game.show(at, 0);
         }
@@ -220,16 +244,27 @@ impl Game {
             }
             _ => Edit::Refresh,
         };
-        let change = match person.list.change(signing, edit) {
+        let mut change = person.list.change(signing, edit);
+        if change == Err(CannotLock::NeedsComputer) {
+            assert_eq!(person.known.kind, Kind::Phone);
+            change = person.list.change(signing, Edit::Refresh);
+        }
+        let change = match change {
             Err(CannotLock::WordsNeeded) => {
                 let (signers, words) = (&bad[..], Some(&words));
                 person.make(Edit::Remove { signers, words })
             }
-            change => change.expect("an honest device can always make a change"),
+            Err(CannotLock::PartMissing) => {
+                // The bad computer gave it nothing. It waits for a good one.
+                assert_eq!(person.known.kind, Kind::Phone);
+                return;
+            }
+            change => change.expect("an honest computer can always make a change"),
         };
         let change = change.to_bytes();
         self.count.honest += 1;
         self.branches[branch].apply(&change).unwrap();
+        self.words.push(words);
         self.names.insert(pi.1.device.signer, "pi".to_owned());
         self.changes.push(change);
         self.learn(&self.branches[branch].clone());
@@ -243,32 +278,124 @@ impl Game {
 
     fn strange_change(&mut self) {
         let branch = self.noise.below(self.branches.len());
-        let mut forged = after(self.branches[branch].head());
-        let by = match self.noise.below(4) {
-            0 => self.noise.below(self.bad.len()),
-            _ => 0,
+        let server = self.branches[branch].clone();
+        let mut forged = after(&server);
+        let kind = |by: usize| {
+            let signer = self.bad[by].signing.signer();
+            let mut devices = server.head().devices().iter();
+            devices.find(|m| m.device.signer == signer).map(|m| m.kind)
         };
+        let there = (0..self.bad.len()).filter(|by| kind(*by).is_some());
+        let there = there.collect::<Vec<_>>();
+        let by = match self.noise.below(4) {
+            // Also somebody who may do nothing at all.
+            0 => self.noise.below(self.bad.len()),
+            _ if there.is_empty() => 0,
+            _ => there[self.noise.below(there.len())],
+        };
+        let by_phone = kind(by) == Some(Kind::Phone);
         let mut words = None;
-        for _ in 0..=self.noise.below(2) {
-            self.spoil(&mut forged, by, &mut words);
-        }
-        if self.noise.below(4) != 0 {
-            let secret = self.noise.bytes(32).try_into().unwrap();
-            forged.set_main(forged.link.epoch + 1, &secret);
-            self.secrets.insert(secret);
-            if self.noise.below(2) == 0 {
-                let letter = self.noise.below(forged.letters.len());
-                forged.letters[letter] = self.noise.bytes(80);
+        if by_phone && self.noise.below(2) == 0 {
+            self.harm(&mut forged, by, &mut words);
+        } else {
+            // A device may do a lot, so not every link is wrong.
+            for _ in 0..self.noise.below(if by_phone { 2 } else { 3 }) {
+                self.spoil(&mut forged, by, &mut words);
+            }
+            if !by_phone {
+                forged.words_letter = vec![1; 50];
+            }
+            if !by_phone && self.noise.below(4) != 0 {
+                self.new_main(&mut forged);
+                if self.noise.below(2) == 0 {
+                    let letter = self.noise.below(forged.letters.len());
+                    forged.letters[letter] = self.noise.bytes(80);
+                }
             }
         }
         let change = forged.sign(&self.bad[by].signing, words.as_ref());
-        self.bad_words.extend(words);
         self.count.strange += 1;
         if self.branches[branch].apply(&change).is_ok() {
             self.count.accepted += 1;
             self.changes.push(change);
+            self.bad_words.extend(words);
             self.learn(&self.branches[branch].clone());
+        } else if by_phone && self.counts_from_a_computer(&server, &forged, by, words.as_ref()) {
+            self.count.only_for_phones += 1;
+            self.count.in_long_chains += u32::from(server.head().number() > 20);
         }
+    }
+
+    fn new_main(&mut self, forged: &mut Forged) {
+        let secret = self.noise.bytes(32).try_into().unwrap();
+        forged.set_main(forged.link.epoch + 1, &secret);
+        self.secrets.insert(secret);
+    }
+
+    /// One thing that a phone must not do. The rest of the link is good.
+    fn harm(&mut self, forged: &mut Forged, by: usize, words: &mut Option<RecoveryKey>) {
+        let what = self.noise.below(8);
+        let one = self.noise.below(forged.link.devices.len());
+        let signing = &self.bad[by].signing;
+        let link = &mut forged.link;
+        match what {
+            0 | 1 if link.devices[one].signer != signing.signer().to_bytes() => {
+                link.devices.remove(one);
+            }
+            2 => link.machines.clear(),
+            3 => link.machines[0] = new_member(MACHINE, signing),
+            4 => link.devices.push(new_member(COMPUTER, signing)),
+            5 => forged.words_letter = self.noise.bytes(80),
+            _ => {}
+        }
+        // Whoever removes a device needs a new main key, and maybe new words.
+        if matches!(what, 0 | 1 | 6) {
+            let new = RecoveryKey::random();
+            forged.link.set_words(&new, signing);
+            *words = Some(new);
+        }
+        if matches!(what, 0 | 1 | 6 | 7) {
+            let letter = forged.words_letter.clone();
+            self.new_main(forged);
+            if self.noise.below(2) == 0 {
+                // The words then open an older main key than the one that counts.
+                forged.words_letter = letter;
+            }
+        }
+    }
+
+    /// Would everybody take the same link from a good computer? Then nothing but
+    /// the rule for phones refused it.
+    fn counts_from_a_computer(
+        &self,
+        server: &ServerState,
+        forged: &Forged,
+        by: usize,
+        words: Option<&RecoveryKey>,
+    ) -> bool {
+        let old = Link::read(server.head().to_bytes());
+        let bad = self.bad[by].signing.signer().to_bytes();
+        self.good[..2].iter().any(|good| {
+            let signing = &good.person.keys.signing;
+            let me = signing.signer().to_bytes();
+            let mut forged = forged.clone();
+            let link = &mut forged.link;
+            for (now, old) in [
+                (&mut link.devices, &old.devices),
+                (&mut link.machines, &old.machines),
+            ] {
+                for new in now.iter_mut().filter(|m| !old.contains(m)) {
+                    if new.added_by == bad {
+                        new.added_by = me;
+                    }
+                }
+            }
+            if link.words != old.words {
+                link.words_by = me;
+            }
+            let change = forged.sign(signing, words);
+            server.clone().apply(&change).is_ok()
+        })
     }
 
     fn spoil(&mut self, forged: &mut Forged, by: usize, words: &mut Option<RecoveryKey>) {
@@ -277,7 +404,7 @@ impl Game {
         let one = self.noise.below(link.devices.len());
         let id = Id::random();
         let old = self.noise.below(self.bad.len());
-        match self.noise.below(13) {
+        match self.noise.below(14) {
             0 => {
                 // Its own lock key next to a good device.
                 let keys = DeviceKeys::random();
@@ -289,17 +416,19 @@ impl Game {
             }
             1 => {
                 let keys = DeviceKeys::random();
-                let new = M::new(id.as_str(), keys.id(), &self.bad[by].signing);
+                let kind = [COMPUTER, PHONE][self.noise.below(2)];
+                let new = M::new(kind, id.as_str(), keys.id(), &self.bad[by].signing);
                 link.devices.push(new);
                 self.bad.push(keys);
             }
             // Somebody who was removed.
             2 | 3 => {
                 let old = self.bad[old].id();
-                let new = M::new(id.as_str(), old, &self.bad[by].signing);
+                let new = |kind| M::new(kind, id.as_str(), old, &self.bad[by].signing);
                 match self.noise.below(3) {
-                    0 => link.machines.push(new),
-                    _ => link.devices.push(new),
+                    0 => link.machines.push(new(MACHINE)),
+                    1 => link.devices.push(new(PHONE)),
+                    _ => link.devices.push(new(COMPUTER)),
                 }
             }
             4 if link.devices.len() > 1 => drop(link.devices.remove(one)),
@@ -318,13 +447,13 @@ impl Game {
                 let id = old.map_or(id.as_str().to_owned(), |old| {
                     String::from_utf8(old.id.to_vec()).unwrap()
                 });
-                let new = M::new(&id, keys.id(), &self.bad[by].signing);
+                let new = M::new(MACHINE, &id, keys.id(), &self.bad[by].signing);
                 link.machines.push(new);
                 self.bad.push(keys);
             }
             8 => {
                 // More than one at once.
-                let new = [(); 2].map(|()| new_member(&self.bad[by].signing));
+                let new = [(); 2].map(|()| new_member(MACHINE, &self.bad[by].signing));
                 link.machines.extend(new);
             }
             9 => {
@@ -336,6 +465,7 @@ impl Game {
                 let device = link.devices.remove(one);
                 link.machines.push(device);
             }
+            12 => link.devices[one].kind = [COMPUTER, PHONE][self.noise.below(2)],
             _ => link.devices[one].name = [1; 32],
         }
     }
@@ -370,7 +500,7 @@ impl Game {
                 let all = self.branches.clone();
                 let links = all
                     .iter()
-                    .flat_map(|one| one.view(self.phone.signer(), 0).links);
+                    .flat_map(|one| one.view(self.stolen.signer(), 0).links);
                 let links = links.collect::<Vec<_>>();
                 let some = (0..=self.noise.below(3)).map(|_| links[self.noise.below(links.len())]);
                 let links = some.collect();
@@ -388,8 +518,32 @@ impl Game {
         }
     }
 
+    /// A phone takes nobody and no words away from the user, and brings no
+    /// computer, whatever the server does. The words always open the main key.
+    fn check_phone(&self) {
+        let good = self.good.iter().map(|good| good.person.signer());
+        let good = good.collect::<Vec<_>>();
+        for branch in &self.branches {
+            let head = branch.head();
+            let everybody = head.devices().iter().chain(head.machines());
+            let everybody = everybody.map(|m| (m.device.signer, m.kind));
+            let everybody = everybody.collect::<HashMap<_, _>>();
+            assert!(good.iter().all(|signer| everybody.contains_key(signer)));
+            let mut others = everybody.iter().filter(|(who, _)| !good.contains(who));
+            assert!(others.all(|(_, kind)| *kind != Kind::Computer));
+            for words in &self.bad_words {
+                assert_eq!(branch.restore(words), Err(Refused::OtherKey));
+            }
+            let mut words = self.words.iter();
+            assert!(words.any(|words| branch.restore(words).is_ok()));
+        }
+    }
+
     /// The goals.
     fn check(&mut self, every_session: bool) {
+        if self.stolen.known.kind == Kind::Phone {
+            self.check_phone();
+        }
         for good in &mut self.good {
             let (person, name) = (&good.person, good.person.known.name.as_str());
             let now = signers(&person.list);
@@ -404,7 +558,7 @@ impl Game {
                 let main = main_secret(&person.list);
                 assert!(!self.secrets.contains(&main), "the bad side reads {name}");
             }
-            if good.kind == Kind::Device {
+            if person.known.kind.is_device() {
                 // Nobody has the name of somebody else.
                 for signer in &now {
                     let shown = person.name_of(*signer);
@@ -424,7 +578,7 @@ impl Game {
                 }
             }
             // Nobody who was removed gives an order.
-            if good.kind == Kind::Machine {
+            if person.known.kind == Kind::Machine {
                 let there = now.contains(&person.signer());
                 for bad in &self.bad {
                     let is_device = person.list.members().devices().iter();
@@ -437,11 +591,14 @@ impl Game {
         }
     }
 
-    /// The user finds out, and takes any good device. After this everything
-    /// works, and everything that this device had is there.
+    /// The user finds out, and takes any good computer. After this everything
+    /// works, and everything that this computer had is there.
     fn finish(mut self) -> Count {
-        let can_act = |game: &mut Self, at| game.show(at, 0);
-        let fixer = match (can_act(&mut self, 0), can_act(&mut self, 1)) {
+        let mut can_act = |at: usize| {
+            let kind = self.good[at].person.known.kind;
+            self.show(at, 0) && kind == Kind::Computer
+        };
+        let fixer = match (can_act(0), can_act(1)) {
             (true, _) => 0,
             (_, true) => 1,
             _ => {
@@ -474,12 +631,12 @@ impl Game {
         for good in std::mem::take(&mut self.good) {
             let (mut who, first) = (good.person, &mut everybody[0]);
             match who.follow(&server) {
-                Ok(news) if news.removed_by.is_none() => {
-                    if news.refresh {
-                        who.change(&mut server, Edit::Refresh);
-                    }
-                }
+                Ok(news) if news.removed_by.is_none() => {}
                 _ => who = first.pair_again(&mut server, &who),
+            }
+            // It can know more than the first one, also when it is paired again.
+            if who.follow(&server).unwrap().refresh {
+                who.change(&mut server, Edit::Refresh);
             }
             everybody.push(who);
         }
@@ -488,7 +645,7 @@ impl Game {
             assert!(!news.refresh);
             assert_eq!(who.list.members(), server.head());
         }
-        let watch = everybody[0].pair(&mut server, Kind::Device, "watch");
+        let watch = everybody[0].pair(&mut server, Kind::Phone, "watch");
         let vps = everybody.last_mut().unwrap();
         vps.follow(&server).unwrap();
         let new = Session::new(vps, &["new"]);
@@ -515,13 +672,13 @@ impl Game {
         self.count
     }
 
-    /// The bad side removed all good devices, or the server shows them something
+    /// The bad side removed all good computers, or the server shows them something
     /// else. The user starts again with the Mac.
     fn start_again(&mut self) {
         let mac = &mut self.good[0].person;
         if self.noise.below(2) == 0 {
             // It makes itself new at the same time.
-            (mac.keys, mac.known) = somebody(Kind::Device, "mac");
+            (mac.keys, mac.known) = somebody(Kind::Computer, "mac");
         }
         let server = mac.start_again(&RecoveryKey::random()).unwrap();
         self.count.new_starts += 1;
@@ -529,12 +686,12 @@ impl Game {
     }
 }
 
-fn play(seeds: std::ops::Range<u64>) {
+fn play(seeds: std::ops::Range<u64>, stolen: Kind) {
     let (mut all, games) = (Count::default(), seeds.end - seeds.start);
     let games = u32::try_from(games).unwrap();
     for seed in seeds {
         println!("game {seed}");
-        let mut game = Game::new(seed);
+        let mut game = Game::new(seed, stolen);
         for step in 1..=STEPS {
             println!("step {step}");
             game.step();
@@ -544,28 +701,40 @@ fn play(seeds: std::ops::Range<u64>) {
         all.honest += one.honest;
         all.strange += one.strange;
         all.accepted += one.accepted;
+        all.only_for_phones += one.only_for_phones;
+        all.in_long_chains += one.in_long_chains;
         all.new_starts += one.new_starts;
         all.complete += one.complete;
     }
     println!("{all:?}");
     assert!(all.honest > games && all.strange > 5 * games);
-    assert!(all.accepted > games && all.new_starts > games / 10);
+    assert!(all.accepted > games && all.new_starts >= games / 10);
     assert!(all.complete > 0);
+    if stolen == Kind::Phone {
+        assert!(all.only_for_phones > 2 * games && all.in_long_chains > games);
+    }
 }
 
 #[test]
-fn nobody_who_was_removed_comes_back_in_random_games() {
-    play(0..10);
+fn nobody_who_was_removed_comes_back_in_games_with_a_stolen_computer() {
+    play(0..10, Kind::Computer);
 }
 
-/// The same with other games, so that both halves run at the same time.
+/// The same with a phone, so that both run at the same time. Here nobody good is
+/// ever removed.
 #[test]
-fn nobody_who_was_removed_comes_back_in_more_random_games() {
-    play(10..20);
+fn a_stolen_phone_takes_nothing_away_in_random_games() {
+    play(10..20, Kind::Phone);
 }
 
 #[test]
 #[ignore = "takes some minutes"]
-fn nobody_who_was_removed_comes_back_in_very_many_random_games() {
-    play(20..220);
+fn nobody_comes_back_in_very_many_games_with_a_stolen_computer() {
+    play(20..120, Kind::Computer);
+}
+
+#[test]
+#[ignore = "takes some minutes"]
+fn a_stolen_phone_takes_nothing_away_in_very_many_games() {
+    play(120..220, Kind::Phone);
 }

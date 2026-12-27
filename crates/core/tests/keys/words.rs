@@ -11,7 +11,7 @@ use essorun_core::{
 };
 
 use crate::{
-    forge::{Forged, main_secret},
+    forge::{Copy, Forged, main_secret},
     sessions::Session,
     world::{World, somebody, start},
 };
@@ -51,7 +51,7 @@ fn the_server_cannot_make_up_a_chain_for_the_words() {
     let w = World::new();
     // It starts a chain with its own words, and puts the ones of the user in.
     let own = RecoveryKey::random();
-    let (server_device, _) = start("mac", &own);
+    let (server_device, _) = start(Kind::Computer, "mac", &own);
     let signing = &server_device.keys.signing;
     let known = &server_device.known;
     let change = DeviceList::start(known, signing, &own).unwrap();
@@ -81,43 +81,71 @@ fn the_server_cannot_make_up_a_chain_for_the_words() {
     assert_eq!(main_secret(&old), secret);
 }
 
-/// Nobody else sees what is in the letter for the
-/// words. The next change writes it again.
+/// Nobody else sees what is in the letter for the words. A computer in the wrong
+/// hands can spoil it, and a phone only the copy. The next change of a good
+/// device writes both again.
 #[test]
-fn a_bad_phone_cannot_make_the_words_useless() {
+fn a_bad_device_cannot_make_the_words_useless() {
     let garbage = vec![1; 120];
-    for spoil in [
-        |forged: &mut Forged, garbage: &Vec<u8>| forged.words_letter.clone_from(garbage),
-        |forged: &mut Forged, garbage: &Vec<u8>| forged.copy.clone_from(garbage),
-    ] {
+    for by_phone in [false, true] {
         let mut w = World::new();
         let session = Session::new(&w.vps, &["hello"]);
         w.mac.change(&mut w.server, Edit::NewMain);
-        w.phone.follow(&w.server).unwrap();
-        let mut forged = Forged::of(&w.phone.make(Edit::Refresh));
-        spoil(&mut forged, &garbage);
-        let change = forged.sign(&w.phone.keys.signing, None);
+        let (bad, good) = match by_phone {
+            true => (&mut w.phone, &mut w.office),
+            false => (&mut w.office, &mut w.mac),
+        };
+        bad.follow(&w.server).unwrap();
+        let mut forged = Forged::of(&bad.make(Edit::Refresh));
+        match by_phone {
+            true => forged.copy.clone_from(&garbage),
+            false => forged.words_letter.clone_from(&garbage),
+        }
+        let change = forged.sign(&bad.keys.signing, None);
         w.server.apply(&change).unwrap();
-        let read = w.server.restore(&w.words);
-        match read {
+        match w.server.restore(&w.words) {
             // Only the copy is bad. The present main key is there.
             Ok(old) => {
-                assert!(!old.is_complete() && old.has_main_key());
+                assert!(by_phone && !old.is_complete() && old.has_main_key());
                 assert_eq!(session.read(&old), Err(Refused::KeyMissing));
             }
             Err(why) => {
-                let by = Box::new(w.phone.signer());
-                assert_eq!(why, Refused::BadPartFrom(by));
+                assert!(!by_phone);
+                assert_eq!(why, Refused::BadPartFrom(Box::new(bad.signer())));
             }
         }
-        let phone = w.phone.signer();
-        w.tablet.follow(&w.server).unwrap();
-        w.tablet.remove(&mut w.server, phone);
+        good.follow(&w.server).unwrap();
+        good.remove(&mut w.server, bad.signer());
         let old = w.server.restore(&w.words).unwrap();
         assert!(old.is_complete());
         assert_eq!(session.read(&old).unwrap(), ["hello"]);
-        assert_eq!(old, w.tablet.list);
+        assert_eq!(old, good.list);
     }
+}
+
+/// The office computer spoils the letter for the words, and hides it from the phone.
+/// The phone must keep it, and is not the one to blame. A computer writes it again.
+#[test]
+fn a_phone_is_not_blamed_for_the_letter_that_it_keeps() {
+    let mut w = World::new();
+    let mut forged = Forged::of(&w.office.make(Edit::Refresh));
+    let main = main_secret(&w.office.list);
+    let mut copy = Copy::open(&main, &forged.copy);
+    forged.words_letter = vec![1; 80];
+    copy.for_words.clone_from(&forged.words_letter);
+    forged.copy = copy.lock(&main);
+    let change = forged.sign(&w.office.keys.signing, None);
+    w.server.apply(&change).unwrap();
+    let bad = Err(Refused::BadPartFrom(Box::new(w.office.signer())));
+    assert_eq!(w.server.restore(&w.words), bad);
+    w.phone.follow(&w.server).unwrap();
+    for _ in 0..2 {
+        w.phone.change(&mut w.server, Edit::Refresh);
+        assert_eq!(w.server.restore(&w.words), bad);
+    }
+    w.mac.follow(&w.server).unwrap();
+    w.mac.change(&mut w.server, Edit::Refresh);
+    assert_eq!(w.server.restore(&w.words).unwrap(), w.mac.list);
 }
 
 #[test]
@@ -144,7 +172,7 @@ fn new_words_end_the_old_ones() {
 #[test]
 fn a_server_never_starts_without_the_letter_for_the_words() {
     let words = RecoveryKey::random();
-    let (keys, known) = somebody(Kind::Device, "mac");
+    let (keys, known) = somebody(Kind::Computer, "mac");
     let change = DeviceList::start(&known, &keys.signing, &words).unwrap();
     let server = ServerState::start(&change.to_bytes()).unwrap();
     assert!(server.restore(&words).is_ok());
@@ -240,10 +268,10 @@ fn everybody_hears_that_somebody_used_the_words() {
     };
     let first = use_words(&mut w);
     let words = RecoveryKey::random();
-    w.tablet.change(&mut w.server, Edit::NewWords(&words));
+    w.office.change(&mut w.server, Edit::NewWords(&words));
     w.words = words;
     let second = use_words(&mut w);
-    w.tablet.change(&mut w.server, Edit::NewMain);
+    w.office.change(&mut w.server, Edit::NewMain);
     w.server = ServerState::from_bytes(&w.server.to_bytes()).unwrap();
     let server = w.server.clone();
     for person in w.everybody() {

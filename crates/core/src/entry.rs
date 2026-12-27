@@ -343,7 +343,7 @@ mod tests {
     fn only_the_daemon_can_write() {
         let mut t = Try::new();
         let good = t.lock(41, Kind::Entry, b"good");
-        let (phone, _) = t.mac.add(Who::Device, "phone");
+        let (phone, _) = t.mac.add(Who::Phone, "phone");
         let (pi, _) = t.mac.add(Who::Machine, "pi");
         for by in [&phone.signing, &pi.signing, &t.mac.keys.signing] {
             let made_up = t.forge(&good, by);
