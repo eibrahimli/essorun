@@ -255,6 +255,32 @@ pub enum Edit<'a> {
     Refresh,
 }
 
+impl Chain {
+    pub(crate) fn check_confirmation(&self, bytes: &[u8]) -> Result<(Id, Agreement), Refused> {
+        let mut reader = Reader::new(bytes);
+        reader.version()?;
+        let signature = Signature::from_bytes(reader.array()?);
+        let content = reader.rest();
+        let id = reader.id()?;
+        let mut members = self.head().roster.everybody();
+        let who = members.find(|m| m.id == id).ok_or(Refused::UnknownDevice)?;
+        who.device.signer.check(CONFIRMED, content, &signature)?;
+        let number = u64::from_be_bytes(reader.array()?);
+        let name = MembersName::read(&mut reader)?;
+        reader.end()?;
+        let agreement = if name == self.head().name() {
+            Agreement::Same
+        } else if self.knows(name) {
+            Agreement::Behind
+        } else if number > self.head().number() {
+            Agreement::Ahead
+        } else {
+            Agreement::Different
+        };
+        Ok((id, agreement))
+    }
+}
+
 impl DeviceList {
     pub fn members(&self) -> &Members {
         self.chain.head()
@@ -638,27 +664,7 @@ impl DeviceList {
     }
 
     pub fn check_confirmation(&self, bytes: &[u8]) -> Result<(Id, Agreement), Refused> {
-        let mut reader = Reader::new(bytes);
-        reader.version()?;
-        let signature = Signature::from_bytes(reader.array()?);
-        let content = reader.rest();
-        let id = reader.id()?;
-        let mut members = self.members().roster.everybody();
-        let who = members.find(|m| m.id == id).ok_or(Refused::UnknownDevice)?;
-        who.device.signer.check(CONFIRMED, content, &signature)?;
-        let number = u64::from_be_bytes(reader.array()?);
-        let name = MembersName::read(&mut reader)?;
-        reader.end()?;
-        let agreement = if name == self.members().name() {
-            Agreement::Same
-        } else if self.knows(name) {
-            Agreement::Behind
-        } else if number > self.number() {
-            Agreement::Ahead
-        } else {
-            Agreement::Different
-        };
-        Ok((id, agreement))
+        self.chain.check_confirmation(bytes)
     }
 
     /// To save it where only this program can read it (decision 0031).

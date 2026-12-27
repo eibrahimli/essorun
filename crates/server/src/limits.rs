@@ -1,0 +1,64 @@
+//! Server limits. The limits on wire bodies are in essorun_connection.
+
+use std::time::Duration;
+
+/// Give a small private network room for devices, machines, and pairing.
+pub const CONNECTIONS: usize = 64;
+/// Leave other addresses places to connect during a burst.
+pub const PER_ADDRESS: usize = 16;
+/// Keep slots free for known peers when strangers open connections.
+pub const UNKNOWN: usize = 16;
+/// Remember recent callers with bounded space.
+pub const ADDRESSES: usize = 1024;
+/// Let ordinary pairing and recovery reconnect a few times.
+pub const STRANGER_TRIES: u8 = 8;
+/// Forget a burst of failed logins after a short pause.
+pub const STRANGER_WINDOW: Duration = Duration::from_secs(60);
+/// Delay repeated proofs before checking their signatures.
+pub const STRANGER_PAUSE: Duration = Duration::from_millis(100);
+/// Slow down checks of proofs using the recovery words.
+pub const WORDS_PAUSE: Duration = Duration::from_secs(1);
+/// Keep one try with the words from monopolizing verification.
+pub const WORDS_WINDOW: Duration = Duration::from_secs(3);
+/// A household can pair several people without filling all slots.
+pub const PAIRS: usize = 16;
+/// A stranger can post one offer without taking all the slots.
+pub const PAIRS_PER_SIGNER: usize = 1;
+/// Match the lifetime of a core pairing code.
+pub const PAIR_LIFE: Duration = Duration::from_millis(essorun_core::pairing::COUNTS_FOR as u64);
+/// Allow ordinary pairing while giving others time to remove a device.
+pub const CHANGES: usize = 8;
+/// Reserve some of the shared change allowance for different devices.
+pub const CHANGES_PER_SIGNER: usize = 4;
+/// Use a rolling window so a burst cannot straddle a boundary.
+pub const CHANGE_WINDOW: Duration = Duration::from_secs(60);
+/// A page of signed links and final private parts fits a change-sized frame.
+pub const LINK_ROWS: usize = 32;
+/// Match the number of links a core device sends in one catch-up batch.
+pub const CATCH_UP_LINKS: usize = 100;
+/// Give smaller control messages room alongside one large command.
+pub const CONTROL_BYTES: usize = essorun_connection::limits::COMMAND + 32 * 1024;
+/// Leave room for one change-sized reply or several small replies.
+pub const BULK_BYTES: usize = essorun_connection::limits::CHANGE + 4;
+/// Bound the overhead of many small messages for one reader.
+pub const WAITING_FRAMES: usize = 32;
+/// Limit outstanding commands per device without storing their bodies.
+pub const COMMANDS_PER_DEVICE: usize = 8;
+/// A live command must leave the server promptly.
+pub const COMMAND_LIFE: Duration = Duration::from_secs(30);
+/// Allow a connected machine time to finish a longer request.
+pub const ROUTE_LIFE: Duration = Duration::from_secs(10 * 60);
+/// Leave room for SQLite to write locked entries and its journal.
+pub const DISK_FLOOR: u64 = 24 * 1024 * 1024;
+/// This allocated file can be freed for changes and deletions in an emergency.
+pub const DISK_RESERVE: u64 = 8 * 1024 * 1024;
+/// Allocate the reserve without making an equally large memory buffer.
+pub const RESERVE_CHUNK: usize = 64 * 1024;
+/// Keep old WAL allocation modest so the free-space check stays meaningful.
+pub const WAL_BYTES: i64 = 4 * 1024 * 1024;
+/// On a busy disk, fail a competing SQLite write within one heartbeat.
+pub const DB_WAIT: Duration = Duration::from_secs(2);
+/// Local administration only needs a verb or short consent.
+pub const ADMIN_LINE: usize = 64;
+/// An administrator may inspect status while a start is waiting for consent.
+pub const ADMIN_CONNECTIONS: usize = 4;

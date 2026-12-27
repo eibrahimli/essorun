@@ -964,6 +964,12 @@ impl ServerState {
     /// For a member that has the links up to `number`. 0 gives all of them, for
     /// a new device or machine.
     pub fn view(&self, member: Signer, number: u64) -> ServerView<'_> {
+        self.view_page(member, number, usize::MAX).0
+    }
+
+    /// Like `view`, but holds at most `limit` links. Private parts and uses of
+    /// the words come only on the last page.
+    pub fn view_page(&self, member: Signer, number: u64, limit: usize) -> (ServerView<'_>, bool) {
         let links = self.chain.links();
         let known = usize::try_from(number).unwrap_or(usize::MAX);
         // Whoever left sees the link that says so, and none after it.
@@ -973,15 +979,30 @@ impl ServerState {
         };
         let last = links.iter().rposition(is_there);
         let end = last.map_or(links.len(), |last| links.len().min(last + 2));
-        let links = links[known.min(end - 1)..end].iter();
-        let parts = self.parts.as_ref();
+        let start = known.min(end - 1);
+        let page_end = end.min(start.saturating_add(limit.max(1)));
+        let more = page_end != end;
+        let links = links[start..page_end].iter();
+        let parts = if more { None } else { self.parts.as_ref() };
         let letter = parts.and_then(|parts| parts.letter_for(self.head(), member));
-        ServerView {
-            links: links.map(|link| link.to_bytes()).collect(),
-            letter,
-            copy: letter.and_then(|_| parts.map(|parts| parts.copy.as_slice())),
-            let_ins: self.let_ins.iter().map(|(_, bytes)| &**bytes).collect(),
-        }
+        let let_ins = if more { &[][..] } else { &self.let_ins[..] };
+        (
+            ServerView {
+                links: links.map(|link| link.to_bytes()).collect(),
+                letter,
+                copy: letter.and_then(|_| parts.map(|parts| parts.copy.as_slice())),
+                let_ins: let_ins.iter().map(|(_, bytes)| &**bytes).collect(),
+            },
+            more,
+        )
+    }
+
+    /// Checks a signed confirmation against the current list.
+    pub fn check_confirmation(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(Id, crate::devices::Agreement), Refused> {
+        self.chain.check_confirmation(bytes)
     }
 
     /// Lets somebody in who has the words. There is only one at a time, and the
