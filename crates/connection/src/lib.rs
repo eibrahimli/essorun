@@ -13,6 +13,8 @@
 //! before sending another. News may arrive between a request and its reply.
 //! Commands carry an entire core locked command. Ok gives a 16-byte route.
 //! ForwardCommand, Answer, and ForwardAnswer put that route before locked bytes.
+//! A route stays available when its machine reconnects. ForwardAnswer with
+//! only the route means the route expired or the membership list ended it.
 //! The server cannot promise the deadline of a command.
 //! Bytes arriving on a slow frame also show that the other end is alive.
 //!
@@ -62,6 +64,10 @@ pub enum Error {
     Invalid,
     #[error("The connection timed out.")]
     Timeout,
+    #[error("The server did not reply in time. The outcome is not known.")]
+    OutcomeUnknown,
+    #[error("Too many places changed while waiting for the server.")]
+    NewsFull,
     #[error("The three recovery words did not match.")]
     WrongWords,
     #[error("The server program is older than this client.")]
@@ -249,12 +255,21 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     }
 
     pub async fn read(&mut self, state: State) -> Result<Frame, Error> {
+        self.read_before(state, None).await
+    }
+
+    async fn read_before(
+        &mut self,
+        state: State,
+        reply_by: Option<Instant>,
+    ) -> Result<Frame, Error> {
         fill(
             &mut self.stream,
             &mut self.header[..4],
             &mut self.header_read,
             &mut self.progress,
             limits::IDLE,
+            reply_by,
         )
         .await?;
         let size = u32::from_be_bytes(self.header[..4].try_into().unwrap()) as usize;
@@ -267,6 +282,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             &mut self.header_read,
             &mut self.progress,
             limits::PROGRESS,
+            reply_by,
         )
         .await?;
         let kind = Kind::try_from(self.header[4])?;
@@ -283,6 +299,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             &mut self.body_read,
             &mut self.progress,
             limits::PROGRESS,
+            reply_by.filter(|_| !kind.is_reply()),
         )
         .await?;
         self.header_read = 0;
@@ -297,12 +314,24 @@ async fn fill(
     used: &mut usize,
     progress: &mut Instant,
     first: std::time::Duration,
+    reply_by: Option<Instant>,
 ) -> Result<(), Error> {
     while *used < bytes.len() {
         let wait = if *used == 0 { first } else { limits::PROGRESS };
-        let n = timeout_at(*progress + wait, stream.read(&mut bytes[*used..]))
+        let step = *progress + wait;
+        let deadline = reply_by.map_or(step, |reply| step.min(reply));
+        if reply_by == Some(deadline) && Instant::now() >= deadline {
+            return Err(Error::OutcomeUnknown);
+        }
+        let n = timeout_at(deadline, stream.read(&mut bytes[*used..]))
             .await
-            .map_err(|_| Error::Timeout)??;
+            .map_err(|_| {
+                if reply_by == Some(deadline) {
+                    Error::OutcomeUnknown
+                } else {
+                    Error::Timeout
+                }
+            })??;
         if n == 0 {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }

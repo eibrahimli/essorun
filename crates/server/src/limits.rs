@@ -48,28 +48,35 @@ pub const LINK_ROWS: usize = 32;
 pub const CATCH_UP_LINKS: usize = 100;
 /// Give smaller control messages room alongside one large command.
 pub const CONTROL_BYTES: usize = essorun_connection::limits::COMMAND + 32 * 1024;
-/// Leave room for one change-sized reply or several small replies.
-pub const BULK_BYTES: usize = essorun_connection::limits::DATA + 4;
+/// Keep replies and route closures deliverable even when forwarding is full.
+pub const REPLY_FRAMES: usize = 16;
+/// Allow one large reply and leave space for short replies.
+pub const REPLY_BYTES: usize = essorun_connection::limits::DATA + 4096;
 /// Bound the overhead of many small messages for one reader.
 pub const WAITING_FRAMES: usize = 32;
 /// Limit outstanding commands per device without storing their bodies.
 pub const COMMANDS_PER_DEVICE: usize = 8;
 /// A live command must leave the server promptly.
 pub const COMMAND_LIFE: Duration = Duration::from_secs(30);
-/// Allow a connected machine time to finish a longer request.
-pub const ROUTE_LIFE: Duration = Duration::from_secs(10 * 60);
 /// Leave room for SQLite to write locked entries and its journal.
 pub const DISK_FLOOR: u64 = 24 * 1024 * 1024;
 /// The WAL still needs physical space for new bytes and index pages.
 pub const WAL_ROOM: u64 = 1024 * 1024;
 /// Retry a listener after temporary resource exhaustion.
 pub const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
-/// This allocated file can be freed for changes and deletions in an emergency.
+/// This allocated file can be freed for membership writes in an emergency.
 pub const DISK_RESERVE: u64 = 8 * 1024 * 1024;
 /// Allocate the reserve without making an equally large memory buffer.
 pub const RESERVE_CHUNK: usize = 64 * 1024;
 /// Keep old WAL allocation modest so the free-space check stays meaningful.
 pub const WAL_BYTES: i64 = 4 * 1024 * 1024;
+/// Cap WAL growth from copies when a reader pins a checkpoint.
+pub const COPY_WAL_LIMIT: u64 = 16 * 1024 * 1024;
+/// Keep each cleanup transaction short and leave the lock free between batches.
+pub const DELETE_BATCH: usize = 1000;
+pub const CLEANUP_PAUSE: Duration = Duration::from_millis(10);
+/// Retry a pending deletion once space or the checkpoint becomes available.
+pub const CLEANUP_RETRY: Duration = Duration::from_secs(1);
 /// On a busy disk, fail a competing SQLite write within one heartbeat.
 pub const DB_WAIT: Duration = Duration::from_secs(2);
 /// Local administration only needs a verb or short consent.

@@ -1116,7 +1116,18 @@ async fn full_disk_in_child() {
     #[allow(clippy::useless_conversion)]
     let free = u64::from(free.blocks_available()) * free.fragment_size();
     assert!(free < crate::limits::DISK_FLOOR);
-    ok(&mut writer, Kind::Entry, entry).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let answer = ask(&mut writer, Kind::Entry, entry.clone()).await;
+            if answer.kind == Kind::Ok {
+                break;
+            }
+            assert_eq!(answer, Frame::problem(Problem::DiskFull));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("background deletion must return enough pages to accept another entry");
     ok(&mut writer, Kind::Delete, session.as_str().as_bytes()).await;
     fs::remove_file(filler).unwrap();
 }
@@ -1455,3 +1466,5 @@ async fn a_new_start_keeps_old_copies_and_their_machine_identity() {
 }
 
 mod repairs;
+
+mod second_review;

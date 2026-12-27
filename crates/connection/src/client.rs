@@ -16,8 +16,8 @@ use crate::{
 /// One connection. Drive `receive` while idle to answer heartbeats and get news.
 /// When a request is interrupted, reconnect and check its outcome before retrying.
 pub struct Client {
-    read: Reader<OwnedReadHalf>,
-    write: OwnedWriteHalf,
+    read: Option<Reader<OwnedReadHalf>>,
+    write: Option<OwnedWriteHalf>,
     role: Role,
     state: State,
     last_write: Instant,
@@ -76,8 +76,8 @@ impl Client {
             _ => return Err(Error::Invalid),
         };
         Ok(Self {
-            read,
-            write: send,
+            read: Some(read),
+            write: Some(send),
             role,
             state: match role {
                 Role::Unknown => State::Small,
@@ -117,7 +117,7 @@ impl Client {
 
     async fn flush_heartbeat(&mut self) -> Result<(), Error> {
         if let Some((header, used)) = self.heartbeat.as_mut() {
-            write_part(&mut self.write, header, used).await?;
+            write_part(self.write.as_mut().ok_or(Error::Invalid)?, header, used).await?;
             self.heartbeat = None;
             self.last_write = Instant::now();
         }
@@ -128,11 +128,11 @@ impl Client {
         self.heartbeat = Some(([0, 0, 0, 1, kind as u8], 0));
     }
 
-    async fn incoming(&mut self) -> Result<Frame, Error> {
+    async fn incoming(&mut self, reply_by: Option<Instant>) -> Result<Frame, Error> {
         loop {
             self.flush_heartbeat().await?;
             let frame = tokio::select! {
-                frame = self.read.read(self.state) => frame?,
+                frame = self.read.as_mut().ok_or(Error::Invalid)?.read_before(self.state, reply_by) => frame?,
                 _ = sleep_until(self.last_write + limits::HEARTBEAT) => {
                     self.heartbeat(Kind::Ping);
                     continue;
@@ -157,11 +157,17 @@ impl Client {
         if let Some(frame) = self.news.take() {
             return Ok(frame);
         }
-        let frame = self.incoming().await?;
-        if !frame.kind.is_news() {
-            return Err(Error::Invalid);
+        match self.incoming(None).await {
+            Ok(frame) if frame.kind.is_news() => Ok(frame),
+            Ok(_) => {
+                self.close();
+                Err(Error::Invalid)
+            }
+            Err(error) => {
+                self.close();
+                Err(error)
+            }
         }
-        Ok(frame)
     }
 
     /// Send a first link after checking the three recovery words locally.
@@ -183,10 +189,12 @@ impl Client {
             return Err(Error::Invalid);
         }
         self.waiting = true;
-        self.flush_heartbeat().await?;
-        let reply = match self.send_while_reading(&frame).await? {
-            Some(reply) => reply,
-            None => self.reply().await?,
+        let reply = match self.request(&frame).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                self.close();
+                return Err(error);
+            }
         };
         self.waiting = false;
         if frame.kind == Kind::Begin && reply.kind == Kind::Ok && matches!(self.state, State::Small)
@@ -196,14 +204,34 @@ impl Client {
         Ok(reply)
     }
 
+    fn close(&mut self) {
+        self.read = None;
+        self.write = None;
+        self.news = News::default();
+        self.reliable.clear();
+        self.reliable_bytes = 0;
+    }
+
+    async fn request(&mut self, frame: &Frame) -> Result<Frame, Error> {
+        self.flush_heartbeat().await?;
+        if let Some(reply) = self.send_while_reading(frame).await? {
+            return Ok(reply);
+        }
+        let wait = match frame.kind {
+            Kind::Start | Kind::RestoreChange => limits::APPROVAL_REPLY,
+            _ => limits::REPLY,
+        };
+        self.reply(Instant::now() + wait).await
+    }
+
     async fn send_while_reading(&mut self, frame: &Frame) -> Result<Option<Frame>, Error> {
-        let send = write(&mut self.write, frame);
+        let send = write(self.write.as_mut().ok_or(Error::Invalid)?, frame);
         tokio::pin!(send);
         let mut reply = None;
         loop {
             let frame = tokio::select! {
                 sent = &mut send => { sent?; break; }
-                frame = self.read.read(self.state) => frame?,
+                frame = self.read.as_mut().ok_or(Error::Invalid)?.read(self.state) => frame?,
             };
             match frame.kind {
                 Kind::Ping => self.heartbeat = Some(([0, 0, 0, 1, Kind::Pong as u8], 0)),
@@ -221,9 +249,9 @@ impl Client {
         Ok(reply)
     }
 
-    async fn reply(&mut self) -> Result<Frame, Error> {
+    async fn reply(&mut self, deadline: Instant) -> Result<Frame, Error> {
         loop {
-            let frame = self.incoming().await?;
+            let frame = self.incoming(Some(deadline)).await?;
             if frame.kind.is_reply() {
                 return Ok(frame);
             }

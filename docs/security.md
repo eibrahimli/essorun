@@ -2,7 +2,7 @@
 
 Everything you send to an agent, and everything it answers, is locked before it leaves your device or the machine that runs the agent. This is called end-to-end encryption. The server passes messages along but cannot read them.
 
-The choices behind this page are [0008](decisions/0008-private-server.md), [0013](decisions/0013-end-to-end-encryption.md), [0014](decisions/0014-notifications-without-private-text.md), [0051](decisions/0051-choose-the-permission-mode.md), [0052](decisions/0052-permission-modes-for-jobs.md), [0056](decisions/0056-chat-or-terminal.md) and [0067](decisions/0072-a-phone-cannot-remove-devices.md).
+The choices behind this page are [0008](decisions/0008-private-server.md), [0013](decisions/0013-end-to-end-encryption.md), [0014](decisions/0014-notifications-without-private-text.md), [0051](decisions/0051-choose-the-permission-mode.md), [0052](decisions/0052-permission-modes-for-jobs.md), [0056](decisions/0056-chat-or-terminal.md) and [0072](decisions/0072-a-phone-cannot-remove-devices.md).
 
 ## What must be true
 

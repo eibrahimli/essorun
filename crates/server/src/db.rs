@@ -190,8 +190,44 @@ impl Db {
         }
     }
 
+    fn wal_bytes(&self) -> Result<u64, Problem> {
+        match fs::metadata(self.folder.join("server.db-wal")) {
+            Ok(file) => Ok(file.len()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(_) => Err(Problem::Storage),
+        }
+    }
+
+    fn trim_wal(&self) -> Result<u64, Problem> {
+        let wal = self.wal_bytes()?;
+        let limit = limits::WAL_BYTES as u64;
+        if wal >= limit || (wal > 0 && self.free().unwrap_or(0) < limit) {
+            // A backup may hold a read transaction. Never wait for it with
+            // the service lock held.
+            self.db
+                .busy_timeout(std::time::Duration::ZERO)
+                .map_err(problem)?;
+            let result = self
+                .db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            self.db.busy_timeout(limits::DB_WAIT).map_err(problem)?;
+            result.map_err(problem)?;
+        }
+        self.wal_bytes()
+    }
+
+    fn room_in_wal(&self, bytes: usize, ceiling: u64) -> Result<u64, Problem> {
+        let wal = self.trim_wal()?;
+        if wal.saturating_add(bytes as u64) >= ceiling {
+            return Err(Problem::DiskFull);
+        }
+        Ok(wal)
+    }
+
     fn room_for_copy(&self, bytes: usize) -> Result<(), Problem> {
-        let disk = self.free().unwrap_or(0);
+        let wal = self.room_in_wal(bytes, limits::COPY_WAL_LIMIT)?;
+        // Until a checkpoint succeeds these bytes can occupy both files.
+        let disk = self.free().unwrap_or(0).saturating_sub(wal);
         let pragma = |name| {
             self.db
                 .pragma_query_value(None, name, |row| row.get::<_, i64>(0))
@@ -308,6 +344,7 @@ impl Db {
     }
 
     pub fn confirm(&mut self, member: &Id, bytes: &[u8]) -> Result<(), Problem> {
+        self.room_in_wal(bytes.len(), limits::COPY_WAL_LIMIT + limits::WAL_ROOM)?;
         self.change(false, |tx| {
             tx.execute(
                 "INSERT OR REPLACE INTO confirmations VALUES (?1, ?2)",
@@ -500,30 +537,71 @@ impl Db {
         if self.deleted(machine, session)? {
             return Ok(false);
         }
-        self.change(true, |tx| {
+        self.room_in_wal(0, limits::COPY_WAL_LIMIT + limits::WAL_ROOM)?;
+        self.change(false, |tx| {
             tx.execute(
                 "INSERT INTO deleted VALUES (?1, ?2)",
                 params![machine.as_str(), session.as_str()],
             )?;
-            let removed = tx.execute(
-                "DELETE FROM sessions WHERE machine = ?1 AND session = ?2",
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE machine = ?1 AND session = ?2)",
                 params![machine.as_str(), session.as_str()],
+                |row| row.get(0),
+            )
+        })
+    }
+
+    pub fn clean_up(&mut self) -> Result<bool, Problem> {
+        let place: Option<(String, String)> = self.db.query_row(
+            "SELECT machine, session FROM sessions JOIN deleted USING (machine, session) LIMIT 1",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(problem)?;
+        let Some((machine, session)) = place else {
+            return Ok(false);
+        };
+        self.room_in_wal(0, limits::COPY_WAL_LIMIT)?;
+        self.change(false, |tx| {
+            let entries = tx.execute(
+                "DELETE FROM entries WHERE machine = ?1 AND session = ?2 AND number IN
+                    (SELECT number FROM entries WHERE machine = ?1 AND session = ?2 ORDER BY number LIMIT ?3)",
+                params![machine, session, limits::DELETE_BATCH as i64],
             )?;
-            Ok(removed > 0)
+            let left = limits::DELETE_BATCH - entries;
+            if left > 0 {
+                let envelopes = tx.execute(
+                    "DELETE FROM envelopes WHERE machine = ?1 AND session = ?2 AND key IN
+                        (SELECT key FROM envelopes WHERE machine = ?1 AND session = ?2 ORDER BY key LIMIT ?3)",
+                    params![machine, session, left as i64],
+                )?;
+                if envelopes < left {
+                    // With the history and envelopes gone, only the saved state can cascade.
+                    tx.execute("DELETE FROM sessions WHERE machine = ?1 AND session = ?2", params![machine, session])?;
+                }
+            }
+            Ok(true)
         })
     }
 
     pub fn entries(&self, machine: &Id, session: &Id, after: u64) -> Result<Vec<u8>, Problem> {
+        if self.deleted(machine, session)? {
+            return Ok(vec![0]);
+        }
         self.page("SELECT bytes FROM entries WHERE machine = ?1 AND session = ?2 AND number > ?3 ORDER BY number",
             params![machine.as_str(), session.as_str(), after.to_be_bytes()])
     }
 
     pub fn envelopes(&self, machine: &Id, session: &Id, after: &[u8]) -> Result<Vec<u8>, Problem> {
+        if self.deleted(machine, session)? {
+            return Ok(vec![0]);
+        }
         self.page("SELECT bytes FROM envelopes WHERE machine = ?1 AND session = ?2 AND key > ?3 ORDER BY key",
             params![machine.as_str(), session.as_str(), after])
     }
 
     pub fn state(&self, machine: &Id, session: &Id) -> Result<Vec<u8>, Problem> {
+        if self.deleted(machine, session)? {
+            return Err(Problem::Missing);
+        }
         self.db
             .query_row(
                 "SELECT bytes FROM states WHERE machine = ?1 AND session = ?2",
@@ -540,7 +618,9 @@ impl Db {
             .db
             .prepare_cached(
                 "SELECT session, tip, tip_key, state_number, state_key FROM sessions
-             WHERE machine = ?1 AND session > ?2 ORDER BY session",
+             WHERE machine = ?1 AND session > ?2 AND NOT EXISTS
+                (SELECT 1 FROM deleted WHERE deleted.machine = sessions.machine AND deleted.session = sessions.session)
+             ORDER BY session",
             )
             .map_err(problem)?;
         let mut rows = query
