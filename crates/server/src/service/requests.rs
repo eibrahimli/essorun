@@ -75,7 +75,16 @@ impl Service {
         } else if setup && matches!(frame.kind, Start | CatchUp | RestoreChange) {
             return self.setup_request(peer, signer, frame);
         } else if self.restoring {
-            if setup && frame.kind == Links {
+            if matches!(access, Access::Words)
+                && frame.kind == WordsState
+                && self.approval.as_ref().is_some_and(|approval| {
+                    approval.mode == StartMode::New
+                        && Instant::now() < approval.until
+                        && !approval.show.is_closed()
+                })
+            {
+                Some(data(self.db.words_page(number(&frame.body)?)?))
+            } else if setup && frame.kind == Links {
                 if matches!(access, Access::Device(_)) {
                     Some(data(self.links(signer, &frame.body, true)?))
                 } else {

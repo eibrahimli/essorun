@@ -578,6 +578,11 @@ impl Service {
             b"yes"
         };
         if consent != positive {
+            if self.restoring && approval.mode == StartMode::New {
+                self.approval = None;
+                self.send(proposal.peer, Frame::problem(Problem::Forbidden));
+                return ("Declined. The server is still closed for restore.\n", false);
+            }
             approval.declined.insert(proposal.signer);
             approval.staged.remove(&proposal.signer);
             self.send(proposal.peer, Frame::problem(Problem::Forbidden));
@@ -803,6 +808,53 @@ mod tests {
         assert_eq!(reply(), Some(Frame::new(Kind::ForwardAnswer, vec![1; 16])));
         assert!(reply().is_none());
         assert!(service.routes.contains_key(&[2; 16]));
+    }
+
+    #[test]
+    fn a_recovery_page_requires_a_new_start_that_is_still_waiting() {
+        let area = tempfile::tempdir().unwrap();
+        let mut db = Db::open(area.path()).unwrap();
+        let keys = DeviceKeys::random();
+        let words = RecoveryKey::random();
+        let owner = Known {
+            id: Id::random(),
+            device: keys.id(),
+            kind: MemberKind::Computer,
+            name: Name::new("Owner").unwrap(),
+        };
+        let change = DeviceList::start(&owner, &keys.signing, &words).unwrap();
+        let state = ServerState::start(&change.to_bytes()).unwrap();
+        db.save_members(&state, false, false).unwrap();
+        db.close_for_restore().unwrap();
+        let mut service = Service::load(db).unwrap();
+        let (peer, _socket) = service.accept([127, 0, 0, 1].into()).unwrap();
+        let (out, mut reply) = Outbox::recorded();
+        assert_eq!(
+            service.attach(peer, words.public().signer, out).unwrap(),
+            Access::Words
+        );
+        assert!(service.open_approval(StartMode::First).is_err());
+        let (ticket, _prompts, _notices) = service.open_approval(StartMode::New).unwrap();
+        let signer = words.public().signer;
+        assert_eq!(
+            service.proof_delay(peer, Some(signer)),
+            Some(limits::WORDS_PAUSE)
+        );
+        let (another, _socket) = service.accept([127, 0, 0, 1].into()).unwrap();
+        assert_eq!(service.proof_delay(another, Some(signer)), None);
+        let page = |offset: u64| Frame::new(Kind::WordsState, offset.to_be_bytes().into());
+        assert!(service.handle(peer, page(0)));
+        assert_eq!(reply().unwrap().kind, Kind::Data);
+        service.cancel_approval(ticket);
+        assert!(service.handle(peer, page(1)));
+        assert_eq!(reply(), Some(Frame::problem(Problem::Closed)));
+
+        let (_ticket, _prompts, _notices) = service.open_approval(StartMode::New).unwrap();
+        assert!(service.handle(peer, page(0)));
+        assert_eq!(reply().unwrap().kind, Kind::Data);
+        service.approval.as_mut().unwrap().until = Instant::now();
+        assert!(service.handle(peer, page(1)));
+        assert_eq!(reply(), Some(Frame::problem(Problem::Closed)));
     }
 
     #[test]

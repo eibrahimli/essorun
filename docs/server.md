@@ -23,8 +23,8 @@ If one session cannot be copied, the others still are, and `essorun status`
 names the session and the reason. Before sending a batch of entries or a session
 state, the daemon saves how far that part goes. If the server has more than this
 record, the daemon pauses that copy to keep different histories from mixing.
-This can happen after restoring a machine backup or updating from an older
-version that did not keep this record. Pair the machine again to copy all of it.
+This can happen after restoring a machine backup. Pair the machine again to copy
+all of it.
 
 A deleted locked copy can stay in unused parts of the database file until
 those parts are written over.
@@ -56,3 +56,22 @@ writes that may still be missing from the database file.
 For an older database, start with `run --restore` to keep access closed. Then
 use `restore` to review the list and open the server. During first start and new start,
 compare the six words at the device and at the server before you agree.
+
+### When you have only the 24 words
+
+1. After bringing back a backup, run
+   `essorun-server --folder <path> run --restore --listen <address:port>`.
+   If you ran `restore` by mistake on a working server, leave the server
+   running. End any waiting `restore` command before the next step.
+2. In another terminal on the server machine, run
+   `essorun-server --folder <path> new-start`. While it waits, a device can
+   read the saved list with the 24 words that match it.
+3. Use a device that supports recovery. Enter those 24 words on the device
+   and start a new list. Save the new 24 words it gives you.
+4. Compare the six words shown on the device and in the server terminal.
+   If they match, type `yes` in the server terminal. The server opens when it
+   saves the new list. If you type `no` or the ten minutes pass, it stays closed.
+5. Pair the other devices and machines again. They are out of the new list.
+   The device can read the copies the server has. If you brought back a
+   backup, any sessions and entries written after it return when their
+   machine copies them again.
