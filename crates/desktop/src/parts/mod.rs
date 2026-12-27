@@ -7,7 +7,7 @@ mod resize;
 pub(crate) mod tests;
 
 use crate::{
-    app::titlebar_space,
+    app::{TRAFFIC_LIGHTS, titlebar_space},
     list,
     pages::{self, PageView},
 };
@@ -206,8 +206,9 @@ impl Parts {
                     .flex()
                     .items_center()
                     .flex_none()
-                    .pr(px(8.))
-                    .child(titlebar_space().w(px(74.)).h_full())
+                    .pr(px(10.))
+                    // The button has an empty edge of 6, so its icon stands 20 after the lights.
+                    .child(titlebar_space().w(px(TRAFFIC_LIGHTS.end + 14.)).h_full())
                     .child(
                         IconButton::new("show-list", "Show list", Icon::List).on_click(
                             move |_, _, cx| {

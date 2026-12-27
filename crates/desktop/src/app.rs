@@ -22,7 +22,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px, size,
 };
-use std::{path::PathBuf, time::Duration};
+use std::{ops::Range, path::PathBuf, time::Duration};
 
 pub const WIDTH: f32 = 1440.;
 pub const HEIGHT: f32 = 900.;
@@ -194,13 +194,17 @@ fn window_options(memory: &Memory, cx: &App) -> WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("Essorun".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(14.), px(11.))),
+            // Their middle is the middle of the row of tabs.
+            traffic_light_position: Some(point(px(TRAFFIC_LIGHTS.start), px(10.))),
         }),
         app_owns_titlebar_drag: true,
         window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
         ..WindowOptions::default()
     }
 }
+
+/// Where the three buttons of the window begin and end. macOS 26 made them 14 points large.
+pub const TRAFFIC_LIGHTS: Range<f32> = 14. ..74.;
 
 pub fn titlebar_space() -> impl IntoElement + Styled {
     canvas(

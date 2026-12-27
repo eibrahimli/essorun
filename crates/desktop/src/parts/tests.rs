@@ -48,8 +48,8 @@ fn show_list_is_centred_between_the_lights_and_the_first_tab() {
         assert_eq!(button.size, hide.size);
         assert_eq!(button.center().y, px(17.));
         assert_eq!(button.center().y, first.center().y);
-        assert_eq!(button.left() - px(66.), px(8.));
-        assert_eq!(first.left() - button.right(), px(8.));
+        assert_eq!(button.left() - px(app::TRAFFIC_LIGHTS.end), px(14.));
+        assert_eq!(first.left() - button.right(), px(10.));
 
         window.click("show-list", cx);
         assert!(window.try_find("show-list").is_none());
