@@ -7,9 +7,14 @@ CREATE TABLE attachments (
     size INTEGER NOT NULL,
     received INTEGER NOT NULL DEFAULT 0,
     created INTEGER NOT NULL,
+    -- When the last piece came.
+    touched INTEGER,
+    -- 1: It was never used and has to go. The file is removed first.
+    discarded INTEGER NOT NULL DEFAULT 0 CHECK (discarded IN (0, 1)),
     -- A kind is set only after the whole file has been saved.
     kind TEXT,
     message TEXT REFERENCES messages (id) ON DELETE CASCADE,
     position INTEGER
 ) STRICT;
 CREATE INDEX attachments_of_message ON attachments (message, position);
+CREATE INDEX discarded_uploads ON attachments (id) WHERE discarded;

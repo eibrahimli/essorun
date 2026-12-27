@@ -11,7 +11,7 @@ use std::{
 };
 
 use essorun_core::{
-    api::{FileInfo, Moment},
+    api::{FileInfo, FileKind, Moment},
     attachments::{self, MESSAGE_BYTES, PIECE_BYTES},
     id::Id,
 };
@@ -27,13 +27,29 @@ use crate::{Error, Result};
 const UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
 const UPLOAD_COUNT: u32 = 256;
 const DAY: i64 = 86_400_000;
+const IDLE: i64 = 10 * 60 * 1000;
 
-pub struct Piece<'a> {
-    pub id: &'a Id,
-    pub name: &'a str,
+pub struct Piece {
+    pub id: Id,
+    pub name: String,
     pub size: u64,
     pub offset: u64,
-    pub bytes: &'a [u8],
+    pub bytes: Vec<u8>,
+}
+
+pub struct Upload {
+    received: u64,
+    complete: bool,
+}
+
+pub struct WrittenPiece {
+    end: u64,
+    kind: Option<FileKind>,
+}
+
+pub struct Discarded {
+    id: Id,
+    name: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -89,85 +105,49 @@ fn upload_io(error: io::Error) -> Error {
     }
 }
 
-impl DaemonStore {
-    pub fn add_file(&mut self, root: &Path, piece: Piece<'_>, at: Moment) -> Result<()> {
-        let Piece {
+impl Piece {
+    fn end(&self) -> Result<u64> {
+        attachments::check_name(&self.name).map_err(refused)?;
+        if self.size > MESSAGE_BYTES {
+            return Err(refused("a message can have at most 20 MB of files"));
+        }
+        if self.bytes.len() > PIECE_BYTES {
+            return Err(refused("a piece can have at most 1 MB"));
+        }
+        if self.bytes.is_empty() && self.size != 0 {
+            return Err(refused("a piece of a nonempty file must contain bytes"));
+        }
+        self.offset
+            .checked_add(self.bytes.len() as u64)
+            .filter(|end| *end <= self.size)
+            .ok_or_else(|| refused("the piece goes past the file size"))
+    }
+
+    /// The caller holds the lock for this id through the database update.
+    pub fn write(&self, root: &Path, upload: Upload) -> Result<Option<WrittenPiece>> {
+        let Upload { received, complete } = upload;
+        let Self {
             id,
             name,
             size,
             offset,
             bytes,
-        } = piece;
-        attachments::check_name(name).map_err(refused)?;
-        if size > MESSAGE_BYTES {
-            return Err(refused("a message can have at most 20 MB of files"));
-        }
-        if bytes.len() > PIECE_BYTES {
-            return Err(refused("a piece can have at most 1 MB"));
-        }
-        let length = bytes.len() as u64;
-        let end = offset
-            .checked_add(length)
-            .filter(|end| *end <= size)
-            .ok_or_else(|| refused("the piece goes past the file size"))?;
-        if length == 0 && size != 0 {
-            return Err(refused("a piece of a nonempty file must contain bytes"));
-        }
-
-        let sql = "SELECT name, size, received, kind IS NOT NULL FROM attachments WHERE id = ?";
-        let old = self
-            .db
-            .query_row(sql, [id.as_str()], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    to_number(row.get(1)?),
-                    to_number(row.get(2)?),
-                    row.get::<_, bool>(3)?,
-                ))
-            })
-            .optional()?;
-        let (received, complete) = match old {
-            Some((old_name, old_size, received, complete)) => {
-                if old_name != name || old_size != size {
-                    return Err(refused(
-                        "the name or size does not match the previous pieces",
-                    ));
-                }
-                (received, complete)
-            }
-            None if offset != 0 => return Err(refused("the first piece must have offset zero")),
-            None => {
-                self.change(Safety::OnDisk, |db| {
-                    let sql = "SELECT COALESCE(sum(size), 0), count(*) FROM attachments WHERE message IS NULL";
-                    let (reserved, count): (u64, u32) = db.query_row(sql, [], |row| Ok((to_number(row.get(0)?), row.get(1)?)))?;
-                    if reserved + size > UPLOAD_BYTES {
-                        return Err(refused("unused uploads can have at most 100 MB together"));
-                    }
-                    if count >= UPLOAD_COUNT {
-                        return Err(refused("there are too many unused uploads"));
-                    }
-                    db.execute(
-                        "INSERT INTO attachments (id, name, size, created) VALUES (?, ?, ?, ?)",
-                        params![id.as_str(), name, from_number(size), at.0],
-                    )?;
-                    Ok(())
-                })?;
-                (0, false)
-            }
-        };
+        } = self;
+        let (size, offset) = (*size, *offset);
+        let end = offset + bytes.len() as u64;
         let path = path(root, id, name);
         if (complete || offset < received) && end <= received {
             let mut file = open(&path, false, false).map_err(upload_io)?;
             let mut old = vec![0; bytes.len()];
             file.seek(SeekFrom::Start(offset)).map_err(upload_io)?;
             file.read_exact(&mut old).map_err(upload_io)?;
-            return if old == bytes {
-                Ok(())
+            return if old == *bytes {
+                Ok(None)
             } else {
                 Err(refused("the piece does not match the bytes already saved"))
             };
         }
-        if offset != received {
+        if complete || offset != received {
             return Err(refused("the piece must start at the next offset"));
         }
         let mut file = match open(&path, true, offset == 0) {
@@ -195,41 +175,151 @@ impl DaemonStore {
                 .map_err(upload_io)?;
             file.sync_all().map_err(upload_io)?;
             sync_directory(root).map_err(upload_io)?;
-            Some(to_json(&kind)?)
+            Some(kind)
         } else {
+            // A start of the daemon removes what is not complete. So nobody needs
+            // these bytes after a power cut.
             None
         };
+        Ok(Some(WrittenPiece { end, kind }))
+    }
+}
+
+impl DaemonStore {
+    pub fn reserve_piece(
+        &mut self,
+        piece: &Piece,
+        at: Moment,
+        active: &HashSet<Id>,
+    ) -> Result<Upload> {
+        piece.end()?;
+        let Piece {
+            id,
+            name,
+            size,
+            offset,
+            ..
+        } = piece;
+        let sql = "SELECT name, size, received, kind IS NOT NULL, discarded
+                   FROM attachments WHERE id = ?";
+        let old = self
+            .db
+            .query_row(sql, [id.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    to_number(row.get(1)?),
+                    to_number(row.get(2)?),
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, bool>(4)?,
+                ))
+            })
+            .optional()?;
+        if let Some((old_name, old_size, received, complete, discarded)) = old {
+            if discarded {
+                return Err(refused(
+                    "the upload was removed. Upload it again from the beginning",
+                ));
+            }
+            if old_name != *name || old_size != *size {
+                return Err(refused(
+                    "the name or size does not match the previous pieces",
+                ));
+            }
+            return Ok(Upload { received, complete });
+        }
+        if *offset != 0 {
+            return Err(refused("the first piece must have offset zero"));
+        }
         self.change(Safety::OnDisk, |db| {
+            make_room(db, *size, at, active)?;
             db.execute(
-                "UPDATE attachments SET received = ?, kind = ? WHERE id = ?",
-                params![from_number(end), kind, id.as_str()],
+                "INSERT INTO attachments (id, name, size, created) VALUES (?, ?, ?, ?)",
+                params![id.as_str(), name, from_number(*size), at.0],
             )?;
+            Ok(Upload {
+                received: 0,
+                complete: false,
+            })
+        })
+    }
+
+    pub fn finish_piece(
+        &mut self,
+        id: &Id,
+        written: Option<WrittenPiece>,
+        at: Moment,
+    ) -> Result<()> {
+        // Only a complete upload can belong to a message, and all its bytes are on
+        // the disk already. The others are discarded at startup.
+        let safety = if written.as_ref().is_some_and(|piece| piece.kind.is_some()) {
+            Safety::OnDisk
+        } else {
+            Safety::Soon
+        };
+        self.change(safety, |db| {
+            if let Some(WrittenPiece { end, kind }) = written {
+                let kind = kind.as_ref().map(to_json).transpose()?;
+                db.execute(
+                    "UPDATE attachments SET received = ?, kind = ?, touched = ? WHERE id = ?",
+                    params![from_number(end), kind, at.0, id.as_str()],
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE attachments SET touched = ? WHERE id = ? AND message IS NULL",
+                    params![at.0, id.as_str()],
+                )?;
+            }
             Ok(())
         })
     }
 
     /// At startup discard all unclaimed uploads. During normal operation keep
-    /// only those that were started in the last day.
-    pub fn clear_uploads(&mut self, root: &Path, now: Option<Moment>) -> Result<()> {
+    /// those that have received a piece in the last day.
+    pub fn expire_uploads(&mut self, now: Option<Moment>, active: &HashSet<Id>) -> Result<()> {
         let before = now.map_or(i64::MAX, |now| now.0.saturating_sub(DAY));
-        let sql = "SELECT id, name FROM attachments WHERE message IS NULL AND created <= ?";
+        let sql = "SELECT id FROM attachments
+                   WHERE message IS NULL AND NOT discarded AND coalesce(touched, created) <= ?";
         let mut query = self.db.prepare_cached(sql)?;
-        let names = query
-            .query_map([before], names)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let ids = query
+            .query_map([before], |row| row.get::<_, String>(0))?
+            .map(|id| to_id(id?))
+            .collect::<Result<Vec<_>>>()?;
         drop(query);
-        if names.is_empty() {
+        if ids.iter().all(|id| active.contains(id)) {
             return Ok(());
         }
-        for (id, name) in names {
-            remove(root, &to_id(id)?, &name)?;
-        }
-        sync_removed(root)?;
         self.change(Safety::OnDisk, |db| {
-            db.execute(
-                "DELETE FROM attachments WHERE message IS NULL AND created <= ?",
-                [before],
-            )?;
+            for id in ids.iter().filter(|id| !active.contains(*id)) {
+                discard(db, id)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn discarded_uploads(&self) -> Result<Vec<Discarded>> {
+        let mut query = self
+            .db
+            .prepare_cached("SELECT id, name FROM attachments WHERE discarded")?;
+        query
+            .query_map([], names)?
+            .map(|row| {
+                let (id, name) = row?;
+                Ok(Discarded {
+                    id: to_id(id)?,
+                    name,
+                })
+            })
+            .collect()
+    }
+
+    pub fn forget_uploads(&mut self, files: &[Discarded]) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            for file in files {
+                db.execute(
+                    "DELETE FROM attachments WHERE id = ? AND discarded",
+                    [file.id.as_str()],
+                )?;
+            }
             Ok(())
         })?;
         self.text_left = true;
@@ -254,6 +344,58 @@ impl DaemonStore {
         }
         Ok(())
     }
+}
+
+fn make_room(db: &Connection, size: u64, now: Moment, active: &HashSet<Id>) -> Result<()> {
+    let sql = "SELECT COALESCE(sum(size), 0), count(*) FROM attachments
+               WHERE message IS NULL AND NOT discarded";
+    let (mut reserved, mut count): (u64, u32) =
+        db.query_row(sql, [], |row| Ok((to_number(row.get(0)?), row.get(1)?)))?;
+    if reserved + size <= UPLOAD_BYTES && count < UPLOAD_COUNT {
+        return Ok(());
+    }
+
+    let sql = "SELECT id, size FROM attachments WHERE message IS NULL AND NOT discarded
+               AND coalesce(touched, created) <= ? ORDER BY created, id";
+    let mut query = db.prepare_cached(sql)?;
+    let rows = query
+        .query_map([now.0.saturating_sub(IDLE)], |row| {
+            Ok((row.get::<_, String>(0)?, to_number(row.get(1)?)))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows = rows.into_iter();
+    while reserved + size > UPLOAD_BYTES || count >= UPLOAD_COUNT {
+        let Some((id, old_size)) = rows.next() else {
+            return Err(refused(if reserved + size > UPLOAD_BYTES {
+                "unused uploads can have at most 100 MB together"
+            } else {
+                "there are too many unused uploads"
+            }));
+        };
+        let id = to_id(id)?;
+        if !active.contains(&id) {
+            discard(db, &id)?;
+            reserved -= old_size;
+            count -= 1;
+        }
+    }
+    Ok(())
+}
+
+fn discard(db: &Connection, id: &Id) -> Result<()> {
+    // Pending removal is durable and cannot be claimed by a message.
+    db.execute(
+        "UPDATE attachments SET discarded = 1, kind = NULL WHERE id = ? AND message IS NULL",
+        [id.as_str()],
+    )?;
+    Ok(())
+}
+
+pub fn unlink_uploads(root: &Path, files: &[Discarded]) -> Result<()> {
+    for file in files {
+        remove(root, &file.id, &file.name)?;
+    }
+    sync_removed(root)
 }
 
 fn names(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String)> {

@@ -241,7 +241,16 @@ impl Fake {
         let prompt = params["prompt"]
             .as_array()
             .expect("a prompt has content blocks");
-        let text = prompt[0]["text"].as_str().unwrap_or_default();
+        let (text, files) = match prompt.split_first() {
+            Some((first, rest)) if first["type"] == "text" => {
+                let text = first["text"].as_str().unwrap_or_default();
+                if text.is_empty() && !rest.is_empty() {
+                    return Err((-32602, "an empty text block cannot accompany files".into()));
+                }
+                (text, rest)
+            }
+            _ => ("", prompt.as_slice()),
+        };
         let mut log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -254,7 +263,7 @@ impl Fake {
         let mut state = self.load(session);
         state["talked"] = json!(true);
         self.save(session, &state);
-        for block in &prompt[1..] {
+        for block in files {
             let Some((kind, bytes)) = attachment(block, self.options.no_images) else {
                 return Err((-32603, "the fake agent could not read an attachment".into()));
             };

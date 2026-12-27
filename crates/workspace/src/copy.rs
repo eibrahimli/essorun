@@ -9,6 +9,11 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use nix::{
+    fcntl::{OFlag, open, openat},
+    sys::stat::Mode,
+};
+
 use crate::{Error, Project, Result, git::parts};
 
 /// The list is in the Git folder of the project, which agents cannot change.
@@ -111,8 +116,8 @@ impl Copy<'_> {
     fn one(&mut self, from: &Path, inside: &Path) -> Result<()> {
         let to = self.to.join(inside);
         let data = from.symlink_metadata()?;
-        let mode = data.permissions().mode() & 0o777;
         if data.is_dir() {
+            let mode = data.permissions().mode() & 0o777;
             let existed = to.symlink_metadata().is_ok();
             self.folder(&to, inside)?;
             for entry in fs::read_dir(from)? {
@@ -136,16 +141,53 @@ impl Copy<'_> {
         if data.is_symlink() {
             self.link(from, inside, &to)?;
         } else if data.is_file() {
+            let (mut file, mode) = self.open_file(from)?;
             // "New" also means that no link is followed.
             let mut new = OpenOptions::new();
             let mut new = new.write(true).create_new(true).mode(0o600).open(&to)?;
-            io::copy(&mut File::open(from)?, &mut new)?;
+            io::copy(&mut file, &mut new)?;
             new.set_permissions(Permissions::from_mode(mode))?;
         } else {
             return Err(Error::NotInProject(inside.to_owned()));
         }
         self.done.push(inside.to_owned());
         Ok(())
+    }
+
+    fn open_file(&self, path: &Path) -> Result<(File, u32)> {
+        let outside = || Error::NotInProject(path.to_owned());
+        let relative = path
+            .strip_prefix(&self.project.folder)
+            .map_err(|_| outside())?;
+        let mut parts = relative.components();
+        let Some(Component::Normal(name)) = parts.next_back() else {
+            return Err(outside());
+        };
+        let flags = OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        // A directory only needs to let us look up the next name.
+        #[cfg(target_os = "linux")]
+        let search = OFlag::O_PATH;
+        #[cfg(target_os = "macos")]
+        let search = OFlag::O_SEARCH;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let search = OFlag::O_RDONLY;
+        let directory = flags | search | OFlag::O_DIRECTORY;
+        let mut parent =
+            open(&self.project.folder, directory, Mode::empty()).map_err(io::Error::from)?;
+        for part in parts {
+            let Component::Normal(part) = part else {
+                return Err(outside());
+            };
+            parent = openat(&parent, part, directory, Mode::empty()).map_err(io::Error::from)?;
+        }
+        let file = openat(&parent, name, flags | OFlag::O_NONBLOCK, Mode::empty())
+            .map(File::from)
+            .map_err(io::Error::from)?;
+        let data = file.metadata()?;
+        if !data.is_file() {
+            return Err(outside());
+        }
+        Ok((file, data.permissions().mode() & 0o777))
     }
 
     /// A link inside of a copied folder stays a link, when it leads to the same
@@ -173,4 +215,35 @@ fn problem(path: &Path, why: &str) -> Error {
         path.display()
     );
     Error::Io(io::Error::other(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_a_copy_source_refuses_links_in_the_resolved_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        let data = folder.join("data");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("notes"), "a note").unwrap();
+        let project = Project {
+            git_folder: folder.join(".git"),
+            main_branch: "main".into(),
+            folder: folder.clone(),
+            hidden: vec![],
+        };
+        let copy = Copy {
+            project: &project,
+            to: &folder,
+            done: vec![],
+        };
+        assert!(copy.open_file(&data.join("notes")).is_ok());
+        symlink("notes", data.join("file-link")).unwrap();
+        symlink("data", folder.join("folder-link")).unwrap();
+        assert!(copy.open_file(&data.join("file-link")).is_err());
+        assert!(copy.open_file(&folder.join("folder-link/notes")).is_err());
+        assert!(copy.open_file(&data).is_err());
+    }
 }

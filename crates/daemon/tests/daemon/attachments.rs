@@ -460,3 +460,121 @@ fn pictures_use_an_image_block_only_when_the_agent_accepts_it() {
         );
     }
 }
+
+#[test]
+#[ignore = "measures rename latency during five concurrent uploads"]
+fn rename_latency_during_uploads() {
+    use std::time::{Duration, Instant};
+
+    let machine = Machine::running();
+    let session = machine.start_session("say one");
+    machine.wait_for(&session, SessionState::Ready);
+    let rename = json!({"rename": {"session": session, "title": "x"}});
+    let time = || {
+        let mut worst = Duration::ZERO;
+        let mut total = Duration::ZERO;
+        for _ in 0..50 {
+            let began = Instant::now();
+            assert!(matches!(ask(&machine, rename.clone()), Reply::Session(_)));
+            let elapsed = began.elapsed();
+            worst = worst.max(elapsed);
+            total += elapsed;
+        }
+        (total / 50, worst)
+    };
+    println!("quiet (mean, max): {:?}", time());
+    let data = vec![7; 20 * MB];
+    std::thread::scope(|scope| {
+        for _ in 0..5 {
+            scope.spawn(|| {
+                assert_eq!(
+                    bytes(&machine, &Id::random(), "notes.bin", &data),
+                    Reply::Done
+                )
+            });
+        }
+        println!("during uploads (mean, max): {:?}", time());
+    });
+}
+
+#[test]
+fn quota_reclaims_the_oldest_unused_upload_inactive_for_ten_minutes() {
+    let mut machine = Machine::new();
+    let clock = machine.home().join("clock");
+    let set_time = |time: i64| {
+        let next = clock.with_extension("next");
+        std::fs::write(&next, time.to_string()).unwrap();
+        std::fs::rename(next, &clock).unwrap();
+    };
+    set_time(0);
+    machine.settings["clock"] = json!(clock);
+    machine.start();
+    let files = (0..5)
+        .map(|i| {
+            set_time(i);
+            let id = Id::random();
+            assert_eq!(
+                piece(&machine, &id, "large", 20 * MB, 0, "YQ=="),
+                Reply::Done
+            );
+            id
+        })
+        .collect::<Vec<_>>();
+    set_time(600_000);
+    assert_eq!(
+        piece(&machine, &files[0], "large", 20 * MB, 1, "Yg=="),
+        Reply::Done
+    );
+    refused(
+        piece(&machine, &Id::random(), "small", 1, 0, "YQ=="),
+        "100 MB",
+    );
+    set_time(600_005);
+    assert_eq!(
+        piece(&machine, &Id::random(), "small", 1, 0, "YQ=="),
+        Reply::Done
+    );
+    let root = machine.folder().join("attachments");
+    for (i, id) in files.iter().enumerate() {
+        assert_eq!(root.join(format!("{id}-large")).exists(), i != 1);
+    }
+}
+
+#[test]
+fn a_waiting_message_with_no_text_is_named_by_its_files() {
+    let mut machine = Machine::running();
+    let id = machine.start_session("say one");
+    machine.wait_for(&id, SessionState::Ready);
+    machine.restart();
+    let file = Id::random();
+    assert_eq!(bytes(&machine, &file, "notes.txt", b"abc"), Reply::Done);
+    std::fs::remove_file(
+        machine
+            .folder()
+            .join("attachments")
+            .join(format!("{file}-notes.txt")),
+    )
+    .unwrap();
+    let say = json!({"say": {"id": Id::random(), "session": id, "text": "", "files": [file]}});
+    assert_eq!(ask(&machine, say), Reply::Done);
+    machine.wait_for(&id, SessionState::Failed);
+    let story = machine.story(&id).join("\n");
+    assert!(
+        story.contains("notes.txt") && !story.contains("\"\""),
+        "{story}"
+    );
+}
+
+#[test]
+fn an_attachment_can_be_sent_without_a_text_block() {
+    let machine = Machine::running();
+    let file = Id::random();
+    assert_eq!(bytes(&machine, &file, "notes.txt", b"abc"), Reply::Done);
+    let id = Id::random();
+    let mut request = start_request(&machine, &id, &[file]);
+    request["start"]["message"] = "".into();
+    assert!(matches!(ask(&machine, request), Reply::Session(_)));
+    machine.wait_for(&id, SessionState::Ready);
+    let story = machine.story(&id).join("\n");
+    assert!(story.contains("file 3 ba7816bf"), "{story}");
+}

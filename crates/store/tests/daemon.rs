@@ -807,7 +807,7 @@ fn opening_a_step_two_database_keeps_old_sessions_in_worktrees() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    if version == 3 {
+    if version >= 3 {
         db.execute_batch(
             "DROP TABLE attachments;
              ALTER TABLE sessions DROP COLUMN new_worktree;

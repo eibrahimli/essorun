@@ -237,20 +237,16 @@ impl Daemon {
                 let Ok(bytes) = STANDARD.decode(bytes) else {
                     return other("the piece must be in base64");
                 };
-                let root = self.hub.folders.attachments();
-                let now = self.hub.clock.now();
+                let piece = Piece {
+                    id,
+                    name,
+                    size,
+                    offset,
+                    bytes,
+                };
                 self.hub
-                    .database
-                    .change(move |store| {
-                        let piece = Piece {
-                            id: &id,
-                            name: &name,
-                            size,
-                            offset,
-                            bytes: &bytes,
-                        };
-                        store.add_file(&root, piece, now)
-                    })
+                    .uploads
+                    .add(&self.hub, piece)
                     .await
                     .map_or_else(other, |()| Reply::Done)
             }
@@ -409,6 +405,7 @@ impl Daemon {
         if let Err(reason) = check_project(&settings) {
             return other(reason);
         }
+        let open = self.hub.open_workspaces.lock().await;
         let hidden = [self.hub.folders.private()];
         let opened = essorun_workspace::Project::open(
             &settings.folder,
@@ -417,6 +414,19 @@ impl Daemon {
         );
         match opened.await {
             Ok(project) => {
+                if open.iter().any(|workspace| {
+                    if project.folder == workspace.folder && workspace.marker_protected {
+                        // The same checkout can have another project name.
+                        return false;
+                    }
+                    workspace.agent.strong_count() > 0
+                        && (project.folder.starts_with(&workspace.folder)
+                            || project.git_folder.starts_with(&workspace.folder))
+                }) {
+                    return other(
+                        "this project overlaps the workspace of an open session. Close the session first",
+                    );
+                }
                 settings.folder = project.folder;
                 settings.main_branch = Some(project.main_branch);
             }

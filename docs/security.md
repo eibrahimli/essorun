@@ -12,6 +12,7 @@ The choices behind this page are [0008](decisions/0008-private-server.md), [0013
 - A notification never shows private text.
 - We use [well-known, reviewed encryption libraries](decisions/0032-encryption-library.md) and never invent our own encryption.
 - An agent cannot read the daemon's keys, although both run as the same user ([decision 0030](decisions/0030-daemon-runs-as-the-user.md)). [YOLO](#yolo) and [terminals](#terminals) are exceptions, and the other permission modes still [have to be tested](open-questions.md#safety).
+- Every agent on a machine can read files you attached in other sessions on that machine.
 
 ## Keys
 

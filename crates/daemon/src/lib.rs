@@ -45,6 +45,7 @@ mod session;
 mod short_visit;
 #[cfg(debug_assertions)]
 mod testing;
+mod uploads;
 mod words;
 mod workspaces;
 
@@ -183,6 +184,8 @@ async fn run() -> Result<(), Error> {
     let hub = Arc::new(Hub {
         places: Places::new(parts.limits.working, parts.limits.open),
         preparing: Semaphore::new(parts.limits.preparing),
+        open_workspaces: Default::default(),
+        uploads: Default::default(),
         short_visit: tokio::sync::Mutex::default(),
         news: Default::default(),
         warnings: Mutex::default(),
@@ -197,14 +200,13 @@ async fn run() -> Result<(), Error> {
         stopping,
     });
     end_leftovers(&hub).await?;
+    // A file that cannot be removed now is no reason not to start. `keep_time`
+    // tries it again.
+    if let Err(error) = hub.uploads.expire(&hub, None).await {
+        log::store("old uploads could not be removed", &error);
+    }
     let now = hub.clock.now();
-    let attachments = hub.folders.attachments();
     let recovery = hub.database.change(move |store| {
-        // A file that cannot be removed now is no reason not to start. `keep_time`
-        // tries it again.
-        if let Err(error) = store.clear_uploads(&attachments, None) {
-            log::store("old uploads could not be removed", &error);
-        }
         store.recover(now, &|unknown, waiting, run| {
             words::interrupted(words::STOPPED, unknown, waiting, run)
         })

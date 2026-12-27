@@ -1,6 +1,11 @@
 //! Starting the agent of a session and opening its conversation.
 
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use essorun_agent::{
     Agent, AgentEvent, AgentKind, Error, OpenedSession, SessionLimits, Setting, StartOptions,
@@ -11,7 +16,11 @@ use essorun_store::daemon::{Details, Program};
 use essorun_workspace::{Checkout, Project};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::{folders, hub::Hub, log, point};
+use crate::{
+    folders,
+    hub::{Hub, OpenWorkspace},
+    log, point,
+};
 
 /// An open agent with its conversation.
 pub struct Live {
@@ -25,6 +34,8 @@ pub struct Live {
     programs: Vec<Program>,
     /// The agent did not know the old conversation, so this is a new one.
     pub began_again: bool,
+    /// Keeps new projects out of this workspace until the agent has stopped.
+    _workspace: Arc<()>,
 }
 
 /// A choice of the user that the agent does not accept.
@@ -114,15 +125,22 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
     let start = details.start_commit.as_deref().unwrap_or_default();
     // From the commit and not from the workspace, which an agent can change.
     let file = kind.rules_file();
-    let (rules, read_only) = if info.new_worktree {
+    let (rules, mut read_only) = if info.new_worktree {
         let project = open_project(&hub, &info.project, Needs::Nothing).await;
         let project = project.map_err(|error| error.to_string())?;
         (project.read(start, file).await, vec![project.git_folder])
     } else {
         let checkout = saved_checkout(&hub, &info.workspace).await?;
-        (checkout.read(start, file).await, checkout.git_paths)
+        (
+            checkout.read(&checkout.commit, file).await,
+            checkout.git_paths,
+        )
     };
     let rules = rules.map_err(|error| error.to_string())?;
+    let (nested, workspace) = nested_git_paths(&hub, &info.workspace, &read_only).await?;
+    read_only.extend(nested);
+    read_only.sort();
+    read_only.dedup();
     let temp = hub.folders.temp(&info.id);
     folders::make(&temp).map_err(|error| error.to_string())?;
     let options = StartOptions {
@@ -150,6 +168,7 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
             set: BTreeMap::new(),
             programs,
             began_again,
+            _workspace: workspace,
         }),
         Err(error) => {
             let report = agent.stop().await;
@@ -157,6 +176,58 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
             Err(error)
         }
     }
+}
+
+async fn nested_git_paths(
+    hub: &Hub,
+    workspace: &Path,
+    protected: &[PathBuf],
+) -> Result<(Vec<PathBuf>, Arc<()>), String> {
+    let workspace = workspace
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let mut open = hub.open_workspaces.lock().await;
+    let projects = hub
+        .database
+        .read(|store| store.projects())
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut paths = Vec::new();
+    for project in projects {
+        let folder = &project.folder;
+        let inside = folder.starts_with(&workspace);
+        if protected.contains(&folder.join(".git"))
+            || !(inside
+                || folder
+                    .canonicalize()
+                    .is_ok_and(|real| real.starts_with(&workspace)))
+        {
+            continue;
+        }
+        let cannot_protect = |why: String| {
+            format!(
+                "The Git files of the project \"{}\" in {} could not be protected. {why}",
+                project.name,
+                folder.display()
+            )
+        };
+        let checkout = Checkout::open(folder)
+            .await
+            .map_err(|error| cannot_protect(error.to_string()))?;
+        if inside && checkout.folder != *folder {
+            return Err(cannot_protect("The project's folder has moved.".into()));
+        }
+        paths.extend(checkout.git_paths);
+    }
+    let guard = Arc::new(());
+    let marker = workspace.join(".git");
+    open.retain(|workspace| workspace.agent.strong_count() > 0);
+    open.push(OpenWorkspace {
+        marker_protected: protected.contains(&marker) || paths.contains(&marker),
+        folder: workspace,
+        agent: Arc::downgrade(&guard),
+    });
+    Ok((paths, guard))
 }
 
 /// The value is true when a new conversation takes the place of an old one.
@@ -210,13 +281,17 @@ async fn may_begin_again(hub: &Hub, id: &Id) -> Result<bool, String> {
 pub enum NoProject {
     /// It can come back, when only its disk is not connected. The value is what
     /// we still know about it.
-    #[error(
-        "the project in {} is gone. It was deleted or moved, or its disk is not connected now",
-        .0.folder.display()
-    )]
+    #[error("{}", project_gone(&.0.folder))]
     Gone(Box<Project>),
     #[error("the project cannot be opened: {0}")]
     Other(String),
+}
+
+fn project_gone(folder: &Path) -> String {
+    format!(
+        "the project in {} is gone. It was deleted or moved, or its disk is not connected now",
+        folder.display()
+    )
 }
 
 /// What the project is opened for.
@@ -231,7 +306,10 @@ pub enum Needs {
 
 /// A checkout is safe to open only when it is apart from Essorun's data.
 pub async fn checkout(hub: &Hub, folder: &Path) -> Result<Checkout, String> {
-    let folder = folder.canonicalize().map_err(|error| error.to_string())?;
+    let folder = folder.canonicalize().map_err(|error| match error.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => project_gone(folder),
+        _ => error.to_string(),
+    })?;
     let base = hub.folders.base();
     if base.starts_with(&folder) || folder.starts_with(base) {
         return Err("this project contains Essorun's own folder or is inside it".into());

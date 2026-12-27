@@ -369,7 +369,10 @@ impl Agent {
         if !self.events.guard.begin() {
             return Err(Error::Busy);
         }
-        let mut prompt = vec![acp::ContentBlock::from(text)];
+        let mut prompt = Vec::with_capacity(files.len() + 1);
+        if files.is_empty() || !text.trim().is_empty() {
+            prompt.push(acp::ContentBlock::from(text));
+        }
         prompt.extend(files.into_iter().map(PromptFile::block));
         let mut sent = self.send_now(id, prompt).await;
         if sent.is_err() && is_over(&self.connection) {

@@ -376,7 +376,9 @@ fn own_folder(project: &Project, folder: &Path) -> Result<Option<PathBuf>> {
         };
         let text = text.strip_suffix(b"\n").unwrap_or(&text);
         let file = own.join(OsStr::from_bytes(text));
-        if file.parent().is_some_and(|parent| parent == folder) {
+        if file.parent().is_some_and(|parent| {
+            parent == folder || real(parent).is_ok_and(|parent| parent == folder)
+        }) {
             return Ok(Some(own));
         }
     }
@@ -723,16 +725,18 @@ async fn remove_owned(project: &Project, workspace: &Workspace, folder: PathBuf)
 }
 
 /// Even when the project is missing, a removal needs a direct child of the
-/// trusted workspace root. Neither the root nor that child may be a symlink.
+/// trusted workspace root. Ancestors may be links, but the root and child
+/// themselves must be directories.
 fn removal_folder(workspace: &Workspace, root: &Path) -> Result<PathBuf> {
     let path = &workspace.folder;
-    let Some(name) = path.file_name().filter(|_| path.parent() == Some(root)) else {
+    let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
         return Err(not_ours(workspace));
     };
-    if root.canonicalize()? != root || !root.symlink_metadata()?.is_dir() {
+    let real_root = root.canonicalize()?;
+    if parent.canonicalize()? != real_root || !root.symlink_metadata()?.is_dir() {
         return Err(not_ours(workspace));
     }
-    let folder = root.join(name);
+    let folder = real_root.join(name);
     match folder.symlink_metadata() {
         Ok(data) if data.is_dir() => Ok(folder),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(folder),

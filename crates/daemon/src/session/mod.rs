@@ -1228,17 +1228,13 @@ fn prompt_files(root: &Path, files: Vec<Attached>, images: bool) -> io::Result<V
         .map(|attached| {
             let file = attached.open(root)?;
             let size = attached.info.size;
-            let mut data = file.take(size + 1);
             if let Some(mime_type) = attached.info.kind.mime_type().filter(|_| images) {
                 let mut bytes = Vec::new();
-                data.read_to_end(&mut bytes)?;
+                file.take(size + 1).read_to_end(&mut bytes)?;
                 if bytes.len() as u64 != size {
                     return Err(io::Error::from(io::ErrorKind::InvalidData));
                 }
                 return Ok(PromptFile::Image { bytes, mime_type });
-            }
-            if io::copy(&mut data, &mut io::sink())? != size {
-                return Err(io::Error::from(io::ErrorKind::InvalidData));
             }
             let path = attached.path(root);
             Ok(PromptFile::Link {
@@ -1288,6 +1284,45 @@ async fn at(moment: Option<Instant>) {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attachments_as_links_are_opened_without_reading_their_bytes() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        use essorun_core::api::{FileInfo, FileKind};
+
+        use super::{Attached, Id, PromptFile, prompt_files};
+
+        let root = tempfile::tempdir().unwrap();
+        let size = 6 * 1024 * 1024;
+        let attached = Attached {
+            id: Id::random(),
+            info: FileInfo {
+                name: "notes.bin".into(),
+                size,
+                kind: FileKind::File,
+            },
+        };
+        let path = attached.path(root.path());
+        fs::File::create(&path).unwrap().set_len(size).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let read = || {
+            let stats = fs::read_to_string("/proc/thread-self/io").unwrap();
+            stats
+                .lines()
+                .find_map(|line| line.strip_prefix("rchar: "))
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let before = read();
+        let files = prompt_files(root.path(), vec![attached], true).unwrap();
+        let bytes = read() - before;
+        assert!(bytes < size, "read {bytes} bytes for a {size}-byte link");
+        assert!(matches!(&files[..], [PromptFile::Link { path: file, .. }] if *file == path));
+    }
 
     use super::*;
 

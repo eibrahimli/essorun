@@ -126,15 +126,11 @@ pub async fn keep_time(daemon: Arc<Daemon>) {
             }
         };
         // When it does not work now, it does the next time.
-        let attachments = hub.folders.attachments();
-        let now = hub.clock.now();
         let _ = hub
             .database
-            .change(move |store| {
-                store.clear_deleted_text()?;
-                store.clear_uploads(&attachments, Some(now))
-            })
+            .change(|store| store.clear_deleted_text())
             .await;
+        let _ = hub.uploads.expire(hub, Some(hub.clock.now())).await;
         tokio::select! {
             () = &mut stopped => return,
             () = sleep(wait) => {}

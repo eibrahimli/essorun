@@ -40,7 +40,7 @@ use crate::{
     file::{self, Safety},
 };
 
-pub use attachments::{Attached, Piece};
+pub use attachments::{Attached, Discarded, Piece, unlink_uploads};
 pub use jobs::{Added, Changed, Decided, Plan, RunNow};
 pub use messages::{Message, MessageEnd, Receipt, Said};
 pub use programs::Program;

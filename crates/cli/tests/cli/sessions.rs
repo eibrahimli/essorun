@@ -421,3 +421,25 @@ fn files_on_start_and_say_are_checked_before_upload_and_can_be_repeated() {
     machine.essorun(&say).good();
     assert_eq!(machine.messages(), ["say hello", "say again"]);
 }
+
+#[test]
+fn a_busy_session_is_checked_before_files_are_uploaded() {
+    let machine = Machine::running();
+    let session = machine.session("ask continue");
+    assert!(machine.settled(&session).contains("needs you"));
+    let file = machine.home().join("notes.txt");
+    std::fs::write(&file, "notes").unwrap();
+    let error = machine
+        .essorun(&["say", &session, "hello", "--file", file.to_str().unwrap()])
+        .bad();
+    assert!(
+        error.contains("busy") || error.contains("working"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read_dir(machine.folder().join("attachments"))
+            .unwrap()
+            .count(),
+        0
+    );
+}

@@ -1220,3 +1220,202 @@ fn a_project_containing_essorun_is_refused_for_in_place_work() {
         if problem.to_string().contains("contains Essorun")));
     assert!(machine.messages().is_empty());
 }
+
+#[test]
+fn nested_project_git_paths_are_read_only() {
+    let machine = Machine::running();
+    let outer = machine.project();
+    let inner = outer.join("inner");
+    let repository = machine.home().join("repository");
+    git(&outer, &["clone", ".", repository.to_str().unwrap()]);
+    git(
+        &repository,
+        &["worktree", "add", "--detach", inner.to_str().unwrap()],
+    );
+    let mut settings = machine.project_settings();
+    settings.name = "inner".into();
+    settings.folder = inner.clone();
+    assert_eq!(machine.ask(Request::AddProject(settings)), Reply::Done);
+
+    let (id, mut request) = in_project_request(&machine, "my-app");
+    request["start"]["message"] = "run printf %s \"$CODEX_CONFIG\" > \"$TMPDIR/config\"".into();
+    let mut device = machine.device();
+    device.send(format!("{request}\n").as_bytes());
+    assert!(matches!(device.next(), Some(Reply::Session(_))));
+    machine.wait_for(&id, SessionState::Ready);
+    let config = read_json(
+        &machine
+            .folder()
+            .join("temp")
+            .join(id.as_str())
+            .join("config"),
+    );
+    let files = &config["permissions"]["essorun"]["filesystem"];
+    let local = git(&inner, &["rev-parse", "--absolute-git-dir"]);
+    for path in [inner.join(".git"), repository.join(".git"), local.into()] {
+        assert_eq!(files[path.to_str().unwrap()], "read", "{}", path.display());
+    }
+}
+
+#[test]
+fn unreadable_nested_project_stops_the_session() {
+    for moved in [false, true] {
+        let machine = Machine::running();
+        let inner = machine.project().join("inner");
+        git(&machine.project(), &["clone", ".", inner.to_str().unwrap()]);
+        let mut settings = machine.project_settings();
+        settings.name = "inner".into();
+        settings.folder = inner.clone();
+        assert_eq!(machine.ask(Request::AddProject(settings)), Reply::Done);
+        if moved {
+            let other = machine.home().join("moved");
+            std::fs::rename(&inner, &other).unwrap();
+            std::os::unix::fs::symlink(&other, &inner).unwrap();
+        } else {
+            std::fs::rename(inner.join(".git"), inner.join("saved-git")).unwrap();
+        }
+
+        let id = start_in_project(&machine, "my-app");
+        let state = eventually("the session rests", || {
+            let state = machine.info(&id).state;
+            matches!(state, SessionState::Ready | SessionState::Failed).then_some(state)
+        });
+        let story = machine.story(&id).join("\n");
+        assert_eq!(state, SessionState::Failed, "{story}");
+        assert!(story.contains("inner"), "{story}");
+        assert!(machine.messages().is_empty());
+    }
+}
+
+#[test]
+fn adding_a_nested_project_waits_for_the_open_agent_to_close() {
+    for new_worktree in [false, true] {
+        let machine = Machine::running();
+        let id = if new_worktree {
+            machine.start_session("say hello")
+        } else {
+            start_in_project(&machine, "my-app")
+        };
+        let workspace = machine.wait_for(&id, SessionState::Ready).workspace;
+        let inner = workspace.join("inner");
+        git(&workspace, &["clone", ".", inner.to_str().unwrap()]);
+        let mut settings = machine.project_settings();
+        settings.name = "inner".into();
+        settings.folder = inner.clone();
+        let add = || machine.ask(Request::AddProject(settings.clone()));
+        assert!(matches!(add(), Reply::Problem(problem)
+            if problem.to_string().contains("open session")));
+        assert_eq!(
+            machine.ask(Request::Archive {
+                session: id.clone()
+            }),
+            Reply::Done
+        );
+        assert_eq!(add(), Reply::Done);
+
+        machine.say(&id, "run printf %s \"$CODEX_CONFIG\" > \"$TMPDIR/config\"");
+        machine.wait_for(&id, SessionState::Ready);
+        let config = read_json(
+            &machine
+                .folder()
+                .join("temp")
+                .join(id.as_str())
+                .join("config"),
+        );
+        let marker = inner.join(".git");
+        assert_eq!(
+            config["permissions"]["essorun"]["filesystem"][marker.to_str().unwrap()],
+            "read"
+        );
+    }
+}
+
+#[test]
+fn in_project_rules_use_the_current_commit_after_a_restart() {
+    let mut machine = Machine::running();
+    let id = start_in_project(&machine, "my-app");
+    machine.wait_for(&id, SessionState::Ready);
+    machine.stop();
+    let project = machine.project();
+    let old = git(&project, &["rev-parse", "HEAD"]);
+    std::fs::write(project.join("AGENTS.md"), "New committed rules\n").unwrap();
+    git(&project, &["add", "AGENTS.md"]);
+    git(&project, &["commit", "--amend", "-qm", "new rules"]);
+    git(&project, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&project, &["gc", "--quiet", "--prune=now"]);
+    assert!(
+        !std::process::Command::new("git")
+            .current_dir(&project)
+            .args(["cat-file", "-e", &old])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(project.join("AGENTS.md"), "Uncommitted rules\n").unwrap();
+
+    machine.start();
+    machine.say(
+        &id,
+        "run printf %s \"$CODEX_CONFIG\" > \"$TMPDIR/config\"\nsay two",
+    );
+    machine.wait_for(&id, SessionState::Ready);
+    assert!(machine.story(&id).iter().any(|line| line == "text: two"));
+    let config = read_json(
+        &machine
+            .folder()
+            .join("temp")
+            .join(id.as_str())
+            .join("config"),
+    );
+    let rules = config["developer_instructions"].as_str().unwrap();
+    assert!(rules.contains("New committed rules"), "{rules}");
+    assert!(!rules.contains("Uncommitted rules"), "{rules}");
+}
+
+#[test]
+fn a_missing_in_project_checkout_says_where_it_went() {
+    let mut machine = Machine::running();
+    let id = start_in_project(&machine, "my-app");
+    machine.wait_for(&id, SessionState::Ready);
+    machine.stop();
+    std::fs::rename(machine.project(), machine.home().join("moved")).unwrap();
+    machine.start();
+    machine.say(&id, "say two");
+    machine.wait_for(&id, SessionState::Failed);
+    let story = machine.story(&id).join("\n");
+    assert!(
+        story.contains("was deleted or moved, or its disk is not connected now"),
+        "{story}"
+    );
+}
+
+#[test]
+fn a_workspace_can_be_deleted_after_a_parent_folder_is_moved() {
+    let mut machine = Machine::running();
+    let id = machine.start_session("write new text");
+    let info = machine.wait_for(&id, SessionState::Ready);
+    machine.stop();
+    let home = machine.home().to_owned();
+    let moved = home.with_extension("moved");
+    std::fs::rename(&home, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &home).unwrap();
+    machine.start();
+    let delete = |anyway| {
+        machine.ask(Request::Delete {
+            session: id.clone(),
+            anyway,
+        })
+    };
+    let first = delete(false);
+    let second = delete(true);
+    let exists = info.workspace.exists();
+    machine.stop();
+    std::fs::remove_file(&home).unwrap();
+    std::fs::rename(&moved, &home).unwrap();
+    assert!(
+        matches!(first, Reply::Problem(Problem::UnmergedWork { ref what }) if !what.contains("nobody can see")),
+        "{first:?}"
+    );
+    assert_eq!(second, Reply::Done);
+    assert!(!exists);
+}

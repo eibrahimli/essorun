@@ -1,7 +1,8 @@
 //! What all sessions share.
 
 use std::{
-    sync::{Arc, Mutex, PoisonError},
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError, Weak},
     time::Duration,
 };
 
@@ -25,14 +26,21 @@ use crate::{
     limits::Limits,
     news::News,
     places::Places,
+    uploads::Uploads,
     workspaces::Workspaces,
 };
+
+pub struct OpenWorkspace {
+    pub folder: PathBuf,
+    pub marker_protected: bool,
+    pub agent: Weak<()>,
+}
 
 pub struct Hub {
     pub folders: Folders,
     pub limits: Limits,
     pub database: Database,
-    /// Only the jobs use it.
+    pub uploads: Uploads,
     pub clock: Arc<dyn Clock>,
     /// Rings when the next time of a job may have changed.
     pub jobs_changed: Notify,
@@ -42,6 +50,8 @@ pub struct Hub {
     pub places: Arc<Places>,
     /// For workspaces that are being made.
     pub preparing: Semaphore,
+    /// Adding a project and choosing sandbox paths must see the same projects.
+    pub open_workspaces: tokio::sync::Mutex<Vec<OpenWorkspace>>,
     /// For a short start of an agent that gets no message, such as asking for
     /// its models. There is only one of these at a time, besides the others.
     pub short_visit: tokio::sync::Mutex<()>,

@@ -314,13 +314,7 @@ pub(super) fn ready(db: &Connection, key: i64) -> Result<Vec<String>> {
 }
 
 fn waiting(db: &Connection, key: i64, which: &'static str) -> Result<Vec<String>> {
-    let sql = format!(
-        "SELECT substr(text, 1, 1000) FROM messages
-         WHERE session = ?1 AND state = 'waiting' AND {which} ORDER BY number"
-    );
-    let mut all = db.prepare_cached(&sql)?;
-    let all = all.query_map([key], |row| row.get(0))?;
-    Ok(all.collect::<rusqlite::Result<_>>()?)
+    descriptions(db, key, "waiting", which)
 }
 
 /// The session to which a message belongs, and its text.
@@ -333,11 +327,39 @@ fn find(db: &Connection, message: &Id) -> Result<Option<(i64, String)>> {
 }
 
 pub(super) fn beginnings(db: &Connection, key: i64, state: &str) -> Result<Vec<String>> {
-    let sql = "SELECT substr(text, 1, 1000) FROM messages
-        WHERE session = ? AND state = ? ORDER BY number";
-    let mut all = db.prepare_cached(sql)?;
-    let all = all.query_map(params![key, state], |row| row.get(0))?;
-    Ok(all.collect::<rusqlite::Result<_>>()?)
+    descriptions(db, key, state, ALL)
+}
+
+fn descriptions(
+    db: &Connection,
+    key: i64,
+    state: &str,
+    which: &'static str,
+) -> Result<Vec<String>> {
+    let sql = format!(
+        "SELECT id, substr(text, 1, 1000) FROM messages
+         WHERE session = ?1 AND state = ?2 AND {which} ORDER BY number"
+    );
+    let mut all = db.prepare_cached(&sql)?;
+    let rows = all.query_map(params![key, state], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    rows.map(|row| {
+        let (id, text) = row?;
+        if !text.trim().is_empty() {
+            return Ok(text);
+        }
+        let names = attachments::for_message(db, &to_id(id)?)?
+            .into_iter()
+            .map(|file| file.info.name)
+            .collect::<Vec<_>>();
+        Ok(if names.is_empty() {
+            text
+        } else {
+            names.join(", ")
+        })
+    })
+    .collect()
 }
 
 pub(super) fn count(db: &Connection, key: i64, state: &str) -> Result<i64> {

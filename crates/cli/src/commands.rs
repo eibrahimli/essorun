@@ -40,9 +40,25 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             repeat,
             files,
         } => {
-            let session = tool.find(&session).await?.id;
+            let info = tool.find(&session).await?;
+            let repeats = repeat.is_some();
             let id = repeat.unwrap_or_else(Id::random);
-            let files = attachments::upload(&tool.line, &id, files).await?;
+            let files = if !files.is_empty() && story::is_working(info.state) {
+                if !repeats {
+                    return Err(Problem::Busy.into());
+                }
+                // A repeat may already have reached the daemon. The file ids
+                // are the same, so the daemon can acknowledge it without an upload.
+                (0..files.len())
+                    .map(|position| essorun_core::attachments::file_id(&id, position))
+                    .collect()
+            } else {
+                if !files.is_empty() && info.run.is_some() {
+                    return Err(Problem::other("a job cannot have attached files").into());
+                }
+                attachments::upload(&tool.line, &id, files).await?
+            };
+            let session = info.id;
             let request = Request::Say {
                 id,
                 session: session.clone(),
