@@ -128,7 +128,7 @@ async fn measure_a_working_agent() {
     ] {
         let (mut without, mut with) = (Vec::new(), Vec::new());
         for round in 0..=rounds {
-            let mut one = |with_server: bool| {
+            for with_server in [round % 2 == 0, round % 2 != 0] {
                 let (time, all) = if with_server {
                     (turn(&s.machine, &id, &text), &mut with)
                 } else {
@@ -138,9 +138,11 @@ async fn measure_a_working_agent() {
                 if round > 0 {
                     all.push(time);
                 }
-            };
-            one(round % 2 == 0);
-            one(round % 2 != 0);
+                // The rest of the copy must not slow down the other machine. It
+                // needs a moment to notice that there is a rest.
+                sleep(Duration::from_millis(500)).await;
+                all_copied(&s.socket).await;
+            }
         }
         let slower = without.iter().zip(&with).filter(|(a, b)| b > a).count();
         eprintln!(
@@ -149,7 +151,8 @@ async fn measure_a_working_agent() {
             spread(with)
         );
     }
-    all_copied(&s.socket).await;
+    // It said nothing for so long that the server closed its connection.
+    device.reconnect(address).await;
     delays(&s, &mut device, &machine, &id).await;
 }
 
