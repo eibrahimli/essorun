@@ -95,10 +95,11 @@ impl Person {
     }
 
     /// The same device or machine once more. So it has a new id and new keys, and
-    /// brings its old list. The one from before goes, when it is still there.
+    /// brings its old list. The one from before goes, when it is still there. But a
+    /// phone cannot remove it.
     pub fn pair_again(&mut self, server: &mut ServerState, old: &Person) -> Person {
         self.follow(server).unwrap();
-        if self.has(old.signer()) {
+        if self.has(old.signer()) && self.known.kind != Kind::Phone {
             self.remove(server, old.signer());
         }
         let new = somebody(old.known.kind, old.known.name.as_str());
@@ -158,19 +159,19 @@ impl Person {
     }
 }
 
-/// A Mac that starts, and then a phone, a tablet and one machine. All of them
+/// A Mac that starts, and then a phone, an office computer and one machine. All of them
 /// have list 4. The Mac set the words.
 pub struct World {
     pub mac: Person,
     pub phone: Person,
-    pub tablet: Person,
+    pub office: Person,
     pub vps: Person,
     pub server: ServerState,
     pub words: RecoveryKey,
 }
 
-pub fn start(name: &str, words: &RecoveryKey) -> (Person, ServerState) {
-    let (keys, known) = somebody(Kind::Device, name);
+pub fn start(kind: Kind, name: &str, words: &RecoveryKey) -> (Person, ServerState) {
+    let (keys, known) = somebody(kind, name);
     let start = DeviceList::start(&known, &keys.signing, words).unwrap();
     let server = ServerState::start(&start.to_bytes()).unwrap();
     let view = server.view(known.device.signer, 0);
@@ -187,16 +188,16 @@ pub fn start(name: &str, words: &RecoveryKey) -> (Person, ServerState) {
 impl World {
     pub fn new() -> Self {
         let words = RecoveryKey::random();
-        let (mut mac, mut server) = start("mac", &words);
-        let mut phone = mac.pair(&mut server, Kind::Device, "phone");
-        let mut tablet = mac.pair(&mut server, Kind::Device, "tablet");
+        let (mut mac, mut server) = start(Kind::Computer, "mac", &words);
+        let mut phone = mac.pair(&mut server, Kind::Phone, "phone");
+        let mut office = mac.pair(&mut server, Kind::Computer, "office");
         let vps = mac.pair(&mut server, Kind::Machine, "vps");
         phone.follow(&server).unwrap();
-        tablet.follow(&server).unwrap();
+        office.follow(&server).unwrap();
         Self {
             mac,
             phone,
-            tablet,
+            office,
             vps,
             server,
             words,
@@ -207,7 +208,7 @@ impl World {
         [
             &mut self.mac,
             &mut self.phone,
-            &mut self.tablet,
+            &mut self.office,
             &mut self.vps,
         ]
     }

@@ -34,7 +34,7 @@ struct Owner {
 impl Owner {
     fn new() -> Self {
         let keys = DeviceKeys::random();
-        let (this, words) = (known(&keys, Kind::Device, "Mac"), RecoveryKey::random());
+        let (this, words) = (known(&keys, Kind::Computer, "Mac"), RecoveryKey::random());
         let start = DeviceList::start(&this, &keys.signing, &words).expect("a new list");
         let server = ServerState::start(&start.to_bytes()).expect("a good start");
         let view = server.view(keys.id().signer, 0);
@@ -69,7 +69,7 @@ fn main() {
     let [phone, daemon] = std::array::from_fn(|_| DeviceKeys::random());
     let machine = known(&daemon, Kind::Machine, "vps");
     let mut user = Owner::new();
-    user.change(Edit::Add(&known(&phone, Kind::Device, "Phone")));
+    user.change(Edit::Add(&known(&phone, Kind::Phone, "Phone")));
     user.change(Edit::Add(&machine));
     // The phone keeps the list from before its removal.
     let (list, now) = (user.list.clone(), Moment::now());

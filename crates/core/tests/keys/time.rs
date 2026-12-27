@@ -45,23 +45,23 @@ fn a_long_session_with_many_keys_opens_in_a_few_seconds() {
     });
 }
 
-/// The phone makes 1,000 new main keys while the tablet and the VPS are off. All
+/// The office computer makes 1,000 new main keys while the Mac and the VPS are off. All
 /// of them are in the copy.
 #[test]
 fn a_list_with_1000_older_main_keys_opens_in_a_few_seconds() {
     let mut w = World::new();
-    let flood = flood_of_keys(&w.phone, 1_000);
+    let flood = flood_of_keys(&w.office, 1_000);
     within(10, "the server", || give(&mut w.server, flood));
     within(10, "a device that was off", || {
-        let news = w.tablet.follow(&w.server).unwrap();
-        // The phone left the names out.
+        let news = w.mac.follow(&w.server).unwrap();
+        // The office computer left the names out.
         assert_eq!((news.changes.len(), news.refresh), (1_000, true));
     });
     within(10, "a machine that was off", || w.vps.follow(&w.server)).unwrap();
     within(10, "one more change", || {
-        w.tablet.change(&mut w.server, Edit::NewMain);
+        w.mac.change(&mut w.server, Edit::NewMain);
     });
-    let saved = w.tablet.list.to_secret_bytes();
+    let saved = w.mac.list.to_secret_bytes();
     println!("the list has {} bytes", saved.len());
     within(10, "loading the list", || {
         DeviceList::from_own_database(&saved).unwrap()

@@ -1,0 +1,1454 @@
+use crate::{Config, Server};
+use essorun_connection::{Client, Frame, Kind};
+use essorun_core::keys::SigningKey;
+
+#[tokio::test]
+async fn a_stranger_gets_no_data_and_the_program_refuses_public_and_wildcard_addresses() {
+    let folder = private_folder();
+    for host in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0", "127.0.0.1:0"] {
+        assert!(
+            Server::bind(Config::new(folder.path(), host.parse().unwrap()))
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("private network address")
+        );
+    }
+    let server = Server::bind(Config::for_tests(folder.path()))
+        .await
+        .unwrap();
+    let address = server.address().unwrap();
+    let task = tokio::spawn(server.run());
+    let mut client = Client::connect(address, &SigningKey::random())
+        .await
+        .unwrap();
+    assert_eq!(client.role(), essorun_connection::Role::Unknown);
+    assert_eq!(
+        client.ask(Frame::empty(Kind::Links)).await.unwrap().kind,
+        Kind::Error
+    );
+    task.abort();
+    let _ = task.await;
+}
+
+use std::{path::Path, time::Duration};
+
+use essorun_connection::{Page, Problem, login};
+use essorun_core::{
+    api::{Moment, Reply, Request},
+    command::{Answer, Command, LockedCommand},
+    devices::{DeviceList, Edit, Kind as MemberKind, Known},
+    entry::{Kind as EntryKind, SealedEntry},
+    envelope::SessionKey,
+    id::Id,
+    keys::DeviceKeys,
+    members::{Change, ServerState},
+    pairing::PairingCode,
+    recovery::RecoveryKey,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+};
+
+fn private_folder() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = tempfile::tempdir().unwrap();
+    fs::set_permissions(folder.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    folder
+}
+
+const TEXT: &str = "violet-otter-and-the-readable-test-words";
+
+struct Person {
+    keys: DeviceKeys,
+    known: Known,
+}
+
+impl Person {
+    fn new(kind: MemberKind) -> Self {
+        let keys = DeviceKeys::random();
+        let known = Known {
+            id: Id::random(),
+            device: keys.id(),
+            kind,
+            name: essorun_core::name::Name::new(TEXT).unwrap(),
+        };
+        Self { keys, known }
+    }
+
+    async fn connect(&self, address: std::net::SocketAddr) -> Client {
+        Client::connect(address, &self.keys.signing).await.unwrap()
+    }
+}
+
+async fn ask(peer: &mut Client, kind: Kind, body: impl Into<Vec<u8>>) -> Frame {
+    peer.ask(Frame::new(kind, body.into())).await.unwrap()
+}
+
+async fn ok(peer: &mut Client, kind: Kind, body: impl Into<Vec<u8>>) -> Vec<u8> {
+    let reply = ask(peer, kind, body).await;
+    assert_eq!(reply.kind, Kind::Ok, "{kind:?}: {reply:?} {:?}", reply.body);
+    reply.body
+}
+
+async fn problem(peer: &mut Client, kind: Kind, body: impl Into<Vec<u8>>, why: Problem) {
+    assert_eq!(ask(peer, kind, body).await, Frame::problem(why), "{kind:?}");
+}
+
+async fn news(peer: &mut Client, kind: Kind) -> Frame {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let frame = peer.receive().await.unwrap();
+            if frame.kind == kind {
+                return frame;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn admin(folder: &Path, command: &str) -> BufReader<UnixStream> {
+    let mut socket = BufReader::new(
+        UnixStream::connect(folder.join("server.sock"))
+            .await
+            .unwrap(),
+    );
+    socket
+        .get_mut()
+        .write_all(format!("{command}\n").as_bytes())
+        .await
+        .unwrap();
+    socket
+}
+
+async fn line(socket: &mut BufReader<UnixStream>) -> String {
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(3), socket.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    line
+}
+
+struct Running {
+    address: std::net::SocketAddr,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Running {
+    async fn start(folder: &Path) -> Self {
+        let server = Server::bind(Config::for_tests(folder)).await.unwrap();
+        Self {
+            address: server.address().unwrap(),
+            task: tokio::spawn(server.run()),
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct Members {
+    owner: Person,
+    words: RecoveryKey,
+    saved: ServerState,
+    list: DeviceList,
+}
+
+impl Members {
+    async fn start(folder: &Path, server: &Running) -> Self {
+        let owner = Person::new(MemberKind::Computer);
+        let words = RecoveryKey::random();
+        let first = DeviceList::start(&owner.known, &owner.keys.signing, &words).unwrap();
+        let saved = ServerState::start(&first.to_bytes()).unwrap();
+        let list = DeviceList::started(
+            &first,
+            None,
+            &owner.keys,
+            &saved.view(owner.keys.id().signer, 0),
+        )
+        .unwrap()
+        .list;
+        let mut local = admin(folder, "first-start").await;
+        assert!(line(&mut local).await.contains("Waiting"));
+        let mut client = owner.connect(server.address).await;
+        ok(&mut client, Kind::Begin, []).await;
+        let saved_words = RecoveryKey::from_secret_bytes(&words.to_secret_bytes());
+        let proposal = tokio::spawn(async move {
+            let check = login::WordCheck::new().unwrap();
+            assert!(matches!(
+                client
+                    .start(&first, &saved_words, &check, ["wrong"; 3])
+                    .await,
+                Err(essorun_connection::Error::WrongWords)
+            ));
+            let text = saved_words.to_secret_words();
+            let answers = check
+                .positions()
+                .map(|pos| text.split_ascii_whitespace().nth(pos - 1).unwrap());
+            client.start(&first, &saved_words, &check, answers).await
+        });
+        let shown = line(&mut local).await;
+        assert!(
+            shown.contains("Computer")
+                && shown.contains(&login::approval_words(saved.head().to_bytes())),
+            "{shown}"
+        );
+        assert!(line(&mut local).await.starts_with("Type "));
+        local.get_mut().write_all(b"yes\n").await.unwrap();
+        assert!(line(&mut local).await.contains("Saved"));
+        assert!(proposal.await.unwrap().is_err());
+        Self {
+            owner,
+            words,
+            saved,
+            list,
+        }
+    }
+
+    async fn change(&mut self, peer: &mut Client, change: &Change) {
+        ok(peer, Kind::Change, change.to_bytes()).await;
+        self.follow(change);
+    }
+
+    fn follow(&mut self, change: &Change) {
+        self.saved.apply(&change.to_bytes()).unwrap();
+        self.list = self
+            .list
+            .follow(
+                &self.owner.keys,
+                &self
+                    .saved
+                    .view(self.owner.keys.id().signer, self.list.number()),
+                Some(change),
+            )
+            .unwrap()
+            .list;
+    }
+
+    async fn add(&mut self, peer: &mut Client, person: &Person) {
+        let change = self
+            .list
+            .change(&self.owner.keys.signing, Edit::Add(&person.known))
+            .unwrap();
+        self.change(peer, &change).await;
+    }
+
+    async fn ready(&self, person: &Person, address: std::net::SocketAddr) -> Client {
+        let mut peer = person.connect(address).await;
+        let inventory = news(&mut peer, Kind::InventoryPage).await;
+        assert_eq!(inventory.body, [0]);
+        ok(
+            &mut peer,
+            Kind::Confirm,
+            self.list.confirm(&person.known.id, &person.keys.signing),
+        )
+        .await;
+        peer
+    }
+}
+
+#[tokio::test]
+async fn two_devices_two_machines_pair_relay_and_cut_off_a_removed_phone() {
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let mut members = Members::start(folder.path(), &running).await;
+    let phone = Person::new(MemberKind::Phone);
+    let mac = Person::new(MemberKind::Machine);
+    let vps = Person::new(MemberKind::Machine);
+    let mut owner = members.owner.connect(running.address).await;
+    let mut new = phone.connect(running.address).await;
+    let code = PairingCode::random();
+    let slot = code.slot();
+    let offer = phone.known.offer(&code).unwrap();
+    let slot_bytes = slot.as_str().as_bytes();
+    ok(&mut new, Kind::Offer, [slot_bytes, &offer].concat()).await;
+    assert_eq!(
+        ask(&mut owner, Kind::TakeOffer, slot_bytes).await.body,
+        offer
+    );
+    members.add(&mut owner, &phone).await;
+    let welcome = essorun_core::pairing::Welcome::lock(&members.list, &code, &phone.known).unwrap();
+    ok(
+        &mut owner,
+        Kind::PairWelcome,
+        [slot_bytes, &welcome].concat(),
+    )
+    .await;
+    let mut phone_peer = phone.connect(running.address).await;
+    assert_eq!(
+        ask(&mut phone_peer, Kind::TakeWelcome, slot_bytes)
+            .await
+            .body,
+        welcome
+    );
+    drop(phone_peer);
+    let mut phone_peer = phone.connect(running.address).await;
+    assert_eq!(
+        ask(&mut phone_peer, Kind::TakeWelcome, slot_bytes)
+            .await
+            .body,
+        welcome
+    );
+    members.add(&mut owner, &mac).await;
+    members.add(&mut owner, &vps).await;
+    let mut mac_peer = members.ready(&mac, running.address).await;
+    let mut vps_peer = members.ready(&vps, running.address).await;
+    for (device, sender, machine, receiver) in [
+        (&members.owner, &mut owner, &mac, &mut mac_peer),
+        (&phone, &mut phone_peer, &vps, &mut vps_peer),
+    ] {
+        let request = Command {
+            id: Id::random(),
+            from: device.keys.id().signer,
+            to: machine.known.id.clone(),
+            sent: Moment::now(),
+            request: Request::Status,
+        };
+        let locked = request
+            .lock(&device.keys.signing, &members.list)
+            .unwrap()
+            .to_bytes();
+        let route = ok(sender, Kind::Command, locked.clone()).await;
+        let forwarded = news(receiver, Kind::ForwardCommand).await;
+        assert_eq!(forwarded.body, [&route[..], &locked].concat());
+        assert_eq!(
+            LockedCommand::from_bytes(&locked).unwrap().machine(),
+            &machine.known.id
+        );
+        let answer = Answer {
+            command: request.id,
+            reply: Reply::Done,
+        };
+        let locked = answer
+            .lock(
+                &machine.keys.signing,
+                &members.list,
+                device.keys.id().signer,
+            )
+            .unwrap()
+            .to_bytes();
+        ok(receiver, Kind::Answer, [&route[..], &locked].concat()).await;
+        assert_eq!(
+            news(sender, Kind::ForwardAnswer).await.body,
+            [&route[..], &locked].concat()
+        );
+        problem(
+            receiver,
+            Kind::Answer,
+            [&route[..], &locked].concat(),
+            Problem::Missing,
+        )
+        .await;
+    }
+    let remove = members
+        .list
+        .change(
+            &members.owner.keys.signing,
+            Edit::Remove {
+                signers: &[phone.keys.id().signer],
+                words: None,
+            },
+        )
+        .unwrap();
+    members.change(&mut owner, &remove).await;
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        while phone_peer.receive().await.is_ok() {}
+    })
+    .await;
+    assert!(closed.is_ok());
+    let mut removed = phone.connect(running.address).await;
+    assert_eq!(removed.role(), essorun_connection::Role::Removed);
+    assert_eq!(
+        ask(&mut removed, Kind::Links, 0u64.to_be_bytes())
+            .await
+            .kind,
+        Kind::Data
+    );
+    problem(&mut removed, Kind::Entries, [], Problem::Forbidden).await;
+}
+
+#[tokio::test]
+async fn stored_copy_is_ordered_durable_bounded_and_can_be_deleted() {
+    let folder = private_folder();
+    let mut running = Running::start(folder.path()).await;
+    let mut members = Members::start(folder.path(), &running).await;
+    let machine = Person::new(MemberKind::Machine);
+    let mut owner = members.owner.connect(running.address).await;
+    members.add(&mut owner, &machine).await;
+    let mut writer = members.ready(&machine, running.address).await;
+    let session = Id::random();
+    let key = SessionKey::new(&members.list, &session, &machine.keys.signing).unwrap();
+    let place = [
+        machine.known.id.as_str().as_bytes(),
+        session.as_str().as_bytes(),
+    ]
+    .concat();
+    let seal = |kind, number| {
+        SealedEntry::lock(
+            &key,
+            kind,
+            number,
+            TEXT.as_bytes(),
+            &members.list,
+            &machine.keys.signing,
+        )
+        .unwrap()
+        .to_bytes()
+    };
+    ok(&mut writer, Kind::Envelope, key.envelope().to_bytes()).await;
+    ok(&mut writer, Kind::Envelope, key.envelope().to_bytes()).await;
+    let two = seal(EntryKind::Entry, 2);
+    problem(&mut writer, Kind::Entry, two.clone(), Problem::Gap).await;
+    let one = seal(EntryKind::Entry, 1);
+    let mut changed = one.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    problem(&mut writer, Kind::Entry, changed, Problem::Invalid).await;
+    ok(&mut writer, Kind::Entry, one.clone()).await;
+    ok(&mut writer, Kind::Entry, one).await;
+    ok(&mut writer, Kind::Entry, two).await;
+    news(&mut owner, Kind::CopyChanged).await;
+    let state = seal(EntryKind::Info, 5);
+    ok(&mut writer, Kind::Entry, state.clone()).await;
+    problem(
+        &mut writer,
+        Kind::Entry,
+        seal(EntryKind::Info, 3),
+        Problem::OlderState,
+    )
+    .await;
+    assert_eq!(
+        ask(&mut owner, Kind::SessionState, place.clone())
+            .await
+            .body,
+        state
+    );
+    // The uploads above cover the checked, durable write path. Populate the long
+    // history in one transaction so the pagination test does not time 10,000 fsyncs.
+    running.task.abort();
+    let _ = (&mut running.task).await;
+    drop(running);
+    drop(writer);
+    drop(owner);
+    {
+        let mut db = crate::Db::open(folder.path()).unwrap();
+        db.page_fixture(
+            &machine.known.id,
+            &session,
+            key.envelope().key,
+            3..=10_000,
+            |number| seal(EntryKind::Entry, number),
+        )
+        .unwrap();
+    }
+    let running = Running::start(folder.path()).await;
+    let mut owner = members.owner.connect(running.address).await;
+    let mut cursor = 0u64;
+    loop {
+        let reply = ask(
+            &mut owner,
+            Kind::Entries,
+            [&place[..], &cursor.to_be_bytes()].concat(),
+        )
+        .await;
+        assert_eq!(reply.kind, Kind::Data);
+        assert!(reply.body.len() <= essorun_connection::limits::PAGE);
+        let mut page = Page::read(&reply.body).unwrap();
+        let mut count = 0;
+        while let Some(row) = page.next_row().unwrap() {
+            cursor += 1;
+            count += 1;
+            assert_eq!(SealedEntry::from_bytes(row).unwrap().number, cursor);
+        }
+        assert!(count <= essorun_connection::limits::PAGE_ROWS);
+        if !page.more {
+            break;
+        }
+        assert!(count > 0);
+    }
+    assert_eq!(cursor, 10_000);
+    let mut reconnect = machine.connect(running.address).await;
+    let inventory = news(&mut reconnect, Kind::InventoryPage).await;
+    assert!(
+        inventory
+            .body
+            .windows(8)
+            .any(|p| p == 10_000u64.to_be_bytes())
+    );
+    ok(&mut reconnect, Kind::Delete, session.as_str().as_bytes()).await;
+    ok(&mut reconnect, Kind::Delete, session.as_str().as_bytes()).await;
+    problem(
+        &mut reconnect,
+        Kind::Entry,
+        seal(EntryKind::Entry, 1),
+        Problem::Deleted,
+    )
+    .await;
+    for name in ["server.db", "server.db-wal", "server.db-shm"] {
+        let bytes = std::fs::read(folder.path().join(name)).unwrap();
+        assert!(
+            !bytes
+                .windows(TEXT.len())
+                .any(|part| part == TEXT.as_bytes())
+        );
+    }
+}
+
+#[tokio::test]
+async fn roles_cannot_use_each_others_requests() {
+    use essorun_connection::Role;
+
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let mut members = Members::start(folder.path(), &running).await;
+    let removed = Person::new(MemberKind::Phone);
+    let daemon = Person::new(MemberKind::Machine);
+    let invited = Person::new(MemberKind::Computer);
+    let stranger = Person::new(MemberKind::Computer);
+    let mut owner = members.owner.connect(running.address).await;
+    members.add(&mut owner, &removed).await;
+    members.add(&mut owner, &daemon).await;
+    let remove = members
+        .list
+        .change(
+            &members.owner.keys.signing,
+            Edit::Remove {
+                signers: &[removed.keys.id().signer],
+                words: None,
+            },
+        )
+        .unwrap();
+    members.change(&mut owner, &remove).await;
+    let mut words = Client::connect(running.address, &members.words.signing())
+        .await
+        .unwrap();
+    let admission = members
+        .saved
+        .ask_to_be_let_in(&members.words, &invited.known.id, invited.keys.id().signer)
+        .unwrap();
+    ok(&mut words, Kind::LetIn, admission).await;
+    let recover = ask(&mut words, Kind::WordsState, 0u64.to_be_bytes()).await;
+    assert_eq!(recover.kind, Kind::Data);
+    assert_eq!(
+        ServerState::from_bytes(&recover.body[1..])
+            .unwrap()
+            .head()
+            .name(),
+        members.list.members().name()
+    );
+    let mut machine = daemon.connect(running.address).await;
+    let another_id = Id::random();
+    let place = [
+        another_id.as_str().as_bytes(),
+        Id::random().as_str().as_bytes(),
+    ]
+    .concat();
+    problem(&mut machine, Kind::SessionState, place, Problem::Forbidden).await;
+    let cases = [
+        (
+            owner,
+            Role::Device,
+            vec![
+                Kind::WordsState,
+                Kind::LetIn,
+                Kind::Offer,
+                Kind::Answer,
+                Kind::Envelope,
+                Kind::Entry,
+                Kind::Delete,
+            ],
+        ),
+        (
+            machine,
+            Role::Machine,
+            vec![
+                Kind::WordsState,
+                Kind::LetIn,
+                Kind::Change,
+                Kind::Confirmations,
+                Kind::Offer,
+                Kind::TakeOffer,
+                Kind::PairWelcome,
+                Kind::Command,
+                Kind::Forget,
+            ],
+        ),
+        (
+            words,
+            Role::Words,
+            vec![
+                Kind::Links,
+                Kind::Change,
+                Kind::Confirm,
+                Kind::Confirmations,
+                Kind::Offer,
+                Kind::TakeOffer,
+                Kind::PairWelcome,
+                Kind::TakeWelcome,
+                Kind::Command,
+                Kind::Answer,
+                Kind::Envelope,
+                Kind::Entry,
+                Kind::Delete,
+                Kind::Forget,
+                Kind::Inventory,
+                Kind::Envelopes,
+                Kind::Entries,
+                Kind::SessionState,
+            ],
+        ),
+        (
+            invited.connect(running.address).await,
+            Role::LetIn,
+            vec![
+                Kind::WordsState,
+                Kind::LetIn,
+                Kind::Change,
+                Kind::Confirm,
+                Kind::Offer,
+                Kind::TakeOffer,
+                Kind::PairWelcome,
+                Kind::TakeWelcome,
+                Kind::Command,
+                Kind::Answer,
+                Kind::Envelope,
+                Kind::Entry,
+                Kind::Delete,
+                Kind::Forget,
+            ],
+        ),
+        (
+            removed.connect(running.address).await,
+            Role::Removed,
+            vec![
+                Kind::WordsState,
+                Kind::LetIn,
+                Kind::Change,
+                Kind::Confirm,
+                Kind::Confirmations,
+                Kind::Offer,
+                Kind::TakeOffer,
+                Kind::PairWelcome,
+                Kind::TakeWelcome,
+                Kind::Command,
+                Kind::Answer,
+                Kind::Envelope,
+                Kind::Entry,
+                Kind::Delete,
+                Kind::Forget,
+                Kind::Inventory,
+                Kind::Envelopes,
+                Kind::Entries,
+                Kind::SessionState,
+            ],
+        ),
+        (
+            stranger.connect(running.address).await,
+            Role::Unknown,
+            vec![
+                Kind::Links,
+                Kind::WordsState,
+                Kind::LetIn,
+                Kind::Change,
+                Kind::Confirm,
+                Kind::Confirmations,
+                Kind::TakeOffer,
+                Kind::PairWelcome,
+                Kind::Command,
+                Kind::Answer,
+                Kind::Envelope,
+                Kind::Entry,
+                Kind::Delete,
+                Kind::Forget,
+                Kind::Inventory,
+                Kind::Envelopes,
+                Kind::Entries,
+                Kind::SessionState,
+            ],
+        ),
+    ];
+    for (mut peer, role, mut denied) in cases {
+        assert_eq!(peer.role(), role);
+        denied.extend([
+            Kind::Begin,
+            Kind::Start,
+            Kind::CatchUp,
+            Kind::RestoreChange,
+            Kind::Data,
+            Kind::ForwardCommand,
+        ]);
+        for kind in denied {
+            problem(&mut peer, kind, [], Problem::Forbidden).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn restore_stages_the_newest_list_while_every_copy_stays_closed() {
+    use essorun_connection::put_part;
+
+    let original = private_folder();
+    let restored = private_folder();
+    let running = Running::start(original.path()).await;
+    let mut members = Members::start(original.path(), &running).await;
+    let phone = Person::new(MemberKind::Phone);
+    let mut owner = members.owner.connect(running.address).await;
+    members.add(&mut owner, &phone).await;
+    let backed_up = members.list.number();
+    let db = rusqlite::Connection::open(original.path().join("server.db")).unwrap();
+    db.execute(
+        "VACUUM INTO ?1",
+        [restored.path().join("server.db").to_str().unwrap()],
+    )
+    .unwrap();
+    let remove = members
+        .list
+        .change(
+            &members.owner.keys.signing,
+            Edit::Remove {
+                signers: &[phone.keys.id().signer],
+                words: None,
+            },
+        )
+        .unwrap();
+    members.change(&mut owner, &remove).await;
+    let second = Person::new(MemberKind::Computer);
+    members.add(&mut owner, &second).await;
+    let code = PairingCode::random();
+    let welcome =
+        essorun_core::pairing::Welcome::lock(&members.list, &code, &second.known).unwrap();
+    let second_list = essorun_core::pairing::Welcome::open(&code, &second.known, &welcome)
+        .unwrap()
+        .user_agreed()
+        .join(
+            &second.keys,
+            &members.saved.view(second.keys.id().signer, 0),
+            None,
+        )
+        .unwrap()
+        .list;
+    let mut staged = Vec::new();
+    for link in members.list.links(backed_up) {
+        put_part(&mut staged, link);
+    }
+    let server = Server::bind(Config::for_tests(restored.path()).restoring())
+        .await
+        .unwrap();
+    let backup = Running {
+        address: server.address().unwrap(),
+        task: tokio::spawn(server.run()),
+    };
+    let mut open_phone = phone.connect(backup.address).await;
+    problem(&mut open_phone, Kind::Entries, [], Problem::Closed).await;
+    let mut local = admin(restored.path(), "restore").await;
+    assert!(line(&mut local).await.contains("Waiting"));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while open_phone.receive().await.is_ok() {}
+        })
+        .await
+        .is_ok()
+    );
+    let mut removed = phone.connect(backup.address).await;
+    problem(&mut removed, Kind::Entries, [], Problem::Closed).await;
+    let mut new_owner = second.connect(backup.address).await;
+    assert_eq!(new_owner.role(), essorun_connection::Role::Unknown);
+    ok(&mut new_owner, Kind::Begin, []).await;
+    let mut another = members.owner.connect(backup.address).await;
+    ok(&mut another, Kind::Begin, []).await;
+    ok(&mut another, Kind::CatchUp, staged.clone()).await;
+    ok(&mut new_owner, Kind::CatchUp, staged).await;
+    problem(
+        &mut removed,
+        Kind::Links,
+        0u64.to_be_bytes(),
+        Problem::Closed,
+    )
+    .await;
+    let refresh = second_list
+        .change(&second.keys.signing, Edit::Refresh)
+        .unwrap();
+    let candidate = refresh.link().to_bytes().to_vec();
+    let proposed = tokio::spawn(async move {
+        new_owner
+            .ask(Frame::new(Kind::RestoreChange, refresh.to_bytes()))
+            .await
+    });
+    let text = line(&mut local).await;
+    assert!(text.contains(&login::approval_words(&candidate)), "{text}");
+    while !line(&mut local).await.starts_with("Type ") {}
+    local.get_mut().write_all(b"yes\n").await.unwrap();
+    assert!(line(&mut local).await.contains("Saved"));
+    assert!(proposed.await.unwrap().is_err());
+    let mut removed = phone.connect(backup.address).await;
+    assert_eq!(removed.role(), essorun_connection::Role::Removed);
+    problem(&mut removed, Kind::Inventory, [], Problem::Forbidden).await;
+    assert_eq!(
+        second.connect(backup.address).await.role(),
+        essorun_connection::Role::Device
+    );
+}
+
+#[tokio::test]
+async fn a_slow_machine_does_not_hold_up_other_clients() {
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let mut members = Members::start(folder.path(), &running).await;
+    let mut owner = members.owner.connect(running.address).await;
+    let slow = Person::new(MemberKind::Machine);
+    let fast = Person::new(MemberKind::Machine);
+    members.add(&mut owner, &slow).await;
+    members.add(&mut owner, &fast).await;
+    let mut slow_reader = members.ready(&slow, running.address).await;
+    let mut fast_reader = members.ready(&fast, running.address).await;
+    let request = |machine: &Person, text: String| {
+        Command {
+            id: Id::random(),
+            from: members.owner.keys.id().signer,
+            to: machine.known.id.clone(),
+            sent: Moment::now(),
+            request: Request::Say {
+                files: Vec::new(),
+                id: Id::random(),
+                session: Id::random(),
+                text,
+            },
+        }
+        .lock(&members.owner.keys.signing, &members.list)
+        .unwrap()
+        .to_bytes()
+    };
+    let large = request(&slow, "x".repeat(9 * 1024 * 1024));
+    let fast = request(&fast, TEXT.into());
+    tokio::time::timeout(Duration::from_secs(8), async {
+        ok(&mut owner, Kind::Command, large.clone()).await;
+        problem(&mut owner, Kind::Command, large.clone(), Problem::Busy).await;
+        assert_eq!(
+            &news(&mut slow_reader, Kind::ForwardCommand).await.body[16..],
+            large
+        );
+        let token = ok(&mut owner, Kind::Command, fast.clone()).await;
+        assert_eq!(
+            news(&mut fast_reader, Kind::ForwardCommand).await.body,
+            [&token, &fast[..]].concat()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+use std::{
+    fs,
+    io::Write,
+    net::SocketAddr,
+    process::{Child, Command as Process, Stdio},
+};
+
+struct ChildServer(Child, SocketAddr);
+
+impl Drop for ChildServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn wait_for_file(path: &Path) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Ok(bytes) = fs::read(path)
+                && !bytes.is_empty()
+            {
+                return bytes;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+impl ChildServer {
+    async fn start(folder: &Path, cut: &str) -> Self {
+        let log = fs::File::create(folder.join("fixture.log")).unwrap();
+        let child = Process::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::server_in_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("ESSORUN_FIXTURE_FOLDER", folder)
+            .env("ESSORUN_FIXTURE_CUT", cut)
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let mut this = Self(child, SocketAddr::from(([127, 0, 0, 1], 0)));
+        let called = wait_for_file(&folder.join("address")).await;
+        this.1 = std::str::from_utf8(&called).unwrap().parse().unwrap();
+        this
+    }
+}
+
+#[tokio::test]
+#[ignore = "started as a separate server process by the tests below"]
+async fn server_in_child() {
+    let folder = std::env::var_os("ESSORUN_FIXTURE_FOLDER").unwrap();
+    let folder = Path::new(&folder);
+    let server = Server::bind(Config::for_tests(folder)).await.unwrap();
+    let address = server.address().unwrap().to_string();
+    fs::write(folder.join("address.tmp"), address).unwrap();
+    fs::rename(folder.join("address.tmp"), folder.join("address")).unwrap();
+    server.run().await.unwrap();
+}
+
+fn snapshot(old: &Path, new: &Path) {
+    let from = rusqlite::Connection::open(old.join("server.db")).unwrap();
+    from.execute("VACUUM INTO ?1", [new.join("server.db").to_str().unwrap()])
+        .unwrap();
+}
+
+#[tokio::test]
+async fn killed_changes_and_entries_have_one_durable_commit_point() {
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let mut members = Members::start(folder.path(), &running).await;
+    let mut owner = members.owner.connect(running.address).await;
+    let machine = Person::new(MemberKind::Machine);
+    members.add(&mut owner, &machine).await;
+    let mut writer = members.ready(&machine, running.address).await;
+    let session = Id::random();
+    let key = SessionKey::new(&members.list, &session, &machine.keys.signing).unwrap();
+    ok(&mut writer, Kind::Envelope, key.envelope().to_bytes()).await;
+    let entry = SealedEntry::lock(
+        &key,
+        EntryKind::Entry,
+        1,
+        TEXT.as_bytes(),
+        &members.list,
+        &machine.keys.signing,
+    )
+    .unwrap()
+    .to_bytes();
+    let change = members
+        .list
+        .change(&members.owner.keys.signing, Edit::Refresh)
+        .unwrap();
+    for (operation, person, kind, body) in [
+        ("members", &members.owner, Kind::Change, change.to_bytes()),
+        ("entry", &machine, Kind::Entry, entry.clone()),
+    ] {
+        for step in ["before-write", "before-commit", "after-commit"] {
+            let committed = step == "after-commit";
+            let area = private_folder();
+            snapshot(folder.path(), area.path());
+            let cut = format!("{operation}/{step}");
+            let child = ChildServer::start(area.path(), &cut).await;
+            let mut socket = person.connect(child.1).await;
+            let frame = Frame::new(kind, body.clone());
+            let waiting = tokio::spawn(async move { socket.ask(frame).await });
+            assert_eq!(
+                wait_for_file(&area.path().join("cut")).await,
+                cut.as_bytes()
+            );
+            drop(child);
+            assert!(waiting.await.unwrap().is_err());
+            let reopened = Running::start(area.path()).await;
+            let mut reader = members.owner.connect(reopened.address).await;
+            let head = news(&mut reader, Kind::MembersChanged).await;
+            let expected = if operation == "members" && committed {
+                change.link()
+            } else {
+                members.list.members()
+            };
+            assert_eq!(&head.body[8..], expected.name().to_bytes().as_slice());
+            let place = [
+                machine.known.id.as_str().as_bytes(),
+                session.as_str().as_bytes(),
+                &0u64.to_be_bytes(),
+            ]
+            .concat();
+            let entries = ask(&mut reader, Kind::Entries, place).await;
+            let mut page = Page::read(&entries.body).unwrap();
+            assert_eq!(
+                page.next_row().unwrap(),
+                (operation == "entry" && committed).then_some(entry.as_slice())
+            );
+            assert!(page.next_row().unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn a_really_full_disk() {
+    let outcome = Process::new("bwrap")
+        .env("ESSORUN_FULL_DISK_FIXTURE", "1")
+        .args([
+            "--dev-bind",
+            "/",
+            "/",
+            "--size",
+            "100000000",
+            "--tmpfs",
+            "/tmp",
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::full_disk_in_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output();
+    let Ok(outcome) = outcome else {
+        eprintln!("NOT TESTED HERE: bubblewrap could not start.");
+        return;
+    };
+    let text = String::from_utf8_lossy(&outcome.stderr);
+    if text.contains("bwrap:")
+        && !String::from_utf8_lossy(&outcome.stdout).contains("running 1 test")
+    {
+        eprintln!("NOT TESTED HERE: {text}");
+        return;
+    }
+    assert!(
+        outcome.status.success(),
+        "{}\n{text}",
+        String::from_utf8_lossy(&outcome.stdout)
+    );
+}
+
+#[tokio::test]
+#[ignore = "runs only on the private small tmpfs"]
+async fn full_disk_in_child() {
+    use nix::sys::statvfs::statvfs;
+    use std::os::unix::fs::PermissionsExt;
+
+    assert_eq!(
+        std::env::var("ESSORUN_FULL_DISK_FIXTURE").as_deref(),
+        Ok("1")
+    );
+    let disk = statvfs("/tmp").unwrap();
+    let block = disk.fragment_size();
+    assert_eq!(disk.blocks(), 100_000_000u64.div_ceil(block));
+    let folder = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let mut running = Running::start(folder.path()).await;
+    let mut members = Members::start(folder.path(), &running).await;
+    let daemon = Person::new(MemberKind::Machine);
+    let mut owner = members.owner.connect(running.address).await;
+    members.add(&mut owner, &daemon).await;
+    let mut writer = members.ready(&daemon, running.address).await;
+    let session = Id::random();
+    let key = SessionKey::new(&members.list, &session, &daemon.keys.signing).unwrap();
+    let entry = SealedEntry::lock(
+        &key,
+        EntryKind::Entry,
+        1,
+        TEXT.as_bytes(),
+        &members.list,
+        &daemon.keys.signing,
+    )
+    .unwrap()
+    .to_bytes();
+    ok(&mut writer, Kind::Envelope, key.envelope().to_bytes()).await;
+    let big = Id::random();
+    let big_key = SessionKey::new(&members.list, &big, &daemon.keys.signing).unwrap();
+    ok(&mut writer, Kind::Envelope, big_key.envelope().to_bytes()).await;
+    // Seed a 42 MiB copy in one transaction. Other tests exercise individual
+    // uploads. This fixture measures deleting large blobs and reusing pages.
+    running.task.abort();
+    let _ = (&mut running.task).await;
+    drop(running);
+    drop((owner, writer));
+    {
+        let bytes = SealedEntry::lock(
+            &big_key,
+            EntryKind::Entry,
+            1,
+            &vec![7; 3 * 1024 * 1024],
+            &members.list,
+            &daemon.keys.signing,
+        )
+        .unwrap()
+        .to_bytes();
+        let mut db = crate::Db::open(folder.path()).unwrap();
+        db.page_fixture(
+            &daemon.known.id,
+            &big,
+            big_key.envelope().key,
+            1..=14,
+            |_| bytes.clone(),
+        )
+        .unwrap();
+    }
+    let running = Running::start(folder.path()).await;
+    let mut owner = members.owner.connect(running.address).await;
+    let mut writer = daemon.connect(running.address).await;
+    let filler = folder.path().join("fill");
+    let mut file = fs::File::create(&filler).unwrap();
+    for size in [64 * 1024, 4096, 512, 1] {
+        let data = vec![1; size];
+        while file.write_all(&data).is_ok() {}
+    }
+    assert_eq!(statvfs("/tmp").unwrap().blocks_available(), 0);
+    problem(&mut writer, Kind::Entry, entry.clone(), Problem::DiskFull).await;
+    let refresh = members
+        .list
+        .change(&members.owner.keys.signing, Edit::Refresh)
+        .unwrap();
+    members.change(&mut owner, &refresh).await;
+    file.set_len(file.metadata().unwrap().len() - 3 * 1024 * 1024)
+        .unwrap();
+    ok(&mut writer, Kind::Delete, big.as_str().as_bytes()).await;
+    let free = statvfs("/tmp").unwrap();
+    assert!(free.blocks_available() * free.fragment_size() < crate::limits::DISK_FLOOR);
+    ok(&mut writer, Kind::Entry, entry).await;
+    ok(&mut writer, Kind::Delete, session.as_str().as_bytes()).await;
+    fs::remove_file(filler).unwrap();
+}
+
+#[tokio::test]
+async fn readable_content_is_absent_from_wire_database_side_files_and_log() {
+    use essorun_connection::{Reader, State, write};
+    use tokio::{
+        io::{AsyncRead, AsyncReadExt, AsyncWrite},
+        net::{TcpListener, TcpStream},
+    };
+
+    type Capture = std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+    async fn transfer(
+        mut read: impl AsyncRead + Unpin,
+        mut write: impl AsyncWrite + Unpin,
+        capture: Capture,
+    ) {
+        let lane = {
+            let mut capture = capture.lock().unwrap();
+            let lane = capture.len();
+            capture.push(Vec::new());
+            lane
+        };
+        let mut bytes = [0; 4096];
+        while let Ok(size) = read.read(&mut bytes).await {
+            if size == 0 {
+                break;
+            }
+            capture.lock().unwrap()[lane].extend_from_slice(&bytes[..size]);
+            if write.write_all(&bytes[..size]).await.is_err() {
+                break;
+            }
+        }
+        let _ = write.shutdown().await;
+    }
+
+    let original = private_folder();
+    let running = Running::start(original.path()).await;
+    let mut list = Members::start(original.path(), &running).await;
+    let mut owner = list.owner.connect(running.address).await;
+    let machine = Person::new(MemberKind::Machine);
+    list.add(&mut owner, &machine).await;
+    let folder = private_folder();
+    snapshot(original.path(), folder.path());
+    let child = ChildServer::start(folder.path(), "").await;
+    let address = child.1;
+    let proxy = TcpListener::bind(Config::for_tests(folder.path()).listen)
+        .await
+        .unwrap();
+    let proxy_address = proxy.local_addr().unwrap();
+    let capture = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = capture.clone();
+    let proxy = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            let (incoming, _) = proxy.accept().await.unwrap();
+            let outgoing = TcpStream::connect(address).await.unwrap();
+            let (from_client, to_client) = incoming.into_split();
+            let (from_server, to_server) = outgoing.into_split();
+            tasks.spawn(transfer(from_client, to_server, record.clone()));
+            tasks.spawn(transfer(from_server, to_client, record.clone()));
+        }
+    });
+    let connect = |key| async move {
+        Client::authenticate(
+            TcpStream::connect(proxy_address).await.unwrap(),
+            address,
+            key,
+        )
+        .await
+        .unwrap()
+    };
+    let mut owner = connect(&list.owner.keys.signing).await;
+    let stranger = Person::new(MemberKind::Phone);
+    let code = PairingCode::random();
+    let offer = stranger.known.offer(&code).unwrap();
+    let slot = code.slot();
+    let mut stranger_peer = connect(&stranger.keys.signing).await;
+    ok(
+        &mut stranger_peer,
+        Kind::Offer,
+        [slot.as_str().as_bytes(), &offer].concat(),
+    )
+    .await;
+    assert_eq!(
+        ask(&mut owner, Kind::TakeOffer, slot.as_str().as_bytes())
+            .await
+            .body,
+        offer
+    );
+    let mut machine_peer = connect(&machine.keys.signing).await;
+    ok(
+        &mut machine_peer,
+        Kind::Confirm,
+        list.list.confirm(&machine.known.id, &machine.keys.signing),
+    )
+    .await;
+    let session = Id::random();
+    let key = SessionKey::new(&list.list, &session, &machine.keys.signing).unwrap();
+    ok(&mut machine_peer, Kind::Envelope, key.envelope().to_bytes()).await;
+    let entry = SealedEntry::lock(
+        &key,
+        EntryKind::Entry,
+        1,
+        TEXT.as_bytes(),
+        &list.list,
+        &machine.keys.signing,
+    )
+    .unwrap()
+    .to_bytes();
+    ok(&mut machine_peer, Kind::Entry, entry.clone()).await;
+    let request = Command {
+        id: Id::random(),
+        from: list.owner.keys.id().signer,
+        to: machine.known.id.clone(),
+        sent: Moment::now(),
+        request: Request::Say {
+            files: Vec::new(),
+            id: Id::random(),
+            session: session.clone(),
+            text: TEXT.into(),
+        },
+    };
+    let command = request
+        .lock(&list.owner.keys.signing, &list.list)
+        .unwrap()
+        .to_bytes();
+    let mut seen = essorun_core::command::SeenInMemory::default();
+    for repeated in [false, true] {
+        let token = ok(&mut owner, Kind::Command, command.clone()).await;
+        let forwarded = news(&mut machine_peer, Kind::ForwardCommand).await;
+        let opened = LockedCommand::from_bytes(&forwarded.body[16..])
+            .unwrap()
+            .open(
+                &machine.keys,
+                &machine.known.id,
+                &list.list,
+                Moment::now(),
+                &mut seen,
+            );
+        if repeated {
+            assert!(matches!(opened, Err(essorun_core::Refused::Repeated(_))));
+        } else {
+            assert_eq!(opened.unwrap().request, request.request);
+        }
+        let answer = Answer {
+            command: request.id.clone(),
+            reply: Reply::Problem(essorun_core::api::Problem::NotFound {
+                what: TEXT.into(),
+                name: TEXT.into(),
+            }),
+        };
+        let locked = answer
+            .lock(
+                &machine.keys.signing,
+                &list.list,
+                list.owner.keys.id().signer,
+            )
+            .unwrap()
+            .to_bytes();
+        ok(
+            &mut machine_peer,
+            Kind::Answer,
+            [&token, &locked[..]].concat(),
+        )
+        .await;
+        let forwarded = news(&mut owner, Kind::ForwardAnswer).await;
+        let opened = essorun_core::command::LockedAnswer::from_bytes(&forwarded.body[16..])
+            .open(
+                &list.owner.keys.lock,
+                &list.list,
+                &machine.known.id,
+                &request.id,
+            )
+            .unwrap();
+        assert_eq!(opened.reply, answer.reply);
+    }
+
+    // A real TCP writer ends in the middle of a frame, after proving its role.
+    let stream = TcpStream::connect(proxy_address).await.unwrap();
+    let (read, mut send) = stream.into_split();
+    let mut read = Reader::new(read);
+    let greeting = read.read(State::Small).await.unwrap();
+    let version = u16::from_be_bytes(greeting.body[..2].try_into().unwrap());
+    let proof = login::prove(
+        &machine.keys.signing,
+        greeting.body[2..].try_into().unwrap(),
+        version,
+        address,
+    );
+    write(
+        &mut send,
+        &Frame::new(Kind::Proof, [&version.to_be_bytes()[..], &proof].concat()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read.read(State::Small).await.unwrap().kind, Kind::Identity);
+    let cut = SealedEntry::lock(
+        &key,
+        EntryKind::Entry,
+        2,
+        TEXT.as_bytes(),
+        &list.list,
+        &machine.keys.signing,
+    )
+    .unwrap()
+    .to_bytes();
+    send.write_u32((cut.len() + 1) as u32).await.unwrap();
+    send.write_u8(Kind::Entry as u8).await.unwrap();
+    send.write_all(&cut[..cut.len() / 2]).await.unwrap();
+    send.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while read.read(State::Member).await.is_ok() {}
+    })
+    .await
+    .unwrap();
+    let place = [
+        machine.known.id.as_str().as_bytes(),
+        session.as_str().as_bytes(),
+        &0u64.to_be_bytes(),
+    ]
+    .concat();
+    let response = ask(&mut owner, Kind::Entries, place).await;
+    let mut page = Page::read(&response.body).unwrap();
+    assert_eq!(page.next_row().unwrap(), Some(entry.as_slice()));
+    assert!(page.next_row().unwrap().is_none());
+
+    {
+        let wire = capture.lock().unwrap();
+        assert!(
+            wire.iter()
+                .any(|lane| lane.windows(entry.len()).any(|bytes| bytes == entry))
+        );
+        assert!(wire.iter().all(|lane| {
+            !lane
+                .windows(TEXT.len())
+                .any(|bytes| bytes == TEXT.as_bytes())
+        }));
+    }
+    for name in ["server.db", "server.db-wal", "server.db-shm", "fixture.log"] {
+        let bytes = fs::read(folder.path().join(name)).unwrap();
+        assert!(
+            !bytes
+                .windows(TEXT.len())
+                .any(|found| found == TEXT.as_bytes()),
+            "{name}"
+        );
+        if name == "fixture.log" {
+            let log = std::str::from_utf8(&bytes).unwrap();
+            assert!(log.contains("Peer connected"));
+            assert!(!log.contains(session.as_str()) && !log.contains(&address.to_string()));
+        }
+    }
+    proxy.abort();
+    let _ = proxy.await;
+}
+
+#[tokio::test]
+async fn a_new_start_keeps_old_copies_and_their_machine_identity() {
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let mut list = Members::start(folder.path(), &running).await;
+    let mut owner = list.owner.connect(running.address).await;
+    let machine = Person::new(MemberKind::Machine);
+    list.add(&mut owner, &machine).await;
+    let mut writer = list.ready(&machine, running.address).await;
+    let session = Id::random();
+    let key = SessionKey::new(&list.list, &session, &machine.keys.signing).unwrap();
+    ok(&mut writer, Kind::Envelope, key.envelope().to_bytes()).await;
+    let entry = SealedEntry::lock(
+        &key,
+        EntryKind::Entry,
+        1,
+        TEXT.as_bytes(),
+        &list.list,
+        &machine.keys.signing,
+    )
+    .unwrap()
+    .to_bytes();
+    ok(&mut writer, Kind::Entry, entry.clone()).await;
+    let mut status = admin(folder.path(), "status").await;
+    assert!(line(&mut status).await.starts_with("Ready."));
+    let mut first = admin(folder.path(), "first-start").await;
+    assert!(line(&mut first).await.contains("empty server"));
+    let mut local = admin(folder.path(), "new-start").await;
+    assert!(line(&mut local).await.contains("Waiting"));
+    let new_owner = Person::new(MemberKind::Computer);
+    let new_words = RecoveryKey::random();
+    let first = DeviceList::start(&new_owner.known, &new_owner.keys.signing, &new_words).unwrap();
+    let saved = ServerState::start(&first.to_bytes()).unwrap();
+    let new_list = DeviceList::started(
+        &first,
+        None,
+        &new_owner.keys,
+        &saved.view(new_owner.keys.id().signer, 0),
+    )
+    .unwrap()
+    .list;
+    let mut proposer = new_owner.connect(running.address).await;
+    ok(&mut proposer, Kind::Begin, []).await;
+    let proposed = tokio::spawn(async move {
+        proposer
+            .ask(Frame::new(Kind::Start, first.to_bytes()))
+            .await
+    });
+    assert!(line(&mut local).await.contains("Computer"));
+    assert!(line(&mut local).await.starts_with("Type "));
+    local.get_mut().write_all(b"yes\n").await.unwrap();
+    assert!(line(&mut local).await.contains("Saved"));
+    assert!(proposed.await.unwrap().is_err());
+    let mut owner = new_owner.connect(running.address).await;
+    let mut other = Person::new(MemberKind::Machine);
+    other.known.id = machine.known.id.clone();
+    let collision = new_list
+        .change(&new_owner.keys.signing, Edit::Add(&other.known))
+        .unwrap();
+    problem(
+        &mut owner,
+        Kind::Change,
+        collision.to_bytes(),
+        Problem::Invalid,
+    )
+    .await;
+    let mut place = [
+        machine.known.id.as_str().as_bytes(),
+        session.as_str().as_bytes(),
+    ]
+    .concat();
+    place.extend_from_slice(&0u64.to_be_bytes());
+    let response = ask(&mut owner, Kind::Entries, place).await;
+    assert_eq!(
+        Page::read(&response.body).unwrap().next_row().unwrap(),
+        Some(entry.as_slice())
+    );
+}
+
+mod repairs;

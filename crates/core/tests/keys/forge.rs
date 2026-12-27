@@ -86,8 +86,13 @@ pub fn open_shared(key: &[u8; 32], place: &str, locked: &[u8]) -> Vec<u8> {
         .unwrap()
 }
 
+pub const MACHINE: u8 = 1;
+pub const COMPUTER: u8 = 2;
+pub const PHONE: u8 = 3;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct M {
+    pub kind: u8,
     pub id: [u8; 16],
     pub signer: [u8; 32],
     pub receiver: [u8; 32],
@@ -97,8 +102,9 @@ pub struct M {
 
 impl M {
     /// Somebody new with this device keys.
-    pub fn new(id: &str, device: DeviceId, added_by: &SigningKey) -> Self {
+    pub fn new(kind: u8, id: &str, device: DeviceId, added_by: &SigningKey) -> Self {
         Self {
+            kind,
             id: id.as_bytes().try_into().unwrap(),
             signer: device.signer.to_bytes(),
             receiver: device.receiver.to_bytes(),
@@ -109,6 +115,7 @@ impl M {
 
     fn read(cut: &mut Cut<'_>) -> Self {
         Self {
+            kind: cut.array::<1>()[0],
             id: cut.array(),
             signer: cut.array(),
             receiver: cut.array(),
@@ -119,7 +126,7 @@ impl M {
 
     pub fn write(&self) -> Vec<u8> {
         let keys = [self.signer, self.receiver, self.added_by, self.name];
-        [&self.id[..], &keys.concat()].concat()
+        [&[self.kind], &self.id[..], &keys.concat()].concat()
     }
 }
 
@@ -203,9 +210,7 @@ impl Link {
     pub fn sign(&self, by: &SigningKey, words: Option<&SigningKey>) -> Vec<u8> {
         let content = self.content();
         let words = words.map_or([0; 64], |words| words.sign(NEW_WORDS, &content).to_bytes());
-        let signed = [&words[..], &content].concat();
-        let signature = by.sign(LINK, &signed).to_bytes();
-        [&[1][..], &by.signer().to_bytes(), &signature, &signed].concat()
+        sign_all(&[&words[..], &content].concat(), by)
     }
 
     pub fn set_words(&mut self, words: &RecoveryKey, by: &SigningKey) {
@@ -218,6 +223,16 @@ impl Link {
         let mut devices = self.devices.iter_mut();
         devices.find(|m| m.id == id.as_bytes()).unwrap()
     }
+}
+
+fn sign_all(signed: &[u8], by: &SigningKey) -> Vec<u8> {
+    let signature = by.sign(LINK, signed).to_bytes();
+    [&[1][..], &by.signer().to_bytes(), &signature, signed].concat()
+}
+
+/// A link with any content, and without new words.
+pub fn sign_content(content: &[u8], by: &SigningKey) -> Vec<u8> {
+    sign_all(&[&[0; 64][..], content].concat(), by)
 }
 
 /// A change, taken apart.
@@ -272,8 +287,11 @@ impl Forged {
             .map(|m| letter(&m.receiver))
             .collect();
         self.words_letter = letter(&self.link.words_receiver);
-        let copy = Copy::default().lock(secret);
-        self.copy = copy;
+        let copy = Copy {
+            for_words: self.words_letter.clone(),
+            ..Copy::default()
+        };
+        self.copy = copy.lock(secret);
     }
 
     pub fn sign(&mut self, by: &SigningKey, words: Option<&RecoveryKey>) -> Vec<u8> {
@@ -311,6 +329,8 @@ pub struct Copy {
     pub names: Vec<([u8; 16], String)>,
     /// Name of the key, and the key.
     pub keys: Vec<([u8; 24], [u8; 32])>,
+    /// The letter for the 24 words.
+    pub for_words: Vec<u8>,
 }
 
 const COPY: &str = "essorun/list-copy/1";
@@ -326,7 +346,12 @@ impl Copy {
         let names = names.collect();
         let keys = (0..cut.number(4)).map(|_| (cut.array(), cut.array()));
         let keys = keys.collect();
-        Self { names, keys }
+        let for_words = cut.part().to_vec();
+        Self {
+            names,
+            keys,
+            for_words,
+        }
     }
 
     pub fn open(main: &[u8; 32], locked: &[u8]) -> Self {
@@ -349,6 +374,7 @@ impl Copy {
             bytes.extend(name);
             bytes.extend(key);
         }
+        bytes.extend(part(&self.for_words));
         bytes
     }
 

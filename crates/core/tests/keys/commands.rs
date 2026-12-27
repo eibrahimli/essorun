@@ -90,18 +90,18 @@ fn a_daemon_goes_on_after_a_restart_with_nobody_near() {
 fn a_removed_machine_obeys_nobody() {
     let mut w = World::new();
     let (phone, vps) = (w.phone.signer(), w.vps.signer());
-    let [of_phone, of_tablet] = [&w.phone, &w.tablet].map(|who| order(who, &w.vps).1);
+    let [of_phone, of_office] = [&w.phone, &w.office].map(|who| order(who, &w.vps).1);
     w.mac.remove(&mut w.server, phone);
     w.mac.remove(&mut w.server, vps);
     let news = w.vps.follow(&w.server).unwrap();
     assert_eq!(news.removed_by, Some(w.mac.signer()));
     assert_eq!(news.changes.len(), 2);
     for _ in 0..2 {
-        for order in [&of_phone, &of_tablet] {
+        for order in [&of_phone, &of_office] {
             let seen = &mut SeenInMemory::default();
             assert_eq!(run(&w.vps, order, NOW, seen), Err(Refused::Removed));
         }
-        for by in [&w.mac, &w.phone, &w.tablet] {
+        for by in [&w.mac, &w.phone, &w.office] {
             assert_eq!(obeys(&w.vps, &by.keys), Err(Refused::Removed));
         }
         let saved = w.vps.list.to_secret_bytes();
@@ -111,12 +111,12 @@ fn a_removed_machine_obeys_nobody() {
         command: Id::random(),
         reply: Reply::Done,
     };
-    let tablet = w.tablet.signer();
-    let refused = answer.lock(&w.vps.keys.signing, &w.vps.list, tablet);
+    let office = w.office.signer();
+    let refused = answer.lock(&w.vps.keys.signing, &w.vps.list, office);
     assert_eq!(refused, Err(CannotLock::OtherSigner));
 }
 
-/// An old tablet has a clock that is 5 years ahead, and the
+/// An old office computer has a clock that is 5 years ahead, and the
 /// clock of the machine is wrong for a moment too, maybe in the same way. After
 /// that, everybody else can still give orders, and the old ones never run.
 #[test]
@@ -126,7 +126,7 @@ fn a_wrong_clock_makes_no_machine_deaf() {
     for own_clock in [0, 4, 5, 6] {
         let seen = &mut SeenInMemory::default();
         let far = Moment(NOW.0 + 5 * year);
-        let (id, early) = order_at(&w.tablet, &w.vps, far);
+        let (id, early) = order_at(&w.office, &w.vps, far);
         let (_, late) = order_at(&w.mac, &w.vps, NOW);
         let read = run(&w.vps, &early, Moment(NOW.0 + own_clock * year), seen);
         match read {
@@ -251,7 +251,7 @@ fn an_order_with_an_older_list_counts() {
     let mut w = World::new();
     w.mac.change(&mut w.server, Edit::NewMain);
     w.vps.follow(&w.server).unwrap();
-    assert!(runs(&w.tablet, &w.vps).is_ok());
+    assert!(runs(&w.office, &w.vps).is_ok());
     // But not from a branch that the machine does not have.
     let mut other = World::new();
     let pi = other.mac.pair(&mut other.server, Kind::Machine, "pi");
@@ -262,9 +262,9 @@ fn an_order_with_an_older_list_counts() {
     let mut branch = w.server.clone();
     w.mac.change(&mut w.server, Edit::NewMain);
     w.vps.follow(&w.server).unwrap();
-    w.tablet.follow(&branch).unwrap();
-    w.tablet.change(&mut branch, Edit::NewMain);
-    let refused = runs(&w.tablet, &w.vps);
+    w.office.follow(&branch).unwrap();
+    w.office.change(&mut branch, Edit::NewMain);
+    let refused = runs(&w.office, &w.vps);
     assert!(matches!(refused, Err(Refused::OtherList(..))));
 }
 

@@ -10,6 +10,7 @@
 | [Plan: server and daemon](plans/server-and-daemon.md) | What is built first, in which steps, and when is it finished? |
 | [Plan: Mac app](plans/mac-app.md) | In which steps is the Mac app built, and what does it need from the daemon and the server? |
 | [The command-line tool](command-line.md) | How do I set up and use Essorun until the apps exist? |
+| [The server](server.md) | What does the server keep, and what commands does it have? |
 | [Results of step 1](results/step-1-proof.md) | How much memory do sessions use, and do agents stay in their workspace? |
 | [Results of the Mac app proof](results/mac-app-proof.md) | Can the Mac app be built with GPUI, how fast is it, and what is still open? |
 | [Open questions](open-questions.md) | What is not decided yet? |

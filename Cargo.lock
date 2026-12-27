@@ -2033,6 +2033,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "essorun-connection"
+version = "0.1.0"
+dependencies = [
+ "bip39",
+ "essorun-core",
+ "getrandom 0.4.4",
+ "sha2",
+ "thiserror 2.0.24",
+ "tokio",
+]
+
+[[package]]
 name = "essorun-core"
 version = "0.1.0"
 dependencies = [
@@ -2104,6 +2116,20 @@ dependencies = [
  "nix",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "essorun-server"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "essorun-connection",
+ "essorun-core",
+ "nix",
+ "rusqlite",
+ "sha2",
  "tempfile",
  "tokio",
 ]

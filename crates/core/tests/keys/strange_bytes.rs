@@ -58,7 +58,7 @@ impl Noise {
 
 struct Try {
     w: World,
-    /// The next change. The tablet does not have it yet.
+    /// The next change. The office computer does not have it yet.
     change: Change,
     session: Session,
     keys: SessionKeys,
@@ -71,10 +71,10 @@ struct Try {
 type Reads = fn(&Try, &[u8]) -> Result<(), Refused>;
 
 fn good_part(t: &Try, letter: Option<&[u8]>, copy: Option<&[u8]>) -> Result<(), Refused> {
-    let mut tablet = t.w.tablet.view(&t.w.server);
-    tablet.links.push(t.change.link().to_bytes());
-    (tablet.letter, tablet.copy) = (letter, copy);
-    let followed = t.w.tablet.list.follow(&t.w.tablet.keys, &tablet, None)?;
+    let mut office = t.w.office.view(&t.w.server);
+    office.links.push(t.change.link().to_bytes());
+    (office.letter, office.copy) = (letter, copy);
+    let followed = t.w.office.list.follow(&t.w.office.keys, &office, None)?;
     (followed.parts == Parts::Good)
         .then_some(())
         .ok_or(Refused::CannotOpen)
@@ -122,7 +122,7 @@ const READERS: &[(&str, Reads)] = &[
         good_part(t, Some(bytes), Some(t.change.copy()))
     }),
     ("copy", |t, bytes| {
-        let letter = t.change.letter_for(t.w.tablet.signer());
+        let letter = t.change.letter_for(t.w.office.signer());
         good_part(t, letter, Some(bytes))
     }),
     ("confirmation", |t, bytes| {
@@ -168,12 +168,12 @@ impl Try {
         let w = World::new();
         let session = Session::new(&w.vps, &["hello"]);
         Self {
-            change: w.phone.make(Edit::NewMain),
+            change: w.mac.make(Edit::NewMain),
             keys: session.keys(&w.phone.list),
             session,
             command: Id::random(),
             code: PairingCode::random(),
-            new: w.tablet.known.clone(),
+            new: w.office.known.clone(),
             w,
         }
     }
@@ -203,7 +203,7 @@ impl Try {
         };
         let first = DeviceList::start(&first, &phone.keys.signing, words).unwrap();
         let (guest, signer) = (Id::random(), SigningKey::random().signer());
-        let letter = self.change.letter_for(self.w.tablet.signer());
+        let letter = self.change.letter_for(self.w.office.signer());
         vec![
             ("command", command.unwrap().to_bytes()),
             ("answer", answer.unwrap().to_bytes()),
@@ -387,7 +387,7 @@ fn strange_content_with_a_good_signature_is_refused() {
             CONTENT + 40,
             CONTENT + 176,
             CONTENT + 178,
-            CONTENT + 612,
+            CONTENT + 615,
         ];
         let start = &good[97..start[round % 6].max(97)];
         let own = [start, &noise].concat();
@@ -409,7 +409,7 @@ fn a_strange_letter_or_copy_in_a_good_link_is_noticed() {
     let secret = [3; 32];
     for round in 0..30 {
         let mut w = World::new();
-        let mut forged = Forged::of(&w.phone.make(Edit::NewMain));
+        let mut forged = Forged::of(&w.office.make(Edit::NewMain));
         forged.set_main(2, &secret);
         let noise = noise.message(200);
         match round % 2 {
@@ -419,10 +419,10 @@ fn a_strange_letter_or_copy_in_a_good_link_is_noticed() {
             }
             _ => forged.copy = lock_copy(&secret, &noise),
         }
-        let change = forged.sign(&w.phone.keys.signing, None);
+        let change = forged.sign(&w.office.keys.signing, None);
         w.server.apply(&change).unwrap();
         let news = w.mac.follow(&w.server).unwrap();
-        assert_eq!(news.parts, Parts::BadFrom(w.phone.signer()), "{round}");
+        assert_eq!(news.parts, Parts::BadFrom(w.office.signer()), "{round}");
     }
 }
 
@@ -431,8 +431,8 @@ fn lock_copy(main: &[u8; 32], plain: &[u8]) -> Vec<u8> {
     lock_shared(&derive(main, label), label, plain)
 }
 
-/// Good links and copies with a few changed bytes, from a phone that signs all of
-/// it. What a device accepts can be saved and read back.
+/// Good links and copies with a few changed bytes, from a computer that signs all
+/// of it. What a device accepts can be saved and read back.
 #[test]
 fn changed_links_with_a_good_signature_never_panic() {
     let mut w = World::new();
@@ -441,8 +441,8 @@ fn changed_links_with_a_good_signature_never_panic() {
     for who in w.everybody() {
         who.follow(&server).unwrap();
     }
-    let signing = &w.phone.keys.signing;
-    let good = Forged::of(&w.phone.make(Edit::NewMain));
+    let signing = &w.office.keys.signing;
+    let good = Forged::of(&w.office.make(Edit::NewMain));
     let link = good.link.sign(signing, None);
     let secret = [3; 32];
     let mut of_copy = good.clone();
@@ -450,6 +450,7 @@ fn changed_links_with_a_good_signature_never_panic() {
     let copy = Copy {
         names: vec![([1; 16], "x".to_owned()); 3],
         keys: vec![([1; 24], [1; 32]); 3],
+        for_words: vec![1; 80],
     };
     let mut noise = Noise(5_000_000);
     let mut accepted = 0;
@@ -514,8 +515,13 @@ fn strange_content_with_a_good_code_is_refused() {
     let good = [&person[..], &[2, 0, 3], b"mac"].concat();
     let read = |plain: &[u8]| reader("offer")(&t, &lock("essorun/offer/1", plain));
     assert_eq!(read(&good), Ok(()));
+    for other in [1, 3] {
+        let other = [&person[..], &[other, 0, 3], b"mac"].concat();
+        assert_eq!(read(&other), Err(Refused::OtherKind));
+    }
     for bad in [
         [&person[..], &[0, 0, 3], b"mac"].concat(),
+        [&person[..], &[4, 0, 3], b"mac"].concat(),
         [&person[..], &[2, 0, 4], b"mac"].concat(),
         [&person[..], &[2, 0, 3], b"mac!"].concat(),
         [&person[..], &[2, 0, 2], &[0xff, 0xfe]].concat(),
@@ -537,7 +543,7 @@ fn strange_content_with_a_good_code_is_refused() {
         &signer.to_bytes(),
         &receiver.to_bytes(),
         &[2, 0, 6],
-        b"tablet",
+        b"office",
     ];
     let offer = hash("essorun/offer-hash/1", &offer.concat());
     let read = |plain: &[u8]| reader("welcome")(&t, &lock("essorun/welcome/1", plain));
@@ -603,7 +609,7 @@ fn a_secret_is_never_shown() {
     let changes = phone.list.changes_since(0);
     let shown = format!("{shown} {changes:?} {:?} {:?}", phone.known, t.new);
     assert!(shown.contains("Name(private)"));
-    for name in ["phone", "tablet", "vps"] {
+    for name in ["phone", "office", "vps"] {
         // With its quotes, because a random id can have the same letters.
         assert!(!shown.contains(&format!("{name:?}")), "{name}");
     }

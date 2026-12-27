@@ -15,11 +15,11 @@ use essorun_core::{
 
 use crate::{
     forge::{Forged, LETTER, main_secret, private},
-    steps::{Copy, NOW, obeys, order, phone_signs, remove_all, restart, run},
+    steps::{Copy, NOW, obeys, order, remove_all, restart, run, signs},
     world::{Person, World, somebody},
 };
 
-/// Where the app of the Mac stops, and what the tablet does at the same time.
+/// Where the app of the Mac stops, and what the office computer does at the same time.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Stop {
     Unsent,
@@ -28,7 +28,7 @@ enum Stop {
     ChangeStillThere,
 }
 
-/// The Mac makes a change and stops at any place. The tablet makes a change
+/// The Mac makes a change and stops at any place. The office computer makes a change
 /// before it, after it, or not at all. The Mac then does what the comments say.
 #[test]
 fn a_crash_between_any_two_saves_loses_nothing() {
@@ -36,17 +36,17 @@ fn a_crash_between_any_two_saves_loses_nothing() {
     let stops = [Unsent, NoAnswer, ListNotSaved, ChangeStillThere];
     for kind in 0..5 {
         for stop in stops {
-            for tablet_is in ["off", "faster", "slower"] {
-                crash(kind, stop, tablet_is);
+            for office_is in ["off", "faster", "slower"] {
+                crash(kind, stop, office_is);
             }
         }
     }
 }
 
-fn crash(kind: usize, stop: Stop, tablet_is: &str) {
+fn crash(kind: usize, stop: Stop, office_is: &str) {
     let mut w = World::new();
     let copy = Copy::new(&w.vps, &["one"]);
-    let (new_words, watch) = (RecoveryKey::random(), somebody(Who::Device, "watch").1);
+    let (new_words, watch) = (RecoveryKey::random(), somebody(Who::Phone, "watch").1);
     let phone = [w.phone.signer()];
     let make = |mac: &Person| {
         mac.make(match kind {
@@ -63,17 +63,17 @@ fn crash(kind: usize, stop: Stop, tablet_is: &str) {
     let shown = w.mac.list.number();
     let change = make(&w.mac);
     let mut disk = (w.mac.list.to_secret_bytes(), Some(change.to_bytes()));
-    if tablet_is == "faster" {
-        w.tablet.change(&mut w.server, Edit::NewMain);
+    if office_is == "faster" {
+        w.office.change(&mut w.server, Edit::NewMain);
     }
     if stop != Stop::Unsent {
         let _ = w.server.apply(&change.to_bytes());
         w.vps.follow(&w.server).unwrap();
     }
     let written = Copy::new(&w.vps, &["between"]);
-    if tablet_is == "slower" {
-        w.tablet.follow(&w.server).unwrap();
-        w.tablet.change(&mut w.server, Edit::NewMain);
+    if office_is == "slower" {
+        w.office.follow(&w.server).unwrap();
+        w.office.change(&mut w.server, Edit::NewMain);
     }
     if stop == Stop::ChangeStillThere {
         w.mac.own = Some(change.clone());
@@ -86,15 +86,15 @@ fn crash(kind: usize, stop: Stop, tablet_is: &str) {
     w.mac.own = disk.1.take().map(|own| Change::from_bytes(&own).unwrap());
     w.mac.follow(&w.server).unwrap();
     let own = w.mac.own.take().unwrap();
-    let what = (kind, stop, tablet_is);
+    let what = (kind, stop, office_is);
     match own.status(&w.mac.list) {
         ChangeStatus::Accepted => assert_ne!(stop, Stop::Unsent, "{what:?}"),
         ChangeStatus::Pending => {
-            assert_eq!((stop, tablet_is), (Stop::Unsent, "off"));
+            assert_eq!((stop, office_is), (Stop::Unsent, "off"));
             w.server.apply(&own.to_bytes()).unwrap();
         }
         ChangeStatus::Different => {
-            assert!(tablet_is != "off", "{what:?}");
+            assert!(office_is != "off", "{what:?}");
             let again = make(&w.mac);
             w.server.apply(&again.to_bytes()).unwrap();
         }
@@ -105,12 +105,12 @@ fn crash(kind: usize, stop: Stop, tablet_is: &str) {
         .iter()
         .filter(|change| change.by.device == w.mac.known.device);
     assert_eq!(by_mac.count(), 1, "{what:?}");
-    w.tablet.follow(&w.server).unwrap();
-    assert_eq!(w.tablet.list, w.mac.list, "{what:?}");
+    w.office.follow(&w.server).unwrap();
+    assert_eq!(w.office.list, w.mac.list, "{what:?}");
     let words = if kind == 1 { &new_words } else { &w.words };
     let old = w.server.restore(words).unwrap();
     assert!(old.is_complete(), "{what:?}");
-    for list in [&w.mac.list, &w.tablet.list, &old] {
+    for list in [&w.mac.list, &w.office.list, &old] {
         for copy in [&copy, &written] {
             assert!(copy.read(list).is_ok(), "{what:?}");
         }
@@ -146,7 +146,7 @@ fn a_crash_after_a_new_start_loses_nothing() {
 /// A year with very much in it: a lost phone, new words, two new machines, a new
 /// device, and somebody who used the words.
 #[test]
-fn a_tablet_that_was_off_for_a_year_gets_everything() {
+fn a_computer_that_was_off_for_a_year_gets_everything() {
     let mut w = World::new();
     let mut copies = vec![Copy::new(&w.vps, &["0"])];
     let phone = [w.phone.signer()];
@@ -165,23 +165,23 @@ fn a_tablet_that_was_off_for_a_year_gets_everything() {
             w.words = words;
         }
     }
-    let mut watch = w.mac.pair(&mut w.server, Who::Device, "watch");
+    let mut laptop = w.mac.pair(&mut w.server, Who::Computer, "laptop");
     let other = RecoveryKey::random();
-    remove_all(&mut watch, &mut w.server, &[w.mac.signer()], Some(&other));
+    remove_all(&mut laptop, &mut w.server, &[w.mac.signer()], Some(&other));
     vps.follow(&w.server).unwrap();
     // It gives an order before it hears of anything. The machine that it knows
     // is gone, so it cannot do harm.
-    let early = order(&w.tablet, &w.tablet.list.members().machines()[0].id, NOW);
+    let early = order(&w.office, &w.office.list.members().machines()[0].id, NOW);
     assert!(run(&vps, &early, NOW, &mut SeenInMemory::default()).is_err());
-    let news = w.tablet.follow(&w.server).unwrap();
+    let news = w.office.follow(&w.server).unwrap();
     assert_eq!((news.parts, news.refresh), (Parts::Good, false));
-    assert!(w.tablet.list.is_complete());
-    assert_eq!(w.tablet.list, watch.list);
+    assert!(w.office.list.is_complete());
+    assert_eq!(w.office.list, laptop.list);
     for copy in &copies {
-        assert!(copy.read(&w.tablet.list).is_ok());
+        assert!(copy.read(&w.office.list).is_ok());
     }
-    assert_eq!(obeys(&vps, &w.tablet.keys.signing), Ok(()));
-    w.tablet.change(&mut w.server, Edit::Refresh);
+    assert_eq!(obeys(&vps, &w.office.keys.signing), Ok(()));
+    w.office.change(&mut w.server, Edit::Refresh);
 }
 
 /// The removed phone has everything that an honest server ever had, also from
@@ -196,7 +196,7 @@ fn a_removed_phone_opens_nothing_that_comes_later() {
     let mut later = Vec::new();
     for round in 0..4 {
         let words = RecoveryKey::random();
-        let new = somebody(Who::Device, "new").1;
+        let new = somebody(Who::Computer, "new").1;
         let edit = match round {
             0 => Edit::Refresh,
             1 => Edit::Add(&new),
@@ -251,22 +251,22 @@ fn nobody_but_a_device_gives_orders() {
 }
 
 /// The phone wrote an empty copy, and then all devices were lost. The user types
-/// the words. Later the old tablet is found again, and is paired with its list.
+/// the words. Later the old office computer is found again, and is paired with its list.
 #[test]
 fn an_old_device_brings_back_what_the_words_did_not_have() {
     let mut w = World::new();
     let copy = Copy::new(&w.vps, &["one"]);
     w.mac.change(&mut w.server, Edit::NewMain);
-    w.tablet.follow(&w.server).unwrap();
+    w.office.follow(&w.server).unwrap();
     w.phone.follow(&w.server).unwrap();
     let mut forged = Forged::of(&w.phone.make(Edit::Refresh));
     forged.copy = crate::forge::Copy::default().lock(&main_secret(&w.phone.list));
-    phone_signs(&mut w, &mut forged).unwrap();
+    signs(&mut w.phone, &mut w.server, &mut forged).unwrap();
     let old = w.server.restore(&w.words).unwrap();
     assert!(!old.is_complete());
     assert_eq!(copy.read(&old), Err(Refused::KeyMissing));
 
-    let (keys, known) = somebody(Who::Device, "new mac");
+    let (keys, known) = somebody(Who::Computer, "new mac");
     let mut mac = Person {
         keys,
         known,
@@ -275,10 +275,10 @@ fn an_old_device_brings_back_what_the_words_did_not_have() {
     };
     let words = RecoveryKey::random();
     let mut server = mac.start_again(&words).unwrap();
-    let mut tablet = mac.pair_again(&mut server, &w.tablet);
-    assert_eq!(copy.read(&tablet.list).unwrap(), ["one"]);
-    assert!(tablet.follow(&server).unwrap().refresh);
-    tablet.change(&mut server, Edit::Refresh);
+    let mut office = mac.pair_again(&mut server, &w.office);
+    assert_eq!(copy.read(&office.list).unwrap(), ["one"]);
+    assert!(office.follow(&server).unwrap().refresh);
+    office.change(&mut server, Edit::Refresh);
     mac.follow(&server).unwrap();
     for list in [&mac.list, &server.restore(&words).unwrap()] {
         assert_eq!(copy.read(list).unwrap(), ["one"]);
@@ -333,7 +333,7 @@ fn a_device_from_a_backup_is_like_one_that_did_not_hear_of_a_removal() {
     remove_all(&mut w.mac, &mut w.server, &phone, None);
     w.vps.follow(&w.server).unwrap();
     w.mac.list = DeviceList::from_own_database(&backup).unwrap();
-    w.phone.change(&mut branch, Edit::NewMain);
+    w.phone.change(&mut branch, Edit::Refresh);
     w.mac.follow(&branch).unwrap();
     let nas = w.mac.pair(&mut branch, Who::Machine, "nas");
     assert_eq!(obeys(&nas, &w.phone.keys.signing), Ok(()));
@@ -357,7 +357,7 @@ fn a_removed_phone_does_not_see_later_changes_of_the_list() {
     let phone = [w.phone.signer()];
     remove_all(&mut w.mac, &mut w.server, &phone, None);
     let removed = w.server.head().number();
-    w.mac.pair(&mut w.server, Who::Device, "new phone");
+    w.mac.pair(&mut w.server, Who::Phone, "new phone");
     let view = w.server.view(w.phone.signer(), w.phone.list.number());
     let last = view.links.last().unwrap();
     let newest = crate::forge::Link::read(last).number;
@@ -370,7 +370,7 @@ fn a_removed_phone_does_not_see_later_changes_of_the_list() {
 #[test]
 fn a_first_link_cannot_make_every_later_change_impossible() {
     let words = RecoveryKey::random();
-    let (keys, known) = somebody(Who::Device, "phone");
+    let (keys, known) = somebody(Who::Computer, "office");
     let first = DeviceList::start(&known, &keys.signing, &words).unwrap();
     let mut forged = Forged::of(&first);
     forged.set_main(u64::MAX / 2, &[3; 32]);
@@ -383,15 +383,15 @@ fn a_first_link_cannot_make_every_later_change_impossible() {
     let list = DeviceList::started(&start, None, &keys, &view)
         .unwrap()
         .list;
-    let mut phone = Person {
+    let mut office = Person {
         keys,
         known,
         list,
         own: None,
     };
-    let mac = phone.pair(&mut server, Who::Device, "mac");
+    let mac = office.pair(&mut server, Who::Computer, "mac");
     let own = RecoveryKey::random();
-    let (signers, own_words) = (&[phone.signer()][..], Some(&own));
+    let (signers, own_words) = (&[office.signer()][..], Some(&own));
     let edit = Edit::Remove {
         signers,
         words: own_words,
@@ -411,7 +411,7 @@ fn a_first_link_cannot_make_every_later_change_impossible() {
 fn nothing_that_the_server_sees_has_a_name_a_text_or_a_key() {
     let mut w = World::new();
     let code = PairingCode::random();
-    let (keys, new) = somebody(Who::Device, "Secretname");
+    let (keys, new) = somebody(Who::Computer, "Secretname");
     let offer = new.offer(&code).unwrap();
     w.mac.change(&mut w.server, Edit::Add(&new));
     let welcome = Welcome::lock(&w.mac.list, &code, &new).unwrap();
@@ -452,7 +452,7 @@ fn nothing_that_the_server_sees_has_a_name_a_text_or_a_key() {
     all.extend(copy.envelopes.iter().map(|envelope| envelope.to_bytes()));
     all.extend(copy.entries.iter().map(|entry| entry.to_bytes()));
     let all = all.concat();
-    let mut secrets = vec![b"Secret".to_vec(), b"tablet".to_vec()];
+    let mut secrets = vec![b"Secret".to_vec(), b"office".to_vec()];
     secrets.push(main_secret(&w.mac.list).to_vec());
     secrets.push(w.words.to_secret_bytes().to_vec());
     for keys in [&keys, &w.mac.keys, &w.vps.keys] {
