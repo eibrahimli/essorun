@@ -11,6 +11,7 @@ use gpui::{
 use std::rc::Rc;
 
 type Change = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
+type Click = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App)>;
 
 /// A group title with a chevron. The caller owns the expanded state.
 #[derive(IntoElement)]
@@ -21,6 +22,7 @@ pub struct ProjectRow {
     disabled: bool,
     focus: Option<FocusHandle>,
     change: Option<Change>,
+    activate: Option<Click>,
     menu: Option<Menu>,
 }
 
@@ -33,6 +35,7 @@ impl ProjectRow {
             disabled: false,
             focus: None,
             change: None,
+            activate: None,
             menu: None,
         }
     }
@@ -57,6 +60,15 @@ impl ProjectRow {
         self
     }
 
+    /// Opens a project on activation. Left and Right still fold and unfold it.
+    pub fn on_open(
+        mut self,
+        open: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.activate = Some(Box::new(open));
+        self
+    }
+
     /// The point is absent for keyboard requests (Menu or Shift-F10).
     pub fn on_context_menu(
         mut self,
@@ -77,6 +89,9 @@ impl RenderOnce for ProjectRow {
             (c.text_quiet, c.text)
         };
         let chevron = if open { Icon::Down } else { Icon::Right };
+        let activate = self.activate.filter(|_| !self.disabled);
+        let change = self.change.filter(|_| !self.disabled);
+        let click = change.clone();
         list_button(self.id, self.label.clone(), c, 6., false, self.disabled)
             .aria_expanded(open)
             .when_some(self.focus, |row, focus| row.track_focus(&focus))
@@ -88,24 +103,31 @@ impl RenderOnce for ProjectRow {
                     .ml(px(5.)),
             )
             .when_some(self.menu.filter(|_| !self.disabled), context_menu)
-            .when_some(self.change.filter(|_| !self.disabled), |row, change| {
-                let click = change.clone();
-                row.on_click(move |_, window, cx| click(&!open, window, cx))
-                    .on_key_down(move |event, window, cx| {
-                        if event.keystroke.modifiers.modified() {
-                            return;
-                        }
-                        let next = match event.keystroke.key.as_str() {
-                            "left" => false,
-                            "right" => true,
-                            _ => return,
-                        };
-                        if next != open {
-                            change(&next, window, cx);
-                        }
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    })
+            .when(activate.is_some() || click.is_some(), |row| {
+                row.on_click(move |event, window, cx| {
+                    if let Some(activate) = &activate {
+                        activate(event, window, cx);
+                    } else if let Some(click) = &click {
+                        click(&!open, window, cx);
+                    }
+                })
+            })
+            .when_some(change, |row, change| {
+                row.on_key_down(move |event, window, cx| {
+                    if event.keystroke.modifiers.modified() {
+                        return;
+                    }
+                    let next = match event.keystroke.key.as_str() {
+                        "left" => false,
+                        "right" => true,
+                        _ => return,
+                    };
+                    if next != open {
+                        change(&next, window, cx);
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
             })
     }
 }

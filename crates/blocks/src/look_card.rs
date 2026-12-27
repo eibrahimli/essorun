@@ -121,7 +121,6 @@ impl RenderOnce for LookCard {
             .w(px(212.))
             .rounded(px(14.))
             .gap(px(11.))
-            .when(self.disabled, |b| b.bg(c.selected))
             .when(!self.disabled, |b| {
                 b.relative()
                     .cursor_pointer()

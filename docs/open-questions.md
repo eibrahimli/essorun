@@ -52,8 +52,6 @@ The [drawings of the apps](ui.md) also contain these suggestions. Which of them 
 - A new session starts in a mode that asks before risky steps: Workspace access for Codex, Accept edits for Claude Code and Antigravity CLI, Auto Edit for Gemini CLI, and Ask for OpenCode. The normal mode of OpenCode, Build, asks almost nothing.
 - YOLO counts for one session only. The next one starts in the normal way again.
 - Choosing YOLO for a session shows a warning first. The texts of both warnings, for a session and for a job, are suggestions too.
-- A part of the [split Mac window](decisions/0055-split-the-window-freely.md) is never smaller than about 280 × 160.
-- The Mac app opens with the same parts and tabs as last time.
 
 The [building blocks](plans/mac-app.md#progress) of the Mac app needed some things that nobody has drawn or decided. The builder made them like this. Which of them do we want?
 
@@ -65,9 +63,26 @@ The [building blocks](plans/mac-app.md#progress) of the Mac app needed some thin
 - While an agent works, the three grey tones of the bands change places four times in a second. They stand still when the Mac is set to reduce motion.
 - With the keyboard, the chosen control gets a line of one point in the colour of the text. Under the mouse, a row or a button gets one of the two grey tones that exist already. Something that cannot be used is grey.
 
+The [window](plans/mac-app.md#progress) of the Mac app also has things that nobody has drawn or decided. The builder made them like this. Which of them do we want?
+
+- **Needs you:** agents that wait come first, the newest one at the top. Then come failed jobs, then finished ones. A finished or failed job leaves the list when its row is clicked. A job that waits is there too, with its name.
+- **Times:** from one hour on, a time is "2 h" or "3 days". A job of another day shows the day too.
+- **Tabs:** closing the last tab opens a new session, because an empty part is not drawn. The button for splitting opens a new session beside a part that has only one tab.
+- **A window that is too small** for its parts grows again as soon as the user lets go of its edge.
+- **Texts that were not sent** are never thrown away. They come back with the next new session, also when their session was deleted on another device. When a message fails after its tab was closed, the list on the left says "Not sent".
+- **No clear answer:** when a machine did not confirm a message, its text cannot be changed. **Try again** sends the same message, so it never arrives twice.
+- **A name** is saved with Return or with a click somewhere else. Esc keeps the old one.
+- **Deleting** asks first and says that the conversation and its workspace are gone for good. When work is not merged yet, a second question says how much.
+- **Steps of an agent** open below their line, with the plan, the commands, their output and what the agent thought.
+- **Messages that still wait** after a stop have the buttons **Continue** and **Drop**.
+- **A question without a command or a text** cannot be allowed, because the user could not read what it allows.
+- **More than two choices:** each further choice of an agent has a card of its own.
+- **Links** in an answer show their address before they open, and only web addresses open.
+- **Archived sessions** are on the page of their project, with **Bring back** and **Delete**.
+- **Shortcuts:** Cmd-N and Cmd-T for a new session, Cmd-W to close a tab, Cmd-1 to Cmd-9 and Ctrl-Tab to change it, Cmd-\ and Shift-Cmd-\ to split, Option-Cmd-S for the list, and Cmd-comma for the settings.
+
 These questions came up in the [plan for the Mac app](plans/mac-app.md), which says before which step each one needs an answer:
 
-- Which earlier sessions does the list on the left show? The drawings show only the newest one of a project. The suggestion is every session that changed in the last 24 hours. The project page shows all of them.
 - When does a finished or failed job leave "Needs you"? The suggestion is when the user has opened the run, on any device. The daemon has to remember this.
 - How long does a terminal stay open? The suggestion is until the user closes it, its program ends, or the daemon stops. Closing the app does not end it.
 - Does the Mac app bring the daemon and the command-line tool with it? The suggestion is yes, because all three must have the same version.

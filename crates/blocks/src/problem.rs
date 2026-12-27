@@ -2,7 +2,7 @@
 
 use crate::{
     button::{Button, Click},
-    card::{CommandReview, card, footer, heading, question},
+    card::{CommandReview, actions, card, footer, heading, question},
     look::{Icon, TextStyle, VisibleText, colours},
     status::State,
 };
@@ -24,6 +24,7 @@ pub struct Problem {
     not_sent: Option<(SharedString, SharedString)>,
     disabled: bool,
     click: Option<Click>,
+    other: Option<Button>,
 }
 
 impl Problem {
@@ -44,6 +45,7 @@ impl Problem {
             not_sent: None,
             disabled: false,
             click: None,
+            other: None,
         }
     }
 
@@ -64,6 +66,12 @@ impl Problem {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Another way out, next to trying again.
+    pub fn other(mut self, button: Button) -> Self {
+        self.other = Some(button);
         self
     }
 
@@ -96,53 +104,55 @@ impl RenderOnce for Problem {
             .child(heading(title, state, c))
             .child(question(&self.message, c))
             .child(
-                footer()
-                    .child(
-                        review
-                            .read(cx)
-                            .draw("problem-command", command, command_label, None, c),
+                footer(review.read(cx).draw(
+                    "problem-command",
+                    vec![command],
+                    command_label,
+                    None,
+                    c,
+                ))
+                .when_some(self.not_sent, |row, (label, detail)| {
+                    let label = VisibleText::new(&label);
+                    let detail = VisibleText::new(&detail);
+                    row.child(
+                        div()
+                            .id("failed-send")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(label.accessible().clone())
+                            .aria_description(detail.accessible().clone())
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .max_w(px(220.))
+                            .w(px(220.))
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .mr(px(-4.))
+                                    .child(Icon::Warn.at(16., c.text)),
+                            )
+                            .child(
+                                label
+                                    .element(TextStyle::Text12Strong, c.text, c)
+                                    .id("failed-send-label")
+                                    .test_support()
+                                    .truncate()
+                                    .line_clamp(1),
+                            )
+                            .child(
+                                detail
+                                    .element(TextStyle::Text12, c.text_quiet, c)
+                                    .id("failed-send-detail")
+                                    .test_support()
+                                    .truncate()
+                                    .line_clamp(1),
+                            ),
                     )
-                    .when_some(self.not_sent, |row, (label, detail)| {
-                        let label = VisibleText::new(&label);
-                        let detail = VisibleText::new(&detail);
-                        row.child(
-                            div()
-                                .id("failed-send")
-                                .test_support()
-                                .role(Role::Status)
-                                .aria_label(label.accessible().clone())
-                                .aria_description(detail.accessible().clone())
-                                .flex()
-                                .items_center()
-                                .min_w_0()
-                                .max_w(px(220.))
-                                .w(px(220.))
-                                .gap(px(10.))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .mr(px(-4.))
-                                        .child(Icon::Warn.at(16., c.text)),
-                                )
-                                .child(
-                                    label
-                                        .element(TextStyle::Text12Strong, c.text, c)
-                                        .id("failed-send-label")
-                                        .test_support()
-                                        .truncate()
-                                        .line_clamp(1),
-                                )
-                                .child(
-                                    detail
-                                        .element(TextStyle::Text12, c.text_quiet, c)
-                                        .id("failed-send-detail")
-                                        .test_support()
-                                        .truncate()
-                                        .line_clamp(1),
-                                ),
-                        )
-                    })
-                    .child(
+                })
+                .child(
+                    actions().children(self.other).child(
                         Button::new("retry", self.retry)
                             .main()
                             .width(px(86.))
@@ -155,6 +165,7 @@ impl RenderOnce for Problem {
                                 })
                             }),
                     ),
+                ),
             )
     }
 }
