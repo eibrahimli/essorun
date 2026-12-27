@@ -2,7 +2,7 @@
 
 Everything you send to an agent, and everything it answers, is locked before it leaves your device or the machine that runs the agent. This is called end-to-end encryption. The server passes messages along but cannot read them.
 
-The choices behind this page are [0008](decisions/0008-private-server.md), [0013](decisions/0013-end-to-end-encryption.md), [0014](decisions/0014-notifications-without-private-text.md), [0051](decisions/0051-choose-the-permission-mode.md), [0052](decisions/0052-permission-modes-for-jobs.md), [0056](decisions/0056-chat-or-terminal.md) and [0067](decisions/0067-a-phone-cannot-remove-devices.md).
+The choices behind this page are [0008](decisions/0008-private-server.md), [0013](decisions/0013-end-to-end-encryption.md), [0014](decisions/0014-notifications-without-private-text.md), [0051](decisions/0051-choose-the-permission-mode.md), [0052](decisions/0052-permission-modes-for-jobs.md), [0056](decisions/0056-chat-or-terminal.md) and [0067](decisions/0072-a-phone-cannot-remove-devices.md).
 
 ## What must be true
 
@@ -70,7 +70,7 @@ The VPS alone cannot remove a phone completely, because it never has your main k
 
 ### When you have only a phone
 
-A phone can add phones and machines. But it cannot remove a device or machine, add a computer, or make a new main key or new words. Otherwise somebody with your unlocked phone could [lock you out](decisions/0067-a-phone-cannot-remove-devices.md). When a phone pairs a machine again, the old entry stays in the list until a computer removes it. A phone cannot undo a pairing either. So compare the 6 words before you add somebody with it.
+A phone can add phones and machines. But it cannot remove a device or machine, add a computer, or make a new main key or new words. Otherwise somebody with your unlocked phone could [lock you out](decisions/0072-a-phone-cannot-remove-devices.md). When a phone pairs a machine again, the old entry stays in the list until a computer removes it. A phone cannot undo a pairing either. So compare the 6 words before you add somebody with it.
 
 - **To add a computer,** type your 24 words on the computer, and allow a new start on the machine of the server. All history is there. You get new words. Pair your phone and your machines again.
 - **To remove somebody or to get new words** without a computer, make the new start with your phone. Pair everybody who should stay again.

@@ -1,4 +1,4 @@
-//! A phone takes nothing away (decision 0067). It is in the wrong hands here, and
+//! A phone takes nothing away (decision 0072). It is in the wrong hands here, and
 //! signs whatever it wants. Nobody follows it, and the user is never locked out.
 
 use essorun_core::{

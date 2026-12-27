@@ -1,4 +1,4 @@
-# 0067: A phone cannot remove other devices
+# 0072: A phone cannot remove other devices
 
 **Status:** accepted, 26 December 2026
 

@@ -16,7 +16,7 @@
 //! what the chain names already: the names of members, and older main keys.
 //!
 //! **A phone takes nothing away.** Whoever has the unlocked phone of the user must
-//! not lock the user out (decision 0067). So a link of a phone removes nobody. It
+//! not lock the user out (decision 0072). So a link of a phone removes nobody. It
 //! adds phones and machines, but no computer, which could do all this for it
 //! ([`Kind::may_add`]). And it keeps the main key, the words, and the letter for the
 //! words as they are. So the words still open what they opened before. Everybody
