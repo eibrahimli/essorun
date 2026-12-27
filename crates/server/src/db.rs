@@ -363,9 +363,29 @@ impl Db {
         Ok(page)
     }
 
+    /// A machine confirms after every connect, and takes no command before that.
+    /// So this also works on a full disk, but only once for each list. Otherwise
+    /// one member could use up the reserve.
     pub fn confirm(&mut self, member: &Id, bytes: &[u8]) -> Result<(), Problem> {
+        let saved: Option<Vec<u8>> = self
+            .db
+            .query_row(
+                "SELECT bytes FROM confirmations WHERE member = ?1",
+                [member.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(problem)?;
+        // The service verified the version and signature before calling this.
+        // An identical statement needs no write, regardless of its signature.
+        if saved
+            .as_deref()
+            .is_some_and(|saved| saved.get(65..) == bytes.get(65..))
+        {
+            return Ok(());
+        }
         self.room_in_wal(bytes.len(), limits::COPY_WAL_LIMIT + limits::WAL_ROOM)?;
-        self.change(false, |tx| {
+        self.change(true, |tx| {
             tx.execute(
                 "INSERT OR REPLACE INTO confirmations VALUES (?1, ?2)",
                 params![member.as_str(), bytes],
