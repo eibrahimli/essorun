@@ -391,11 +391,23 @@ fn discard(db: &Connection, id: &Id) -> Result<()> {
     Ok(())
 }
 
-pub fn unlink_uploads(root: &Path, files: &[Discarded]) -> Result<()> {
-    for file in files {
-        remove(root, &file.id, &file.name)?;
+/// Leaves only the files that can be forgotten, even when some unlinks fail.
+pub fn unlink_uploads(root: &Path, files: &mut Vec<Discarded>) -> Result<()> {
+    let mut result = Ok(());
+    files.retain(|file| match remove(root, &file.id, &file.name) {
+        Ok(()) => true,
+        Err(error) => {
+            result = Err(error);
+            false
+        }
+    });
+    if !files.is_empty()
+        && let Err(error) = sync_removed(root)
+    {
+        files.clear();
+        return Err(error);
     }
-    sync_removed(root)
+    result
 }
 
 fn names(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String)> {

@@ -18,6 +18,7 @@ use essorun_core::{
     id::Id,
 };
 use essorun_store::daemon::{Details, Planned, Recovery, Removed, Started};
+use essorun_workspace::Checkout;
 use tokio::{
     sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, oneshot, watch},
     task::JoinSet,
@@ -405,7 +406,7 @@ impl Daemon {
         if let Err(reason) = check_project(&settings) {
             return other(reason);
         }
-        let open = self.hub.open_workspaces.lock().await;
+        let mut open = self.hub.open_workspaces.lock().await;
         let hidden = [self.hub.folders.private()];
         let opened = essorun_workspace::Project::open(
             &settings.folder,
@@ -414,18 +415,24 @@ impl Daemon {
         );
         match opened.await {
             Ok(project) => {
-                if open.iter().any(|workspace| {
-                    if project.folder == workspace.folder && workspace.marker_protected {
-                        // The same checkout can have another project name.
-                        return false;
+                open.retain(|workspace| workspace.strong_count() > 0);
+                if !open.is_empty() {
+                    let git = match Checkout::git_folders(&project.folder).await {
+                        Ok(paths) => paths,
+                        Err(error) => return other(error),
+                    };
+                    if let Some(workspace) =
+                        open.iter().filter_map(Weak::upgrade).find(|workspace| {
+                            workspace.exposes_project_folder(&project.folder)
+                                || git.iter().any(|path| workspace.exposes(path))
+                        })
+                    {
+                        return other(format!(
+                            "The project \"{}\" or its Git folder is inside an open session's workspace. \
+                             Run \"essorun archive {}\" first.",
+                            settings.name, workspace.session
+                        ));
                     }
-                    workspace.agent.strong_count() > 0
-                        && (project.folder.starts_with(&workspace.folder)
-                            || project.git_folder.starts_with(&workspace.folder))
-                }) {
-                    return other(
-                        "this project overlaps the workspace of an open session. Close the session first",
-                    );
                 }
                 settings.folder = project.folder;
                 settings.main_branch = Some(project.main_branch);

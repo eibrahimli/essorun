@@ -52,6 +52,7 @@ essorun open 4f7a
 
 - By default, `start` makes a worktree with a branch of its own, starts the agent and sends your message.
 - Add `--no-new-worktree` to work in the project's folder on the branch or commit that is open there. Essorun skips the fetch, file copies and setup. The history tells you that the agent works next to your changes and warns if another open session uses the same folder. Jobs always get their own worktree.
+- If the agent could write to another project's folder or Git folder inside its workspace, use a new worktree or run `essorun project remove <name>` to forget the other project.
 - Claude Code protects the Git folder in its own way. For this it leaves empty folders such as `.git/lfs` and `.git/remotes`, an empty `.git/config.worktree`, and a `.claude` folder in the project. Git works as before.
 - `open` shows the conversation and follows it. You can type messages, and answer a question with the number of a choice. Closing it or pressing Ctrl+C does not stop the agent.
 - A text with several lines can be pasted into `open`. Press Enter to send it as one message. A few old terminals do not tell programs what is pasted. There it is sent at once, and a slow connection can split it.

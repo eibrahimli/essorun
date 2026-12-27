@@ -1222,44 +1222,56 @@ fn a_project_containing_essorun_is_refused_for_in_place_work() {
 }
 
 #[test]
-fn nested_project_git_paths_are_read_only() {
+fn a_nested_project_folder_blocks_an_agent_start() {
+    nested_project_blocks_an_agent_start(false);
+}
+
+#[test]
+fn a_nested_git_folder_blocks_an_agent_start() {
+    nested_project_blocks_an_agent_start(true);
+}
+
+fn nested_project_blocks_an_agent_start(git_only: bool) {
     let machine = Machine::running();
     let outer = machine.project();
     let inner = outer.join("inner");
-    let repository = machine.home().join("repository");
+    let outside = machine.home().join("outside");
+    let (repository, linked) = if git_only {
+        (&inner, &outside)
+    } else {
+        (&outside, &inner)
+    };
     git(&outer, &["clone", ".", repository.to_str().unwrap()]);
     git(
-        &repository,
-        &["worktree", "add", "--detach", inner.to_str().unwrap()],
+        repository,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
     );
     let mut settings = machine.project_settings();
     settings.name = "inner".into();
-    settings.folder = inner.clone();
+    settings.folder = linked.clone();
     assert_eq!(machine.ask(Request::AddProject(settings)), Reply::Done);
 
-    let (id, mut request) = in_project_request(&machine, "my-app");
-    request["start"]["message"] = "run printf %s \"$CODEX_CONFIG\" > \"$TMPDIR/config\"".into();
-    let mut device = machine.device();
-    device.send(format!("{request}\n").as_bytes());
-    assert!(matches!(device.next(), Some(Reply::Session(_))));
+    let id = start_in_project(&machine, "my-app");
+    assert_blocked_by_inner_project(&machine, &id);
+    let id = machine.start_session("say hello");
     machine.wait_for(&id, SessionState::Ready);
-    let config = read_json(
-        &machine
-            .folder()
-            .join("temp")
-            .join(id.as_str())
-            .join("config"),
-    );
-    let files = &config["permissions"]["essorun"]["filesystem"];
-    let local = git(&inner, &["rev-parse", "--absolute-git-dir"]);
-    for path in [inner.join(".git"), repository.join(".git"), local.into()] {
-        assert_eq!(files[path.to_str().unwrap()], "read", "{}", path.display());
-    }
+}
+
+fn assert_blocked_by_inner_project(machine: &Machine, id: &Id) {
+    let state = eventually("the session rests", || {
+        let state = machine.info(id).state;
+        matches!(state, SessionState::Ready | SessionState::Failed).then_some(state)
+    });
+    let story = machine.story(id).join("\n");
+    assert_eq!(state, SessionState::Failed, "{story}");
+    assert!(story.contains("\"inner\""), "{story}");
+    assert!(story.contains("new worktree"), "{story}");
+    assert!(story.contains("essorun project remove inner"), "{story}");
 }
 
 #[test]
 fn unreadable_nested_project_stops_the_session() {
-    for moved in [false, true] {
+    for change in ["gone", "no Git folder", "moved"] {
         let machine = Machine::running();
         let inner = machine.project().join("inner");
         git(&machine.project(), &["clone", ".", inner.to_str().unwrap()]);
@@ -1267,22 +1279,20 @@ fn unreadable_nested_project_stops_the_session() {
         settings.name = "inner".into();
         settings.folder = inner.clone();
         assert_eq!(machine.ask(Request::AddProject(settings)), Reply::Done);
-        if moved {
-            let other = machine.home().join("moved");
-            std::fs::rename(&inner, &other).unwrap();
-            std::os::unix::fs::symlink(&other, &inner).unwrap();
-        } else {
-            std::fs::rename(inner.join(".git"), inner.join("saved-git")).unwrap();
+        match change {
+            "no Git folder" => {
+                std::fs::rename(inner.join(".git"), inner.join("saved-git")).unwrap();
+            }
+            "moved" => {
+                let other = machine.home().join("moved");
+                std::fs::rename(&inner, &other).unwrap();
+                std::os::unix::fs::symlink(&other, &inner).unwrap();
+            }
+            _ => std::fs::remove_dir_all(&inner).unwrap(),
         }
 
         let id = start_in_project(&machine, "my-app");
-        let state = eventually("the session rests", || {
-            let state = machine.info(&id).state;
-            matches!(state, SessionState::Ready | SessionState::Failed).then_some(state)
-        });
-        let story = machine.story(&id).join("\n");
-        assert_eq!(state, SessionState::Failed, "{story}");
-        assert!(story.contains("inner"), "{story}");
+        assert_blocked_by_inner_project(&machine, &id);
         assert!(machine.messages().is_empty());
     }
 }
@@ -1303,8 +1313,9 @@ fn adding_a_nested_project_waits_for_the_open_agent_to_close() {
         settings.name = "inner".into();
         settings.folder = inner.clone();
         let add = || machine.ask(Request::AddProject(settings.clone()));
+        let archive = format!("essorun archive {id}");
         assert!(matches!(add(), Reply::Problem(problem)
-            if problem.to_string().contains("open session")));
+            if problem.to_string().contains(&archive)));
         assert_eq!(
             machine.ask(Request::Archive {
                 session: id.clone()
@@ -1313,21 +1324,33 @@ fn adding_a_nested_project_waits_for_the_open_agent_to_close() {
         );
         assert_eq!(add(), Reply::Done);
 
-        machine.say(&id, "run printf %s \"$CODEX_CONFIG\" > \"$TMPDIR/config\"");
-        machine.wait_for(&id, SessionState::Ready);
-        let config = read_json(
-            &machine
-                .folder()
-                .join("temp")
-                .join(id.as_str())
-                .join("config"),
-        );
-        let marker = inner.join(".git");
-        assert_eq!(
-            config["permissions"]["essorun"]["filesystem"][marker.to_str().unwrap()],
-            "read"
-        );
+        machine.say(&id, "say hello again");
+        assert_blocked_by_inner_project(&machine, &id);
     }
+}
+
+#[test]
+fn adding_a_linked_worktree_of_the_open_project_is_allowed() {
+    let machine = Machine::running();
+    let id = start_in_project(&machine, "my-app");
+    machine.wait_for(&id, SessionState::Ready);
+    let linked = machine.home().join("linked");
+    git(
+        &machine.project(),
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    let mut settings = machine.project_settings();
+    settings.name = "linked".into();
+    settings.folder = linked;
+    assert_eq!(machine.ask(Request::AddProject(settings)), Reply::Done);
+    assert_eq!(
+        machine.ask(Request::Archive {
+            session: id.clone()
+        }),
+        Reply::Done
+    );
+    machine.say(&id, "say hello again");
+    machine.wait_for(&id, SessionState::Ready);
 }
 
 #[test]

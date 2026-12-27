@@ -3082,6 +3082,26 @@ async fn nothing_is_committed_in_the_middle_of_a_merge_by_hand() {
 }
 
 #[tokio::test]
+async fn removal_finds_a_workspace_after_essorun_moves_without_a_link() {
+    let sample = Sample::alone();
+    let project = sample.open().await;
+    let old = sample.folder.join("old");
+    let new = sample.folder.join("new");
+    let (workspace, _) = project
+        .create(&old.join("workspaces/a"), "essorun/job/a", &[])
+        .await
+        .unwrap();
+    fs::rename(old, &new).unwrap();
+    let root = new.join("workspaces");
+    let why = reason(project.forget(&workspace, &root).await);
+    assert!(why.contains("is still there"), "{why}");
+    project.remove(&workspace, &root).await.unwrap();
+    assert!(!root.join("a").exists());
+    assert!(!project.has_branch(&workspace.branch).await.unwrap());
+    project.remove(&workspace, &root).await.unwrap();
+}
+
+#[tokio::test]
 async fn removal_refuses_folders_outside_the_workspace_root() {
     let sample = Sample::in_temp();
     let project = sample.open().await;
@@ -3105,6 +3125,12 @@ async fn removal_refuses_folders_outside_the_workspace_root() {
     };
     assert!(project.remove(&linked, &root).await.is_err());
     assert!(project.forget(&linked, &root).await.is_err());
+    let moved = Workspace {
+        folder: sample.folder.join("missing/workspaces/link"),
+        ..linked
+    };
+    assert!(project.remove(&moved, &root).await.is_err());
+    assert!(project.forget(&moved, &root).await.is_err());
     assert_eq!(fs::read(outside.join("file")).unwrap(), b"keep me");
 }
 

@@ -87,20 +87,23 @@ impl Uploads {
             .collect()
     }
 
-    async fn remove(&self, hub: &Hub, old: Vec<Discarded>) -> Result<()> {
+    async fn remove(&self, hub: &Hub, mut old: Vec<Discarded>) -> Result<()> {
         if old.is_empty() {
             return Ok(());
         }
         let root = hub.folders.attachments();
-        let old = spawn_blocking(move || {
-            unlink_uploads(&root, &old)?;
-            Ok::<_, Error>(old)
+        let (gone, result) = spawn_blocking(move || {
+            let result = unlink_uploads(&root, &mut old);
+            (old, result)
         })
         .await
-        .map_err(worker_failed)??;
-        hub.database
-            .change(move |store| store.forget_uploads(&old))
-            .await
+        .map_err(worker_failed)?;
+        if !gone.is_empty() {
+            hub.database
+                .change(move |store| store.forget_uploads(&gone))
+                .await?;
+        }
+        result
     }
 }
 

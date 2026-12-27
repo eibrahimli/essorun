@@ -146,6 +146,20 @@ pub struct Checkout {
 }
 
 impl Checkout {
+    /// The real Git folders of a checkout, without reading its branch or commit.
+    pub async fn git_folders(folder: &Path) -> Result<[PathBuf; 2]> {
+        let local = ask_here(folder, &["rev-parse", "--absolute-git-dir"]).await?;
+        let common = ask_here(
+            folder,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .await?;
+        let (Some(local), Some(common)) = (local, common) else {
+            return Err(Error::NotAGitProject);
+        };
+        Ok([local.canonicalize()?, common.canonicalize()?])
+    }
+
     pub async fn open(folder: &Path) -> Result<Self> {
         let folder = folder.canonicalize()?;
         let marker = folder.join(".git");
@@ -160,13 +174,7 @@ impl Checkout {
         if top.map(|top| top.canonicalize()).transpose()?.as_ref() != Some(&folder) {
             return Err(Error::NotAGitProject);
         }
-        let local = ask(&["rev-parse", "--absolute-git-dir"]).await?;
-        let common = ask(&["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?;
-        let (Some(local), Some(common)) = (local, common) else {
-            return Err(Error::NotAGitProject);
-        };
-        let local = local.canonicalize()?;
-        let common = common.canonicalize()?;
+        let [local, common] = Self::git_folders(&folder).await?;
         let head = ask(&["symbolic-ref", "--quiet", "HEAD"]).await?;
         let branch = head.map_or_else(String::new, |head| {
             let head = head.to_string_lossy();
@@ -283,7 +291,7 @@ async fn fill(
     files: Vec<PathBuf>,
 ) -> Result<()> {
     let what = "make the branch";
-    let own = own_folder(project, &workspace.folder)?.ok_or_else(|| not_ours(workspace))?;
+    let own = own_folder(project, &[&workspace.folder])?.ok_or_else(|| not_ours(workspace))?;
     // Git made it with the rights that it uses in the project.
     fs::set_permissions(&workspace.folder, fs::Permissions::from_mode(0o700))?;
     fs::write(own.join(BRANCH), &workspace.branch)?;
@@ -362,7 +370,7 @@ fn must_exist(project: &Project) -> Result<()> {
 
 /// The folder that Git has for a workspace. The workspace itself is not asked,
 /// because an agent can write there.
-fn own_folder(project: &Project, folder: &Path) -> Result<Option<PathBuf>> {
+fn own_folder(project: &Project, folders: &[&Path]) -> Result<Option<PathBuf>> {
     must_exist(project)?;
     let all = match fs::read_dir(project.git_folder.join("worktrees")) {
         Ok(all) => all,
@@ -377,7 +385,8 @@ fn own_folder(project: &Project, folder: &Path) -> Result<Option<PathBuf>> {
         let text = text.strip_suffix(b"\n").unwrap_or(&text);
         let file = own.join(OsStr::from_bytes(text));
         if file.parent().is_some_and(|parent| {
-            parent == folder || real(parent).is_ok_and(|parent| parent == folder)
+            folders.contains(&parent)
+                || real(parent).is_ok_and(|parent| folders.contains(&parent.as_path()))
         }) {
             return Ok(Some(own));
         }
@@ -387,7 +396,7 @@ fn own_folder(project: &Project, folder: &Path) -> Result<Option<PathBuf>> {
 
 /// A workspace that we made, as Git knows it.
 fn find(project: &Project, workspace: &Workspace) -> Result<PathBuf> {
-    let own = own_folder(project, &real(&workspace.folder)?)?;
+    let own = own_folder(project, &[&real(&workspace.folder)?])?;
     let own = own.filter(|own| own.join(BRANCH).exists());
     own.ok_or_else(|| not_ours(workspace))
 }
@@ -663,7 +672,7 @@ async fn remove_owned(project: &Project, workspace: &Workspace, folder: PathBuf)
     let cannot = |reason: String| Error::Git { what, reason };
     let there = folder.symlink_metadata().ok();
     let worktrees = lock_worktrees(&project.git_folder).await;
-    let Some(own) = own_folder(project, &folder)? else {
+    let Some(own) = own_folder(project, &[&folder, &workspace.folder])? else {
         // It was removed before.
         return match there {
             None => Ok(()),
@@ -726,15 +735,22 @@ async fn remove_owned(project: &Project, workspace: &Workspace, folder: PathBuf)
 
 /// Even when the project is missing, a removal needs a direct child of the
 /// trusted workspace root. Ancestors may be links, but the root and child
-/// themselves must be directories.
+/// themselves must be directories. Git may still record the old path after
+/// Essorun's data has moved.
 fn removal_folder(workspace: &Workspace, root: &Path) -> Result<PathBuf> {
     let path = &workspace.folder;
     let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
         return Err(not_ours(workspace));
     };
     let real_root = root.canonicalize()?;
-    if parent.canonicalize()? != real_root || !root.symlink_metadata()?.is_dir() {
+    if !root.symlink_metadata()?.is_dir() {
         return Err(not_ours(workspace));
+    }
+    match parent.canonicalize() {
+        Ok(parent) if parent == real_root => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound && path.is_absolute() => {}
+        Ok(_) => return Err(not_ours(workspace)),
+        Err(error) => return Err(error.into()),
     }
     let folder = real_root.join(name);
     match folder.symlink_metadata() {
@@ -746,7 +762,7 @@ fn removal_folder(workspace: &Workspace, root: &Path) -> Result<PathBuf> {
 
 pub async fn forget(project: &Project, workspace: &Workspace, root: &Path) -> Result<()> {
     let folder = removal_folder(workspace, root)?;
-    match own_folder(project, &folder) {
+    match own_folder(project, &[&folder, &workspace.folder]) {
         Ok(None) | Err(Error::ProjectGone(_)) => {}
         Ok(Some(_)) => {
             return Err(other(format!(

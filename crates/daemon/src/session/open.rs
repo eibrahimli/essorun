@@ -11,7 +11,7 @@ use essorun_agent::{
     Agent, AgentEvent, AgentKind, Error, OpenedSession, SessionLimits, Setting, StartOptions,
     StopReport, process,
 };
-use essorun_core::id::Id;
+use essorun_core::{api::SessionInfo, id::Id};
 use essorun_store::daemon::{Details, Program};
 use essorun_workspace::{Checkout, Project};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -35,7 +35,7 @@ pub struct Live {
     /// The agent did not know the old conversation, so this is a new one.
     pub began_again: bool,
     /// Keeps new projects out of this workspace until the agent has stopped.
-    _workspace: Arc<()>,
+    _workspace: Arc<OpenWorkspace>,
 }
 
 /// A choice of the user that the agent does not accept.
@@ -125,7 +125,7 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
     let start = details.start_commit.as_deref().unwrap_or_default();
     // From the commit and not from the workspace, which an agent can change.
     let file = kind.rules_file();
-    let (rules, mut read_only) = if info.new_worktree {
+    let (rules, read_only) = if info.new_worktree {
         let project = open_project(&hub, &info.project, Needs::Nothing).await;
         let project = project.map_err(|error| error.to_string())?;
         (project.read(start, file).await, vec![project.git_folder])
@@ -137,18 +137,15 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
         )
     };
     let rules = rules.map_err(|error| error.to_string())?;
-    let (nested, workspace) = nested_git_paths(&hub, &info.workspace, &read_only).await?;
-    read_only.extend(nested);
-    read_only.sort();
-    read_only.dedup();
+    let workspace = reserve_workspace(&hub, info, read_only).await?;
     let temp = hub.folders.temp(&info.id);
     folders::make(&temp).map_err(|error| error.to_string())?;
     let options = StartOptions {
         kind,
         limits: SessionLimits {
-            workspace: info.workspace.clone(),
+            workspace: workspace.folder.clone(),
             temp,
-            read_only,
+            read_only: workspace.read_only.clone(),
             attached: Some(hub.folders.attachments()),
             hidden: vec![hub.folders.private()],
         },
@@ -178,56 +175,49 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
     }
 }
 
-async fn nested_git_paths(
+async fn reserve_workspace(
     hub: &Hub,
-    workspace: &Path,
-    protected: &[PathBuf],
-) -> Result<(Vec<PathBuf>, Arc<()>), String> {
-    let workspace = workspace
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
+    info: &SessionInfo,
+    read_only: Vec<PathBuf>,
+) -> Result<Arc<OpenWorkspace>, String> {
+    let workspace = Arc::new(OpenWorkspace {
+        session: info.id.clone(),
+        folder: info
+            .workspace
+            .canonicalize()
+            .map_err(|error| error.to_string())?,
+        read_only,
+    });
     let mut open = hub.open_workspaces.lock().await;
     let projects = hub
         .database
         .read(|store| store.projects())
         .await
         .map_err(|error| error.to_string())?;
-    let mut paths = Vec::new();
     for project in projects {
-        let folder = &project.folder;
-        let inside = folder.starts_with(&workspace);
-        if protected.contains(&folder.join(".git"))
-            || !(inside
-                || folder
-                    .canonicalize()
-                    .is_ok_and(|real| real.starts_with(&workspace)))
-        {
+        if project.name == info.project {
             continue;
         }
-        let cannot_protect = |why: String| {
-            format!(
-                "The Git files of the project \"{}\" in {} could not be protected. {why}",
-                project.name,
-                folder.display()
-            )
-        };
-        let checkout = Checkout::open(folder)
-            .await
-            .map_err(|error| cannot_protect(error.to_string()))?;
-        if inside && checkout.folder != *folder {
-            return Err(cannot_protect("The project's folder has moved.".into()));
+        let folder = &project.folder;
+        // Check the saved path too, even when the folder is gone or has moved.
+        if workspace.exposes_project_folder(folder)
+            || folder
+                .canonicalize()
+                .is_ok_and(|real| workspace.exposes_project_folder(&real))
+            || Checkout::git_folders(folder)
+                .await
+                .is_ok_and(|paths| paths.iter().any(|path| workspace.exposes(path)))
+        {
+            return Err(format!(
+                "The project \"{0}\" or its Git folder is inside this workspace. \
+                 Work in a new worktree or remove the project with \"essorun project remove {0}\".",
+                project.name
+            ));
         }
-        paths.extend(checkout.git_paths);
     }
-    let guard = Arc::new(());
-    let marker = workspace.join(".git");
-    open.retain(|workspace| workspace.agent.strong_count() > 0);
-    open.push(OpenWorkspace {
-        marker_protected: protected.contains(&marker) || paths.contains(&marker),
-        folder: workspace,
-        agent: Arc::downgrade(&guard),
-    });
-    Ok((paths, guard))
+    open.retain(|workspace| workspace.strong_count() > 0);
+    open.push(Arc::downgrade(&workspace));
+    Ok(workspace)
 }
 
 /// The value is true when a new conversation takes the place of an old one.

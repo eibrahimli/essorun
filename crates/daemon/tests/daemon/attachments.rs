@@ -285,6 +285,38 @@ fn unused_uploads_are_bounded_and_expire_even_without_another_upload() {
 }
 
 #[test]
+fn unused_uploads_are_forgotten_even_when_another_file_cannot_be_removed() {
+    let mut machine = Machine::running();
+    let mut ids = [Id::random(), Id::random(), Id::random()];
+    ids.sort();
+    let root = machine.folder().join("attachments");
+    let path = |id: &Id| root.join(format!("{id}-file.txt"));
+    for id in &ids {
+        assert_eq!(piece(&machine, id, "file.txt", 1, 0, "YQ=="), Reply::Done);
+    }
+    let blocked = path(&ids[0]);
+    std::fs::remove_file(&blocked).unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+
+    let database = machine.folder().join("private/daemon.db");
+    let discarded = || {
+        DaemonStore::open_to_read(&database)
+            .unwrap()
+            .discarded_uploads()
+            .unwrap()
+            .len()
+    };
+    machine.restart();
+    assert_eq!(discarded(), 1);
+    assert!(blocked.is_dir());
+    assert!(ids[1..].iter().all(|id| !path(id).exists()));
+
+    std::fs::remove_dir(&blocked).unwrap();
+    machine.restart();
+    assert_eq!(discarded(), 0);
+}
+
+#[test]
 fn a_restart_discards_unused_pieces_but_keeps_waiting_files_and_never_resends() {
     for point in ["before-sending", "sending-saved", "sent", "first-piece"] {
         let mut machine = Machine::new();
