@@ -34,12 +34,22 @@ Run `essorun pair --server <address:port>` on the machine that runs the daemon.
 Enter its one-time code on an already connected device, and choose to add a
 machine. Compare the six words before the device adds it. Compare the six
 words shown after it is added, then type `yes` on this machine if they match.
-Only then does this machine accept commands from the devices on the list.
+Only then does this machine accept commands from the devices on the list. If the
+connection breaks after your `yes`, you can say it again. The code counts for 10
+minutes.
+
+Your devices show the machine with its host name. To choose another name, add
+`--name "Office Mac"`. The name is locked, so the server cannot read it.
 
 `essorun status` shows the server, whether the daemon is connected, and how
-many entries, session states and deletions still need to reach it. Run
-`essorun unpair` to forget the pairing on this machine. A computer on the
-device list can remove the former machine and delete its copies on the server.
+many entries, session states and deletions still need to reach it. It also tells
+you when the daemon ended in the middle of a remote command. Then look at the
+session or the job before you send the command again. After you have seen this
+once, the next start of the daemon forgets it.
+
+`essorun unpair` forgets the pairing on this machine only. The machine stays in
+the list of your devices until a computer removes it there. That computer can
+then delete its copies on the server too.
 
 ## Add a project
 

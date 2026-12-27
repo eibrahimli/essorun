@@ -19,6 +19,12 @@ large for the server, the locked copy says it was shortened. After a new
 pairing, the machine sends its sessions from the beginning with new keys.
 Copies from the former pairing stay on the server.
 
+If one session cannot be copied, the others still are, and `essorun status`
+names the session and the reason. When a machine comes back from an old backup of
+its own, the server can have more of a session than the machine. Then Essorun
+does not copy this session any more, because the two histories would get mixed.
+Pair the machine again to copy all of it.
+
 A deleted locked copy can stay in unused parts of the database file until
 those parts are written over.
 
