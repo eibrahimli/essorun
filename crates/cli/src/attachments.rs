@@ -8,7 +8,7 @@ use essorun_core::{
     attachments::{self, MESSAGE_BYTES, PIECE_BYTES},
     id::Id,
 };
-use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
+use nix::libc::O_NONBLOCK;
 
 use crate::line::{Line, Result, Trouble};
 
@@ -24,9 +24,10 @@ pub async fn upload(line: &Line, message: &Id, paths: Vec<PathBuf>) -> Result<Ve
         attachments::check_name(name).map_err(Trouble::text)?;
         let unreadable =
             |error| Trouble::text(format!("the attachment could not be read: {error}"));
+        // It may be a link, because the user named it. A pipe must not hang here.
         let file = OpenOptions::new()
             .read(true)
-            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .custom_flags(O_NONBLOCK)
             .open(&path)
             .map_err(unreadable)?;
         let metadata = file.metadata().map_err(unreadable)?;

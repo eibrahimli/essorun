@@ -483,15 +483,21 @@ impl Fake {
     /// It offers the modes of Codex and of Claude Code, so it can stand in for both.
     fn settings(&self, session: &str) -> Value {
         let state = self.load(session);
+        let mut modes = vec![
+            json!({"value": "read-only", "name": "Read only"}),
+            json!({"value": "workspace-write", "name": "Work in the workspace"}),
+            json!({"value": "acceptEdits", "name": "Accept edits"}),
+        ];
+        // Codex knows only the profiles in its settings file.
+        let file = std::env::var_os("CODEX_HOME").map(|home| Path::new(&home).join("config.toml"));
+        let file = file.and_then(|file| std::fs::read_to_string(file).ok());
+        if file.is_some_and(|text| text.contains("[permissions.essorun]")) {
+            modes.push(json!({"value": "permission-profile:essorun", "name": "Essorun sandbox"}));
+        }
         json!([
             {"id": "mode", "name": "Mode", "category": "mode", "type": "select",
                 "currentValue": state["mode"],
-                "options": [
-                    {"value": "read-only", "name": "Read only"},
-                    {"value": "workspace-write", "name": "Work in the workspace"},
-                    {"value": "permission-profile:essorun", "name": "Essorun sandbox"},
-                    {"value": "acceptEdits", "name": "Accept edits"},
-                ]},
+                "options": modes},
             {"id": "model", "name": "Model", "category": "model", "type": "select",
                 "currentValue": state["model"],
                 "options": [

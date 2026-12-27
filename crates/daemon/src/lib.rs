@@ -200,7 +200,11 @@ async fn run() -> Result<(), Error> {
     let now = hub.clock.now();
     let attachments = hub.folders.attachments();
     let recovery = hub.database.change(move |store| {
-        store.clear_uploads(&attachments, None)?;
+        // A file that cannot be removed now is no reason not to start. `keep_time`
+        // tries it again.
+        if let Err(error) = store.clear_uploads(&attachments, None) {
+            log::store("old uploads could not be removed", &error);
+        }
         store.recover(now, &|unknown, waiting, run| {
             words::interrupted(words::STOPPED, unknown, waiting, run)
         })
