@@ -105,6 +105,19 @@ pub enum Command {
     Agents,
     /// Show whether everything is all right on this machine
     Status,
+    /// Set up a computer for use with a server
+    Setup(Setup),
+    /// List the machines in your signed list
+    Machines,
+    /// List the computers and phones in your signed list
+    Devices,
+    /// Add a machine or computer using its pairing code
+    #[command(subcommand)]
+    Add(AddMember),
+    /// Remove a device or machine from your signed list
+    Remove { name: String },
+    /// Replace the 24 recovery words
+    NewWords,
     /// Pair this machine with a server and compare the six words
     Pair {
         #[arg(long, value_name = "ADDRESS:PORT")]
@@ -122,6 +135,32 @@ pub enum Command {
     /// Set up the program that runs in the background
     #[command(subcommand)]
     Daemon(DaemonCommand),
+}
+
+#[derive(Debug, Args)]
+pub struct Setup {
+    #[arg(long, value_name = "ADDRESS:PORT")]
+    pub server: SocketAddr,
+    /// How your devices show this computer. The host name is used by default
+    #[arg(long, value_parser = |text: &str| Name::new(text))]
+    pub name: Option<Name>,
+    /// Type the old recovery words and make a new start
+    #[arg(long, conflicts_with_all = ["join", "new_start"])]
+    pub with_words: bool,
+    /// Show a code for a connected computer to add this one
+    #[arg(long, conflicts_with = "new_start")]
+    pub join: bool,
+    /// Make a new start using the list and keys saved on this computer
+    #[arg(long)]
+    pub new_start: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AddMember {
+    /// Add a daemon that is waiting after essorun pair
+    Machine { code: String },
+    /// Add a computer that is waiting after essorun setup --join
+    Computer { code: String },
 }
 
 #[derive(Debug, Subcommand)]

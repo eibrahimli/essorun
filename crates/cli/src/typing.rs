@@ -325,7 +325,7 @@ struct Changed {
     before: Termios,
     input: OwnedFd,
     /// The same terminal, for writing. The output of the program can be a file.
-    output: File,
+    output: Option<File>,
 }
 
 /// Only one terminal is ever used. It is kept here, so that every end of the
@@ -339,10 +339,18 @@ fn terminal() -> MutexGuard<'static, Option<Changed>> {
 /// Puts the terminal back, if it was changed. Call it before the program ends in
 /// a way that drops nothing.
 pub fn put_back() {
+    let _ = restore_terminal();
+}
+
+fn restore_terminal() -> bool {
     if let Some(mut changed) = terminal().take() {
-        let _ = changed.output.write_all(MARK_NO_PASTES);
+        if let Some(output) = &mut changed.output {
+            let _ = output.write_all(MARK_NO_PASTES);
+        }
         let _ = again(|| tcsetattr(&changed.input, SetArg::TCSANOW, &changed.before));
+        return true;
     }
+    false
 }
 
 /// Puts the terminal back when it is dropped.
@@ -358,6 +366,20 @@ impl Mode {
     /// Reads the terminal from now on. The end of the messages means that the
     /// user wants to leave.
     pub fn begin(sender: mpsc::Sender<String>) -> std::io::Result<Self> {
+        let mode = Self::set(false)?;
+        std::thread::spawn(move || {
+            if let Err(error) = read_terminal(&sender) {
+                screen::error(&format!("The terminal could not be read: {error}"));
+            }
+        });
+        Ok(mode)
+    }
+    /// Keep terminal line editing while hiding recovery words.
+    pub fn hidden() -> std::io::Result<Self> {
+        Self::set(true)
+    }
+
+    fn set(secret: bool) -> std::io::Result<Self> {
         // Before any other thread begins, so that all of them have it. The
         // signals come to `watch_signals` then.
         let signals = SigSet::from_iter([
@@ -368,39 +390,40 @@ impl Mode {
         ]);
         signals.thread_block()?;
         let mode = Self(());
-        change()?;
-        std::thread::spawn(move || watch_signals(signals));
-        std::thread::spawn(move || {
-            if let Err(error) = read_terminal(&sender) {
-                screen::error(&format!("The terminal could not be read: {error}"));
-            }
-        });
+        change(secret)?;
+        std::thread::spawn(move || watch_signals(signals, secret));
         Ok(mode)
     }
 }
 
-fn change() -> std::io::Result<()> {
+fn change(secret: bool) -> std::io::Result<()> {
     let input = std::io::stdin().as_fd().try_clone_to_owned()?;
     let before = tcgetattr(&input)?;
     let mut mode = before.clone();
-    // Not ISIG, see above.
-    mode.local_flags
-        .remove(LocalFlags::ICANON | LocalFlags::ECHO | LocalFlags::IEXTEN);
-    mode.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
-    mode.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
-    let named = ttyname(&input).map_err(std::io::Error::from);
-    let named = named.and_then(|path| {
-        let mut options = OpenOptions::new();
-        options.write(true).custom_flags(O_NOCTTY).open(path)
-    });
-    // In some containers it has no name. Then the input can mostly write too.
-    let mut output = match named {
-        Ok(output) => output,
-        Err(_) => File::from(input.try_clone()?),
+    mode.local_flags.remove(LocalFlags::ECHO);
+    let mut output = if secret {
+        None
+    } else {
+        mode.local_flags
+            .remove(LocalFlags::ICANON | LocalFlags::IEXTEN);
+        mode.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
+        mode.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
+        let named = ttyname(&input).map_err(std::io::Error::from);
+        let named = named.and_then(|path| {
+            let mut options = OpenOptions::new();
+            options.write(true).custom_flags(O_NOCTTY).open(path)
+        });
+        // In some containers it has no name. Then the input can mostly write too.
+        Some(match named {
+            Ok(output) => output,
+            Err(_) => File::from(input.try_clone()?),
+        })
     };
     let mut terminal = terminal();
     again(|| tcsetattr(&input, SetArg::TCSANOW, &mode))?;
-    let _ = output.write_all(MARK_PASTES);
+    if let Some(output) = &mut output {
+        let _ = output.write_all(MARK_PASTES);
+    }
     *terminal = Some(Changed {
         before,
         input,
@@ -410,16 +433,16 @@ fn change() -> std::io::Result<()> {
 }
 
 /// Puts the terminal back, and then does what the signal does without us.
-fn watch_signals(signals: SigSet) {
+fn watch_signals(signals: SigSet, secret: bool) {
     while let Ok(signal) = again(|| signals.wait()) {
-        put_back();
+        let changed = restore_terminal();
         // All of them, so that `kill` also ends a program that Ctrl-Z stopped.
         let _ = signals.thread_unblock();
         let _ = raise(signal);
         // Still here: the program was stopped with Ctrl-Z and goes on now, or
         // it was told to ignore this signal.
         let _ = signals.thread_block();
-        if change().is_err() {
+        if changed && change(secret).is_err() {
             std::process::exit(1);
         }
     }
@@ -460,8 +483,11 @@ fn read_terminal(sender: &mpsc::Sender<String>) -> nix::Result<()> {
 }
 
 fn show(text: &str) {
-    if let Some(changed) = terminal().as_mut() {
-        let _ = changed.output.write_all(text.as_bytes());
+    if let Some(output) = terminal()
+        .as_mut()
+        .and_then(|changed| changed.output.as_mut())
+    {
+        let _ = output.write_all(text.as_bytes());
     }
 }
 

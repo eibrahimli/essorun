@@ -14,6 +14,7 @@ mod arguments;
 mod attachments;
 mod clean;
 mod commands;
+mod computer;
 mod connectors;
 mod jobs;
 mod line;

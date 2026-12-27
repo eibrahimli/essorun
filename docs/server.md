@@ -43,6 +43,21 @@ contact the running server through a socket in that folder.
 | `essorun-server restore` | Closes access after you bring back a database backup. Connect the computer with the latest list first. Check the list before you agree to open the server. |
 | `essorun-server status` | Shows whether the server is ready, empty or closed for restore. |
 
+## First setup
+
+1. Put the server and computer on your private network. Run the server as
+   [a system user of its own](#the-administrators-password) with
+   `essorun-server --folder <path> run --listen <address:port>`.
+2. In a second terminal on the server, run
+   `sudo essorun-server --folder <path> first-start`. Use the same folder.
+3. On the computer, run `essorun setup --server <address:port>`. Save the
+   24 recovery words, then type the three words it asks for.
+4. Compare the six words on the computer and the server. If all six match,
+   type `yes` in the server terminal. If they differ, type `no` and start
+   setup again.
+5. Wait for the computer to confirm that it is set up. Then
+   [add a machine](command-line.md#add-a-machine-or-computer).
+
 ## The administrator's password
 
 A new start always [needs the password of the administrator](decisions/0075-a-new-start-needs-the-password.md).
@@ -75,10 +90,11 @@ compare the six words at the device and at the server before you agree.
    If you ran `restore` by mistake on a working server, leave the server
    running. End any waiting `restore` command before the next step.
 2. In another terminal on the server machine, run
-   `essorun-server --folder <path> new-start`. While it waits, a device can
+   `sudo essorun-server --folder <path> new-start`. While it waits, a device can
    read the saved list with the 24 words that match it.
-3. Use a device that supports recovery. Enter those 24 words on the device
-   and start a new list. Save the new 24 words it gives you.
+3. Run `essorun setup --server <address:port> --with-words` on the computer.
+   Enter the 24 words from the time of the backup. Save and check the new 24
+   words the tool gives you.
 4. Compare the six words shown on the device and in the server terminal.
    If they match, type `yes` in the server terminal. The server opens when it
    saves the new list. If you type `no` or the ten minutes pass, it stays closed.

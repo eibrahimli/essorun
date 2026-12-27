@@ -1,0 +1,443 @@
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Read, Write},
+    net::SocketAddr,
+    os::{fd::AsFd, unix::net::UnixStream},
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use nix::poll::{PollFd, PollFlags, poll};
+
+use crate::machine::{Machine, eventually};
+
+#[test]
+#[ignore = "the computer test starts this server process"]
+fn server_process() {
+    let Some(folder) = std::env::var_os("ESSORUN_COMPUTER_TEST_SERVER") else {
+        return;
+    };
+    let folder = Path::new(&folder);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let config = std::env::var("ESSORUN_COMPUTER_TEST_ADDRESS")
+                .ok()
+                .map_or_else(
+                    || essorun_server::Config::for_tests(folder),
+                    |address| {
+                        essorun_server::Config::for_tests_on(folder, address.parse().unwrap())
+                    },
+                );
+            let config = if std::env::var_os("ESSORUN_COMPUTER_TEST_BACKUP").is_some() {
+                config.restoring()
+            } else {
+                config
+            };
+            let server = essorun_server::Server::bind(config).await.unwrap();
+            std::fs::write(
+                folder.join("address"),
+                server.address().unwrap().to_string(),
+            )
+            .unwrap();
+            server.run().await.unwrap();
+        });
+}
+
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn server(folder: &Path, listen: Option<&str>, restore: bool) -> (Process, String) {
+    match std::fs::remove_file(folder.join("address")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("could not clear the test server address: {error}"),
+    }
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "computer::server_process", "--ignored"])
+        .env("ESSORUN_COMPUTER_TEST_SERVER", folder)
+        .env_remove("ESSORUN_COMPUTER_TEST_ADDRESS")
+        .env_remove("ESSORUN_COMPUTER_TEST_BACKUP")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(address) = listen {
+        command.env("ESSORUN_COMPUTER_TEST_ADDRESS", address);
+    }
+    if restore {
+        command.env("ESSORUN_COMPUTER_TEST_BACKUP", "1");
+    }
+    let child = Process(command.spawn().unwrap());
+    let address: SocketAddr = eventually("the server address", || {
+        std::fs::read_to_string(folder.join("address"))
+            .ok()?
+            .parse()
+            .ok()
+    });
+    (child, address.to_string())
+}
+
+struct Terminal {
+    tool: Process,
+    pty: File,
+    shown: String,
+}
+
+impl Terminal {
+    fn run(machine: &Machine, args: &[&str]) -> Self {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let slave = File::from(pty.slave);
+        let tool = machine
+            .command(args)
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave)
+            .spawn()
+            .unwrap();
+        Self {
+            tool: Process(tool),
+            pty: File::from(pty.master),
+            shown: String::new(),
+        }
+    }
+
+    fn send(&mut self, text: &str) {
+        writeln!(self.pty, "{text}").unwrap();
+    }
+
+    fn through(&mut self, marker: &str) -> String {
+        let end = Instant::now() + Duration::from_secs(22);
+        loop {
+            if let Some(at) = self.shown.find(marker) {
+                let tail = self.shown.split_off(at + marker.len());
+                return std::mem::replace(&mut self.shown, tail);
+            }
+            assert!(Instant::now() < end, "did not show {marker}");
+            let mut fd = [PollFd::new(self.pty.as_fd(), PollFlags::POLLIN)];
+            if poll(&mut fd, 250_u16).unwrap() > 0 {
+                let mut bytes = [0; 1024];
+                let used = self.pty.read(&mut bytes).unwrap_or_default();
+                assert_ne!(used, 0, "ended before {marker}: {}", self.shown);
+                self.shown
+                    .push_str(&String::from_utf8_lossy(&bytes[..used]));
+            }
+        }
+    }
+
+    fn line(&mut self) -> String {
+        self.through("\n").trim().to_owned()
+    }
+
+    fn finished(&mut self, worked: bool) {
+        assert_eq!(
+            eventually("the tool exits", || self.tool.0.try_wait().unwrap()).success(),
+            worked
+        );
+    }
+}
+
+fn server_line(local: &mut BufReader<UnixStream>) -> String {
+    let mut line = String::new();
+    assert_ne!(local.read_line(&mut line).unwrap(), 0);
+    line
+}
+
+fn admin(folder: &Path, command: &str) -> BufReader<UnixStream> {
+    let socket = UnixStream::connect(folder.join("server.sock")).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(22)))
+        .unwrap();
+    let mut local = BufReader::new(socket);
+    writeln!(local.get_mut(), "{command}").unwrap();
+    assert!(server_line(&mut local).contains("Waiting for a device"));
+    local
+}
+
+fn save_words(tool: &mut Terminal) -> String {
+    tool.through("Save these 24 recovery words.\r\n");
+    let words = tool.line();
+    let all: Vec<_> = words.split_whitespace().collect();
+    assert_eq!(all.len(), 24);
+    for _ in 0..3 {
+        tool.through("Word ");
+        let prompt = tool.through("? ");
+        let number: usize = prompt.trim_end_matches("? ").parse().unwrap();
+        tool.send(all[number - 1]);
+    }
+    words
+}
+
+fn approve(tool: &mut Terminal, local: &mut BufReader<UnixStream>) {
+    tool.through("Compare these words with the server.\r\n");
+    let six = tool.line();
+    assert_eq!(six.split_whitespace().count(), 6);
+    assert!(server_line(local).contains(&six));
+    assert!(server_line(local).starts_with("Type yes"));
+    writeln!(local.get_mut(), "yes").unwrap();
+    assert!(server_line(local).starts_with("Saved."));
+    tool.through("This computer is set up.");
+    tool.finished(true);
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
+fn first_start_pair_remove_and_get_back_in() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (_server, address) = server(&folder, None, false);
+    let computer = Machine::new();
+    let mut runner = Machine::running();
+    let other = Machine::new();
+    let mut local = admin(&folder, "first-start");
+    let mut first = Terminal::run(
+        &computer,
+        &["setup", "--server", &address, "--name", "Office"],
+    );
+    let old = save_words(&mut first);
+    approve(&mut first, &mut local);
+
+    let mut pairing = Terminal::run(
+        &runner,
+        &["pair", "--server", &address, "--name", "Build machine"],
+    );
+    pairing.through("Enter this code on your connected device.\r\n");
+    let code = pairing.line();
+    pairing.through("Compare these words before adding the machine.\r\n");
+    let before = pairing.line();
+    let mut adding = Terminal::run(&computer, &["add", "machine", &code]);
+    assert!(adding.through("Type yes to add it. ").contains(&before));
+    adding.send("yes");
+    adding.through("Compare these words after adding the device.\r\n");
+    let after = adding.line();
+    adding.finished(true);
+    pairing.through("Compare these words after adding the machine.\r\n");
+    assert_eq!(pairing.line(), after);
+    pairing.through("Type yes to connect this machine. ");
+    pairing.send("yes");
+    pairing.finished(true);
+    eventually("the paired machine confirms", || {
+        let shown = computer.essorun(&["machines"]).good();
+        (shown.contains("Build machine")
+            && shown.contains("online")
+            && !shown.contains("not confirmed"))
+        .then_some(())
+    });
+    let text = "Private example sentence from the fake agent test";
+    let session = runner.session(text);
+    assert!(runner.settled(&session).contains(text));
+    let mut joining = Terminal::run(
+        &other,
+        &[
+            "setup",
+            "--server",
+            &address,
+            "--join",
+            "--name",
+            "Second computer",
+        ],
+    );
+    joining.through("Enter this code on your connected computer.\r\n");
+    let code = joining.line();
+    joining.through("Compare these words before adding this computer.\r\n");
+    let before = joining.line();
+    let mut adding = Terminal::run(&computer, &["add", "computer", &code]);
+    assert!(adding.through("Type yes to add it. ").contains(&before));
+    adding.send("yes");
+    adding.through("Compare these words after adding the device.\r\n");
+    let after = adding.line();
+    adding.finished(true);
+    joining.through("Compare these words after adding this computer.\r\n");
+    assert_eq!(joining.line(), after);
+    joining.through("Type yes to connect this computer. ");
+    joining.send("yes");
+    joining.finished(true);
+    assert!(
+        computer
+            .essorun(&["devices"])
+            .good()
+            .starts_with("New. Second computer")
+    );
+    assert!(other.essorun(&["devices"]).good().contains("Office"));
+    assert!(
+        computer
+            .essorun(&["devices"])
+            .good()
+            .lines()
+            .all(|line| !line.starts_with("New. "))
+    );
+    runner.stop();
+
+    let mut removal = Terminal::run(&computer, &["remove", "Build machine"]);
+    removal.through("Type yes to remove it. ");
+    removal.send("yes");
+    removal.through("Removed Build machine.");
+    removal.finished(true);
+    assert!(
+        !computer
+            .essorun(&["machines"])
+            .good()
+            .contains("Build machine")
+    );
+
+    let mut removal = Terminal::run(&computer, &["remove", "Second computer"]);
+    removal.through("Type yes to remove it. ");
+    removal.send("yes");
+    removal.through("Removed Second computer.");
+    removal.finished(true);
+    assert!(
+        other
+            .essorun(&["devices"])
+            .bad()
+            .contains("out of the signed list")
+    );
+
+    let mut rotate = Terminal::run(&computer, &["new-words"]);
+    let rotated = save_words(&mut rotate);
+    assert!(rotated != old);
+    rotate.through("The new recovery words are in use.");
+    rotate.finished(true);
+
+    let recovered = Machine::new();
+    let mut local = admin(&folder, "new-start");
+    let mut wrong = Terminal::run(&recovered, &["setup", "--server", &address, "--with-words"]);
+    wrong.through("Enter your 24 recovery words. ");
+    wrong.send(&old);
+    wrong.through("These recovery words do not match the list on the server.");
+    wrong.finished(false);
+    let mut recovery = Terminal::run(
+        &recovered,
+        &[
+            "setup",
+            "--server",
+            &address,
+            "--with-words",
+            "--name",
+            "Recovered",
+        ],
+    );
+    recovery.through("Enter your 24 recovery words. ");
+    recovery.send(&rotated);
+    let new = save_words(&mut recovery);
+    assert!(new != old && new != rotated);
+    approve(&mut recovery, &mut local);
+    let reason = computer.essorun(&["devices"]).bad();
+    assert!(
+        reason.contains("out of the signed list")
+            || reason.contains("signed lists differ")
+            || reason.contains("did not recognize this computer"),
+        "{reason}"
+    );
+    assert!(recovered.essorun(&["devices"]).good().contains("Recovered"));
+    for file in std::fs::read_dir(&folder).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            let bytes = std::fs::read(file.path()).unwrap();
+            for plain in [
+                text,
+                "Build machine",
+                "Second computer",
+                &old,
+                &rotated,
+                &new,
+            ] {
+                assert!(
+                    !bytes
+                        .windows(plain.len())
+                        .any(|part| part == plain.as_bytes())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
+fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (running, address) = server(&folder, None, false);
+    let computer = Machine::new();
+    let args = ["setup", "--server", &address, "--name", "Office"];
+    let mut local = admin(&folder, "first-start");
+    let mut first = Terminal::run(&computer, &args);
+    let old = save_words(&mut first);
+    first.through("Compare these words with the server.\r\n");
+    let six = first.line();
+    assert!(server_line(&mut local).contains(&six));
+    assert!(server_line(&mut local).starts_with("Type yes"));
+    first.tool.0.kill().unwrap();
+    first.finished(false);
+    drop((local, running));
+
+    let (running, _) = server(&folder, Some(&address), false);
+    let mut local = admin(&folder, "first-start");
+    let mut resumed = Terminal::run(&computer, &args);
+    resumed.through("Compare these words with the server.\r\n");
+    assert_eq!(resumed.line(), six);
+    resumed.through("Send the saved setup again? Type yes to continue. ");
+    resumed.send("yes");
+    assert!(server_line(&mut local).contains(&six));
+    assert!(server_line(&mut local).starts_with("Type yes"));
+    writeln!(local.get_mut(), "yes").unwrap();
+    assert!(server_line(&mut local).starts_with("Saved."));
+    resumed.through("This computer is set up.");
+    resumed.finished(true);
+
+    // Take a stopped SQLite backup, including the WAL from the same server.
+    drop(running);
+    let backup = root.path().join("backup");
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&backup)
+        .unwrap();
+    for file in ["server.db", "server.db-wal"] {
+        let path = folder.join(file);
+        if path.exists() {
+            std::fs::copy(path, backup.join(file)).unwrap();
+        }
+    }
+
+    // Write a change after the backup, so the restored list really is older.
+    let (running, _) = server(&folder, Some(&address), false);
+    let mut rotate = Terminal::run(&computer, &["new-words"]);
+    save_words(&mut rotate);
+    rotate.through("The new recovery words are in use.");
+    rotate.finished(true);
+    drop(running);
+
+    let (running, _) = server(&backup, Some(&address), false);
+    assert!(computer.essorun(&["devices"]).bad().contains("older list"));
+    drop(running);
+
+    let (_running, _) = server(&backup, Some(&address), true);
+    let mut local = admin(&backup, "new-start");
+    let recovered = Machine::new();
+    let mut recovery = Terminal::run(
+        &recovered,
+        &[
+            "setup",
+            "--server",
+            &address,
+            "--with-words",
+            "--name",
+            "Recovered",
+        ],
+    );
+    recovery.through("Enter your 24 recovery words. ");
+    recovery.send(&old);
+    let new = save_words(&mut recovery);
+    assert!(new != old);
+    approve(&mut recovery, &mut local);
+    assert!(recovered.essorun(&["devices"]).good().contains("Recovered"));
+}

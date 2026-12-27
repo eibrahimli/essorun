@@ -36,6 +36,8 @@ pub enum Trouble {
     MayHaveArrived { repeat: String },
     #[error("{0}")]
     Problem(#[from] Problem),
+    #[error(transparent)]
+    Computer(#[from] essorun_client::computer::Error),
     #[error("{0}")]
     Text(String),
 }

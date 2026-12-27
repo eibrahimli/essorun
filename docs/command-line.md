@@ -55,6 +55,50 @@ If you run `essorun pair` again, it shows the current server and asks whether
 to replace the pairing. The old pairing stays in its device list until a
 computer removes it.
 
+## Use another machine
+
+First [set up the server and your first computer](server.md#first-setup).
+The computer keeps its keys in Essorun's private folder. On a Mac, it uses
+the Keychain to open that file. macOS may ask you to allow access.
+
+### Add a machine or computer
+
+1. On the machine that runs the daemon, run
+   `essorun pair --server <address:port>`. To add a computer instead, run
+   `essorun setup --server <address:port> --join` on that computer.
+2. On a connected computer, run `essorun add machine <code>` or
+   `essorun add computer <code>` with the code shown on the other screen.
+3. Check the name and compare the six words on both screens. If they match,
+   type `yes` on the computer that is adding it.
+4. Compare the next six words on both screens. If they match, type `yes`
+   on the machine or computer you just added. If they differ, remove that
+   entry from the list and start again with a new code.
+
+`essorun machines` and `essorun devices` show who is there and who added
+them. New entries come first. Online means the server reported a connection
+when you asked. The list also shows which members have confirmed its latest
+version.
+
+`essorun remove <name>` shows the devices and machines the member helped add.
+Review those entries too. Use the ID from the list if two names match. After
+removal, the tool shows the machines that still need to confirm the new list.
+
+### Replace the words or get back in
+
+Run `essorun new-words` to replace the recovery words. Save the new words and
+answer three checks. Wait for the tool to say the new words are in use.
+
+To get back in with your words, open `new-start` on the server and run
+`essorun setup --server <address:port> --with-words` on your computer.
+Enter the old words, save and check the new words, and compare the six words
+before approving at the server. If you have the computer with the latest
+saved list, you can use `--new-start` in place of `--with-words`.
+After a new start, pair your other devices and machines again.
+
+If setup ends while the server is deciding, run the same command again.
+It checks the saved proposal. If the server does not show it, the tool
+can send the same proposal after you agree.
+
 ## Add a project
 
 ```
