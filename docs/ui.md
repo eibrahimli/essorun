@@ -1,6 +1,6 @@
 # UI
 
-**Status:** designed, not built. Every screen of the Mac app and the Android app is drawn in Figma, in a dark and a light version. The Mac app is built in the steps of its [plan](plans/mac-app.md), and the Android app after the server and the daemon ([decision 0059](decisions/0059-start-the-mac-app-now.md)).
+**Status:** designed. Every screen of the Mac app and the Android app is drawn in Figma, in a dark and a light version. The Mac app is being built in the steps of its [plan](plans/mac-app.md), and the Android app after the server and the daemon ([decision 0059](decisions/0059-start-the-mac-app-now.md)).
 
 This page describes how the apps look and work. The reasons are in the [decisions about the apps](decisions/README.md#the-apps).
 
@@ -13,7 +13,7 @@ This page describes how the apps look and work. The reasons are in the [decision
 | Own character | [The three bands of the logo](decisions/0038-bands-show-the-status.md) show the status |
 | Sessions | An agent is shown as a chat. On the Mac, a session can also be [a terminal](decisions/0056-chat-or-terminal.md) |
 | Phone | Made for [quick answers](decisions/0035-phone-for-quick-answers.md). It opens with the "Needs you" list, then the sessions that are still running |
-| Mac | [Tabs, in a window that can be split freely](decisions/0055-split-the-window-freely.md). It opens with the last session |
+| Mac | [Tabs, in a window that can be split freely](decisions/0055-split-the-window-freely.md). It opens with [the tabs of last time](decisions/0069-open-with-the-tabs-of-last-time.md) |
 
 "Needs you" lists agents that wait for an answer, failed jobs and finished jobs.
 
@@ -106,7 +106,9 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 ```
 
 - Each tab is a session, a terminal, the changed files of a session, a project, the jobs or the settings.
-- Dragging a tab, or a session from the list, [splits the window](decisions/0055-split-the-window-freely.md). An outline shows where it will land.
+- Dragging a tab, or a session from the list, [splits the window](decisions/0055-split-the-window-freely.md). An outline shows where it will land. A part has [a smallest size](decisions/0068-smallest-size-of-a-part.md).
+- Below each project, the list shows the open sessions and those that [changed in the last 24 hours](decisions/0067-recent-sessions-in-the-list.md).
+- The app opens with [the parts and tabs of last time](decisions/0069-open-with-the-tabs-of-last-time.md).
 - The button **Terminal** of a chat [opens a copy of the conversation](decisions/0056-chat-or-terminal.md) in the agent's own terminal, or a plain terminal below the chat.
 - A row [below the message box](decisions/0058-buttons-below-the-message-box.md) shows the machine, the permission mode, the model and the reasoning. On the phone they are inside the box, without the machine.
 
@@ -142,7 +144,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 | Part | How it works |
 | --- | --- |
 | Conversation | The steps of an agent are folded into one line, such as "Worked for 4 min". One tap opens them |
-| Questions and permissions | The question, the full command and the buttons are together. [**Allow** counts once](decisions/0041-allow-means-once.md), and the conversation has **More choices**: deny and say why, or change the permission mode |
+| Questions and permissions | The question, the full command and the buttons are together. [**Allow** counts once](decisions/0041-allow-means-once.md), and the conversation has **More choices**: deny and say why, which [stops the agent](decisions/0070-a-reason-stops-the-agent.md), or change the permission mode |
 | Pictures and files | You can [add them to a message](decisions/0053-pictures-and-files-in-a-message.md) with **+**. They appear above the text |
 | A working agent | You see what it is doing, and you can [stop it](decisions/0049-stop-a-working-agent.md) |
 | Menu of a session | [Rename, archive or delete it](decisions/0054-rename-a-session.md). It opens with a right click on the Mac, and by holding a finger on the session on the phone |
