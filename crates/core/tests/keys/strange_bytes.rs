@@ -22,7 +22,7 @@ use crate::{
     commands::NOW,
     forge::{CONTENT, Copy, Forged, LETTER, derive, hash, lock_shared},
     sessions::{Session, lock},
-    world::World,
+    world::{LONG_NAMES, World},
 };
 
 /// Bytes that look random but are the same in each run, so that a failed test
@@ -165,7 +165,10 @@ fn reader(name: &str) -> Reads {
 
 impl Try {
     fn new() -> Self {
-        let w = World::new();
+        Self::of(World::new())
+    }
+
+    fn of(w: World) -> Self {
         let session = Session::new(&w.vps, &["hello"]);
         Self {
             change: w.phone.make(Edit::NewMain),
@@ -583,7 +586,7 @@ fn strange_text_is_refused() {
 
 #[test]
 fn a_secret_is_never_shown() {
-    let t = Try::new();
+    let t = Try::of(World::called(LONG_NAMES));
     let phone = &t.w.phone;
     let secrets = [
         (format!("{:?}", phone.keys.signing), "SigningKey(secret)"),
@@ -603,9 +606,8 @@ fn a_secret_is_never_shown() {
     let changes = phone.list.changes_since(0);
     let shown = format!("{shown} {changes:?} {:?} {:?}", phone.known, t.new);
     assert!(shown.contains("Name(private)"));
-    for name in ["phone", "tablet", "vps"] {
-        // With its quotes, because a random id can have the same letters.
-        assert!(!shown.contains(&format!("{name:?}")), "{name}");
+    for name in LONG_NAMES {
+        assert!(!shown.contains(name), "{name}");
     }
 }
 

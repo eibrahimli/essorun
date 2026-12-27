@@ -18,7 +18,7 @@ use crate::{
         Copy, MINUTE, NOW, flood, key, lock, obeys, order, phone_signs, remove_all, restart, run,
         stranger,
     },
-    world::{Person, World, somebody, start},
+    world::{LONG_NAMES, Person, World, somebody, start},
 };
 
 /// The phone tries to take over the id of a machine that is there, of one that
@@ -443,14 +443,14 @@ fn f17_a_removed_device_is_no_stranger_also_after_a_new_start() {
 /// Everything that a program could write into a log by mistake.
 #[test]
 fn f18_no_log_shows_a_name() {
-    let mut w = World::new();
+    let mut w = World::called(LONG_NAMES);
     let let_in = w.server.ask_to_be_let_in(
         &w.words,
         &Id::random(),
         RecoveryKey::random().public().signer,
     );
     w.server.let_in(&let_in.unwrap()).unwrap();
-    let (_, new) = somebody(Who::Device, "secretname");
+    let (_, new) = somebody(Who::Device, "secret-name-of-a-device");
     let code = PairingCode::random();
     let offer = new.offer(&code).unwrap();
     let offer = UnconfirmedOffer::open(&code, Who::Device, &offer);
@@ -470,7 +470,9 @@ fn f18_no_log_shows_a_name() {
     let main = main_secret(&w.mac.list);
     let key = format!("{:?}", &main[..8]);
     for text in shown {
-        assert!(!text.contains("secretname") && !text.contains("tablet"));
+        for name in ["secret-name-of-a-device"].iter().chain(&LONG_NAMES) {
+            assert!(!text.contains(name), "{name}");
+        }
         assert!(!text.contains(key.trim_matches(['[', ']'])));
     }
     assert!(!private(&w.mac.list).names.is_empty());

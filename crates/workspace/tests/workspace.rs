@@ -536,7 +536,10 @@ async fn a_real_workspace_starts_with_empty_submodule_folders() {
                 .is_none()
         );
     }
-    sh(&workspace.folder, "rm -r vendor && echo replacement > vendor");
+    sh(
+        &workspace.folder,
+        "rm -r vendor && echo replacement > vendor",
+    );
     assert_eq!(project.unmerged(&workspace).await.unwrap().files, 1);
     assert_eq!(project.commit(&workspace, "work").await.unwrap(), None);
 }
@@ -2811,7 +2814,8 @@ async fn a_git_project_in_place_of_a_file_stays_out() {
              git -c user.name=a -c user.email=a@example.org commit -qm x",
         );
         let _ = project.commit(&workspace, "work").await.unwrap();
-        assert!(!sh(folder, "git ls-tree -r HEAD").contains("160000"));
+        let list = sh(folder, "git ls-tree -r HEAD");
+        assert!(!list.lines().any(|line| line.starts_with("160000 ")));
     })
     .await;
 }

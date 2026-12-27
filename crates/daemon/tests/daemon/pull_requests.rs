@@ -536,14 +536,14 @@ fn a_changed_remote_stops_the_push() {
     let question = jobs.machine.wait_for_question(&session);
     let change = |address: &str| jobs.git(&["remote", "set-url", "origin", address]);
     let old = jobs.git(&["config", "remote.origin.url"]);
-    change("https://github.com/eve/other.git");
+    change("https://github.com/another-owner/other.git");
     let answered = jobs.machine.answer(&session, question, "yes");
     assert_eq!(answered, Reply::Done);
     let run = jobs.wait_for(&job, RunState::Failed);
     assert!(reason(&run).contains("git remote set-url"), "{run:?}");
     assert_eq!(jobs.pushed(), [] as [String; 0]);
     assert_eq!(jobs.read("pulls.log"), "");
-    assert!(!jobs.read("gh.log").contains("eve"));
+    assert!(!jobs.read("gh.log").contains("another-owner"));
 
     change(&old);
     assert!(matches!(jobs.retry(&run), Reply::Run(_)));
