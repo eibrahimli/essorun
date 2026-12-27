@@ -49,8 +49,18 @@ pub struct Removal {
 
 #[derive(Debug)]
 pub enum EditOutcome {
-    Added { words: String },
-    Removed { name: Name },
+    Added {
+        words: String,
+    },
+    Removed {
+        name: Name,
+    },
+    WelcomeUncertain {
+        words: String,
+        name: Name,
+        confirmed: Option<bool>,
+        error: Error,
+    },
     NewWords,
 }
 
@@ -124,6 +134,7 @@ impl Computer {
     }
 
     pub async fn members(&mut self) -> Result<Membership, Error> {
+        self.vault.reload()?;
         let Current {
             mut peer,
             list,
@@ -138,17 +149,7 @@ impl Computer {
         {
             return Err(Error::Protocol);
         }
-        let bytes = wire::ask(&mut peer, Frame::empty(Kind::Confirmations), Kind::Data).await?;
-        let mut page = Page::read(&bytes)?;
-        if page.more {
-            return Err(Error::Protocol);
-        }
-        let mut confirmed = HashSet::new();
-        while let Some(row) = page.next_row()? {
-            if let Ok((id, Agreement::Same)) = list.check_confirmation(row) {
-                confirmed.insert(id);
-            }
-        }
+        let confirmed = confirmations(&mut peer, &list).await?;
         let online = wire::ask(&mut peer, Frame::empty(Kind::Presence), Kind::Data).await?;
         let mut fields = Fields::new(&online);
         if fields.array::<32>()? != list.members().name().to_bytes() {
@@ -221,7 +222,17 @@ impl Computer {
             machines: machines.into_iter().map(|(_, row)| row).collect(),
             devices: devices.into_iter().map(|(_, row)| row).collect(),
             keys_complete: list.is_complete(),
-            recovery_uses,
+            recovery_uses: recovery_uses
+                .into_iter()
+                .filter(|record| {
+                    !self
+                        .vault
+                        .state
+                        .active
+                        .as_ref()
+                        .is_some_and(|profile| profile.recovery_notices.contains(&notice(record)))
+                })
+                .collect(),
             list: list.members().name(),
             number: list.number(),
         })
@@ -229,22 +240,31 @@ impl Computer {
 
     /// The caller has shown this snapshot's machines or devices to the user.
     pub fn mark_shown(&mut self, snapshot: &Membership, machines: bool) -> Result<(), Error> {
+        self.vault.reload()?;
         let mut next = self.vault.state.clone();
         let profile = next.active.as_mut().ok_or(Error::NotSetUp)?;
         if profile.list()?.members().name() != snapshot.list {
             return Err(Error::StaleReview);
         }
         let cursor = &mut profile.shown[usize::from(!machines)];
-        if *cursor < snapshot.number {
-            *cursor = snapshot.number;
+        let newer = *cursor < snapshot.number;
+        *cursor = (*cursor).max(snapshot.number);
+        let before = profile.recovery_notices.len();
+        for record in &snapshot.recovery_uses {
+            let item = notice(record);
+            if !profile.recovery_notices.contains(&item) {
+                profile.recovery_notices.push(item);
+            }
+        }
+        if newer || profile.recovery_notices.len() != before {
             self.vault.save(next)?;
         }
         Ok(())
     }
 
     pub async fn review_removal(&mut self, name: &str) -> Result<Removal, Error> {
-        self.check_no_pending()?;
         let snapshot = self.members().await?;
+        self.check_no_pending()?;
         let profile = self.vault.state.active.as_ref().expect("active profile");
         let list = profile.list()?;
         let mut rows = snapshot.devices.iter().chain(&snapshot.machines);
@@ -301,6 +321,7 @@ impl Computer {
         removal: Removal,
         words: Option<CheckedRecovery>,
     ) -> Result<EditOutcome, Error> {
+        let _mutation = self.vault.mutation()?;
         self.check_no_pending()?;
         let current = self.current().await?;
         if current.list.members().name() != removal.list {
@@ -325,6 +346,7 @@ impl Computer {
     }
 
     pub async fn new_words(&mut self, words: CheckedRecovery) -> Result<EditOutcome, Error> {
+        let _mutation = self.vault.mutation()?;
         self.check_no_pending()?;
         let current = self.current().await?;
         let change = current
@@ -348,6 +370,7 @@ impl Computer {
     /// same signed change if it is still pending, or finish a published pairing.
     /// No call to this method creates another change.
     pub async fn check_edit(&mut self, resume: bool) -> Result<Option<EditOutcome>, Error> {
+        let _mutation = self.vault.mutation()?;
         let Some(Pending::Edit { change, purpose }) = self.vault.state.pending.clone() else {
             return Ok(None);
         };
@@ -355,15 +378,22 @@ impl Computer {
         let current = self.current().await?;
         match change.status(&current.list) {
             ChangeStatus::Accepted => {
-                if matches!(purpose, Purpose::Add { .. }) && !resume {
-                    return Ok(None);
+                if let Purpose::Add {
+                    words, delivered, ..
+                } = &purpose
+                {
+                    if *delivered {
+                        return Ok(Some(EditOutcome::Added {
+                            words: words.clone(),
+                        }));
+                    }
+                    if !resume {
+                        return Ok(None);
+                    }
                 }
-                self.finish_edit(current, purpose).await.map(Some)
+                self.finish_edit(current, &change, purpose).await.map(Some)
             }
-            ChangeStatus::Different => {
-                self.clear_edit()?;
-                Err(purpose.discarded())
-            }
+            ChangeStatus::Different => Err(purpose.discarded()),
             ChangeStatus::Pending if resume => {
                 self.send_edit(current, change, purpose).await.map(Some)
             }
@@ -404,18 +434,14 @@ impl Computer {
             Err(error) => return Err(Error::Uncertain(Box::new(error))),
         };
         match change.status(&current.list) {
-            ChangeStatus::Accepted => self.finish_edit(current, purpose).await,
-            ChangeStatus::Different => {
-                self.clear_edit()?;
-                Err(purpose.discarded())
-            }
+            ChangeStatus::Accepted => self.finish_edit(current, &change, purpose).await,
+            ChangeStatus::Different => Err(purpose.discarded()),
             ChangeStatus::Pending => match sent {
                 // Storage failures and a missing outcome leave the saved request
                 // for resolution, even if the server still shows the old list.
                 Err(Error::Server(problem))
                     if !matches!(problem, essorun_connection::Problem::Storage) =>
                 {
-                    self.clear_edit()?;
                     Err(Error::Server(problem))
                 }
                 Err(error) => Err(error),
@@ -427,35 +453,119 @@ impl Computer {
     async fn finish_edit(
         &mut self,
         mut current: Current,
+        change: &Change,
         purpose: Purpose,
     ) -> Result<EditOutcome, Error> {
         let result = match purpose {
             Purpose::Add {
+                name,
                 slot,
                 welcome,
                 words,
-                ..
+                member,
+                delivered,
             } => {
+                if delivered {
+                    return Ok(EditOutcome::Added { words });
+                }
+                // Older saved plans did not keep the ID separately.
+                let member = member.or_else(|| {
+                    let number = change.link().number();
+                    current
+                        .list
+                        .changes_since(number - 1)
+                        .into_iter()
+                        .find(|row| row.number == number)?
+                        .added
+                        .into_iter()
+                        .next()
+                        .map(|one| one.id)
+                });
                 let mut frame = slot.as_str().as_bytes().to_vec();
                 frame.extend(welcome);
                 match wire::write(&mut current.peer, Frame::new(Kind::PairWelcome, frame)).await {
-                    Ok(()) => EditOutcome::Added { words },
-                    Err(Error::Server(essorun_connection::Problem::Missing)) => {
-                        self.clear_edit()?;
-                        return Err(Error::WelcomeExpired);
+                    Ok(()) => {
+                        let mut next = self.vault.state.clone();
+                        if let Some(Pending::Edit {
+                            purpose: Purpose::Add { delivered, .. },
+                            ..
+                        }) = &mut next.pending
+                        {
+                            *delivered = true;
+                        }
+                        if let Err(error) = self.vault.save(next) {
+                            return Ok(EditOutcome::WelcomeUncertain {
+                                words,
+                                name,
+                                confirmed: None,
+                                error,
+                            });
+                        }
+                        EditOutcome::Added { words }
                     }
-                    Err(error) => return Err(Error::WelcomePending(Box::new(error))),
+                    Err(error) => {
+                        let confirmed = match (member, self.current().await) {
+                            (Some(id), Ok(mut newest)) => {
+                                confirmations(&mut newest.peer, &newest.list)
+                                    .await
+                                    .ok()
+                                    .map(|ids| ids.contains(&id))
+                            }
+                            _ => None,
+                        };
+                        EditOutcome::WelcomeUncertain {
+                            words,
+                            name,
+                            confirmed,
+                            error,
+                        }
+                    }
                 }
             }
             Purpose::Remove { name, .. } => EditOutcome::Removed { name },
             Purpose::Words => EditOutcome::NewWords,
         };
-        self.clear_edit()
-            .map_err(|error| Error::SavedRemotely(Box::new(error)))?;
         Ok(result)
     }
 
-    fn clear_edit(&mut self) -> Result<(), Error> {
+    /// The caller displayed the accepted edit. Keep the receipt on disk until
+    /// that point so an interrupted caller can present the same result.
+    pub fn acknowledge_edit(&mut self, outcome: &EditOutcome) -> Result<(), Error> {
+        let _mutation = self.vault.mutation()?;
+        let Some(Pending::Edit { change, purpose }) = &self.vault.state.pending else {
+            return Err(Error::StaleReview);
+        };
+        let matches = match (purpose, outcome) {
+            (
+                Purpose::Add {
+                    words,
+                    delivered: true,
+                    ..
+                },
+                EditOutcome::Added { words: shown },
+            ) => words == shown,
+            (
+                Purpose::Add { words, .. },
+                EditOutcome::WelcomeUncertain {
+                    words: shown,
+                    confirmed: Some(true),
+                    ..
+                },
+            ) => words == shown,
+            (Purpose::Remove { name, .. }, EditOutcome::Removed { name: shown }) => name == shown,
+            (Purpose::Words, EditOutcome::NewWords) => true,
+            _ => false,
+        };
+        let list = self
+            .vault
+            .state
+            .active
+            .as_ref()
+            .ok_or(Error::NotSetUp)?
+            .list()?;
+        if !matches || decode_change(change)?.status(&list) != ChangeStatus::Accepted {
+            return Err(Error::StaleReview);
+        }
         let mut next = self.vault.state.clone();
         next.pending = None;
         self.vault.save(next)
@@ -471,5 +581,255 @@ impl Purpose {
             } => Error::WordsDiscarded,
             _ => Error::ListChanged,
         }
+    }
+}
+
+async fn confirmations(peer: &mut Client, list: &DeviceList) -> Result<HashSet<Id>, Error> {
+    let bytes = wire::ask(peer, Frame::empty(Kind::Confirmations), Kind::Data).await?;
+    let mut page = Page::read(&bytes)?;
+    if page.more {
+        return Err(Error::Protocol);
+    }
+    let mut confirmed = HashSet::new();
+    while let Some(row) = page.next_row()? {
+        if let Ok((id, Agreement::Same)) = list.check_confirmation(row) {
+            confirmed.insert(id);
+        }
+    }
+    Ok(confirmed)
+}
+
+fn notice(record: &essorun_core::members::LetIn) -> (Id, [u8; 32], u64) {
+    (record.id.clone(), record.signer.to_bytes(), record.number)
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+    use essorun_connection::{Reader, State, write};
+    use essorun_server::{Config, Server};
+    use std::{fs::Permissions, net::SocketAddr, os::unix::fs::PermissionsExt};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpStream, UnixStream},
+    };
+
+    // Dial a relay but sign for the real server. Cut immediately before a
+    // request, or after the real server has handled it and sent a reply.
+    async fn cut(
+        address: SocketAddr,
+        signing: &essorun_core::keys::SigningKey,
+        before: Option<Kind>,
+    ) -> Client {
+        let relay = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let relay_address = relay.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (client, _) = relay.accept().await.unwrap();
+            let server = TcpStream::connect(address).await.unwrap();
+            let (from_client, mut to_client) = client.into_split();
+            let (from_server, mut to_server) = server.into_split();
+            let mut from_client = Reader::new(from_client);
+            let mut from_server = Reader::new(from_server);
+            tokio::select! {
+                _ = async {
+                    while let Ok(frame) = from_client.read(State::Member).await {
+                        if before == Some(frame.kind) || write(&mut to_server, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                } => {},
+                _ = async {
+                    while let Ok(frame) = from_server.read(State::Member).await {
+                        if frame.kind.is_reply() {
+                            assert_eq!(frame.kind, Kind::Ok);
+                            break;
+                        }
+                        if write(&mut to_client, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                } => {},
+            }
+        });
+        let stream = TcpStream::connect(relay_address).await.unwrap();
+        Client::authenticate(stream, address, signing)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn interrupted_membership_writes_keep_the_words_and_do_not_repeat_the_change() {
+        tokio::time::timeout(std::time::Duration::from_secs(15), check_interruptions())
+            .await
+            .unwrap();
+    }
+
+    async fn check_interruptions() {
+        let root = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let folder = root.path().join("server");
+        let server = Server::bind(Config::for_tests(&folder)).await.unwrap();
+        let address = server.address().unwrap();
+        let running = tokio::spawn(server.run());
+        let admin = UnixStream::connect(folder.join("server.sock"))
+            .await
+            .unwrap();
+        let mut admin = BufReader::new(admin);
+        admin.get_mut().write_all(b"first-start\n").await.unwrap();
+        let mut line = String::new();
+        admin.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("Waiting for a device"));
+        let owner_folder = root.path().join("owner");
+        let mut owner = Computer::open(&owner_folder).unwrap();
+        let draft = owner
+            .prepare_start(
+                address,
+                Name::new("Owner").unwrap(),
+                super::super::StartMode::First,
+            )
+            .await
+            .unwrap();
+        let words = draft.words();
+        let answers = draft
+            .positions()
+            .map(|pos| words.split_whitespace().nth(pos - 1).unwrap());
+        let setup = draft.check(answers).unwrap();
+        let (started, ()) = tokio::join!(owner.start(setup), async {
+            for _ in 0..2 {
+                line.clear();
+                assert_ne!(admin.read_line(&mut line).await.unwrap(), 0);
+            }
+            admin.get_mut().write_all(b"yes\n").await.unwrap();
+        });
+        started.unwrap();
+
+        let mut guest = Computer::open(root.path().join("guest")).unwrap();
+        let code = guest
+            .offer_computer(address, Name::new("Guest").unwrap())
+            .await
+            .unwrap();
+        let offer = owner
+            .read_offer(&code.code, MemberKind::Computer)
+            .await
+            .unwrap();
+        let mut current = owner.current().await.unwrap();
+        let (change, purpose) = offer.plan(&current).unwrap();
+        let mut next = owner.vault.state.clone();
+        next.pending = Some(Pending::Edit {
+            change: change.to_bytes(),
+            purpose: purpose.clone(),
+        });
+        owner.vault.save(next).unwrap();
+        current.peer = cut(address, &current.keys.signing, None).await;
+        let sent = wire::write(
+            &mut current.peer,
+            Frame::new(Kind::Change, change.to_bytes()),
+        )
+        .await;
+        assert!(matches!(sent, Err(Error::Uncertain(_))));
+        drop(current);
+
+        let mut current = owner.current().await.unwrap();
+        assert_eq!(change.status(&current.list), ChangeStatus::Accepted);
+        current.peer = cut(address, &current.keys.signing, None).await;
+        let lost = owner.finish_edit(current, &change, purpose).await.unwrap();
+        let EditOutcome::WelcomeUncertain { words, .. } = lost else {
+            panic!("the welcome reply was dropped");
+        };
+        let welcome = guest.wait_for_computer().await.unwrap();
+        assert_eq!(welcome.words(), words);
+
+        running.abort();
+        let _ = running.await;
+        let server = Server::bind(Config::for_tests_on(&folder, address))
+            .await
+            .unwrap();
+        let running = tokio::spawn(server.run());
+        let mut owner = Computer::open(&owner_folder).unwrap();
+        let missing = owner.check_edit(true).await.unwrap().unwrap();
+        assert!(matches!(&missing, EditOutcome::WelcomeUncertain {
+            words: saved, confirmed: Some(false), error: Error::Server(essorun_connection::Problem::Missing), ..
+        } if saved == &words));
+        guest.join_computer(welcome).await.unwrap();
+        let confirmed = owner.check_edit(true).await.unwrap().unwrap();
+        assert!(matches!(&confirmed, EditOutcome::WelcomeUncertain {
+            words: saved, confirmed: Some(true), ..
+        } if saved == &words));
+        owner.acknowledge_edit(&confirmed).unwrap();
+        assert_eq!(owner.members().await.unwrap().devices.len(), 2);
+
+        let mut current = owner.current().await.unwrap();
+        let words = essorun_core::recovery::RecoveryKey::random();
+        let change = current
+            .list
+            .change(&current.keys.signing, Edit::NewWords(&words))
+            .unwrap();
+        let rotated = change.link().number();
+        current.peer = cut(address, &current.keys.signing, None).await;
+        assert!(matches!(
+            owner.submit(current, change, Purpose::Words).await.unwrap(),
+            EditOutcome::NewWords
+        ));
+        drop(owner);
+        let mut owner = Computer::open(&owner_folder).unwrap();
+        let receipt = owner.check_edit(false).await.unwrap().unwrap();
+        assert!(matches!(receipt, EditOutcome::NewWords));
+        owner.acknowledge_edit(&receipt).unwrap();
+        assert_eq!(owner.members().await.unwrap().number, rotated);
+
+        let mut joined = guest.current().await.unwrap();
+        joined.peer = cut(address, &joined.keys.signing, None).await;
+        let confirm = joined.list.confirm(&joined.id, &joined.keys.signing);
+        assert!(matches!(
+            wire::write(&mut joined.peer, Frame::new(Kind::Confirm, confirm)).await,
+            Err(Error::Uncertain(_))
+        ));
+        assert!(
+            guest
+                .members()
+                .await
+                .unwrap()
+                .devices
+                .iter()
+                .any(|member| member.name.as_str() == "Guest" && member.confirmed)
+        );
+
+        let mut current = owner.current().await.unwrap();
+        let change = current
+            .list
+            .change(
+                &current.keys.signing,
+                Edit::Remove {
+                    signers: &[joined.keys.id().signer],
+                    words: None,
+                },
+            )
+            .unwrap();
+        current.peer = cut(address, &current.keys.signing, Some(Kind::Change)).await;
+        let removed = owner
+            .submit(
+                current,
+                change,
+                Purpose::Remove {
+                    name: Name::new("Guest").unwrap(),
+                    new_words: false,
+                },
+            )
+            .await;
+        assert!(matches!(removed, Err(Error::Uncertain(_))));
+        drop(owner);
+        let mut owner = Computer::open(&owner_folder).unwrap();
+        assert!(owner.check_edit(false).await.unwrap().is_none());
+        let removed = owner.check_edit(true).await.unwrap().unwrap();
+        assert!(matches!(&removed, EditOutcome::Removed { name } if name.as_str() == "Guest"));
+        owner.acknowledge_edit(&removed).unwrap();
+        let members = owner.members().await.unwrap();
+        assert_eq!(members.number, rotated + 1);
+        assert_eq!(members.devices.len(), 1);
+        running.abort();
     }
 }

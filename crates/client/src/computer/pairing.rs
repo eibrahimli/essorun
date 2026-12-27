@@ -9,9 +9,7 @@ use essorun_core::{
     keys::DeviceKeys,
     members::{MembersName, ServerView},
     name::Name,
-    pairing::{
-        COUNTS_FOR, PairingCode, UnconfirmedOffer, UnconfirmedWelcome, Welcome, still_counts,
-    },
+    pairing::{COUNTS_FOR, PairingCode, UnconfirmedOffer, UnconfirmedWelcome, Welcome},
 };
 use tokio::time::{Instant, sleep, timeout_at};
 use zeroize::Zeroizing;
@@ -37,6 +35,36 @@ impl AddOffer {
     pub fn words(&self) -> String {
         self.seen.words()
     }
+
+    pub(super) fn plan(
+        self,
+        current: &super::membership::Current,
+    ) -> Result<(essorun_core::members::Change, Purpose), Error> {
+        let new = self.seen.user_agreed();
+        let change = current
+            .list
+            .change(&current.keys.signing, Edit::Add(&new))?;
+        let view = ServerView {
+            links: vec![change.link().to_bytes()],
+            letter: change.letter_for(current.keys.id().signer),
+            copy: Some(change.copy()),
+            ..Default::default()
+        };
+        // Plan the exact welcome now, but give it to the server only after the
+        // new link is verified. That lets us finish the same pairing after a crash.
+        let planned = current.list.follow(&current.keys, &view, Some(&change))?;
+        let welcome = Welcome::lock(&planned.list, &self.code, &new)?;
+        let words = Welcome::words(&new, &welcome);
+        let purpose = Purpose::Add {
+            name: new.name,
+            slot: self.code.slot(),
+            welcome,
+            words,
+            member: Some(new.id),
+            delivered: false,
+        };
+        Ok((change, purpose))
+    }
 }
 
 pub struct ComputerOffer {
@@ -45,11 +73,16 @@ pub struct ComputerOffer {
 }
 
 pub struct ComputerWelcome {
+    name: Name,
     welcome: UnconfirmedWelcome,
     id: Id,
 }
 
 impl ComputerWelcome {
+    pub fn name(&self) -> &Name {
+        &self.name
+    }
+
     pub fn words(&self) -> &str {
         self.welcome.words()
     }
@@ -57,6 +90,7 @@ impl ComputerWelcome {
 
 impl Computer {
     pub async fn read_offer(&mut self, text: &str, kind: MemberKind) -> Result<AddOffer, Error> {
+        self.vault.reload()?;
         self.check_no_pending()?;
         let code = PairingCode::from_text(text)?;
         let mut current = self.current().await?;
@@ -77,33 +111,19 @@ impl Computer {
 
     /// The caller has shown the name and the first six words and received consent.
     pub async fn add(&mut self, offer: AddOffer) -> Result<EditOutcome, Error> {
+        let _mutation = self.vault.mutation()?;
         self.check_no_pending()?;
         let current = self.current().await?;
         if current.list.members().name() != offer.list {
             return Err(Error::StaleReview);
         }
-        let new = offer.seen.user_agreed();
-        let change = current
-            .list
-            .change(&current.keys.signing, Edit::Add(&new))?;
-        let view = ServerView {
-            links: vec![change.link().to_bytes()],
-            letter: change.letter_for(current.keys.id().signer),
-            copy: Some(change.copy()),
-            ..Default::default()
-        };
-        // Plan the exact welcome now, but give it to the server only after the
-        // new link is verified. That lets us finish the same pairing after a crash.
-        let planned = current.list.follow(&current.keys, &view, Some(&change))?;
-        let welcome = Welcome::lock(&planned.list, &offer.code, &new)?;
-        let words = Welcome::words(&new, &welcome);
-        let purpose = Purpose::Add {
-            name: new.name,
-            slot: offer.code.slot(),
-            welcome,
-            words,
-        };
+        let (change, purpose) = offer.plan(&current)?;
         self.submit(current, change, purpose).await
+    }
+
+    pub(super) fn disposable_join(&self) -> bool {
+        matches!(&self.vault.state.pending, Some(Pending::Join(join)) if
+            !join.attempted || join.expired())
     }
 
     pub fn joining(&self) -> Option<(SocketAddr, &Name)> {
@@ -120,20 +140,30 @@ impl Computer {
         address: SocketAddr,
         name: Name,
     ) -> Result<ComputerOffer, Error> {
-        if let Some(active) = &self.vault.state.active
-            && active.address != address
-        {
-            return Err(Error::OtherServer);
+        let _mutation = self.vault.mutation()?;
+        if !self.joining().is_some_and(|(saved, _)| saved == address) {
+            self.check_address(address)?;
         }
-        let mut join = match &self.vault.state.pending {
+        let saved = match &self.vault.state.pending {
             Some(Pending::Join(join)) => {
-                if address != join.candidate.address || name != join.name {
+                let matches = address == join.candidate.address && name == join.name;
+                let expired = join.expired();
+                if matches && (!expired || join.welcome.is_some()) {
+                    Some(join.clone())
+                } else if expired || !join.attempted {
+                    None
+                } else {
                     return Err(Error::OtherPairing);
                 }
-                join.clone()
             }
             _ => {
                 self.check_no_pending()?;
+                None
+            }
+        };
+        let mut join = match saved {
+            Some(join) => join,
+            None => {
                 let keys = DeviceKeys::random();
                 let id = Id::random();
                 let code = PairingCode::random();
@@ -151,11 +181,13 @@ impl Computer {
                         list: Vec::new(),
                         shown: [0; 2],
                         blocked: false,
+                        recovery_notices: Vec::new(),
                     },
                     name,
                     code: code.to_secret_text().to_string(),
                     offer: known.offer(&code)?,
                     sent: false,
+                    attempted: false,
                     made: Moment::now().0,
                     welcome: None,
                 };
@@ -165,15 +197,13 @@ impl Computer {
         };
         let code = PairingCode::from_text(&join.code)?;
         let known = join.known()?;
-        if join.welcome.is_none() && !still_counts(Moment(join.made), Moment::now()) {
-            self.clear_join()?;
-            return Err(Error::JoinExpired);
-        }
         if !join.sent {
             let keys = join.candidate.keys()?;
             let mut peer = wire::connect(address, &keys.signing).await?;
             match peer.role() {
                 Role::Unknown => {
+                    join.attempted = true;
+                    self.save_join(join.clone())?;
                     let mut body = slot(&code);
                     body.extend_from_slice(&join.offer);
                     wire::write(&mut peer, Frame::new(Kind::Offer, body)).await?;
@@ -193,6 +223,7 @@ impl Computer {
     /// Wait for a welcome to the saved offer. Reads can poll a slot, but no
     /// membership change, offer or welcome is ever sent again by this wait.
     pub async fn wait_for_computer(&mut self) -> Result<ComputerWelcome, Error> {
+        self.vault.reload()?;
         let Some(Pending::Join(join)) = &self.vault.state.pending else {
             return Err(Error::OtherPairing);
         };
@@ -201,6 +232,7 @@ impl Computer {
         let known = join.known()?;
         if let Some(bytes) = &join.welcome {
             return Ok(ComputerWelcome {
+                name: join.name.clone(),
                 welcome: Welcome::open(&code, &known, bytes)?,
                 id: known.id,
             });
@@ -210,15 +242,14 @@ impl Computer {
         let bytes = timeout_at(by, read_welcome(&join, &code)).await;
         let bytes = match bytes {
             Ok(result) => result?,
-            Err(_) => {
-                self.clear_join()?;
-                return Err(Error::JoinExpired);
-            }
+            Err(_) => return Err(Error::JoinExpired),
         };
         let welcome = Welcome::open(&code, &known, &bytes)?;
         join.welcome = Some(bytes);
+        let name = join.name.clone();
         self.save_join(join)?;
         Ok(ComputerWelcome {
+            name,
             welcome,
             id: known.id,
         })
@@ -226,6 +257,7 @@ impl Computer {
 
     /// Keep the signed list only after the caller confirmed the final six words.
     pub async fn join_computer(&mut self, welcome: ComputerWelcome) -> Result<(), Error> {
+        let _mutation = self.vault.mutation()?;
         let Some(Pending::Join(join)) = &self.vault.state.pending else {
             return Err(Error::OtherPairing);
         };
@@ -240,6 +272,7 @@ impl Computer {
             .state
             .active
             .as_ref()
+            .filter(|profile| profile.address == candidate.address)
             .map(Profile::list)
             .transpose()?;
         let followed = welcome
@@ -251,27 +284,37 @@ impl Computer {
         }
         let mut new = candidate.clone();
         new.set_list(&followed.list);
-        let mut next = self.vault.state.clone();
-        next.active = Some(new);
-        next.pending = None;
-        self.vault
-            .save(next)
-            .map_err(|error| Error::SavedRemotely(Box::new(error)))
+        let confirmation = followed.list.confirm(&new.id, &keys.signing);
+        self.activate(new)?;
+        wire::ask(&mut peer, Frame::new(Kind::Confirm, confirmation), Kind::Ok)
+            .await
+            .and_then(|body| {
+                if body.is_empty() {
+                    Ok(())
+                } else {
+                    Err(Error::Protocol)
+                }
+            })
+            .map_err(|error| Error::PairedUnconfirmed(Box::new(error)))
     }
 
-    /// The user declined the comparison. The adding computer may already have
-    /// put this identity in the signed list.
+    /// The caller declined the comparison and agreed to discard this offer.
     pub fn decline_join(&mut self) -> Result<(), Error> {
         if matches!(&self.vault.state.pending, Some(Pending::Join(_))) {
-            self.clear_join()?;
+            self.forget_pending()?;
         }
         Ok(())
     }
 
-    fn clear_join(&mut self) -> Result<(), Error> {
-        let mut next = self.vault.state.clone();
-        next.pending = None;
-        self.vault.save(next)
+    /// Words from the exact welcome planned for an interrupted add.
+    pub fn pending_welcome_words(&self) -> Option<&str> {
+        match self.vault.state.pending.as_ref()? {
+            Pending::Edit {
+                purpose: Purpose::Add { words, .. },
+                ..
+            } => Some(words),
+            _ => None,
+        }
     }
 
     fn save_join(&mut self, join: Join) -> Result<(), Error> {
@@ -282,6 +325,10 @@ impl Computer {
 }
 
 impl Join {
+    fn expired(&self) -> bool {
+        Moment::now().0.saturating_sub(self.made) >= COUNTS_FOR
+    }
+
     fn known(&self) -> Result<Known, Error> {
         Ok(Known {
             id: self.candidate.id.clone(),

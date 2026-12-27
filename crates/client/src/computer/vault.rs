@@ -4,6 +4,7 @@ use std::{
     net::SocketAddr,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use chacha20poly1305::{
@@ -38,6 +39,8 @@ pub(super) struct Profile {
     pub list: Vec<u8>,
     pub shown: [u64; 2],
     pub blocked: bool,
+    #[serde(default)]
+    pub recovery_notices: Vec<(Id, [u8; 32], u64)>,
 }
 
 impl Profile {
@@ -49,6 +52,7 @@ impl Profile {
             list: list.to_secret_bytes().to_vec(),
             shown: [0; 2],
             blocked: false,
+            recovery_notices: Vec::new(),
         }
     }
 
@@ -94,8 +98,15 @@ pub(super) struct Join {
     pub code: String,
     pub offer: Vec<u8>,
     pub sent: bool,
+    // Old pending offers without this field could already have been written.
+    #[serde(default = "possibly_sent")]
+    pub attempted: bool,
     pub made: i64,
     pub welcome: Option<Vec<u8>>,
+}
+
+fn possibly_sent() -> bool {
+    true
 }
 
 impl Drop for Join {
@@ -111,6 +122,10 @@ pub(super) enum Purpose {
         slot: Id,
         welcome: Vec<u8>,
         words: String,
+        #[serde(default)]
+        member: Option<Id>,
+        #[serde(default)]
+        delivered: bool,
     },
     Remove {
         name: essorun_core::name::Name,
@@ -126,7 +141,7 @@ pub(super) fn decode_change(bytes: &[u8]) -> Result<Change, Error> {
 pub(super) struct Vault {
     folder: PathBuf,
     key: Option<Zeroizing<[u8; 32]>>,
-    _locked: Flock<File>,
+    pub revision: Option<[u8; 24]>,
     pub state: State,
 }
 
@@ -165,23 +180,71 @@ impl Vault {
         if !metadata.is_dir() || !private(&metadata) {
             return Err(Error::PrivateFolder);
         }
-        let lock = private_file(&folder.join("computer.lock"), true)?;
-        let locked = Flock::lock(lock, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| {
-            if error == nix::errno::Errno::EWOULDBLOCK {
-                Error::InUse
-            } else {
-                Error::Storage(error.into())
-            }
-        })?;
         let mut vault = Self {
             folder,
             key: None,
-            _locked: locked,
+            revision: None,
             state: State::default(),
         };
-        match private_file(&vault.folder.join("computer.locked"), false) {
+        vault.reload()?;
+        Ok(vault)
+    }
+
+    fn lock(&self, file: &str) -> Result<Flock<File>, Error> {
+        let mut file = private_file(&self.folder.join(file), true)?;
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+                Ok(locked) => return Ok(locked),
+                Err((pending, nix::errno::Errno::EWOULDBLOCK)) => {
+                    if Instant::now() >= until {
+                        return Err(Error::InUse);
+                    }
+                    file = pending;
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err((_, error)) => return Err(Error::Storage(error.into())),
+            }
+        }
+    }
+
+    // Only writers of server mutations take this lock. The vault stays readable
+    // while a server mutation is in flight, including while approval is pending.
+    pub fn mutation(&self) -> Result<Flock<File>, Error> {
+        let guard = self.lock("computer.mutation")?;
+        let _read = self.lock("computer.lock")?;
+        self.check_revision()?;
+        Ok(guard)
+    }
+
+    fn check_revision(&self) -> Result<(), Error> {
+        let actual = match private_file(&self.folder.join("computer.locked"), false) {
+            Ok(mut file) => {
+                let mut header = [0; HEADER.len() + 24];
+                file.read_exact(&mut header)?;
+                let nonce = header.strip_prefix(HEADER).ok_or(Error::LockedFile)?;
+                Some(nonce.try_into().map_err(|_| Error::LockedFile)?)
+            }
+            Err(Error::Storage(error)) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        if actual != self.revision {
+            return Err(Error::StaleReview);
+        }
+        Ok(())
+    }
+
+    pub fn reload(&mut self) -> Result<(), Error> {
+        let _read = self.lock("computer.lock")?;
+        if self.check_revision().is_ok() {
+            return Ok(());
+        }
+        match private_file(&self.folder.join("computer.locked"), false) {
             Ok(file) => {
-                let key = platform::key(&vault.folder, false)?;
+                let key = match &self.key {
+                    Some(key) => key.clone(),
+                    None => platform::key(&self.folder, false)?,
+                };
                 let mut bytes = Vec::new();
                 file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
                 if bytes.len() as u64 > MAX_FILE {
@@ -200,16 +263,22 @@ impl Vault {
                     )
                     .map(Zeroizing::new)
                     .map_err(|_| Error::LockedFile)?;
-                vault.state = serde_json::from_slice(&plain).map_err(|_| Error::LockedFile)?;
-                vault.key = Some(key);
+                self.state = serde_json::from_slice(&plain).map_err(|_| Error::LockedFile)?;
+                self.key = Some(key);
+                self.revision = Some(nonce);
             }
-            Err(Error::Storage(error)) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(Error::Storage(error)) if error.kind() == io::ErrorKind::NotFound => {
+                self.state = State::default();
+                self.revision = None;
+            }
             Err(error) => return Err(error),
         }
-        Ok(vault)
+        Ok(())
     }
 
     pub fn save(&mut self, next: State) -> Result<(), Error> {
+        let _write = self.lock("computer.lock")?;
+        self.check_revision()?;
         let key = match &self.key {
             Some(key) => key,
             None => self.key.insert(platform::key(&self.folder, true)?),
@@ -237,6 +306,7 @@ impl Vault {
         file.persist(self.folder.join("computer.locked"))
             .map_err(|error| error.error)?;
         self.state = next;
+        self.revision = Some(nonce);
         fsync(File::open(&self.folder)?).map_err(io::Error::from)?;
         Ok(())
     }

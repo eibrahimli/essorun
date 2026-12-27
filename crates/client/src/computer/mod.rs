@@ -1,7 +1,7 @@
 //! Setup, membership and recovery for a computer with a copy of the main keys.
 //!
-//! Open the computer in a background task. The open handle owns an exclusive
-//! local lock. The app supplies user choices and presents the plain values.
+//! Open the computer in a background task. Reads take a snapshot of the locked
+//! file. Server mutations are serialized separately. The app supplies choices.
 //! Dropping a future never replays a write. A saved change can be checked or
 //! explicitly resumed after opening the computer again.
 
@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 pub use membership::{EditOutcome, Member, Membership, PendingEdit, Removal};
 pub use pairing::{AddOffer, ComputerOffer, ComputerWelcome};
 pub use start::{
-    CheckedRecovery, CheckedStart, RecoveryCheck, StartDraft, StartMode, WaitingStart,
+    AddressReview, CheckedRecovery, CheckedStart, RecoveryCheck, StartDraft, StartMode,
+    WaitingStart,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +50,10 @@ pub enum Error {
     RecoveryWords(#[from] WrongWords),
     #[error("these recovery words do not match the list on the server")]
     WrongRecovery,
+    #[error(
+        "these recovery words do not match the list on the server. If this is an older backup, run essorun setup --server <address> --new-start"
+    )]
+    WrongSavedRecovery,
     #[error("the server could not be reached: {0}")]
     Offline(#[source] essorun_connection::Error),
     #[error("the server did not answer: {0}")]
@@ -70,7 +75,7 @@ pub enum Error {
     #[error("the computer is out of the signed list. Pair it again or make a new start")]
     Removed,
     #[error(
-        "the server has an older list. Use the computer with the latest list if you make a new start"
+        "the server has an older list. Use essorun setup --server <address> --new-start on the computer with the latest list"
     )]
     OlderList,
     #[error("the signed lists differ. Make a new start with the computer that has the latest list")]
@@ -83,9 +88,9 @@ pub enum Error {
         "another device changed the list. Review it and discard the replacement recovery words"
     )]
     WordsDiscarded,
-    #[error("finish or check the saved setup or pairing first")]
+    #[error("finish the saved setup or pairing, or run essorun forget-pending")]
     PendingStart,
-    #[error("check the saved list change before making another one")]
+    #[error("finish the saved list change, or run essorun forget-pending")]
     PendingEdit,
     #[error("another device changed the list. Review it before trying again")]
     ListChanged,
@@ -103,14 +108,22 @@ pub enum Error {
         "the pairing expired. This computer may still be in the list. Check the list on the computer that was adding it"
     )]
     JoinExpired,
+    #[error("this computer is paired. Run essorun devices to confirm the list: {0}")]
+    PairedUnconfirmed(#[source] Box<Error>),
     #[error(
         "the signed list includes the new member, but the server no longer has the pairing. Remove that member before pairing again"
     )]
     WelcomeExpired,
     #[error("the signed list includes the new member. The welcome could not be verified: {0}")]
     WelcomePending(#[source] Box<Error>),
-    #[error("the saved pairing is for another computer or name")]
+    #[error(
+        "the saved pairing uses another address or name. Run essorun forget-pending to replace it"
+    )]
     OtherPairing,
+    #[error(
+        "this computer has a newer signed list. Use essorun setup --server <address> --new-start"
+    )]
+    OlderRecovery,
 }
 
 impl From<essorun_connection::Error> for Error {
@@ -165,17 +178,25 @@ pub fn computer_name() -> essorun_core::name::Name {
 
 pub struct Computer {
     vault: vault::Vault,
+    switch_to: Option<std::net::SocketAddr>,
 }
 
 impl Computer {
     pub fn open(base: impl AsRef<Path>) -> Result<Self, Error> {
         Ok(Self {
             vault: vault::Vault::open(base.as_ref())?,
+            switch_to: None,
         })
     }
 
     pub fn find() -> Result<Self, Error> {
         Self::open(crate::base_folder()?)
+    }
+
+    /// Update the values read by the address, pairing and pending getters.
+    /// Call this before presenting choices from a long-lived handle.
+    pub fn refresh(&mut self) -> Result<(), Error> {
+        self.vault.reload()
     }
 
     /// The saved server address, once setup or pairing has completed.
@@ -198,6 +219,7 @@ impl Computer {
 
     /// Save a verified history/state position before presenting it to the user.
     pub fn remember(&mut self, machine: &Id, session: &Id, seen: SeenSession) -> Result<(), Error> {
+        self.vault.reload()?;
         if self.vault.state.active.is_none() {
             return Err(Error::NotSetUp);
         }
@@ -236,5 +258,69 @@ impl Computer {
             });
         }
         self.vault.save(next)
+    }
+}
+
+/// What may remain on the server when a local operation is forgotten.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingOperation {
+    Start,
+    Join,
+    Add,
+    Remove,
+    Words,
+}
+
+impl Computer {
+    pub fn pending_operation(&self) -> Option<PendingOperation> {
+        use vault::{Pending, Purpose};
+        self.vault.state.pending.as_ref().map(|one| match one {
+            Pending::Start { .. } => PendingOperation::Start,
+            Pending::Join(_) => PendingOperation::Join,
+            Pending::Edit { purpose, .. } => match purpose {
+                Purpose::Add { .. } => PendingOperation::Add,
+                Purpose::Remove {
+                    new_words: false, ..
+                } => PendingOperation::Remove,
+                Purpose::Remove {
+                    new_words: true, ..
+                }
+                | Purpose::Words => PendingOperation::Words,
+            },
+        })
+    }
+
+    /// The caller has reviewed the saved operation and confirmed forgetting it.
+    /// The revision check prevents discarding a different operation.
+    pub fn forget_pending(&mut self) -> Result<(), Error> {
+        let _mutation = self.vault.mutation()?;
+        if self.vault.state.pending.is_some() {
+            let mut next = self.vault.state.clone();
+            next.pending = None;
+            self.vault.save(next)?;
+        }
+        Ok(())
+    }
+
+    fn check_address(&self, address: std::net::SocketAddr) -> Result<(), Error> {
+        if self.address().is_some_and(|old| old != address) && self.switch_to != Some(address) {
+            return Err(Error::OtherServer);
+        }
+        Ok(())
+    }
+
+    fn activate(&mut self, profile: vault::Profile) -> Result<(), Error> {
+        let mut next = self.vault.state.clone();
+        if self
+            .address()
+            .is_some_and(|address| address != profile.address)
+        {
+            next.seen.clear();
+        }
+        next.active = Some(profile);
+        next.pending = None;
+        self.vault
+            .save(next)
+            .map_err(|error| Error::SavedRemotely(Box::new(error)))
     }
 }
