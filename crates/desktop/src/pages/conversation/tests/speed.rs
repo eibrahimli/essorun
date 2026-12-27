@@ -1,6 +1,6 @@
 //! How long one picture takes while four agents write in four parts.
 //!
-//! `cargo test --release -p essorun-desktop --all-features measure_ -- --ignored --nocapture`
+//! `cargo test --release -p essorun-desktop --all-features measure_ -- --ignored --nocapture --test-threads=1`
 
 use super::*;
 use essorun_blocks::testing::Hidden;
@@ -163,27 +163,61 @@ impl Work {
     }
 }
 
-#[test]
-#[ignore = "Only for its numbers, in the optimised build"]
-fn measure_four_parts_with_four_writing_agents() {
-    if cfg!(debug_assertions) {
-        println!("Nothing is measured without --release.");
-        return;
-    }
-    Work::open(&[]).run("Scrolling fast", 300, 0.9, 0.);
-    Work::open(&[]).run("Scrolling slowly", 600, 0., 40.);
+/// Each case is a test of its own, so that its memory can be measured alone.
+macro_rules! measure {
+    ($test:ident, $name:literal, $more:expr, $steps:literal, $distance:literal, $points:literal) => {
+        #[test]
+        #[ignore = "Only for its numbers, in the optimised build"]
+        fn $test() {
+            if cfg!(debug_assertions) {
+                println!("Nothing is measured without --release.");
+                return;
+            }
+            Work::open(&$more).run($name, $steps, $distance, $points);
+        }
+    };
+}
 
+measure!(measure_scrolling_fast, "Scrolling fast", [], 300, 0.9, 0.);
+measure!(
+    measure_scrolling_slowly,
+    "Scrolling slowly",
+    [],
+    600,
+    0.,
+    40.
+);
+measure!(
+    measure_long_answers,
+    "Long answers that grow",
+    long_answer(),
+    240,
+    0.,
+    0.
+);
+measure!(
+    measure_one_long_turn,
+    "One turn with 1,000 pieces",
+    long_turn(),
+    600,
+    0.,
+    40.
+);
+
+fn long_answer() -> Vec<Item> {
     let text = "The receipt uses the **email theme** in `receipt.css`.\n\n- Light\n- Dark\n\n\
         ```css\n.receipt { color: black; }\n```\n\n| Part | Colour |\n| --- | --- |\n\
         | Link | Light |\n\n";
-    let text = text.repeat(20_000 / text.len() + 1);
-    Work::open(&[Item::Text { text }]).run("Long answers that grow", 240, 0., 0.);
+    vec![Item::Text {
+        text: text.repeat(20_000 / text.len() + 1),
+    }]
+}
 
+fn long_turn() -> Vec<Item> {
     let piece = |number| {
         let text = "The project tests passed.\n\n".into();
         let words = format!("Step {number}.");
         [Item::Notice { text: words }, Item::Text { text }]
     };
-    let pieces: Vec<_> = (0..1_000).flat_map(piece).collect();
-    Work::open(&pieces).run("One turn with 1,000 pieces", 600, 0., 40.);
+    (0..1_000).flat_map(piece).collect()
 }
