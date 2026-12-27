@@ -3379,3 +3379,62 @@ async fn reading_rules_in_the_project_folder_does_not_fetch_missing_blobs() {
     assert_eq!(objects(), before);
     assert!(!matches!(rules, Ok(Some(_))), "{rules:?}");
 }
+
+#[tokio::test]
+async fn changed_files_ignore_timestamps_and_keep_filter_programs_out() {
+    needs_fence!();
+    let sample = Sample::alone();
+    let (project, workspace) = sample.workspace(&[]).await;
+    sample.git(
+        "config filter.unavailable.clean false && git config filter.unavailable.required true",
+    );
+    let excludes = sample.folder.join("ignore");
+    fs::write(&excludes, "custom-ignored\n").unwrap();
+    sample.git(&format!("config core.excludesFile {}", quoted(&excludes)));
+    fs::write(
+        workspace.folder.join(".gitattributes"),
+        "file filter=unavailable\n",
+    )
+    .unwrap();
+    assert_eq!(project.changed_files(&workspace, false).await.unwrap(), 1);
+    sh(
+        &workspace.folder,
+        "touch -t 203101010000 file; mv sub/file 'moved file'; echo ignored > .env;
+         echo ignored > custom-ignored",
+    );
+    assert_eq!(project.changed_files(&workspace, false).await.unwrap(), 3);
+    sh(
+        &workspace.folder,
+        "git update-index --assume-unchanged file; echo changed > file",
+    );
+    assert_eq!(project.changed_files(&workspace, false).await.unwrap(), 4);
+}
+
+#[tokio::test]
+async fn changed_files_honor_the_default_and_configured_user_ignore_files() {
+    needs_fence!();
+    let (_temp, settings) = folder();
+    if !again(
+        "changed_files_honor_the_default_and_configured_user_ignore_files",
+        &[("HOME", &settings), ("XDG_CONFIG_HOME", Path::new(""))],
+    ) {
+        return;
+    }
+    let settings = std::env::home_dir().unwrap();
+    let git_config = settings.join(".config/git");
+    fs::create_dir_all(&git_config).unwrap();
+    fs::write(git_config.join("ignore"), ".DS_Store\n").unwrap();
+    let sample = Sample::alone();
+    let (project, workspace) = sample.workspace(&[]).await;
+    fs::write(workspace.folder.join(".DS_Store"), "metadata").unwrap();
+    assert_eq!(project.changed_files(&workspace, false).await.unwrap(), 0);
+
+    fs::write(git_config.join("other-ignore"), "ignored-everywhere\n").unwrap();
+    fs::write(
+        git_config.join("config"),
+        "[core]\nexcludesFile = ~/.config/git/other-ignore\n",
+    )
+    .unwrap();
+    fs::write(workspace.folder.join("ignored-everywhere"), "metadata").unwrap();
+    assert_eq!(project.changed_files(&workspace, false).await.unwrap(), 1);
+}
