@@ -1,0 +1,361 @@
+//! Nothing is lost without the user hearing of it, and nothing goes on for ever.
+
+use super::{faults::Relay, *};
+
+struct Setup {
+    machine: Machine,
+    socket: std::path::PathBuf,
+    folder: tempfile::TempDir,
+    address: SocketAddr,
+    relay: Relay,
+    device: Device,
+    _server: ServerProcess,
+}
+
+/// A daemon behind a relay, and a device. They are not paired yet.
+async fn setup() -> Setup {
+    let folder = tempfile::tempdir().unwrap();
+    let (server, address) = address(folder.path()).await;
+    let relay = Relay::new(address).await;
+    let mut machine = Machine::with_real_workspaces(false);
+    machine.settings["remote_proxy"] = json!(relay.address);
+    machine.start();
+    machine.add_project();
+    Setup {
+        socket: machine.folder().join("private/daemon.sock"),
+        device: Device::start(address, folder.path()).await,
+        machine,
+        folder,
+        address,
+        relay,
+        _server: server,
+    }
+}
+
+async fn status(socket: &Path) -> Value {
+    local(socket, json!("status")).await["status"].take()
+}
+
+async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let all = async {
+        while !done().await {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let ended = timeout(Duration::from_secs(20), all).await;
+    assert!(ended.is_ok(), "this did not happen: {what}");
+}
+
+async fn copied(s: &mut Setup, daemon: &Id, session: &Id) {
+    let newest = s.machine.info(session).newest;
+    let device = &mut s.device;
+    until("the session is on the server", async || {
+        let info = device.session_info(daemon, session).await;
+        info.is_some_and(|info| info.newest >= newest)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_yes_that_failed_can_be_said_again() {
+    let mut s = setup().await;
+    let name = "Studio of the violet otter";
+    let (new, agree) = s.device.add_machine(&s.socket, s.address, Some(name)).await;
+    assert_eq!(new.name.as_str(), name);
+    s.relay.cut_at(Kind::Links);
+    let failed = local(&s.socket, agree.clone()).await;
+    s.relay.cut_happened().await;
+    assert!(failed["problem"].is_object(), "{failed}");
+    assert!(status(&s.socket).await["server"].is_null());
+    assert_eq!(local(&s.socket, agree.clone()).await, "done");
+    online(&s.socket).await;
+    s.device.ready(&new.id).await;
+    // After it is saved, the code is used up.
+    assert!(local(&s.socket, agree).await["problem"].is_object());
+    assert!(!s.relay.contains(name) && !s.relay.contains("violet"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_without_a_chosen_name_shows_its_host_name() {
+    let mut s = setup().await;
+    let (new, _) = s.device.add_machine(&s.socket, s.address, None).await;
+    let host = nix::unistd::gethostname().unwrap();
+    let first = host.to_str().unwrap().split('.').next().unwrap();
+    assert_eq!(new.name.as_str(), first);
+    let bad = json!({"pair-start": {"server": s.address, "name": "\u{202e}"}});
+    assert!(local(&s.socket, bad).await["problem"].is_object());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_that_came_just_before_a_break_is_still_answered() {
+    let mut s = setup().await;
+    let daemon = s.device.pair(&s.socket, s.address).await;
+    // The daemon has the command, and the connection ends before it looks at it.
+    let new = s.machine.new_session(PRIVATE_TEXT);
+    let order = s
+        .device
+        .command(&daemon, Moment::now(), Request::Start(new));
+    s.relay.cut_at(Kind::Links);
+    let route = s.device.dispatch(&order).await;
+    s.relay.cut_happened().await;
+    let answer = timeout(WAIT, s.device.answer(&order, &route)).await;
+    let Ok(Reply::Session(session)) = answer else {
+        panic!("the device never heard of its command: {answer:?}")
+    };
+    s.machine.wait_for(&session.id, SessionState::Ready);
+    assert!(matches!(s.device.send(&order).await, Reply::Problem(_)));
+    assert_eq!(s.machine.messages(), [PRIVATE_TEXT]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_receipt_is_told_until_somebody_saw_it() {
+    let mut s = setup().await;
+    let daemon = s.device.pair(&s.socket, s.address).await;
+    assert!(s.machine.stop().0.success());
+    s.machine.start_and_die_at("remote/command-saved");
+    s.machine.wait_until_answers();
+    online(&s.socket).await;
+    let order = s.device.command(&daemon, Moment::now(), Request::Projects);
+    let _ = s.device.dispatch(&order).await;
+    s.machine.wait_until_dead();
+    let warns = async |s: &Setup| {
+        let warnings = status(&s.socket).await["warnings"].to_string();
+        warnings.contains("1 remote command(s) lost their receipt")
+    };
+    // Nobody looks during this start.
+    s.machine.start();
+    s.machine.kill();
+    s.machine.start();
+    assert!(warns(&s).await);
+    // Somebody else may look a little later.
+    assert!(warns(&s).await);
+    s.machine.restart();
+    assert!(!warns(&s).await);
+    online(&s.socket).await;
+    let Reply::Problem(again) = s.device.send(&order).await else {
+        panic!("the command ran again")
+    };
+    assert!(again.to_string().contains("already received"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_session_that_cannot_be_copied_stops_no_other() {
+    let mut s = setup().await;
+    let mut ids = [(); 2].map(|()| s.machine.start_session("say hello"));
+    ids.sort_by(|one, other| one.as_str().cmp(other.as_str()));
+    for id in &ids {
+        s.machine.wait_for(id, SessionState::Ready);
+    }
+    assert!(s.machine.stop().0.success());
+    let [bad, good] = ids;
+    let file = s.machine.folder().join("private/daemon.db");
+    let db = rusqlite::Connection::open(file).unwrap();
+    let broken = "UPDATE entries SET item = 'broken' WHERE number = 1
+        AND session = (SELECT key FROM sessions WHERE id = ?)";
+    assert_eq!(db.execute(broken, [bad.as_str()]).unwrap(), 1);
+    drop(db);
+    s.machine.start();
+    let daemon = s.device.pair(&s.socket, s.address).await;
+    copied(&mut s, &daemon, &good).await;
+    until("the user hears of the other one", async || {
+        let warnings = status(&s.socket).await["warnings"].to_string();
+        warnings.contains(&format!("The copy of session {bad} is paused"))
+    })
+    .await;
+    assert_eq!(status(&s.socket).await["server"]["connected"], true);
+    assert!(s.device.session_info(&daemon, &bad).await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_a_newer_version_stops_commands_only_until_the_update() {
+    let mut s = setup().await;
+    let daemon = s.device.pair(&s.socket, s.address).await;
+    s.relay.show_newer_list(true);
+    let order = s.device.command(&daemon, Moment::now(), Request::Projects);
+    let _ = s.device.dispatch(&order).await;
+    until("the user hears of the newer version", async || {
+        let status = status(&s.socket).await;
+        assert!(!status["warnings"].to_string().contains("does not follow"));
+        status["warnings"].to_string().contains("newer version")
+            && status["server"]["connected"] == false
+    })
+    .await;
+    // The updated program understands the same list.
+    s.relay.show_newer_list(false);
+    s.machine.restart();
+    online(&s.socket).await;
+    s.device.ready(&daemon).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_from_an_old_backup_never_mixes_two_histories() {
+    let mut s = setup().await;
+    let daemon = s.device.pair(&s.socket, s.address).await;
+    let id = s.machine.start_session("say before the backup");
+    s.machine.wait_for(&id, SessionState::Ready);
+    copied(&mut s, &daemon, &id).await;
+    assert!(s.machine.stop().0.success());
+    let file = s.machine.folder().join("private/daemon.db");
+    let db = rusqlite::Connection::open(&file).unwrap();
+    // Otherwise the newest changes are still in the file next to it.
+    let whole = "PRAGMA wal_checkpoint(TRUNCATE)";
+    let busy: i32 = db.query_row(whole, [], |row| row.get(0)).unwrap();
+    assert_eq!(busy, 0);
+    drop(db);
+    let backup = std::fs::read(&file).unwrap();
+    s.machine.start();
+    let say = |s: &Setup, text: &str| {
+        s.machine.say(&id, &format!("say {text}"));
+        s.machine.wait_for_word(&id, text);
+        s.machine.wait_for(&id, SessionState::Ready);
+    };
+    say(&s, "lost with the disk");
+    copied(&mut s, &daemon, &id).await;
+    let on_server = s.device.entries(&daemon, &id, 0).await;
+    assert!(s.machine.stop().0.success());
+    for more in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{more}", file.display()));
+    }
+    std::fs::write(&file, backup).unwrap();
+    s.machine.start();
+    online(&s.socket).await;
+    // The machine writes more than the server ever had.
+    for number in 0..3 {
+        say(&s, &format!("after the backup {number}"));
+    }
+    s.machine.restart();
+    online(&s.socket).await;
+    let told = "The server has more of it than this machine";
+    until("the user hears of it", async || {
+        let warnings = status(&s.socket).await["warnings"].to_string();
+        warnings.contains(told) && warnings.contains(id.as_str())
+    })
+    .await;
+    let other = s.machine.start_session("say another session");
+    s.machine.wait_for(&other, SessionState::Ready);
+    copied(&mut s, &daemon, &other).await;
+    assert_eq!(s.device.entries(&daemon, &id, 0).await, on_server);
+
+    // A new pairing copies all of it.
+    let latest = s.device.pair(&s.socket, s.address).await;
+    copied(&mut s, &latest, &id).await;
+    let history = s.machine.history(&id);
+    assert_eq!(s.device.entries(&latest, &id, 0).await, history);
+    assert!(
+        !status(&s.socket).await["warnings"]
+            .to_string()
+            .contains(told)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deletion_stays_noted_until_the_server_did_it() {
+    let mut s = setup().await;
+    let daemon = s.device.pair(&s.socket, s.address).await;
+    let id = s.machine.start_session("say hello");
+    s.machine.wait_for(&id, SessionState::Ready);
+    copied(&mut s, &daemon, &id).await;
+    s.relay.full_for(Some(Kind::Delete));
+    let session = id.clone();
+    let anyway = true;
+    let deleted = s.machine.ask(Request::Delete { session, anyway });
+    assert!(matches!(
+        deleted,
+        Reply::Done | Reply::DeletedExceptAgentCopy
+    ));
+    let waits = async || {
+        let status = status(&s.socket).await;
+        status["server"]["pending"] == 1
+            && status["warnings"]
+                .to_string()
+                .contains("disk is almost full")
+    };
+    until("the deletion waits", waits).await;
+    s.machine.kill();
+    s.machine.start();
+    until("the deletion still waits", waits).await;
+    assert!(s.device.session_info(&daemon, &id).await.is_some());
+    s.relay.full_for(None);
+    until("the copy is deleted", async || {
+        s.device.session_info(&daemon, &id).await.is_none()
+    })
+    .await;
+    until("nothing is left to do or to tell", async || {
+        let status = status(&s.socket).await;
+        status["server"]["pending"] == 0 && !status["warnings"].to_string().contains("disk")
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_daemon_looks_at_all_sessions_only_once() {
+    let mut s = setup().await;
+    let daemon = s.device.pair(&s.socket, s.address).await;
+    assert!(s.machine.stop().0.success());
+    s.machine.start_and_die_at("remote/full-look:2");
+    s.machine.wait_until_answers();
+    online(&s.socket).await;
+    let id = s.machine.start_session("say hello");
+    s.machine.wait_for(&id, SessionState::Ready);
+    copied(&mut s, &daemon, &id).await;
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(status(&s.socket).await["server"]["pending"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_of_a_finished_command_stays_on_the_machine() {
+    let mut s = setup().await;
+    let daemon = s.device.pair(&s.socket, s.address).await;
+    let mut unknown = s.machine.new_session(PRIVATE_TEXT);
+    unknown.project = "unknown-violet-project".into();
+    let say = Request::Say {
+        id: Id::random(),
+        session: Id::random(),
+        text: PRIVATE_TEXT.into(),
+        files: Vec::new(),
+    };
+    for request in [Request::Start(unknown), say] {
+        let reply = s.device.order(&daemon, request).await;
+        assert!(matches!(reply, Reply::Problem(_)), "{reply:?}");
+    }
+    let good = s.machine.new_session(PRIVATE_TEXT);
+    let session = good.id.clone();
+    let started = s.device.order(&daemon, Request::Start(good)).await;
+    assert!(matches!(started, Reply::Session(_)));
+    s.machine.wait_for(&session, SessionState::Ready);
+    let delete = Request::Delete {
+        session,
+        anyway: true,
+    };
+    let deleted = s.device.order(&daemon, delete).await;
+    assert!(matches!(
+        deleted,
+        Reply::Done | Reply::DeletedExceptAgentCopy
+    ));
+    let warnings = status(&s.socket).await["warnings"].to_string();
+    let log = s.machine.log();
+    for word in ["violet", PRIVATE_TEXT] {
+        assert!(!warnings.contains(word) && !log.contains(word));
+        for folder in [s.machine.folder(), s.folder.path().into()] {
+            assert_eq!(files_with(&folder, word), Vec::<String>::new());
+        }
+    }
+}
+
+fn files_with(folder: &Path, word: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap().flatten() {
+        let (path, kind) = (entry.path(), entry.file_type().unwrap());
+        if kind.is_dir() {
+            found.extend(files_with(&path, word));
+        } else if kind.is_file()
+            && let Ok(bytes) = std::fs::read(&path)
+            && bytes
+                .windows(word.len())
+                .any(|part| part == word.as_bytes())
+        {
+            found.push(path.display().to_string());
+        }
+    }
+    found
+}

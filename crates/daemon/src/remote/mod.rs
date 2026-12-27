@@ -7,8 +7,10 @@ mod wire;
 use std::{
     collections::VecDeque,
     net::SocketAddr,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use essorun_connection::{Backoff, Client, Fields, Frame, Kind, Problem, Role, limits};
@@ -22,30 +24,62 @@ use essorun_core::{
 use essorun_store::daemon::{Blocked, Pairing};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
-    time::{Instant, sleep, sleep_until},
+    time::{Instant, sleep},
 };
 
 use crate::{
     daemon::{Daemon, other},
+    hub::Hub,
     point,
 };
 
 use copies::Copies;
 use wire::{Error, Links, ask};
 
-const COPY_INTERVAL: Duration = Duration::from_millis(300);
 const MOST_WORKING: usize = 32;
+/// After a new start, or when the server comes from a backup.
+const UNKNOWN: &str = "The server does not know this machine. If you made a new start there, pair \
+    this machine again. If the server came back from a backup, connect your computer first.";
 
 #[derive(Default)]
 pub(crate) struct Remote {
     status: Mutex<(Option<ServerStatus>, Option<String>)>,
     changed: watch::Sender<()>,
     pending: tokio::sync::Mutex<Option<Arc<pair::Attempt>>>,
+    /// The user has not seen the warning about lost commands yet.
+    lost_commands: AtomicBool,
 }
 
 impl Remote {
     pub fn status(&self) -> (Option<ServerStatus>, Option<String>) {
         self.status.lock().unwrap().clone()
+    }
+
+    /// Warns when an earlier daemon ended in the middle of a command. Nobody knows
+    /// how far it came, and its answer is gone.
+    pub async fn tell_lost_commands(&self, hub: &Hub) {
+        match hub.database.change(|store| store.lost_commands()).await {
+            Ok(0) => {}
+            Ok(count) => {
+                hub.warn(format!(
+                    "{count} remote command(s) lost their receipt. Check the current state before \
+                     trying again."
+                ));
+                self.lost_commands.store(true, Ordering::Relaxed);
+            }
+            Err(_) => hub.warn("The daemon could not check its remote command receipts.".into()),
+        }
+    }
+
+    /// The warning stays until this daemon ends, and the next one forgets it.
+    pub async fn lost_commands_shown(&self, hub: &Hub) {
+        if !self.lost_commands.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let saved = hub.database.change(|store| store.lost_commands_shown());
+        if saved.await.is_err() {
+            self.lost_commands.store(true, Ordering::Relaxed);
+        }
     }
 
     fn set_status(&self, status: Option<ServerStatus>, warning: Option<String>) {
@@ -117,7 +151,7 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
         };
         let result = match connection {
             Ok(mut client) => {
-                connected(
+                let ended = connected(
                     &daemon,
                     &mut client,
                     &mut pairing,
@@ -126,7 +160,9 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
                     &mut stopping,
                     &mut backoff,
                 )
-                .await
+                .await;
+                work.save_arrived(&mut client, &pairing.machine).await;
+                ended
             }
             Err(error) => Err(error.into()),
         };
@@ -155,31 +191,36 @@ async fn connected(
     backoff: &mut Backoff,
 ) -> Result<(), Error> {
     if !matches!(client.role(), Role::Machine | Role::Removed) {
-        return Err(Refused::Older.into());
+        return Err(Error::Text(UNKNOWN));
     }
     follow(daemon, client, pairing, true).await?;
     let mut copies = Copies::new(daemon, client, &pairing.machine).await?;
     *backoff = Backoff::default();
-    let mut next_copy = Instant::now();
     loop {
-        work.ready
-            .retain(|ready| ready.machine == pairing.machine && ready.until > Instant::now());
+        let counts = |machine: &Id, until| *machine == pairing.machine && until > Instant::now();
+        work.arrived.retain(|one| counts(&one.machine, one.until));
+        work.ready.retain(|one| counts(&one.machine, one.until));
         tokio::select! {
             biased;
             _ = stopping.changed() => return Ok(()),
             _ = changed.changed() => return Ok(()),
-            event = client.receive(), if work.ready.len() < MOST_WORKING => {
+            event = client.receive(), if work.waiting() < MOST_WORKING => {
                 let event = event?;
                 match event.kind {
                     Kind::MembersChanged => follow(daemon, client, pairing, true).await?,
-                    Kind::ForwardCommand => {
-                        follow(daemon, client, pairing, false).await?;
-                        work.accept(daemon, pairing, event.body).await?;
-                    }
+                    Kind::ForwardCommand => work.arrive(&pairing.machine, event.body),
                     Kind::InventoryPage => {},
                     _ => return Err(essorun_connection::Error::Invalid.into()),
                 }
             },
+            _ = std::future::ready(()), if !work.arrived.is_empty() => {
+                follow(daemon, client, pairing, false).await?;
+                if let Some(command) = work.arrived.front() {
+                    let (route, bytes) = (command.route, command.bytes.clone());
+                    work.accept(daemon, pairing, route, &bytes).await?;
+                    work.arrived.pop_front();
+                }
+            }
             result = work.results.recv() => {
                 if let Some(result) = result {
                     work.ready.push_back(result);
@@ -192,11 +233,8 @@ async fn connected(
                     work.ready.pop_front();
                 }
             }
-            _ = async { if next_copy > Instant::now() { sleep_until(next_copy).await } } => {
-                let pending = copies.step(daemon, client, pairing).await?;
-                // Give foreground work time between copy batches during a catch-up.
-                let working = daemon.hub.places.count().0 != 0;
-                next_copy = Instant::now() + if pending && !working { Duration::ZERO } else { COPY_INTERVAL };
+            _ = copies.due(&daemon.hub.news) => {
+                copies.step(daemon, client, pairing).await?;
                 daemon.remote.set_status(Some(ServerStatus {
                     address: pairing.server,
                     connected: true,
@@ -227,7 +265,9 @@ async fn follow(
             .await?;
             return Err(Refused::Removed.into());
         }
-        Err(Refused::Older) => return Err(Refused::Older.into()),
+        // This can end by itself: the server gets what it lacks, or this program
+        // is updated. Until then the machine takes no command either.
+        Err(error @ (Refused::Older | Refused::UnknownVersion)) => return Err(error.into()),
         Err(_) => {
             save_list(
                 daemon,
@@ -272,11 +312,23 @@ async fn save_list(
     }
 }
 
+/// The commands on their way. It outlives a connection.
 struct Work {
     places: Arc<Semaphore>,
+    arrived: VecDeque<Arrived>,
     send: mpsc::UnboundedSender<Ready>,
     results: mpsc::UnboundedReceiver<Ready>,
     ready: VecDeque<Ready>,
+}
+
+/// A command that nobody looked at yet. When the connection ends now, the next
+/// one goes on with it, and the device gets its answer. The command still counts
+/// only as long as the device said.
+struct Arrived {
+    machine: Id,
+    route: [u8; 16],
+    until: Instant,
+    bytes: Vec<u8>,
 }
 
 impl Work {
@@ -284,9 +336,44 @@ impl Work {
         let (send, results) = mpsc::unbounded_channel();
         Self {
             places: Arc::new(Semaphore::new(MOST_WORKING)),
+            arrived: VecDeque::new(),
             send,
             results,
             ready: VecDeque::new(),
+        }
+    }
+
+    fn waiting(&self) -> usize {
+        self.arrived.len() + self.ready.len()
+    }
+
+    fn arrive(&mut self, machine: &Id, bytes: Vec<u8>) {
+        let mut fields = Fields::new(&bytes);
+        // Without a route nobody could get an answer.
+        if let Ok(route) = fields.array() {
+            self.arrived.push_back(Arrived {
+                machine: machine.clone(),
+                route,
+                until: Instant::now() + limits::ROUTE_LIFE,
+                bytes: fields.rest().to_vec(),
+            });
+        }
+    }
+
+    /// Takes what this connection still has, before it is given up.
+    async fn save_arrived(&mut self, client: &mut Client, machine: &Id) {
+        while self.arrived.len() < 2 * MOST_WORKING {
+            tokio::select! {
+                biased;
+                event = client.receive() => match event {
+                    Ok(event) if event.kind == Kind::ForwardCommand => {
+                        self.arrive(machine, event.body);
+                    }
+                    Ok(_) => {}
+                    Err(_) => return,
+                },
+                () = std::future::ready(()) => return,
+            }
         }
     }
 
@@ -294,11 +381,10 @@ impl Work {
         &mut self,
         daemon: &Arc<Daemon>,
         pairing: &Pairing,
-        bytes: Vec<u8>,
+        route: [u8; 16],
+        bytes: &[u8],
     ) -> Result<(), Error> {
-        let mut fields = Fields::new(&bytes);
-        let route = fields.array()?;
-        let Ok(locked) = LockedCommand::from_bytes(fields.rest()) else {
+        let Ok(locked) = LockedCommand::from_bytes(bytes) else {
             return Ok(());
         };
         let machine = pairing.machine.clone();

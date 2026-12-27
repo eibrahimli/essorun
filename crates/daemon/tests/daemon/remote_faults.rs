@@ -1,6 +1,6 @@
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 use tokio::{
@@ -12,36 +12,45 @@ use tokio::{
 
 use super::*;
 
-struct Relay {
-    address: SocketAddr,
-    cut: Arc<AtomicU8>,
-    wire: Arc<Mutex<Vec<u8>>>,
+pub struct Relay {
+    pub address: SocketAddr,
+    faults: Arc<Faults>,
     task: JoinHandle<()>,
 }
 
+#[derive(Default)]
+struct Faults {
+    /// The connection ends before this message, once.
+    cut: AtomicU8,
+    /// The server has no space for this message of the machine.
+    full: AtomicU8,
+    /// The server shows a list that a newer version made.
+    newer_list: AtomicBool,
+    /// Everything that the machine sent.
+    wire: Mutex<Vec<u8>>,
+}
+
 impl Relay {
-    async fn new(server: SocketAddr) -> Self {
+    pub async fn new(server: SocketAddr) -> Self {
         let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listen.local_addr().unwrap();
-        let cut = Arc::new(AtomicU8::new(0));
-        let wire = Arc::new(Mutex::new(Vec::new()));
-        let relay_cut = cut.clone();
-        let relay_wire = wire.clone();
+        let faults = Arc::new(Faults::default());
+        let all = faults.clone();
         let task = tokio::spawn(async move {
             let mut peers = JoinSet::new();
             loop {
                 tokio::select! {
                     accepted = listen.accept() => {
                         let (client, _) = accepted.unwrap();
-                        let cut = relay_cut.clone();
-                        let wire = relay_wire.clone();
+                        let faults = all.clone();
                         peers.spawn(async move {
                             let Ok(server) = TcpStream::connect(server).await else { return };
                             let (from_client, to_client) = tokio::io::split(client);
                             let (from_server, to_server) = tokio::io::split(server);
+                            let to_client = tokio::sync::Mutex::new(to_client);
                             tokio::select! {
-                                _ = pipe(from_client, to_server, &cut, Some(&wire)) => {},
-                                _ = pipe(from_server, to_client, &cut, None) => {},
+                                _ = from_machine(from_client, to_server, &to_client, &faults) => {},
+                                _ = from_server_to(&to_client, from_server, &faults) => {},
                             }
                         });
                     }
@@ -51,19 +60,27 @@ impl Relay {
         });
         Self {
             address,
-            cut,
-            wire,
+            faults,
             task,
         }
     }
 
-    fn cut_at(&self, before: Kind) {
-        self.cut.store(before as u8, Ordering::SeqCst);
+    pub fn cut_at(&self, before: Kind) {
+        self.faults.cut.store(before as u8, Ordering::SeqCst);
     }
 
-    async fn cut_happened(&self) {
+    pub fn full_for(&self, kind: Option<Kind>) {
+        let kind = kind.map_or(0, |kind| kind as u8);
+        self.faults.full.store(kind, Ordering::SeqCst);
+    }
+
+    pub fn show_newer_list(&self, newer: bool) {
+        self.faults.newer_list.store(newer, Ordering::SeqCst);
+    }
+
+    pub async fn cut_happened(&self) {
         timeout(WAIT, async {
-            while self.cut.load(Ordering::SeqCst) != 0 {
+            while self.faults.cut.load(Ordering::SeqCst) != 0 {
                 sleep(Duration::from_millis(10)).await;
             }
         })
@@ -71,8 +88,9 @@ impl Relay {
         .unwrap();
     }
 
-    fn contains(&self, text: &str) -> bool {
-        self.wire
+    pub fn contains(&self, text: &str) -> bool {
+        self.faults
+            .wire
             .lock()
             .unwrap()
             .windows(text.len())
@@ -86,34 +104,67 @@ impl Drop for Relay {
     }
 }
 
-async fn pipe(
+async fn frame_of(read: &mut ReadHalf<TcpStream>) -> std::io::Result<Vec<u8>> {
+    let mut frame = vec![0; 4];
+    read.read_exact(&mut frame).await?;
+    let size = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+    assert!((1..=essorun_connection::limits::COMMAND).contains(&size));
+    frame.resize(4 + size, 0);
+    read.read_exact(&mut frame[4..]).await?;
+    Ok(frame)
+}
+
+impl Faults {
+    fn cuts(&self, frame: &[u8]) -> bool {
+        self.cut
+            .compare_exchange(frame[4], 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
+
+async fn from_machine(
     mut read: ReadHalf<TcpStream>,
     mut write: WriteHalf<TcpStream>,
-    cut: &AtomicU8,
-    wire: Option<&Mutex<Vec<u8>>>,
+    back: &tokio::sync::Mutex<WriteHalf<TcpStream>>,
+    faults: &Faults,
 ) -> std::io::Result<()> {
     loop {
-        let mut header = [0; 5];
-        read.read_exact(&mut header).await?;
-        let size = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
-        assert!((1..=essorun_connection::limits::COMMAND).contains(&size));
-        let mut body = vec![0; size - 1];
-        read.read_exact(&mut body).await?;
-        if let Some(wire) = wire {
-            let mut bytes = wire.lock().unwrap();
-            bytes.extend_from_slice(&header);
-            bytes.extend_from_slice(&body);
+        let frame = frame_of(&mut read).await?;
+        faults.wire.lock().unwrap().extend_from_slice(&frame);
+        if faults.cuts(&frame) {
+            return Ok(());
         }
-        if cut
-            .compare_exchange(header[4], 0, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            break;
+        if faults.full.load(Ordering::SeqCst) == frame[4] {
+            let full = [0, 0, 0, 2, Kind::Error as u8, Problem::DiskFull as u8];
+            back.lock().await.write_all(&full).await?;
+        } else {
+            write.write_all(&frame).await?;
         }
-        write.write_all(&header).await?;
-        write.write_all(&body).await?;
     }
-    Ok(())
+}
+
+async fn from_server_to(
+    write: &tokio::sync::Mutex<WriteHalf<TcpStream>>,
+    mut read: ReadHalf<TcpStream>,
+    faults: &Faults,
+) -> std::io::Result<()> {
+    loop {
+        let mut frame = frame_of(&mut read).await?;
+        if faults.cuts(&frame) {
+            return Ok(());
+        }
+        // A page of links for a machine: a mark, three empty parts, the size of
+        // the first link, and its version.
+        if faults.newer_list.load(Ordering::SeqCst)
+            && frame[4] == Kind::Data as u8
+            && frame.len() > 23
+            && frame[6..18] == [0; 12]
+        {
+            assert_eq!(frame[22], 1);
+            frame[22] = 2;
+        }
+        write.lock().await.write_all(&frame).await?;
+    }
 }
 
 #[tokio::test]

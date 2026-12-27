@@ -11,6 +11,8 @@ CREATE TABLE remote_pairing (
 CREATE TABLE seen_commands (
     id TEXT NOT NULL PRIMARY KEY,
     signer BLOB NOT NULL,
+    -- 1: it was not carried out completely yet. 2: an earlier daemon never came
+    -- to its end, and the user does not know this yet.
     unfinished INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 CREATE INDEX unfinished_commands ON seen_commands(id) WHERE unfinished;
@@ -34,6 +36,10 @@ BEGIN
 END;
 
 ALTER TABLE sessions ADD COLUMN copy_number INTEGER NOT NULL DEFAULT 1;
+-- The server had more of it than this machine, which came back from a backup.
+-- From then on, one number means two different texts. Only a new pairing, which
+-- sends everything again, ends this.
+ALTER TABLE sessions ADD COLUMN copy_split INTEGER NOT NULL DEFAULT 0;
 CREATE TRIGGER count_copy_state
 AFTER UPDATE OF state, title, archived, settings, branch, newest, changed ON sessions
 BEGIN

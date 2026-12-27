@@ -216,13 +216,7 @@ async fn run() -> Result<(), Error> {
     daemon::clean_temp(&hub).await;
     let listener = line::open(&hub.folders.socket()).map_err(Error::Line)?;
     let daemon = Daemon::new(hub.clone());
-    match hub.database.read(|store| store.unfinished_commands()).await {
-        Ok(0) => {}
-        Ok(count) => hub.warn(format!(
-            "{count} remote command(s) lost their receipt. Check the current state before trying again."
-        )),
-        Err(_) => hub.warn("The daemon could not check its remote command receipts.".into()),
-    }
+    daemon.remote.tell_lost_commands(&hub).await;
     daemon.resume(recovery).await;
     let devices = tokio::spawn(line::serve(daemon.clone(), listener));
     let jobs = tokio::spawn(jobs::keep_time(daemon.clone()));

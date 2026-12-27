@@ -313,6 +313,33 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_command_counts_until_it_is_shown_and_a_running_one_after_that() {
+        use essorun_core::{command::SeenCommands, keys::SigningKey};
+
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let signer = SigningKey::random().signer();
+        let mut store = DaemonStore::open(&file).unwrap();
+        let (lost, done, running) = (Id::random(), Id::random(), Id::random());
+        store.remember(&lost, signer).unwrap();
+        store.remember(&done, signer).unwrap();
+        store.command_done(&done).unwrap();
+        for _ in 0..2 {
+            drop(store);
+            store = DaemonStore::open(&file).unwrap();
+            assert_eq!(store.lost_commands().unwrap(), 1);
+        }
+        store.remember(&running, signer).unwrap();
+        store.lost_commands_shown().unwrap();
+        assert_eq!(store.lost_commands().unwrap(), 1);
+        store.lost_commands_shown().unwrap();
+        assert_eq!(store.lost_commands().unwrap(), 0);
+        for id in [lost, done, running] {
+            assert_eq!(store.remember(&id, signer), Ok(false));
+        }
+    }
+
+    #[test]
     fn remote_tables_upgrade_existing_sessions_and_track_state_changes() {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("daemon.db");

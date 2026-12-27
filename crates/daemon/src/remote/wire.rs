@@ -18,6 +18,38 @@ pub(super) enum Error {
     Text(&'static str),
 }
 
+impl Error {
+    /// The same can work a little later.
+    pub fn is_temporary(&self) -> bool {
+        match self {
+            Self::Server(problem) => {
+                matches!(
+                    problem,
+                    Problem::DiskFull | Problem::Busy | Problem::Storage
+                )
+            }
+            Self::Store(error) => error.is_temporary(),
+            _ => false,
+        }
+    }
+
+    /// Nothing else can work on this connection either.
+    pub fn ends_connection(&self) -> bool {
+        match self {
+            Self::Wire(_) => true,
+            Self::Server(problem) => matches!(
+                problem,
+                Problem::Closed
+                    | Problem::Forbidden
+                    | Problem::ListChanged
+                    | Problem::OlderServer
+                    | Problem::OlderClient
+            ),
+            _ => false,
+        }
+    }
+}
+
 pub(super) async fn ask(client: &mut Client, frame: Frame, want: Kind) -> Result<Vec<u8>, Error> {
     let reply = client.ask(frame).await?;
     match (reply.kind, reply.body.as_slice()) {

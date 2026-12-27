@@ -36,6 +36,10 @@ mod copies;
 mod disk;
 #[path = "remote_faults.rs"]
 mod faults;
+#[path = "remote_lost.rs"]
+mod lost;
+#[path = "remote_measure.rs"]
+mod measure;
 
 const PRIVATE_TEXT: &str = "the violet otter knows private words";
 const WAIT: Duration = Duration::from_secs(8);
@@ -206,7 +210,24 @@ impl Device {
     }
 
     async fn pair(&mut self, socket: &Path, address: SocketAddr) -> Id {
-        let started = local(socket, json!({"pair-start": {"server": address}})).await;
+        let (new, agree) = self.add_machine(socket, address, None).await;
+        assert_eq!(local(socket, agree).await, "done");
+        online(socket).await;
+        new.id
+    }
+
+    /// Everything until the user of the machine has to say yes.
+    async fn add_machine(
+        &mut self,
+        socket: &Path,
+        address: SocketAddr,
+        name: Option<&str>,
+    ) -> (Known, Value) {
+        let mut start = json!({"pair-start": {"server": address}});
+        if let Some(name) = name {
+            start["pair-start"]["name"] = json!(name);
+        }
+        let started = local(socket, start).await;
         let offer = &started["pair-offer"];
         assert!(offer.is_object(), "{started:?}");
         let code = PairingCode::from_text(offer["code"].as_str().unwrap()).unwrap();
@@ -237,12 +258,7 @@ impl Device {
         assert!(
             matches!(still_off, f if f == Frame::problem(Problem::MachineOff) || f == Frame::problem(Problem::ListChanged))
         );
-        assert_eq!(
-            local(socket, json!({"pair-agree": {"ticket": ticket}})).await,
-            "done"
-        );
-        online(socket).await;
-        new.id
+        (new, json!({"pair-agree": {"ticket": ticket}}))
     }
 
     async fn change(&mut self, edit: Edit<'_>) {

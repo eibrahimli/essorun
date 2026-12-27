@@ -383,6 +383,7 @@ impl Daemon {
         warnings.extend(self.clock_warnings().await);
         let (server, remote_warning) = self.remote.status();
         warnings.extend(remote_warning);
+        self.remote.lost_commands_shown(&self.hub).await;
         let small = |number| u32::try_from(number).unwrap_or(u32::MAX);
         Reply::Status(Status {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -541,6 +542,7 @@ impl Daemon {
             Ok(Started::New(session)) => {
                 point("session-saved");
                 log::session(&id, "started");
+                self.hub.news.tell(&id);
                 let _ = self.session(&id).send(Command::Go).await;
                 Reply::Session(session)
             }

@@ -46,7 +46,8 @@ async fn re_pair_copies_two_hundred_sessions_and_ten_thousand_entries() {
         device.session_info(&former, &first).await.unwrap().id,
         first
     );
-    timeout(WAIT, async {
+    // The long session does not come last, so the others can still be on their way.
+    timeout(Duration::from_secs(120), async {
         while local(&socket, json!("status")).await["status"]["server"]["pending"] != 0 {
             sleep(Duration::from_millis(30)).await;
         }

@@ -1,3 +1,10 @@
+//! Copies the sessions to the server.
+//!
+//! An idle daemon reads nothing here. It wakes up when a session tells its news,
+//! and looks at all sessions only after a connect and rarely after that.
+//!
+//! What stops one session never stops the others, see [`Copies::stopped`].
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     time::Duration,
@@ -7,7 +14,6 @@ use essorun_connection::{
     Client, Error as WireError, Fields, Frame, Kind, Page, Problem, limits, put_part,
 };
 use essorun_core::{
-    Refused,
     api::{Entry, Item, SessionInfo},
     devices::DeviceList,
     entry::{Kind as Content, SealedEntry},
@@ -16,187 +22,268 @@ use essorun_core::{
     keys::{KeyName, SigningKey},
 };
 use essorun_store::daemon::{CopyHead, Pairing};
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep_until};
 
-use super::{
-    COPY_INTERVAL,
-    wire::{Error, ask},
-};
-use crate::daemon::Daemon;
+use super::wire::{Error, ask};
+use crate::{daemon::Daemon, news::News, point};
 
+/// Many small changes go together.
+const TOGETHER: Duration = Duration::from_millis(300);
+/// The news say what changed. This finds what they should have said and did not.
+const FULL_LOOK: Duration = Duration::from_secs(10 * 60);
 const PAUSE: Duration = Duration::from_secs(5);
 const SEALED_BYTES: usize = 155;
+const SPLIT: &str = "The server has more of it than this machine, which came back from a backup. Pair this machine \
+    again to copy all of it.";
 const SHORTENED: &str = "This was shortened for the server copy. The full text is on the machine.";
 
 pub(super) struct Copies {
+    /// What the server has.
     server: BTreeMap<Id, CopyHead>,
+    /// How many entries and states of a session are not on the server yet.
+    missing: BTreeMap<Id, u64>,
+    /// What just changed is in front, and what is only behind is at the end. They
+    /// take turns, so that neither waits for the other.
     todo: VecDeque<Id>,
+    from_the_front: bool,
     deletions: BTreeSet<Id>,
     envelopes: HashSet<KeyName>,
     tried_gap: HashSet<Id>,
-    blocked: BTreeSet<Id>,
-    refresh: Instant,
+    /// These cannot be copied now, and why.
+    stopped: BTreeMap<Id, String>,
+    /// Nothing is done before this moment.
+    rest: Instant,
+    full_look: Instant,
+    /// Why nothing can be copied now, and when it is tried again. A deletion that
+    /// does not work has its own, so that neither stops the other.
     pause: Instant,
-    delete_retry: Instant,
-    outstanding: u64,
     problem: Option<String>,
-    stuck: Option<String>,
+    delete_pause: Instant,
+    delete_problem: Option<String>,
 }
 
 impl Copies {
     pub async fn new(daemon: &Daemon, client: &mut Client, machine: &Id) -> Result<Self, Error> {
         let server = inventory(client).await?;
         let ids = server.keys().cloned().collect::<Vec<_>>();
-        let mut deletions = daemon
+        let machine = machine.clone();
+        // An older backup of the server can bring a deleted session back.
+        let deletions = daemon
             .hub
             .database
             .read(move |store| {
-                let mut ids_to_delete = BTreeSet::new();
+                let mut deletions = store.copy_deletions(&machine)?;
                 for id in ids {
                     if store.was_deleted(&id)? {
-                        ids_to_delete.insert(id);
+                        deletions.insert(id);
                     }
                 }
-                Ok(ids_to_delete)
+                Ok(deletions)
             })
             .await?;
-        let machine = machine.clone();
-        deletions.extend(
-            daemon
-                .hub
-                .database
-                .read(move |store| store.copy_deletions(&machine))
-                .await?,
-        );
+        let now = Instant::now();
         Ok(Self {
             server,
             deletions,
+            missing: BTreeMap::new(),
             todo: VecDeque::new(),
+            from_the_front: false,
             envelopes: HashSet::new(),
             tried_gap: HashSet::new(),
-            blocked: BTreeSet::new(),
-            refresh: Instant::now(),
-            pause: Instant::now(),
-            delete_retry: Instant::now(),
-            outstanding: 0,
+            stopped: BTreeMap::new(),
+            rest: now,
+            full_look: now,
+            pause: now,
             problem: None,
-            stuck: None,
+            delete_pause: now,
+            delete_problem: None,
         })
     }
 
     pub fn warning(&self) -> Option<String> {
-        self.problem.clone().or_else(|| self.stuck.clone())
+        let problem = self.problem.as_ref().or(self.delete_problem.as_ref());
+        problem.or(self.stopped.values().next()).cloned()
     }
 
     pub fn pending(&self) -> u64 {
-        self.outstanding.saturating_add(self.deletions.len() as u64)
+        let missing = self.missing.values().sum::<u64>();
+        missing.saturating_add(self.deletions.len() as u64)
     }
 
+    /// Waits until there is something to do. It can be dropped at any time.
+    pub async fn due(&self, news: &News) {
+        let copy = (!self.todo.is_empty()).then_some(self.pause);
+        let delete = (!self.deletions.is_empty()).then_some(self.delete_pause);
+        let work = copy.into_iter().chain(delete).min();
+        tokio::select! {
+            () = sleep_until(work.unwrap_or(self.full_look).max(self.rest)) => {}
+            () = async {
+                news.something_changed().await;
+                sleep_until(self.pause.max(self.rest)).await;
+            } => {}
+        }
+    }
+
+    /// Does one small part of the work. An error ends the connection.
     pub async fn step(
         &mut self,
         daemon: &Daemon,
         client: &mut Client,
         pairing: &Pairing,
-    ) -> Result<bool, Error> {
+    ) -> Result<(), Error> {
+        let began = Instant::now();
+        self.look(daemon, &pairing.machine).await?;
         // Deletions can still work when the server is short of space.
-        if self.refresh <= Instant::now() {
-            self.scan(daemon, &pairing.machine).await?;
-        }
-        let result = if let Some(id) = self.deletions.first().cloned()
-            && self.delete_retry <= Instant::now()
+        if self.delete_pause <= began
+            && let Some(id) = self.deletions.first().cloned()
         {
-            let result = self.delete(daemon, client, &pairing.machine, id).await;
-            if result.is_err() {
-                self.delete_retry = Instant::now() + PAUSE;
-            }
-            result
-        } else if self.pause > Instant::now() {
-            return Ok(false);
-        } else if let Some(id) = self.todo.pop_front() {
-            match self.copy(daemon, client, pairing, &id).await {
-                Ok(more) => {
-                    if more {
-                        self.todo.push_back(id);
-                    }
-                    Ok(())
-                }
-                Err(Error::Server(Problem::Gap | Problem::Missing))
-                    if self.tried_gap.insert(id.clone()) =>
-                {
-                    self.server = inventory(client).await?;
-                    self.envelopes.clear();
-                    self.todo.push_front(id);
-                    Ok(())
-                }
-                Err(
-                    error @ (Error::Server(
-                        Problem::Deleted | Problem::OlderState | Problem::Gap | Problem::Missing,
-                    )
-                    | Error::Refused(Refused::Older)),
-                ) => {
-                    self.stuck = Some(format!("The copy of session {id} is paused. {error}"));
-                    self.blocked.insert(id);
-                    Ok(())
-                }
+            match self.delete(daemon, client, &pairing.machine, id).await {
+                Ok(()) => self.delete_problem = None,
+                Err(error) if error.ends_connection() => return Err(error),
                 Err(error) => {
-                    self.todo.push_front(id);
-                    Err(error)
+                    self.delete_problem = Some(behind(&error));
+                    self.delete_pause = Instant::now() + PAUSE;
                 }
             }
+        } else if self.pause <= began
+            && let Some(id) = self.take()
+        {
+            self.copy_or_stop(daemon, client, pairing, id).await?;
+        }
+        let now = Instant::now();
+        let deletes = !self.deletions.is_empty() && self.delete_pause <= now;
+        self.rest = if self.todo.is_empty() && !deletes {
+            now + TOGETHER
+        } else if daemon.hub.places.count().0 != 0 {
+            // An agent that works needs the disk and the processor more.
+            now + (now - began) * 2
         } else {
-            return Ok(false);
+            now
         };
-        match result {
-            Ok(()) => {
-                if self.pause <= Instant::now() {
-                    self.problem = None;
-                }
-                Ok(!self.todo.is_empty() || !self.deletions.is_empty())
-            }
-            Err(
-                error @ (Error::Server(Problem::DiskFull | Problem::Busy | Problem::Storage)
-                | Error::Store(_)),
-            ) => {
-                self.problem = Some(format!("The copy is behind. {error}"));
-                self.pause = Instant::now() + PAUSE;
-                Ok(false)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn scan(&mut self, daemon: &Daemon, machine: &Id) -> Result<(), Error> {
-        self.refresh = Instant::now() + COPY_INTERVAL;
-        let machine = machine.clone();
-        let (heads, deletions) = daemon
-            .hub
-            .database
-            .read(move |store| Ok((store.copy_heads()?, store.copy_deletions(&machine)?)))
-            .await?;
-        self.deletions.extend(deletions);
-        self.outstanding = 0;
-        let mut dirty = BTreeSet::new();
-        for (id, local) in heads {
-            let remote = self.server.get(&id).copied().unwrap_or_default();
-            if remote.entry > local.entry || remote.state > local.state {
-                self.stuck = Some(format!(
-                    "The copy of session {id} is ahead of this machine. {}",
-                    Refused::Older
-                ));
-                self.blocked.insert(id);
-                continue;
-            }
-            let missing = local.entry - remote.entry + u64::from(local.state > remote.state);
-            if missing != 0 && !self.blocked.contains(&id) {
-                dirty.insert(id);
-            }
-            self.outstanding = self.outstanding.saturating_add(missing);
-        }
-        self.todo.retain(|id| dirty.remove(id));
-        self.todo.extend(dirty);
         Ok(())
     }
 
+    fn take(&mut self) -> Option<Id> {
+        self.from_the_front = !self.from_the_front;
+        if self.from_the_front {
+            self.todo.pop_front()
+        } else {
+            self.todo.pop_back()
+        }
+    }
+
+    async fn copy_or_stop(
+        &mut self,
+        daemon: &Daemon,
+        client: &mut Client,
+        pairing: &Pairing,
+        id: Id,
+    ) -> Result<(), Error> {
+        match self.copy(daemon, client, pairing, &id).await {
+            Ok(0) => {
+                self.missing.remove(&id);
+                self.problem = None;
+            }
+            Ok(left) => {
+                self.missing.insert(id.clone(), left);
+                self.todo.push_back(id);
+                self.problem = None;
+            }
+            // Look once more at what the server really has, and compare again.
+            Err(Error::Server(Problem::Gap | Problem::Missing))
+                if self.tried_gap.insert(id.clone()) =>
+            {
+                self.server = inventory(client).await?;
+                self.envelopes.clear();
+                self.full_look = Instant::now();
+            }
+            Err(error) if error.ends_connection() => return Err(error),
+            Err(error) if error.is_temporary() => {
+                self.todo.push_back(id);
+                self.problem = Some(behind(&error));
+                self.pause = Instant::now() + PAUSE;
+            }
+            Err(error) => self.stop(id, error),
+        }
+        Ok(())
+    }
+
+    /// Goes on with the others. The next full look tries it again.
+    fn stop(&mut self, id: Id, error: impl std::fmt::Display) {
+        self.todo.retain(|one| *one != id);
+        let why = format!("The copy of session {id} is paused. {error}");
+        self.stopped.insert(id, why);
+    }
+
+    /// Finds out what is missing on the server.
+    async fn look(&mut self, daemon: &Daemon, machine: &Id) -> Result<(), Error> {
+        let all = self.full_look <= Instant::now();
+        if all {
+            point("remote/full-look");
+        }
+        // First the news: what comes while we read is seen the next time.
+        let changed = daemon.hub.news.take_changed();
+        if !all && changed.is_empty() {
+            return Ok(());
+        }
+        let (machine, ids) = (machine.clone(), changed.clone());
+        let (heads, deletions) = daemon
+            .hub
+            .database
+            .read(move |store| {
+                let heads = if all {
+                    store.copy_heads()?
+                } else {
+                    let mut heads = Vec::new();
+                    for id in ids {
+                        heads.extend(store.copy_head(&id)?.map(|head| (id, head)));
+                    }
+                    heads
+                };
+                Ok((heads, store.copy_deletions(&machine)?))
+            })
+            .await?;
+        self.deletions.extend(deletions);
+        if all {
+            self.full_look = Instant::now() + FULL_LOOK;
+            self.missing.clear();
+            self.stopped.clear();
+        } else {
+            self.missing.retain(|id, _| !changed.contains(id));
+        }
+        for (id, local) in heads {
+            let there = self.server.get(&id).copied().unwrap_or_default();
+            let ahead = there.entry > local.entry || there.state > local.state;
+            if ahead && !local.split {
+                let id = id.clone();
+                let saved = daemon
+                    .hub
+                    .database
+                    .change(move |store| store.split_copy(&id));
+                saved.await?;
+            }
+            if ahead || local.split {
+                self.stop(id, SPLIT);
+                continue;
+            }
+            let missing = local.entry - there.entry + u64::from(local.state > there.state);
+            if missing == 0 {
+                continue;
+            }
+            self.missing.insert(id.clone(), missing);
+            if self.stopped.contains_key(&id) || self.todo.contains(&id) {
+                continue;
+            }
+            if all {
+                self.todo.push_back(id);
+            } else {
+                self.todo.push_front(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// The deletion stays noted until the server says that it is done.
     async fn delete(
         &mut self,
         daemon: &Daemon,
@@ -205,10 +292,7 @@ impl Copies {
         id: Id,
     ) -> Result<(), Error> {
         let body = id.as_str().as_bytes().to_vec();
-        match ask(client, Frame::new(Kind::Delete, body), Kind::Ok).await {
-            Ok(_) | Err(Error::Server(Problem::Deleted)) => {}
-            Err(error) => return Err(error),
-        }
+        ask(client, Frame::new(Kind::Delete, body), Kind::Ok).await?;
         let (machine, deleted) = (machine.clone(), id.clone());
         daemon
             .hub
@@ -217,31 +301,27 @@ impl Copies {
             .await?;
         self.deletions.remove(&id);
         self.server.remove(&id);
-        self.blocked.remove(&id);
-        if self.blocked.is_empty() {
-            self.stuck = None;
-        }
+        self.stopped.remove(&id);
         Ok(())
     }
 
+    /// Sends the next part of a session, and says how much is still missing.
     async fn copy(
         &mut self,
         daemon: &Daemon,
         client: &mut Client,
         pairing: &Pairing,
         id: &Id,
-    ) -> Result<bool, Error> {
+    ) -> Result<u64, Error> {
         let before = self.server.get(id).copied().unwrap_or_default();
         let db = &daemon.hub.database;
         let copy = id.clone();
         let Some((info, number)) = db.change(move |store| store.copy_state(&copy)).await? else {
-            return Ok(false);
+            return Ok(0);
         };
-        if before.entry > info.newest || before.state > number {
-            return Err(Refused::Older.into());
-        }
-        if before.entry == info.newest && before.state == number {
-            return Ok(false);
+        // The server is not ahead: `look` found that out, and here nothing goes back.
+        if before.entry >= info.newest && before.state >= number {
+            return Ok(0);
         }
         let key = session_key(daemon, pairing, id).await?;
         if !self.envelopes.contains(&key.envelope().key) {
@@ -253,63 +333,96 @@ impl Copies {
             .await?;
             self.envelopes.insert(key.envelope().key);
         }
-        let list = pairing.list.clone();
-        let signing = SigningKey::from_secret_bytes(&pairing.keys.signing.to_secret_bytes());
+        let lock = Lock {
+            key,
+            list: pairing.list.clone(),
+            signing: SigningKey::from_secret_bytes(&pairing.keys.signing.to_secret_bytes()),
+        };
+        let mut entries = Vec::new();
         if before.entry < info.newest {
             let copy = id.clone();
-            let Some((_, mut entries)) = db
-                .read(move |store| store.read(&copy, before.entry, limits::PAGE_ROWS as u32))
-                .await?
-            else {
-                return Ok(false);
+            let read =
+                db.read(move |store| store.read(&copy, before.entry, limits::PAGE_ROWS as u32));
+            let Some((_, more)) = read.await? else {
+                return Ok(0);
             };
+            entries = more;
             entries.retain(|entry| entry.number <= info.newest);
-            let (newest, frame) =
-                tokio::task::spawn_blocking(move || pack_entries(&key, &list, &signing, entries))
-                    .await
-                    .map_err(|_| Error::Text("The daemon could not prepare a session copy."))??;
-            ask(client, frame, Kind::Ok).await?;
-            self.server.entry(id.clone()).or_default().entry = newest;
-            self.outstanding = self.outstanding.saturating_sub(newest - before.entry);
-            return Ok(newest < info.newest || before.state < number);
         }
-        let bytes = tokio::task::spawn_blocking(move || {
-            let plain = state_bytes(info)?;
-            seal(&key, &list, &signing, Content::Info, number, &plain)
+        let newest = info.newest;
+        let (sent, batch, state) = tokio::task::spawn_blocking(move || {
+            let (sent, batch) = if before.entry < newest {
+                let (sent, batch) = lock.entries(entries)?;
+                (sent, Some(batch))
+            } else {
+                (newest, None)
+            };
+            // The state comes last, so it never names an entry that is not there.
+            let state = (sent == newest)
+                .then(|| lock.state(info, number))
+                .transpose()?;
+            Ok::<_, Error>((sent, batch, state))
         })
         .await
         .map_err(|_| Error::Text("The daemon could not prepare a session copy."))??;
-        ask(client, Frame::new(Kind::Entry, bytes), Kind::Ok).await?;
-        self.server.entry(id.clone()).or_default().state = number;
-        self.outstanding = self.outstanding.saturating_sub(1);
-        Ok(false)
+        if let Some(batch) = batch {
+            ask(client, batch, Kind::Ok).await?;
+            self.server.entry(id.clone()).or_default().entry = sent;
+        }
+        let Some(state) = state else {
+            return Ok(newest - sent + 1);
+        };
+        if before.state < number {
+            ask(client, state, Kind::Ok).await?;
+            self.server.entry(id.clone()).or_default().state = number;
+        }
+        Ok(0)
     }
 }
 
-fn pack_entries(
-    key: &SessionKey,
-    list: &DeviceList,
-    signing: &SigningKey,
-    entries: Vec<Entry>,
-) -> Result<(u64, Frame), Error> {
-    let mut batch = Vec::new();
-    let mut newest = None;
-    for entry in entries {
-        let plain = entry_bytes(&entry)?;
-        let bytes = seal(key, list, signing, Content::Entry, entry.number, &plain)?;
-        if bytes.len() + 4 > limits::PAGE && batch.is_empty() {
-            return Ok((entry.number, Frame::new(Kind::Entry, bytes)));
+fn behind(error: &Error) -> String {
+    format!("The copy is behind. {error}")
+}
+
+/// What is needed to lock parts of one session.
+struct Lock {
+    key: SessionKey,
+    list: DeviceList,
+    signing: SigningKey,
+}
+
+impl Lock {
+    /// As many as fit into one frame, and the number of the last one.
+    fn entries(&self, entries: Vec<Entry>) -> Result<(u64, Frame), Error> {
+        let mut batch = Vec::new();
+        let mut newest = None;
+        for entry in entries {
+            let plain = entry_bytes(&entry)?;
+            let bytes = self.seal(Content::Entry, entry.number, &plain)?;
+            if bytes.len() + 4 > limits::PAGE && batch.is_empty() {
+                return Ok((entry.number, Frame::new(Kind::Entry, bytes)));
+            }
+            if batch.len() + bytes.len() + 4 > limits::PAGE {
+                break;
+            }
+            put_part(&mut batch, &bytes);
+            newest = Some(entry.number);
         }
-        if batch.len() + bytes.len() + 4 > limits::PAGE {
-            break;
-        }
-        put_part(&mut batch, &bytes);
-        newest = Some(entry.number);
+        let newest = newest.ok_or(Error::Text(
+            "An entry is missing from the machine’s history.",
+        ))?;
+        Ok((newest, Frame::new(Kind::EntryBatch, batch)))
     }
-    let newest = newest.ok_or(Error::Text(
-        "An entry is missing from the machine’s history.",
-    ))?;
-    Ok((newest, Frame::new(Kind::EntryBatch, batch)))
+
+    fn state(&self, info: SessionInfo, number: u64) -> Result<Frame, Error> {
+        let bytes = self.seal(Content::Info, number, &state_bytes(info)?)?;
+        Ok(Frame::new(Kind::Entry, bytes))
+    }
+
+    fn seal(&self, kind: Content, number: u64, plain: &[u8]) -> Result<Vec<u8>, Error> {
+        let sealed = SealedEntry::lock(&self.key, kind, number, plain, &self.list, &self.signing)?;
+        Ok(sealed.to_bytes())
+    }
 }
 
 async fn session_key(daemon: &Daemon, pairing: &Pairing, id: &Id) -> Result<SessionKey, Error> {
@@ -362,17 +475,6 @@ fn state_bytes(mut info: SessionInfo) -> Result<Vec<u8>, Error> {
     Ok(plain)
 }
 
-fn seal(
-    key: &SessionKey,
-    list: &DeviceList,
-    signing: &SigningKey,
-    kind: Content,
-    number: u64,
-    plain: &[u8],
-) -> Result<Vec<u8>, Error> {
-    Ok(SealedEntry::lock(key, kind, number, plain, list, signing)?.to_bytes())
-}
-
 async fn inventory(client: &mut Client) -> Result<BTreeMap<Id, CopyHead>, Error> {
     let mut cursor = Vec::new();
     let mut all = BTreeMap::new();
@@ -397,7 +499,15 @@ async fn inventory(client: &mut Client) -> Result<BTreeMap<Id, CopyHead>, Error>
             let state = fields.number()?;
             fields.take(KeyName::LENGTH)?;
             fields.end()?;
-            all.insert(id, CopyHead { entry, state });
+            let split = false;
+            all.insert(
+                id,
+                CopyHead {
+                    entry,
+                    state,
+                    split,
+                },
+            );
             count += 1;
         }
         if !page.more {

@@ -50,6 +50,16 @@ pub struct Pairing {
 pub struct CopyHead {
     pub entry: u64,
     pub state: u64,
+    /// See [`DaemonStore::split_copy`].
+    pub split: bool,
+}
+
+fn copy_head(row: &rusqlite::Row<'_>) -> rusqlite::Result<CopyHead> {
+    Ok(CopyHead {
+        entry: to_number(row.get(0)?),
+        state: to_number(row.get(1)?),
+        split: row.get(2)?,
+    })
 }
 
 impl DaemonStore {
@@ -94,6 +104,7 @@ impl DaemonStore {
         self.change(Safety::OnDisk, |db| {
             db.execute("DELETE FROM remote_pairing", [])?;
             db.execute("DELETE FROM session_keys", [])?;
+            db.execute("UPDATE sessions SET copy_split = 0 WHERE copy_split", [])?;
             if let Some(pairing) = pairing {
                 db.execute(
                     "INSERT INTO remote_pairing VALUES (1, ?, ?, ?, ?, NULL)",
@@ -150,33 +161,60 @@ impl DaemonStore {
         })
     }
 
-    pub fn unfinished_commands(&self) -> Result<u64> {
-        let count = self.db.query_row(
-            "SELECT count(*) FROM seen_commands WHERE unfinished",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(to_number(count))
+    /// How many commands an earlier daemon began and never finished. Call this
+    /// before the first command. They count until [`Self::lost_commands_shown`].
+    pub fn lost_commands(&mut self) -> Result<u64> {
+        self.change(Safety::OnDisk, |db| {
+            db.execute(
+                "UPDATE seen_commands SET unfinished = 2 WHERE unfinished",
+                [],
+            )?;
+            let sql = "SELECT count(*) FROM seen_commands WHERE unfinished";
+            Ok(to_number(db.query_row(sql, [], |row| row.get(0))?))
+        })
     }
 
+    /// The user knows it now. What runs at the moment still counts.
+    pub fn lost_commands_shown(&mut self) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            let sql = "UPDATE seen_commands SET unfinished = 0 WHERE unfinished AND unfinished = 2";
+            db.execute(sql, [])?;
+            Ok(())
+        })
+    }
+
+    /// All sessions. The one that changed last comes first.
     pub fn copy_heads(&self) -> Result<Vec<(Id, CopyHead)>> {
         let mut read = self.db.prepare_cached(
-            "SELECT id, newest, copy_number FROM sessions WHERE NOT deleting ORDER BY id",
+            "SELECT newest, copy_number, copy_split, id FROM sessions WHERE NOT deleting
+             ORDER BY changed DESC, key DESC",
         )?;
-        let rows = read.query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                CopyHead {
-                    entry: to_number(row.get(1)?),
-                    state: to_number(row.get(2)?),
-                },
-            ))
-        })?;
+        let rows = read.query_map([], |row| Ok((row.get(3)?, copy_head(row)?)))?;
         rows.map(|row| {
             let (id, head) = row?;
             Ok((to_id(id)?, head))
         })
         .collect()
+    }
+
+    pub fn copy_head(&self, session: &Id) -> Result<Option<CopyHead>> {
+        let mut read = self.db.prepare_cached(
+            "SELECT newest, copy_number, copy_split FROM sessions WHERE id = ? AND NOT deleting",
+        )?;
+        Ok(read.query_row([session.as_str()], copy_head).optional()?)
+    }
+
+    /// The server has more of this session than this machine. New entries here
+    /// get numbers that the server knows with another text, so nothing of the
+    /// session may be sent any more with this pairing.
+    pub fn split_copy(&mut self, session: &Id) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            db.execute(
+                "UPDATE sessions SET copy_split = 1 WHERE id = ?",
+                [session.as_str()],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn copy_state(&mut self, session: &Id) -> Result<Option<(SessionInfo, u64)>> {
