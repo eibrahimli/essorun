@@ -11,10 +11,7 @@ use std::{
 
 use essorun_agent::AgentKind;
 use essorun_core::{
-    api::{
-        AgentStatus, Moment, NewSession, Problem, ProjectSettings, Reply, Request, SessionInfo,
-        Status,
-    },
+    api::{AgentStatus, Moment, NewSession, Problem, ProjectSettings, Reply, Request, SessionInfo},
     id::Id,
 };
 use essorun_store::daemon::{Details, Planned, Recovery, Removed, Started};
@@ -27,7 +24,9 @@ use tokio::{
 
 use crate::{
     hub::Hub,
-    log, point,
+    log,
+    machine_news::Environment,
+    point,
     session::{self, Command, Session, no_session, stopping},
     short_visit, words,
 };
@@ -221,6 +220,7 @@ impl Daemon {
                 most,
             } => self.read(&session, after, most).await,
             Request::Follow { .. } => other("this line cannot be used to follow a session"),
+            Request::Watch => other("this line cannot be used to watch a machine"),
             Request::AddFile {
                 id,
                 name,
@@ -319,6 +319,11 @@ impl Daemon {
                 self.ask_session(&session, |reply| Command::Delete { anyway, reply })
                     .await
             }
+            Request::DeleteReviewed(review) => {
+                let id = review.session.clone();
+                self.ask_session(&id, |reply| Command::DeleteReviewed { review, reply })
+                    .await
+            }
             Request::AddJob(job) => self.add_job(job).await,
             Request::Jobs => self.jobs().await,
             Request::ChangeJob(job) => self.change_job(job).await,
@@ -366,6 +371,10 @@ impl Daemon {
     }
 
     async fn status(&self) -> Reply {
+        Reply::Status(self.hub.status(self.environment().await))
+    }
+
+    pub(crate) async fn environment(&self) -> Environment {
         let mut agents = Vec::new();
         for kind in AgentKind::ALL {
             agents.push(AgentStatus {
@@ -374,19 +383,10 @@ impl Daemon {
                 problem: self.hub.check_agent(kind).await.err(),
             });
         }
-        let (working, open) = self.hub.places.count();
-        let mut warnings = locked(&self.hub.warnings).clone();
-        warnings.extend(self.hub.agents.warning());
+        let mut warnings: Vec<_> = self.hub.agents.warning().into_iter().collect();
         warnings.extend(self.hub.disk_warning());
         warnings.extend(self.clock_warnings().await);
-        let small = |number| u32::try_from(number).unwrap_or(u32::MAX);
-        Reply::Status(Status {
-            version: env!("CARGO_PKG_VERSION").into(),
-            agents,
-            sessions_working: small(working),
-            sessions_open: small(open),
-            warnings,
-        })
+        Environment { agents, warnings }
     }
 
     async fn agent_settings(&self, agent: &str) -> Reply {

@@ -46,7 +46,6 @@ The [drawings of the apps](ui.md) also contain these suggestions. Which of them 
 - Making a new recovery key asks for the screen lock, fingerprint or password of the device first.
 - Each of the four [notifications](security.md#notifications) can be turned off, and the Mac shows them too.
 - Jobs have the buttons **Run now**, **Run again** and **Edit**. The daemon has to support them.
-- When an agent cannot start, the app offers another agent.
 - The page of a machine shows its safety check, its free disk space and which agents are signed in. The daemon has to report this.
 - While the server does not answer, the app tries again every few seconds.
 - A new session starts in a mode that asks before risky steps: Workspace access for Codex, Accept edits for Claude Code and Antigravity CLI, Auto Edit for Gemini CLI, and Ask for OpenCode. The normal mode of OpenCode, Build, asks almost nothing.

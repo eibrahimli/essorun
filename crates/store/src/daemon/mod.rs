@@ -20,6 +20,8 @@ mod attachments;
 mod history;
 mod jobs;
 mod messages;
+mod news;
+pub use news::Mark;
 mod programs;
 mod projects;
 mod recovery;
@@ -94,6 +96,7 @@ pub struct DaemonStore {
     db: Connection,
     /// A deleted text can still be in the write-ahead file.
     text_left: bool,
+    observer: Option<news::Observer>,
 }
 
 impl DaemonStore {
@@ -101,7 +104,11 @@ impl DaemonStore {
         let db = file::open(file, &STEPS)?;
         // Perhaps the last daemon was killed before it could empty that file.
         let text_left = true;
-        Ok(Self { db, text_left })
+        Ok(Self {
+            db,
+            text_left,
+            observer: None,
+        })
     }
 
     /// A second connection, so that reading a long history never waits for the
@@ -109,7 +116,11 @@ impl DaemonStore {
     pub fn open_to_read(file: &Path) -> Result<Self> {
         let db = file::open_to_read(file)?;
         let text_left = false;
-        Ok(Self { db, text_left })
+        Ok(Self {
+            db,
+            text_left,
+            observer: None,
+        })
     }
 
     /// Lets a test see what happens when the disk is full.
@@ -127,7 +138,26 @@ impl DaemonStore {
         safety: Safety,
         work: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        file::change(&mut self.db, safety, work)
+        if let Some(observer) = &self.observer {
+            let (result, marks) = file::change(&mut self.db, safety, |db| {
+                let result = work(db)?;
+                Ok((result, news::marks(db)?))
+            })?;
+            if !marks.is_empty() {
+                observer(marks);
+            }
+            Ok(result)
+        } else {
+            file::change(&mut self.db, safety, work)
+        }
+    }
+
+    /// Makes several reads see the same version of the database.
+    pub fn read_together<T>(&self, read: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let view = self.db.unchecked_transaction()?;
+        let result = read(self)?;
+        view.commit()?;
+        Ok(result)
     }
 
     /// Call this again and again: a deleted text stays in the write-ahead file when

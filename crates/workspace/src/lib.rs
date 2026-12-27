@@ -254,6 +254,11 @@ impl Project {
         place::unmerged(self, workspace).await
     }
 
+    /// Counts paths changed since the start of the session in a throwaway index.
+    pub async fn changed_files(&self, workspace: &Workspace, own_checkout: bool) -> Result<u32> {
+        place::changed_files(self, workspace, own_checkout).await
+    }
+
     /// Commits changes on the workspace branch as the user of this machine.
     /// Uses saved work when there is a picture of the run. Copied files and
     /// nested Git projects are left out. Returns `None` when nothing changed.

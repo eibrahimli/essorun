@@ -81,6 +81,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0069](0069-open-with-the-tabs-of-last-time.md) | The Mac app opens with the parts and tabs of last time | The user goes on where they stopped |
 | [0070](0070-a-reason-stops-the-agent.md) | A denial with a reason stops the agent | It reads the reason at once |
 | [0071](0071-one-row-below-the-box.md) | In a narrow part, the row below the box stays one row | The permission mode shows only its lock |
+| [0073](0073-offer-the-other-agent.md) | When an agent cannot start, the app offers another one | The work can go on, and the user makes the choice |
 
 ## Adding a decision
 

@@ -24,7 +24,7 @@ use crate::{
     git::{self, Git, Input, line, problem},
     newest::{Start, newest},
     remove_tree,
-    stage::{LeftOut, check_out, is_sparse, look, mark_submodules},
+    stage::{self, LeftOut, check_out, is_sparse, look, mark_submodules},
     to_the_end,
     work::Work,
 };
@@ -569,6 +569,39 @@ pub async fn unmerged(project: &Project, workspace: &Workspace) -> Result<Unmerg
             .await?;
     }
     Ok(Unmerged { commits, files })
+}
+
+pub async fn changed_files(
+    project: &Project,
+    workspace: &Workspace,
+    own_checkout: bool,
+) -> Result<u32> {
+    let folder = real(&workspace.folder)?;
+    if folder != workspace.folder || !folder.symlink_metadata()?.is_dir() {
+        return Err(not_ours(workspace));
+    }
+    let (own, head) = if own_checkout {
+        let checkout = Checkout::open(&folder).await?;
+        if checkout.folder != project.folder || checkout.common != project.git_folder {
+            return Err(not_ours(workspace));
+        }
+        let [own, _] = Checkout::git_folders(&folder).await?;
+        (own, checkout.commit)
+    } else {
+        let own = find(project, workspace)?;
+        let git = Git::local(&own);
+        let mut command = git.command(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+        git::background(&mut command);
+        let head = git::run(command, Input::Nothing).await?;
+        if !head.status.success() {
+            return Err(problem("find the current commit", &head.errors));
+        }
+        (own, line(&head.output))
+    };
+    if is_sparse(&own).await? {
+        return Err(other("the workspace is a sparse checkout".into()));
+    }
+    stage::changed_files(project, &folder, &own, &workspace.start, &head).await
 }
 
 pub async fn commit(
