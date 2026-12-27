@@ -84,6 +84,19 @@ fn problem(error: Error) -> Problem {
     }
 }
 
+/// Gives a piece of the reserve back to the disk. `false` when nothing is left.
+fn shorten(reserve: &Path) -> bool {
+    let Ok(left) = fs::metadata(reserve).map(|file| file.len()) else {
+        return false;
+    };
+    left > 0
+        && OpenOptions::new()
+            .write(true)
+            .open(reserve)
+            .and_then(|file| file.set_len(left.saturating_sub(limits::RESERVE_PIECE)))
+            .is_ok()
+}
+
 impl Db {
     pub fn open(folder: &Path) -> io::Result<Self> {
         let path = folder.join("server.db");
@@ -170,13 +183,17 @@ impl Db {
 
     fn prepare_reserve(&self) {
         let path = self.reserve_path();
-        if path.exists() || self.free().unwrap_or(0) < limits::DISK_FLOOR + limits::DISK_RESERVE {
+        let left = fs::metadata(&path).map_or(0, |file| file.len());
+        if left == limits::DISK_RESERVE
+            || self.free().unwrap_or(0) < limits::DISK_FLOOR + limits::DISK_RESERVE
+        {
             return;
         }
         let result = (|| -> io::Result<()> {
             let mut file = OpenOptions::new()
-                .create_new(true)
+                .create(true)
                 .write(true)
+                .truncate(true)
                 .mode(0o600)
                 .open(&path)?;
             let zeros = [0; limits::RESERVE_CHUNK];
@@ -256,13 +273,16 @@ impl Db {
             tx.commit()?;
             Ok(result)
         };
-        match apply() {
-            Err(error) if critical && error.sqlite_error_code() == Some(ErrorCode::DiskFull) => {
-                let _ = fs::remove_file(reserve);
-                apply().map_err(problem)
-            }
-            result => result.map_err(problem),
+        let mut result = apply();
+        while critical
+            && result
+                .as_ref()
+                .is_err_and(|error| error.sqlite_error_code() == Some(ErrorCode::DiskFull))
+            && shorten(&reserve)
+        {
+            result = apply();
         }
+        result.map_err(problem)
     }
 
     pub fn close_for_restore(&mut self) -> Result<(), Problem> {
@@ -624,13 +644,31 @@ impl Db {
         };
         self.room_in_wal(0, limits::COPY_WAL_LIMIT)?;
         self.change(false, |tx| {
-            let entries = tx.execute(
-                "DELETE FROM entries WHERE machine = ?1 AND session = ?2 AND number IN
-                    (SELECT number FROM entries WHERE machine = ?1 AND session = ?2 ORDER BY number LIMIT ?3)",
-                params![machine, session, limits::DELETE_BATCH as i64],
-            )?;
+            let mut entries = 0;
+            let mut bytes = 0;
+            let mut last: Option<[u8; 8]> = None;
+            {
+                let mut query = tx.prepare_cached(
+                    "SELECT number, length(bytes) FROM entries
+                     WHERE machine = ?1 AND session = ?2 ORDER BY number LIMIT ?3",
+                )?;
+                let mut rows = query.query(params![machine, session, limits::DELETE_BATCH as i64])?;
+                while bytes < limits::DELETE_BYTES
+                    && let Some(row) = rows.next()?
+                {
+                    last = Some(row.get(0)?);
+                    bytes += row.get::<_, i64>(1)?.unsigned_abs();
+                    entries += 1;
+                }
+            }
+            if let Some(last) = last {
+                tx.execute(
+                    "DELETE FROM entries WHERE machine = ?1 AND session = ?2 AND number <= ?3",
+                    params![machine, session, last],
+                )?;
+            }
             let left = limits::DELETE_BATCH - entries;
-            if left > 0 {
+            if left > 0 && bytes < limits::DELETE_BYTES {
                 let envelopes = tx.execute(
                     "DELETE FROM envelopes WHERE machine = ?1 AND session = ?2 AND key IN
                         (SELECT key FROM envelopes WHERE machine = ?1 AND session = ?2 ORDER BY key LIMIT ?3)",

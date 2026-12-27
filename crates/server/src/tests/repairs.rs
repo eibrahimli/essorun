@@ -65,20 +65,20 @@ async fn raw(stream: TcpStream, address: SocketAddr, key: &SigningKey) -> Raw {
 }
 
 #[cfg(target_os = "linux")]
-async fn from_address(last: u8, address: SocketAddr) -> std::io::Result<TcpStream> {
+pub(super) async fn from_address(last: u8, address: SocketAddr) -> std::io::Result<TcpStream> {
     let socket = TcpSocket::new_v4()?;
     socket.bind(SocketAddr::from(([127, 0, 0, last], 0)))?;
     socket.connect(address).await
 }
 
-struct Setup {
-    folder: tempfile::TempDir,
-    running: Running,
-    members: Members,
-    owner: Client,
+pub(super) struct Setup {
+    pub(super) folder: tempfile::TempDir,
+    pub(super) running: Running,
+    pub(super) members: Members,
+    pub(super) owner: Client,
 }
 
-async fn setup() -> Setup {
+pub(super) async fn setup() -> Setup {
     let folder = private_folder();
     let running = Running::start(folder.path()).await;
     let members = Members::start(folder.path(), &running).await;
@@ -91,7 +91,7 @@ async fn setup() -> Setup {
     }
 }
 
-fn sealed(
+pub(super) fn sealed(
     members: &Members,
     machine: &Person,
     key: &SessionKey,
@@ -104,7 +104,7 @@ fn sealed(
         .to_bytes()
 }
 
-async fn with_machine(s: &mut Setup) -> (Person, Client, Id, SessionKey) {
+pub(super) async fn with_machine(s: &mut Setup) -> (Person, Client, Id, SessionKey) {
     let machine = Person::new(MemberKind::Machine);
     s.members.add(&mut s.owner, &machine).await;
     let mut writer = s.members.ready(&machine, s.running.address).await;
@@ -313,7 +313,7 @@ async fn many_news_leave_the_request_and_connection_alive() {
     );
 }
 
-fn say(members: &Members, machine: &Person, text: String) -> Vec<u8> {
+pub(super) fn say(members: &Members, machine: &Person, text: String) -> Vec<u8> {
     Command {
         id: Id::random(),
         from: members.owner.keys.id().signer,
@@ -506,19 +506,18 @@ async fn admission_and_a_replaced_machine_cut_old_connections() {
 // A Mac has only one address of its own at first, and this needs several.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_pairing_slot_has_one_device_and_addresses_have_a_share() {
+async fn a_pairing_slot_has_one_device_and_the_own_machine_has_a_share() {
     let mut s = setup().await;
     let other = Person::new(MemberKind::Computer);
     s.members.add(&mut s.owner, &other).await;
     let mut other = other.connect(s.running.address).await;
-    for number in 0..=crate::limits::PAIRS {
+    for number in 0..=crate::limits::PAIRS_PER_ADDRESS {
         let person = Person::new(MemberKind::Phone);
         let code = PairingCode::random();
         let slot = code.slot().as_str().as_bytes().to_vec();
         let key = &person.keys.signing;
-        // The extra offer from the first address must leave room for the rest.
-        let address = 2 + number.saturating_sub(1) / crate::limits::PAIRS_PER_ADDRESS;
-        let stream = from_address(address as u8, s.running.address)
+        // One machine has many loopback addresses, and they count as one.
+        let stream = from_address(2 + number as u8, s.running.address)
             .await
             .unwrap();
         let mut peer = Client::authenticate(stream, s.running.address, key)
@@ -551,23 +550,6 @@ async fn a_pairing_slot_has_one_device_and_addresses_have_a_share() {
             .await;
         }
     }
-    let person = Person::new(MemberKind::Phone);
-    let code = PairingCode::random();
-    let stream = from_address(42, s.running.address).await.unwrap();
-    let mut peer = Client::authenticate(stream, s.running.address, &person.keys.signing)
-        .await
-        .unwrap();
-    problem(
-        &mut peer,
-        Kind::Offer,
-        [
-            code.slot().as_str().as_bytes(),
-            &person.known.offer(&code).unwrap(),
-        ]
-        .concat(),
-        Problem::Busy,
-    )
-    .await;
 }
 
 #[tokio::test]

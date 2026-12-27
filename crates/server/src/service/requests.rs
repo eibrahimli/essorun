@@ -133,7 +133,7 @@ impl Service {
                     Some(data(self.db.confirmations()?))
                 }
                 (Access::Unknown, Offer) => {
-                    self.offer(signer, self.sockets[&peer].address, frame.body)?;
+                    self.offer(signer, self.sockets[&peer].group(), frame.body)?;
                     Some(done())
                 }
                 (Access::Device(_), TakeOffer | PairWelcome) => Some(self.welcome(signer, frame)?),
@@ -413,7 +413,12 @@ impl Service {
         Ok(())
     }
 
-    fn offer(&mut self, signer: Signer, address: IpAddr, body: Vec<u8>) -> Result<(), Problem> {
+    pub(super) fn offer(
+        &mut self,
+        signer: Signer,
+        address: IpAddr,
+        body: Vec<u8>,
+    ) -> Result<(), Problem> {
         let mut fields = Fields::new(&body);
         let slot = fields.id()?;
         let offer = fields.rest();
@@ -535,7 +540,7 @@ impl Service {
         if self
             .routes
             .values()
-            .filter(|route| route.signer == signer)
+            .filter(|route| route.signer == signer && route.machine == machine)
             .count()
             >= limits::COMMANDS_PER_DEVICE
         {
