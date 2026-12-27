@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{id::Id, schedule::Schedule};
+use crate::{id::Id, name::Name, schedule::Schedule};
 
 /// A moment, in milliseconds since 1970 (UTC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -176,9 +176,20 @@ pub enum Request {
     deny_unknown_fields
 )]
 pub enum LocalRequest {
-    PairStart { server: SocketAddr },
-    PairWait { ticket: Id },
-    PairAgree { ticket: Id },
+    PairStart {
+        server: SocketAddr,
+        /// How the devices show this machine. Without it, the daemon takes the
+        /// name that the machine has in its network.
+        #[serde(default)]
+        name: Option<Name>,
+    },
+    PairWait {
+        ticket: Id,
+    },
+    /// When it does not work, it can be asked again until the pairing ends.
+    PairAgree {
+        ticket: Id,
+    },
     Unpair,
 }
 

@@ -3,7 +3,7 @@
 use std::{net::SocketAddr, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand};
-use essorun_core::id::Id;
+use essorun_core::{id::Id, name::Name};
 
 /// Runs coding agents on this machine and lets you talk to them.
 ///
@@ -109,8 +109,12 @@ pub enum Command {
     Pair {
         #[arg(long, value_name = "ADDRESS:PORT")]
         server: SocketAddr,
+        /// How your devices show this machine. Without it, its host name counts
+        #[arg(long, value_parser = |text: &str| Name::new(text))]
+        name: Option<Name>,
     },
-    /// Forget the pairing on this machine
+    /// Forget the pairing on this machine. A computer still has to remove the
+    /// machine from the list of your devices
     Unpair,
     /// Install the connectors, with which Essorun talks to the agents
     #[command(subcommand)]

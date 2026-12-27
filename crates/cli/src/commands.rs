@@ -13,6 +13,7 @@ use essorun_core::{
         Status,
     },
     id::Id,
+    name::Name,
 };
 
 use crate::{
@@ -147,7 +148,7 @@ pub async fn run(arguments: Arguments) -> Result<()> {
         Command::Job(command) => tool.job(command).await,
         Command::Agents => tool.agents().await,
         Command::Status => tool.status().await,
-        Command::Pair { server } => tool.pair(server).await,
+        Command::Pair { server, name } => tool.pair(server, name).await,
         Command::Unpair => tool.unpair().await,
         Command::Connectors(ConnectorsCommand::Install) => connectors::install(&tool.line).await,
         Command::Daemon(command) => service::run(command, &tool.line).await,
@@ -429,7 +430,7 @@ impl Tool {
         Ok(())
     }
 
-    async fn pair(&self, server: SocketAddr) -> Result<()> {
+    async fn pair(&self, server: SocketAddr, name: Option<Name>) -> Result<()> {
         if !can_confirm() {
             return Err(Trouble::text(
                 "pairing needs a terminal so you can compare and confirm the words",
@@ -439,7 +440,10 @@ impl Tool {
             ticket,
             code,
             words,
-        } = self.line.local(&LocalRequest::PairStart { server }).await?
+        } = self
+            .line
+            .local(&LocalRequest::PairStart { server, name })
+            .await?
         else {
             return Err(strange());
         };
@@ -458,14 +462,28 @@ impl Tool {
         };
         screen::line("Compare these words after adding the machine.");
         screen::line(&words);
-        if !confirm("Do the six words match? Type yes to connect this machine. ") {
-            return Err(Trouble::text("the new pairing was not confirmed"));
+        let mut question = "Do the six words match? Type yes to connect this machine. ";
+        while confirm(question) {
+            let ticket = ticket.clone();
+            match self.line.local(&LocalRequest::PairAgree { ticket }).await {
+                Ok(Reply::Done) => {
+                    screen::line("This machine is paired.");
+                    return Ok(());
+                }
+                Ok(_) => return Err(strange()),
+                // Nothing is lost: the words stay the same.
+                Err(Trouble::Problem(problem)) => {
+                    let why = crate::sentence(&problem.to_string());
+                    screen::line(&format!("It did not work. {why}"));
+                    question = "Type yes to try it again. ";
+                }
+                Err(trouble) => return Err(trouble),
+            }
         }
-        match self.line.local(&LocalRequest::PairAgree { ticket }).await? {
-            Reply::Done => screen::line("This machine is paired."),
-            _ => return Err(strange()),
-        }
-        Ok(())
+        Err(Trouble::text(
+            "this machine is not paired. Your other device has added it already, so remove it \
+             there with a computer",
+        ))
     }
 
     async fn unpair(&self) -> Result<()> {
@@ -476,7 +494,10 @@ impl Tool {
         if self.json {
             screen::json(&reply);
         } else {
-            screen::line("This machine forgot its pairing.");
+            screen::line("This machine forgot its pairing and takes no more commands.");
+            screen::line(
+                "It is still in the list of your devices. Remove it there with a computer.",
+            );
         }
         Ok(())
     }

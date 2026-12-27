@@ -32,7 +32,16 @@ pub(super) struct Attempt {
     known: Known,
     code: PairingCode,
     until: Instant,
-    welcome: Mutex<Option<UnconfirmedWelcome>>,
+    /// The locked welcome, once it is here. It stays until the pairing is saved.
+    welcome: Mutex<Option<Vec<u8>>>,
+}
+
+/// The first part of a name such as `studio.local`.
+fn name_of_machine() -> Name {
+    let host = nix::unistd::gethostname().unwrap_or_default();
+    let host = host.to_string_lossy();
+    let first = host.split('.').next().unwrap_or_default();
+    Name::new(first).unwrap_or_else(|_| Name::new("Machine").expect("a short name"))
 }
 
 impl Remote {
@@ -42,7 +51,10 @@ impl Remote {
 
     async fn pair(&self, db: &Database, request: LocalRequest) -> Result<Reply, Error> {
         match request {
-            LocalRequest::PairStart { server } => self.offer(server).await,
+            LocalRequest::PairStart { server, name } => {
+                self.offer(server, name.unwrap_or_else(name_of_machine))
+                    .await
+            }
             LocalRequest::PairWait { ticket } => self.wait_for_welcome(&ticket).await,
             LocalRequest::PairAgree { ticket } => self.agree(db, &ticket).await,
             LocalRequest::Unpair => {
@@ -56,14 +68,14 @@ impl Remote {
         }
     }
 
-    async fn offer(&self, server: SocketAddr) -> Result<Reply, Error> {
+    async fn offer(&self, server: SocketAddr, name: Name) -> Result<Reply, Error> {
         let mut pending = self.pending.lock().await;
         let keys = DeviceKeys::random();
         let known = Known {
             id: Id::random(),
             device: keys.id(),
             kind: MemberKind::Machine,
-            name: Name::new("Machine").expect("a short name"),
+            name,
         };
         let code = PairingCode::random();
         let mut client = super::connect(server, &keys.signing).await?;
@@ -104,30 +116,31 @@ impl Remote {
     async fn wait_for_welcome(&self, ticket: &Id) -> Result<Reply, Error> {
         let attempt = self.attempt(ticket).await?;
         let mut saved = attempt.welcome.lock().await;
-        if saved.is_none() {
-            *saved = Some(
-                timeout_at(attempt.until, attempt.welcome())
+        let welcome = match saved.as_ref() {
+            Some(bytes) => attempt.open(bytes)?,
+            None => {
+                let (bytes, welcome) = timeout_at(attempt.until, attempt.welcome())
                     .await
-                    .map_err(|_| Error::Text(EXPIRED))??,
-            );
-        }
-        let words = saved
-            .as_ref()
-            .expect("the welcome arrived")
-            .words()
-            .to_owned();
-        Ok(Reply::PairWords { words })
+                    .map_err(|_| Error::Text(EXPIRED))??;
+                *saved = Some(bytes);
+                welcome
+            }
+        };
+        Ok(Reply::PairWords {
+            words: welcome.words().to_owned(),
+        })
     }
 
     async fn agree(&self, db: &Database, ticket: &Id) -> Result<Reply, Error> {
         let attempt = self.attempt(ticket).await?;
-        let welcome = attempt
-            .welcome
-            .try_lock()
-            .map_err(|_| Error::Text(NOT_AGREED))?
-            .take()
-            .ok_or(Error::Text(NOT_AGREED))?
-            .user_agreed();
+        // The other device has added this machine already. So when something goes
+        // wrong here, the user can say yes again.
+        let welcome = {
+            let saved = attempt.welcome.try_lock();
+            let saved = saved.map_err(|_| Error::Text(NOT_AGREED))?;
+            let bytes = saved.as_ref().ok_or(Error::Text(NOT_AGREED))?;
+            attempt.open(bytes)?.user_agreed()
+        };
         let mut client = super::connect(attempt.server, &attempt.keys.signing).await?;
         let links = Links::read(&mut client, 0).await?;
         let list = welcome.join(&attempt.keys, &links.view(), None)?.list;
@@ -160,7 +173,11 @@ impl Remote {
 }
 
 impl Attempt {
-    async fn welcome(&self) -> Result<UnconfirmedWelcome, Error> {
+    fn open(&self, bytes: &[u8]) -> Result<UnconfirmedWelcome, Error> {
+        Ok(Welcome::open(&self.code, &self.known, bytes)?)
+    }
+
+    async fn welcome(&self) -> Result<(Vec<u8>, UnconfirmedWelcome), Error> {
         let slot = self.code.slot();
         let mut client = None;
         loop {
@@ -170,7 +187,10 @@ impl Attempt {
             };
             let frame = Frame::new(Kind::TakeWelcome, slot.as_str().as_bytes().to_vec());
             match ask(peer, frame, Kind::Data).await {
-                Ok(bytes) => return Ok(Welcome::open(&self.code, &self.known, &bytes)?),
+                Ok(bytes) => {
+                    let welcome = self.open(&bytes)?;
+                    return Ok((bytes, welcome));
+                }
                 Err(Error::Server(Problem::Missing)) => {}
                 // The server cuts the offer connection when its role changes.
                 Err(Error::Wire(
