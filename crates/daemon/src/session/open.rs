@@ -16,6 +16,7 @@ use essorun_store::daemon::{Details, Program};
 use essorun_workspace::{Checkout, Project};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use super::prepare::{Git, workspace_of};
 use crate::{
     folders,
     hub::{Hub, OpenWorkspace},
@@ -116,7 +117,7 @@ fn with_start_times(numbers: &[i32]) -> Vec<Program> {
 
 /// Starts the agent and opens the conversation, or continues it. The errors are
 /// texts for the user. When this is dropped, the agent is killed.
-pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
+pub async fn agent(hub: Arc<Hub>, git: Git, details: Details) -> Result<Live, String> {
     let info = &details.info;
     let text = |error: Error| error.to_string();
     let kind = AgentKind::from_id(&info.agent).ok_or("Essorun does not know this agent")?;
@@ -128,9 +129,23 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
     let (rules, read_only) = if info.new_worktree {
         let project = open_project(&hub, &info.project, Needs::Nothing).await;
         let project = project.map_err(|error| error.to_string())?;
-        (project.read(start, file).await, vec![project.git_folder])
+        let rules = project.read(start, file).await;
+        let read_only = vec![project.git_folder.clone()];
+        let workspace = workspace_of(&details);
+        essorun_workspace::spawn(async move {
+            let _until_it_is_done = git.lock_owned().await;
+            project.protect_submodules(&workspace).await
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+        (rules, read_only)
     } else {
         let checkout = saved_checkout(&hub, &info.workspace).await?;
+        checkout
+            .check_for_nested_repositories()
+            .await
+            .map_err(|error| error.to_string())?;
         (
             checkout.read(&checkout.commit, file).await,
             checkout.git_paths,

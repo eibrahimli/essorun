@@ -24,7 +24,7 @@ use crate::{
     git::{self, Git, Input, line, problem},
     newest::{Start, newest},
     remove_tree,
-    stage::{check_out, look},
+    stage::{check_out, look, skip_submodules},
     to_the_end,
     work::Work,
 };
@@ -125,15 +125,19 @@ pub async fn open(folder: &Path, main_branch: Option<&str>, hidden: &[PathBuf]) 
 
 /// Git discovers the checkout only for queries that need its own HEAD or paths.
 async fn ask_here(folder: &Path, args: &[&str]) -> Result<Option<PathBuf>> {
+    let answer = git_here(folder, args).await?;
+    let output = answer.output.strip_suffix(b"\n").unwrap_or(&answer.output);
+    let path = PathBuf::from(OsStr::from_bytes(output));
+    Ok(answer.status.success().then_some(path))
+}
+
+async fn git_here(folder: &Path, args: &[&str]) -> Result<git::Answer> {
     let mut command = git::plain_command()?;
     let settings = git::environment(Path::new(""), &[]);
     command.envs(settings).env_remove("GIT_DIR");
     git::local_only(&mut command);
     command.args(args).current_dir(folder);
-    let answer = git::run(command, Input::Nothing).await?;
-    let output = answer.output.strip_suffix(b"\n").unwrap_or(&answer.output);
-    let path = PathBuf::from(OsStr::from_bytes(output));
-    Ok(answer.status.success().then_some(path))
+    git::run(command, Input::Nothing).await
 }
 
 /// The state and Git paths of the user's checkout, found without changing it.
@@ -193,6 +197,60 @@ impl Checkout {
             git_paths,
             common,
         })
+    }
+
+    /// Checks the index, HEAD and Git's worktree list without opening a nested repository.
+    pub async fn check_for_nested_repositories(&self) -> Result<()> {
+        let list = async |what, args: &[&str]| {
+            let answer = git_here(&self.folder, args).await?;
+            if !answer.status.success() {
+                return Err(problem(what, &answer.errors));
+            }
+            Ok(answer.output)
+        };
+        let index = ["ls-files", "--stage", "-z"];
+        let head = ["ls-tree", "-r", "-z", "--full-tree", "HEAD"];
+        for args in [index.as_slice(), head.as_slice()] {
+            let listing = list("list the submodules", args).await?;
+            if let Some(path) = git::parts(&listing).find_map(git::gitlink_path) {
+                let path = OsStr::from_bytes(path);
+                return Err(other(format!(
+                    "The submodule {path:?} is inside the project's folder. Use a new worktree."
+                )));
+            }
+        }
+        let args = ["worktree", "list", "--porcelain", "-z"];
+        let listing = list("list the worktrees", &args).await?;
+        let mut entries = git::parts(&listing).peekable();
+        while let Some(entry) = entries.next() {
+            let Some(path) = entry.strip_prefix(b"worktree ") else {
+                continue;
+            };
+            if entries.next_if_eq(&b"bare".as_slice()).is_some() {
+                continue;
+            }
+            let path = Path::new(OsStr::from_bytes(path));
+            let real = match path.canonicalize() {
+                Ok(real) => real,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if let Ok(inside) = real.strip_prefix(&self.folder)
+                && !inside.as_os_str().is_empty()
+            {
+                return Err(other(format!(
+                    "The worktree {inside:?} is inside the project's folder. Use a new worktree."
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Reads the project rules from a commit, where the agent cannot change them.
@@ -458,12 +516,15 @@ pub async fn submodules(project: &Project, commit: &str) -> Result<Vec<PathBuf>>
     let listing = Git::new(&project.git_folder)
         .run("list the submodules", &args)
         .await?;
-    let paths = git::parts(&listing).filter_map(|entry| {
-        let gitlink = entry.strip_prefix(b"160000 ")?;
-        let name = gitlink.splitn(2, |&byte| byte == b'\t').nth(1)?;
-        Some(PathBuf::from(OsStr::from_bytes(name)))
-    });
+    let paths = git::parts(&listing)
+        .filter_map(git::gitlink_path)
+        .map(|path| PathBuf::from(OsStr::from_bytes(path)));
     Ok(paths.collect())
+}
+
+pub async fn protect_submodules(project: &Project, workspace: &Workspace) -> Result<()> {
+    let own = find(project, workspace)?;
+    skip_submodules(&own, &own.join("index")).await
 }
 
 pub async fn unmerged(project: &Project, workspace: &Workspace) -> Result<Unmerged> {
@@ -552,6 +613,31 @@ pub async fn commit(
             return Ok(None);
         }
         work.keep_tree(&tree, &parent).await?;
+    }
+
+    // The trees are read from Git's objects. Neither the worktree nor a submodule is opened.
+    let links = [
+        "diff-tree",
+        "-r",
+        "--raw",
+        "--no-commit-id",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "-z",
+        &parent,
+        &tree,
+    ];
+    let changes = git
+        .run("check the submodules of the commit", &links)
+        .await?;
+    let changes_submodule = git::parts(&changes).step_by(2).any(|entry| {
+        let mut modes = entry.split(|&byte| byte == b' ');
+        modes.next() == Some(b":160000") || modes.next() == Some(b"160000")
+    });
+    if changes_submodule {
+        return Err(cannot(
+            "a submodule entry would change. Your work is still in the workspace".into(),
+        ));
     }
 
     // Saving a stop and writing the commit cannot overlap.

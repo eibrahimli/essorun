@@ -217,13 +217,21 @@ impl<'a> Fenced<'a> {
         if !index.symlink_metadata()?.is_file() {
             return Err(problem(what, b"its index is not a file"));
         }
-        let args = ["diff-index", "--cached", "--quiet", commit];
+        // Compare the index with the commit, including gitlinks. This does not read the worktree.
+        let args = [
+            "diff-index",
+            "--cached",
+            "--ignore-submodules=none",
+            "--quiet",
+            commit,
+        ];
         let mut check = Git::new(self.own).command(&args)?;
         check.env("GIT_INDEX_FILE", &index);
         let answer = git::run(check, Input::Nothing).await?;
         if !answer.status.success() {
             return Err(problem(what, &answer.errors));
         }
+        skip_submodules(self.own, &index).await?;
         Ok(fs::rename(index, self.own.join("index"))?)
     }
 
@@ -281,6 +289,41 @@ pub async fn check_out(project: &Project, folder: &Path, own: &Path, commit: &st
     git.adopt_index(what, commit).await
 }
 
+/// Marks gitlinks in a trusted index without opening the worktree.
+pub async fn skip_submodules(own: &Path, index: &Path) -> Result<()> {
+    let git = Git::local(own);
+    let command = |args: &[&str]| {
+        let mut command = git.command(args)?;
+        command.env("GIT_INDEX_FILE", index);
+        Ok::<_, Error>(command)
+    };
+    let what = "protect the submodules";
+    let answer = git::run(
+        command(&["ls-files", "-t", "--stage", "-z"])?,
+        Input::Nothing,
+    )
+    .await?;
+    if !answer.status.success() {
+        return Err(problem(what, &answer.errors));
+    }
+    let mut paths = Vec::new();
+    for path in parts(&answer.output)
+        .filter(|entry| !entry.starts_with(b"S "))
+        .filter_map(|entry| git::gitlink_path(entry.get(2..)?))
+    {
+        paths.extend(path);
+        paths.push(0);
+    }
+    if !paths.is_empty() {
+        let args = ["update-index", "--skip-worktree", "-z", "--stdin"];
+        let answer = git::run(command(&args)?, Input::Text(paths)).await?;
+        if !answer.status.success() {
+            return Err(problem(what, &answer.errors));
+        }
+    }
+    Ok(())
+}
+
 /// Git hosts such as GitHub refuse larger files.
 const LARGEST: u64 = 100 * 1024 * 1024;
 
@@ -326,6 +369,11 @@ pub async fn look_with<'a>(
     store: Git,
 ) -> Result<Look<'a>> {
     let before = entries(&store, parent).await?;
+    let submodules: Vec<_> = before
+        .values()
+        .filter_map(|line| git::gitlink_path(line))
+        .collect();
+    let above_submodules: HashSet<_> = submodules.iter().flat_map(|path| parents(path)).collect();
     let git = Fenced::new(project, folder, own, store.objects())?;
     match fs::copy(own.join("index"), git.file("index")) {
         Ok(_) => {
@@ -349,10 +397,11 @@ pub async fn look_with<'a>(
     let committed = load_large(own, parent);
     let mut large = Large::new();
     let (mut replaced, mut touched, mut removed) = (Vec::new(), Vec::new(), Vec::new());
-    let mut protected = HashSet::new();
+    let mut protected: HashSet<_> = submodules.into_iter().map(<[u8]>::to_vec).collect();
     while let Some(kind) = answer.next().filter(|kind| !kind.is_empty()) {
         let path = answer.next().unwrap_or_default().to_vec();
         match kind {
+            _ if protected.contains(&path) => {}
             _ if copied.has(&path) => {
                 protected.insert(path);
             }
@@ -380,14 +429,10 @@ pub async fn look_with<'a>(
             new.push(path.to_vec());
         }
     }
-    let protected = |path: &[u8]| {
-        protected.contains(path)
-            || path
-                .iter()
-                .enumerate()
-                .any(|(at, byte)| *byte == b'/' && protected.contains(&path[..at]))
-    };
-    new.retain(|path| !protected(path));
+    let protected =
+        |path: &[u8]| protected.contains(path) || parents(path).any(|p| protected.contains(p));
+    // Adding a file above a submodule would replace the directory and remove its gitlink.
+    new.retain(|path| !protected(path) && !above_submodules.contains(path.as_slice()));
     removed.retain(|path| !protected(path));
     Ok(Look {
         git,
@@ -401,6 +446,13 @@ pub async fn look_with<'a>(
         nested,
         large,
     })
+}
+
+fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    path.iter()
+        .enumerate()
+        .filter(|&(_, byte)| *byte == b'/')
+        .map(|(at, _)| &path[..at])
 }
 
 async fn entries(git: &Git, tree: &str) -> Result<HashMap<Vec<u8>, Vec<u8>>> {

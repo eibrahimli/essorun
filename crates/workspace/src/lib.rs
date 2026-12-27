@@ -244,6 +244,11 @@ impl Project {
         place::submodules(self, commit).await
     }
 
+    /// Keeps plain Git commands from opening submodules in an existing workspace.
+    pub async fn protect_submodules(&self, workspace: &Workspace) -> Result<()> {
+        place::protect_submodules(self, workspace).await
+    }
+
     pub async fn unmerged(&self, workspace: &Workspace) -> Result<Unmerged> {
         place::unmerged(self, workspace).await
     }

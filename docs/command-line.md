@@ -162,6 +162,8 @@ git add -A && git commit -m "fix: repair the login"
 
 For a separate worktree, you can then merge or push its branch. `essorun open` shows the branch name.
 
+To work with a submodule in an Essorun worktree, run `git update-index --no-skip-worktree -- <path>` there.
+
 ## Where everything is
 
 | Folder | Content |

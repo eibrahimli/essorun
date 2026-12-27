@@ -524,6 +524,10 @@ async fn a_real_workspace_starts_with_empty_submodule_folders() {
     assert_eq!(workspace.start, commit);
     let paths = project.submodules(&workspace.start).await.unwrap();
     assert_eq!(paths, SUBMODULES.map(PathBuf::from));
+    assert_eq!(
+        sh(&workspace.folder, "git ls-files -v -- vendor"),
+        "S vendor/deep/library\nS vendor/space here"
+    );
     for path in paths {
         assert!(
             fs::read_dir(workspace.folder.join(path))
@@ -532,6 +536,9 @@ async fn a_real_workspace_starts_with_empty_submodule_folders() {
                 .is_none()
         );
     }
+    sh(&workspace.folder, "rm -r vendor && echo replacement > vendor");
+    assert_eq!(project.unmerged(&workspace).await.unwrap().files, 1);
+    assert_eq!(project.commit(&workspace, "work").await.unwrap(), None);
 }
 
 struct Sample {
@@ -1161,9 +1168,6 @@ async fn nested_projects_start_nothing() {
     sh(&folder.join("fresh"), "git init -q . && echo x > x");
     fs::write(folder.join("new"), "x").unwrap();
     let _ = fs::remove_file(&opened);
-    plain(folder, "git status");
-    assert!(opened.exists(), "the trap does not work");
-    fs::remove_file(&opened).unwrap();
 
     assert_eq!(project.unmerged(&workspace).await.unwrap().files, 3);
     let commit = project.commit(&workspace, "work").await.unwrap().unwrap();

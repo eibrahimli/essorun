@@ -1222,6 +1222,116 @@ fn a_project_containing_essorun_is_refused_for_in_place_work() {
 }
 
 #[test]
+fn an_in_place_session_refuses_a_submodule_in_the_index_or_head() {
+    let machine = Machine::running();
+    let project = machine.project();
+    let path = "vendor/space here";
+    let commit = git(&project, &["rev-parse", "HEAD"]);
+    let entry = format!("160000,{commit},{path}");
+    git(&project, &["update-index", "--add", "--cacheinfo", &entry]);
+    assert_in_place_git_is_blocked(&machine, path, "submodule");
+
+    git(&project, &["commit", "-qm", "add submodule"]);
+    git(&project, &["update-index", "--force-remove", "--", path]);
+    assert_in_place_git_is_blocked(&machine, path, "submodule");
+    git(&project, &["status"]);
+    git(&project, &["diff"]);
+}
+
+#[test]
+fn an_in_place_session_refuses_a_worktree_inside_the_project() {
+    let machine = Machine::running();
+    let project = machine.project();
+    let alias = machine.home().join("alias");
+    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    let nested = alias.join("nested checkout");
+    git(
+        &project,
+        &["worktree", "add", "--detach", nested.to_str().unwrap()],
+    );
+    assert_in_place_git_is_blocked(&machine, "nested checkout", "worktree");
+    git(&project, &["status"]);
+    git(&project, &["diff"]);
+    git(&project.join("nested checkout"), &["status"]);
+}
+
+fn assert_in_place_git_is_blocked(machine: &Machine, path: &str, kind: &str) {
+    let before = project_files(&machine.project());
+    let id = start_in_project(machine, "my-app");
+    let state = eventually("the session rests", || {
+        let state = machine.info(&id).state;
+        matches!(state, SessionState::Ready | SessionState::Failed).then_some(state)
+    });
+    let story = machine.story(&id).join("\n");
+    assert_eq!(state, SessionState::Failed, "{story}");
+    assert!(story.contains(path) && story.contains(kind), "{story}");
+    assert!(story.contains("new worktree"), "{story}");
+    assert!(machine.messages().is_empty());
+    assert!(!machine.folder().join("temp").join(id.as_str()).exists());
+    assert_eq!(project_files(&machine.project()), before);
+}
+
+#[test]
+fn workspace_submodules_are_skipped_before_an_agent_starts_or_restarts() {
+    let mut machine = Machine::running();
+    let project = machine.project();
+    let source = machine.home().join("module-source");
+    git(&project, &["clone", "-q", ".", source.to_str().unwrap()]);
+    git(
+        &project,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            source.to_str().unwrap(),
+            "module",
+        ],
+    );
+    git(&project, &["commit", "-qm", "add module"]);
+    let id = machine.start_session(
+        "run git ls-files -v -- module > flags-at-start; git init -q module && \
+         git -C module -c user.name=Test -c user.email=test@example.com commit -qm inner --allow-empty",
+    );
+    let folder = machine.wait_for(&id, SessionState::Ready).workspace;
+    let flags = || std::fs::read_to_string(folder.join("flags-at-start")).unwrap();
+    assert_eq!(flags(), "S module\n");
+    assert!(folder.join("module/.git").is_dir());
+    assert_eq!(git(&folder, &["diff"]), "");
+    git(&folder, &["add", "-A"]);
+    assert_eq!(
+        git(&folder, &["diff", "--cached", "--name-only"]),
+        "flags-at-start"
+    );
+    git(&folder, &["commit", "-aqm", "inspect"]);
+    assert_eq!(git(&folder, &["status", "--porcelain"]), "");
+    std::fs::write(folder.join("AGENTS.md"), "edit").unwrap();
+    git(&folder, &["stash"]);
+    git(&folder, &["switch", "-c", "inspection"]);
+    git(&folder, &["submodule", "status"]);
+    assert_eq!(
+        git(&folder, &["ls-tree", "HEAD", "--", "module"]),
+        git(&project, &["ls-tree", "HEAD", "--", "module"])
+    );
+
+    machine.restart();
+    git(&folder, &["update-index", "--no-skip-worktree", "module"]);
+    assert_eq!(
+        git(&folder, &["ls-files", "-v", "--", "module"]),
+        "H module"
+    );
+    std::fs::remove_file(folder.join("flags-at-start")).unwrap();
+    machine.say(&id, "run git ls-files -v -- module > flags-at-start");
+    machine.wait_for(&id, SessionState::Ready);
+    let restored = eventually("the restarted agent reads the index", || {
+        std::fs::read_to_string(folder.join("flags-at-start"))
+            .ok()
+            .filter(|flags| !flags.is_empty())
+    });
+    assert_eq!(restored, "S module\n");
+}
+
+#[test]
 fn a_nested_project_folder_blocks_an_agent_start() {
     nested_project_blocks_an_agent_start(false);
 }

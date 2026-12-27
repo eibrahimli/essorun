@@ -1086,7 +1086,7 @@ impl Session {
                 let reused = self.patiently(step).await?.map_err(Break::Failed)?;
                 self.note_last_picture(reused);
             }
-            let step = open::agent(self.hub.clone(), details.clone());
+            let step = open::agent(self.hub.clone(), self.git.clone(), details.clone());
             let live = self.patiently(step).await?.map_err(Break::Failed)?;
             if live.began_again {
                 self.collector.push(notice(
