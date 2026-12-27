@@ -1,6 +1,6 @@
 # 0058: On the Mac, the buttons are below the message box
 
-**Status:** accepted, 26 December 2026
+**Status:** accepted, 26 December 2026. One point is changed by [0071](0071-one-row-below-the-box.md)
 
 ## Decision
 

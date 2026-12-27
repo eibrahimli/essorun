@@ -110,7 +110,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 - Below each project, the list shows the open sessions and those that [changed in the last 24 hours](decisions/0067-recent-sessions-in-the-list.md).
 - The app opens with [the parts and tabs of last time](decisions/0069-open-with-the-tabs-of-last-time.md).
 - The button **Terminal** of a chat [opens a copy of the conversation](decisions/0056-chat-or-terminal.md) in the agent's own terminal, or a plain terminal below the chat.
-- A row [below the message box](decisions/0058-buttons-below-the-message-box.md) shows the machine, the permission mode, the model and the reasoning. On the phone they are inside the box, without the machine.
+- A row [below the message box](decisions/0058-buttons-below-the-message-box.md) shows the machine, the permission mode, the model and the reasoning. In a narrow part [it stays one row](decisions/0071-one-row-below-the-box.md). On the phone they are inside the box, without the machine.
 
 ## The phone app
 
