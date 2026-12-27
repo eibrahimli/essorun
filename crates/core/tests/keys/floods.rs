@@ -1,7 +1,7 @@
 //! How much a device in the wrong hands can put into the chain, and what it
 //! costs everybody else.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use essorun_core::{
     Refused,
@@ -207,17 +207,25 @@ fn spoil(w: &mut World, count: usize) -> f64 {
     })
 }
 
-/// The app, the daemon and the server check all links again at
-/// each start, also long after the phone was removed.
+/// The app, the daemon and the server check all links again at each start, also
+/// long after a bad device was removed. Checking the keys of a member is the slowest
+/// part. So everybody who stays is taken over from the link before, and only the new
+/// one is checked. The time itself says little on a busy machine, see
+/// `what_a_flood_costs`.
 #[test]
-fn a_link_of_a_bad_device_costs_not_much_more_than_an_honest_one() {
+fn a_link_of_a_bad_device_checks_only_who_is_new() {
     let mut w = World::new();
-    let honest = time_of(&mut w, 100, |_, _| {});
     fill(&mut w);
-    let bad = spoil(&mut w, 30);
-    let times = bad / honest;
-    println!("an honest link: {honest:.5} s, a bad one: {bad:.5} s, {times:.0} times");
-    assert!(times < 20.0, "{times:.0} times as much");
+    let everybody = |w: &World| {
+        let head = w.server.head();
+        [head.devices(), head.machines()].concat()
+    };
+    let before = everybody(&w);
+    spoil(&mut w, 1);
+    let after = everybody(&w);
+    assert_eq!((before.len(), after.len()), (200, 200));
+    let same = |new: &&Arc<_>| before.iter().any(|old| Arc::ptr_eq(old, new));
+    assert_eq!(after.iter().filter(same).count(), 199);
 }
 
 /// Only numbers to look at:
