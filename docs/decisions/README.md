@@ -44,6 +44,8 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0064](0064-the-vps-alone-cannot-remove-a-phone.md) | The VPS alone cannot remove a phone | Use another device to remove a lost phone completely |
 | [0066](0066-removing-a-job-stops-its-run.md) | Removing a job stops its run | Stop the active run when the user removes its job |
 | [0072](0072-a-phone-cannot-remove-devices.md) | A phone cannot remove other devices | Somebody with an unlocked phone cannot lock the user out |
+| [0074](0074-yolo-on-a-computer.md) | YOLO on a computer starts only from a computer | A phone cannot get the keys of a computer that way |
+| [0075](0075-a-new-start-needs-the-password.md) | A new start needs the administrator's password | An agent on the machine of the server cannot allow one |
 
 ## The apps
 

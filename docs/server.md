@@ -43,6 +43,17 @@ contact the running server through a socket in that folder.
 | `essorun-server restore` | Closes access after you bring back a database backup. Connect the computer with the latest list first. Check the list before you agree to open the server. |
 | `essorun-server status` | Shows whether the server is ready, empty or closed for restore. |
 
+## The administrator's password
+
+A new start always [needs the password of the administrator](decisions/0075-a-new-start-needs-the-password.md).
+So run the server as a system user of its own, whose folder nobody else can
+open. Then `first-start`, `new-start` and `restore` work only with `sudo`.
+
+Look whether your user can use `sudo` without a password. Run
+`sudo -k`, and then `sudo -n true`. It has to say that a password is needed.
+When it says nothing, every program of your user can become the administrator,
+also an agent in [YOLO](security.md#yolo).
+
 ## Backups
 
 Use SQLite's `.backup` command while the server is running. For example, open
