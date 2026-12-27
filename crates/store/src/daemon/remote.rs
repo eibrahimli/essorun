@@ -13,7 +13,7 @@ use essorun_core::{
 };
 use rusqlite::{OptionalExtension, params};
 
-use super::{DaemonStore, Safety, key, known_key, sessions, to_id, to_number};
+use super::{DaemonStore, Safety, from_number, key, known_key, sessions, to_id, to_number};
 use crate::{Error, Result};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,6 +50,9 @@ pub struct Pairing {
 pub struct CopyHead {
     pub entry: u64,
     pub state: u64,
+    /// What might already be on the server under this pairing.
+    pub sent_entry: u64,
+    pub sent_state: u64,
     /// See [`DaemonStore::split_copy`].
     pub split: bool,
 }
@@ -58,11 +61,23 @@ fn copy_head(row: &rusqlite::Row<'_>) -> rusqlite::Result<CopyHead> {
     Ok(CopyHead {
         entry: to_number(row.get(0)?),
         state: to_number(row.get(1)?),
-        split: row.get(2)?,
+        sent_entry: to_number(row.get(2)?),
+        sent_state: to_number(row.get(3)?),
+        split: row.get(4)?,
     })
 }
 
 impl DaemonStore {
+    pub fn paired_server(&self) -> Result<Option<SocketAddr>> {
+        let server: Option<String> = self
+            .db
+            .query_row("SELECT server FROM remote_pairing", [], |row| row.get(0))
+            .optional()?;
+        server
+            .map(|address| address.parse().map_err(|_| Error::Unreadable))
+            .transpose()
+    }
+
     pub fn pairing(&self) -> Result<Option<Pairing>> {
         let row = self.db.query_row(
             "SELECT server, machine, keys, members, blocked FROM remote_pairing",
@@ -104,7 +119,11 @@ impl DaemonStore {
         self.change(Safety::OnDisk, |db| {
             db.execute("DELETE FROM remote_pairing", [])?;
             db.execute("DELETE FROM session_keys", [])?;
-            db.execute("UPDATE sessions SET copy_split = 0 WHERE copy_split", [])?;
+            db.execute(
+                "UPDATE sessions SET copy_split = 0, copy_sent_entry = 0, copy_sent_state = 0
+                 WHERE copy_split OR copy_sent_entry OR copy_sent_state",
+                [],
+            )?;
             if let Some(pairing) = pairing {
                 db.execute(
                     "INSERT INTO remote_pairing VALUES (1, ?, ?, ?, ?, NULL)",
@@ -186,10 +205,11 @@ impl DaemonStore {
     /// All sessions. The one that changed last comes first.
     pub fn copy_heads(&self) -> Result<Vec<(Id, CopyHead)>> {
         let mut read = self.db.prepare_cached(
-            "SELECT newest, copy_number, copy_split, id FROM sessions WHERE NOT deleting
+            "SELECT newest, copy_number, copy_sent_entry, copy_sent_state, copy_split, id
+             FROM sessions WHERE NOT deleting
              ORDER BY changed DESC, key DESC",
         )?;
-        let rows = read.query_map([], |row| Ok((row.get(3)?, copy_head(row)?)))?;
+        let rows = read.query_map([], |row| Ok((row.get(5)?, copy_head(row)?)))?;
         rows.map(|row| {
             let (id, head) = row?;
             Ok((to_id(id)?, head))
@@ -199,19 +219,46 @@ impl DaemonStore {
 
     pub fn copy_head(&self, session: &Id) -> Result<Option<CopyHead>> {
         let mut read = self.db.prepare_cached(
-            "SELECT newest, copy_number, copy_split FROM sessions WHERE id = ? AND NOT deleting",
+            "SELECT newest, copy_number, copy_sent_entry, copy_sent_state, copy_split
+             FROM sessions WHERE id = ? AND NOT deleting",
         )?;
         Ok(read.query_row([session.as_str()], copy_head).optional()?)
+    }
+
+    /// Make the upper bound durable before the corresponding frame can leave.
+    /// A retry of an already noted part needs no disk write.
+    pub fn note_copy(&mut self, machine: &Id, session: &Id, entry: u64, state: u64) -> Result<()> {
+        let head = self.copy_head(session)?.ok_or(Error::WrongStep)?;
+        if head.split || !self.pairing_current(machine)? || entry > head.entry || state > head.state
+        {
+            return Err(Error::WrongStep);
+        }
+        if entry <= head.sent_entry && state <= head.sent_state {
+            return Ok(());
+        }
+        self.change(Safety::OnDisk, |db| {
+            db.prepare_cached(
+                "UPDATE sessions SET copy_sent_entry = max(copy_sent_entry, ?2),
+                     copy_sent_state = max(copy_sent_state, ?3) WHERE id = ?1",
+            )?
+            .execute(params![
+                session.as_str(),
+                from_number(entry),
+                from_number(state)
+            ])?;
+            Ok(())
+        })
     }
 
     /// The server has more of this session than this machine. New entries here
     /// get numbers that the server knows with another text, so nothing of the
     /// session may be sent any more with this pairing.
-    pub fn split_copy(&mut self, session: &Id) -> Result<()> {
+    pub fn split_copy(&mut self, machine: &Id, session: &Id) -> Result<()> {
         self.change(Safety::OnDisk, |db| {
             db.execute(
-                "UPDATE sessions SET copy_split = 1 WHERE id = ?",
-                [session.as_str()],
+                "UPDATE sessions SET copy_split = 1 WHERE id = ?1 AND EXISTS
+                 (SELECT 1 FROM remote_pairing WHERE machine = ?2 AND blocked IS NULL)",
+                params![session.as_str(), machine.as_str()],
             )?;
             Ok(())
         })

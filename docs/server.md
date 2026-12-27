@@ -20,10 +20,11 @@ pairing, the machine sends its sessions from the beginning with new keys.
 Copies from the former pairing stay on the server.
 
 If one session cannot be copied, the others still are, and `essorun status`
-names the session and the reason. When a machine comes back from an old backup of
-its own, the server can have more of a session than the machine. Then Essorun
-does not copy this session any more, because the two histories would get mixed.
-Pair the machine again to copy all of it.
+names the session and the reason. Before sending a batch of entries or a session
+state, the daemon saves how far that part goes. If the server has more than this
+record, the daemon pauses that copy to keep different histories from mixing.
+This can happen after restoring a machine backup or updating from an older
+version that did not keep this record. Pair the machine again to copy all of it.
 
 A deleted locked copy can stay in unused parts of the database file until
 those parts are written over.

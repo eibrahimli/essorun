@@ -53,11 +53,12 @@ pub use sessions::{Details, Planned, Started};
 
 /// Each step leads to the next version. A step that was once released is never
 /// changed.
-const STEPS: [&str; 4] = [
+const STEPS: [&str; 5] = [
     include_str!("tables-1.sql"),
     include_str!("tables-2.sql"),
     include_str!("tables-3.sql"),
     include_str!("tables-4.sql"),
+    include_str!("tables-5.sql"),
 ];
 
 /// The new state of a session, and why.
@@ -364,6 +365,19 @@ mod tests {
         assert_eq!(counter(&store), first + 1);
         drop(store);
         assert_eq!(counter(&DaemonStore::open(&file).unwrap()), first + 1);
+    }
+
+    #[test]
+    fn a_database_of_step_two_keeps_old_sessions_in_worktrees() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let old = file::open(&file, &STEPS[..2]).unwrap();
+        old.execute_batch(FILLED).unwrap();
+        assert!(old.prepare("SELECT new_worktree FROM sessions").is_err());
+        drop(old);
+        let store = DaemonStore::open(&file).unwrap();
+        let all = store.sessions(false).unwrap();
+        assert!(all.len() == 3 && all.iter().all(|one| one.new_worktree));
     }
 
     #[test]

@@ -33,8 +33,9 @@ const TOGETHER: Duration = Duration::from_millis(300);
 const FULL_LOOK: Duration = Duration::from_secs(10 * 60);
 const PAUSE: Duration = Duration::from_secs(5);
 const SEALED_BYTES: usize = 155;
-const SPLIT: &str = "The server has more of it than this machine, which came back from a backup. Pair this machine \
-    again to copy all of it.";
+const MOST_SESSIONS: usize = 100_000;
+const SPLIT: &str = "The server has more of it than this machine recorded sending. This can happen \
+    after restoring a backup or updating from an older version. Pair this machine again to copy all of it.";
 const SHORTENED: &str = "This was shortened for the server copy. The full text is on the machine.";
 
 pub(super) struct Copies {
@@ -124,32 +125,39 @@ impl Copies {
         }
     }
 
-    /// Does one small part of the work. An error ends the connection.
+    /// Does one small part of the work and says whether it made progress.
+    /// An error ends the connection.
     pub async fn step(
         &mut self,
         daemon: &Daemon,
         client: &mut Client,
         pairing: &Pairing,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let began = Instant::now();
         self.look(daemon, &pairing.machine).await?;
         // Deletions can still work when the server is short of space.
-        if self.delete_pause <= began
+        let progress = if self.delete_pause <= began
             && let Some(id) = self.deletions.first().cloned()
         {
             match self.delete(daemon, client, &pairing.machine, id).await {
-                Ok(()) => self.delete_problem = None,
+                Ok(()) => {
+                    self.delete_problem = None;
+                    true
+                }
                 Err(error) if error.ends_connection() => return Err(error),
                 Err(error) => {
                     self.delete_problem = Some(behind(&error));
                     self.delete_pause = Instant::now() + PAUSE;
+                    false
                 }
             }
         } else if self.pause <= began
             && let Some(id) = self.take()
         {
-            self.copy_or_stop(daemon, client, pairing, id).await?;
-        }
+            self.copy_or_stop(daemon, client, pairing, id).await?
+        } else {
+            false
+        };
         let now = Instant::now();
         let deletes = !self.deletions.is_empty() && self.delete_pause <= now;
         self.rest = if self.todo.is_empty() && !deletes {
@@ -160,7 +168,7 @@ impl Copies {
         } else {
             now
         };
-        Ok(())
+        Ok(progress)
     }
 
     fn take(&mut self) -> Option<Id> {
@@ -178,16 +186,18 @@ impl Copies {
         client: &mut Client,
         pairing: &Pairing,
         id: Id,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         match self.copy(daemon, client, pairing, &id).await {
             Ok(0) => {
                 self.missing.remove(&id);
                 self.problem = None;
+                return Ok(true);
             }
             Ok(left) => {
                 self.missing.insert(id.clone(), left);
                 self.todo.push_back(id);
                 self.problem = None;
+                return Ok(true);
             }
             // Look once more at what the server really has, and compare again.
             Err(Error::Server(Problem::Gap | Problem::Missing))
@@ -205,7 +215,7 @@ impl Copies {
             }
             Err(error) => self.stop(id, error),
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Goes on with the others. The next full look tries it again.
@@ -226,7 +236,8 @@ impl Copies {
         if !all && changed.is_empty() {
             return Ok(());
         }
-        let (machine, ids) = (machine.clone(), changed.clone());
+        let own = machine.clone();
+        let ids = changed.clone();
         let (heads, deletions) = daemon
             .hub
             .database
@@ -240,7 +251,7 @@ impl Copies {
                     }
                     heads
                 };
-                Ok((heads, store.copy_deletions(&machine)?))
+                Ok((heads, store.copy_deletions(&own)?))
             })
             .await?;
         self.deletions.extend(deletions);
@@ -253,13 +264,14 @@ impl Copies {
         }
         for (id, local) in heads {
             let there = self.server.get(&id).copied().unwrap_or_default();
-            let ahead = there.entry > local.entry || there.state > local.state;
+            let ahead = there.entry > local.sent_entry || there.state > local.sent_state;
             if ahead && !local.split {
+                let machine = machine.clone();
                 let id = id.clone();
                 let saved = daemon
                     .hub
                     .database
-                    .change(move |store| store.split_copy(&id));
+                    .change(move |store| store.split_copy(&machine, &id));
                 saved.await?;
             }
             if ahead || local.split {
@@ -366,6 +378,7 @@ impl Copies {
         .await
         .map_err(|_| Error::Text("The daemon could not prepare a session copy."))??;
         if let Some(batch) = batch {
+            note(daemon, pairing, id, sent, 0).await?;
             ask(client, batch, Kind::Ok).await?;
             self.server.entry(id.clone()).or_default().entry = sent;
         }
@@ -373,11 +386,29 @@ impl Copies {
             return Ok(newest - sent + 1);
         };
         if before.state < number {
+            note(daemon, pairing, id, 0, number).await?;
             ask(client, state, Kind::Ok).await?;
             self.server.entry(id.clone()).or_default().state = number;
         }
         Ok(0)
     }
+}
+
+async fn note(
+    daemon: &Daemon,
+    pairing: &Pairing,
+    session: &Id,
+    entry: u64,
+    state: u64,
+) -> Result<(), Error> {
+    let machine = pairing.machine.clone();
+    let session = session.clone();
+    daemon
+        .hub
+        .database
+        .change(move |store| store.note_copy(&machine, &session, entry, state))
+        .await?;
+    Ok(())
 }
 
 fn behind(error: &Error) -> String {
@@ -499,13 +530,17 @@ async fn inventory(client: &mut Client) -> Result<BTreeMap<Id, CopyHead>, Error>
             let state = fields.number()?;
             fields.take(KeyName::LENGTH)?;
             fields.end()?;
-            let split = false;
+            if all.len() == MOST_SESSIONS {
+                return Err(Error::Text(
+                    "The server sent too many sessions. The connection was closed.",
+                ));
+            }
             all.insert(
                 id,
                 CopyHead {
                     entry,
                     state,
-                    split,
+                    ..CopyHead::default()
                 },
             );
             count += 1;

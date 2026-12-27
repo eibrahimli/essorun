@@ -52,7 +52,7 @@ impl Remote {
     async fn pair(&self, db: &Database, request: LocalRequest) -> Result<Reply, Error> {
         match request {
             LocalRequest::PairStart { server, name } => {
-                self.offer(server, name.unwrap_or_else(name_of_machine))
+                self.offer(db, server, name.unwrap_or_else(name_of_machine))
                     .await
             }
             LocalRequest::PairWait { ticket } => self.wait_for_welcome(&ticket).await,
@@ -68,8 +68,9 @@ impl Remote {
         }
     }
 
-    async fn offer(&self, server: SocketAddr, name: Name) -> Result<Reply, Error> {
+    async fn offer(&self, db: &Database, server: SocketAddr, name: Name) -> Result<Reply, Error> {
         let mut pending = self.pending.lock().await;
+        let replacing = db.read(|store| store.paired_server()).await?;
         let keys = DeviceKeys::random();
         let known = Known {
             id: Id::random(),
@@ -90,6 +91,7 @@ impl Remote {
             ticket: ticket.clone(),
             code: code.to_secret_text().to_string(),
             words: known.offer_words(),
+            replacing,
         };
         *pending = Some(Arc::new(Attempt {
             ticket,
@@ -186,6 +188,8 @@ impl Attempt {
                 None => client.insert(super::connect(self.server, &self.keys.signing).await?),
             };
             let frame = Frame::new(Kind::TakeWelcome, slot.as_str().as_bytes().to_vec());
+            // The server keeps this reply until the code expires. If the local
+            // tool hangs up during this request, the next waiter can ask again.
             match ask(peer, frame, Kind::Data).await {
                 Ok(bytes) => {
                     let welcome = self.open(&bytes)?;

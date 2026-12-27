@@ -61,6 +61,11 @@ pub(super) async fn ask(client: &mut Client, frame: Frame, want: Kind) -> Result
 
 pub(super) struct Links(Vec<Vec<u8>>);
 
+const LINK_BYTES: usize = 16 * 1024 * 1024;
+const LINK_COUNT: usize = 65_536;
+const TOO_MANY_LINKS: &str =
+    "The server sent too much membership history. The connection was closed.";
+
 impl Links {
     pub fn view(&self) -> ServerView<'_> {
         ServerView {
@@ -71,6 +76,7 @@ impl Links {
 
     pub async fn read(client: &mut Client, mut after: u64) -> Result<Self, Error> {
         let mut links = Vec::new();
+        let mut left = LINK_BYTES;
         loop {
             let bytes = ask(
                 client,
@@ -78,6 +84,9 @@ impl Links {
                 Kind::Data,
             )
             .await?;
+            left = left
+                .checked_sub(bytes.len())
+                .ok_or(Error::Text(TOO_MANY_LINKS))?;
             let mut fields = Fields::new(&bytes);
             let more = match fields.array::<1>()? {
                 [0] => false,
@@ -90,8 +99,11 @@ impl Links {
             let mut count = 0;
             while !fields.rest().is_empty() {
                 let link = fields.part()?;
-                if link.is_empty() || links.len() >= 65_536 {
+                if link.is_empty() {
                     return Err(WireError::Invalid.into());
+                }
+                if links.len() == LINK_COUNT {
+                    return Err(Error::Text(TOO_MANY_LINKS));
                 }
                 links.push(link.to_vec());
                 count += 1;

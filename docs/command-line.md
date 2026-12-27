@@ -51,6 +51,10 @@ once, the next start of the daemon forgets it.
 the list of your devices until a computer removes it there. That computer can
 then delete its copies on the server too.
 
+If you run `essorun pair` again, it shows the current server and asks whether
+to replace the pairing. The old pairing stays in its device list until a
+computer removes it.
+
 ## Add a project
 
 ```

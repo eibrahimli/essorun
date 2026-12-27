@@ -97,6 +97,22 @@ fn a_no_says_that_the_other_device_knows_this_machine() {
 }
 
 #[test]
+fn pairing_again_asks_before_showing_the_new_code() {
+    let machine = Machine::new();
+    let mut replies = started();
+    replies[0]["pair-offer"]["replacing"] = json!("10.0.0.2:7000");
+    replies.truncate(1);
+    let daemon = daemon(&machine, replies);
+    let (worked, shown) = in_terminal(&machine, PAIR, "no\n");
+    assert!(!worked);
+    let question = shown.find("Replace this pairing").expect(&shown);
+    assert!(shown.find("10.0.0.2:7000").unwrap() < question);
+    assert!(shown.find("old list until a computer removes it").unwrap() < question);
+    assert!(!shown.contains("the-code"), "{shown}");
+    assert_eq!(daemon.join().unwrap().len(), 1);
+}
+
+#[test]
 fn unpair_says_that_the_machine_stays_in_the_list() {
     let machine = Machine::new();
     let daemon = daemon(&machine, vec![json!("done")]);

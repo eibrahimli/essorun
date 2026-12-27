@@ -104,6 +104,21 @@ async fn talk(daemon: &Arc<Daemon>, stream: UnixStream) -> std::io::Result<()> {
             Ok(request) => daemon.handle(request).await,
             // The text is not repeated, because it could be private.
             Err(_) => match local {
+                Some(Ok(request @ LocalRequest::PairWait { .. })) => {
+                    let waiting = daemon.remote.local(&daemon.hub.database, request);
+                    tokio::pin!(waiting);
+                    tokio::select! {
+                        biased;
+                        reply = &mut waiting => reply,
+                        next = reader.fill_buf() => {
+                            if next?.is_empty() {
+                                return Ok(());
+                            }
+                            // Leave any pipelined request for the next iteration.
+                            waiting.await
+                        }
+                    }
+                }
                 Some(Ok(request)) => daemon.remote.local(&daemon.hub.database, request).await,
                 _ => refused("Essorun does not understand this request"),
             },

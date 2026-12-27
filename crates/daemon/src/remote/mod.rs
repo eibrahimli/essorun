@@ -195,7 +195,6 @@ async fn connected(
     }
     follow(daemon, client, pairing, true).await?;
     let mut copies = Copies::new(daemon, client, &pairing.machine).await?;
-    *backoff = Backoff::default();
     loop {
         let counts = |machine: &Id, until| *machine == pairing.machine && until > Instant::now();
         work.arrived.retain(|one| counts(&one.machine, one.until));
@@ -207,7 +206,10 @@ async fn connected(
             event = client.receive(), if work.waiting() < MOST_WORKING => {
                 let event = event?;
                 match event.kind {
-                    Kind::MembersChanged => follow(daemon, client, pairing, true).await?,
+                    Kind::MembersChanged => {
+                        follow(daemon, client, pairing, true).await?;
+                        *backoff = Backoff::default();
+                    }
                     Kind::ForwardCommand => work.arrive(&pairing.machine, event.body),
                     Kind::InventoryPage => {},
                     _ => return Err(essorun_connection::Error::Invalid.into()),
@@ -231,10 +233,13 @@ async fn connected(
                 if let Some(answer) = work.ready.front() {
                     answer.send(client, pairing).await?;
                     work.ready.pop_front();
+                    *backoff = Backoff::default();
                 }
             }
             _ = copies.due(&daemon.hub.news) => {
-                copies.step(daemon, client, pairing).await?;
+                if copies.step(daemon, client, pairing).await? {
+                    *backoff = Backoff::default();
+                }
                 daemon.remote.set_status(Some(ServerStatus {
                     address: pairing.server,
                     connected: true,
@@ -362,7 +367,10 @@ impl Work {
 
     /// Takes what this connection still has, before it is given up.
     async fn save_arrived(&mut self, client: &mut Client, machine: &Id) {
-        while self.arrived.len() < 2 * MOST_WORKING {
+        for _ in 0..=limits::CLIENT_NEWS {
+            if self.arrived.len() >= 2 * MOST_WORKING {
+                return;
+            }
             tokio::select! {
                 biased;
                 event = client.receive() => match event {

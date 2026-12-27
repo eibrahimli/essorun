@@ -26,6 +26,11 @@ struct Faults {
     full: AtomicU8,
     /// The server shows a list that a newer version made.
     newer_list: AtomicBool,
+    offline: AtomicBool,
+    oversized: AtomicU8,
+    closed: AtomicU8,
+    lose_ack: AtomicU8,
+    ack_lost: AtomicBool,
     /// Everything that the machine sent.
     wire: Mutex<Vec<u8>>,
 }
@@ -42,15 +47,19 @@ impl Relay {
                 tokio::select! {
                     accepted = listen.accept() => {
                         let (client, _) = accepted.unwrap();
+                        if all.offline.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         let faults = all.clone();
                         peers.spawn(async move {
                             let Ok(server) = TcpStream::connect(server).await else { return };
                             let (from_client, to_client) = tokio::io::split(client);
                             let (from_server, to_server) = tokio::io::split(server);
                             let to_client = tokio::sync::Mutex::new(to_client);
+                            let lose_ack = AtomicBool::new(false);
                             tokio::select! {
-                                _ = from_machine(from_client, to_server, &to_client, &faults) => {},
-                                _ = from_server_to(&to_client, from_server, &faults) => {},
+                                _ = from_machine(from_client, to_server, &to_client, &faults, &lose_ack) => {},
+                                _ = from_server_to(&to_client, from_server, &faults, &lose_ack) => {},
                             }
                         });
                     }
@@ -76,6 +85,38 @@ impl Relay {
 
     pub fn show_newer_list(&self, newer: bool) {
         self.faults.newer_list.store(newer, Ordering::SeqCst);
+    }
+
+    pub fn offline(&self, offline: bool) {
+        self.faults.offline.store(offline, Ordering::SeqCst);
+    }
+
+    pub fn oversized(&self, kind: Kind) {
+        self.faults.oversized.store(kind as u8, Ordering::SeqCst);
+    }
+
+    pub fn close_for(&self, kind: Kind) {
+        self.faults.closed.store(kind as u8, Ordering::SeqCst);
+    }
+
+    pub fn lose_ack_for(&self, kind: Kind) {
+        self.faults.lose_ack.store(kind as u8, Ordering::SeqCst);
+    }
+
+    pub fn lost_ack(&self) -> bool {
+        self.faults.ack_lost.load(Ordering::SeqCst)
+    }
+
+    pub fn count(&self, kind: Kind) -> usize {
+        let captured = self.faults.wire.lock().unwrap();
+        let mut frames = captured.as_slice();
+        let mut count = 0;
+        while !frames.is_empty() {
+            let size = u32::from_be_bytes(frames[..4].try_into().unwrap()) as usize;
+            count += usize::from(frames[4] == kind as u8);
+            frames = &frames[4 + size..];
+        }
+        count
     }
 
     pub async fn cut_happened(&self) {
@@ -127,6 +168,7 @@ async fn from_machine(
     mut write: WriteHalf<TcpStream>,
     back: &tokio::sync::Mutex<WriteHalf<TcpStream>>,
     faults: &Faults,
+    lose_ack: &AtomicBool,
 ) -> std::io::Result<()> {
     loop {
         let frame = frame_of(&mut read).await?;
@@ -134,22 +176,68 @@ async fn from_machine(
         if faults.cuts(&frame) {
             return Ok(());
         }
-        if faults.full.load(Ordering::SeqCst) == frame[4] {
+        if faults.oversized.load(Ordering::SeqCst) == frame[4] {
+            oversized_page(back, &frame).await?;
+        } else if faults.closed.load(Ordering::SeqCst) == frame[4] {
+            let closed = [0, 0, 0, 2, Kind::Error as u8, Problem::Closed as u8];
+            back.lock().await.write_all(&closed).await?;
+        } else if faults.full.load(Ordering::SeqCst) == frame[4] {
             let full = [0, 0, 0, 2, Kind::Error as u8, Problem::DiskFull as u8];
             back.lock().await.write_all(&full).await?;
         } else {
+            if faults
+                .lose_ack
+                .compare_exchange(frame[4], 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                lose_ack.store(true, Ordering::SeqCst);
+            }
             write.write_all(&frame).await?;
         }
     }
+}
+
+// A finite reply fixture, even when the daemon misses its limit.
+async fn oversized_page(
+    back: &tokio::sync::Mutex<WriteHalf<TcpStream>>,
+    request: &[u8],
+) -> std::io::Result<()> {
+    let cursor = &request[5..];
+    let mut page;
+    if request[4] == Kind::Links as u8 {
+        let after = u64::from_be_bytes(cursor.try_into().unwrap());
+        page = vec![u8::from(after < 18)];
+        page.extend([0; 12]);
+        essorun_connection::put_part(&mut page, &vec![0; 1024 * 1024]);
+    } else {
+        assert_eq!(request[4], Kind::Inventory as u8);
+        let after = std::str::from_utf8(cursor).unwrap().parse().unwrap_or(0);
+        let end = after + 1_000;
+        page = vec![u8::from(end < 101_000)];
+        for number in after + 1..=end {
+            let mut row = format!("{number:016}").into_bytes();
+            row.extend([0; 64]);
+            essorun_connection::put_part(&mut page, &row);
+        }
+    }
+    let mut reply = ((page.len() + 1) as u32).to_be_bytes().to_vec();
+    reply.push(Kind::Data as u8);
+    reply.extend(page);
+    back.lock().await.write_all(&reply).await
 }
 
 async fn from_server_to(
     write: &tokio::sync::Mutex<WriteHalf<TcpStream>>,
     mut read: ReadHalf<TcpStream>,
     faults: &Faults,
+    lose_ack: &AtomicBool,
 ) -> std::io::Result<()> {
     loop {
         let mut frame = frame_of(&mut read).await?;
+        if frame[4] == Kind::Ok as u8 && lose_ack.swap(false, Ordering::SeqCst) {
+            faults.ack_lost.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
         if faults.cuts(&frame) {
             return Ok(());
         }

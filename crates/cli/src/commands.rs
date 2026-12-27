@@ -440,6 +440,7 @@ impl Tool {
             ticket,
             code,
             words,
+            replacing,
         } = self
             .line
             .local(&LocalRequest::PairStart { server, name })
@@ -447,6 +448,13 @@ impl Tool {
         else {
             return Err(strange());
         };
+        if let Some(address) = replacing {
+            screen::line(&format!("This machine is already paired with {address}."));
+            screen::line("It stays in the old list until a computer removes it.");
+            if !confirm("Replace this pairing? Type yes to continue. ") {
+                return Err(Trouble::text("the pairing was cancelled"));
+            }
+        }
         screen::line("Enter this code on your connected device.");
         screen::line(&code);
         screen::line("Compare these words before adding the machine.");

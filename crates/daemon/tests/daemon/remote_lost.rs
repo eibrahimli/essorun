@@ -217,12 +217,14 @@ async fn a_machine_from_an_old_backup_never_mixes_two_histories() {
         let _ = std::fs::remove_file(format!("{}{more}", file.display()));
     }
     std::fs::write(&file, backup).unwrap();
+    s.relay.offline(true);
     s.machine.start();
-    online(&s.socket).await;
     // The machine writes more than the server ever had.
     for number in 0..3 {
         say(&s, &format!("after the backup {number}"));
     }
+    assert!(s.machine.info(&id).newest > on_server.last().unwrap().number);
+    s.relay.offline(false);
     s.machine.restart();
     online(&s.socket).await;
     let told = "The server has more of it than this machine";
@@ -245,6 +247,178 @@ async fn a_machine_from_an_old_backup_never_mixes_two_histories() {
         !status(&s.socket).await["warnings"]
             .to_string()
             .contains(told)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_copy_acknowledgement_does_not_make_a_split() {
+    let mut s = setup().await;
+    let daemon = s.device.pair(&s.socket, s.address).await;
+    s.relay.lose_ack_for(Kind::EntryBatch);
+    let id = s.machine.start_session("say the copy survived");
+    s.machine.wait_for(&id, SessionState::Ready);
+    until(
+        "the server accepted a batch and its answer was lost",
+        async || s.relay.lost_ack(),
+    )
+    .await;
+    s.machine.restart();
+    copied(&mut s, &daemon, &id).await;
+    assert_eq!(
+        s.device.entries(&daemon, &id, 0).await,
+        s.machine.history(&id)
+    );
+    assert!(
+        !status(&s.socket).await["warnings"]
+            .to_string()
+            .contains("recorded sending")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daemon_backup_with_only_the_state_behind_is_also_detected() {
+    let mut s = setup().await;
+    let daemon = s.device.pair(&s.socket, s.address).await;
+    let id = s.machine.start_session("say same entries");
+    s.machine.wait_for(&id, SessionState::Ready);
+    copied(&mut s, &daemon, &id).await;
+    assert!(s.machine.stop().0.success());
+    let file = s.machine.folder().join("private/daemon.db");
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    drop(db);
+    let backup = std::fs::read(&file).unwrap();
+
+    s.machine.start();
+    online(&s.socket).await;
+    assert_eq!(
+        s.machine.ask(Request::Archive {
+            session: id.clone()
+        }),
+        Reply::Done
+    );
+    until("the archived state is on the server", async || {
+        s.device.session_info(&daemon, &id).await.unwrap().archived
+    })
+    .await;
+    assert!(s.machine.stop().0.success());
+    std::fs::write(&file, backup).unwrap();
+    s.relay.offline(true);
+    s.machine.start();
+    let newest = s.machine.info(&id).newest;
+    assert_eq!(
+        s.machine.ask(Request::Archive {
+            session: id.clone()
+        }),
+        Reply::Done
+    );
+    assert_eq!(
+        s.machine.ask(Request::Unarchive {
+            session: id.clone()
+        }),
+        Reply::Done
+    );
+    assert_eq!(s.machine.info(&id).newest, newest);
+    assert!(s.machine.stop().0.success());
+    s.relay.offline(false);
+    s.machine.start();
+    until("the user hears of the split", async || {
+        status(&s.socket).await["warnings"]
+            .to_string()
+            .contains("recorded sending")
+    })
+    .await;
+    assert!(s.device.session_info(&daemon, &id).await.unwrap().archived);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_membership_and_inventory_end_the_connection() {
+    for (kind, message) in [
+        (Kind::Links, "The server sent too much membership history"),
+        (Kind::Inventory, "The server sent too many sessions"),
+    ] {
+        let mut s = setup().await;
+        s.device.pair(&s.socket, s.address).await;
+        s.relay.oversized(kind);
+        s.machine.restart();
+        until(message, async || {
+            let status = status(&s.socket).await;
+            status["server"]["connected"] == false
+                && status["warnings"].to_string().contains(message)
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inventory_followed_by_failure_does_not_reset_the_retry_delay() {
+    let mut s = setup().await;
+    s.device.pair(&s.socket, s.address).await;
+    assert!(s.machine.stop().0.success());
+    s.relay.offline(true);
+    s.machine.start();
+    let id = s.machine.start_session("say never copied while closed");
+    s.machine.wait_for(&id, SessionState::Ready);
+    assert!(s.machine.stop().0.success());
+    s.relay.close_for(Kind::Envelope);
+    let before = s.relay.count(Kind::Inventory);
+    s.relay.offline(false);
+    s.machine.start();
+    until("the first refused envelope", async || {
+        s.relay.count(Kind::Envelope) >= 1
+    })
+    .await;
+    until("the first retry", async || {
+        s.relay.count(Kind::Inventory) >= before + 2
+    })
+    .await;
+    let ended = timeout(Duration::from_millis(1700), async {
+        while s.relay.count(Kind::Inventory) < before + 3 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(ended.is_err(), "the daemon reset its retry delay");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnected_pairing_wait_stops_until_reopened() {
+    let mut s = setup().await;
+    let started = local(&s.socket, json!({"pair-start": {"server": s.address}})).await;
+    let offer = &started["pair-offer"];
+    let ticket = &offer["ticket"];
+    let wait = json!({"pair-wait": {"ticket": ticket}});
+    let mut cli = UnixStream::connect(&s.socket).await.unwrap();
+    cli.write_all(format!("{wait}\n").as_bytes()).await.unwrap();
+    until("the welcome poll", async || {
+        s.relay.count(Kind::TakeWelcome) > 0
+    })
+    .await;
+    drop(cli);
+    sleep(Duration::from_millis(150)).await;
+    let polled = s.relay.count(Kind::TakeWelcome);
+    sleep(Duration::from_millis(700)).await;
+    assert_eq!(s.relay.count(Kind::TakeWelcome), polled);
+
+    let code = PairingCode::from_text(offer["code"].as_str().unwrap()).unwrap();
+    let slot = code.slot().as_str().as_bytes().to_vec();
+    let reply = frame(&mut s.device.client, Kind::TakeOffer, slot.clone()).await;
+    let new = UnconfirmedOffer::open(&code, MemberKind::Machine, &reply.body)
+        .unwrap()
+        .user_agreed();
+    s.device.change(Edit::Add(&new)).await;
+    let welcome = Welcome::lock(&s.device.list, &code, &new).unwrap();
+    let words = Welcome::words(&new, &welcome);
+    ok(
+        &mut s.device.client,
+        Kind::PairWelcome,
+        [slot, welcome].concat(),
+    )
+    .await;
+    assert_eq!(local(&s.socket, wait).await["pair-words"]["words"], words);
+    assert_eq!(
+        local(&s.socket, json!({"pair-agree": {"ticket": ticket}})).await,
+        "done"
     );
 }
 
