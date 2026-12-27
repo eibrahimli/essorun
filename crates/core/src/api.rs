@@ -32,6 +32,8 @@ impl Moment {
 pub enum Request {
     /// Is everything all right on this machine?
     Status,
+    /// A snapshot of this machine, then its news until the device hangs up.
+    Watch,
     /// The models and other settings that an agent offers on this machine.
     AgentSettings {
         agent: String,
@@ -121,6 +123,9 @@ pub enum Request {
         session: Id,
         anyway: bool,
     },
+    /// Removes a session only after checking what the device reviewed.
+    /// A working session returns [`Problem::Busy`]. The device can offer Cancel.
+    DeleteReviewed(DeleteReview),
 
     /// Adds a job. The device makes its id, so the same request counts once.
     AddJob(JobSettings),
@@ -190,6 +195,50 @@ pub enum Reply {
     /// The session is deleted, but the agent could not delete its own copy.
     DeletedExceptAgentCopy,
     Problem(Problem),
+    News(News),
+}
+
+/// What the device showed the user before asking to delete a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteReview {
+    pub session: Id,
+    pub title: String,
+    pub state: SessionState,
+    pub archived: bool,
+    pub unmerged: Option<String>,
+}
+
+impl DeleteReview {
+    pub fn matches(&self, info: &SessionInfo) -> bool {
+        self.session == info.id
+            && self.title == info.title
+            && self.state == info.state
+            && self.archived == info.archived
+    }
+}
+
+/// One line on a Watch connection. The first status, followed by project,
+/// session and job rows through SnapshotDone, makes up the initial snapshot.
+/// Later rows replace earlier rows with the same name or id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum News {
+    Snapshot(Status),
+    SnapshotDone,
+    Status(Status),
+    Project(ProjectSettings),
+    ProjectDeleted(String),
+    Session(WatchedSession),
+    SessionDeleted(Id),
+    Job(JobInfo),
+    JobDeleted(Id),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchedSession {
+    pub info: SessionInfo,
+    pub changed_files: Option<u32>,
 }
 
 /// Why something did not work. The text for the user is made from this.

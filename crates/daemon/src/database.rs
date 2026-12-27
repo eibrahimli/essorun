@@ -2,10 +2,15 @@
 //! thread makes all changes, one after the other. The other one only reads, so
 //! that looking at a long history never waits for a change.
 
-use std::sync::mpsc::{Sender, channel};
+use std::sync::{
+    Arc,
+    mpsc::{Sender, channel},
+};
 
 use essorun_store::{Result, daemon::DaemonStore};
 use tokio::sync::oneshot;
+
+use crate::machine_news::MachineNews;
 
 type Task = Box<dyn FnOnce(&mut DaemonStore) + Send>;
 
@@ -13,14 +18,23 @@ type Task = Box<dyn FnOnce(&mut DaemonStore) + Send>;
 pub struct Database {
     changes: Sender<Task>,
     reads: Sender<Task>,
+    pub(crate) machine_news: Arc<MachineNews>,
 }
 
 impl Database {
     pub fn open(file: &std::path::Path) -> Result<Self> {
         // The first one makes the tables that the second one needs.
-        let changes = thread(DaemonStore::open(file)?);
+        let machine_news = Arc::<MachineNews>::default();
+        let news = machine_news.clone();
+        let mut writer = DaemonStore::open(file)?;
+        writer.observe(move |marks| news.committed(marks))?;
         let reads = thread(DaemonStore::open_to_read(file)?);
-        Ok(Self { changes, reads })
+        let changes = thread(writer);
+        Ok(Self {
+            changes,
+            reads,
+            machine_news,
+        })
     }
 
     /// Runs a change. It is carried out even when nobody waits for it any more.

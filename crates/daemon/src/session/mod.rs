@@ -84,7 +84,7 @@ use std::{
 
 use essorun_agent::{AgentEvent, PromptFile, TurnEnd};
 use essorun_core::{
-    api::{Item, Moment, Problem, Reply, RunState, SessionState},
+    api::{DeleteReview, Item, Moment, Problem, Reply, RunState, SessionState},
     id::Id,
 };
 use essorun_store::{
@@ -163,6 +163,10 @@ pub enum Command {
         anyway: bool,
         reply: Answer,
     },
+    DeleteReviewed {
+        review: DeleteReview,
+        reply: Answer,
+    },
 }
 
 /// Why the work on a message does not go on.
@@ -187,6 +191,7 @@ enum Next {
     Rest,
     Work,
     Delete { anyway: bool, reply: Answer },
+    DeleteReviewed { review: DeleteReview, reply: Answer },
     End,
 }
 
@@ -278,6 +283,12 @@ impl Session {
                     let gone = self.delete(anyway, reply).await;
                     self.answer_stops().await;
                     if gone {
+                        return;
+                    }
+                    Next::Rest
+                }
+                Next::DeleteReviewed { review, reply } => {
+                    if self.delete_reviewed(review, reply).await {
                         return;
                     }
                     Next::Rest
@@ -537,6 +548,9 @@ impl Session {
             }
             Command::Delete { anyway, reply } | Command::DeleteWithJob { anyway, reply } => {
                 return Some(Next::Delete { anyway, reply });
+            }
+            Command::DeleteReviewed { review, reply } => {
+                return Some(Next::DeleteReviewed { review, reply });
             }
             Command::Answer { reply, .. } => tell(reply, problem(Problem::QuestionGone)),
             Command::Cancel { wait, reply, .. } => match self.cancel_at_rest(wait).await {
@@ -810,6 +824,14 @@ impl Session {
                 }
             }
             Command::Cancel { wait, reply, .. } => return Some(Break::Cancelled { wait, reply }),
+            Command::DeleteReviewed { review, reply } => {
+                let answer = match self.look_up(|store, id| store.session(id)).await {
+                    Ok(Some(info)) if review.matches(&info) => problem(Problem::Busy),
+                    Ok(_) => problem(review_changed()),
+                    Err(_) => stopping(),
+                };
+                tell(reply, answer);
+            }
             Command::Archive {
                 archived: true,
                 reply,
@@ -1130,6 +1152,84 @@ impl Session {
         ended
     }
 
+    async fn delete_reviewed(&mut self, review: DeleteReview, reply: Answer) -> bool {
+        let Ok(_git_is_done) = self.git.clone().try_lock_owned() else {
+            tell(reply, problem(Problem::Busy));
+            return false;
+        };
+        match self.mark_reviewed_delete(&review).await {
+            Ok(details) => {
+                point("deleting-saved");
+                self.hub.news.tell(&self.id);
+                tell(reply, delete::go_on(&self.hub, &details).await);
+                true
+            }
+            Err(refusal) => {
+                tell(reply, problem(refusal));
+                false
+            }
+        }
+    }
+
+    async fn reviewed_details(&self, review: &DeleteReview) -> Result<Details, Problem> {
+        match self.look_up(|store, id| store.details(id)).await {
+            Ok(Some(details)) if !details.deleting && review.matches(&details.info) => Ok(details),
+            Ok(_) => Err(review_changed()),
+            Err(_) => Err(Problem::other(STOPPING_TEXT)),
+        }
+    }
+
+    async fn mark_reviewed_delete(&mut self, review: &DeleteReview) -> Result<Details, Problem> {
+        let before = self.reviewed_details(review).await?;
+        let warning = delete::reason_against(&self.hub, &before).await;
+        if !reviewed_work(review, warning.as_ref()) {
+            return Err(match (review.unmerged.as_ref(), warning) {
+                (None, Some(warning)) => warning,
+                _ => review_changed(),
+            });
+        }
+        // Rename can finish while Git checks the work. Look again before
+        // closing the agent, so a stale review leaves it open.
+        self.reviewed_details(review).await?;
+        if !self.debts.is_empty() {
+            return Err(Problem::Busy);
+        }
+
+        self.close_agent().await;
+        // The store remembers any programs that close_agent could not end.
+        let boot = self.hub.boot.clone();
+        match self
+            .look_up(move |store, id| store.has_session_programs(id, &boot))
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => return Err(Problem::Busy),
+            Err(_) => return Err(Problem::other(STOPPING_TEXT)),
+        }
+        let details = self.reviewed_details(review).await?;
+        // A program belonging to the agent could write while it was closing.
+        let warning = delete::reason_against(&self.hub, &details).await;
+        if !reviewed_work(review, warning.as_ref()) {
+            return Err(review_changed());
+        }
+        let checked = details.info.clone();
+        let anyway = review.unmerged.is_some();
+        let marked = self
+            .hub
+            .database
+            .change(move |store| store.start_reviewed_delete(&checked, anyway, Moment::now()))
+            .await;
+        match marked {
+            Ok(true) => Ok(Details {
+                delete_anyway: anyway,
+                deleting: true,
+                ..details
+            }),
+            Ok(false) => Err(review_changed()),
+            Err(error) => Err(Problem::other(error)),
+        }
+    }
+
     /// Asks before it deletes. True when the session is gone.
     async fn delete(&mut self, anyway: bool, reply: Answer) -> bool {
         // A program that the agent left running could still write something. So
@@ -1192,6 +1292,18 @@ impl Session {
     }
 }
 
+fn reviewed_work(review: &DeleteReview, warning: Option<&Problem>) -> bool {
+    match (review.unmerged.as_deref(), warning) {
+        (None, None) => true,
+        (Some(reviewed), Some(Problem::UnmergedWork { what })) => reviewed == what,
+        _ => false,
+    }
+}
+
+fn review_changed() -> Problem {
+    Problem::other("The session changed. Open Delete again to review it.")
+}
+
 fn broken(error: &essorun_store::Error) -> Break {
     log::store("something could not be saved", error);
     Break::Broken
@@ -1252,10 +1364,10 @@ pub fn no_session(session: &Id) -> Reply {
     })
 }
 
+const STOPPING_TEXT: &str = "Essorun is just stopping. Try again when it runs again";
+
 pub fn stopping() -> Reply {
-    problem(Problem::other(
-        "Essorun is just stopping. Try again when it runs again",
-    ))
+    problem(Problem::other(STOPPING_TEXT))
 }
 
 /// Waits for ever when there is no agent.

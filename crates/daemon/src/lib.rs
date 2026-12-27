@@ -30,6 +30,7 @@ mod agents;
 mod clock;
 mod daemon;
 mod database;
+mod file_counts;
 mod folders;
 mod hub;
 mod jobs;
@@ -37,6 +38,7 @@ mod leftovers;
 mod limits;
 mod line;
 mod log;
+mod machine_news;
 mod news;
 mod own_group;
 mod own_memory;
@@ -218,6 +220,14 @@ async fn run() -> Result<(), Error> {
     daemon.resume(recovery).await;
     let devices = tokio::spawn(line::serve(daemon.clone(), listener));
     let jobs = tokio::spawn(jobs::keep_time(daemon.clone()));
+    let environment = {
+        let daemon = daemon.clone();
+        tokio::spawn(async move { daemon.watch_environment().await })
+    };
+    let counts = {
+        let hub = hub.clone();
+        tokio::spawn(async move { file_counts::keep_counts(&hub).await })
+    };
     log::line("ready");
 
     // After a fault, a part of the daemon is missing, and nobody knows what else is
@@ -231,6 +241,8 @@ async fn run() -> Result<(), Error> {
     let _ = stop.send(true);
     // No new run after this. One that is just being saved starts next time.
     let _ = jobs.await;
+    let _ = environment.await;
+    let _ = counts.await;
     daemon.finish().await;
     devices.abort();
     let _ = std::fs::remove_file(hub.folders.socket());

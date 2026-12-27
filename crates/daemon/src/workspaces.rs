@@ -42,6 +42,15 @@ pub trait Workspaces: Send + Sync {
         workspace: &'a Workspace,
     ) -> Later<'a, Unmerged>;
 
+    fn changed_files<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        own_checkout: bool,
+    ) -> Later<'a, u32> {
+        Box::pin(project.changed_files(workspace, own_checkout))
+    }
+
     fn begin_work<'a>(
         &'a self,
         project: &'a Project,

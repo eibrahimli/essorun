@@ -195,6 +195,15 @@ impl DaemonStore {
         all.map(|id| to_id(id?)).collect()
     }
 
+    /// Sessions ready for a file count, with the most recently changed first.
+    pub fn file_count_ids(&self) -> Result<Vec<Id>> {
+        let sql = "SELECT id FROM sessions WHERE NOT deleting AND start_commit IS NOT NULL
+                   ORDER BY changed DESC, key DESC";
+        let mut find = self.db.prepare_cached(sql)?;
+        let rows = find.query_map([], |row| row.get(0))?;
+        rows.map(|id| to_id(id?)).collect()
+    }
+
     /// The archived sessions, or all others. The last changed one comes first.
     pub fn sessions(&self, archived: bool) -> Result<Vec<SessionInfo>> {
         let sql = format!(
@@ -301,13 +310,29 @@ impl DaemonStore {
     /// before [`Self::forget`], the next one goes on with deleting.
     /// `anyway`: the user knows that work could be lost.
     pub fn start_deleting(&mut self, session: &Id, anyway: bool, at: Moment) -> Result<()> {
-        let how = if anyway { 2 } else { 1 };
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
-            runs::end_with_session(db, key, at)?;
-            let sql = "UPDATE sessions SET deleting = ? WHERE key = ?";
-            db.execute(sql, params![how, key])?;
-            Ok(())
+            mark_deleting(db, key, anyway, at)
+        })
+    }
+
+    /// Also compare the record read just before looking at the work on disk.
+    /// In particular, rename can write directly while that inspection runs.
+    pub fn start_reviewed_delete(
+        &mut self,
+        checked: &SessionInfo,
+        anyway: bool,
+        at: Moment,
+    ) -> Result<bool> {
+        self.change(Safety::OnDisk, |db| {
+            let Some(key) = key(db, &checked.id)? else {
+                return Ok(false);
+            };
+            if &info(db, key)? != checked {
+                return Ok(false);
+            }
+            mark_deleting(db, key, anyway, at)?;
+            Ok(true)
         })
     }
 
@@ -321,4 +346,12 @@ impl DaemonStore {
         })?;
         self.empty_log(PATIENCE)
     }
+}
+
+fn mark_deleting(db: &Connection, key: i64, anyway: bool, at: Moment) -> Result<()> {
+    let how = if anyway { 2 } else { 1 };
+    runs::end_with_session(db, key, at)?;
+    let sql = "UPDATE sessions SET deleting = ? WHERE key = ?";
+    db.execute(sql, params![how, key])?;
+    Ok(())
 }
