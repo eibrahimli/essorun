@@ -154,6 +154,7 @@ pub async fn run(arguments: Arguments) -> Result<()> {
         Command::Add(add) => crate::computer::add(add).await,
         Command::Remove { name } => crate::computer::remove(&name).await,
         Command::NewWords => crate::computer::new_words().await,
+        Command::ForgetPending => crate::computer::forget_pending(),
         Command::Pair { server, name } => tool.pair(server, name).await,
         Command::Unpair => tool.unpair().await,
         Command::Connectors(ConnectorsCommand::Install) => connectors::install(&tool.line).await,

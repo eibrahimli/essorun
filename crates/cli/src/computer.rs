@@ -3,8 +3,8 @@
 use std::io::{self, BufRead};
 
 use essorun_client::computer::{
-    CheckedRecovery, Computer, EditOutcome, Error, Member, PendingEdit, RecoveryCheck, StartMode,
-    computer_name,
+    CheckedRecovery, Computer, EditOutcome, Error, Member, PendingEdit, PendingOperation,
+    RecoveryCheck, StartMode, computer_name,
 };
 use essorun_core::devices::Kind;
 use zeroize::Zeroizing;
@@ -21,18 +21,59 @@ pub async fn setup(args: Setup) -> Result<()> {
     require_terminal()?;
     let mut computer = Computer::find()?;
     if let Some(waiting) = computer.waiting_start()? {
-        if waiting.address != args.server {
-            return Err(Error::OtherServer.into());
+        if waiting.address != args.server
+            || args.join
+            || (waiting.first && (args.new_start || args.with_words))
+        {
+            return Err(Error::PendingStart.into());
         }
-        if !computer.check_start().await? {
-            show_approval(waiting.first, &waiting.approval_words);
-            if !confirm("Send the saved setup again? Type yes to continue. ") {
+        match computer.check_start().await {
+            Ok(true) => {
+                setup_done(waiting.first);
+                return Ok(());
+            }
+            Ok(false) => {
+                show_approval(waiting.first, &waiting.approval_words);
+                if confirm("Send the saved setup again? Type yes to continue. ") {
+                    match computer.resume_start().await {
+                        Ok(()) => {
+                            setup_done(waiting.first);
+                            return Ok(());
+                        }
+                        Err(error) => screen::line(&crate::sentence(&error.to_string())),
+                    }
+                }
+            }
+            Err(error) => screen::line(&crate::sentence(&error.to_string())),
+        }
+        return ask_to_forget(&mut computer);
+    }
+
+    let continuing_join = args.join
+        && computer
+            .joining()
+            .is_some_and(|(address, _)| address == args.server);
+    if computer.address().is_some_and(|old| old != args.server) && !continuing_join {
+        let review = computer.review_address(args.server).await?;
+        if review.same_list() {
+            let prompt = if review.older() {
+                "This server shows an older copy of your signed list. Keep your saved list and use this address? Type yes to continue. "
+            } else {
+                "The server shows your signed list. Use this address? Type yes to continue. "
+            };
+            if !confirm(prompt) {
                 return Err(cancelled());
             }
-            computer.resume_start().await?;
+            computer.accept_address(review)?;
+            screen::line("The server address was updated.");
+            return Ok(());
         }
-        setup_done(waiting.first);
-        return Ok(());
+        if !confirm(
+            "This computer will lose its keys for the old server after setup or pairing on the new one. Type yes to continue. ",
+        ) {
+            return Err(cancelled());
+        }
+        computer.accept_address(review)?;
     }
 
     let name = args.name.unwrap_or_else(|| {
@@ -42,7 +83,21 @@ pub async fn setup(args: Setup) -> Result<()> {
             .map_or_else(computer_name, |(_, name)| name.clone())
     });
     if args.join {
-        let offer = computer.offer_computer(args.server, name).await?;
+        if computer.address() == Some(args.server)
+            && !continuing_join
+            && !confirm(
+                "This computer is already paired with this server. Create a new pairing? Type yes to continue. ",
+            )
+        {
+            return Err(cancelled());
+        }
+        let offer = match computer.offer_computer(args.server, name).await {
+            Err(Error::OtherPairing) => {
+                screen::line("There is a saved pairing for another address or name.");
+                return ask_to_forget(&mut computer);
+            }
+            result => result?,
+        };
         screen::line("Enter this code on your connected computer.");
         screen::line(&offer.code);
         screen::line("Compare these words before adding this computer.");
@@ -51,10 +106,11 @@ pub async fn setup(args: Setup) -> Result<()> {
         screen::line("Compare these words after adding this computer.");
         screen::line(welcome.words());
         if !confirm("Do the six words match? Type yes to connect this computer. ") {
-            computer.decline_join()?;
-            return Err(Trouble::text(
-                "Pairing cancelled. Check the list on the computer that was adding this one",
+            screen::line(&format!(
+                "This computer did not accept the pairing. Remove {} on the computer that added it before you pair again.",
+                welcome.name()
             ));
+            return ask_to_forget(&mut computer);
         }
         computer.join_computer(welcome).await?;
         screen::line("This computer is paired.");
@@ -129,8 +185,11 @@ pub async fn members(machines: bool) -> Result<()> {
     if !snapshot.keys_complete {
         screen::line("Some session keys or device names are missing.");
     }
-    if !snapshot.recovery_uses.is_empty() {
-        screen::line("The server has a record of access with the recovery words.");
+    for record in &snapshot.recovery_uses {
+        screen::line(&format!(
+            "Someone used the recovery words to request access when the signed list was at version {}. If this was not you, run essorun new-words.",
+            record.number
+        ));
     }
     computer.mark_shown(&snapshot, machines)?;
     Ok(())
@@ -163,7 +222,8 @@ pub async fn add(add: AddMember) -> Result<()> {
     require_terminal()?;
     let mut computer = Computer::find()?;
     if let Some(done) = resume_edit(&mut computer, PendingEdit::Add).await? {
-        return show_edit(done);
+        screen::line("This result is for the saved add. The code from this command was not used.");
+        return show_edit(&mut computer, &done);
     }
     let (kind, code) = match add {
         AddMember::Machine { code } => (Kind::Machine, Zeroizing::new(code)),
@@ -176,14 +236,16 @@ pub async fn add(add: AddMember) -> Result<()> {
     if !confirm("Do the six words match? Type yes to add it. ") {
         return Err(cancelled());
     }
-    show_edit(computer.add(offer).await?)
+    let done = computer.add(offer).await?;
+    show_edit(&mut computer, &done)
 }
 
 pub async fn remove(name: &str) -> Result<()> {
     require_terminal()?;
     let mut computer = Computer::find()?;
     if let Some(done) = resume_edit(&mut computer, PendingEdit::Remove).await? {
-        show_edit(done)?;
+        screen::line("This result is for the saved removal. No new removal was requested.");
+        show_edit(&mut computer, &done)?;
         return waiting_machines(&mut computer).await;
     }
     let review = computer.review_removal(name).await?;
@@ -197,15 +259,14 @@ pub async fn remove(name: &str) -> Result<()> {
     if !confirm("Type yes to remove it. ") {
         return Err(cancelled());
     }
-    let name = review.member.name.clone();
     let words = if review.needs_words {
         screen::line("This device set the current recovery words. Save new ones to remove it.");
         Some(new_recovery()?)
     } else {
         None
     };
-    computer.remove(review, words).await?;
-    screen::line(&format!("Removed {name}."));
+    let done = computer.remove(review, words).await?;
+    show_edit(&mut computer, &done)?;
     waiting_machines(&mut computer).await
 }
 
@@ -231,11 +292,12 @@ pub async fn new_words() -> Result<()> {
     require_terminal()?;
     let mut computer = Computer::find()?;
     if let Some(done) = resume_edit(&mut computer, PendingEdit::NewWords).await? {
-        return show_edit(done);
+        return show_edit(&mut computer, &done);
     }
     computer.members().await?;
     let words = new_recovery()?;
-    show_edit(computer.new_words(words).await?)
+    let done = computer.new_words(words).await?;
+    show_edit(&mut computer, &done)
 }
 
 async fn resume_edit(computer: &mut Computer, kind: PendingEdit) -> Result<Option<EditOutcome>> {
@@ -243,8 +305,14 @@ async fn resume_edit(computer: &mut Computer, kind: PendingEdit) -> Result<Optio
         None => Ok(None),
         Some((saved, target)) if saved == kind => {
             let target = target.cloned();
-            if let Some(done) = computer.check_edit(false).await? {
-                return Ok(Some(done));
+            match computer.check_edit(false).await {
+                Ok(Some(done)) => return Ok(Some(done)),
+                Ok(None) => {}
+                Err(error) => {
+                    show_saved_welcome(computer);
+                    screen::line(&crate::sentence(&error.to_string()));
+                    return ask_to_forget(computer);
+                }
             }
             if let Some(target) = target {
                 screen::line(&format!(
@@ -254,27 +322,118 @@ async fn resume_edit(computer: &mut Computer, kind: PendingEdit) -> Result<Optio
                 screen::line("There is a saved change from an earlier run.");
             }
             if !confirm("Finish that change? Type yes to continue. ") {
-                return Err(cancelled());
+                show_saved_welcome(computer);
+                return ask_to_forget(computer);
             }
-            computer.check_edit(true).await.map_err(Into::into)
+            match computer.check_edit(true).await {
+                Ok(result) => Ok(result),
+                Err(error) => {
+                    show_saved_welcome(computer);
+                    screen::line(&crate::sentence(&error.to_string()));
+                    ask_to_forget(computer)
+                }
+            }
         }
         Some(_) => Err(Trouble::text(
-            "Finish the saved change with the command that started it",
+            "Finish the saved change with the command that started it, or run essorun forget-pending",
         )),
     }
 }
 
-fn show_edit(outcome: EditOutcome) -> Result<()> {
+fn show_edit(computer: &mut Computer, outcome: &EditOutcome) -> Result<()> {
     match outcome {
         EditOutcome::Added { words } => {
             screen::line("Compare these words after adding the device.");
-            screen::line(&words);
+            screen::line(words);
             screen::line("Confirm the words on the device you added.");
+        }
+        EditOutcome::WelcomeUncertain {
+            words,
+            name,
+            confirmed,
+            error,
+        } => {
+            screen::line("If the other screen received a welcome, compare these words.");
+            screen::line(words);
+            match confirmed {
+                Some(true) => screen::line(&format!("{name} has confirmed the signed list.")),
+                Some(false) => screen::line(&format!(
+                    "The server did not show that {name} confirmed this list."
+                )),
+                None => screen::line(&format!(
+                    "Could not check whether {name} confirmed the signed list."
+                )),
+            }
+            screen::line(&crate::sentence(&error.to_string()));
+            screen::line(&format!(
+                "If the other screen did not show these words, remove {name} before pairing again."
+            ));
+            if *confirmed != Some(true) {
+                return Err(Trouble::text(
+                    "Finish the saved add or run essorun forget-pending before making another change",
+                ));
+            }
         }
         EditOutcome::Removed { name } => screen::line(&format!("Removed {name}.")),
         EditOutcome::NewWords => screen::line("The new recovery words are in use."),
     }
+    computer.acknowledge_edit(outcome)?;
     Ok(())
+}
+
+fn show_saved_welcome(computer: &Computer) {
+    if let Some(words) = computer.pending_welcome_words() {
+        screen::line("If the other screen received a welcome, compare these words.");
+        screen::line(words);
+    }
+}
+
+pub fn forget_pending() -> Result<()> {
+    require_terminal()?;
+    let mut computer = Computer::find()?;
+    if computer.pending_operation().is_none() {
+        screen::line("There is no saved operation.");
+        return Ok(());
+    }
+    show_saved_welcome(&computer);
+    if forget_after_review(&mut computer)? {
+        Ok(())
+    } else {
+        Err(cancelled())
+    }
+}
+
+fn ask_to_forget<T>(computer: &mut Computer) -> Result<T> {
+    if forget_after_review(computer)? {
+        return Err(Trouble::text("Run the command again when you are ready"));
+    }
+    Err(cancelled())
+}
+
+fn forget_after_review(computer: &mut Computer) -> Result<bool> {
+    let Some(operation) = computer.pending_operation() else {
+        return Ok(false);
+    };
+    screen::line(match operation {
+        PendingOperation::Start => {
+            "If the server saved this setup, only the recovery words from that setup get you back in after you forget it."
+        }
+        PendingOperation::Words => {
+            "Check with the server to find out which recovery words are in use. Keep both sets until you know."
+        }
+        PendingOperation::Join | PendingOperation::Add => {
+            "The device may already be in the signed list. Check the list on the computer that added it."
+        }
+        PendingOperation::Remove => {
+            "The removal may already be in the signed list. Check the list on a connected computer."
+        }
+    });
+    if !confirm("Forget this saved operation on this computer? Type yes to continue. ") {
+        return Ok(false);
+    }
+    computer.forget_pending()?;
+    screen::line("Forgot the saved operation on this computer.");
+    Ok(true)
 }
 
 fn new_recovery() -> Result<CheckedRecovery> {

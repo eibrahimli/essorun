@@ -118,6 +118,8 @@ pub enum Command {
     Remove { name: String },
     /// Replace the 24 recovery words
     NewWords,
+    /// Forget a saved setup, pairing or list change on this computer
+    ForgetPending,
     /// Pair this machine with a server and compare the six words
     Pair {
         #[arg(long, value_name = "ADDRESS:PORT")]

@@ -375,6 +375,17 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
     let six = first.line();
     assert!(server_line(&mut local).contains(&six));
     assert!(server_line(&mut local).starts_with("Type yes"));
+    assert!(
+        computer
+            .essorun(&["devices"])
+            .bad()
+            .contains("Set up this computer")
+    );
+    let mut concurrent = Terminal::run(&computer, &args);
+    concurrent.through("Another Essorun process is using this computer's saved settings.");
+    concurrent.through("Forget this saved operation on this computer?");
+    concurrent.send("no");
+    concurrent.finished(false);
     first.tool.0.kill().unwrap();
     first.finished(false);
     drop((local, running));
@@ -420,6 +431,16 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
     assert!(computer.essorun(&["devices"]).bad().contains("older list"));
     drop(running);
 
+    let (running, _) = server(&backup, Some(&address), true);
+    let local = admin(&backup, "new-start");
+    let mut older = Terminal::run(&computer, &["setup", "--server", &address, "--with-words"]);
+    older.through("Enter your 24 recovery words. ");
+    older.send(&old);
+    older.through(
+        "This computer has a newer signed list. Use essorun setup --server <address> --new-start.",
+    );
+    older.finished(false);
+    drop((local, running));
     let (_running, _) = server(&backup, Some(&address), true);
     let mut local = admin(&backup, "new-start");
     let recovered = Machine::new();
@@ -440,4 +461,95 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
     assert!(new != old);
     approve(&mut recovery, &mut local);
     assert!(recovered.essorun(&["devices"]).good().contains("Recovered"));
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
+fn moving_address_requires_agreement_and_keeps_the_old_profile_until_success() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (running, address) = server(&folder, None, false);
+    let computer = Machine::new();
+    let mut local = admin(&folder, "first-start");
+    let mut initial = Terminal::run(
+        &computer,
+        &["setup", "--server", &address, "--name", "Office"],
+    );
+    save_words(&mut initial);
+    approve(&mut initial, &mut local);
+    drop(running);
+
+    let (_running, moved) = server(&folder, None, false);
+    assert_ne!(address, moved);
+    let mut move_address = Terminal::run(&computer, &["setup", "--server", &moved]);
+    move_address
+        .through("The server shows your signed list. Use this address? Type yes to continue. ");
+    move_address.send("yes");
+    move_address.through("The server address was updated.");
+    move_address.finished(true);
+    assert!(computer.essorun(&["devices"]).good().contains("Office"));
+
+    let other = root.path().join("other");
+    let (_other, other_address) = server(&other, None, false);
+    let args = [
+        "setup",
+        "--server",
+        &other_address,
+        "--name",
+        "Other office",
+    ];
+    let mut begun = Terminal::run(&computer, &args);
+    begun.through("This computer will lose its keys for the old server after setup or pairing on the new one. Type yes to continue. ");
+    begun.send("yes");
+    begun.through(
+        "Run sudo essorun-server --folder <path> first-start on the server and try again.",
+    );
+    begun.finished(false);
+    assert!(computer.essorun(&["devices"]).good().contains("Office"));
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
+fn a_saved_first_start_can_be_forgotten_after_another_computer_wins() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (running, address) = server(&folder, None, false);
+    let first = Machine::new();
+    let mut local = admin(&folder, "first-start");
+    let args = ["setup", "--server", &address, "--name", "First computer"];
+    let mut interrupted = Terminal::run(&first, &args);
+    save_words(&mut interrupted);
+    assert!(server_line(&mut local).contains("Compare these words"));
+    assert!(server_line(&mut local).starts_with("Type yes"));
+    interrupted.tool.0.kill().unwrap();
+    interrupted.finished(false);
+    drop((local, running));
+
+    let (_running, _) = server(&folder, Some(&address), false);
+    let mut local = admin(&folder, "first-start");
+    let other = Machine::new();
+    let mut setup = Terminal::run(
+        &other,
+        &["setup", "--server", &address, "--name", "Second computer"],
+    );
+    save_words(&mut setup);
+    approve(&mut setup, &mut local);
+
+    let mut retry = Terminal::run(&first, &args);
+    retry.through("Send the saved setup again? Type yes to continue. ");
+    retry.send("no");
+    retry.through("only the recovery words from that setup get you back in");
+    retry.through("Forget this saved operation on this computer? Type yes to continue. ");
+    retry.send("yes");
+    retry.through("Forgot the saved operation on this computer.");
+    retry.finished(false);
+    assert!(
+        first
+            .essorun(&["devices"])
+            .bad()
+            .contains("Set up this computer")
+    );
+    let devices = other.essorun(&["devices"]).good();
+    assert!(devices.contains("Second computer"));
+    assert!(!devices.contains("First computer"));
 }

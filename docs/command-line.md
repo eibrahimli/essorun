@@ -99,6 +99,17 @@ If setup ends while the server is deciding, run the same command again.
 It checks the saved proposal. If the server does not show it, the tool
 can send the same proposal after you agree.
 
+Run `essorun forget-pending` when a saved setup, pairing or list change
+cannot finish. Check the signed list on a connected computer before
+repeating the change. If you were changing the recovery words, keep both
+sets until you know which ones count. If the server saved a first setup,
+keep the words from that setup even if you forget the local proposal.
+
+Use `essorun setup --server <new-address:port>` to change the server
+address. If the server shows your signed list, confirm the new address.
+For a different server, the computer keeps its old keys until you finish
+setup there or pair with `--join`.
+
 ## Add a project
 
 ```

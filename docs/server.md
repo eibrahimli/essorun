@@ -79,9 +79,13 @@ If you copy files by hand, stop the server first. Keep `server.db` and any
 `server.db-wal` file from the same stopped server together. The WAL holds recent
 writes that may still be missing from the database file.
 
-For an older database, start with `run --restore` to keep access closed. Then
-use `restore` to review the list and open the server. During first start and new start,
-compare the six words at the device and at the server before you agree.
+For an older database, start with `run --restore` to keep access closed.
+The server's `restore` command waits for a device to supply a signed list.
+The command-line tool can reopen the server with a new start. If you have
+the computer with the latest list, run `sudo essorun-server --folder <path> new-start`
+on the server and `essorun setup --server <address:port> --new-start` on that
+computer. Compare the six words before you agree, then pair your other
+devices and machines again.
 
 ### When you have only the 24 words
 
@@ -94,7 +98,8 @@ compare the six words at the device and at the server before you agree.
    read the saved list with the 24 words that match it.
 3. Run `essorun setup --server <address:port> --with-words` on the computer.
    Enter the 24 words from the time of the backup. Save and check the new 24
-   words the tool gives you.
+   words the tool gives you. If this computer has a newer signed list than
+   the backup, use `--new-start` on this computer so it keeps the newer keys.
 4. Compare the six words shown on the device and in the server terminal.
    If they match, type `yes` in the server terminal. The server opens when it
    saves the new list. If you type `no` or the ten minutes pass, it stays closed.
