@@ -226,10 +226,14 @@ fn known(kind: Kind, id: Id, keys: &DeviceKeys, name: &str) -> Known {
 }
 
 fn known_mac() -> Known {
-    known(Kind::Device, id("mac0000000000001"), &mac(), "Mac")
+    known(Kind::Computer, id("mac0000000000001"), &mac(), "Mac")
 }
 fn known_phone() -> Known {
-    known(Kind::Device, id("phne000000000001"), &phone(), "Phone")
+    known(Kind::Phone, id("phne000000000001"), &phone(), "Phone")
+}
+fn known_watch() -> Known {
+    let keys = device(5);
+    known(Kind::Phone, id("watch00000000001"), &keys, "Watch")
 }
 fn known_vps() -> Known {
     known(Kind::Machine, machine(), &vps(), "Büro")
@@ -386,6 +390,9 @@ fn print_new_examples() {
     print("ANSWER", &locked.to_bytes());
     let confirmed = list.confirm(&machine(), &vps().signing);
     print("CONFIRMED", &confirmed);
+    let edit = Edit::Add(&known_watch());
+    let change = theirs.change(&phone().signing, edit).unwrap();
+    print("PHONE_CHANGE", &change.to_bytes());
     let change = install(&mut list, &mut server, Edit::NewMain);
     print("CHANGE", &change.to_bytes());
 
@@ -482,6 +489,22 @@ fn a_change_from_version_1_opens() {
     assert_eq!(theirs.members(), followed.list.members());
     let old = server.restore(&words()).unwrap();
     assert!(old.is_complete() && old == followed.list);
+}
+
+/// The phone adds a watch. It is a phone too.
+#[test]
+fn a_change_of_a_phone_from_version_1_opens() {
+    let (mut server, before) = (server(), list("LIST"));
+    server.apply(&saved("PHONE_CHANGE")).unwrap();
+    let view = server.view(mac().id().signer, before.number());
+    let followed = before.follow(&mac(), &view, None).unwrap();
+    assert_eq!((followed.parts, followed.refresh), (Parts::Good, false));
+    let changes = followed.list.changes_since(before.number());
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        (&changes[0].by, &changes[0].added[..]),
+        (&known_phone(), &[known_watch()][..])
+    );
 }
 
 #[test]

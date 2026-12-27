@@ -12,9 +12,11 @@
 //! the server cannot show another list, and no secret is in the welcome.
 //!
 //! **Who sees the code can take the place of the new one.** So it counts once
-//! and for [`COUNTS_FOR`] milliseconds, and the connected device must say
-//! before what it adds: a machine or a device. Only a device gets the main key.
-//! Before the new one is added, the user should see its name.
+//! and for [`COUNTS_FOR`] milliseconds, and the user must say before what the
+//! connected device adds: a machine, a computer or a phone. Only the last two get
+//! the main key, and only a computer may remove others. Before the new one is
+//! added, the user should see its name. The new one checks that the chain has it
+//! as what it is.
 //!
 //! The code is 16 random bytes. As text it has 28 letters in groups of 4: the
 //! code (128 bits) and the first 12 bits of the SHA-256 of the label
@@ -32,7 +34,7 @@
 //! | --- | --- |
 //! | 16 | id that the new one chose for itself |
 //! | 32 + 32 | signer and receiver |
-//! | 1 | kind: 1 is a machine, 2 a device |
+//! | 1 | [`Kind`]: 1 is a machine, 2 a computer, 3 a phone |
 //! | 2 | length of the name in bytes |
 //! | 1 to 400 | name |
 //!
@@ -62,6 +64,8 @@
 //! somebody who knows the code can try millions of offers in a second, until a
 //! number of 6 digits is the same.
 
+use std::sync::Arc;
+
 use bip39::Language;
 use zeroize::Zeroizing;
 
@@ -73,7 +77,7 @@ use crate::{
     id::Id,
     keys::{DeviceKeys, secret},
     lock::{derive, hash, lock_shared, open_shared},
-    members::{MembersName, ServerView, read_device, write_device},
+    members::{Member, MembersName, ServerView, read_device, write_device},
     name::Name,
     sign::Label,
 };
@@ -229,8 +233,10 @@ impl Known {
 pub struct UnconfirmedOffer(Known);
 
 impl UnconfirmedOffer {
-    /// For the connected device. `expected` is what the user wants to add, so
-    /// that a machine cannot say it is a device and get the main key.
+    /// For the connected device. `expected` is what the user wants to add. So a
+    /// machine cannot say that it is a device and get the main key, and a phone
+    /// cannot say that it is a computer. The user can only choose what the connected
+    /// device [may add](Kind::may_add).
     pub fn open(code: &PairingCode, expected: Kind, locked: &[u8]) -> Result<Self, Refused> {
         let plain = code.open(OFFER, locked)?;
         let mut reader = Reader::new(&plain);
@@ -291,8 +297,8 @@ impl Welcome {
     /// exactly the id and the keys of the offer. So the server took the change.
     pub fn lock(list: &DeviceList, code: &PairingCode, new: &Known) -> Result<Vec<u8>, CannotLock> {
         let head = list.members();
-        let mut people = head.roster.of(new.kind).iter();
-        if !people.any(|m| m.id == new.id && m.device == new.device) {
+        let is_new = |m: &Arc<Member>| (m.kind, &m.id, m.device) == (new.kind, &new.id, new.device);
+        if !head.roster.everybody().any(is_new) {
             return Err(CannotLock::NotInList);
         }
         code.lock(
@@ -384,7 +390,7 @@ mod tests {
     #[test]
     fn a_machine_joins_and_gets_nothing_private() {
         let (mut mac, code) = (Mac::new(), PairingCode::random());
-        mac.add(Kind::Device, "phone");
+        mac.add(Kind::Phone, "phone");
         let keys = DeviceKeys::random();
         let offer = offer(&keys, Kind::Machine);
         let locked = offer.offer(&code).unwrap();
@@ -437,11 +443,11 @@ mod tests {
         let old_main = mac.list.main().name();
         mac.change(Edit::NewMain);
         let keys = DeviceKeys::random();
-        let offer = offer(&keys, Kind::Device);
+        let offer = offer(&keys, Kind::Computer);
         add(&mut mac, &offer);
         let locked = Welcome::lock(&mac.list, &code, &offer).unwrap();
         // Somebody else changes the list before the new one is there.
-        mac.add(Kind::Device, "watch");
+        mac.add(Kind::Phone, "watch");
         let welcome = Welcome::open(&code, &offer, &locked).unwrap().user_agreed();
         let view = mac.server.view(keys.id().signer, 0);
         let joined = welcome.join(&keys, &view, None).unwrap();
@@ -482,7 +488,7 @@ mod tests {
     #[test]
     fn a_welcome_is_only_for_somebody_in_the_list() {
         let (mut mac, code) = (Mac::new(), PairingCode::random());
-        let (_, phone) = mac.add(Kind::Device, "phone");
+        let (_, phone) = mac.add(Kind::Phone, "phone");
         let good = phone;
         assert!(Welcome::lock(&mac.list, &code, &good).is_ok());
         let thief = DeviceKeys::random().id();
@@ -491,6 +497,7 @@ mod tests {
             |offer: &mut Known, thief: DeviceId| offer.device.signer = thief.signer,
             |offer: &mut Known, _: DeviceId| offer.id = Id::random(),
             |offer: &mut Known, _: DeviceId| offer.kind = Kind::Machine,
+            |offer: &mut Known, _: DeviceId| offer.kind = Kind::Computer,
         ] {
             let mut offer = good.clone();
             change(&mut offer, thief);
@@ -527,40 +534,84 @@ mod tests {
     #[test]
     fn a_message_that_is_too_long_is_refused_before_it_is_opened() {
         let code = PairingCode::random();
-        let offer = offer(&DeviceKeys::random(), Kind::Device);
+        let offer = offer(&DeviceKeys::random(), Kind::Computer);
         // A shorter one would be `CannotOpen`, because nothing in it is right.
         for (more, why) in [(0, Refused::CannotOpen), (1, Refused::NotReadable)] {
             let long = vec![1; MOST_MESSAGE + more];
-            let refused = UnconfirmedOffer::open(&code, Kind::Device, &long);
+            let refused = UnconfirmedOffer::open(&code, Kind::Computer, &long);
             assert_eq!(refused, Err(why.clone()));
             assert_eq!(Welcome::open(&code, &offer, &long), Err(why));
         }
         let mut longest = offer;
         longest.name = Name::new(&"\u{10400}".repeat(100)).unwrap();
         let locked = longest.offer(&code).unwrap();
-        assert!(UnconfirmedOffer::open(&code, Kind::Device, &locked).is_ok());
+        assert!(UnconfirmedOffer::open(&code, Kind::Computer, &locked).is_ok());
     }
 
+    const KINDS: [Kind; 3] = [Kind::Machine, Kind::Computer, Kind::Phone];
+
     #[test]
-    fn a_machine_cannot_say_that_it_is_a_device() {
+    fn nobody_can_say_to_be_another_kind_than_the_user_wants_to_add() {
         let code = PairingCode::random();
-        let offer = offer(&DeviceKeys::random(), Kind::Device);
-        let locked = offer.offer(&code).unwrap();
-        let refused = UnconfirmedOffer::open(&code, Kind::Machine, &locked);
-        assert_eq!(refused, Err(Refused::OtherKind));
+        for own in KINDS {
+            let offer = offer(&DeviceKeys::random(), own);
+            let locked = offer.offer(&code).unwrap();
+            for expected in KINDS {
+                let read = UnconfirmedOffer::open(&code, expected, &locked);
+                let read = read.map(UnconfirmedOffer::user_agreed);
+                match own == expected {
+                    true => assert_eq!(read.as_ref(), Ok(&offer)),
+                    false => assert_eq!(read, Err(Refused::OtherKind)),
+                }
+            }
+        }
+    }
+
+    /// The connected device has a changed program, and adds a computer as a phone,
+    /// or a phone as a computer.
+    #[test]
+    fn the_new_one_notices_that_it_was_added_as_another_kind() {
+        let code = PairingCode::random();
+        for own in KINDS {
+            for said in KINDS {
+                let (mut mac, keys) = (Mac::new(), DeviceKeys::random());
+                let new = offer(&keys, own);
+                add(
+                    &mut mac,
+                    &Known {
+                        kind: said,
+                        ..new.clone()
+                    },
+                );
+                let honest = Welcome::lock(&mac.list, &code, &new);
+                let newest = mac.list.members().name().to_bytes();
+                let content = [new.offer_hash(), newest].concat();
+                let locked = code.lock(WELCOME, &content).unwrap();
+                let welcome = Welcome::open(&code, &new, &locked).unwrap().user_agreed();
+                let view = mac.server.view(keys.id().signer, 0);
+                let joined = welcome.join(&keys, &view, None).map(drop);
+                match own == said {
+                    true => assert_eq!((honest.map(drop), joined), (Ok(()), Ok(()))),
+                    false => {
+                        assert_eq!(honest, Err(CannotLock::NotInList));
+                        assert_eq!(joined, Err(Refused::OtherKind));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
     fn a_wrong_code_and_a_message_that_is_sent_back_open_nothing() {
         let (code, wrong) = (PairingCode::random(), PairingCode::random());
         assert_ne!(code.slot(), wrong.slot());
-        let offer = offer(&DeviceKeys::random(), Kind::Device);
+        let offer = offer(&DeviceKeys::random(), Kind::Computer);
         let mut mac = Mac::new();
         add(&mut mac, &offer);
         let sent = offer.offer(&code).unwrap();
         let welcome = Welcome::lock(&mac.list, &code, &offer).unwrap();
         for (code, first, second) in [(&wrong, &sent, &welcome), (&code, &welcome, &sent)] {
-            let refused = UnconfirmedOffer::open(code, Kind::Device, first);
+            let refused = UnconfirmedOffer::open(code, Kind::Computer, first);
             assert_eq!(refused, Err(Refused::CannotOpen));
             let refused = Welcome::open(code, &offer, second);
             assert_eq!(refused, Err(Refused::CannotOpen));
@@ -570,7 +621,7 @@ mod tests {
     #[test]
     fn a_welcome_for_another_offer_is_refused() {
         let (mut mac, code) = (Mac::new(), PairingCode::random());
-        let [mine, other] = [(); 2].map(|()| offer(&DeviceKeys::random(), Kind::Device));
+        let [mine, other] = [(); 2].map(|()| offer(&DeviceKeys::random(), Kind::Computer));
         add(&mut mac, &other);
         let locked = Welcome::lock(&mac.list, &code, &other).unwrap();
         let refused = Welcome::open(&code, &mine, &locked);
@@ -642,10 +693,10 @@ mod tests {
     #[test]
     fn a_bad_name_in_an_offer_is_refused() {
         let code = PairingCode::random();
-        let offer = offer(&DeviceKeys::random(), Kind::Device);
+        let offer = offer(&DeviceKeys::random(), Kind::Computer);
         let good = offer.to_plain();
         let open = |plain: &[u8]| {
-            UnconfirmedOffer::open(&code, Kind::Device, &code.lock(OFFER, plain).unwrap())
+            UnconfirmedOffer::open(&code, Kind::Computer, &code.lock(OFFER, plain).unwrap())
         };
         assert_eq!(open(&good).unwrap().user_agreed(), offer);
         let start = &good[..81];

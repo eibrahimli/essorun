@@ -14,7 +14,7 @@ use essorun_core::{
 };
 
 use crate::{
-    forge::{Forged, M, link_of, name_of},
+    forge::{Forged, M, MACHINE, link_of, name_of},
     world::{Person, World},
 };
 
@@ -129,21 +129,25 @@ pub fn obeys(machine: &Person, by: &essorun_core::keys::SigningKey) -> Result<()
     run(machine, &order, NOW, &mut SeenInMemory::default())
 }
 
-/// The phone signs this with its changed program, and an honest server gets it.
-pub fn phone_signs(w: &mut World, forged: &mut Forged) -> Result<(), Refused> {
-    let change = forged.sign(&w.phone.keys.signing, None);
-    w.server.apply(&change)?;
-    w.phone.follow(&w.server).unwrap();
+/// This one signs it with a changed program, and an honest server gets it.
+pub fn signs(
+    who: &mut Person,
+    server: &mut ServerState,
+    forged: &mut Forged,
+) -> Result<(), Refused> {
+    let change = forged.sign(&who.keys.signing, None);
+    server.apply(&change)?;
+    who.follow(server).unwrap();
     Ok(())
 }
 
-/// Links of the phone, one after the other, in as many calls as it needs.
+/// Links of the office computer, one after the other, in as many calls as it needs.
 pub fn flood(w: &mut World, count: usize, mut each: impl FnMut(&mut Forged, usize)) {
-    let mut forged = Forged::of(&w.phone.make(Edit::Refresh));
+    let mut forged = Forged::of(&w.office.make(Edit::Refresh));
     let mut links = Vec::new();
     for number in 0..count {
         each(&mut forged, number);
-        let change = forged.sign(&w.phone.keys.signing, None);
+        let change = forged.sign(&w.office.keys.signing, None);
         let link = link_of(&change).to_vec();
         forged.link.before = name_of(&link);
         forged.link.number += 1;
@@ -157,12 +161,13 @@ pub fn flood(w: &mut World, count: usize, mut each: impl FnMut(&mut Forged, usiz
             w.server.apply(&change).unwrap();
         }
     }
-    w.phone.follow(&w.server).unwrap();
+    w.office.follow(&w.server).unwrap();
 }
 
+/// A new machine.
 pub fn stranger(by: &Person) -> M {
     let device = DeviceKeys::random().id();
-    M::new(Id::random().as_str(), device, &by.keys.signing)
+    M::new(MACHINE, Id::random().as_str(), device, &by.keys.signing)
 }
 
 pub fn remove_all(

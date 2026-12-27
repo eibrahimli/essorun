@@ -1,7 +1,7 @@
 //! How much a device in the wrong hands can put into the chain, and what it
 //! costs everybody else.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use essorun_core::{
     Refused,
@@ -13,26 +13,26 @@ use essorun_core::{
 };
 
 use crate::{
-    forge::{Copy, Forged, M, hash, link_of, main_secret, name_of},
+    forge::{COMPUTER, Copy, Forged, M, MACHINE, hash, link_of, main_secret, name_of},
     sessions::Session,
     world::{Person, World, somebody},
 };
 
-pub fn new_member(by: &SigningKey) -> M {
-    M::new(Id::random().as_str(), DeviceKeys::random().id(), by)
+pub fn new_member(kind: u8, by: &SigningKey) -> M {
+    M::new(kind, Id::random().as_str(), DeviceKeys::random().id(), by)
 }
 
-/// Links of the phone, one after the other. The last one is a whole change.
+/// Links of this device, one after the other. The last one is a whole change.
 pub fn flood(
-    phone: &Person,
+    by: &Person,
     count: usize,
     mut each: impl FnMut(&mut Forged, usize),
 ) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let mut forged = Forged::of(&phone.make(Edit::Refresh));
+    let mut forged = Forged::of(&by.make(Edit::Refresh));
     let mut links = Vec::new();
     for number in 0..count {
         each(&mut forged, number);
-        let change = forged.sign(&phone.keys.signing, None);
+        let change = forged.sign(&by.keys.signing, None);
         if number + 1 == count {
             return (links, change);
         }
@@ -55,12 +55,12 @@ pub fn give(server: &mut ServerState, (links, change): (Vec<Vec<u8>>, Vec<u8>)) 
 
 /// A new main key with each link. Only the newest one has good letters, and a
 /// copy with all keys before it.
-pub fn flood_of_keys(phone: &Person, count: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let list = &phone.list;
+pub fn flood_of_keys(by: &Person, count: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let list = &by.list;
     let (start, first) = (list.main().epoch, list.number());
     let mut copy = Copy::default();
     let mut last = (list.main(), main_secret(list));
-    flood(phone, count, |forged, number| {
+    flood(by, count, |forged, number| {
         let secret = hash("a main key", &(first + number as u64).to_be_bytes());
         copy.keys.push((last.0.name().to_bytes(), last.1));
         last.0.epoch = start + 1 + number as u64;
@@ -77,7 +77,7 @@ pub fn flood_of_keys(phone: &Person, count: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
     })
 }
 
-/// The phone makes thousands of new main keys. The oldest and the newest stay in
+/// The office computer makes thousands of new main keys. The oldest and the newest stay in
 /// the copy, for the words and for new devices. A real one between two floods does
 /// not. This needs more than 2,000 links. Whoever had the key
 /// keeps it, and all others know that something is missing.
@@ -85,7 +85,7 @@ pub fn flood_of_keys(phone: &Person, count: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
 fn a_flood_of_main_keys_pushes_out_only_what_is_in_the_middle() {
     let mut w = World::new();
     let before = Session::new(&w.vps, &["before"]);
-    let flood = flood_of_keys(&w.phone, SHARED);
+    let flood = flood_of_keys(&w.office, SHARED);
     give(&mut w.server, flood);
     w.mac.follow(&w.server).unwrap();
     w.mac.change(&mut w.server, Edit::NewMain);
@@ -94,17 +94,17 @@ fn a_flood_of_main_keys_pushes_out_only_what_is_in_the_middle() {
     let old = w.server.restore(&w.words).unwrap();
     assert!(old.is_complete() && w.mac.list.is_complete());
     assert!(middle.read(&old).is_ok());
-    w.phone.follow(&w.server).unwrap();
-    let flood = flood_of_keys(&w.phone, SHARED);
+    w.office.follow(&w.server).unwrap();
+    let flood = flood_of_keys(&w.office, SHARED);
     give(&mut w.server, flood);
     w.mac.follow(&w.server).unwrap();
-    let phone = w.phone.signer();
-    w.mac.remove(&mut w.server, phone);
+    let office = w.office.signer();
+    w.mac.remove(&mut w.server, office);
     w.vps.follow(&w.server).unwrap();
     let after = Session::new(&w.vps, &["after"]);
 
     let old = w.server.restore(&w.words).unwrap();
-    let watch = w.mac.pair(&mut w.server, Kind::Device, "watch");
+    let watch = w.mac.pair(&mut w.server, Kind::Phone, "watch");
     for list in [&old, &watch.list] {
         assert!(before.read(list).is_ok() && after.read(list).is_ok());
         assert_eq!(middle.read(list), Err(Refused::KeyMissing));
@@ -146,44 +146,51 @@ fn a_list_says_that_the_copy_lacks_a_main_key() {
 fn a_flood_of_members_pushes_nothing_out_of_a_new_start() {
     let mut w = World::new();
     let session = Session::new(&w.vps, &["one", "two"]);
-    let signing = &w.phone.keys.signing;
+    let signing = &w.office.keys.signing;
     // Before the VPS, and after it.
-    let links = flood(&w.phone, 300, |forged, number| {
+    let links = flood(&w.office, 300, |forged, number| {
         let keep = usize::from(number < 150);
         forged.link.machines.truncate(keep);
-        forged.link.machines.push(new_member(signing));
+        forged.link.machines.push(new_member(MACHINE, signing));
     });
     give(&mut w.server, links);
-    w.phone.follow(&w.server).unwrap();
+    w.office.follow(&w.server).unwrap();
     let theirs = RecoveryKey::random();
-    let (signers, words) = (&[w.mac.signer(), w.tablet.signer()][..], Some(&theirs));
-    w.phone
+    let (signers, words) = (&[w.mac.signer(), w.phone.signer()][..], Some(&theirs));
+    w.office
         .change(&mut w.server, Edit::Remove { signers, words });
     let news = w.mac.follow(&w.server).unwrap();
-    assert_eq!(news.removed_by, Some(w.phone.signer()));
+    assert_eq!(news.removed_by, Some(w.office.signer()));
     w.mac.start_again(&w.words).unwrap();
     assert_eq!(session.read(&w.mac.list).unwrap(), ["one", "two"]);
 }
 
 /// The time for one link. A flood is given in the largest calls that the server
-/// takes.
+/// takes. The shortest of three times counts, because other programs run on the
+/// machine too.
 fn time_of(w: &mut World, count: usize, each: impl FnMut(&mut Forged, usize)) -> f64 {
-    let links = flood(&w.phone, count, each);
-    let start = Instant::now();
-    give(&mut w.server, links);
-    let time = start.elapsed().as_secs_f64() / count as f64;
-    w.phone.follow(&w.server).unwrap();
+    let links = flood(&w.office, count, each);
+    let before = w.server.clone();
+    let times = (0..3).map(|_| {
+        w.server = before.clone();
+        let links = links.clone();
+        let start = Instant::now();
+        give(&mut w.server, links);
+        start.elapsed().as_secs_f64() / count as f64
+    });
+    let time = times.fold(f64::MAX, f64::min);
+    w.office.follow(&w.server).unwrap();
     time
 }
 
 /// Fills the list, so that every link is as large as it can be.
 fn fill(w: &mut World) {
-    let signing = SigningKey::from_secret_bytes(&w.phone.keys.signing.to_secret_bytes());
+    let signing = SigningKey::from_secret_bytes(&w.office.keys.signing.to_secret_bytes());
     time_of(w, 99 + 97, |forged, number| {
-        let new = new_member(&signing);
+        let new = |kind| new_member(kind, &signing);
         match number < 99 {
-            true => forged.link.machines.push(new),
-            false => forged.link.devices.push(new),
+            true => forged.link.machines.push(new(MACHINE)),
+            false => forged.link.devices.push(new(COMPUTER)),
         }
     });
 }
@@ -191,26 +198,34 @@ fn fill(w: &mut World) {
 /// A link that is as large and as slow as possible: somebody goes at the
 /// beginning, somebody comes at the end, and there is a new main key.
 fn spoil(w: &mut World, count: usize) -> f64 {
-    let signing = SigningKey::from_secret_bytes(&w.phone.keys.signing.to_secret_bytes());
+    let signing = SigningKey::from_secret_bytes(&w.office.keys.signing.to_secret_bytes());
     time_of(w, count, |forged, _| {
         forged.link.machines.remove(0);
-        forged.link.machines.push(new_member(&signing));
+        forged.link.machines.push(new_member(MACHINE, &signing));
         forged.link.epoch += 1;
         forged.link.main = DeviceKeys::random().id().receiver.to_bytes();
     })
 }
 
-/// The app, the daemon and the server check all links again at
-/// each start, also long after the phone was removed.
+/// The app, the daemon and the server check all links again at each start, also
+/// long after a bad device was removed. Checking the keys of a member is the slowest
+/// part. So everybody who stays is taken over from the link before, and only the new
+/// one is checked. The time itself says little on a busy machine, see
+/// `what_a_flood_costs`.
 #[test]
-fn a_link_of_a_bad_device_costs_not_much_more_than_an_honest_one() {
+fn a_link_of_a_bad_device_checks_only_who_is_new() {
     let mut w = World::new();
-    let honest = time_of(&mut w, 100, |_, _| {});
     fill(&mut w);
-    let bad = spoil(&mut w, 30);
-    let times = bad / honest;
-    println!("an honest link: {honest:.5} s, a bad one: {bad:.5} s, {times:.0} times");
-    assert!(times < 20.0, "{times:.0} times as much");
+    let everybody = |w: &World| {
+        let head = w.server.head();
+        [head.devices(), head.machines()].concat()
+    };
+    let before = everybody(&w);
+    spoil(&mut w, 1);
+    let after = everybody(&w);
+    assert_eq!((before.len(), after.len()), (200, 200));
+    let same = |new: &&Arc<_>| before.iter().any(|old| Arc::ptr_eq(old, new));
+    assert_eq!(after.iter().filter(same).count(), 199);
 }
 
 /// Only numbers to look at:
@@ -264,14 +279,14 @@ fn an_honest_repair_gets_to_the_end_with_the_largest_links() {
     assert_eq!((calls, largest), (4, 100 * newest));
     // Until the change comes, the server has no letters. Everybody goes on.
     assert_eq!(w.mac.follow(&next).unwrap().parts, Parts::Missing);
-    assert_eq!(w.tablet.follow(&next).unwrap().parts, Parts::Missing);
+    assert_eq!(w.phone.follow(&next).unwrap().parts, Parts::Missing);
     assert_eq!(w.vps.follow(&next).unwrap().parts, Parts::Good);
     assert_eq!(next.restore(&w.words), Err(Refused::PartMissing));
     let saved = next.to_bytes();
     assert_eq!(ServerState::from_bytes(&saved).unwrap(), next);
     w.mac.change(&mut next, Edit::Refresh);
     w.server = next;
-    assert_eq!(w.tablet.follow(&w.server).unwrap().parts, Parts::Good);
+    assert_eq!(w.phone.follow(&w.server).unwrap().parts, Parts::Good);
     assert!(w.server.restore(&w.words).unwrap().has_main_key());
 }
 
@@ -297,12 +312,12 @@ fn a_call_takes_a_limited_number_of_links_and_bytes() {
 /// A new start with so many older main keys and former members.
 fn first_link(older: usize, former: usize) -> Vec<u8> {
     let words = RecoveryKey::random();
-    let (keys, known) = somebody(Kind::Device, "mac");
+    let (keys, known) = somebody(Kind::Computer, "mac");
     let start = DeviceList::start(&known, &keys.signing, &words).unwrap();
     let mut forged = Forged::of(&start);
     assert_eq!(forged.link.past, [0; 8]);
     let key = [&1u64.to_be_bytes()[..], &[7; 16]].concat();
-    let member = [vec![1], new_member(&keys.signing).write()].concat();
+    let member = new_member(MACHINE, &keys.signing).write();
     let count = |count: usize| (count as u32).to_be_bytes();
     let keys_part = [&count(older)[..], &key.repeat(older)].concat();
     forged.link.past = [&keys_part[..], &count(former), &member.repeat(former)].concat();
@@ -314,7 +329,7 @@ fn changes_and_first_links_have_a_largest_size() {
     let w = World::new();
     let most = 4 * 1024 * 1024;
     // The copy has no other limit, because the server cannot look into it.
-    let mut forged = Forged::of(&w.phone.make(Edit::NewMain));
+    let mut forged = Forged::of(&w.phone.make(Edit::Refresh));
     let rest = forged.sign(&w.phone.keys.signing, None).len() - forged.copy.len();
     for (more, good) in [(0, Ok(())), (1, Err(Refused::NotReadable))] {
         forged.copy = vec![1; most - rest + more];
@@ -337,7 +352,7 @@ fn changes_and_first_links_have_a_largest_size() {
 #[test]
 fn a_link_has_a_largest_size() {
     let w = World::new();
-    let change = w.phone.make(Edit::NewMain);
+    let change = w.phone.make(Edit::Refresh);
     let signing = &w.phone.keys.signing;
     let label = essorun_core::sign::Label::new("essorun/members/1");
     // Signed well, but far too long. It is refused before the signature is
