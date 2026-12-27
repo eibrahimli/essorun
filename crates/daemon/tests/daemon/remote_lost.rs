@@ -492,8 +492,11 @@ async fn a_deletion_stays_noted_until_the_server_did_it() {
     until("the deletion still waits", waits).await;
     assert!(s.device.session_info(&daemon, &id).await.is_some());
     s.relay.full_for(None);
+    let place = [daemon.as_str().as_bytes(), id.as_str().as_bytes()].concat();
+    // Deletion can land between reading the state and reading its envelope.
     until("the copy is deleted", async || {
-        s.device.session_info(&daemon, &id).await.is_none()
+        frame(&mut s.device.client, Kind::SessionState, place.clone()).await
+            == Frame::problem(Problem::Missing)
     })
     .await;
     until("nothing is left to do or to tell", async || {
