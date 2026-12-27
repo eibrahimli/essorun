@@ -57,17 +57,13 @@ impl Checkbox {
 impl RenderOnce for Checkbox {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = colours(cx);
+        let clear = c.background.opacity(0.);
         let (edge, fill, check, text) = if self.disabled {
-            (c.text_faint, c.selected, c.text_faint, c.text_faint)
+            (c.text_faint, clear, c.text_faint, c.text_faint)
         } else if self.selected {
             (c.main_button, c.main_button, c.main_button_text, c.text)
         } else {
-            (
-                c.text_faint,
-                c.background.opacity(0.),
-                c.main_button_text,
-                c.text,
-            )
+            (c.text_faint, clear, c.main_button_text, c.text)
         };
         let focus = window
             .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
@@ -85,7 +81,6 @@ impl RenderOnce for Checkbox {
             .h(px(if self.show_label { 24. } else { 14. }))
             .gap(px(7.))
             .rounded(px(4.))
-            .when(self.disabled, |b| b.bg(c.selected))
             .when(!self.disabled, |b| {
                 b.cursor_pointer().hover(move |style| style.bg(c.selected))
             })

@@ -3,11 +3,12 @@
 use crate::{
     button::{Click, on_click},
     choice::{control_icon, menu_trigger, tight_icon},
-    look::{Icon, TextStyle, colours, focus_ring},
+    look::{Icon, TextStyle, TextTooltip, colours, focus_ring},
 };
 use gpui::{
     App, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce, Role,
-    SharedString, Styled, Window, base, prelude::FluentBuilder as _, px,
+    SharedString, StatefulInteractiveElement as _, Styled, TestSupportExt as _, Window, base,
+    prelude::FluentBuilder as _, px,
 };
 
 /// A short label with an optional icon, second label, or menu.
@@ -17,6 +18,8 @@ pub struct RowButton {
     label: SharedString,
     detail: Option<SharedString>,
     icon: Option<Icon>,
+    icon_only: bool,
+    prioritise_detail: bool,
     strong: bool,
     open: Option<bool>,
     disabled: bool,
@@ -30,6 +33,8 @@ impl RowButton {
             label: label.into(),
             detail: None,
             icon: None,
+            icon_only: false,
+            prioritise_detail: false,
             strong: false,
             open: None,
             disabled: false,
@@ -44,6 +49,18 @@ impl RowButton {
 
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    /// With an icon, show only the icon and keep the full name for hover and speech.
+    pub fn icon_only(mut self, icon_only: bool) -> Self {
+        self.icon_only = icon_only;
+        self
+    }
+
+    /// Give the detail room before the label when space is tight.
+    pub fn prioritise_detail(mut self, prioritise: bool) -> Self {
+        self.prioritise_detail = prioritise;
         self
     }
 
@@ -89,6 +106,8 @@ impl RenderOnce for RowButton {
             || self.label.clone(),
             |detail| format!("{}, {detail}", self.label).into(),
         );
+        let icon_only = self.icon_only && self.icon.is_some();
+        let prioritise_detail = self.prioritise_detail && self.detail.is_some();
         let passive = self.click.is_none() && self.open.is_none() && !self.disabled;
         let focus = (!passive).then(|| {
             window
@@ -98,7 +117,7 @@ impl RenderOnce for RowButton {
         });
         let button = base::Button::new(self.id)
             .when_some(focus.as_ref(), |b, focus| b.track_focus(focus))
-            .accessibility_label(name)
+            .accessibility_label(name.clone())
             .disabled(self.disabled)
             .when(passive, |b| b.role(Role::Label).focusable(false))
             .h(px(24.))
@@ -106,7 +125,13 @@ impl RenderOnce for RowButton {
             .max_w_full()
             .gap(px(6.))
             .rounded(px(6.))
-            .when(self.disabled, |b| b.bg(c.selected))
+            .when(icon_only, |b| {
+                // A wider place for the mouse that moves nothing beside it.
+                b.flex_none()
+                    .px(px(6.))
+                    .mx(px(-6.))
+                    .tooltip(move |_, cx| TextTooltip::view(name.clone(), cx))
+            })
             .when_some(focus.filter(|_| !self.disabled), |b, focus| {
                 b.relative()
                     .cursor_pointer()
@@ -116,12 +141,29 @@ impl RenderOnce for RowButton {
             .when_some(self.icon, |b, icon| {
                 b.child(control_icon(icon, if self.strong { text } else { quiet }))
             })
-            .child(style.line(self.label, text))
-            .when_some(self.detail, |b, detail| {
-                b.child(TextStyle::Text12.line(detail, quiet))
+            .when(!icon_only, |b| {
+                b.child(
+                    style
+                        .line(self.label, text)
+                        .id("row-label")
+                        .test_support()
+                        .when(prioritise_detail, |label| {
+                            label.flex_1().min_w(style.size())
+                        }),
+                )
+            })
+            .when_some(self.detail.filter(|_| !icon_only), |b, detail| {
+                b.child(
+                    TextStyle::Text12
+                        .line(detail, quiet)
+                        .id("row-detail")
+                        .test_support(),
+                )
             })
             .when_some(self.open, |b, open| {
-                menu_trigger(b, open).child(tight_icon(Icon::Down, 11., 5.5, quiet))
+                menu_trigger(b, open).when(!icon_only, |b| {
+                    b.child(tight_icon(Icon::Down, 11., 5.5, quiet))
+                })
             });
         on_click(button, self.click)
     }
@@ -135,6 +177,7 @@ mod tests {
         AppContext as _, Context, Render, div,
         test::{TestQueryExt as _, TestWindowExt as _},
     };
+    use std::time::Duration;
 
     struct Row(bool);
 
@@ -202,6 +245,53 @@ mod tests {
                     && quad.border_color == colours(cx).text.into()
                     && quad.border_widths.top == px(1.).scale(scale)
             }));
+        });
+    }
+
+    struct CompactRow;
+
+    impl Render for CompactRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .gap(px(18.))
+                .child(
+                    RowButton::new("locked", "Workspace access")
+                        .icon(Icon::Lock)
+                        .open(false)
+                        .icon_only(true)
+                        .disabled(true)
+                        .on_click(|_, _, _| panic!("disabled")),
+                )
+                .child(RowButton::new("model", "Model").open(false).icon_only(true))
+        }
+    }
+
+    #[test]
+    fn the_icon_keeps_its_name_and_shows_it_on_hover_even_when_disabled() {
+        let mut hidden = Hidden::layout(Theme::Dark, 220., 80., |_, cx| {
+            cx.new(|_| CompactRow).into()
+        });
+        hidden.update(|window, cx| {
+            window.render_frame(cx);
+            let lock = window.find_by_label("Workspace access");
+            assert_eq!(lock.role(), Some(Role::Button));
+            assert_eq!(lock.disabled(), Some(true));
+            assert_eq!(lock.expanded(), Some(false));
+            assert!(window.within("locked").try_find("row-label").is_none());
+            assert!(window.within("model").find("row-label").bounds().size.width > px(20.));
+            window.click("locked", cx);
+            window.hover("locked", cx);
+        });
+        hidden
+            .cx
+            .background_executor()
+            .advance_clock(Duration::from_secs(1));
+        hidden.update(|window, cx| {
+            window.render_frame(cx);
+            let tooltip = window.find("text-tooltip");
+            assert_eq!(tooltip.role(), Some(Role::Tooltip));
+            assert_eq!(tooltip.label(), Some("Workspace access"));
         });
     }
 }

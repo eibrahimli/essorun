@@ -160,7 +160,6 @@ impl RenderOnce for Tab {
             .border_r_1()
             .border_color(c.line)
             .when(self.open, |tab| tab.bg(c.background))
-            .when(self.disabled, |tab| tab.bg(c.selected))
             .when(!self.open && !self.disabled, |tab| {
                 tab.hover(|style| style.bg(c.selected))
             })

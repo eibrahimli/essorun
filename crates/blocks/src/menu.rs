@@ -159,9 +159,7 @@ impl MenuRow {
             .rounded(px(6.))
             .border_1()
             .border_color(c.text.opacity(0.))
-            .when(checked || self.disabled || self.highlighted, |button| {
-                button.bg(c.selected)
-            })
+            .when(checked || self.highlighted, |button| button.bg(c.selected))
             .when(!self.disabled, |button| {
                 focus_border(
                     button.cursor_pointer().hover(|style| style.bg(c.selected)),

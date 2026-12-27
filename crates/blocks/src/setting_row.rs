@@ -165,7 +165,6 @@ impl RenderOnce for SettingRow {
             .items_center()
             .w_full()
             .h(px(52.))
-            .when(self.disabled, |row| row.bg(c.selected))
             .child(
                 page_button(
                     "row".into(),

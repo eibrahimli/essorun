@@ -216,6 +216,11 @@ mod tests {
                     )),
                 )
                 .child(SectionRow::new("no-projects", "No projects yet").quiet(true))
+                .child(
+                    SectionLink::new("later", "Later", "next 17:00", Icon::Clock)
+                        .disabled(true)
+                        .on_click(|_, _, _| panic!("disabled link")),
+                )
         }
     }
 
@@ -246,6 +251,8 @@ mod tests {
             window.press("tab", cx);
             window.press("enter", cx);
             window.click("jobs", cx);
+            assert_eq!(window.find("later").selected(), Some(false));
+            window.click("later", cx);
             assert_eq!(count.get(), 2);
         });
     }

@@ -61,7 +61,8 @@ pub(crate) fn heading(text: VisibleText, state: State, c: Colours) -> Div {
                 },
                 c,
             )
-            .flex_1(),
+            .flex_1()
+            .when(state == State::NeedsYou, |text| text.truncate()),
         )
 }
 
@@ -72,13 +73,21 @@ pub(crate) fn question(text: &str, c: Colours) -> Div {
         .child(text.labelled("question", TextStyle::Text13Strong, c.text, c))
 }
 
-pub(crate) fn footer() -> Div {
+/// The command and the actions. In a narrow card the actions go below.
+pub(crate) fn footer(command: Div) -> Div {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
+        .justify_end()
         .gap(px(8.))
         .min_h(px(28.))
         .mt(px(9.))
+        .child(command.flex_basis(px(160.)))
+}
+
+pub(crate) fn actions() -> Div {
+    div().flex().min_w_0().gap(px(8.))
 }
 
 /// A full command with a bounded, keyboard-scrollable viewport.
@@ -111,7 +120,7 @@ impl CommandReview {
     pub(crate) fn draw(
         &self,
         id: &'static str,
-        text: VisibleText,
+        texts: Vec<VisibleText>,
         label: SharedString,
         hint: Option<&SharedString>,
         c: Colours,
@@ -120,7 +129,11 @@ impl CommandReview {
         let metrics = self.metrics.clone();
         let scrolls = metrics.get().is_some_and(|review| review.scrolls);
         let keys = scroll.clone();
-        let description = text.accessible().clone();
+        let description = texts
+            .iter()
+            .map(|text| text.accessible().as_ref())
+            .collect::<Vec<_>>()
+            .join("\n");
         div()
             .min_w_0()
             .flex_1()
@@ -178,7 +191,11 @@ impl CommandReview {
                                         cx.stop_propagation();
                                     })
                             })
-                            .child(text.element(TextStyle::Code12, c.text, c).w_full()),
+                            .children(
+                                texts.into_iter().map(|text| {
+                                    text.element(TextStyle::Code12, c.text, c).w_full()
+                                }),
+                            ),
                     )
                     .when(scrolls, |area| {
                         area.child(scrollbar(&self.scroll, c)).child(focus_ring(

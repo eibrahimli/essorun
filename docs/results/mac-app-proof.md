@@ -2,7 +2,7 @@
 
 **Date:** 26 December 2026. **System:** MacBook Pro with an M5 Pro chip and 48 GB of memory, macOS 27.3.
 
-Step M1 of the [plan](../plans/mac-app.md) asks [four questions](../plans/mac-app.md#four-risks-checked-first). A small program, `crates/desktop-proof`, answers them.
+Step M1 of the [plan](../plans/mac-app.md) asks [four questions](../plans/mac-app.md#four-risks-checked-first). A small program answered them. Step M3 has replaced and removed it. Its code is in commit 555f492, in `crates/desktop-proof`.
 
 | Question | Answer |
 | --- | --- |
@@ -166,7 +166,7 @@ All questions of this proof are answered:
 
 ## Try it yourself
 
-In the folder `crates/desktop-proof`, because the newer Rust is chosen there. The first line builds the program with 4 cores and a low priority. `--report` prints the measured times when the window closes.
+The program is no longer in the newest version, so get commit 555f492 first. Then go to the folder `crates/desktop-proof`, because the newer Rust is chosen there. The first line builds the program with 4 cores and a low priority. `--report` prints the measured times when the window closes.
 
 ```
 nice -n 15 cargo build --release -j 4

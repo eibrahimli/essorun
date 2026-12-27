@@ -2,8 +2,8 @@
 
 use crate::{
     button::{Button, Click, on_click},
-    card::{CARD_WIDTH, CommandReview, card, footer, heading, question},
-    look::{Icon, TextStyle, VisibleText, colours, focus_border},
+    card::{CARD_WIDTH, CommandReview, actions, card, footer, heading, question},
+    look::{Icon, TextStyle, VisibleText, colours, focus_border, text::Spacing},
     problem::Problem,
     status::State,
 };
@@ -27,6 +27,7 @@ pub struct Request {
     title: SharedString,
     question: SharedString,
     command: SharedString,
+    change: SharedString,
 }
 
 impl Request {
@@ -41,7 +42,14 @@ impl Request {
             title: title.into(),
             question: question.into(),
             command: command.into(),
+            change: SharedString::default(),
         }
+    }
+
+    /// The files and the new text, which the user reads after the command.
+    pub fn change(mut self, change: impl Into<SharedString>) -> Self {
+        self.change = change.into();
+        self
     }
 
     pub fn id(&self) -> &SharedString {
@@ -88,7 +96,8 @@ type OpenChoices = Rc<dyn Fn(&Request, &ClickEvent, &mut Window, &mut App)>;
 
 /// A permission card. Answers pause for 500 ms when a question first appears
 /// or returns to waiting. Allow, Deny and Try again also wait for the card
-/// to stay in place for 500 ms after it moves or reappears.
+/// to stay in place for 500 ms after it moves or reappears. A request without
+/// a command and a change cannot be allowed, because there is nothing to read.
 /// Use `set_request` to replace the question in this view.
 pub struct Permission {
     id: ElementId,
@@ -96,6 +105,8 @@ pub struct Permission {
     labels: Labels,
     state: PermissionState,
     answer: SendAnswer,
+    only: Option<Answer>,
+    nothing_to_read: SharedString,
     more: Option<OpenChoices>,
     revision: usize,
     pause: Pause,
@@ -136,6 +147,8 @@ impl Permission {
             labels,
             state,
             answer: Rc::new(answer),
+            only: None,
+            nothing_to_read: SharedString::default(),
             more: None,
             revision: 0,
             pause: Pause::BeforeFirstFrame,
@@ -151,6 +164,18 @@ impl Permission {
         open: impl Fn(&Request, &ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.more = Some(Rc::new(open));
+        self
+    }
+
+    /// Show a single choice with the same review and click guards.
+    pub fn only(mut self, answer: Answer) -> Self {
+        self.only = Some(answer);
+        self
+    }
+
+    /// The words in place of a command and a change.
+    pub fn nothing_to_read(mut self, words: impl Into<SharedString>) -> Self {
+        self.nothing_to_read = words.into();
         self
     }
 
@@ -209,6 +234,13 @@ impl Permission {
             && self.state == PermissionState::Waiting
     }
 
+    fn can_retry(&self, answer: Answer, revision: usize, cx: &App) -> bool {
+        self.revision == revision
+            && self.pause == Pause::Ready
+            && matches!(self.state, PermissionState::NotSent { answer: sent, .. } if sent == answer)
+            && self.stood_still(cx)
+    }
+
     fn stood_still(&self, cx: &App) -> bool {
         self.in_place_since
             .get()
@@ -246,6 +278,21 @@ impl Permission {
         .max_w(CARD_WIDTH)
     }
 
+    /// The command, the change or both.
+    fn texts(&self) -> Vec<VisibleText> {
+        let Request {
+            command, change, ..
+        } = &self.request;
+        let mut texts = Vec::new();
+        if !command.trim().is_empty() {
+            texts.push(VisibleText::new(command));
+        }
+        if !change.trim().is_empty() {
+            texts.push(VisibleText::lines(change));
+        }
+        texts
+    }
+
     fn command_at_end(&self) -> bool {
         self.review.as_ref().is_some_and(CommandReview::reached_end)
     }
@@ -263,6 +310,8 @@ impl Permission {
         let revision = self.revision;
         let disabled = self.pause != Pause::Ready || self.state != PermissionState::Waiting;
         let title = VisibleText::new(&self.request.title);
+        let texts = self.texts();
+        let unreadable = texts.is_empty();
         let more_disabled = disabled || self.more.is_none();
         let more = on_click(
             focus_border(
@@ -279,7 +328,6 @@ impl Permission {
                     .border_color(c.text.opacity(0.)),
                 c.text,
             )
-            .when(more_disabled, |button| button.bg(c.selected))
             .when(!more_disabled, |button| {
                 button.cursor_pointer().hover(|style| style.bg(c.selected))
             })
@@ -324,37 +372,52 @@ impl Permission {
                 .child(heading(title, State::NeedsYou, c).child(more))
                 .child(question(&self.request.question, c))
                 .child(
-                    footer()
-                        .child(review.draw(
+                    footer(if texts.is_empty() {
+                        TextStyle::Text12
+                            .paragraph(self.nothing_to_read.clone(), c.text_quiet, Spacing::Normal)
+                            .flex_1()
+                    } else {
+                        review.draw(
                             "command",
-                            VisibleText::new(&self.request.command),
+                            texts,
                             self.labels.command.clone(),
                             Some(&self.labels.scroll_hint),
                             c,
-                        ))
-                        .children([Answer::Deny, Answer::Allow].map(|answer| {
-                            let (id, label) = match answer {
-                                Answer::Deny => ("deny", self.labels.deny.clone()),
-                                Answer::Allow => ("allow", self.labels.allow.clone()),
-                            };
-                            Button::new(id, label)
-                                .when(answer == Answer::Allow, Button::main)
-                                .disabled(
-                                    disabled || (answer == Answer::Allow && !self.command_at_end()),
-                                )
-                                .on_click(cx.listener(
-                                    move |this, event: &ClickEvent, window, cx| {
-                                        if !event.first_focus()
-                                            && event.click_count() == 1
-                                            && this.can_answer(revision)
-                                            && (answer == Answer::Deny || this.command_at_end())
-                                            && this.stood_still(cx)
-                                        {
-                                            this.send(answer, window, cx);
-                                        }
-                                    },
-                                ))
-                        })),
+                        )
+                    })
+                    .child(
+                        actions().children(
+                            [Answer::Deny, Answer::Allow]
+                                .into_iter()
+                                .filter(|answer| self.only.is_none_or(|only| only == *answer))
+                                .map(|answer| {
+                                    let (id, label) = match answer {
+                                        Answer::Deny => ("deny", self.labels.deny.clone()),
+                                        Answer::Allow => ("allow", self.labels.allow.clone()),
+                                    };
+                                    Button::new(id, label)
+                                        .when(answer == Answer::Allow, Button::main)
+                                        .disabled(
+                                            disabled
+                                                || (answer == Answer::Allow
+                                                    && (unreadable || !self.command_at_end())),
+                                        )
+                                        .on_click(cx.listener(
+                                            move |this, event: &ClickEvent, window, cx| {
+                                                if !event.first_focus()
+                                                    && event.click_count() == 1
+                                                    && this.can_answer(revision)
+                                                    && (answer == Answer::Deny
+                                                        || !unreadable && this.command_at_end())
+                                                    && this.stood_still(cx)
+                                                {
+                                                    this.send(answer, window, cx);
+                                                }
+                                            },
+                                        ))
+                                }),
+                        ),
+                    ),
                 ),
         )
     }
@@ -394,18 +457,32 @@ impl Render for Permission {
                     self.id.clone(),
                     self.request.title.clone(),
                     self.request.question.clone(),
-                    self.request.command.clone(),
+                    if self.request.command.is_empty() {
+                        self.request.change.clone()
+                    } else {
+                        self.request.command.clone()
+                    },
                     self.labels.retry.clone(),
                 )
                 .command_label(self.labels.command.clone())
                 .not_sent(title.clone(), detail.clone())
                 .disabled(self.pause != Pause::Ready)
+                .when(answer == Answer::Allow && self.only.is_none(), |card| {
+                    card.other(
+                        Button::new("deny", self.labels.deny.clone())
+                            .disabled(self.pause != Pause::Ready)
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                if !event.first_focus()
+                                    && event.click_count() == 1
+                                    && this.can_retry(answer, revision, cx)
+                                {
+                                    this.send(Answer::Deny, window, cx);
+                                }
+                            })),
+                    )
+                })
                 .on_retry(cx.listener(move |this, _, window, cx| {
-                    if this.revision == revision
-                        && this.pause == Pause::Ready
-                        && matches!(this.state, PermissionState::NotSent { answer: current, .. } if current == answer)
-                        && this.stood_still(cx)
-                    {
+                    if this.can_retry(answer, revision, cx) {
                         this.send(answer, window, cx);
                     }
                 }))
@@ -611,7 +688,7 @@ mod tests {
                 let above = cx.new(|_| {
                     Permission::new(
                         "above-card",
-                        request("above", "git status"),
+                        request("above", COMMAND),
                         labels(),
                         action_state(action),
                         move |_, _, _, cx| {
@@ -1065,5 +1142,54 @@ mod tests {
                 ("first".into(), Answer::Allow)
             ]
         );
+    }
+
+    #[test]
+    fn an_allowed_request_that_was_not_sent_can_still_be_denied() {
+        let (mut hidden, page, events) = open(640., COMMAND);
+        ready(&mut hidden);
+        hidden.update(|window, cx| window.click("allow", cx));
+        hidden.update(|window, cx| {
+            let card = page.read(cx).card.clone();
+            let state = PermissionState::NotSent {
+                answer: Answer::Allow,
+                title: "Not sent".into(),
+                detail: "The machine is offline.".into(),
+            };
+            card.update(cx, |view, cx| {
+                view.set_state(&request("first", COMMAND), state, cx)
+            });
+            window.render_frame(cx);
+            window.click("deny", cx);
+        });
+        assert_eq!(
+            events.answers.borrow().last(),
+            Some(&("first".into(), Answer::Deny))
+        );
+    }
+
+    #[test]
+    fn nothing_to_read_can_only_be_denied() {
+        let (mut hidden, _, events) = open(640., " ");
+        ready(&mut hidden);
+        hidden.update(|window, cx| {
+            assert_eq!(window.find("allow").disabled(), Some(true));
+            window.click("allow", cx);
+            window.click("deny", cx);
+        });
+        assert_eq!(&*events.answers.borrow(), &[("first".into(), Answer::Deny)]);
+    }
+
+    #[test]
+    fn the_actions_go_below_the_command_in_a_narrow_card() {
+        let (mut hidden, _, _) = open(248., COMMAND);
+        ready(&mut hidden);
+        hidden.update(|window, _| {
+            let command = window.find("command").bounds();
+            let (deny, allow) = (window.find("deny").bounds(), window.find("allow").bounds());
+            assert!(command.size.width >= px(200.));
+            assert!(deny.top() >= command.bottom());
+            assert_eq!(deny.top(), allow.top());
+        });
     }
 }
