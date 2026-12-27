@@ -12,7 +12,7 @@ use crate::{
     Project, Result, Workspace,
     git::{self, Git, Input, line, parts, problem},
     place::must_be_settled,
-    stage::{Ignored, LeftOut, Look, Picture, Scratch, look_with},
+    stage::{Ignored, LeftOut, Look, Picture, Scratch, look, look_with},
 };
 
 const STATE: &str = "essorun-run-state";
@@ -342,20 +342,18 @@ impl Work<'_> {
     }
 
     pub async fn left_out(&self, commit: &str) -> Result<LeftOut> {
+        let (project, own) = (self.project, self.own);
+        let (folder, start) = (&self.workspace.folder, &self.workspace.start);
         let Some(state) = self.load()?.filter(|state| state.phase != Phase::Open) else {
-            return Ok(LeftOut::default());
+            // Without a setup and a check, everything else is in the commit.
+            return Ok(look(project, folder, own, start, commit)
+                .await?
+                .only_nested());
         };
-        look_with(
-            self.project,
-            &self.workspace.folder,
-            self.own,
-            &self.workspace.start,
-            commit,
-            self.git(),
-        )
-        .await?
-        .left_out(&state.before, &state.tree, commit, &state.command_ignored)
-        .await
+        look_with(project, folder, own, start, commit, self.git())
+            .await?
+            .left_out(&state.before, &state.tree, commit, &state.command_ignored)
+            .await
     }
 
     /// The tree of the commit: the parent with every touched path as it is in the work.

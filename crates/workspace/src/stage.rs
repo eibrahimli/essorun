@@ -712,7 +712,7 @@ impl<'a> Look<'a> {
         committed: &str,
         command_ignored: &Ignored,
     ) -> Result<LeftOut> {
-        let nested = std::mem::take(&mut self.nested);
+        let mut left_out = self.only_nested();
         let omitted = self.omit_ignored(command_ignored, previous).await?;
         let staged = self.stage_with(Some(previous), true, false).await?;
         let script = r#"
@@ -729,23 +729,27 @@ impl<'a> Look<'a> {
             .large
             .iter()
             .filter(|(_, stamp)| stamp.starts_with('!'));
-        let mut names: Vec<_> = names
+        left_out.by_commands = names
             .filter(|path| work.contains(path))
             .chain(opaque.map(|(path, _)| path.as_slice()))
             .chain(omitted.iter().map(Vec::as_slice))
             .map(|path| PathBuf::from(OsStr::from_bytes(path)))
             .collect();
-        names.sort_unstable();
-        names.dedup();
+        left_out.by_commands.sort_unstable();
+        left_out.by_commands.dedup();
+        Ok(left_out)
+    }
+
+    pub fn only_nested(&self) -> LeftOut {
+        let nested = self.nested.iter();
         let mut nested: Vec<_> = nested
-            .iter()
             .map(|path| PathBuf::from(OsStr::from_bytes(path)))
             .collect();
         nested.sort_unstable();
-        Ok(LeftOut {
-            by_commands: names,
+        LeftOut {
+            by_commands: Vec::new(),
             nested,
-        })
+        }
     }
 
     async fn stage_with(

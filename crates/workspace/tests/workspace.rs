@@ -1386,6 +1386,11 @@ async fn nested_projects_start_nothing() {
     assert_eq!(list, "new");
     assert!(!opened.exists());
     // They are not in the commit, so somebody has to know.
+    let left = project.left_out(&workspace, &commit).await.unwrap();
+    assert_eq!(
+        left.nested,
+        ["fresh", "module", "nested"].map(PathBuf::from)
+    );
     assert_eq!(project.unmerged(&workspace).await.unwrap().files, 3);
 }
 
