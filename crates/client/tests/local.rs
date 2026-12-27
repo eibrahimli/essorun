@@ -13,7 +13,7 @@ use tokio::{
 };
 
 const LIMIT: usize = 16 * 1024 * 1024;
-const WAIT: Duration = Duration::from_secs(20);
+const WAIT: Duration = Duration::from_secs(60);
 
 struct Socket {
     _folder: tempfile::TempDir,

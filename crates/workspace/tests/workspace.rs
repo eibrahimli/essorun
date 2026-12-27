@@ -3524,8 +3524,6 @@ async fn changed_files_honor_eol_for_text() {
     count_matches_status(&project, &workspace, false, 0).await;
     sample.git("config core.eol lf");
     count_matches_status(&project, &workspace, false, 0).await;
-    sample.git("config core.eol unknown");
-    count_matches_status(&project, &workspace, false, 0).await;
     fs::write(file, b"changed\r\n").unwrap();
     count_matches_status(&project, &workspace, false, 1).await;
 }
@@ -3606,8 +3604,20 @@ async fn changed_files_honor_stat_settings() {
     file.set_modified(time).unwrap();
     fs::rename(replacement, path).unwrap();
     count_matches_status(&project, &workspace, true, 1).await;
-    sample.git("config core.checkStat MiNiMaL && git config --add core.checkStat unknown");
+    sample.git("config core.checkStat MiNiMaL");
     count_matches_status(&project, &workspace, true, 0).await;
+}
+
+#[tokio::test]
+async fn changed_files_reject_invalid_git_config() {
+    needs_fence!();
+    let sample = Sample::alone();
+    let (project, workspace) = sample.workspace(&[]).await;
+    assert_eq!(project.changed_files(&workspace, false).await.unwrap(), 0);
+
+    sample.git("config core.fileMode perhaps");
+    let error = project.changed_files(&workspace, false).await.unwrap_err();
+    assert!(error.to_string().contains("perhaps"), "{error}");
 }
 
 #[cfg(target_os = "macos")]
