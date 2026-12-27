@@ -2024,6 +2024,7 @@ dependencies = [
  "essorun-core",
  "essorun-daemon",
  "essorun-fake-agent",
+ "essorun-server",
  "jiff 1.1.1",
  "nix",
  "serde",
@@ -2031,20 +2032,27 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
 name = "essorun-client"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
+ "essorun-connection",
  "essorun-core",
  "essorun-daemon",
  "essorun-fake-agent",
+ "essorun-server",
+ "getrandom 0.4.4",
  "nix",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

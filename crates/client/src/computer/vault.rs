@@ -1,0 +1,359 @@
+use std::{
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, Read, Write},
+    net::SocketAddr,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+
+use chacha20poly1305::{
+    KeyInit, XChaCha20Poly1305, XNonce,
+    aead::{Aead, Payload},
+};
+use essorun_core::{devices::DeviceList, id::Id, keys::DeviceKeys, members::Change};
+use nix::{
+    fcntl::{Flock, FlockArg, OFlag},
+    unistd::{fsync, geteuid},
+};
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
+
+use super::{Error, SessionSeen};
+
+const HEADER: &[u8] = b"essorun/computer/1\0";
+const MAX_FILE: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct State {
+    pub active: Option<Profile>,
+    pub pending: Option<Pending>,
+    pub seen: Vec<SessionSeen>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Profile {
+    pub address: SocketAddr,
+    pub id: Id,
+    pub keys: Vec<u8>,
+    pub list: Vec<u8>,
+    pub shown: [u64; 2],
+    pub blocked: bool,
+}
+
+impl Profile {
+    pub fn new(address: SocketAddr, id: Id, keys: &DeviceKeys, list: &DeviceList) -> Self {
+        Self {
+            address,
+            id,
+            keys: keys.to_secret_bytes().to_vec(),
+            list: list.to_secret_bytes().to_vec(),
+            shown: [0; 2],
+            blocked: false,
+        }
+    }
+
+    pub fn keys(&self) -> Result<DeviceKeys, Error> {
+        Ok(DeviceKeys::from_secret_bytes(&self.keys)?)
+    }
+
+    pub fn list(&self) -> Result<DeviceList, Error> {
+        Ok(DeviceList::from_own_database(&self.list)?)
+    }
+
+    pub fn set_list(&mut self, list: &DeviceList) {
+        self.list.zeroize();
+        self.list = list.to_secret_bytes().to_vec();
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        self.keys.zeroize();
+        self.list.zeroize();
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) enum Pending {
+    Start {
+        candidate: Profile,
+        change: Vec<u8>,
+        first: bool,
+    },
+    Edit {
+        change: Vec<u8>,
+        purpose: Purpose,
+    },
+    Join(Join),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Join {
+    pub candidate: Profile,
+    pub name: essorun_core::name::Name,
+    pub code: String,
+    pub offer: Vec<u8>,
+    pub sent: bool,
+    pub made: i64,
+    pub welcome: Option<Vec<u8>>,
+}
+
+impl Drop for Join {
+    fn drop(&mut self) {
+        self.code.zeroize();
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) enum Purpose {
+    Add {
+        name: essorun_core::name::Name,
+        slot: Id,
+        welcome: Vec<u8>,
+        words: String,
+    },
+    Remove {
+        name: essorun_core::name::Name,
+        new_words: bool,
+    },
+    Words,
+}
+
+pub(super) fn decode_change(bytes: &[u8]) -> Result<Change, Error> {
+    Ok(Change::from_bytes(bytes)?)
+}
+
+pub(super) struct Vault {
+    folder: PathBuf,
+    key: Option<Zeroizing<[u8; 32]>>,
+    _locked: Flock<File>,
+    pub state: State,
+}
+
+fn private(metadata: &fs::Metadata) -> bool {
+    metadata.uid() == geteuid().as_raw() && metadata.mode() & 0o077 == 0
+}
+
+fn private_file(path: &Path, create: bool) -> Result<File, Error> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(create)
+        .create(create)
+        .mode(0o600)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(path)?;
+    let data = file.metadata()?;
+    if !data.is_file() || !private(&data) || data.nlink() != 1 {
+        return Err(Error::PrivateFolder);
+    }
+    Ok(file)
+}
+
+impl Vault {
+    pub fn open(base: &Path) -> Result<Self, Error> {
+        DirBuilder::new().recursive(true).mode(0o700).create(base)?;
+        let base_meta = fs::symlink_metadata(base)?;
+        if !base_meta.is_dir() || !private(&base_meta) {
+            return Err(Error::PrivateFolder);
+        }
+        let folder = base.canonicalize()?.join("private");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&folder)?;
+        let metadata = fs::symlink_metadata(&folder)?;
+        if !metadata.is_dir() || !private(&metadata) {
+            return Err(Error::PrivateFolder);
+        }
+        let lock = private_file(&folder.join("computer.lock"), true)?;
+        let locked = Flock::lock(lock, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| {
+            if error == nix::errno::Errno::EWOULDBLOCK {
+                Error::InUse
+            } else {
+                Error::Storage(error.into())
+            }
+        })?;
+        let mut vault = Self {
+            folder,
+            key: None,
+            _locked: locked,
+            state: State::default(),
+        };
+        match private_file(&vault.folder.join("computer.locked"), false) {
+            Ok(file) => {
+                let key = platform::key(&vault.folder, false)?;
+                let mut bytes = Vec::new();
+                file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_FILE {
+                    return Err(Error::LockedFile);
+                }
+                let data = bytes.strip_prefix(HEADER).ok_or(Error::LockedFile)?;
+                let (nonce, text) = data.split_at_checked(24).ok_or(Error::LockedFile)?;
+                let nonce: [u8; 24] = nonce.try_into().map_err(|_| Error::LockedFile)?;
+                let plain = XChaCha20Poly1305::new((&*key).into())
+                    .decrypt(
+                        &XNonce::from(nonce),
+                        Payload {
+                            msg: text,
+                            aad: HEADER,
+                        },
+                    )
+                    .map(Zeroizing::new)
+                    .map_err(|_| Error::LockedFile)?;
+                vault.state = serde_json::from_slice(&plain).map_err(|_| Error::LockedFile)?;
+                vault.key = Some(key);
+            }
+            Err(Error::Storage(error)) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok(vault)
+    }
+
+    pub fn save(&mut self, next: State) -> Result<(), Error> {
+        let key = match &self.key {
+            Some(key) => key,
+            None => self.key.insert(platform::key(&self.folder, true)?),
+        };
+        let plain = Zeroizing::new(serde_json::to_vec(&next).map_err(|_| Error::LockedFile)?);
+        if plain.len() as u64 > MAX_FILE - 128 {
+            return Err(Error::LockedFile);
+        }
+        let mut nonce = [0; 24];
+        random(&mut nonce)?;
+        let text = XChaCha20Poly1305::new((&**key).into())
+            .encrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: &plain,
+                    aad: HEADER,
+                },
+            )
+            .map_err(|_| Error::LockedFile)?;
+        let mut file = tempfile::NamedTempFile::new_in(&self.folder)?;
+        file.write_all(HEADER)?;
+        file.write_all(&nonce)?;
+        file.write_all(&text)?;
+        file.as_file().sync_all()?;
+        file.persist(self.folder.join("computer.locked"))
+            .map_err(|error| error.error)?;
+        self.state = next;
+        fsync(File::open(&self.folder)?).map_err(io::Error::from)?;
+        Ok(())
+    }
+}
+
+fn random(bytes: &mut [u8]) -> io::Result<()> {
+    getrandom::fill(bytes).map_err(io::Error::other)
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    use super::*;
+
+    pub(super) fn key(folder: &Path, create: bool) -> Result<Zeroizing<[u8; 32]>, Error> {
+        let path = folder.join("computer.key");
+        match private_file(&path, false) {
+            Ok(mut file) => {
+                let mut key = Zeroizing::new([0; 32]);
+                file.read_exact(&mut *key)?;
+                if file.read(&mut [0])? != 0 {
+                    return Err(Error::LockedFile);
+                }
+                Ok(key)
+            }
+            Err(Error::Storage(error)) if create && error.kind() == io::ErrorKind::NotFound => {
+                let mut key = Zeroizing::new([0; 32]);
+                random(&mut *key)?;
+                let mut file = tempfile::NamedTempFile::new_in(folder)?;
+                file.write_all(&*key)?;
+                file.as_file().sync_all()?;
+                file.persist_noclobber(path).map_err(|error| error.error)?;
+                fsync(File::open(folder)?).map_err(io::Error::from)?;
+                Ok(key)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    const SERVICE: &str = "Essorun computer state";
+
+    pub(super) fn key(folder: &Path, create: bool) -> Result<Zeroizing<[u8; 32]>, Error> {
+        use std::{fmt::Write as _, os::unix::ffi::OsStrExt};
+
+        // Use a separate Keychain entry for each private folder, with only
+        // hexadecimal characters in the account sent to the interactive tool.
+        let mut account = String::new();
+        for byte in folder.as_os_str().as_bytes() {
+            write!(account, "{byte:02x}").expect("writing to a string");
+        }
+        if let Some(key) = find(&account)? {
+            return Ok(key);
+        }
+        if !create {
+            return Err(Error::Keychain);
+        }
+        let mut key = Zeroizing::new([0; 32]);
+        random(&mut *key)?;
+        let mut secret = Zeroizing::new(String::new());
+        for byte in key.iter() {
+            write!(secret, "{byte:02x}").expect("writing to a string");
+        }
+        let mut child = Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let sent = writeln!(
+            child.stdin.take().ok_or(Error::Keychain)?,
+            "add-generic-password -s \"{SERVICE}\" -a {account} -T \"\" -w {}",
+            secret.as_str()
+        );
+        let status = child.wait()?;
+        sent?;
+        if !status.success() {
+            return Err(Error::Keychain);
+        }
+        // The interactive program's exit status alone does not confirm the write.
+        let saved = find(&account)?.ok_or(Error::Keychain)?;
+        if *key != *saved {
+            return Err(Error::Keychain);
+        }
+        Ok(saved)
+    }
+
+    fn find(account: &str) -> Result<Option<Zeroizing<[u8; 32]>>, Error> {
+        let output = Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", SERVICE, "-a", account, "-w"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()?;
+        let bytes = Zeroizing::new(output.stdout);
+        if !output.status.success() {
+            // errSecItemNotFound (-25300) as an eight-bit process exit status.
+            return if output.status.code() == Some(44) {
+                Ok(None)
+            } else {
+                Err(Error::Keychain)
+            };
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| Error::Keychain)?
+            .trim();
+        if text.len() != 64 || !text.is_ascii() {
+            return Err(Error::Keychain);
+        }
+        let mut key = Zeroizing::new([0; 32]);
+        for (index, byte) in key.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
+                .map_err(|_| Error::Keychain)?;
+        }
+        Ok(Some(key))
+    }
+}
