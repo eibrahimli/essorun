@@ -244,17 +244,18 @@ impl Game {
             }
             _ => Edit::Refresh,
         };
-        let change = match person.list.change(signing, edit) {
+        let mut change = person.list.change(signing, edit);
+        if change == Err(CannotLock::NeedsComputer) {
+            assert_eq!(person.known.kind, Kind::Phone);
+            change = person.list.change(signing, Edit::Refresh);
+        }
+        let change = match change {
             Err(CannotLock::WordsNeeded) => {
                 let (signers, words) = (&bad[..], Some(&words));
                 person.make(Edit::Remove { signers, words })
             }
-            Err(CannotLock::NeedsComputer) => {
-                assert_eq!(person.known.kind, Kind::Phone);
-                person.make(Edit::Refresh)
-            }
             Err(CannotLock::PartMissing) => {
-                // It waits for a computer.
+                // The bad computer gave it nothing. It waits for a good one.
                 assert_eq!(person.known.kind, Kind::Phone);
                 return;
             }
