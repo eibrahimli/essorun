@@ -24,12 +24,15 @@ async fn members_fixture() {
     let left = || fs::metadata(&reserve).unwrap().len();
     let fill = s.folder.path().join("fill");
     let mut other = fs::File::create(&fill).unwrap();
-    for _ in 0..4 {
-        // Another program writes until nothing is left, again and again.
+    // Another program writes until nothing is left, again and again.
+    let mut full = || {
         for size in [1024 * 1024, 64 * 1024, 4096, 512, 1] {
             let data = vec![1; size];
             while other.write_all(&data).is_ok() {}
         }
+    };
+    for _ in 0..4 {
+        full();
         let change = s
             .members
             .list
@@ -37,11 +40,23 @@ async fn members_fixture() {
             .unwrap();
         s.members.change(&mut s.owner, &change).await;
         assert!(left() > 0, "one change took the whole reserve");
+        // Without this, the machine would take no command until there is space.
+        full();
+        let confirmed = s
+            .members
+            .list
+            .confirm(&machine.known.id, &machine.keys.signing);
+        ok(&mut writer, Kind::Confirm, confirmed.clone()).await;
+        // A machine says it again after each connect, and that costs nothing.
+        full();
+        let before = left();
+        ok(&mut writer, Kind::Confirm, confirmed).await;
+        assert_eq!(left(), before);
     }
     assert!(left() < crate::limits::DISK_RESERVE);
     // With room again, the next copy also fills the reserve again.
-    fs::remove_file(fill).unwrap();
     drop(other);
+    fs::remove_file(fill).unwrap();
     let entry = sealed(&s.members, &machine, &key, 1, b"x");
     ok(&mut writer, Kind::Entry, entry).await;
     assert_eq!(left(), crate::limits::DISK_RESERVE);
