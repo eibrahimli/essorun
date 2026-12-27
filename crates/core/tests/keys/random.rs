@@ -354,7 +354,12 @@ impl Game {
             *words = Some(new);
         }
         if matches!(what, 0 | 1 | 6 | 7) {
+            let letter = forged.words_letter.clone();
             self.new_main(forged);
+            if self.noise.below(2) == 0 {
+                // The words then open an older main key than the one that counts.
+                forged.words_letter = letter;
+            }
         }
     }
 
