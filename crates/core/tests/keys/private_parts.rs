@@ -11,7 +11,7 @@ use crate::{
     floods::new_member,
     forge::{Copy, Forged, LETTER, MACHINE, hash, main_secret, private},
     sessions::Session,
-    world::{Person, World, somebody},
+    world::{LONG_NAMES, Person, World, somebody},
 };
 
 /// Everything the phone signs here is a link with nothing bad in it.
@@ -104,9 +104,9 @@ fn a_bad_phone_cannot_swap_names() {
 /// names, and sees the same hash for the whole time.
 #[test]
 fn the_server_learns_no_name() {
-    let w = World::new();
+    let w = World::called(LONG_NAMES);
     let bytes = w.server.to_bytes();
-    for name in ["mac", "phone", "office", "vps"] {
+    for name in LONG_NAMES {
         let shown = bytes
             .windows(name.len())
             .any(|part| part == name.as_bytes());
@@ -118,7 +118,10 @@ fn the_server_learns_no_name() {
     salts.dedup();
     assert_eq!(salts.len(), 4);
     let link = Forged::of(&w.mac.make(Edit::Refresh)).link;
-    let (salt, name) = names.iter().find(|(_, name)| name == "vps").unwrap();
+    let (salt, name) = names
+        .iter()
+        .find(|(_, name)| name == LONG_NAMES[3])
+        .unwrap();
     let content = [&salt[..], name.as_bytes()].concat();
     let expected = hash("essorun/member-name/1", &content);
     assert_eq!(link.machines[0].name, expected);
@@ -413,7 +416,7 @@ fn a_bad_part_names_the_device_that_signed_it() {
 
 #[test]
 fn a_machine_never_gets_anything_private() {
-    let mut w = World::new();
+    let mut w = World::called(LONG_NAMES);
     // The server gives it everything.
     let mut view = w.mac.view(&w.server);
     view.links = w.server.view(w.vps.signer(), 0).links;
@@ -426,7 +429,7 @@ fn a_machine_never_gets_anything_private() {
     let saved = w.vps.list.to_secret_bytes();
     let main = main_secret(&w.mac.list);
     assert!(!saved.windows(32).any(|part| part == main));
-    for name in ["phone", "office"] {
+    for name in LONG_NAMES[..3].iter() {
         assert!(
             !saved
                 .windows(name.len())

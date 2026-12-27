@@ -20,6 +20,9 @@ use crate::{hub::Hub, log, point, short_visit, words::number_of};
 /// Says what would be lost. The user is asked too when nobody can see it.
 pub async fn reason_against(hub: &Hub, details: &Details) -> Option<Problem> {
     let info = &details.info;
+    if !info.new_worktree {
+        return None;
+    }
     // Before that, no agent was in the workspace. When only the folder is gone,
     // there can still be commits on its branch.
     details.start_commit.as_ref()?;
@@ -62,15 +65,23 @@ pub async fn go_on(hub: &Hub, details: &Details) -> Reply {
     let removed =
         essorun_workspace::with_temp(hub.folders.temp(&info.id), remove_folders(hub, details));
     if let Err(error) = hub.watched(&info.id, removed).await {
-        log::session(&info.id, "the workspace could not be removed");
+        log::session(&info.id, "the session files could not be removed");
         return Reply::Problem(Problem::other(format!(
-            "the session is gone, but its workspace could not be removed completely: {error}. \
+            "the session is gone, but its files could not be removed completely: {error}. \
              Essorun tries it again when it starts the next time"
         )));
     }
     point("workspace-removed");
     let id = info.id.clone();
-    let forgotten = hub.database.change(move |store| store.forget(&id)).await;
+    let attachments = hub.folders.attachments();
+    let forgotten = hub
+        .database
+        .change(move |store| {
+            store.remove_session_files(&attachments, &id)?;
+            point("attachments-removed");
+            store.forget(&id)
+        })
+        .await;
     hub.news.tell(&info.id);
     match forgotten {
         Ok(()) if copy_is_gone => Reply::Done,
@@ -84,25 +95,30 @@ pub async fn go_on(hub: &Hub, details: &Details) -> Reply {
 
 async fn remove_folders(hub: &Hub, details: &Details) -> Result<(), String> {
     let info = &details.info;
+    let temp = hub.folders.temp(&info.id);
+    if !info.new_worktree {
+        return remove(&temp).await;
+    }
+    let root = hub.folders.workspaces();
     let workspace = workspace_of(details);
     let is_half_made = details.start_commit.is_none();
     let removed = match open_project(hub, &info.project, Needs::Nothing).await {
-        Ok(project) if is_half_made => remove_half_made(&project, &workspace).await,
-        Ok(project) => match project.remove(&workspace).await {
+        Ok(project) if is_half_made => remove_half_made(&project, &workspace, &root).await,
+        Ok(project) => match project.remove(&workspace, &root).await {
             Err(Error::NotAWorkspace(_)) if details.delete_anyway => {
-                project.forget(&workspace).await
+                project.forget(&workspace, &root).await
             }
             removed => removed,
         },
         // Perhaps only its disk is not connected, and the project still knows
         // this workspace. So without a clear word we wait for the disk.
         Err(NoProject::Gone(project)) if details.delete_anyway || is_half_made => {
-            project.forget(&workspace).await
+            project.forget(&workspace, &root).await
         }
         Err(error) => return Err(error.to_string()),
     };
     removed.map_err(|error| error.to_string())?;
-    remove(&hub.folders.temp(&info.id)).await
+    remove(&temp).await
 }
 
 /// Removes a folder of Essorun. It may be large or not there at all.

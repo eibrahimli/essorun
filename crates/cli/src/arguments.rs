@@ -48,6 +48,9 @@ pub enum Command {
     Say {
         session: String,
         message: String,
+        /// Attach a file. You can use this more than once
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<PathBuf>,
         /// Send a message again that was cut off, with the id that was shown then.
         /// It arrives only once
         #[arg(long, value_name = "ID", value_parser = id)]
@@ -73,11 +76,13 @@ pub enum Command {
     /// Stop what the agent does now. The session stays, and messages that were
     /// not sent yet still wait. When nothing is done now, they are dropped
     Cancel { session: String },
+    /// Change the name shown in Essorun
+    Rename { session: String, name: String },
     /// Take a session out of the list. Everything is kept
     Archive { session: String },
     /// Put an archived session back into the list
     Unarchive { session: String },
-    /// Remove a session and its workspace for good
+    /// Remove a session and any separate workspace for good
     Delete {
         session: String,
         /// Also when the workspace has work that is not merged yet
@@ -146,9 +151,15 @@ pub struct Start {
     /// codex or claude-code
     #[arg(long)]
     pub agent: String,
+    /// Attach a file. You can use this more than once
+    #[arg(long = "file", value_name = "PATH")]
+    pub files: Vec<PathBuf>,
     /// A setting of the agent, such as model=... You can use this more than once
     #[arg(long, value_name = "SETTING=VALUE", value_parser = setting)]
     pub set: Vec<(String, String)>,
+    /// Work in the project's folder
+    #[arg(long)]
+    pub no_new_worktree: bool,
     /// Show the session at once, as "essorun open" does
     #[arg(long)]
     pub open: bool,

@@ -50,7 +50,10 @@ essorun list
 essorun open 4f7a
 ```
 
-- `start` makes a workspace with a branch of its own, starts the agent and sends your message.
+- By default, `start` makes a worktree with a branch of its own, starts the agent and sends your message.
+- Add `--no-new-worktree` to work in the project's folder on the branch or commit that is open there. Essorun skips the fetch, file copies and setup. The history tells you that the agent works next to your changes and warns if another open session uses the same folder. Jobs always get their own worktree.
+- If the agent could write to another project's folder or Git folder inside its workspace, use a new worktree or run `essorun project remove <name>` to forget the other project.
+- Claude Code protects the Git folder in its own way. For this it leaves empty folders such as `.git/lfs` and `.git/remotes`, an empty `.git/config.worktree`, and a `.claude` folder in the project. Git works as before.
 - `open` shows the conversation and follows it. You can type messages, and answer a question with the number of a choice. Closing it or pressing Ctrl+C does not stop the agent.
 - A text with several lines can be pasted into `open`. Press Enter to send it as one message. A few old terminals do not tell programs what is pasted. There it is sent at once, and a slow connection can split it.
 - A session can be named by the first letters of its id.
@@ -62,13 +65,28 @@ essorun open 4f7a
 | Answer question 12 with choice 1 | `essorun answer 4f7a 12 1` |
 | Stop what the agent does now | `essorun cancel 4f7a` |
 | Send the messages that still wait | `essorun continue 4f7a` |
+| Rename a session | `essorun rename 4f7a "Repair login"` |
 | Take a session out of the list | `essorun archive 4f7a` |
 | Remove a session for good | `essorun delete 4f7a` |
 
 - `open` shows the number of each question, so that you never answer one that you did not read.
 - While the agent works, it takes no new message. Wait for its answer, or stop it with `cancel`.
 - Sometimes a message could not be sent, for example because the agent did not start. Then it waits, and the conversation says so. It goes to the agent before your next message. `continue` sends it at once, and `cancel` drops it.
-- `delete` refuses when the workspace has work that is not merged yet. `--anyway` removes it all the same. It also deletes the agent's own copy of the conversation. [Codex can keep old text](open-questions.md) in unused parts of its database files for a while.
+- `rename` changes the name shown in Essorun. The Git branch and folder keep their names.
+- `delete` removes the conversation and tries to remove the agent's copy. In a separate worktree it also removes the folder and branch, after checking for unmerged work. Use `--anyway` to confirm that loss. For a session in the project's folder, the folder, branch and changes stay in place. [Codex can keep old text](open-questions.md) in unused parts of its database files for a while.
+
+### Attach pictures and files
+
+```
+essorun start --project my-app --agent codex --file screenshot.png "Fix the login bug"
+essorun say 4f7a --file notes.txt --file example.json "Use these examples"
+```
+
+Use `--file` once for each attachment. From an open conversation, run `essorun say` in another terminal. Jobs take text only.
+
+A message can carry up to 10 files and 20 MB in total. PNG, JPEG, WebP and GIF pictures can have up to 3.5 MB each, 14 MB together and 2000 pixels on the longer side. The command-line tool checks every file before uploading and leaves resizing to you. If you use `--repeat`, give the same files in the same order.
+
+The history shows each attachment's name, kind and size. Essorun keeps the files until you delete the session. An agent that accepts pictures gets them directly. For other attachments, the agent gets a link to a read-only file outside the workspace.
 
 ## Plan a job
 
@@ -124,7 +142,7 @@ A run never starts twice. When the machine or the daemon stops in the middle, Es
 
 | State | Meaning |
 | --- | --- |
-| Preparing | The workspace is being made |
+| Preparing | Essorun is getting the session ready |
 | Waiting | Other agents use all places. It starts by itself |
 | Working | The agent works |
 | Needs you | The agent asked something |
@@ -134,7 +152,7 @@ A run never starts twice. When the machine or the daemon stops in the middle, Es
 
 ## Get the work
 
-An agent works in a folder of its own, on a branch of its own. Your own folder and branches stay as they are. The agent [cannot commit](results/step-1-proof.md#what-this-costs), so you find its work as changed files in the workspace. It is a normal Git worktree, and you can commit there yourself:
+The agent normally leaves its work as changed files. `essorun where` gives you the folder, whether the session uses its own worktree or the project's folder. You can commit there yourself:
 
 ```
 cd "$(essorun where 4f7a)"
@@ -142,7 +160,9 @@ git diff
 git add -A && git commit -m "fix: repair the login"
 ```
 
-Then merge the branch, or push it. `essorun open` shows its name.
+For a separate worktree, you can then merge or push its branch. `essorun open` shows the branch name.
+
+To work with a submodule in an Essorun worktree, run `git update-index --no-skip-worktree -- <path>` there. Essorun never commits what you or an agent change inside a submodule.
 
 ## Where everything is
 
@@ -150,6 +170,7 @@ Then merge the branch, or push it. `essorun open` shows its name.
 | --- | --- |
 | `~/.local/share/essorun` on Linux, `~/Library/Application Support/Essorun` on the Mac | Everything of Essorun |
 | `private` in it | The database and the line to the daemon. Agents cannot read this folder |
-| `workspaces` in it | One folder for each session |
+| `workspaces` in it | One folder for each session that uses a separate worktree |
+| `attachments` in it | Files sent with messages |
 
 `essorun daemon uninstall` stops the daemon and keeps all of this.

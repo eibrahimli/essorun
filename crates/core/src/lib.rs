@@ -30,6 +30,7 @@
 //! (`Moment::now` in [`api`] is the only function that looks at a clock.)
 
 pub mod api;
+pub mod attachments;
 mod bytes;
 pub mod command;
 pub mod devices;

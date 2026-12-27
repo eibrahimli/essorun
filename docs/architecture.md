@@ -34,7 +34,7 @@ The server and the daemon are two separate programs under two separate system us
 
 ## Where data is kept
 
-The daemon keeps the main copy of its sessions on its own machine, in a private folder that agents cannot read, except in [YOLO](security.md#yolo) and in [terminals](security.md#terminals). The [page about the command-line tool](command-line.md#where-everything-is) shows where that is. The server keeps a locked copy, so you can still read a session when that machine is off. Both use SQLite.
+The daemon keeps the main copy of its session history on its own machine, in a private folder that agents cannot read, except in [YOLO](security.md#yolo) and in [terminals](security.md#terminals). The server keeps a locked copy, so you can still read a session when that machine is off. Both use SQLite. The daemon keeps [attached files](command-line.md#where-everything-is) in a separate folder so the agent can read them.
 
 One project can have a folder on several machines. Each session gets its own workspace, which is a separate Git worktree, unless the user [turns this off](decisions/0057-new-worktree-checkbox.md):
 
@@ -51,8 +51,8 @@ essorun start --project my-app --agent codex "Fix the login bug"
 ```
 
 1. The tool signs and locks the command. The server passes it on.
-2. The daemon checks the signature and creates a workspace from the newest version of the main branch ([decision 0021](decisions/0021-newest-main-branch.md)).
-3. It copies the ignored files that the project needs, such as `.env`, and runs the project's setup command, such as `npm install`, [in a sandbox](decisions/0019-commands-in-a-sandbox.md). The user sets both [on the machine](decisions/0018-project-settings-on-the-machine.md), not in the project.
+2. The daemon checks the signature. For a new worktree it creates a workspace from the newest version of the main branch ([decision 0021](decisions/0021-newest-main-branch.md)).
+3. In a new worktree it copies the ignored files that the project needs, such as `.env`, and runs the project's setup command, such as `npm install`, [in a sandbox](decisions/0019-commands-in-a-sandbox.md). The user sets both [on the machine](decisions/0018-project-settings-on-the-machine.md), not in the project. When it works in the project's folder, the daemon skips these steps.
 4. It starts the agent, saves every step, and sends locked copies to the server.
 5. When the agent asks something, the session shows "needs you" until you answer.
 

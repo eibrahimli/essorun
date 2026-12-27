@@ -246,6 +246,7 @@ fn command() -> Command {
         to: machine(),
         sent: Moment(1_800_000_000_000),
         request: Request::Say {
+            files: Vec::new(),
             id: id("say0000000000001"),
             session: session(),
             text: "Fix the login bug".to_owned(),

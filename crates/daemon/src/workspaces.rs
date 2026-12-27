@@ -10,7 +10,7 @@ use std::{
 };
 
 use essorun_workspace::{
-    Project, Remote, Result, Source, Unmerged, Workspace,
+    LeftOut, Project, Remote, Result, Source, Unmerged, Workspace,
     fence::{Fence, Outcome},
 };
 use tokio::sync::{Mutex, oneshot};
@@ -59,7 +59,7 @@ pub trait Workspaces: Send + Sync {
         project: &'a Project,
         workspace: &'a Workspace,
         commit: &'a str,
-    ) -> Later<'a, Vec<PathBuf>>;
+    ) -> Later<'a, LeftOut>;
 
     fn commit_run<'a>(
         &'a self,
@@ -129,7 +129,7 @@ impl Workspaces for RealWorkspaces {
         project: &'a Project,
         workspace: &'a Workspace,
         commit: &'a str,
-    ) -> Later<'a, Vec<PathBuf>> {
+    ) -> Later<'a, LeftOut> {
         Box::pin(project.left_out(workspace, commit))
     }
 

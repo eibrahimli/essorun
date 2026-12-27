@@ -1,6 +1,9 @@
 //! Making the workspace of a new session.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use essorun_agent::AgentKind;
 use essorun_core::api::Item;
@@ -10,7 +13,7 @@ use essorun_workspace::{
     fence::{Cache, Ended, Fence},
 };
 
-use super::open::{Needs, open_project};
+use super::open::{Needs, open_project, saved_checkout};
 use crate::{folders, hub::Hub, hub::notice, point, words};
 
 /// Held while Git works on the workspace of a session. Git is never stopped in
@@ -29,13 +32,17 @@ pub struct Prepared {
 /// Until the workspace is ready, no agent was ever in it. So what an earlier try
 /// left behind can simply be removed.
 pub async fn remove_old_try(hub: Arc<Hub>, git: Git, details: Details) -> Result<(), String> {
+    if !details.info.new_worktree {
+        return Ok(());
+    }
     let project = open_project(&hub, &details.info.project, Needs::Nothing).await;
     let project = project.map_err(|error| error.to_string())?;
     let git = git.lock_owned().await;
     let workspace = workspace_of(&details);
+    let root = hub.folders.workspaces();
     let removed = essorun_workspace::spawn(async move {
         let _until_it_is_done = git;
-        remove_half_made(&project, &workspace).await
+        remove_half_made(&project, &workspace, &root).await
     });
     let removed = hub.watched(&details.info.id, removed).await;
     let removed = removed.map_err(|error| error.to_string())?;
@@ -73,6 +80,20 @@ async fn make(
     // The setup can take long, so say at once when the agent cannot work.
     let kind = AgentKind::from_id(&info.agent).ok_or("Essorun does not know this agent")?;
     hub.agent_for_session(kind).await?;
+    if !info.new_worktree {
+        let checkout = saved_checkout(hub, &info.workspace).await?;
+        point("workspace-made");
+        let (id, folder) = (info.id.clone(), checkout.folder);
+        let shared = hub
+            .database
+            .read(move |store| store.shares_checkout(&id, &folder))
+            .await;
+        notices.push(notice("This session works next to your own changes."));
+        if shared.map_err(|error| error.to_string())? {
+            notices.push(notice("Another session works in the same folder."));
+        }
+        return Ok(checkout.commit);
+    }
     let settings = hub.project(&info.project).await;
     let settings = settings.map_err(|error| error.to_string())?;
     let settings = settings.ok_or("the project does not exist any more")?;
@@ -122,11 +143,12 @@ async fn make(
 pub async fn remove_half_made(
     project: &Project,
     workspace: &Workspace,
+    root: &Path,
 ) -> essorun_workspace::Result<()> {
-    match project.remove(workspace).await {
+    match project.remove(workspace, root).await {
         // Git does not know it yet. We chose the name of the folder, so it is
         // ours.
-        Err(Error::NotAWorkspace(_)) => project.forget(workspace).await,
+        Err(Error::NotAWorkspace(_)) => project.forget(workspace, root).await,
         removed => removed,
     }
 }

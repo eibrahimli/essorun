@@ -338,3 +338,108 @@ fn mistakes_have_clear_texts() {
     let list = machine.essorun(&["list"]).good();
     assert!(list.contains("no sessions"), "{list}");
 }
+
+#[test]
+fn rename_and_start_without_a_new_worktree() {
+    let machine = Machine::running();
+    let started = machine
+        .essorun(&[
+            "start",
+            "--project",
+            "my-app",
+            "--agent",
+            "codex",
+            "--no-new-worktree",
+            "say hello",
+        ])
+        .good();
+    let session = started
+        .split("essorun open ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert!(machine.settled(session).contains("your own changes"));
+    machine.essorun(&["archive", session]).good();
+    machine.essorun(&["rename", session, "A new name"]).good();
+    assert!(
+        machine
+            .essorun(&["list", "--archived"])
+            .good()
+            .contains("A new name")
+    );
+}
+
+#[test]
+fn files_on_start_and_say_are_checked_before_upload_and_can_be_repeated() {
+    let machine = Machine::running();
+    let file = machine.home().join("first.txt");
+    let second = machine.home().join("second.txt");
+    std::fs::write(&file, "hello").unwrap();
+    std::fs::write(&second, "bye").unwrap();
+    let file = file.to_str().unwrap();
+    let second = second.to_str().unwrap();
+    let start = [
+        "start",
+        "--project",
+        "my-app",
+        "--agent",
+        "codex",
+        "--file",
+        file,
+        "--file",
+    ];
+    let failed = machine
+        .essorun(&[&start[..], &["missing.txt", "say hello"]].concat())
+        .bad();
+    assert!(failed.contains("could not be read"), "{failed}");
+    assert_eq!(
+        std::fs::read_dir(machine.folder().join("attachments"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let started = machine.json(&[&start[..], &[second, "say hello"]].concat());
+    let session = started["session"]["id"].as_str().unwrap();
+    let open = machine.settled(session);
+    assert!(
+        open.contains("first.txt") && open.contains("second.txt"),
+        "{open}"
+    );
+    let say = [
+        "say",
+        session,
+        "--file",
+        file,
+        "--repeat",
+        "0123456789abcdef",
+        "say again",
+    ];
+    machine.essorun(&say).good();
+    machine.settled(session);
+    machine.essorun(&say).good();
+    assert_eq!(machine.messages(), ["say hello", "say again"]);
+}
+
+#[test]
+fn a_busy_session_is_checked_before_files_are_uploaded() {
+    let machine = Machine::running();
+    let session = machine.session("ask continue");
+    assert!(machine.settled(&session).contains("needs you"));
+    let file = machine.home().join("notes.txt");
+    std::fs::write(&file, "notes").unwrap();
+    let error = machine
+        .essorun(&["say", &session, "hello", "--file", file.to_str().unwrap()])
+        .bad();
+    assert!(
+        error.contains("busy") || error.contains("working"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read_dir(machine.folder().join("attachments"))
+            .unwrap()
+            .count(),
+        0
+    );
+}

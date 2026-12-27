@@ -814,6 +814,7 @@ async fn a_slow_machine_does_not_hold_up_other_clients() {
             to: machine.known.id.clone(),
             sent: Moment::now(),
             request: Request::Say {
+                files: Vec::new(),
                 id: Id::random(),
                 session: Id::random(),
                 text,
@@ -1247,6 +1248,7 @@ async fn readable_content_is_absent_from_wire_database_side_files_and_log() {
         to: machine.known.id.clone(),
         sent: Moment::now(),
         request: Request::Say {
+            files: Vec::new(),
             id: Id::random(),
             session: session.clone(),
             text: TEXT.into(),

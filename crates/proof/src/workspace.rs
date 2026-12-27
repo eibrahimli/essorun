@@ -208,6 +208,7 @@ impl Check {
             workspace: place.workspace(number),
             temp: place.temp(number),
             read_only: vec![place.project().join(".git")],
+            attached: None,
             hidden: vec![place.keys()],
         };
         let visit = Visit {

@@ -71,6 +71,7 @@ impl Visit {
                     workspace: workspace.clone(),
                     temp: temp.clone(),
                     read_only: Vec::new(),
+                    attached: None,
                     hidden: vec![hub.folders.private()],
                 },
                 state: hub.folders.agents(),

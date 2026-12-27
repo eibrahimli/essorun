@@ -364,6 +364,7 @@ mod tests {
                 to: self.machine.clone(),
                 sent: self.now,
                 request: Request::Say {
+                    files: Vec::new(),
                     id: Id::random(),
                     session: Id::random(),
                     text: "Fix the login bug".to_owned(),

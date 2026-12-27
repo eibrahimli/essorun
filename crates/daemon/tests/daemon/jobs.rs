@@ -275,6 +275,50 @@ pub fn reason(run: &RunInfo) -> &str {
     run.reason.as_deref().unwrap_or_default()
 }
 
+#[test]
+fn a_job_preserves_submodules_and_leaves_new_nested_repositories_out() {
+    let machine = Machine::new();
+    let project = machine.project();
+    let commit = git(&project, &["rev-parse", "HEAD"]);
+    for path in ["module", "vendor/library"] {
+        let entry = format!("160000,{commit},{path}");
+        git(&project, &["update-index", "--add", "--cacheinfo", &entry]);
+    }
+    git(&project, &["commit", "-qm", "add submodules"]);
+    let before = git(
+        &project,
+        &["ls-tree", "-r", "HEAD", "--", "module", "vendor"],
+    );
+    let jobs = Jobs::on(machine, None, json!({}));
+    let job = job(
+        "run for path in module x; do git init -q \"$path\" && echo inner > \"$path/file\" && \
+         git -C \"$path\" add file && git -C \"$path\" -c user.name=Test -c user.email=test@example.com \
+         commit -qm inner || exit; done; rm -r vendor; echo replacement > vendor\nwrite new hello",
+    );
+    jobs.add(&job);
+    jobs.run_now(&job);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let folder = jobs.machine.info(run.session.as_ref().unwrap()).workspace;
+    assert_eq!(jobs.files(&run), ["new"]);
+    assert_eq!(
+        git(
+            &folder,
+            &["ls-tree", "-r", "HEAD", "--", "module", "vendor"]
+        ),
+        before
+    );
+    assert_eq!(
+        git(&folder, &["ls-files", "-v", "--", "module", "vendor", "x"]),
+        "S module\nS vendor/library"
+    );
+    assert!(folder.join("x/.git").is_dir());
+    assert!(folder.join("module/.git").is_dir());
+    jobs.machine.wait_for_word(
+        run.session.as_ref().unwrap(),
+        "stayed in the workspace (\"module\", \"vendor\", \"x\").",
+    );
+}
+
 /// "Try it" of step 3, with the real workspaces.
 #[test]
 fn a_job_starts_at_its_time_and_commits_on_its_own_branch() {

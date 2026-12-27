@@ -11,6 +11,7 @@
 //! - `service`: starts the daemon together with the machine.
 
 mod arguments;
+mod attachments;
 mod clean;
 mod commands;
 mod connectors;

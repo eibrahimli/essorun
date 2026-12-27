@@ -340,17 +340,36 @@ pub fn clock_went_back(job: &JobSettings, next: Moment) -> String {
     )
 }
 
+const TITLE_LETTERS: usize = 80;
+
 /// The first line of a message, as a name for the session.
 pub fn title(message: &str) -> String {
-    const LONGEST: usize = 80;
     let mut lines = message.lines().map(str::trim);
     let line = lines.find(|line| !line.is_empty()).unwrap_or_default();
     let mut letters = line.chars().filter(|letter| !letter.is_control());
-    let mut title: String = letters.by_ref().take(LONGEST).collect();
+    let mut title: String = letters.by_ref().take(TITLE_LETTERS).collect();
     if letters.next().is_some() {
         title.push('…');
     }
     title
+}
+
+pub fn renamed_title(title: &str) -> Result<&str, &'static str> {
+    if title
+        .chars()
+        .any(|letter| letter.is_control() || matches!(letter, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("the name must be one line without control characters");
+    }
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("the name is empty");
+    }
+    // A title from a message can also end with an ellipsis.
+    if title.chars().count() > TITLE_LETTERS + 1 {
+        return Err("the name is too long");
+    }
+    Ok(title)
 }
 
 #[cfg(test)]

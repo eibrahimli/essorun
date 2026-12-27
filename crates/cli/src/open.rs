@@ -206,6 +206,7 @@ impl View<'_> {
                     return Ok(true);
                 }
                 Typed::Message => Request::Say {
+                    files: Vec::new(),
                     id: Id::random(),
                     session,
                     text: text.into(),

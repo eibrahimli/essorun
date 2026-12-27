@@ -16,7 +16,7 @@ use essorun_core::{
 use crate::{
     forge::{Forged, LETTER, main_secret, private},
     steps::{Copy, NOW, obeys, order, remove_all, restart, run, signs},
-    world::{Person, World, somebody},
+    world::{LONG_NAMES, Person, World, somebody},
 };
 
 /// Where the app of the Mac stops, and what the office computer does at the same time.
@@ -409,29 +409,32 @@ fn a_first_link_cannot_make_every_later_change_impossible() {
 /// texts and secret keys.
 #[test]
 fn nothing_that_the_server_sees_has_a_name_a_text_or_a_key() {
-    let mut w = World::new();
+    let mut w = World::called(LONG_NAMES);
     let code = PairingCode::random();
-    let (keys, new) = somebody(Who::Computer, "Secretname");
+    let (keys, new) = somebody(Who::Computer, "Secret-name-of-a-device");
     let offer = new.offer(&code).unwrap();
     w.mac.change(&mut w.server, Edit::Add(&new));
     let welcome = Welcome::lock(&w.mac.list, &code, &new).unwrap();
-    let copy = Copy::new(&w.vps, &["Secrettext"]);
+    let copy = Copy::new(&w.vps, &["Secret-text-of-a-user"]);
     let command = essorun_core::command::Command {
         id: Id::random(),
         from: w.mac.signer(),
         to: w.vps.id().clone(),
         sent: NOW,
         request: essorun_core::api::Request::Say {
+            files: Vec::new(),
             id: Id::random(),
             session: copy.id.clone(),
-            text: "Secrettext".to_owned(),
+            text: "Secret-text-of-a-user".to_owned(),
         },
     };
     let command = command.lock(&w.mac.keys.signing, &w.mac.list).unwrap();
     w.vps.follow(&w.server).unwrap();
     let answer = essorun_core::command::Answer {
         command: Id::random(),
-        reply: essorun_core::api::Reply::Problem(essorun_core::api::Problem::other("Secrettext")),
+        reply: essorun_core::api::Reply::Problem(essorun_core::api::Problem::other(
+            "Secret-text-of-a-user",
+        )),
     };
     let answer = answer.lock(&w.vps.keys.signing, &w.vps.list, w.mac.signer());
     let id = Id::random();
@@ -451,18 +454,18 @@ fn nothing_that_the_server_sees_has_a_name_a_text_or_a_key() {
     all.extend(copy.envelopes.iter().map(|envelope| envelope.to_bytes()));
     all.extend(copy.entries.iter().map(|entry| entry.to_bytes()));
     let all = all.concat();
-    let mut secrets = vec![b"Secret".to_vec(), b"office".to_vec()];
+    let mut secrets = vec![b"Secret-text-of-a-user".to_vec()];
     secrets.push(main_secret(&w.mac.list).to_vec());
     secrets.push(w.words.to_secret_bytes().to_vec());
     for keys in [&keys, &w.mac.keys, &w.vps.keys] {
         secrets.push(keys.to_secret_bytes()[1..33].to_vec());
         secrets.push(keys.to_secret_bytes()[33..].to_vec());
     }
-    for (_, name) in private(&w.mac.list).names {
-        secrets.push(name.into_bytes());
-    }
-    // Three letters can be there by chance, for example in an id.
-    for secret in secrets.iter().filter(|secret| secret.len() > 4) {
+    let names = private(&w.mac.list).names;
+    assert_eq!(names.len(), 5);
+    secrets.extend(names.into_iter().map(|(_, name)| name.into_bytes()));
+    for secret in &secrets {
+        assert!(secret.len() >= 12, "a short one can be there by chance");
         assert!(!all.windows(secret.len()).any(|part| part == secret));
     }
 }

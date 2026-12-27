@@ -52,6 +52,7 @@ impl Place {
                 workspace: self.workspace.path().into(),
                 temp: self.temp.path().into(),
                 read_only: vec![self.folder("project.git")],
+                attached: None,
                 hidden: vec![self.folder("keys")],
             },
             state: self.folder("state"),
@@ -813,4 +814,74 @@ async fn claude_code_deletes_its_copy_through_the_connector() {
     assert!(file.exists());
     let deleted = essorun_agent::delete_copy(&command, options(), &id).await;
     assert!(deleted.unwrap() && !file.exists());
+}
+
+#[tokio::test]
+async fn a_git_path_inside_the_workspace_can_be_read_only() {
+    let place = Place::new();
+    let git = place.workspace.path().canonicalize().unwrap().join(".git");
+    std::fs::write(&git, "gitdir: elsewhere").unwrap();
+
+    let mut options = place.options(AgentKind::ClaudeCode);
+    options.limits.read_only.push(git.clone());
+    let (mut agent, _) = Agent::start(&place.command(&[]), options).await.unwrap();
+    let id = agent.open().await.unwrap().id;
+    let settings = &place.state_of(&id)["meta"]["claudeCode"]["options"]["settings"];
+    agent.stop().await;
+    assert!(
+        settings["sandbox"]["filesystem"]["denyWrite"]
+            .as_array()
+            .unwrap()
+            .contains(&git.to_str().unwrap().into())
+    );
+    let deny = settings["permissions"]["deny"].as_array().unwrap();
+    assert!(deny.contains(&format!("Edit(/{})", git.display()).into()));
+    let mut options = place.options(AgentKind::Codex);
+    options.limits.read_only.push(git.clone());
+    let (mut agent, mut events) = Agent::start(&place.command(&[]), options).await.unwrap();
+    let id = agent.open().await.unwrap().id;
+    assert_eq!(place.state_of(&id)["mode"], "permission-profile:essorun");
+    agent
+        .send("run printf %s \"$CODEX_CONFIG\" > config")
+        .await
+        .unwrap();
+    turn(&mut events).await;
+    agent.stop().await;
+    let config = std::fs::read(place.workspace.path().join("config")).unwrap();
+    let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+    assert!(config.get("sandbox_workspace_write").is_none());
+    assert_eq!(config["approval_policy"], "on-request");
+    let files = &config["permissions"]["essorun"]["filesystem"];
+    assert_eq!(files[git.to_str().unwrap()], "read");
+    assert_eq!(files[":slash_tmp"], "read");
+}
+
+#[tokio::test]
+async fn a_separate_worktree_supports_a_project_path_with_parentheses() {
+    let place = Place::new();
+    let git = place.folder("my (app)/.git");
+    for kind in [AgentKind::Codex, AgentKind::ClaudeCode] {
+        let mut options = place.options(kind);
+        options.limits.read_only = vec![git.clone()];
+        let (mut agent, _) = Agent::start(&place.command(&[]), options).await.unwrap();
+        agent.open().await.unwrap();
+        agent.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn attached_files_are_read_without_a_question_and_never_changed() {
+    let place = Place::new();
+    let attached = place.folder("attachments").canonicalize().unwrap();
+    let mut options = place.options(AgentKind::ClaudeCode);
+    options.limits.attached = Some(attached.clone());
+    let (mut agent, _) = Agent::start(&place.command(&[]), options).await.unwrap();
+    let id = agent.open().await.unwrap().id;
+    let settings = &place.state_of(&id)["meta"]["claudeCode"]["options"]["settings"];
+    agent.stop().await;
+    let path = attached.to_str().unwrap();
+    let allow = settings["permissions"]["allow"].as_array().unwrap();
+    assert!(allow.contains(&format!("Read(/{path}/**)").into()));
+    let closed = settings["sandbox"]["filesystem"]["denyWrite"].as_array();
+    assert!(closed.unwrap().contains(&path.into()));
 }

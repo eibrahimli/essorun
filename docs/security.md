@@ -132,6 +132,7 @@ Project names, machine names, file names and all text are locked.
 
 **What stays possible:**
 
+- Every agent on a machine can read files you attached in other sessions on that machine.
 - Somebody with your unlocked phone can read everything, give orders to your machines, and add phones and machines, until you remove it.
 - An order from your unlocked phone can go around its limit. An agent in [YOLO](#yolo) can reach the keys of the machine where it runs, and maybe also a command that somebody allows. When this machine is one of your computers, they can remove your devices with its keys. On the machine of the server, they can allow a new start when your user there needs no password for that. How to prevent this is an [open question](open-questions.md#safety).
 - Somebody with your unlocked phone can fill your list, so that you cannot add anything. A computer removes all of it in one step.
@@ -149,6 +150,14 @@ Project names, machine names, file names and all text are locked.
 ## Setup commands
 
 On a Mac, a project's setup command can ask a system service outside the sandbox to check HTTPS certificates.
+
+## Git in an agent's folder
+
+Essorun refuses to start an agent in the project's folder when its index or current commit lists a submodule, or another worktree of the same repository is inside it. In a separate worktree, Essorun marks submodules so that ordinary Git commands skip them. It reapplies the marks each time the agent starts. In a sparse checkout, Git would take the marks away again, so a separate worktree of a project with submodules always has all files.
+
+A separate clone inside the project can still be changed by an agent if neither Git nor Essorun lists it. If you run Git in that checkout, it can run programs from settings that the agent wrote there.
+
+Essorun leaves new embedded repositories out of its commits, and everything that is put in place of a submodule. A run names them, and Essorun warns before it deletes them with the session. If you run `git add -A` yourself, Git warns when it adds one. Later Git commands can then open it and run programs from its settings.
 
 ## Jobs that make a pull request
 

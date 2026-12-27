@@ -137,6 +137,7 @@ impl Row {
             .collect();
         Story::new(
             SessionInfo {
+                new_worktree: true,
                 id: id(self.number),
                 project: self.project.into(),
                 title: self.title.into(),
@@ -569,7 +570,13 @@ fn add_passed_run(machine: &mut Machine) {
 }
 
 fn user(story: &mut Story, at: Moment, text: &str) {
-    story.emit(at, Item::User { text: text.into() });
+    story.emit(
+        at,
+        Item::User {
+            text: text.into(),
+            files: Vec::new(),
+        },
+    );
 }
 
 fn text(story: &mut Story, at: Moment, value: &str) {
@@ -862,6 +869,7 @@ fn measurement(story: &mut Story, row: &Row, entries: usize) {
     for number in 0..entries {
         let item = match number % 5 {
             0 => Item::User {
+                files: Vec::new(),
                 text: "Check the project tests.".into(),
             },
             4 => Item::State {

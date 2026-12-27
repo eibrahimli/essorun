@@ -132,7 +132,9 @@ impl Place {
     /// The user writes something.
     fn say(&mut self, run: &Id, text: &str) -> Said {
         let working = Change::to(SessionState::Working);
-        let said = self.store.say(run, &Id::random(), text, &working, at(21));
+        let said = self
+            .store
+            .say(run, &Id::random(), text, &[], &working, at(21));
         said.unwrap()
     }
 
@@ -323,10 +325,12 @@ fn the_same_start_by_hand_counts_once() {
     place.store.add_job(&other, at(0)).unwrap();
     assert_eq!(place.run_now(&id, &other.id), RunNow::IdInUse);
     let session = NewSession {
+        files: Vec::new(),
         id: Id::random(),
         project: "my-app".into(),
         agent: "codex".into(),
         message: "one".into(),
+        new_worktree: true,
         settings: BTreeMap::new(),
     };
     let planned = plan(&session.id)(&job, at(0));
@@ -498,7 +502,7 @@ fn a_message_to_a_finished_run_does_not_wake_it() {
     let working = Change::to(SessionState::Working);
     let said = place
         .store
-        .say(&run, &Id::random(), "more", &working, at(21));
+        .say(&run, &Id::random(), "more", &[], &working, at(21));
     assert_eq!(said.unwrap(), Said::New);
     let info = place.store.run(&run).unwrap().unwrap().info;
     assert_eq!((info.state, info.ended), (RunState::Failed, Some(at(20))));
@@ -1013,7 +1017,7 @@ mod a_new_start {
         let working = Change::to(SessionState::Working);
         let said = place
             .store
-            .say(&run, &Id::random(), "and more", &working, at(17));
+            .say(&run, &Id::random(), "and more", &[], &working, at(17));
         assert_eq!(said.unwrap(), Said::New);
         assert_eq!(place.send(&run).text, "and more");
         assert!(place.open_again(at(18)).resume.is_empty());

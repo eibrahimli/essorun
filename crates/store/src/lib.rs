@@ -2,8 +2,9 @@
 //!
 //! - [`daemon`]: projects, sessions, messages and the history on one machine.
 //!
-//! Every function that changes something is one transaction: it is saved
-//! completely or not at all.
+//! Changes that belong together are saved in one transaction. An upload reserves
+//! space before it writes any bytes, and a message takes ownership of all its
+//! files in the transaction that saves the message.
 
 pub mod daemon;
 mod file;
@@ -29,6 +30,8 @@ pub enum Error {
     Unreadable,
     #[error("the message is not in the state that this step needs")]
     WrongStep,
+    #[error("{0}")]
+    Attachment(String),
 }
 
 impl From<rusqlite::Error> for Error {

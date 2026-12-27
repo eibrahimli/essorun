@@ -320,6 +320,7 @@ fn say(members: &Members, machine: &Person, text: String) -> Vec<u8> {
         to: machine.known.id.clone(),
         sent: Moment::now(),
         request: Request::Say {
+            files: Vec::new(),
             id: Id::random(),
             session: Id::random(),
             text,
