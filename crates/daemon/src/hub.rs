@@ -91,6 +91,7 @@ impl Hub {
     pub fn warn(&self, text: String) {
         let warnings = self.warnings.lock();
         warnings.unwrap_or_else(PoisonError::into_inner).push(text);
+        self.database.machine_news.status_changed();
     }
 
     /// Says when the disk is almost full.

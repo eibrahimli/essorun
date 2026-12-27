@@ -61,7 +61,7 @@ impl Remote {
                 let mut pending = self.pending.lock().await;
                 db.change(|store| store.set_pairing(None)).await?;
                 *pending = None;
-                self.set_status(None, None);
+                self.set_status(db, None, None);
                 self.changed.send_modify(|_| {});
                 Ok(Reply::Done)
             }
@@ -168,7 +168,7 @@ impl Remote {
         db.change(move |store| store.set_pairing(Some(&pairing)))
             .await?;
         *pending = None;
-        self.set_status(Some(super::offline(address)), None);
+        self.set_status(db, Some(super::offline(address)), None);
         self.changed.send_modify(|_| {});
         Ok(Reply::Done)
     }

@@ -2020,12 +2020,27 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "clap",
+ "essorun-client",
  "essorun-core",
  "essorun-daemon",
  "essorun-fake-agent",
  "jiff 1.1.1",
  "nix",
  "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+]
+
+[[package]]
+name = "essorun-client"
+version = "0.1.0"
+dependencies = [
+ "essorun-core",
+ "essorun-daemon",
+ "essorun-fake-agent",
+ "nix",
  "serde_json",
  "tempfile",
  "thiserror 2.0.24",

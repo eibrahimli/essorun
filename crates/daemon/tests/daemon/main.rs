@@ -9,6 +9,7 @@ mod jobs;
 mod limits;
 mod long;
 mod machine;
+mod machine_news;
 mod never_twice;
 mod private;
 mod pull_requests;

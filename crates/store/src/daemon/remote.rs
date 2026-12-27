@@ -236,7 +236,8 @@ impl DaemonStore {
         if entry <= head.sent_entry && state <= head.sent_state {
             return Ok(());
         }
-        self.change(Safety::OnDisk, |db| {
+        // Copy metadata has no machine news to collect.
+        crate::file::change(&mut self.db, Safety::OnDisk, |db| {
             db.prepare_cached(
                 "UPDATE sessions SET copy_sent_entry = max(copy_sent_entry, ?2),
                      copy_sent_state = max(copy_sent_state, ?3) WHERE id = ?1",

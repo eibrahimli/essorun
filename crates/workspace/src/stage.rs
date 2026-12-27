@@ -98,6 +98,7 @@ struct Fenced<'a> {
     fence: Fence,
     own: &'a Path,
     scratch: Scratch,
+    count_only: bool,
 }
 
 impl<'a> Fenced<'a> {
@@ -120,7 +121,40 @@ impl<'a> Fenced<'a> {
             fence,
             own,
             scratch,
+            count_only: false,
         })
+    }
+
+    async fn for_count(
+        project: &Project,
+        folder: &Path,
+        own: &'a Path,
+        head: &str,
+    ) -> Result<Self> {
+        let mut git = Self::new(project, folder, own, &project.git_folder.join("objects"))?;
+        git.count_only = true;
+        // A separate Git directory keeps every configured filter out. Git
+        // still reads the workspace's ignore and attribute files in the fence.
+        fs::create_dir_all(git.file("refs"))?;
+        fs::write(git.file("HEAD"), format!("{head}\n"))?;
+        fs::write(git.file("config"), count_config(own, head).await?)?;
+        for name in ["info/exclude", "info/attributes"] {
+            let source = project.git_folder.join(name);
+            if source.metadata().is_ok_and(|data| data.is_file()) {
+                fs::create_dir_all(git.file("info"))?;
+                fs::copy(source, git.file(name))?;
+            }
+        }
+        let index = own.join("index");
+        if index.symlink_metadata().is_ok_and(|data| data.is_file())
+            && let Ok(mut index) = File::open(index)
+        {
+            let modified = index.metadata()?.modified()?;
+            let mut copy = File::create(git.file("index"))?;
+            std::io::copy(&mut index, &mut copy)?;
+            copy.set_modified(modified)?;
+        }
+        Ok(git)
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -138,8 +172,16 @@ impl<'a> Fenced<'a> {
     ) -> Result<File> {
         // Git LFS writes large files there, and not into the project.
         let large = self.file(LARGE);
-        let mut env = git::environment(self.own, &[("lfs.storage", large.as_os_str())]);
+        let own = self.scratch.inside();
+        let git_dir = if self.count_only { &own } else { self.own };
+        let mut env = git::environment(git_dir, &[("lfs.storage", large.as_os_str())]);
         let mut set = |name: &str, value: OsString| env.push((name.into(), value));
+        if self.count_only {
+            set("GIT_CONFIG_GLOBAL", "/dev/null".into());
+            set("GIT_CONFIG_SYSTEM", "/dev/null".into());
+            set("GIT_NO_LAZY_FETCH", "1".into());
+            set("GIT_ALLOW_PROTOCOL", "".into());
+        }
         set("ASKED", self.scratch.0.clone().into());
         set("GIT_WORK_TREE", self.fence.workspace.clone().into());
         set("GIT_INDEX_FILE", self.file("index").into());
@@ -166,6 +208,7 @@ impl<'a> Fenced<'a> {
             env,
             may_write,
             output: Some(path),
+            background: self.count_only,
         };
         let outcome = self.run_inside(&inside, &output).await?;
         match outcome.ended {
@@ -193,6 +236,9 @@ impl<'a> Fenced<'a> {
                 .args(&inside.args)
                 .envs(inside.env.iter().cloned())
                 .current_dir(&self.fence.workspace);
+            if inside.background {
+                git::background(&mut command);
+            }
             let result = git::run(command, Input::Nothing).await?;
             _output.try_clone()?.write_all(&result.output)?;
             return Ok(crate::fence::Outcome {
@@ -241,6 +287,41 @@ impl<'a> Fenced<'a> {
         output.read_to_end(&mut text)?;
         Ok(text)
     }
+}
+
+async fn count_config(own: &Path, head: &str) -> Result<Vec<u8>> {
+    const KEYS: &str = concat!(
+        r"^core\.(attributesfile|autocrlf|checkstat|eol|excludesfile|filemode|",
+        r"ignorecase|precomposeunicode|symlinks|trustctime)$",
+    );
+    let args = ["config", "--null", "--includes", "--get-regexp", KEYS];
+    let settings = Git::local(own).ask(&args).await?.unwrap_or_default();
+    let mut config = Vec::new();
+    if head.len() == 64 {
+        config
+            .extend(b"[core]\nrepositoryformatversion = 1\n[extensions]\nobjectFormat = sha256\n");
+    }
+    config.extend(b"[core]\n");
+    // Keep Git's order and the difference between a bare key and an empty value.
+    // Git itself reads the booleans, paths and other values in the scratch repo.
+    for setting in parts(&settings) {
+        let mut fields = setting.splitn(2, |byte| *byte == b'\n');
+        let name = fields.next().unwrap();
+        config.extend(&name[b"core.".len()..]);
+        if let Some(value) = fields.next() {
+            config.extend(b" = \"");
+            for byte in value {
+                match *byte {
+                    b'"' | b'\\' => config.extend([b'\\', *byte]),
+                    b'\n' => config.extend(b"\\n"),
+                    _ => config.push(*byte),
+                }
+            }
+            config.push(b'"');
+        }
+        config.push(b'\n');
+    }
+    Ok(config)
 }
 
 fn alternate(from: &Path) -> Vec<u8> {
@@ -389,6 +470,64 @@ pub struct Look<'a> {
 }
 
 const READ: &str = "read the workspace";
+
+/// Read files through the same fence as Look. All writes go into the scratch
+/// index. Refresh compares content when timestamps differ and writes no blobs.
+pub async fn changed_files(
+    project: &Project,
+    folder: &Path,
+    own: &Path,
+    start: &str,
+    head: &str,
+) -> Result<u32> {
+    let git = Fenced::for_count(project, folder, own, head).await?;
+    // The copied index is only a shortcut for the files whose stat data
+    // already matches HEAD. A split index, for example, needs a fresh copy.
+    let script = r#"{ "$0" read-tree -i --reset "$2" ||
+            { /bin/rm -f -- "$GIT_INDEX_FILE" && "$0" read-tree -i --reset "$2"; }; } &&
+        "$0" ls-files -v --stage -z &&
+        printf '\0' &&
+        "$0" diff-tree -r --no-commit-id --name-only --no-renames --ignore-submodules=all -z "$1" "$2""#;
+    let output = git.read(READ, script, &[start, head]).await?;
+    let mut rows = output.split(|byte| *byte == 0);
+    let (mut skip, mut show, mut check) = (Vec::new(), Vec::new(), Vec::new());
+    for row in rows.by_ref().take_while(|row| !row.is_empty()) {
+        let Some(path) = row.splitn(2, |byte| *byte == b'\t').nth(1) else {
+            continue;
+        };
+        let tag = row[0];
+        if git::gitlink_path(&row[2..]).is_some() {
+            skip.extend([path, b"\0"].concat());
+            continue;
+        }
+        if tag.eq_ignore_ascii_case(&b'S') {
+            show.extend([path, b"\0"].concat());
+        }
+        if tag.is_ascii_lowercase() {
+            check.extend([path, b"\0"].concat());
+        }
+    }
+    let mut names: HashSet<_> = rows
+        .filter(|row| !row.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect();
+    for (name, paths) in [("skip", skip), ("show", show), ("check", check)] {
+        git.scratch.ask(name, paths)?;
+    }
+    let script = r#"{ [ ! -s "$ASKED/skip" ] || "$0" update-index --skip-worktree -z --stdin < "$ASKED/skip"; } &&
+        { [ ! -s "$ASKED/show" ] || "$0" update-index --no-skip-worktree -z --stdin < "$ASKED/show"; } &&
+        { [ ! -s "$ASKED/check" ] || "$0" update-index --no-assume-unchanged -z --stdin < "$ASKED/check"; } &&
+        "$0" update-index -q --refresh --ignore-submodules &&
+        "$0" diff-files --name-only --no-renames --ignore-submodules=all -z &&
+        "$0" ls-files -o --exclude-standard -z"#;
+    let output = git.read(READ, script, &[]).await?;
+    names.extend(
+        parts(&output)
+            .filter(|path| !path.ends_with(b"/"))
+            .map(<[u8]>::to_vec),
+    );
+    Ok(u32::try_from(names.len()).unwrap_or(u32::MAX))
+}
 
 /// What is still in the workspace, but not in the commit of a run.
 #[derive(Debug, Default, PartialEq, Eq)]

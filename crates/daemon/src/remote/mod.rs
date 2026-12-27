@@ -7,10 +7,7 @@ mod wire;
 use std::{
     collections::VecDeque,
     net::SocketAddr,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 use essorun_connection::{Backoff, Client, Fields, Frame, Kind, Problem, Role, limits};
@@ -23,12 +20,13 @@ use essorun_core::{
 };
 use essorun_store::daemon::{Blocked, Pairing};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::{Instant, sleep},
 };
 
 use crate::{
     daemon::{Daemon, other},
+    database::Database,
     hub::Hub,
     point,
 };
@@ -47,7 +45,7 @@ pub(crate) struct Remote {
     changed: watch::Sender<()>,
     pending: tokio::sync::Mutex<Option<Arc<pair::Attempt>>>,
     /// The user has not seen the warning about lost commands yet.
-    lost_commands: AtomicBool,
+    lost_commands: AsyncMutex<bool>,
 }
 
 impl Remote {
@@ -65,7 +63,7 @@ impl Remote {
                     "{count} remote command(s) lost their receipt. Check the current state before \
                      trying again."
                 ));
-                self.lost_commands.store(true, Ordering::Relaxed);
+                *self.lost_commands.lock().await = true;
             }
             Err(_) => hub.warn("The daemon could not check its remote command receipts.".into()),
         }
@@ -73,17 +71,27 @@ impl Remote {
 
     /// The warning stays until this daemon ends, and the next one forgets it.
     pub async fn lost_commands_shown(&self, hub: &Hub) {
-        if !self.lost_commands.swap(false, Ordering::Relaxed) {
-            return;
-        }
-        let saved = hub.database.change(|store| store.lost_commands_shown());
-        if saved.await.is_err() {
-            self.lost_commands.store(true, Ordering::Relaxed);
+        let mut pending = self.lost_commands.lock().await;
+        if *pending
+            && hub
+                .database
+                .change(|store| store.lost_commands_shown())
+                .await
+                .is_ok()
+        {
+            *pending = false;
         }
     }
 
-    fn set_status(&self, status: Option<ServerStatus>, warning: Option<String>) {
-        *self.status.lock().unwrap() = (status, warning);
+    fn set_status(&self, db: &Database, status: Option<ServerStatus>, warning: Option<String>) {
+        let next = (status, warning);
+        let mut current = self.status.lock().unwrap();
+        if *current == next {
+            return;
+        }
+        *current = next;
+        drop(current);
+        db.machine_news.status_changed();
     }
 }
 
@@ -111,6 +119,7 @@ async fn connect(
 
 pub(crate) async fn run(daemon: Arc<Daemon>) {
     let remote = &daemon.remote;
+    let db = &daemon.hub.database;
     let mut changed = remote.changed.subscribe();
     let mut stopping = daemon.hub.stopping.clone();
     let mut work = Work::new();
@@ -119,14 +128,14 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
         if *stopping.borrow() {
             return;
         }
-        let pairing = daemon.hub.database.read(|store| store.pairing()).await;
+        let pairing = db.read(|store| store.pairing()).await;
         let mut pairing = match pairing {
             Ok(Some(pairing)) => pairing,
             result => {
                 let warning = result
                     .is_err()
                     .then(|| "The server pairing could not be read.".into());
-                remote.set_status(None, warning);
+                remote.set_status(db, None, warning);
                 tokio::select! {
                     _ = changed.changed() => {},
                     _ = stopping.changed() => return,
@@ -137,7 +146,11 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
         };
         let address = pairing.server;
         if let Some(blocked) = pairing.blocked {
-            remote.set_status(Some(offline(address)), Some(blocked.reason().to_string()));
+            remote.set_status(
+                db,
+                Some(offline(address)),
+                Some(blocked.reason().to_string()),
+            );
             tokio::select! {
                 _ = changed.changed() => {},
                 _ = stopping.changed() => return,
@@ -167,7 +180,7 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
             Err(error) => Err(error.into()),
         };
         if let Err(error) = result {
-            remote.set_status(Some(offline(address)), Some(error.to_string()));
+            remote.set_status(db, Some(offline(address)), Some(error.to_string()));
         } else {
             // A local pairing change already published its own status.
             backoff = Backoff::default();
@@ -233,7 +246,7 @@ async fn connected(
             _ = std::future::ready(()), if !work.ready.is_empty() => {
                 follow(daemon, client, pairing, false).await?;
                 if let Some(answer) = work.ready.front() {
-                    answer.send(client, pairing).await?;
+                    answer.send(daemon, client, pairing).await?;
                     work.ready.pop_front();
                     *backoff = Backoff::default();
                 }
@@ -242,7 +255,7 @@ async fn connected(
                 if copies.step(daemon, client, pairing).await? {
                     *backoff = Backoff::default();
                 }
-                daemon.remote.set_status(Some(ServerStatus {
+                daemon.remote.set_status(&daemon.hub.database, Some(ServerStatus {
                     address: pairing.server,
                     connected: true,
                     pending: Some(copies.pending()),
@@ -455,13 +468,14 @@ impl Work {
         let daemon = daemon.clone();
         let send = self.send.clone();
         tokio::spawn(async move {
-            let reply = if matches!(
-                request,
-                Request::Read { .. } | Request::Follow { .. } | Request::Sessions { .. }
-            ) {
-                other("read the locked session copy on the server")
-            } else {
-                daemon.handle(request).await
+            let reply = match request {
+                Request::Watch => other(
+                    "Watch is only available on the local socket. Read the locked session copies on the server",
+                ),
+                Request::Read { .. } | Request::Follow { .. } | Request::Sessions { .. } => {
+                    other("read the locked session copy on the server")
+                }
+                request => daemon.handle(request).await,
             };
             point("remote/request-done");
             done(&daemon, id.clone()).await;
@@ -502,7 +516,12 @@ struct Ready {
 }
 
 impl Ready {
-    async fn send(&self, client: &mut Client, pairing: &Pairing) -> Result<(), Error> {
+    async fn send(
+        &self,
+        daemon: &Daemon,
+        client: &mut Client,
+        pairing: &Pairing,
+    ) -> Result<(), Error> {
         if !pairing
             .list
             .members()
@@ -514,19 +533,31 @@ impl Ready {
         }
         let signing = &pairing.keys.signing;
         let lock = |answer: &Answer| answer.lock(signing, &pairing.list, self.from);
-        let answer = match lock(&self.answer) {
-            Ok(answer) => answer,
-            Err(_) => lock(&Answer {
-                command: self.answer.command.clone(),
-                reply: other(
-                    "the command ended, but its answer could not fit. Check its current state",
-                ),
-            })?,
+        let (answer, carries_status) = match lock(&self.answer) {
+            Ok(answer) => (
+                answer,
+                matches!(self.answer.reply, essorun_core::api::Reply::Status(_)),
+            ),
+            Err(_) => (
+                lock(&Answer {
+                    command: self.answer.command.clone(),
+                    reply: other(
+                        "the command ended, but its answer could not fit. Check its current state",
+                    ),
+                })?,
+                false,
+            ),
         };
         let mut body = self.route.to_vec();
         body.extend(answer.to_bytes());
         match ask(client, Frame::new(Kind::Answer, body), Kind::Ok).await {
-            Ok(_) | Err(Error::Server(Problem::Missing)) => Ok(()),
+            Ok(_) => {
+                if carries_status {
+                    daemon.remote.lost_commands_shown(&daemon.hub).await;
+                }
+                Ok(())
+            }
+            Err(Error::Server(Problem::Missing)) => Ok(()),
             Err(error) => Err(error),
         }
     }

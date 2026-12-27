@@ -91,7 +91,8 @@ impl DaemonStore {
             Some((newest, durable)) if newest > durable => {}
             nothing_to_do => return Ok(nothing_to_do.map(|(newest, _)| newest)),
         }
-        self.change(Safety::OnDisk, |db| {
+        // Advancing durability leaves the session's watch row unchanged.
+        crate::file::change(&mut self.db, Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
             let sql = "UPDATE sessions SET durable = newest WHERE key = ? RETURNING newest";
             let newest = db.query_row(sql, [key], |row| row.get(0))?;

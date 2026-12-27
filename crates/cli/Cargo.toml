@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 base64.workspace = true
 clap.workspace = true
+essorun-client.workspace = true
 essorun-core.workspace = true
 # Only to find the time zone of this machine.
 jiff.workspace = true
@@ -25,7 +26,7 @@ nix = { workspace = true, features = ["poll", "signal", "term"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "net", "rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["io-std", "rt-multi-thread", "signal"] }
 
 [dev-dependencies]
 # The tests run it as a program of its own.

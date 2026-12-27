@@ -15,7 +15,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -54,6 +54,7 @@ pub struct Places {
     working: usize,
     open: usize,
     state: Mutex<State>,
+    counts: watch::Sender<(usize, usize)>,
 }
 
 impl Places {
@@ -65,6 +66,7 @@ impl Places {
                 seats: Vec::new(),
                 count: 0,
             }),
+            counts: watch::Sender::new((0, 0)),
         })
     }
 
@@ -85,7 +87,7 @@ impl Places {
             must_leave: false,
             bell: bell.clone(),
         });
-        state.settle(self.working, self.open);
+        self.settle(&mut state);
         drop(state);
         Seat {
             places: self.clone(),
@@ -98,6 +100,20 @@ impl Places {
     pub fn count(&self) -> (usize, usize) {
         let state = self.state();
         (state.working(), state.open())
+    }
+
+    pub(crate) fn watch(&self) -> watch::Receiver<(usize, usize)> {
+        self.counts.subscribe()
+    }
+
+    fn settle(&self, state: &mut State) {
+        state.settle(self.working, self.open);
+        self.counts.send_if_modified(|counts| {
+            let now = (state.working(), state.open());
+            let changed = *counts != now;
+            *counts = now;
+            changed
+        });
     }
 }
 
@@ -213,7 +229,7 @@ impl Seat {
     fn change(&self, stage: Stage) {
         let mut state = self.places.state();
         state.change(self.number, stage);
-        state.settle(self.places.working, self.places.open);
+        self.places.settle(&mut state);
     }
 }
 
@@ -221,7 +237,7 @@ impl Drop for Seat {
     fn drop(&mut self) {
         let mut state = self.places.state();
         state.seats.retain(|one| one.number != self.number);
-        state.settle(self.places.working, self.places.open);
+        self.places.settle(&mut state);
     }
 }
 

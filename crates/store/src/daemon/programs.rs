@@ -16,6 +16,13 @@ pub struct Program {
 }
 
 impl DaemonStore {
+    pub fn has_session_programs(&self, session: &Id, boot: &str) -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM programs WHERE session = ? AND boot = ?)";
+        Ok(self
+            .db
+            .query_row(sql, params![session.as_str(), boot], |row| row.get(0))?)
+    }
+
     /// Replaces the list of one session. An empty list means that everything
     /// has ended. `boot` names the present start of the machine.
     pub fn set_programs(&mut self, session: &Id, boot: &str, programs: &[Program]) -> Result<()> {

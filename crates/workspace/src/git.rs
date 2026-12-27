@@ -270,6 +270,27 @@ pub fn local_only(command: &mut Command) {
     command.env("GIT_ALLOW_PROTOCOL", "");
 }
 
+#[allow(unsafe_code)]
+pub fn background(command: &mut Command) {
+    use nix::libc;
+    // Only the child changes priority. These calls use integer arguments and
+    // run before exec, so Git and all of its children inherit the priority.
+    unsafe {
+        command.pre_exec(|| {
+            libc::nice(10);
+            #[cfg(target_os = "linux")]
+            {
+                const PROCESS: libc::c_int = 1;
+                const IDLE: libc::c_int = 3 << 13;
+                libc::syscall(libc::SYS_ioprio_set as libc::c_long, PROCESS, 0, IDLE);
+            }
+            #[cfg(target_os = "macos")]
+            libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, libc::PRIO_DARWIN_BG);
+            Ok(())
+        });
+    }
+}
+
 /// Git as the user would start it, but without the variables that could lead it
 /// somewhere else.
 pub fn plain_command() -> Result<Command> {

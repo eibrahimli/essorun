@@ -3,7 +3,7 @@
 
 use std::{io::ErrorKind, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 
-use essorun_core::api::{LocalRequest, Problem, Reply, Request};
+use essorun_core::api::{LocalRequest, News, Problem, Reply, Request};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{
@@ -11,13 +11,10 @@ use tokio::{
         unix::{OwnedReadHalf, OwnedWriteHalf},
     },
     sync::Semaphore,
-    time::{Duration, sleep},
+    time::{Duration, sleep, timeout},
 };
 
-use crate::{
-    daemon::{Daemon, Follower},
-    log,
-};
+use crate::{daemon::Daemon, log};
 
 /// A longer line ends the connection.
 const LONGEST_LINE: u64 = 16 * 1024 * 1024;
@@ -98,7 +95,40 @@ async fn talk(daemon: &Arc<Daemon>, stream: UnixStream) -> std::io::Result<()> {
         drop(line);
         let reply = match request {
             Ok(Request::Follow { session, after }) => {
-                return follow(daemon.follow(session, after), reader, writer).await;
+                let mut follower = daemon.follow(session, after);
+                return streaming(reader, async move {
+                    while let Some(reply) = follower.next().await {
+                        write(&mut writer, &reply).await?;
+                    }
+                    Ok(())
+                })
+                .await;
+            }
+            Ok(Request::Watch) => {
+                let mut watch = daemon.watch();
+                return streaming(reader, async move {
+                    while let Some(reply) = watch.next().await {
+                        let mut line = serde_json::to_vec(&reply)?;
+                        if line.len() as u64 >= LONGEST_LINE {
+                            timeout(
+                                Duration::from_secs(15),
+                                write(&mut writer, &refused("a row of machine news is too long")),
+                            )
+                            .await??;
+                            break;
+                        }
+                        line.push(b'\n');
+                        timeout(Duration::from_secs(15), writer.write_all(&line)).await??;
+                        if matches!(reply, Reply::News(News::SnapshotDone | News::Status(_))) {
+                            daemon.remote.lost_commands_shown(&daemon.hub).await;
+                        }
+                        if matches!(reply, Reply::Problem(_)) {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
             }
             // It is carried out also when the device hangs up now.
             Ok(request) => daemon.handle(request).await,
@@ -124,23 +154,19 @@ async fn talk(daemon: &Arc<Daemon>, stream: UnixStream) -> std::io::Result<()> {
             },
         };
         write(&mut writer, &reply).await?;
+        if matches!(reply, Reply::Status(_)) {
+            daemon.remote.lost_commands_shown(&daemon.hub).await;
+        }
     }
 }
 
-async fn follow(
-    mut follower: Follower,
+async fn streaming(
     mut reader: BufReader<OwnedReadHalf>,
-    mut writer: OwnedWriteHalf,
+    send: impl Future<Output = std::io::Result<()>>,
 ) -> std::io::Result<()> {
     let hung_up = async move {
         let mut ignored = [0; 1024];
         while reader.read(&mut ignored).await.is_ok_and(|size| size > 0) {}
-    };
-    let send = async move {
-        while let Some(reply) = follower.next().await {
-            write(&mut writer, &reply).await?;
-        }
-        Ok(())
     };
     tokio::select! {
         () = hung_up => Ok(()),

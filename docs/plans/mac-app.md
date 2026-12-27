@@ -114,8 +114,10 @@ Three rules keep the builders out of each other's way:
 
 | What | Today | For |
 | --- | --- | --- |
-| News about all sessions and jobs of a machine | Only somebody who follows one session gets its news | M4 |
-| The changed files of a session, with their lines | The daemon knows the commit where the work began, but nobody can ask for the changes | M5 |
+| News about a machine | `Watch` sends the status, projects, all sessions and jobs, then changes and deletions | M4 |
+| The number of changed files of a session | Included in machine news. The number can be unknown | M4 |
+| Delete a reviewed session | `DeleteReviewed` checks the title, state, archive flag and unmerged work warning | M4 |
+| The changed files of a session, with their lines | The daemon records the commit where the work began | M5 |
 | Which finished and failed jobs the user has seen | It is not saved | M6 |
 | Terminals: open, type, change the size, close, show earlier output again, and start an agent in one, also with a copy of a chat | [Planned together with the apps](../decisions/0056-chat-or-terminal.md) | M7 |
 | Free disk space, the safety check, and limits that the user can change | It warns when the disk is almost full, and the limits are fixed | M8 |
@@ -124,17 +126,20 @@ Three rules keep the builders out of each other's way:
 - All of this also has to pass through the server. So it should be known before step 5 decides how messages look.
 - The way through the server belongs in `crates/client`, so that the app and the command-line tool share it.
 
+The file count includes edits and removals, new files that Git does not ignore, and paths changed in commits since the session began. A rename can count twice. In the project's own folder, the user's edits count too. Edits by hand are counted with the next change of the session or the next time somebody starts watching after everyone has disconnected. The count leaves out the contents of nested Git projects and submodules. A sparse checkout or an unavailable workspace can have an unknown count. A file that Git normally passes through an external filter can count as changed.
+
+For reviewed deletion, the daemon checks the session and its work before closing the agent, then checks again. If closing the agent changes the work, the session stays and the next message opens the agent again. The warning describes how much work is there. Different edits can produce the same warning, and another program or a person can still edit the folder.
+
 ## What is not drawn
 
 The [UI page](../ui.md#not-decided-or-not-drawn) lists it. The builder makes it from the building blocks that exist, without new colours or sizes, and shows a picture in the pull request. The maintainer decides.
 
 ## Questions before each step
 
-They are in the [open questions](../open-questions.md). A step starts when the maintainer has answered its questions. Those of M3 are answered: [which sessions the list shows](../decisions/0067-recent-sessions-in-the-list.md), [how small a part can be](../decisions/0068-smallest-size-of-a-part.md), and [with which tabs the app opens](../decisions/0069-open-with-the-tabs-of-last-time.md).
+They are in the [open questions](../open-questions.md). A step starts when the maintainer has answered its questions. Those of M3 are answered: [which sessions the list shows](../decisions/0067-recent-sessions-in-the-list.md), [how small a part can be](../decisions/0068-smallest-size-of-a-part.md), and [with which tabs the app opens](../decisions/0069-open-with-the-tabs-of-last-time.md). The question of M4 is answered too: [the app offers another agent when one cannot start](../decisions/0073-offer-the-other-agent.md).
 
 | Before | Questions |
 | --- | --- |
-| M4 | When an agent cannot start, does the app offer another one? |
 | M5 | How does the work of a normal session become a commit? |
 | M6 | When does a job leave "Needs you"? Does a job have the buttons **Run now**, **Run again** and **Edit**? |
 | M7 | How long does a terminal stay open? Is **Open a copy** there only for agents that can do it? |
@@ -190,7 +195,7 @@ The phone apps, versions for Windows and Linux, moving a running session between
 | M1. Proof | Done. The [results](../results/mac-app-proof.md) are written, and the libraries are [decided](../decisions/0065-gpui-kit-and-alacritty-terminal.md) |
 | M2. Building blocks | Done. What was not drawn is a [suggestion](../open-questions.md#apps) |
 | M3. Window | Built, and waits for the maintainer. What was not drawn is a [suggestion](../open-questions.md#apps) |
-| M4. Sessions | Not started |
+| M4. Sessions | The daemon can send machine news, count changed files and check a reviewed delete. The Mac pages still use the example daemon |
 | M5. Changed files | Not started |
 | M6. Jobs | Not started |
 | M7. Terminals | Not started |

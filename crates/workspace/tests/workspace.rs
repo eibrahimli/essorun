@@ -3379,3 +3379,282 @@ async fn reading_rules_in_the_project_folder_does_not_fetch_missing_blobs() {
     assert_eq!(objects(), before);
     assert!(!matches!(rules, Ok(Some(_))), "{rules:?}");
 }
+
+#[tokio::test]
+async fn changed_files_ignore_timestamps_and_keep_filter_programs_out() {
+    needs_fence!();
+    let sample = Sample::alone();
+    sample.git("config core.autocrlf false && git config core.eol crlf");
+    let info = sample.project.join(".git/info/attributes");
+    fs::write(&info, "sub/file text\n").unwrap();
+    let (project, workspace) = sample.workspace(&[]).await;
+    sample.git(
+        "config filter.unavailable.clean false && git config filter.unavailable.required true",
+    );
+    let excludes = sample.folder.join("ignore");
+    fs::write(&excludes, "custom-ignored\n").unwrap();
+    sample.git(&format!("config core.excludesFile {}", quoted(&excludes)));
+    fs::write(
+        workspace.folder.join(".gitattributes"),
+        "file filter=unavailable\n",
+    )
+    .unwrap();
+    fs::write(info, "sub/file text filter=unavailable\n").unwrap();
+    assert_eq!(
+        fs::read(workspace.folder.join("sub/file")).unwrap(),
+        b"two\r\n"
+    );
+    sh(&workspace.folder, "touch -t 203101010000 file sub/file");
+    assert_eq!(project.changed_files(&workspace, false).await.unwrap(), 1);
+    sh(
+        &workspace.folder,
+        "touch -t 203101010000 file; mv sub/file 'moved file'; echo ignored > .env;
+         echo ignored > custom-ignored",
+    );
+    assert_eq!(project.changed_files(&workspace, false).await.unwrap(), 3);
+    sh(
+        &workspace.folder,
+        "git update-index --assume-unchanged file; echo changed > file",
+    );
+    assert_eq!(project.changed_files(&workspace, false).await.unwrap(), 4);
+}
+
+#[tokio::test]
+async fn changed_files_honor_the_default_and_configured_user_ignore_files() {
+    needs_fence!();
+    let (_temp, settings) = folder();
+    if !again(
+        "changed_files_honor_the_default_and_configured_user_ignore_files",
+        &[("HOME", &settings), ("XDG_CONFIG_HOME", Path::new(""))],
+    ) {
+        return;
+    }
+    let settings = std::env::home_dir().unwrap();
+    let git_config = settings.join(".config/git");
+    fs::create_dir_all(&git_config).unwrap();
+    fs::write(git_config.join("ignore"), ".DS_Store\n").unwrap();
+    let sample = Sample::alone();
+    let (project, workspace) = sample.workspace(&[]).await;
+    fs::write(workspace.folder.join(".DS_Store"), "metadata").unwrap();
+    assert_eq!(project.changed_files(&workspace, false).await.unwrap(), 0);
+
+    fs::write(git_config.join("other-ignore"), "ignored-everywhere\n").unwrap();
+    fs::write(
+        git_config.join("config"),
+        "[core]\nexcludesFile = ~/.config/git/other-ignore\n",
+    )
+    .unwrap();
+    fs::write(workspace.folder.join("ignored-everywhere"), "metadata").unwrap();
+    assert_eq!(project.changed_files(&workspace, false).await.unwrap(), 1);
+}
+
+fn own_checkout(sample: &Sample) -> Workspace {
+    Workspace {
+        folder: sample.project.clone(),
+        branch: "main".into(),
+        start: sample.git("rev-parse HEAD"),
+    }
+}
+
+async fn count_matches_status(project: &Project, workspace: &Workspace, own: bool, expected: u32) {
+    let status = sh(
+        &workspace.folder,
+        "git --no-optional-locks status --porcelain=v1 --untracked-files=all --no-renames",
+    );
+    assert_eq!(status.lines().count(), expected as usize, "{status}");
+    assert_eq!(
+        project.changed_files(workspace, own).await.unwrap(),
+        expected,
+        "git status: {status}"
+    );
+}
+
+#[tokio::test]
+async fn changed_files_honor_worktree_file_mode() {
+    needs_fence!();
+    let sample = Sample::alone();
+    sample.git("config core.fileMode true && git config extensions.worktreeConfig true");
+    let (project, workspace) = sample.workspace(&[]).await;
+    sh(
+        &workspace.folder,
+        "chmod +x file; git config --worktree core.fileMode no",
+    );
+    count_matches_status(&project, &workspace, false, 0).await;
+    sample.git("config core.fileMode false");
+    sh(
+        &workspace.folder,
+        "git config --worktree --unset core.fileMode &&
+         printf '[core]\\nfileMode\\n' >> \"$(git rev-parse --git-path config.worktree)\"",
+    );
+    count_matches_status(&project, &workspace, false, 1).await;
+}
+
+#[tokio::test]
+async fn changed_files_honor_autocrlf() {
+    needs_fence!();
+    let sample = Sample::alone();
+    sample.git("config core.autocrlf true");
+    let (project, workspace) = sample.workspace(&[]).await;
+    let file = workspace.folder.join("file");
+    assert_eq!(fs::read(&file).unwrap(), b"one\r\n");
+    // Force a content check, even if the checkout saved fresh stat data.
+    sh(
+        &workspace.folder,
+        "touch -t 203101010000 .gitignore CLAUDE.md file sub/file",
+    );
+    count_matches_status(&project, &workspace, false, 0).await;
+    sample.git("config core.autocrlf input");
+    count_matches_status(&project, &workspace, false, 0).await;
+    sample.git("config core.autocrlf false");
+    count_matches_status(&project, &workspace, false, 4).await;
+}
+
+#[tokio::test]
+async fn changed_files_honor_eol_for_text() {
+    needs_fence!();
+    let sample = Sample::alone();
+    sample.git(
+        "config core.autocrlf false && git config core.eol crlf &&
+         printf '/file text\\n' > .gitattributes && git add .gitattributes && git commit -qm text",
+    );
+    let (project, workspace) = sample.workspace(&[]).await;
+    let file = workspace.folder.join("file");
+    assert_eq!(fs::read(&file).unwrap(), b"one\r\n");
+    sh(&workspace.folder, "touch -t 203101010000 file");
+    count_matches_status(&project, &workspace, false, 0).await;
+    sample.git("config core.eol lf");
+    count_matches_status(&project, &workspace, false, 0).await;
+    sample.git("config core.eol unknown");
+    count_matches_status(&project, &workspace, false, 0).await;
+    fs::write(file, b"changed\r\n").unwrap();
+    count_matches_status(&project, &workspace, false, 1).await;
+}
+
+#[tokio::test]
+async fn changed_files_honor_symlink_setting() {
+    needs_fence!();
+    let sample = Sample::alone();
+    sample.git("config core.symlinks false");
+    let (project, workspace) = sample.workspace(&[]).await;
+    assert_eq!(
+        fs::read(workspace.folder.join("AGENTS.md")).unwrap(),
+        b"CLAUDE.md"
+    );
+    count_matches_status(&project, &workspace, false, 0).await;
+    sample.git("config core.symlinks true");
+    count_matches_status(&project, &workspace, false, 1).await;
+}
+
+#[tokio::test]
+async fn changed_files_honor_global_and_repository_attributes() {
+    needs_fence!();
+    let (_temp, settings) = folder();
+    if !again(
+        "changed_files_honor_global_and_repository_attributes",
+        &[("HOME", &settings), ("XDG_CONFIG_HOME", Path::new(""))],
+    ) {
+        return;
+    }
+    let settings = std::env::home_dir().unwrap();
+    let sample = Sample::alone();
+    sample.git("config core.autocrlf false && git config core.eol crlf");
+    let attributes = "attributes with \"quotes\"";
+    fs::write(settings.join(attributes), "/file text\n").unwrap();
+    sample.git(&format!(
+        "config --global core.attributesFile '~/{attributes}'"
+    ));
+    let (project, workspace) = sample.workspace(&[]).await;
+    assert_eq!(fs::read(workspace.folder.join("file")).unwrap(), b"one\r\n");
+    sh(&workspace.folder, "touch -t 203101010000 file");
+    count_matches_status(&project, &workspace, false, 0).await;
+
+    let info = sample.project.join(".git/info/attributes");
+    fs::write(&info, "/file -text\n").unwrap();
+    count_matches_status(&project, &workspace, false, 1).await;
+    fs::remove_file(info).unwrap();
+    count_matches_status(&project, &workspace, false, 0).await;
+    sample.git("config --global --unset core.attributesFile");
+    count_matches_status(&project, &workspace, false, 1).await;
+}
+
+#[tokio::test]
+async fn changed_files_honor_stat_settings() {
+    needs_fence!();
+    let sample = Sample::alone();
+    let project = sample.open().await;
+    let workspace = own_checkout(&sample);
+    sample.git("config core.trustctime true && git config core.checkStat default");
+    sh(
+        &workspace.folder,
+        "touch -t 200001010000 file; git update-index --refresh",
+    );
+    let path = workspace.folder.join("file");
+    let before = fs::metadata(&path).unwrap();
+    let time = before.modified().unwrap();
+    // Change ctime even on Git builds that use whole seconds.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let file = fs::File::create(&path).unwrap();
+    fs::write(&path, b"two\n").unwrap();
+    file.set_modified(time).unwrap();
+    count_matches_status(&project, &workspace, true, 1).await;
+    sample.git("config core.trustctime false");
+    count_matches_status(&project, &workspace, true, 0).await;
+
+    let replacement = workspace.folder.join("replacement");
+    let file = fs::File::create(&replacement).unwrap();
+    fs::write(&replacement, b"two\n").unwrap();
+    file.set_modified(time).unwrap();
+    fs::rename(replacement, path).unwrap();
+    count_matches_status(&project, &workspace, true, 1).await;
+    sample.git("config core.checkStat MiNiMaL && git config --add core.checkStat unknown");
+    count_matches_status(&project, &workspace, true, 0).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn changed_files_honor_precomposed_unicode() {
+    needs_fence!();
+    let sample = Sample::alone();
+    const DECOMPOSED: &str = "Mu\u{308}qavilə.txt";
+    fs::write(sample.project.join(DECOMPOSED), "contract\n").unwrap();
+    sample.git("config core.precomposeUnicode true && git add -- . && git commit -qm unicode");
+    let (project, linked) = sample.workspace(&[]).await;
+    let own = own_checkout(&sample);
+    for workspace in [&own, &linked] {
+        let composed = workspace.folder.join("Müqavilə.txt");
+        let decomposed = workspace.folder.join(DECOMPOSED);
+        let temporary = workspace.folder.join("temporary");
+        fs::rename(composed, &temporary).unwrap();
+        fs::rename(temporary, decomposed).unwrap();
+    }
+    for (value, expected) in [("true", 0), ("false", 1)] {
+        sample.git(&format!("config core.precomposeUnicode {value}"));
+        count_matches_status(&project, &own, true, expected).await;
+        count_matches_status(&project, &linked, false, expected).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn changed_files_honor_ignore_case() {
+    needs_fence!();
+    let sample = Sample::alone();
+    fs::write(sample.project.join("Readme.md"), "read me\n").unwrap();
+    if !sample.project.join("README.md").exists() {
+        common::not_tested("core.ignoreCase needs a case-insensitive volume");
+        return;
+    }
+    sample.git("add Readme.md && git commit -qm readme");
+    let (project, linked) = sample.workspace(&[]).await;
+    let own = own_checkout(&sample);
+    for workspace in [&own, &linked] {
+        let temporary = workspace.folder.join("temporary");
+        fs::rename(workspace.folder.join("Readme.md"), &temporary).unwrap();
+        fs::rename(temporary, workspace.folder.join("README.md")).unwrap();
+    }
+    for (value, expected) in [("true", 0), ("false", 1)] {
+        sample.git(&format!("config core.ignoreCase {value}"));
+        count_matches_status(&project, &own, true, expected).await;
+        count_matches_status(&project, &linked, false, expected).await;
+    }
+}

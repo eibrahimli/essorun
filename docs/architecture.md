@@ -44,6 +44,12 @@ Project my-app
 └── on the VPS:  original folder, workspace B, workspace C
 ```
 
+## Watching a machine
+
+A device opens a private socket connection with `Watch`. The first status, project, session and job rows form the snapshot. The daemon sends `snapshot-done` at the end of those rows. Each row has its own line, so the snapshot can be longer than the 16 MB limit for one line. The daemon keeps marks of committed changes from before it reads the snapshot. It reads marked rows again for the device and sends a deletion when a row is gone. A device opens a new connection and reads a new snapshot when its stream ends.
+
+The daemon groups row changes at most four times a second. Changes to the number of working or open agents and new daemon warnings wake the stream right away. While devices watch, one check for all of them looks at the disk, clock and agents every minute. A recent successful agent check can be reused for another minute. Counts of changed files use a separate index inside the workspace fence. The daemon counts one workspace at a time and only while a device watches.
+
 ## Starting a session
 
 ```

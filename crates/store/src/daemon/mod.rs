@@ -20,6 +20,8 @@ mod attachments;
 mod history;
 mod jobs;
 mod messages;
+mod news;
+pub use news::Mark;
 mod programs;
 mod projects;
 mod recovery;
@@ -98,6 +100,7 @@ pub struct DaemonStore {
     unsaved_commands: HashSet<Id>,
     /// A deleted text can still be in the write-ahead file.
     text_left: bool,
+    observer: Option<news::Observer>,
 }
 
 impl DaemonStore {
@@ -109,6 +112,7 @@ impl DaemonStore {
             db,
             text_left,
             unsaved_commands: HashSet::new(),
+            observer: None,
         })
     }
 
@@ -121,6 +125,7 @@ impl DaemonStore {
             db,
             text_left,
             unsaved_commands: HashSet::new(),
+            observer: None,
         })
     }
 
@@ -139,7 +144,26 @@ impl DaemonStore {
         safety: Safety,
         work: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        file::change(&mut self.db, safety, work)
+        if let Some(observer) = &self.observer {
+            let (result, marks) = file::change(&mut self.db, safety, |db| {
+                let result = work(db)?;
+                Ok((result, news::marks(db)?))
+            })?;
+            if !marks.is_empty() {
+                observer(marks);
+            }
+            Ok(result)
+        } else {
+            file::change(&mut self.db, safety, work)
+        }
+    }
+
+    /// Makes several reads see the same version of the database.
+    pub fn read_together<T>(&self, read: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let view = self.db.unchecked_transaction()?;
+        let result = read(self)?;
+        view.commit()?;
+        Ok(result)
     }
 
     /// Call this again and again: a deleted text stays in the write-ahead file when

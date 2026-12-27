@@ -46,6 +46,121 @@ async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
     assert!(ended.is_ok(), "this did not happen: {what}");
 }
 
+type Feed = BufReader<UnixStream>;
+
+async fn watch(socket: &Path) -> Feed {
+    let mut feed = BufReader::new(UnixStream::connect(socket).await.unwrap());
+    feed.get_mut().write_all(b"\"watch\"\n").await.unwrap();
+    feed
+}
+
+async fn next_news(feed: &mut Feed) -> essorun_core::api::News {
+    let mut line = String::new();
+    timeout(WAIT, feed.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let Reply::News(news) = serde_json::from_str(&line).unwrap() else {
+        panic!("expected news");
+    };
+    news
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_reports_server_status_without_an_environment_refresh() {
+    use essorun_core::api::News;
+
+    let mut s = setup().await;
+    s.device.pair(&s.socket, s.address).await;
+    let mut feed = watch(&s.socket).await;
+    let News::Snapshot(initial) = next_news(&mut feed).await else {
+        panic!("expected snapshot")
+    };
+    assert!(initial.server.unwrap().connected);
+    s.relay.close_for(Some(Kind::Confirm));
+    s.device.change(Edit::Refresh).await;
+    loop {
+        if let News::Status(status) = next_news(&mut feed).await
+            && status.server.is_some_and(|server| !server.connected)
+        {
+            assert!(status.warnings.iter().any(|text| text.contains("closed")));
+            break;
+        }
+    }
+    s.relay.close_for(None);
+    loop {
+        if let News::Status(status) = next_news(&mut feed).await
+            && status.server.is_some_and(|server| server.connected)
+        {
+            assert!(!status.warnings.iter().any(|text| text.contains("closed")));
+            break;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_reviewed_delete_notifies_watch_and_does_not_run_twice() {
+    use essorun_core::api::{DeleteReview, News};
+
+    let mut s = setup().await;
+    let daemon = s.device.pair(&s.socket, s.address).await;
+    let watch_reply = s.device.order(&daemon, Request::Watch).await;
+    assert!(matches!(watch_reply, Reply::Problem(problem)
+        if problem.to_string().contains("locked session cop")));
+    let mut feed = watch(&s.socket).await;
+    while next_news(&mut feed).await != News::SnapshotDone {}
+
+    let id = s.machine.start_session("say ready to delete");
+    let info = s.machine.wait_for(&id, SessionState::Ready);
+    // Copying progresses while a watcher is connected and not taking its news.
+    copied(&mut s, &daemon, &id).await;
+    loop {
+        if matches!(next_news(&mut feed).await, News::Session(row)
+            if row.info.id == id && row.changed_files == Some(0))
+        {
+            break;
+        }
+    }
+    let place = [daemon.as_str().as_bytes(), id.as_str().as_bytes()].concat();
+    let state = frame(&mut s.device.client, Kind::SessionState, place.clone()).await;
+    let keys = s.device.session_keys(&daemon, &id, &place).await;
+    let state = SealedEntry::from_bytes(&state.body).unwrap();
+    let plain = keys.open_info(&state, &mut None).unwrap();
+    let copied_state: Value = serde_json::from_slice(&plain).unwrap();
+    assert!(copied_state.get("changed_files").is_none());
+
+    let order = s.device.command(
+        &daemon,
+        Moment::now(),
+        Request::DeleteReviewed(DeleteReview {
+            session: id.clone(),
+            title: info.title,
+            state: info.state,
+            archived: info.archived,
+            unmerged: None,
+        }),
+    );
+    assert!(matches!(
+        s.device.send(&order).await,
+        Reply::Done | Reply::DeletedExceptAgentCopy
+    ));
+    while next_news(&mut feed).await != News::SessionDeleted(id.clone()) {}
+    assert!(
+        matches!(s.device.send(&order).await, Reply::Problem(problem)
+        if problem.to_string().contains("already received"))
+    );
+    let db = rusqlite::Connection::open(s.machine.folder().join("private/daemon.db")).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT unfinished FROM seen_commands WHERE id = ?",
+            [order.id.as_str()],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
 async fn copied(s: &mut Setup, daemon: &Id, session: &Id) {
     let newest = s.machine.info(session).newest;
     let device = &mut s.device;
@@ -136,6 +251,60 @@ async fn a_lost_receipt_is_told_until_somebody_saw_it() {
         panic!("the command ran again")
     };
     assert!(again.to_string().contains("already received"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_delivered_status_spends_the_lost_receipt_warning() {
+    use essorun_core::api::News;
+
+    let mut s = setup().await;
+    let daemon = s.device.pair(&s.socket, s.address).await;
+    assert!(s.machine.stop().0.success());
+    s.machine.start_and_die_at("remote/command-saved");
+    s.machine.wait_until_answers();
+    online(&s.socket).await;
+    let order = s.device.command(&daemon, Moment::now(), Request::Projects);
+    let _ = s.device.dispatch(&order).await;
+    s.machine.wait_until_dead();
+    s.machine.start();
+
+    // Send Status and close both halves before the daemon can write the answer.
+    let stream = std::os::unix::net::UnixStream::connect(&s.socket).unwrap();
+    std::io::Write::write_all(&mut &stream, b"\"status\"\n").unwrap();
+    stream.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(stream);
+    // Wait across an environment-check interval with nobody watching.
+    sleep(Duration::from_secs(61)).await;
+    s.machine.restart();
+    let mut feed = watch(&s.socket).await;
+    let News::Snapshot(snapshot) = next_news(&mut feed).await else {
+        panic!("expected snapshot")
+    };
+    assert!(
+        snapshot
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("lost their receipt"))
+    );
+    while next_news(&mut feed).await != News::SnapshotDone {}
+    let file = s.machine.folder().join("private/daemon.db");
+    until("the watch acknowledged the warning", async || {
+        let db = rusqlite::Connection::open(&file).unwrap();
+        db.query_row(
+            "SELECT unfinished FROM seen_commands WHERE id = ?",
+            [order.id.as_str()],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+            == 0
+    })
+    .await;
+    s.machine.restart();
+    assert!(
+        !status(&s.socket).await["warnings"]
+            .to_string()
+            .contains("lost their receipt")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

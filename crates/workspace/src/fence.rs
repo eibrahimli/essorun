@@ -225,6 +225,7 @@ pub(crate) struct Inside {
     /// Where the normal output goes. Without a file it is mixed with the error
     /// output, in the order in which both came.
     pub output: Option<PathBuf>,
+    pub background: bool,
 }
 
 /// Real folders, without links. The sandboxes compare real folders only.
@@ -285,6 +286,7 @@ impl Fence {
             env: vec![(COMMAND.into(), command.into())],
             may_write: true,
             output: None,
+            background: false,
         };
         self.run_inside_until(&inside, stop).await
     }
@@ -361,6 +363,9 @@ impl Fence {
         }
         if let Some(file) = &inside.output {
             command.env(OUTPUT, file);
+        }
+        if inside.background {
+            crate::git::background(&mut command);
         }
         // The end of a pipe is seen only when nobody holds the other side.
         let first = First::start(command, report.try_clone()?, (answer, input)).await?;
