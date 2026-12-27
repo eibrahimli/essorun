@@ -5,19 +5,26 @@ use crate::{
     look::{Colours, TextStyle, Theme, colours, text::Spacing},
 };
 use gpui::{
-    AnyElement, App, ClickEvent, Context, DispatchPhase, ElementId, Entity, FocusHandle,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
-    Pixels, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    TestSupportExt as _, Window, base, canvas, div, prelude::FluentBuilder as _, px,
+    AnyElement, AnyWindowHandle, App, ClickEvent, Context, DispatchPhase, ElementId, Entity,
+    FocusHandle, Global, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseUpEvent, ParentElement, Pixels, RenderOnce, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, TestSupportExt as _, Window, base, canvas, div,
+    prelude::FluentBuilder as _, px,
 };
 use std::{
-    rc::Rc,
+    collections::HashMap,
+    rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 
 const INPUT_DELAY: Duration = Duration::from_millis(300);
 type Click = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type Cancel = Rc<dyn Fn(&mut Window, &mut App)>;
+
+#[derive(Default)]
+struct OpenDialogs(HashMap<AnyWindowHandle, Vec<Weak<()>>>);
+
+impl Global for OpenDialogs {}
 
 /// Owns the opening time and the focus that a dialog borrows from its page.
 pub struct DialogState {
@@ -27,6 +34,7 @@ pub struct DialogState {
     initial: FocusHandle,
     initial_button: Option<Option<ElementId>>,
     guard: Option<Subscription>,
+    shown: Option<Rc<()>>,
 }
 
 impl DialogState {
@@ -38,6 +46,7 @@ impl DialogState {
             initial: cx.focus_handle(),
             initial_button: None,
             guard: None,
+            shown: None,
         }
     }
 
@@ -45,19 +54,60 @@ impl DialogState {
         self.opened.is_some()
     }
 
+    /// Whether a dialog has borrowed focus in this window.
+    pub fn is_open_in(window: &Window, cx: &App) -> bool {
+        cx.try_global::<OpenDialogs>()
+            .and_then(|dialogs| dialogs.0.get(&window.window_handle()))
+            .is_some_and(|dialogs| dialogs.iter().any(|dialog| dialog.strong_count() > 0))
+    }
+
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_with(None, window, cx);
+    }
+
+    /// Opens with the focus in a field supplied by the caller.
+    pub fn open_focused(
+        &mut self,
+        focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_with(Some(focus), window, cx);
+    }
+
+    fn open_with(
+        &mut self,
+        focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_open() {
             return;
         }
         self.opened = Some(cx.background_executor().now());
         self.before = window.focused(cx);
-        self.initial_button = None;
-        self.initial.focus(window, cx);
+        self.initial_button = focus.as_ref().map(|_| None);
         let target = window.window_handle();
+        let shown = Rc::new(());
+        let dialogs = &mut cx.default_global::<OpenDialogs>().0;
+        dialogs.retain(|_, dialogs| {
+            dialogs.retain(|dialog| dialog.strong_count() > 0);
+            !dialogs.is_empty()
+        });
+        dialogs
+            .entry(target)
+            .or_default()
+            .push(Rc::downgrade(&shown));
+        self.shown = Some(shown);
+        focus.as_ref().unwrap_or(&self.initial).focus(window, cx);
         let state = cx.entity().downgrade();
         self.guard = Some(cx.intercept_keystrokes(move |event, window, cx| {
             if window.window_handle() == target
-                && matches!(event.keystroke.key.as_str(), "enter" | "space" | "escape")
+                && match event.keystroke.key.as_str() {
+                    "enter" | "escape" => true,
+                    "space" => !focus.as_ref().is_some_and(|field| field.is_focused(window)),
+                    _ => false,
+                }
                 && state
                     .upgrade()
                     .is_some_and(|state| state.read(cx).guarded(cx))
@@ -75,6 +125,7 @@ impl DialogState {
             return;
         }
         self.guard = None;
+        self.shown = None;
         if let Some(before) = self.before.take() {
             before.focus(window, cx);
         } else {
@@ -204,6 +255,7 @@ pub struct Dialog {
     body_gap: Pixels,
     footer_gap: Pixels,
     dismiss_on_shade: bool,
+    dismiss_on_escape: bool,
     cancel: Option<Cancel>,
 }
 
@@ -230,6 +282,7 @@ impl Dialog {
             body_gap: px(12.),
             footer_gap: px(24.),
             dismiss_on_shade: true,
+            dismiss_on_escape: true,
             cancel: None,
         }
     }
@@ -280,6 +333,11 @@ impl Dialog {
     /// The caller can keep a click on the shade from discarding typed text.
     pub fn dismiss_on_shade(mut self, dismiss: bool) -> Self {
         self.dismiss_on_shade = dismiss;
+        self
+    }
+
+    pub fn dismiss_on_escape(mut self, dismiss: bool) -> Self {
+        self.dismiss_on_escape = dismiss;
         self
     }
 
@@ -485,6 +543,7 @@ impl RenderOnce for DialogOverlay {
         let label = self.dialog.title.clone();
         let description = self.dialog.text.clone();
         let close_on_shade = self.dialog.dismiss_on_shade;
+        let close_on_escape = self.dialog.dismiss_on_escape;
         let cancel = {
             let state = state.clone();
             let handler = self.dialog.cancel.clone();
@@ -538,7 +597,9 @@ impl RenderOnce for DialogOverlay {
                         .when(!footer_has_focus, |panel| panel.track_focus(&initial))
                         .on_action(move |_: &base::actions::Cancel, window, cx| {
                             cx.stop_propagation();
-                            cancel(window, cx);
+                            if close_on_escape {
+                                cancel(window, cx);
+                            }
                         })
                         .child(ignore_early_mouse(&state)),
                 ),

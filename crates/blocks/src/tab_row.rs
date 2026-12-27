@@ -31,6 +31,7 @@ pub struct TabRow {
     id: ElementId,
     label: SharedString,
     tabs: Vec<Tab>,
+    leading: Option<AnyElement>,
     add: Option<AnyElement>,
     split: Option<AnyElement>,
     space: Option<AnyElement>,
@@ -47,11 +48,18 @@ impl TabRow {
             id: id.into(),
             label: label.into(),
             tabs: tabs.into_iter().collect(),
+            leading: None,
             add: None,
             split: None,
             space: None,
             wrap: None,
         }
+    }
+
+    /// Places a caller element before the tabs, for example beside the traffic lights.
+    pub fn leading(mut self, element: impl IntoElement) -> Self {
+        self.leading = Some(element.into_any_element());
+        self
     }
 
     pub fn add_button(mut self, add: impl IntoElement) -> Self {
@@ -155,6 +163,7 @@ impl RenderOnce for TabRow {
             .h(px(HEIGHT))
             .bg(c.list_background)
             .child(div().absolute().bottom_0().w_full().h(px(1.)).bg(c.line))
+            .when_some(self.leading, |row, leading| row.child(leading))
             .child(
                 div()
                     .id("tab-list")

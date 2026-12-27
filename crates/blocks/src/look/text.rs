@@ -2,8 +2,17 @@
 
 use super::{CODE_FONT, TEXT_FONT};
 use gpui::{
-    Div, Font, FontWeight, Hsla, ParentElement, Pixels, SharedString, Styled, div, font, px,
+    Div, Font, FontWeight, Hsla, ParentElement, Pixels, SharedString, Styled, TextRun, Window, div,
+    font, px,
 };
+
+fn single_line(text: SharedString) -> SharedString {
+    if text.contains(['\n', '\r']) {
+        text.replace("\r\n", " ").replace(['\n', '\r'], " ").into()
+    } else {
+        text
+    }
+}
 
 /// The text styles used in the drawings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,14 +127,29 @@ impl TextStyle {
 
     /// A single line. Given a limited width, long text ends in an ellipsis.
     pub fn line(self, text: impl Into<SharedString>, colour: impl Into<Hsla>) -> Div {
-        let text = text.into();
-        let text = if text.contains(['\n', '\r']) {
-            text.replace("\r\n", " ").replace(['\n', '\r'], " ").into()
-        } else {
-            text
-        };
-        self.text_box(text, colour.into(), Spacing::Normal)
+        self.text_box(single_line(text.into()), colour.into(), Spacing::Normal)
             .truncate()
+    }
+
+    /// The space a single line needs before it is shortened.
+    pub fn line_width(self, text: impl Into<SharedString>, window: &Window) -> Pixels {
+        let text = single_line(text.into());
+        if text.is_empty() {
+            return px(0.);
+        }
+        let run = TextRun {
+            len: text.len(),
+            font: self.font(),
+            color: Hsla::default(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window
+            .text_system()
+            .shape_line(text, self.size(), &[run], None)
+            .width()
+            .ceil()
     }
 
     /// Text that wraps at the available width.

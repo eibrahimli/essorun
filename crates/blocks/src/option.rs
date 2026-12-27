@@ -79,12 +79,12 @@ impl OptionButton {
         focus: &FocusHandle,
     ) -> E {
         let c = colours(cx);
-        let (fill, edge, text) = if self.disabled {
-            (c.selected, c.line, c.text_faint)
+        let (edge, text) = if self.disabled {
+            (c.line, c.text_faint)
         } else if self.selected {
-            (c.selected, c.text, c.text)
+            (c.text, c.text)
         } else {
-            (c.background.opacity(0.), c.line, c.text_quiet)
+            (c.line, c.text_quiet)
         };
         element
             .flex()
@@ -96,7 +96,7 @@ impl OptionButton {
             .rounded(px(7.))
             .border_1()
             .border_color(edge)
-            .bg(fill)
+            .when(self.selected, |b| b.bg(c.selected))
             .px(px(if self.width.is_some() { 2. } else { 10. }))
             .when_some(self.width, |b, width| b.w(width))
             .when(!self.disabled, |b| {

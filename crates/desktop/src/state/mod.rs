@@ -1,0 +1,865 @@
+//! One app entity. Pages read its projections and subscribe to their changes.
+
+mod catalogue;
+mod requests;
+
+pub use catalogue::{MODEL, Machine, Need, Project, ProjectSessions, REASONING, SessionRow};
+pub use requests::{Delivery, Denial, Operation, ReasonAction};
+
+use crate::{
+    clock::Clock,
+    conversation::{Changed, History},
+    daemon::{Daemon, Failure, Key, MachineId, News, Session},
+    memory::{Draft, DraftKey, Look, Memory, SavedSession, WindowPlace, Writer},
+    tabs::{PartId, Place, Tab, Tabs},
+};
+use essorun_blocks::look;
+use essorun_core::{
+    api::{Entry, Moment, Setting},
+    id::Id,
+};
+use futures::{SinkExt, StreamExt, channel::mpsc};
+use gpui_kit::{Context, EventEmitter, Task};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+
+const SAVE_EVERY: Duration = Duration::from_secs(1);
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+const LONGEST_PAUSE: Duration = Duration::from_secs(30);
+
+/// A change a view can use to invalidate just the data it shows.
+#[derive(Debug)]
+pub enum Change {
+    Layout,
+    FocusPage,
+    Catalogue,
+    Session(Key),
+    History(Key, Changed),
+    Draft(DraftKey),
+    Operation(Operation),
+    Settings(MachineId, String),
+    Saving,
+    Time,
+}
+
+pub type Connection = (MachineId, String, Arc<dyn Daemon>);
+
+#[derive(Default)]
+pub struct Conversation {
+    pub history: History,
+    pub failure: Option<Failure>,
+}
+
+struct Saving {
+    writer: Writer,
+    changed: mpsc::UnboundedSender<()>,
+    _task: Task<()>,
+}
+
+pub struct AppState {
+    clock: Clock,
+    machines: Vec<Machine>,
+    daemons: BTreeMap<MachineId, Arc<dyn Daemon>>,
+    histories: BTreeMap<Key, Conversation>,
+    follows: BTreeMap<Key, Task<()>>,
+    _watch: Vec<Task<()>>,
+    settings: BTreeMap<(MachineId, String), crate::daemon::Result<Vec<Setting>>>,
+    loading_settings: BTreeSet<(MachineId, String)>,
+    deliveries: Vec<(DraftKey, Delivery)>,
+    operations: BTreeMap<Operation, Delivery>,
+    setting_changes: BTreeMap<Operation, requests::SettingChange>,
+    /// Denials with a reason. A timer is there while the agent stops.
+    denials: BTreeMap<(Key, u64), Option<Task<()>>>,
+    memory: Memory,
+    saving: Option<Saving>,
+    unsaved: bool,
+    timer: Option<(Moment, Task<()>)>,
+    deleting: Option<Key>,
+}
+
+impl EventEmitter<Change> for AppState {}
+
+impl AppState {
+    pub fn new(
+        clock: Clock,
+        memory: Memory,
+        writer: Option<Writer>,
+        connections: Vec<Connection>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut state = Self {
+            clock,
+            machines: Vec::new(),
+            daemons: BTreeMap::new(),
+            histories: BTreeMap::new(),
+            follows: BTreeMap::new(),
+            _watch: Vec::new(),
+            settings: BTreeMap::new(),
+            loading_settings: BTreeSet::new(),
+            deliveries: Vec::new(),
+            operations: BTreeMap::new(),
+            setting_changes: BTreeMap::new(),
+            denials: BTreeMap::new(),
+            memory,
+            saving: writer.map(|writer| keep_saving(writer, cx)),
+            unsaved: false,
+            timer: None,
+            deleting: None,
+        };
+        for (id, name, daemon) in connections {
+            state.machines.push(Machine::new(id.clone(), name));
+            state.daemons.insert(id.clone(), daemon.clone());
+            state._watch.push(watch(id, daemon, cx));
+        }
+        state
+    }
+
+    pub fn clock(&self) -> &Clock {
+        &self.clock
+    }
+
+    pub fn machines(&self) -> &[Machine] {
+        &self.machines
+    }
+
+    pub fn machine(&self, id: &MachineId) -> Option<&Machine> {
+        self.machines.iter().find(|machine| &machine.id == id)
+    }
+
+    pub fn default_machine(&self) -> Option<&Machine> {
+        self.machines.first()
+    }
+
+    pub fn session(&self, key: &Key) -> Option<&SessionRow> {
+        self.machine(&key.machine)?.sessions.get(&key.id)
+    }
+
+    pub fn projects(&self) -> Vec<Project<'_>> {
+        catalogue::projects(&self.machines, &self.memory, self.clock.now())
+    }
+
+    pub fn project_sessions(&self, name: &str) -> ProjectSessions<'_> {
+        catalogue::project_sessions(&self.machines, name)
+    }
+
+    pub fn needs_you(&self) -> Vec<Need<'_>> {
+        catalogue::needs_you(&self.machines)
+    }
+
+    pub fn next_job(&self) -> Option<Moment> {
+        catalogue::next_job(&self.machines)
+    }
+
+    pub fn conversation(&self, key: &Key) -> Option<&Conversation> {
+        self.histories.get(key)
+    }
+
+    /// Starts reading when a page opens, and resumes from the last entry after a failure.
+    pub fn read_history(&mut self, key: Key, cx: &mut Context<Self>) {
+        if self.follows.contains_key(&key) {
+            return;
+        }
+        let history = self.histories.entry(key.clone()).or_default();
+        let Some(daemon) = self.daemons.get(&key.machine).cloned() else {
+            history.failure = Some(Failure::Offline);
+            cx.emit(Change::Session(key));
+            return;
+        };
+        history.failure = None;
+        let after = history.history.newest();
+        let session = key.id.clone();
+        let (mut send, mut receive) = mpsc::channel(128);
+        let source = cx.background_executor().spawn(async move {
+            let mut stream = daemon.follow(session, after);
+            while let Some(entry) = stream.next().await {
+                let failed = entry.is_err();
+                if send.send(entry).await.is_err() || failed {
+                    return;
+                }
+            }
+        });
+        let task_key = key.clone();
+        let task = cx.spawn(async move |entity, cx| {
+            let _source = source;
+            while let Some(entry) = receive.next().await {
+                let Ok(keep) =
+                    entity.update(cx, |state, cx| state.history_entry(&task_key, entry, cx))
+                else {
+                    return;
+                };
+                if !keep {
+                    break;
+                }
+            }
+            let _ = entity.update(cx, |state, cx| {
+                state.follows.remove(&task_key);
+                if let Some(history) = state.histories.get_mut(&task_key) {
+                    history.failure.get_or_insert(Failure::NoAnswer);
+                    cx.emit(Change::Session(task_key));
+                }
+            });
+        });
+        self.follows.insert(key, task);
+    }
+
+    fn history_entry(
+        &mut self,
+        key: &Key,
+        entry: crate::daemon::Result<Entry>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(conversation) = self.histories.get_mut(key) else {
+            return false;
+        };
+        match entry.and_then(|entry| {
+            conversation
+                .history
+                .push(entry)
+                .map_err(|_| Failure::UnexpectedReply)
+        }) {
+            Ok(changed) => {
+                if !changed.turns.is_empty() || changed.questions {
+                    cx.emit(Change::History(key.clone(), changed));
+                }
+                self.send_reasons_after_work(key, cx);
+                true
+            }
+            Err(error) => {
+                conversation.failure = Some(error);
+                false
+            }
+        }
+    }
+
+    pub fn memory(&self) -> &Memory {
+        &self.memory
+    }
+
+    pub fn tabs(&self) -> &Tabs {
+        &self.memory.tabs
+    }
+
+    /// Updates the tab tree and keeps following open tabs and denials in progress.
+    pub fn update_tabs(&mut self, change: impl FnOnce(&mut Tabs), cx: &mut Context<Self>) {
+        let before = self.memory.tabs.clone();
+        change(&mut self.memory.tabs);
+        if before != self.memory.tabs {
+            let open: BTreeSet<_> = self
+                .memory
+                .tabs
+                .sessions()
+                .chain(self.denials.keys().map(|(key, _)| key))
+                .collect();
+            self.follows.retain(|key, _| open.contains(key));
+            self.histories.retain(|key, _| open.contains(key));
+            self.save();
+            cx.emit(Change::Layout);
+        }
+    }
+
+    fn release_denial(&mut self, key: &Key, question: u64) -> bool {
+        let removed = self.denials.remove(&(key.clone(), question)).is_some();
+        if removed
+            && !self.denials.keys().any(|(session, _)| session == key)
+            && !self.tabs().sessions().any(|session| session == key)
+        {
+            self.histories.remove(key);
+            self.follows.remove(key);
+        }
+        removed
+    }
+
+    /// Opens from anywhere, selecting an existing tab if there is one.
+    pub fn open_tab(&mut self, tab: Tab, place: Place, cx: &mut Context<Self>) {
+        let already_open = self.tabs().active_part().active() == &tab;
+        self.update_tabs(|tabs| tabs.open(tab, place), cx);
+        if already_open {
+            cx.emit(Change::FocusPage);
+        }
+    }
+
+    pub fn new_tab(&mut self, place: Place, cx: &mut Context<Self>) -> Id {
+        let id = self.recover_draft(None).unwrap_or_else(Id::random);
+        self.open_tab(Tab::NewSession(id.clone()), place, cx);
+        id
+    }
+
+    /// Opens a draft with this project already chosen.
+    pub fn new_tab_for(&mut self, project: String, place: Place, cx: &mut Context<Self>) -> Id {
+        let id = self
+            .recover_draft(Some(&project))
+            .unwrap_or_else(Id::random);
+        self.memory.new_projects.insert(id.clone(), project);
+        self.open_tab(Tab::NewSession(id.clone()), place, cx);
+        id
+    }
+
+    fn recover_draft(&self, project: Option<&str>) -> Option<Id> {
+        self.memory.drafts.iter().rev().find_map(|draft| {
+            let DraftKey::NewSession(id) = &draft.key else {
+                return None;
+            };
+            if draft.attempt.is_some()
+                || project.is_some()
+                    && self.memory.new_projects.get(id).map(String::as_str) != project
+            {
+                return None;
+            }
+            let tab = Tab::NewSession(id.clone());
+            let open = self
+                .tabs()
+                .tree
+                .parts()
+                .any(|part| part.tabs.contains(&tab));
+            (!open && self.delivery(&draft.key) != Some(&Delivery::Sending)).then(|| id.clone())
+        })
+    }
+
+    pub fn select_tab(&mut self, part: PartId, index: usize, cx: &mut Context<Self>) {
+        let active = self.tabs().active_part();
+        let already_selected = active.id == part && active.selected == index;
+        self.update_tabs(|tabs| tabs.select(part, index), cx);
+        if already_selected {
+            cx.emit(Change::FocusPage);
+        }
+    }
+
+    pub fn close_tab(&mut self, part: PartId, index: usize, cx: &mut Context<Self>) {
+        let closing = self
+            .tabs()
+            .tree
+            .parts()
+            .find(|row| row.id == part)
+            .and_then(|row| row.tabs.get(index))
+            .cloned();
+        if let Some(Tab::NewSession(id)) = closing {
+            if self.draft(&DraftKey::NewSession(id.clone())).is_empty() {
+                self.memory.new_projects.remove(&id);
+            } else if self.tabs().tree.parts().flat_map(|part| &part.tabs).count() == 1 {
+                return;
+            }
+        }
+        self.update_tabs(|tabs| tabs.close(part, index), cx);
+    }
+
+    pub fn set_list_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.memory.show_list = visible;
+        self.save();
+        cx.emit(Change::Layout);
+    }
+
+    pub fn set_folded(&mut self, project: String, folded: bool, cx: &mut Context<Self>) {
+        if folded {
+            self.memory.folded.insert(project);
+        } else {
+            self.memory.folded.remove(&project);
+        }
+        self.save();
+        cx.emit(Change::Catalogue);
+    }
+
+    pub fn set_look(&mut self, look: Look, cx: &mut Context<Self>) {
+        self.memory.look = look;
+        look::set_theme(look, cx);
+        self.save();
+        cx.emit(Change::Layout);
+    }
+
+    pub fn set_window_place(&mut self, place: WindowPlace) {
+        self.memory.window = Some(place);
+        self.save();
+    }
+
+    pub fn draft(&self, key: &DraftKey) -> &str {
+        self.memory
+            .draft(key)
+            .map_or("", |draft| draft.text.as_str())
+    }
+
+    pub fn set_draft(&mut self, key: DraftKey, text: String, cx: &mut Context<Self>) {
+        if self.unconfirmed(&key).is_none()
+            && self.delivery(&key) != Some(&Delivery::Sending)
+            && text != self.draft(&key)
+        {
+            let not_sent = self.draft_not_sent(&key);
+            self.memory.put_draft(Draft {
+                key: key.clone(),
+                text,
+                attempt: None,
+                not_sent,
+            });
+            if self.draft(&key).is_empty() {
+                self.deliveries.retain(|(old, _)| *old != key);
+            }
+            self.save();
+            cx.emit(Change::Draft(key));
+        }
+    }
+
+    pub fn draft_not_sent(&self, key: &DraftKey) -> bool {
+        self.memory.draft(key).is_some_and(|draft| draft.not_sent)
+    }
+
+    /// Keeps the choices of an open tab or a draft that can be reopened.
+    pub fn remember_new_session_choices(
+        &mut self,
+        id: &Id,
+        project: Option<String>,
+        choices: crate::memory::NewSessionChoices,
+    ) {
+        let open: BTreeSet<_> = self
+            .memory
+            .tabs
+            .tree
+            .parts()
+            .flat_map(|part| &part.tabs)
+            .filter_map(|tab| match tab {
+                Tab::NewSession(id) => Some(id),
+                _ => None,
+            })
+            .chain(
+                self.memory
+                    .drafts
+                    .iter()
+                    .filter_map(|draft| match &draft.key {
+                        DraftKey::NewSession(id) => Some(id),
+                        _ => None,
+                    }),
+            )
+            .collect();
+        self.memory
+            .new_session_choices
+            .retain(|id, _| open.contains(id));
+        if let Some(project) = project {
+            self.memory.new_projects.insert(id.clone(), project);
+        }
+        self.memory.new_session_choices.insert(id.clone(), choices);
+        self.save();
+    }
+
+    pub fn remember_agent(&mut self, agent: String, settings: BTreeMap<String, String>) {
+        self.memory.agent_settings.insert(agent.clone(), settings);
+        self.memory.last_agent = agent;
+        self.save();
+    }
+
+    pub fn save_on_quit(&self) -> impl Future<Output = ()> + use<> {
+        let write = self.write_memory();
+        async move {
+            if let Some(write) = write {
+                let _ = write.await;
+            }
+        }
+    }
+
+    fn write_memory(&self) -> Option<impl Future<Output = std::io::Result<()>> + use<>> {
+        self.saving
+            .as_ref()
+            .map(|saving| saving.writer.write(self.remembered()))
+    }
+
+    fn save(&self) {
+        if let Some(saving) = &self.saving {
+            let _ = saving.changed.unbounded_send(());
+        }
+    }
+
+    /// Whether texts and tabs would be lost now if the app closed.
+    pub fn unsaved(&self) -> bool {
+        self.unsaved
+    }
+
+    pub fn set_unsaved(&mut self, unsaved: bool, cx: &mut Context<Self>) {
+        if self.unsaved != unsaved {
+            self.unsaved = unsaved;
+            cx.emit(Change::Saving);
+        }
+    }
+
+    /// The memory with the names of the sessions that it mentions.
+    fn remembered(&self) -> Memory {
+        let mut memory = self.memory.clone();
+        let mentioned: BTreeSet<_> = self
+            .memory
+            .tabs
+            .sessions()
+            .chain(
+                self.memory
+                    .drafts
+                    .iter()
+                    .filter_map(|draft| draft.key.session()),
+            )
+            .collect();
+        memory.sessions = mentioned
+            .into_iter()
+            .filter_map(|key| {
+                let (title, project) = self.names(key)?;
+                Some(SavedSession {
+                    key: key.clone(),
+                    title: title.into(),
+                    project: project.into(),
+                })
+            })
+            .collect();
+        memory
+    }
+
+    /// The title and project of a session, from last time while its machine has not answered.
+    fn names(&self, key: &Key) -> Option<(&str, &str)> {
+        if let Some(row) = self.session(key) {
+            return Some((&row.session.info.title, &row.session.info.project));
+        }
+        let saved = self
+            .memory
+            .sessions
+            .iter()
+            .find(|saved| saved.key == *key)?;
+        Some((&saved.title, &saved.project))
+    }
+
+    pub fn session_title(&self, key: &Key) -> &str {
+        self.names(key).map_or("Session", |(title, _)| title)
+    }
+
+    /// Whether the machine has answered and no longer has the session of this tab.
+    pub fn is_gone(&self, tab: &Tab) -> bool {
+        matches!(tab, Tab::Session(key) if self.session(key).is_none()
+            && self.machine(&key.machine).is_some_and(|machine| machine.status.is_some()))
+    }
+
+    /// The closed tabs with a failed or unconfirmed send.
+    pub fn unsent(&self) -> Vec<Tab> {
+        let mut tabs = Vec::new();
+        for draft in &self.memory.drafts {
+            let tab = match &draft.key {
+                DraftKey::Session(key) | DraftKey::Denial(key, _) => Tab::Session(key.clone()),
+                DraftKey::NewSession(id) => Tab::NewSession(id.clone()),
+            };
+            if (draft.not_sent || draft.attempt.is_some())
+                && self.delivery(&draft.key) != Some(&Delivery::Sending)
+                && self.tabs().location(&tab).is_none()
+                && !tabs.contains(&tab)
+            {
+                tabs.push(tab);
+            }
+        }
+        tabs
+    }
+
+    pub fn has_unconfirmed_draft(&self, tab: &Tab) -> bool {
+        self.memory.drafts.iter().any(|draft| {
+            draft.attempt.is_some()
+                && self.delivery(&draft.key) != Some(&Delivery::Sending)
+                && match tab {
+                    Tab::Session(key) => draft.key.session() == Some(key),
+                    Tab::NewSession(id) => {
+                        matches!(&draft.key, DraftKey::NewSession(other) if other == id)
+                    }
+                    _ => false,
+                }
+        })
+    }
+
+    /// Closes the tabs of sessions that are gone. Their unsent texts wait in a new session.
+    fn forget_sessions(&mut self, gone: impl Fn(&Key) -> bool, cx: &mut Context<Self>) {
+        self.confirm_deletions(&gone, cx);
+        self.setting_changes
+            .retain(|operation, _| !matches!(operation, Operation::Set(key, _) if gone(key)));
+        self.operations
+            .retain(|operation, _| !matches!(operation, Operation::Set(key, _) if gone(key)));
+        let lost: Vec<_> = self
+            .memory
+            .drafts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, draft)| {
+                let key = draft.key.session().filter(|key| gone(key))?;
+                Some((
+                    index,
+                    self.names(key).map(|(_, project)| project.to_owned()),
+                ))
+            })
+            .collect();
+        for (index, project) in lost {
+            let id = Id::random();
+            if let Some(project) = project {
+                self.memory.new_projects.insert(id.clone(), project);
+            }
+            let draft = &mut self.memory.drafts[index];
+            draft.key = DraftKey::NewSession(id);
+            draft.attempt = None;
+            draft.not_sent = true;
+            self.save();
+        }
+        self.update_tabs(
+            |tabs| tabs.retain(|tab| !matches!(tab, Tab::Session(key) if gone(key))),
+            cx,
+        );
+    }
+
+    /// Advances a fixed clock in a test and refreshes the time labels.
+    pub fn advance(&mut self, by: Duration, cx: &mut Context<Self>) {
+        self.clock.advance(by);
+        cx.emit(Change::Time);
+    }
+
+    /// Refreshes the time labels after the Mac has slept.
+    pub fn wake(&mut self, cx: &mut Context<Self>) {
+        cx.emit(Change::Time);
+        self.timer(cx);
+    }
+
+    fn timer(&mut self, cx: &mut Context<Self>) {
+        if self.clock.is_manual() {
+            return;
+        }
+        let at = catalogue::next_change(&self.machines, &self.clock);
+        if self.timer.as_ref().map(|(when, _)| *when) == at {
+            return;
+        }
+        self.timer.take();
+        if let Some(at) = at {
+            let delay = at.0.saturating_sub(self.clock.now().0).max(1);
+            let timer = cx
+                .background_executor()
+                .timer(Duration::from_millis(delay as u64));
+            let task = cx.spawn(async move |entity, cx| {
+                timer.await;
+                let _ = entity.update(cx, |state, cx| {
+                    state.timer.take();
+                    cx.emit(Change::Time);
+                    state.timer(cx);
+                });
+            });
+            self.timer = Some((at, task));
+        }
+    }
+
+    fn news(&mut self, id: &MachineId, news: crate::daemon::Result<News>, cx: &mut Context<Self>) {
+        match &news {
+            Ok(News::Snapshot(snapshot)) => {
+                let there: BTreeSet<_> = snapshot.sessions.iter().map(|one| &one.info.id).collect();
+                self.forget_sessions(|key| key.machine == *id && !there.contains(&key.id), cx);
+            }
+            Ok(News::SessionDeleted(session)) => {
+                self.forget_sessions(|key| key.machine == *id && key.id == *session, cx);
+            }
+            _ => {}
+        }
+        let Some(machine) = self.machines.iter_mut().find(|machine| &machine.id == id) else {
+            return;
+        };
+        machine.asking = false;
+        match news {
+            Ok(News::Snapshot(snapshot)) => {
+                machine.connected = true;
+                machine.status = Some(snapshot.status);
+                machine.modes = snapshot.modes;
+                machine.projects = snapshot.projects;
+                machine.jobs = snapshot
+                    .jobs
+                    .into_iter()
+                    .map(|job| (job.info.job.id.clone(), job))
+                    .collect();
+                let before = std::mem::take(&mut machine.sessions);
+                machine.sessions = snapshot
+                    .sessions
+                    .into_iter()
+                    .map(|session| {
+                        let key = Key {
+                            machine: id.clone(),
+                            id: session.info.id.clone(),
+                        };
+                        let since = since(before.get(&key.id), &session);
+                        (
+                            key.id.clone(),
+                            SessionRow {
+                                key,
+                                since,
+                                session,
+                            },
+                        )
+                    })
+                    .collect();
+                self.settings
+                    .retain(|(machine, _), result| machine != id || result.is_ok());
+                self.forget_work(true, |key| &key.machine == id);
+                self.setting_news(id, None, cx);
+                let stopped: Vec<_> = self
+                    .histories
+                    .keys()
+                    .filter(|key| key.machine == *id && !self.follows.contains_key(*key))
+                    .cloned()
+                    .collect();
+                for key in stopped {
+                    self.read_history(key, cx);
+                }
+                cx.emit(Change::Catalogue);
+            }
+            Ok(News::Session(session)) => {
+                let key = Key {
+                    machine: id.clone(),
+                    id: session.info.id.clone(),
+                };
+                let since = since(machine.sessions.get(&key.id), &session);
+                let list_changed = match machine.sessions.get(&key.id) {
+                    Some(old) if session.info.state == old.session.info.state => {
+                        let same = &old.session.info;
+                        let info = &session.info;
+                        info.title != same.title
+                            || info.archived != same.archived
+                            || info.project != same.project
+                            || info.run != same.run
+                            || old.session.changed_files != session.changed_files
+                            || !catalogue::is_open(info.state) && info.changed != same.changed
+                    }
+                    _ => true,
+                };
+                let over = !catalogue::works(session.info.state);
+                let state_changed = machine
+                    .sessions
+                    .get(&key.id)
+                    .is_some_and(|old| old.session.info.state != session.info.state);
+                let metadata_changed = machine.sessions.get(&key.id).is_none_or(|old| {
+                    let a = &old.session.info;
+                    let b = &session.info;
+                    list_changed
+                        || a.settings != b.settings
+                        || old.session.mode != session.mode
+                        || a.branch != b.branch
+                        || a.agent != b.agent
+                });
+                machine.sessions.insert(
+                    key.id.clone(),
+                    SessionRow {
+                        key: key.clone(),
+                        since,
+                        session,
+                    },
+                );
+                if state_changed {
+                    self.forget_work(over, |one| *one == key);
+                }
+                self.setting_news(id, Some(&key), cx);
+                if list_changed {
+                    cx.emit(Change::Catalogue);
+                }
+                if metadata_changed {
+                    cx.emit(Change::Session(key));
+                }
+                if !list_changed {
+                    return;
+                }
+            }
+            Ok(News::SessionDeleted(session)) => {
+                machine.sessions.remove(&session);
+                cx.emit(Change::Catalogue);
+                cx.emit(Change::Session(Key {
+                    machine: id.clone(),
+                    id: session,
+                }));
+            }
+            Ok(News::Job(job)) => {
+                machine.jobs.insert(job.info.job.id.clone(), job);
+                cx.emit(Change::Catalogue);
+            }
+            Ok(News::JobDeleted(job)) => {
+                machine.jobs.remove(&job);
+                cx.emit(Change::Catalogue);
+            }
+            Err(_) => {
+                machine.connected = false;
+                cx.emit(Change::Catalogue);
+            }
+        }
+        self.confirm_starts(id, cx);
+        self.timer(cx);
+    }
+}
+
+/// When a session came into its state. The daemon only says when it last changed.
+fn since(old: Option<&SessionRow>, session: &Session) -> Moment {
+    old.filter(|old| old.session.info.state == session.info.state)
+        .map_or(session.info.changed, |old| old.since)
+}
+
+fn keep_saving(writer: Writer, cx: &mut Context<AppState>) -> Saving {
+    let (changed, mut changes) = mpsc::unbounded();
+    let writes = writer.clone();
+    let task = cx.spawn(async move |entity, cx| {
+        while changes.next().await.is_some() {
+            let mut pause = SAVE_EVERY;
+            loop {
+                cx.background_executor().timer(pause).await;
+                while changes.try_recv().is_ok() {}
+                let Ok(write) = entity.update(cx, |state, _| writes.write(state.remembered()))
+                else {
+                    return;
+                };
+                let failed = write.await.is_err();
+                let _ = entity.update(cx, |state, cx| state.set_unsaved(failed, cx));
+                if !failed {
+                    break;
+                }
+                pause = longer(pause);
+            }
+        }
+    });
+    Saving {
+        writer,
+        changed,
+        _task: task,
+    }
+}
+
+fn longer(pause: Duration) -> Duration {
+    (pause * 2).min(LONGEST_PAUSE)
+}
+
+/// Asks a machine for its news, and asks again when it stops answering.
+fn watch(id: MachineId, daemon: Arc<dyn Daemon>, cx: &mut Context<AppState>) -> Task<()> {
+    let (mut send, mut receive) = mpsc::channel(128);
+    let executor = cx.background_executor().clone();
+    let source = cx.background_executor().spawn(async move {
+        let mut pause = FIRST_PAUSE;
+        loop {
+            let mut stream = daemon.watch();
+            loop {
+                let news = stream.next().await.unwrap_or(Err(Failure::NoAnswer));
+                let failed = news.is_err();
+                if send.send(news).await.is_err() {
+                    return;
+                }
+                if failed {
+                    break;
+                }
+                pause = FIRST_PAUSE;
+            }
+            executor.timer(pause).await;
+            pause = longer(pause);
+        }
+    });
+    cx.spawn(async move |entity, cx| {
+        let _source = source;
+        while let Some(news) = receive.next().await {
+            if entity
+                .update(cx, |state, cx| state.news(&id, news, cx))
+                .is_err()
+            {
+                return;
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(all(test, feature = "example"))]
+pub(crate) use catalogue::{
+    needs_you as drawing_needs, next_job as drawing_next_job, project_sessions as drawing_sessions,
+    projects as drawing_projects,
+};

@@ -17,6 +17,15 @@ pub struct VisibleText {
 
 impl VisibleText {
     pub fn new(text: &str) -> Self {
+        Self::build(text, true)
+    }
+
+    /// For text with several lines, where the end of a line needs no code.
+    pub fn lines(text: &str) -> Self {
+        Self::build(text, false)
+    }
+
+    fn build(text: &str, mark_ends: bool) -> Self {
         let mut value = String::with_capacity(text.len());
         let mut marks = Vec::new();
         let mark = |value: &mut String, marks: &mut Vec<_>, ch: char| {
@@ -80,7 +89,9 @@ impl VisibleText {
                 continue;
             }
 
-            if ch.is_control()
+            if ch == '\n' && !mark_ends {
+                value.push(ch);
+            } else if ch.is_control()
                 || (ch.is_whitespace() && ch != ' ')
                 || matches!(ch,
                     '⟨' | '⟩' | '\u{AD}' | '\u{34F}' | '\u{600}'..='\u{605}' |
@@ -201,6 +212,12 @@ fn styled_text(style: TextStyle, colour: Rgba) -> Div {
 #[cfg(test)]
 mod text_tests {
     use super::*;
+
+    #[test]
+    fn lines_end_without_a_code_and_keep_their_other_codes() {
+        let text = VisibleText::lines("a\r\nb\u{200b}\n");
+        assert_eq!(text.value.as_ref(), "a⟨U+000D⟩\nb⟨U+200B⟩\n");
+    }
 
     #[test]
     fn hidden_characters_are_named_and_literal_markers_are_distinguishable() {

@@ -295,6 +295,26 @@ pub fn examples(window: &mut Window, cx: &mut App) -> Vec<Example> {
             Drawing::Part("mac-list/kind-jobs"),
             cx.new(|_| List::new(false, false, "Jobs")),
         ),
+        Example::new(
+            "Unavailable list actions",
+            Drawing::Screen("main-window", 0, 225, 264, 72),
+            |_, cx| {
+                div()
+                    .w(px(264.))
+                    .bg(colours(cx).list_background)
+                    .child(
+                        SectionLink::new("jobs", "Jobs", "next 17:00", Icon::Clock).disabled(true),
+                    )
+                    .child(
+                        div().pt(px(6.)).child(
+                            SectionRow::new("projects", "Projects").action(
+                                IconButton::new("add-project", "Add project", Icon::Plus)
+                                    .disabled(true),
+                            ),
+                        ),
+                    )
+            },
+        ),
         Example::view(
             "Failed run",
             Drawing::Part("mac-list/kind-failed"),

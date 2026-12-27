@@ -94,12 +94,14 @@ pub struct Labels {
 /// and its element input handler does not forward the opt-out for press and hold.
 pub struct MessageBox {
     id: ElementId,
+    name: SharedString,
     layout: Layout,
     labels: Labels,
     text: Entity<TextareaState>,
     attachments: Vec<Tile>,
     next_id: usize,
     send_enabled: bool,
+    attachments_enabled: bool,
     send_focus: FocusHandle,
     shelf_scroll: ScrollHandle,
     shelf_focus: Option<usize>,
@@ -119,9 +121,11 @@ impl MessageBox {
         cx: &mut Context<Self>,
     ) -> Self {
         init_keys(cx);
-        let text = editor(name.into(), placeholder.into(), 10, window, cx);
+        let name = name.into();
+        let text = editor(name.clone(), placeholder.into(), 10, window, cx);
         Self {
             id: id.into(),
+            name,
             layout,
             labels,
             _input: observe_text(&text, MessageEvent::Changed, cx),
@@ -129,6 +133,7 @@ impl MessageBox {
             attachments: Vec::new(),
             next_id: 0,
             send_enabled: true,
+            attachments_enabled: true,
             send_focus: cx.focus_handle().tab_stop(true),
             shelf_scroll: ScrollHandle::new(),
             shelf_focus: None,
@@ -137,6 +142,11 @@ impl MessageBox {
 
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.text.read(cx).focus_handle(cx)
+    }
+
+    /// Lets a scrolling page keep the focused send button in view.
+    pub fn send_focus_handle(&self) -> FocusHandle {
+        self.send_focus.clone()
     }
 
     pub fn draft(&self, cx: &App) -> Draft {
@@ -148,6 +158,20 @@ impl MessageBox {
                 .map(|tile| tile.data.clone())
                 .collect(),
         }
+    }
+
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder = placeholder.into();
+        let words = accessibility(self.name.clone(), placeholder.clone());
+        self.text.update(cx, |text, cx| {
+            text.set_accessibility(words);
+            text.set_placeholder(placeholder, window, cx);
+        });
     }
 
     /// Restore saved work silently while the editor is unlocked.
@@ -192,9 +216,21 @@ impl MessageBox {
         }
     }
 
+    /// Keep the attachment control visible when this app cannot attach files.
+    pub fn set_attachments_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.attachments_enabled = enabled;
+        cx.notify();
+    }
+
     /// Keep editing available while sending is blocked.
     pub fn set_send_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.send_enabled = enabled;
+        cx.notify();
+    }
+
+    /// Keeps a restored draft readable while the caller checks an earlier send.
+    pub fn hold_for_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        lock(&self.text, window, cx);
         cx.notify();
     }
 
@@ -311,9 +347,9 @@ impl MessageBox {
             Icon::Plus,
         )
         .icon_size(16.)
-        .disabled(!self.text.read(cx).is_editable())
+        .disabled(!self.attachments_enabled || !self.text.read(cx).is_editable())
         .on_click(cx.listener(|this, _, _, cx| {
-            if this.text.read(cx).is_editable() {
+            if this.attachments_enabled && this.text.read(cx).is_editable() {
                 cx.emit(MessageEvent::AddAttachment);
             }
         }))
@@ -531,13 +567,15 @@ pub(crate) fn editor(
         let mut text = TextareaState::new(window, cx)
             .auto_grow(1, max_rows)
             .placeholder(placeholder.clone());
-        text.set_accessibility(
-            InputAccessibility::new(Some(Role::MultilineTextInput))
-                .with_label(Some(name))
-                .with_placeholder(Some(placeholder)),
-        );
+        text.set_accessibility(accessibility(name, placeholder));
         text
     })
+}
+
+fn accessibility(name: SharedString, placeholder: SharedString) -> InputAccessibility {
+    InputAccessibility::new(Some(Role::MultilineTextInput))
+        .with_label(Some(name))
+        .with_placeholder(Some(placeholder))
 }
 
 pub(crate) fn observe_text<T, E>(

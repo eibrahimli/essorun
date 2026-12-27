@@ -94,12 +94,12 @@ impl RenderOnce for IconButton {
             .rounded(px(6.))
             .border_1()
             .border_color(c.text.opacity(0.))
-            .hover(|style| style.bg(c.selected))
-            .when(self.disabled || self.open == Some(true), |button| {
-                button.bg(c.selected)
-            })
+            .when(self.open == Some(true), |button| button.bg(c.selected))
             .when(!self.disabled, |button| {
-                focus_border(button.cursor_pointer(), c.text)
+                focus_border(
+                    button.cursor_pointer().hover(|style| style.bg(c.selected)),
+                    c.text,
+                )
             })
             .child(self.icon.at(self.icon_size, colour));
         on_click(control, self.click)
@@ -130,7 +130,11 @@ mod tests {
                     IconButton::new("list", "Show list", Icon::List)
                         .on_click(cx.listener(|this, _, _, _| this.0 += 1)),
                 )
-                .child(IconButton::new("close", "Close tab", Icon::Close).disabled(true))
+                .child(
+                    IconButton::new("close", "Close tab", Icon::Close)
+                        .disabled(true)
+                        .on_click(|_, _, _| panic!("disabled icon")),
+                )
         }
     }
 
@@ -151,6 +155,7 @@ mod tests {
             window.press("tab", cx);
             window.press("space", cx);
             window.click_at("list", point(px(1.), px(1.)), cx);
+            window.click("close", cx);
             assert_eq!(entity.unwrap().read(cx).0, 2);
             assert_eq!(
                 window.find_by_label("Close tab").bounds().size,

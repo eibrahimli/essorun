@@ -92,3 +92,63 @@ impl Hidden {
         picture
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        checkbox::Checkbox,
+        choice::Choice,
+        look::{Icon, Theme, colours},
+        look_card::LookCard,
+        option::OptionButton,
+        segments::{Segment, Segments},
+    };
+    use gpui::{
+        Context, IntoElement, ParentElement, Render, Styled, div,
+        test::{TestQueryExt as _, TestWindowExt as _},
+    };
+
+    struct Unusable;
+
+    impl Render for Unusable {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .child(Segments::new(
+                    "mode",
+                    "Mode",
+                    [
+                        Segment::new("Chat", Icon::Chat),
+                        Segment::new("Terminal", Icon::Terminal).disabled(true),
+                    ],
+                ))
+                .child(Checkbox::new("worktree", "New worktree").disabled(true))
+                .child(Choice::new("permission", "Ask").disabled(true))
+                .child(LookCard::new("look", "Look", ThemePreference::Dark).disabled(true))
+                .child(OptionButton::new("day", "Mon").disabled(true))
+        }
+    }
+
+    #[test]
+    fn a_control_that_cannot_be_used_does_not_look_chosen() {
+        let mut hidden =
+            Hidden::layout(Theme::Dark, 800., 200., |_, cx| cx.new(|_| Unusable).into());
+        hidden.update(|window, cx| {
+            window.render_frame(cx);
+            let scale = window.scale_factor();
+            let filled = |window: &Window, label: &str| {
+                let bounds = window.find_by_label(label).bounds().scale(scale);
+                window.painted_quads().iter().any(|quad| {
+                    quad.bounds == bounds && quad.background == colours(cx).selected.into()
+                })
+            };
+            assert!(filled(window, "Chat"));
+            for label in ["Terminal", "New worktree", "Ask", "Look", "Mon"] {
+                assert!(!filled(window, label), "{label}");
+            }
+        });
+    }
+}

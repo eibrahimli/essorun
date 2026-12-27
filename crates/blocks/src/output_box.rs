@@ -131,6 +131,9 @@ impl Render for OutputBox {
                     })
                     .child(
                         list(scroll.clone(), move |index, _, _| {
+                            if index == 0 && command.accessible().is_empty() {
+                                return div().h(px(9.)).into_any_element();
+                            }
                             if index == 0 {
                                 return div()
                                     .pt(px(10.))

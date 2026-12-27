@@ -75,6 +75,11 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0058](0058-buttons-below-the-message-box.md) | On the Mac, the buttons are below the message box | Only the text, **+** and send stay inside |
 | [0059](0059-start-the-mac-app-now.md) | Start the Mac app before the server is finished | Its first three steps need neither the server nor the daemon |
 | [0065](0065-gpui-kit-and-alacritty-terminal.md) | GPUI Kit and `alacritty_terminal` for the Mac app | Both worked in the proof, and only the Mac app needs a newer Rust |
+| [0067](0067-recent-sessions-in-the-list.md) | The list on the left shows the sessions of the last 24 hours | The page of the project shows all of them |
+| [0068](0068-smallest-size-of-a-part.md) | A part of the Mac window is never smaller than 280 × 160 | A smaller part cannot be read |
+| [0069](0069-open-with-the-tabs-of-last-time.md) | The Mac app opens with the parts and tabs of last time | The user goes on where they stopped |
+| [0070](0070-a-reason-stops-the-agent.md) | A denial with a reason stops the agent | It reads the reason at once |
+| [0071](0071-one-row-below-the-box.md) | In a narrow part, the row below the box stays one row | The permission mode shows only its lock |
 
 ## Adding a decision
 
