@@ -199,7 +199,9 @@ impl Client {
             }
         };
         self.waiting = false;
-        if frame.kind == Kind::Begin && reply.kind == Kind::Ok && matches!(self.state, State::Small)
+        if matches!(frame.kind, Kind::Begin | Kind::BeginStart)
+            && reply.kind == Kind::Ok
+            && matches!(self.state, State::Small)
         {
             self.state = State::Setup;
         }

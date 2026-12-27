@@ -7,7 +7,9 @@
 //! Login is Challenge (version, 32 random bytes), Proof (version, signer,
 //! signature), and Identity (role). Ping, Pong, and Begin have empty bodies.
 //! After Begin, use Start with a first change, or CatchUp with parts containing
-//! links and RestoreChange with a final change. The local terminal decides.
+//! links and RestoreChange with a final change. BeginStart takes one byte
+//! (0 for first-start and 1 for new-start) and requires that approval mode.
+//! The local terminal decides.
 //!
 //! A request gets Ok, Error (one problem byte), or Data. Wait for its reply
 //! before sending another. News may arrive between a request and its reply.
@@ -40,7 +42,8 @@
 //! Delete takes one session ID; Forget takes a former machine and session ID.
 //!
 //! MembersChanged gives the head number and hash. CopyChanged gives the machine
-//! and session to refresh. OnlineMachines gives the initial online machine IDs;
+//! and session to refresh. Presence gives the current list hash and the IDs of
+//! connected devices and confirmed, connected machines. OnlineMachines gives the initial online machine IDs;
 //! MachineChanged gives one machine ID and a byte for its new online status.
 
 mod client;
@@ -106,7 +109,7 @@ numbers!(Kind {
     Envelope = 27, Entry = 28, Delete = 29, Forget = 30,
     Inventory = 31, Envelopes = 32, Entries = 33, SessionState = 34,
     MembersChanged = 35, CopyChanged = 36, MachineChanged = 37, InventoryPage = 38, OnlineMachines = 39,
-    EntryBatch = 40,
+    EntryBatch = 40, Presence = 41, BeginStart = 42,
 });
 
 numbers!(Role {
@@ -146,8 +149,8 @@ impl Kind {
         match self {
             Challenge => 34,
             Proof => 98,
-            Identity | Error => 1,
-            Ping | Pong | Begin | Confirmations => 0,
+            Identity | Error | BeginStart => 1,
+            Ping | Pong | Begin | Confirmations | Presence => 0,
             Ok | TakeOffer | TakeWelcome | Delete => 16,
             Links | WordsState => 8,
             LetIn | Confirm | Envelope => limits::SMALL - 1,

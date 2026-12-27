@@ -46,10 +46,10 @@ impl Service {
         frame: Frame,
     ) -> Result<Option<Frame>, Problem> {
         use Kind::{
-            Answer, Begin, CatchUp, Change, Command, Confirm, Confirmations, Delete, Entries,
-            Entry, EntryBatch, Envelope, Envelopes, Forget, Inventory, LetIn, Links, Offer,
-            PairWelcome, Ping, Pong, RestoreChange, SessionState, Start, TakeOffer, TakeWelcome,
-            WordsState,
+            Answer, Begin, BeginStart, CatchUp, Change, Command, Confirm, Confirmations, Delete,
+            Entries, Entry, EntryBatch, Envelope, Envelopes, Forget, Inventory, LetIn, Links,
+            Offer, PairWelcome, Ping, Pong, Presence, RestoreChange, SessionState, Start,
+            TakeOffer, TakeWelcome, WordsState,
         };
         let result = if frame.kind == Ping {
             self.peers
@@ -60,15 +60,24 @@ impl Service {
             None
         } else if frame.kind == Pong {
             None
-        } else if frame.kind == Begin {
+        } else if matches!(frame.kind, Begin | BeginStart) {
             if matches!(access, Access::Machine(_) | Access::Words) {
                 return Err(Problem::Forbidden);
             }
-            empty(&frame.body)?;
+            let mode = match (frame.kind, frame.body.as_slice()) {
+                (Begin, []) => None,
+                (BeginStart, [0]) => Some(StartMode::First),
+                (BeginStart, [1]) => Some(StartMode::New),
+                _ => return Err(Problem::Invalid),
+            };
             let approval = self
                 .approval
                 .as_ref()
-                .filter(|a| Instant::now() < a.until && !a.declined.contains(&signer))
+                .filter(|a| {
+                    Instant::now() < a.until
+                        && !a.declined.contains(&signer)
+                        && mode.is_none_or(|mode| a.mode == mode)
+                })
                 .ok_or(Problem::Forbidden)?;
             self.peers.get_mut(&peer).unwrap().setup = Some(approval.ticket);
             Some(done())
@@ -140,6 +149,20 @@ impl Service {
                 (Access::Device(_) | Access::LetIn, Confirmations) => {
                     empty(&frame.body)?;
                     Some(data(self.db.confirmations()?))
+                }
+                (Access::Device(_), Presence) => {
+                    empty(&frame.body)?;
+                    let mut online = self.saved()?.head().name().to_bytes().to_vec();
+                    for peer in self.peers.values() {
+                        match &peer.access {
+                            Access::Device(id) => online.extend_from_slice(id.as_str().as_bytes()),
+                            Access::Machine(id) if peer.confirmed.is_some() => {
+                                online.extend_from_slice(id.as_str().as_bytes());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(data(online))
                 }
                 (Access::Unknown, Offer) => {
                     self.offer(signer, self.sockets[&peer].group(), frame.body)?;
