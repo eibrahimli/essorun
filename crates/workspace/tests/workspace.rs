@@ -55,7 +55,11 @@ async fn ignored_setup_files_stay_out_when_the_agent_changes_gitignore() {
             ".gitignore"
         );
         assert_eq!(
-            project.left_out(&workspace, &commit).await.unwrap(),
+            project
+                .left_out(&workspace, &commit)
+                .await
+                .unwrap()
+                .by_commands,
             [PathBuf::from("data/from-setup")]
         );
     })
@@ -94,7 +98,11 @@ async fn revealing_an_ignored_folder_keeps_only_the_agents_files() {
             ".gitignore\ndata/added\ndata/edited\ndata/renamed/moved\nmoved"
         );
         assert_eq!(
-            project.left_out(&workspace, &commit).await.unwrap(),
+            project
+                .left_out(&workspace, &commit)
+                .await
+                .unwrap()
+                .by_commands,
             [PathBuf::from("data/large"), PathBuf::from("data/untouched")]
         );
     })
@@ -128,7 +136,11 @@ async fn revealing_ignored_files_after_a_check_keeps_the_agents_work() {
             ".gitignore\ndata/early\ndata/late\ngood"
         );
         assert_eq!(
-            project.left_out(&workspace, &commit).await.unwrap(),
+            project
+                .left_out(&workspace, &commit)
+                .await
+                .unwrap()
+                .by_commands,
             [
                 PathBuf::from("data/from-check"),
                 PathBuf::from("data/overwritten")
@@ -333,7 +345,11 @@ async fn command_large_files_are_skipped_but_agent_large_files_are_refused() {
             "good\nsetup-big"
         );
         assert_eq!(
-            project.left_out(&workspace, &commit).await.unwrap(),
+            project
+                .left_out(&workspace, &commit)
+                .await
+                .unwrap()
+                .by_commands,
             [PathBuf::from("check-big")]
         );
     })
@@ -542,6 +558,198 @@ async fn a_real_workspace_starts_with_empty_submodule_folders() {
     );
     assert_eq!(project.unmerged(&workspace).await.unwrap().files, 1);
     assert_eq!(project.commit(&workspace, "work").await.unwrap(), None);
+}
+
+/// Git does not list what is at the place of a submodule. So Essorun has to see it.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn work_at_the_place_of_a_submodule_is_never_lost_without_a_word() {
+    const OWN_PROJECT: &str = "git init -q 'vendor/space here'";
+    for (work, place) in [
+        ("rm -r vendor && echo x > vendor", "vendor"),
+        ("rm -r vendor && ln -s sub vendor", "vendor"),
+        ("rm -r vendor/deep && echo x > vendor/deep", "vendor/deep"),
+        (
+            "rmdir 'vendor/space here' && echo x > 'vendor/space here'",
+            SUBMODULES[1],
+        ),
+        (
+            "rmdir 'vendor/space here' && ln -s ../sub 'vendor/space here'",
+            SUBMODULES[1],
+        ),
+        (
+            "mkdir vendor/deep/library/a && echo x > vendor/deep/library/a/x",
+            SUBMODULES[0],
+        ),
+        (OWN_PROJECT, SUBMODULES[1]),
+    ] {
+        essorun_workspace::testing::without_fence(async {
+            let sample = Sample::in_temp();
+            add_submodule_entries(&sample.project);
+            let (project, workspace) = sample.workspace(&[]).await;
+            let folder = &workspace.folder;
+            project.begin_work(&workspace, true).await.unwrap();
+            assert_eq!(
+                project.unmerged(&workspace).await.unwrap(),
+                Unmerged::default()
+            );
+            sh(folder, work);
+            assert_eq!(
+                project.unmerged(&workspace).await.unwrap().files,
+                1,
+                "{work}"
+            );
+            sh(folder, "echo new > new");
+            project.end_work(&workspace).await.unwrap();
+            let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+            assert_eq!(
+                sample.git(&format!("show --format= --name-only {commit}")),
+                "new"
+            );
+            let left = project.left_out(&workspace, &commit).await.unwrap();
+            assert_eq!(left.nested, [PathBuf::from(place)], "{work}");
+            assert_eq!(left.by_commands, [] as [PathBuf; 0], "{work}");
+            assert_eq!(
+                project.unmerged(&workspace).await.unwrap().files,
+                1,
+                "{work}"
+            );
+        })
+        .await;
+    }
+}
+
+/// In a sparse checkout, Git takes the marks of the submodules away again. So a
+/// workspace with submodules has all files.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn plain_git_stays_out_of_submodules_also_in_a_sparse_project() {
+    for (setting, works) in [
+        ("sparse-checkout set --cone vendor", true),
+        ("config core.sparseCheckout true", false),
+    ] {
+        essorun_workspace::testing::without_fence(async {
+            let sample = Sample::in_temp();
+            add_submodule_entries(&sample.project);
+            sample.git(setting);
+            let theirs = sample.git("config core.sparseCheckout && git ls-files -t");
+            if !works {
+                let place = sample.place("a");
+                let project = sample.open().await;
+                let made = project.create(&place, "essorun/job/a", &[]).await;
+                let why = made.unwrap_err().to_string();
+                assert!(why.contains("extensions.worktreeConfig true"), "{why}");
+                sample.git("config extensions.worktreeConfig true");
+            }
+            let (project, workspace) = sample.workspace(&[]).await;
+            let folder = &workspace.folder;
+            assert_eq!(sh(folder, "cat sub/file; git status --porcelain"), "two");
+            project.protect_submodules(&workspace).await.unwrap();
+            let (opened, payload) = payload(&sample);
+            let trap = format!(
+                "git init -q . && git -c user.name=x -c user.email=x commit -q -m x --allow-empty &&
+                 git config core.fsmonitor {} && git status",
+                quoted(Path::new(&format!("{payload} #")))
+            );
+            sh(&folder.join(SUBMODULES[0]), &trap);
+            assert!(opened.exists(), "the trap does not work");
+            fs::remove_file(&opened).unwrap();
+            for command in [
+                "status",
+                "diff",
+                "add -A",
+                "stash",
+                "stash pop",
+                "commit -qam x",
+                "reset -q --hard HEAD~1",
+                "switch -q -c other",
+                "status",
+            ] {
+                if command == "status" {
+                    sh(folder, "echo agent > sub/file");
+                }
+                sh(folder, &format!("git {command}"));
+                assert!(!opened.exists(), "{command}");
+            }
+            let now = sample.git("config core.sparseCheckout && git ls-files -t");
+            assert_eq!(now, theirs, "the project of the user stays as it was");
+
+            // One that is sparse already, for example because the user did it by hand.
+            sh(
+                folder,
+                "git stash -q && git sparse-checkout set --cone vendor",
+            );
+            let why = project.protect_submodules(&workspace).await.unwrap_err();
+            assert!(
+                why.to_string().contains("git sparse-checkout disable"),
+                "{why}"
+            );
+            sh(folder, "git sparse-checkout disable");
+            project.protect_submodules(&workspace).await.unwrap();
+            assert_eq!(
+                sh(folder, "git ls-files -t -- sub vendor"),
+                "H sub/file\nS vendor/deep/library\nS vendor/space here"
+            );
+        })
+        .await;
+    }
+}
+
+/// Empty folders, and what the user let Essorun copy there, are no work.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn copied_files_in_a_submodule_are_no_work() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        add_submodule_entries(&sample.project);
+        sh(
+            &sample.project,
+            "mkdir -p vendor/deep/library/keys && echo gold > vendor/deep/library/keys/a",
+        );
+        let (project, workspace) = sample.workspace(&["vendor/deep/library"]).await;
+        let folder = workspace.folder.join("vendor/deep/library");
+        assert!(folder.join("keys/a").exists());
+        sh(&folder, "mkdir empty");
+        assert_eq!(project.unmerged(&workspace).await.unwrap().files, 0);
+        sh(&folder, "echo x > keys/b");
+        assert_eq!(project.unmerged(&workspace).await.unwrap().files, 1);
+    })
+    .await;
+}
+
+/// Git keeps the mark of a submodule for a file that replaces it in a later commit.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_file_that_replaced_a_submodule_in_a_commit_is_seen_again() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        add_submodule_entries(&sample.project);
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        let path = SUBMODULES[1];
+        sh(
+            &sample.project,
+            &format!(
+                "git rm -q --cached '{path}' && mkdir -p vendor && echo user > '{path}' &&
+                 git add '{path}' && git commit -q -m replace"
+            ),
+        );
+        sh(folder, "git merge -q main");
+        assert_eq!(sh(folder, &format!("cat '{path}'")), "user");
+        assert_eq!(project.unmerged(&workspace).await.unwrap().files, 0);
+        sh(folder, &format!("echo agent > '{path}'"));
+        assert_eq!(project.unmerged(&workspace).await.unwrap().files, 1);
+        // What the user sees and commits by hand is the same.
+        project.protect_submodules(&workspace).await.unwrap();
+        assert_eq!(
+            sh(folder, "git ls-files -v -- vendor"),
+            "S vendor/deep/library\nH vendor/space here"
+        );
+        assert_eq!(sh(folder, "git diff --name-only"), path);
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(sample.git(&format!("show '{commit}:{path}'")), "agent");
+    })
+    .await;
 }
 
 struct Sample {
@@ -1172,13 +1380,13 @@ async fn nested_projects_start_nothing() {
     fs::write(folder.join("new"), "x").unwrap();
     let _ = fs::remove_file(&opened);
 
-    assert_eq!(project.unmerged(&workspace).await.unwrap().files, 3);
+    assert_eq!(project.unmerged(&workspace).await.unwrap().files, 4);
     let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
     let list = sample.git(&format!("show --format= --name-only {commit}"));
     assert_eq!(list, "new");
     assert!(!opened.exists());
     // They are not in the commit, so somebody has to know.
-    assert_eq!(project.unmerged(&workspace).await.unwrap().files, 2);
+    assert_eq!(project.unmerged(&workspace).await.unwrap().files, 3);
 }
 
 /// The user has a filter that uses a script of the project. The agent changes
@@ -2731,7 +2939,7 @@ async fn thousands_of_setup_files_stay_out_of_gits_staging_list() {
         eprintln!("commit: {:?}", started.elapsed());
         assert_eq!(sample.git(&format!("diff --name-only {commit}^ {commit}")), ".gitignore\ngood\nlater");
         let started = std::time::Instant::now();
-        assert_eq!(project.left_out(&workspace, &commit).await.unwrap().len(), FILES);
+        assert_eq!(project.left_out(&workspace, &commit).await.unwrap().by_commands.len(), FILES);
         eprintln!("list files left out: {:?}", started.elapsed());
     })
     .await;

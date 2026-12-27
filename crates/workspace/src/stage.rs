@@ -231,7 +231,7 @@ impl<'a> Fenced<'a> {
         if !answer.status.success() {
             return Err(problem(what, &answer.errors));
         }
-        skip_submodules(self.own, &index).await?;
+        mark_submodules(self.own, &index, commit, true).await?;
         Ok(fs::rename(index, self.own.join("index"))?)
     }
 
@@ -282,6 +282,17 @@ fn failed_filter(errors: &str) -> Option<String> {
 
 /// Writes the files of a commit into a new workspace.
 pub async fn check_out(project: &Project, folder: &Path, own: &Path, commit: &str) -> Result<()> {
+    if is_sparse(own).await? && !project.submodules(commit).await?.is_empty() {
+        // The marks of the submodules hold only when all files are there.
+        let set = ["config", "--worktree", "core.sparseCheckout", "false"];
+        if Git::new(own).ask(&set).await?.is_none() {
+            return Err(problem(
+                "keep the submodules closed",
+                b"core.sparseCheckout is on for the whole project. Run git config \
+                  extensions.worktreeConfig true in the project and try again",
+            ));
+        }
+    }
     let git = Fenced::new(project, folder, own, &project.git_folder.join("objects"))?;
     let what = "write the files of the workspace";
     git.run(what, r#""$0" read-tree --reset -u "$1""#, &[commit], true)
@@ -289,39 +300,65 @@ pub async fn check_out(project: &Project, folder: &Path, own: &Path, commit: &st
     git.adopt_index(what, commit).await
 }
 
-/// Marks gitlinks in a trusted index without opening the worktree.
-pub async fn skip_submodules(own: &Path, index: &Path) -> Result<()> {
+/// With `skip`, Git looks at no submodule any more, and without it at all of them.
+/// Reads and changes only the index, which has to be trusted. `start` is the first
+/// commit of the workspace. Says if there is a submodule.
+pub async fn mark_submodules(own: &Path, index: &Path, start: &str, skip: bool) -> Result<bool> {
     let git = Git::local(own);
-    let command = |args: &[&str]| {
+    let what = "protect the submodules";
+    let run = async |args: &[&str], input| {
         let mut command = git.command(args)?;
         command.env("GIT_INDEX_FILE", index);
-        Ok::<_, Error>(command)
-    };
-    let what = "protect the submodules";
-    let answer = git::run(
-        command(&["ls-files", "-t", "--stage", "-z"])?,
-        Input::Nothing,
-    )
-    .await?;
-    if !answer.status.success() {
-        return Err(problem(what, &answer.errors));
-    }
-    let mut paths = Vec::new();
-    for path in parts(&answer.output)
-        .filter(|entry| !entry.starts_with(b"S "))
-        .filter_map(|entry| git::gitlink_path(entry.get(2..)?))
-    {
-        paths.extend(path);
-        paths.push(0);
-    }
-    if !paths.is_empty() {
-        let args = ["update-index", "--skip-worktree", "-z", "--stdin"];
-        let answer = git::run(command(&args)?, Input::Text(paths)).await?;
+        let answer = git::run(command, input).await?;
         if !answer.status.success() {
             return Err(problem(what, &answer.errors));
         }
+        Ok(answer.output)
+    };
+    let entries = run(&["ls-files", "-t", "--stage", "-z"], Input::Nothing).await?;
+    let (mut found, mut to_skip, mut to_see) = (false, Vec::new(), Vec::new());
+    let mut others = Vec::new();
+    for entry in parts(&entries) {
+        let is_skipped = entry.starts_with(b"S ");
+        match entry.get(2..).and_then(git::gitlink_path) {
+            Some(path) => {
+                found = true;
+                match (is_skipped, skip) {
+                    (false, true) => to_skip.push(path),
+                    (true, false) => to_see.push(path),
+                    _ => {}
+                }
+            }
+            None if is_skipped => others.extend(entry.splitn(2, |byte| *byte == b'\t').nth(1)),
+            None => {}
+        }
     }
-    Ok(())
+    // When a later commit has a file in place of a submodule, Git keeps the mark for
+    // the file. Then nobody would see what an agent changes in it. All other marks
+    // on files are from the user.
+    if !others.is_empty() {
+        let tree = ["ls-tree", "-r", "-z", "--full-tree", start];
+        let tree = git.run(what, &tree).await?;
+        let submodules: HashSet<_> = parts(&tree).filter_map(git::gitlink_path).collect();
+        to_see.extend(others.into_iter().filter(|path| submodules.contains(path)));
+    }
+    for (mark, paths) in [("--skip-worktree", to_skip), ("--no-skip-worktree", to_see)] {
+        if !paths.is_empty() {
+            let mut list = paths.join(&0);
+            list.push(0);
+            let args = ["update-index", mark, "-z", "--stdin"];
+            run(&args, Input::Text(list)).await?;
+        }
+    }
+    Ok(found)
+}
+
+/// If Git leaves files out of this workspace, by the rules of the user. It then takes
+/// the marks away from every submodule that is there.
+pub async fn is_sparse(own: &Path) -> Result<bool> {
+    let args = ["config", "--type=bool", "--get", "core.sparseCheckout"];
+    let answer = Git::local(own).ask(&args).await?;
+    Ok(answer.is_some_and(|answer| line(&answer) == "true"))
 }
 
 /// Git hosts such as GitHub refuse larger files.
@@ -344,7 +381,8 @@ pub struct Look<'a> {
     /// Files with another time or size. The content can still be the same.
     touched: Vec<Vec<u8>>,
     /// Git projects inside of the workspace that nobody registered. Git would
-    /// save only their number, and not their files. So they are left out.
+    /// save only their number, and not their files. So they are left out. The same
+    /// is true for everything at the place of a submodule.
     nested: Vec<Vec<u8>>,
     /// All large files in these lists, and those that are in the commit before.
     large: Large,
@@ -352,19 +390,31 @@ pub struct Look<'a> {
 
 const READ: &str = "read the workspace";
 
+/// What is still in the workspace, but not in the commit of a run.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// Changes from the setup or the check.
+    pub by_commands: Vec<PathBuf>,
+    /// Git projects that somebody made there, and what is at the place of a submodule.
+    pub nested: Vec<PathBuf>,
+}
+
 pub async fn look<'a>(
     project: &Project,
     folder: &Path,
     own: &'a Path,
+    start: &str,
     parent: &str,
 ) -> Result<Look<'a>> {
-    look_with(project, folder, own, parent, Git::new(&project.git_folder)).await
+    let store = Git::new(&project.git_folder);
+    look_with(project, folder, own, start, parent, store).await
 }
 
 pub async fn look_with<'a>(
     project: &Project,
     folder: &Path,
     own: &'a Path,
+    start: &str,
     parent: &str,
     store: Git,
 ) -> Result<Look<'a>> {
@@ -377,6 +427,8 @@ pub async fn look_with<'a>(
     let git = Fenced::new(project, folder, own, store.objects())?;
     match fs::copy(own.join("index"), git.file("index")) {
         Ok(_) => {
+            // Nothing ran in the fence yet. We look at submodules ourselves.
+            mark_submodules(own, &git.file("index"), start, false).await?;
             // Git looks closer at files that are as new as the index.
             let time = own.join("index").metadata()?.modified()?;
             let copy = File::options().write(true).open(git.file("index"))?;
@@ -397,7 +449,7 @@ pub async fn look_with<'a>(
     let committed = load_large(own, parent);
     let mut large = Large::new();
     let (mut replaced, mut touched, mut removed) = (Vec::new(), Vec::new(), Vec::new());
-    let mut protected: HashSet<_> = submodules.into_iter().map(<[u8]>::to_vec).collect();
+    let mut protected: HashSet<_> = submodules.iter().map(|path| path.to_vec()).collect();
     while let Some(kind) = answer.next().filter(|kind| !kind.is_empty()) {
         let path = answer.next().unwrap_or_default().to_vec();
         match kind {
@@ -431,8 +483,13 @@ pub async fn look_with<'a>(
     }
     let protected =
         |path: &[u8]| protected.contains(path) || parents(path).any(|p| protected.contains(p));
+    new.retain(|path| !protected(path));
     // Adding a file above a submodule would replace the directory and remove its gitlink.
-    new.retain(|path| !protected(path) && !above_submodules.contains(path.as_slice()));
+    nested.extend(new.extract_if(.., |path| above_submodules.contains(path.as_slice())));
+    let filled = submodules
+        .iter()
+        .filter(|path| is_filled(folder, path, &copied));
+    nested.extend(filled.map(|path| path.to_vec()));
     removed.retain(|path| !protected(path));
     Ok(Look {
         git,
@@ -446,6 +503,34 @@ pub async fn look_with<'a>(
         nested,
         large,
     })
+}
+
+/// If something is at the place of a submodule, which is an empty folder at the start.
+/// Git never says so. What the user let us copy there does not count.
+fn is_filled(folder: &Path, submodule: &[u8], copied: &Copied) -> bool {
+    let kind = |path: &[u8]| folder.join(OsStr::from_bytes(path)).symlink_metadata();
+    // Git lists what stands in the way of a folder above. It could be a link.
+    if parents(submodule).any(|path| !kind(path).is_ok_and(|data| data.is_dir())) {
+        return false;
+    }
+    let mut waiting = vec![submodule.to_vec()];
+    while let Some(path) = waiting.pop() {
+        match kind(&path) {
+            Ok(data) if data.is_dir() => {
+                let Ok(entries) = fs::read_dir(folder.join(OsStr::from_bytes(&path))) else {
+                    return true;
+                };
+                for entry in entries {
+                    let Ok(entry) = entry else { return true };
+                    waiting.push([&path, entry.file_name().as_bytes()].join(&b'/'));
+                }
+            }
+            Ok(_) if copied.has(&path) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return true,
+        }
+    }
+    false
 }
 
 fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -626,7 +711,8 @@ impl<'a> Look<'a> {
         work: &str,
         committed: &str,
         command_ignored: &Ignored,
-    ) -> Result<Vec<PathBuf>> {
+    ) -> Result<LeftOut> {
+        let nested = std::mem::take(&mut self.nested);
         let omitted = self.omit_ignored(command_ignored, previous).await?;
         let staged = self.stage_with(Some(previous), true, false).await?;
         let script = r#"
@@ -651,7 +737,15 @@ impl<'a> Look<'a> {
             .collect();
         names.sort_unstable();
         names.dedup();
-        Ok(names)
+        let mut nested: Vec<_> = nested
+            .iter()
+            .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+            .collect();
+        nested.sort_unstable();
+        Ok(LeftOut {
+            by_commands: names,
+            nested,
+        })
     }
 
     async fn stage_with(

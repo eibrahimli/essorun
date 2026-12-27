@@ -313,6 +313,10 @@ fn a_job_preserves_submodules_and_leaves_new_nested_repositories_out() {
     );
     assert!(folder.join("x/.git").is_dir());
     assert!(folder.join("module/.git").is_dir());
+    jobs.machine.wait_for_word(
+        run.session.as_ref().unwrap(),
+        "stayed in the workspace (\"module\", \"vendor\", \"x\").",
+    );
 }
 
 /// "Try it" of step 3, with the real workspaces.

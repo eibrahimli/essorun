@@ -24,7 +24,7 @@ use crate::{
     git::{self, Git, Input, line, problem},
     newest::{Start, newest},
     remove_tree,
-    stage::{check_out, look, skip_submodules},
+    stage::{LeftOut, check_out, is_sparse, look, mark_submodules},
     to_the_end,
     work::Work,
 };
@@ -524,7 +524,15 @@ pub async fn submodules(project: &Project, commit: &str) -> Result<Vec<PathBuf>>
 
 pub async fn protect_submodules(project: &Project, workspace: &Workspace) -> Result<()> {
     let own = find(project, workspace)?;
-    skip_submodules(&own, &own.join("index")).await
+    let has_submodules = mark_submodules(&own, &own.join("index"), &workspace.start, true).await?;
+    if has_submodules && is_sparse(&own).await? {
+        return Err(problem(
+            "keep the submodules closed",
+            b"the workspace is a sparse checkout. Run git sparse-checkout disable in it and try \
+              again",
+        ));
+    }
+    Ok(())
 }
 
 pub async fn unmerged(project: &Project, workspace: &Workspace) -> Result<Unmerged> {
@@ -555,7 +563,10 @@ pub async fn unmerged(project: &Project, workspace: &Workspace) -> Result<Unmerg
     let mut files = 0;
     if folder.symlink_metadata().is_ok() {
         let before = branch.unwrap_or_else(|| workspace.start.clone());
-        files = look(project, &folder, &own, &before).await?.count().await?;
+        files = look(project, &folder, &own, &workspace.start, &before)
+            .await?
+            .count()
+            .await?;
     }
     Ok(Unmerged { commits, files })
 }
@@ -599,7 +610,10 @@ pub async fn commit(
     let (tree, staged) = match saved {
         Some(mut state) => (work.on_parent(&mut state, &parent).await?, None),
         None => {
-            let staged = look(project, &folder, &own, &parent).await?.stage().await?;
+            let staged = look(project, &folder, &own, &workspace.start, &parent)
+                .await?
+                .stage()
+                .await?;
             if !staged.changed {
                 let _ = staged.finish(project, &parent).await;
                 return Ok(None);
@@ -734,11 +748,7 @@ pub async fn end_work(project: &Project, workspace: &Workspace) -> Result<bool> 
     Ok(state.tree != work.start_tree().await?)
 }
 
-pub async fn left_out(
-    project: &Project,
-    workspace: &Workspace,
-    commit: &str,
-) -> Result<Vec<PathBuf>> {
+pub async fn left_out(project: &Project, workspace: &Workspace, commit: &str) -> Result<LeftOut> {
     let own = find(project, workspace)?;
     work(project, workspace, &own).left_out(commit).await
 }
