@@ -39,7 +39,7 @@ use std::{pin::pin, sync::Arc, time::Duration};
 use essorun_core::api::{JobResult, RunState, SessionState};
 use essorun_store::daemon::{Change, Details, Outcome, Run, RunChange, Target};
 use essorun_workspace::{
-    Error, PullRequest, Remote, Workspace,
+    Error, LeftOut, PullRequest, Remote, Workspace,
     fence::{Cache, Ended, Fence},
 };
 use tokio::sync::{Mutex, oneshot};
@@ -568,14 +568,14 @@ impl Session {
             let _until_it_is_done = git.lock_owned().await;
             let list = async {
                 let Ok(project) = open_project(&hub, &name, Needs::Nothing).await else {
-                    return Vec::new();
+                    return LeftOut::default();
                 };
                 let commit = commit.as_deref().unwrap_or(&workspace.start);
                 match hub.workspaces.left_out(&project, &workspace, commit).await {
-                    Ok(paths) => paths,
+                    Ok(left_out) => left_out,
                     Err(_) => {
                         log::line("the files left out of the run could not be listed");
-                        Vec::new()
+                        LeftOut::default()
                     }
                 }
             };
@@ -585,25 +585,37 @@ impl Session {
             .run
             .as_ref()
             .is_some_and(|run| run.info.state.is_over());
-        let paths = if is_over {
+        let left_out = if is_over {
             // What the user asks for now is for the time after the run. It waits in the
             // inbox, because this step would answer it and then forget it.
             tokio::select! {
-                paths = listing => paths,
+                left_out = listing => left_out,
                 () = self.hub.stopped() => return Err(Break::Stopping),
             }
         } else {
             self.patiently(listing).await?
         };
-        let paths = paths.unwrap_or_default();
-        if !paths.is_empty() {
-            let list = named_paths(&paths);
-            self.collector.push(notice(format!(
-                "Changes from setup or checks stayed in the workspace ({list})."
-            )));
-            self.flush().await?;
+        let LeftOut {
+            by_commands,
+            nested,
+        } = left_out.unwrap_or_default();
+        if by_commands.is_empty() && nested.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        for (what, paths) in [
+            ("Changes from setup or checks", by_commands),
+            (
+                "Git projects that are not part of this one, and changes in place of a submodule,",
+                nested,
+            ),
+        ] {
+            if !paths.is_empty() {
+                let list = named_paths(&paths);
+                let text = format!("{what} stayed in the workspace ({list}).");
+                self.collector.push(notice(text));
+            }
+        }
+        self.flush().await
     }
 
     /// Lets Git finish its current work, and stops before it commits if it can.

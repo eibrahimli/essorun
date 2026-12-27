@@ -478,6 +478,13 @@ pub fn parts(output: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(|part| !part.is_empty())
 }
 
+/// The path in a gitlink entry from `ls-tree` or `ls-files --stage`.
+pub fn gitlink_path(entry: &[u8]) -> Option<&[u8]> {
+    entry.strip_prefix(b"160000 ")?;
+    let tab = entry.iter().position(|&byte| byte == b'\t')?;
+    Some(&entry[tab + 1..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

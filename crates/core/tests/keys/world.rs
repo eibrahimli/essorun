@@ -185,13 +185,27 @@ pub fn start(kind: Kind, name: &str, words: &RecoveryKey) -> (Person, ServerStat
     (person, server)
 }
 
+/// Names to look for in random bytes. They are so long that they are never there by
+/// chance. No id or key that is written in letters has a "-".
+pub const LONG_NAMES: [&str; 4] = [
+    "mac-with-a-long-name",
+    "phone-with-a-long-name",
+    "office-with-a-long-name",
+    "vps-with-a-long-name",
+];
+
 impl World {
     pub fn new() -> Self {
+        Self::called(["mac", "phone", "office", "vps"])
+    }
+
+    /// With the names of the Mac, the phone, the office computer and the machine.
+    pub fn called([mac, phone, office, vps]: [&str; 4]) -> Self {
         let words = RecoveryKey::random();
-        let (mut mac, mut server) = start(Kind::Computer, "mac", &words);
-        let mut phone = mac.pair(&mut server, Kind::Phone, "phone");
-        let mut office = mac.pair(&mut server, Kind::Computer, "office");
-        let vps = mac.pair(&mut server, Kind::Machine, "vps");
+        let (mut mac, mut server) = start(Kind::Computer, mac, &words);
+        let mut phone = mac.pair(&mut server, Kind::Phone, phone);
+        let mut office = mac.pair(&mut server, Kind::Computer, office);
+        let vps = mac.pair(&mut server, Kind::Machine, vps);
         phone.follow(&server).unwrap();
         office.follow(&server).unwrap();
         Self {

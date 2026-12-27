@@ -421,8 +421,13 @@ mod reply_tests {
 impl Outbox {
     pub(crate) fn recorded() -> (Self, impl FnMut() -> Option<Frame>) {
         let (out, mut inbox) = Self::new();
-        (out, move || {
-            inbox.replies.try_recv().ok().map(|pending| pending.frame)
-        })
+        (out, move || inbox.take_reply())
+    }
+}
+
+#[cfg(test)]
+impl Inbox {
+    fn take_reply(&mut self) -> Option<Frame> {
+        self.replies.try_recv().ok().map(|pending| pending.frame)
     }
 }

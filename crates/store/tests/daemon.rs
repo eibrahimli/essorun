@@ -797,3 +797,30 @@ fn a_full_disk_changes_nothing() {
     place.store.add(&id, &[text("fits")], at(3)).unwrap();
     assert_eq!(place.entries(&id).len(), before.len() + 1);
 }
+
+#[test]
+fn opening_a_step_two_database_keeps_old_sessions_in_worktrees() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("daemon.db");
+    let id = Id::random();
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute_batch(include_str!("../src/daemon/tables-1.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../src/daemon/tables-2.sql"))
+        .unwrap();
+    db.pragma_update(None, "user_version", 2).unwrap();
+    let settings = serde_json::to_string(&project("my-app")).unwrap();
+    db.execute("INSERT INTO projects VALUES ('my-app', ?)", [settings])
+        .unwrap();
+    db.execute(
+        "INSERT INTO sessions(id, project, agent, title, state, created, changed, branch,
+                              workspace, settings)
+         VALUES (?, 'my-app', 'codex', 'An old session', 'ready', 1, 1, 'main', '/work', '{}')",
+        [id.as_str()],
+    )
+    .unwrap();
+    drop(db);
+    let opened = DaemonStore::open(&file).unwrap();
+    let info = opened.session(&id).unwrap().unwrap();
+    assert!(info.new_worktree);
+}

@@ -5,14 +5,14 @@ use std::{
     ffi::OsStr,
     fs::{self, File},
     io::{BufWriter, ErrorKind, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use crate::{
     Project, Result, Workspace,
     git::{self, Git, Input, line, parts, problem},
     place::must_be_settled,
-    stage::{Ignored, Look, Picture, Scratch, look_with},
+    stage::{Ignored, LeftOut, Look, Picture, Scratch, look, look_with},
 };
 
 const STATE: &str = "essorun-run-state";
@@ -231,7 +231,8 @@ impl Work<'_> {
         let git = self.git();
         let parent = git.commit_of(&branch).await?;
         let parent = parent.as_deref().unwrap_or(&self.workspace.start);
-        look_with(self.project, &self.workspace.folder, self.own, parent, git).await
+        let (folder, start) = (&self.workspace.folder, &self.workspace.start);
+        look_with(self.project, folder, self.own, start, parent, git).await
     }
 
     pub async fn begin(&self, after_setup: bool) -> Result<()> {
@@ -340,20 +341,19 @@ impl Work<'_> {
         Ok(state)
     }
 
-    pub async fn left_out(&self, commit: &str) -> Result<Vec<PathBuf>> {
+    pub async fn left_out(&self, commit: &str) -> Result<LeftOut> {
+        let (project, own) = (self.project, self.own);
+        let (folder, start) = (&self.workspace.folder, &self.workspace.start);
         let Some(state) = self.load()?.filter(|state| state.phase != Phase::Open) else {
-            return Ok(Vec::new());
+            // Without a setup and a check, everything else is in the commit.
+            return Ok(look(project, folder, own, start, commit)
+                .await?
+                .only_nested());
         };
-        look_with(
-            self.project,
-            &self.workspace.folder,
-            self.own,
-            commit,
-            self.git(),
-        )
-        .await?
-        .left_out(&state.before, &state.tree, commit, &state.command_ignored)
-        .await
+        look_with(project, folder, own, start, commit, self.git())
+            .await?
+            .left_out(&state.before, &state.tree, commit, &state.command_ignored)
+            .await
     }
 
     /// The tree of the commit: the parent with every touched path as it is in the work.

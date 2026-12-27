@@ -19,7 +19,7 @@ use std::{
 use essorun_agent::{AgentCommand, AgentKind};
 use essorun_core::api::Moment;
 use essorun_workspace::{
-    Project, Remote, Source, Unmerged, Workspace,
+    LeftOut, Project, Remote, Source, Unmerged, Workspace,
     fence::{Ended, Fence, Outcome},
     testing::{create, without_fence},
 };
@@ -206,7 +206,7 @@ impl Workspaces for PlainWorkspaces {
         project: &'a Project,
         workspace: &'a Workspace,
         commit: &'a str,
-    ) -> Later<'a, Vec<PathBuf>> {
+    ) -> Later<'a, LeftOut> {
         Box::pin(without_fence(project.left_out(workspace, commit)))
     }
 

@@ -270,6 +270,78 @@ async fn an_invalid_proof_does_not_spend_the_words_window() {
     );
 }
 
+#[test]
+fn a_pairing_slot_has_one_device_and_addresses_have_a_share() {
+    use crate::{Db, peers::Outbox, service::Service};
+
+    let folder = private_folder();
+    let owner = Person::new(MemberKind::Computer);
+    let other = Person::new(MemberKind::Computer);
+    let words = RecoveryKey::random();
+    let first = DeviceList::start(&owner.known, &owner.keys.signing, &words).unwrap();
+    let mut saved = ServerState::start(&first.to_bytes()).unwrap();
+    let list = DeviceList::started(
+        &first,
+        None,
+        &owner.keys,
+        &saved.view(owner.keys.id().signer, 0),
+    )
+    .unwrap()
+    .list;
+    let added = list
+        .change(&owner.keys.signing, Edit::Add(&other.known))
+        .unwrap();
+    saved.apply(&added.to_bytes()).unwrap();
+    let mut db = Db::open(folder.path()).unwrap();
+    db.save_members(&saved, true, true).unwrap();
+    let mut service = Service::load(db).unwrap();
+    // Use real address groups at the service boundary. All TCP loopback
+    // addresses are deliberately treated as a single machine.
+    let mut ask = |person: &Person, host: u8, kind, body| {
+        let (peer, _socket) = service.accept([10, 0, 0, host].into()).unwrap();
+        let (out, mut reply) = Outbox::recorded();
+        service.attach(peer, person.keys.id().signer, out).unwrap();
+        assert!(service.handle(peer, Frame::new(kind, body)));
+        let answer = reply().unwrap();
+        service.disconnect(peer);
+        answer
+    };
+
+    let mut offer = |host, expected| {
+        let person = Person::new(MemberKind::Phone);
+        let code = PairingCode::random();
+        let slot = code.slot().as_str().as_bytes().to_vec();
+        let offer = person.known.offer(&code).unwrap();
+        assert_eq!(
+            ask(&person, host, Kind::Offer, [&slot, &offer[..]].concat()),
+            expected,
+        );
+        (slot, offer)
+    };
+    let ok = Frame::empty(Kind::Ok);
+    let busy = Frame::problem(Problem::Busy);
+    let (slot, bytes) = offer(1, ok.clone());
+    for _ in 1..crate::limits::PAIRS_PER_ADDRESS {
+        offer(1, ok.clone());
+    }
+    offer(1, busy.clone());
+    for number in crate::limits::PAIRS_PER_ADDRESS..crate::limits::PAIRS {
+        offer(
+            1 + (number / crate::limits::PAIRS_PER_ADDRESS) as u8,
+            ok.clone(),
+        );
+    }
+    offer(100, busy);
+    assert_eq!(
+        ask(&owner, 101, Kind::TakeOffer, slot.clone()),
+        Frame::new(Kind::Data, bytes)
+    );
+    assert_eq!(
+        ask(&other, 102, Kind::TakeOffer, slot),
+        Frame::problem(Problem::Missing)
+    );
+}
+
 // A Mac has only one address of its own at first, and this needs several.
 #[cfg(target_os = "linux")]
 #[tokio::test]

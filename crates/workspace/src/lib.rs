@@ -21,6 +21,7 @@ pub use git::spawn;
 pub use place::Checkout;
 pub use publish::{PushedBranch, PushedBranches, RemovedBranch};
 pub use pull_request::{PullRequest, harmless, quoted};
+pub use stage::LeftOut;
 
 #[cfg(debug_assertions)]
 pub mod testing {
@@ -244,6 +245,11 @@ impl Project {
         place::submodules(self, commit).await
     }
 
+    /// Keeps plain Git commands from opening submodules in an existing workspace.
+    pub async fn protect_submodules(&self, workspace: &Workspace) -> Result<()> {
+        place::protect_submodules(self, workspace).await
+    }
+
     pub async fn unmerged(&self, workspace: &Workspace) -> Result<Unmerged> {
         place::unmerged(self, workspace).await
     }
@@ -288,7 +294,7 @@ impl Project {
     }
 
     /// Names changes still in the workspace that were left out of the run's result.
-    pub async fn left_out(&self, workspace: &Workspace, commit: &str) -> Result<Vec<PathBuf>> {
+    pub async fn left_out(&self, workspace: &Workspace, commit: &str) -> Result<LeftOut> {
         place::left_out(self, workspace, commit).await
     }
 
