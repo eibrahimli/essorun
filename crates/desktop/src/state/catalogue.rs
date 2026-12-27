@@ -1,0 +1,358 @@
+//! The lists and project pages made from machine news.
+
+use crate::{
+    clock::{Clock, DAY, MINUTE, age, minutes},
+    daemon::{Job, Key, MachineId, Session},
+    memory::Memory,
+};
+use essorun_core::{
+    api::{Moment, ProjectSettings, RunInfo, RunState, SessionInfo, SessionState, Status},
+    id::Id,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug)]
+pub struct Machine {
+    pub id: MachineId,
+    pub name: String,
+    pub status: Option<Status>,
+    pub modes: BTreeMap<String, String>,
+    pub connected: bool,
+    /// It has not given its first answer yet.
+    pub asking: bool,
+    pub projects: Vec<ProjectSettings>,
+    pub sessions: BTreeMap<Id, SessionRow>,
+    pub jobs: BTreeMap<Id, Job>,
+}
+
+impl Machine {
+    pub fn new(id: MachineId, name: String) -> Self {
+        Self {
+            id,
+            name,
+            status: None,
+            modes: BTreeMap::new(),
+            connected: false,
+            asking: true,
+            projects: Vec::new(),
+            sessions: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+        }
+    }
+
+    pub fn working(&self) -> usize {
+        self.sessions
+            .values()
+            .filter(|row| row.session.info.state == SessionState::Working)
+            .count()
+    }
+
+    pub fn is_mac(&self) -> bool {
+        self.name
+            .split_whitespace()
+            .any(|word| matches!(word, "Mac" | "MacBook"))
+    }
+
+    pub fn run(&self, job: &Id, run: &Id) -> Option<(&Job, &RunInfo)> {
+        let job = self.jobs.get(job)?;
+        Some((job, runs(job).find(|one| one.id == *run)?))
+    }
+
+    /// The job that started this session.
+    pub fn job_of(&self, session: &SessionInfo) -> Option<&Job> {
+        let run = session.run.as_ref()?;
+        self.jobs
+            .values()
+            .find(|job| runs(job).any(|one| one.id == *run))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionRow {
+    pub key: Key,
+    pub session: Session,
+    pub since: Moment,
+}
+
+impl SessionRow {
+    pub fn open(&self) -> bool {
+        !self.session.info.archived && is_open(self.session.info.state)
+    }
+
+    pub fn needs_you(&self) -> bool {
+        !self.session.info.archived
+            && matches!(
+                self.session.info.state,
+                SessionState::NeedsYou | SessionState::Interrupted
+            )
+    }
+
+    pub fn age(&self, clock: &Clock) -> String {
+        age(self.since, clock.now())
+    }
+
+    pub fn time(&self, clock: &Clock) -> String {
+        let age = || self.age(clock);
+        if self.open() {
+            match self.session.info.state {
+                SessionState::NeedsYou => format!("needs you, {}", age()),
+                SessionState::Interrupted => format!("interrupted, {}", age()),
+                SessionState::Working => format!("working, {}", age()),
+                SessionState::Preparing => "Preparing".into(),
+                SessionState::Waiting => "Waiting".into(),
+                _ => clock.date(self.session.info.changed),
+            }
+        } else {
+            clock.date(self.session.info.changed)
+        }
+    }
+
+    /// The time without the word that the mark already says.
+    pub fn short_time(&self, clock: &Clock) -> String {
+        if self.needs_you() || self.open() && self.session.info.state == SessionState::Working {
+            self.age(clock)
+        } else {
+            self.time(clock)
+        }
+    }
+
+    pub fn files(&self) -> Option<String> {
+        if self.session.info.state == SessionState::Failed {
+            return Some("Stopped with an error".into());
+        }
+        Some(match self.session.changed_files? {
+            0 => "Nothing changed".into(),
+            1 => "1 file changed".into(),
+            count => format!("{count} files changed"),
+        })
+    }
+}
+
+/// A project with its machines and, for the list, its recent sessions.
+pub struct Project<'a> {
+    pub name: &'a str,
+    pub machines: Vec<&'a Machine>,
+    pub folded: bool,
+    pub sessions: Vec<&'a SessionRow>,
+}
+
+#[derive(Default)]
+pub struct ProjectSessions<'a> {
+    pub open: Vec<&'a SessionRow>,
+    pub earlier: Vec<&'a SessionRow>,
+    pub archived: Vec<&'a SessionRow>,
+}
+
+pub enum Need<'a> {
+    Session(&'a SessionRow),
+    Run {
+        machine: &'a Machine,
+        job: &'a Job,
+        run: &'a RunInfo,
+    },
+}
+
+impl Need<'_> {
+    pub fn time(&self, clock: &Clock) -> String {
+        match self {
+            Self::Session(row) => row.age(clock),
+            Self::Run { run, .. } if waits(run) => age(run_time(run), clock.now()),
+            Self::Run { run, .. } => {
+                format!("{} {}", run_word(run.state), clock.time(run_time(run)))
+            }
+        }
+    }
+}
+
+fn runs(job: &Job) -> impl Iterator<Item = &RunInfo> {
+    let last = &job.info.last_runs;
+    let active = job.info.active_run.as_deref();
+    last.iter()
+        .chain(active.filter(|run| last.iter().all(|one| one.id != run.id)))
+}
+
+fn waits(run: &RunInfo) -> bool {
+    matches!(run.state, RunState::NeedsYou | RunState::Interrupted)
+}
+
+fn run_time(run: &RunInfo) -> Moment {
+    run.ended.unwrap_or(run.created)
+}
+
+fn run_word(state: RunState) -> &'static str {
+    match state {
+        RunState::Failed => "failed",
+        RunState::Finished => "passed",
+        _ => "finished",
+    }
+}
+
+pub fn needs_you(machines: &[Machine]) -> Vec<Need<'_>> {
+    let mut sessions: Vec<_> = machines
+        .iter()
+        .flat_map(|machine| machine.sessions.values())
+        .filter(|row| row.needs_you())
+        .collect();
+    sessions.sort_by_key(|row| (std::cmp::Reverse(row.since), &row.key));
+    let mut found: Vec<_> = machines
+        .iter()
+        .flat_map(|machine| {
+            machine.jobs.values().flat_map(move |job| {
+                runs(job)
+                    .filter(|run| {
+                        let result = matches!(
+                            run.state,
+                            RunState::Failed
+                                | RunState::Finished
+                                | RunState::FinishedNotChecked
+                                | RunState::NothingChanged
+                        );
+                        let session = run.session.as_ref();
+                        let row = session.is_some_and(|id| machine.sessions.contains_key(id));
+                        (result || waits(run) && !row) && !job.seen.contains(&run.id)
+                    })
+                    .map(move |run| (machine, job, run))
+            })
+        })
+        .collect();
+    found.sort_by_key(|(_, _, run)| {
+        (
+            !waits(run),
+            run.state != RunState::Failed,
+            std::cmp::Reverse(run.ended),
+            &run.id,
+        )
+    });
+    sessions
+        .into_iter()
+        .map(Need::Session)
+        .chain(
+            found
+                .into_iter()
+                .map(|(machine, job, run)| Need::Run { machine, job, run }),
+        )
+        .collect()
+}
+
+pub fn projects<'a>(machines: &'a [Machine], memory: &Memory, now: Moment) -> Vec<Project<'a>> {
+    let mut seen = BTreeSet::new();
+    machines
+        .iter()
+        .flat_map(|machine| &machine.projects)
+        .filter(|project| seen.insert(project.name.as_str()))
+        .map(|project| {
+            let name = &project.name;
+            let with_project: Vec<_> = machines
+                .iter()
+                .filter(|machine| machine.projects.iter().any(|project| project.name == *name))
+                .collect();
+            let sessions = project_sessions(machines, name);
+            Project {
+                name,
+                machines: with_project,
+                folded: memory.folded.contains(name),
+                sessions: sessions
+                    .open
+                    .into_iter()
+                    .chain(
+                        sessions
+                            .earlier
+                            .into_iter()
+                            .filter(|row| now.0.saturating_sub(row.session.info.changed.0) < DAY),
+                    )
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+pub fn project_sessions<'a>(machines: &'a [Machine], name: &str) -> ProjectSessions<'a> {
+    let mut found = ProjectSessions::default();
+    for row in machines
+        .iter()
+        .flat_map(|machine| machine.sessions.values())
+    {
+        let info = &row.session.info;
+        if info.project != name || info.run.is_some() {
+            continue;
+        }
+        if info.archived {
+            found.archived.push(row);
+        } else if row.open() {
+            found.open.push(row);
+        } else {
+            found.earlier.push(row);
+        }
+    }
+    found
+        .open
+        .sort_by_key(|row| (!row.needs_you(), row.since, &row.key));
+    for rows in [&mut found.earlier, &mut found.archived] {
+        rows.sort_by_key(|row| (std::cmp::Reverse(row.session.info.changed), &row.key));
+    }
+    found
+}
+
+pub fn next_job(machines: &[Machine]) -> Option<Moment> {
+    machines
+        .iter()
+        .flat_map(|machine| machine.jobs.values())
+        .filter(|job| !job.info.paused)
+        .filter_map(|job| job.info.next)
+        .min()
+}
+
+pub fn is_open(state: SessionState) -> bool {
+    works(state) || state == SessionState::Interrupted
+}
+
+/// Whether a stop would end something. A question waits in the middle of the work.
+pub fn works(state: SessionState) -> bool {
+    matches!(
+        state,
+        SessionState::Preparing
+            | SessionState::Waiting
+            | SessionState::Working
+            | SessionState::NeedsYou
+    )
+}
+
+pub fn next_minute(since: Moment, now: Moment) -> Moment {
+    Moment(
+        since
+            .0
+            .saturating_add(minutes(since, now).saturating_add(1).saturating_mul(MINUTE)),
+    )
+}
+
+pub fn next_change(machines: &[Machine], clock: &Clock) -> Option<Moment> {
+    let now = clock.now();
+    machines
+        .iter()
+        .flat_map(|machine| machine.sessions.values())
+        .filter_map(|row| {
+            let info = &row.session.info;
+            let working = info.state == SessionState::Working;
+            if row.needs_you() || working && row.open() && info.run.is_none() {
+                Some(next_minute(row.since, now))
+            } else {
+                (info.run.is_none() && !info.archived && !row.open())
+                    .then(|| Moment(info.changed.0.saturating_add(DAY)))
+            }
+        })
+        .chain(
+            needs_you(machines)
+                .into_iter()
+                .filter_map(|need| match need {
+                    Need::Run { run, .. } if waits(run) => Some(next_minute(run_time(run), now)),
+                    _ => None,
+                }),
+        )
+        .chain(clock.midnight())
+        .filter(|at| *at > now)
+        .min()
+}
+
+/// Names the settings that can be chosen in the app.
+pub const MODEL: &str = "model";
+pub const REASONING: &str = "thought_level";

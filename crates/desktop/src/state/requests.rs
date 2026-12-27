@@ -1,0 +1,1053 @@
+//! Commands from pages and their visible results.
+
+use super::{
+    AppState, Change, Context, Draft, DraftKey, Key, MachineId, Setting, catalogue::works,
+};
+use crate::{
+    conversation::{Ending, Question, Rest, Turn},
+    daemon::{Daemon, Failure, Result},
+    memory::Attempt,
+};
+use essorun_core::{
+    api::{NewSession, Problem, Reply, Request, SessionInfo, SessionState},
+    id::Id,
+};
+use futures::{FutureExt, future::BoxFuture, select_biased};
+use gpui_kit::{BackgroundExecutor, Task};
+use std::{sync::Arc, time::Duration};
+
+/// How long a message, a start or an answer is tried before it is "Not sent".
+const TRY_FOR: Duration = Duration::from_secs(6);
+const SET_FOR: Duration = Duration::from_secs(10);
+const PAUSE: Duration = Duration::from_millis(500);
+/// The daemon ends an agent that has not stopped after ten seconds.
+const STOP_FOR: Duration = Duration::from_secs(30);
+
+/// What the app knows about a request from the user.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Delivery {
+    Sending,
+    Sent,
+    /// The session is deleted, but the agent's own copy stays on the machine.
+    DeletedExceptAgentCopy,
+    NotSent(Failure),
+}
+
+/// The way of a denial with a reason. The reason stays a draft until it is `Sent`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Denial {
+    Denying,
+    Stopping,
+    Sending,
+    Sent,
+    NotSent(Failure),
+}
+
+/// What can be done with a saved reason once its question is known.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReasonAction {
+    Wait,
+    Send { stops: bool },
+    PutAway,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Operation {
+    Answer(Key, u64),
+    Stop(Key),
+    Drop(Key),
+    Continue(Key),
+    Set(Key, String),
+    Rename(Key),
+    Archive(Key),
+    Restore(Key),
+    Delete(Key),
+    SeeRun(Key),
+}
+
+pub(super) struct SettingChange {
+    value: String,
+    waiting: Option<Task<()>>,
+}
+
+enum Call {
+    Core(Request),
+    Rename(Id, String),
+    SeeRun(Id),
+    DeleteChecked(Box<SessionInfo>, Option<String>),
+}
+
+impl Call {
+    fn send(&self, daemon: &dyn Daemon) -> BoxFuture<'static, Result<Reply>> {
+        match self {
+            Self::Core(request) => daemon.request(request.clone()),
+            Self::Rename(id, title) => daemon.rename(id.clone(), title.clone()),
+            Self::SeeRun(id) => daemon.mark_seen(id.clone()),
+            Self::DeleteChecked(info, work) => daemon.delete_checked(*info.clone(), work.clone()),
+        }
+    }
+
+    /// Whether a second try counts only once.
+    fn can_repeat(&self) -> bool {
+        matches!(
+            self,
+            Self::Core(Request::Start(_) | Request::Say { .. } | Request::Answer { .. })
+        )
+    }
+
+    /// How long one try may take. An agent needs up to a minute to start and to stop.
+    fn patience(&self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Core(
+                Request::AgentSettings { .. }
+                | Request::Cancel { .. }
+                | Request::Continue { .. }
+                | Request::Archive { .. }
+                | Request::Delete { .. },
+            )
+            | Self::DeleteChecked(..) => 180,
+            _ if self.can_repeat() => 2,
+            _ => 10,
+        })
+    }
+}
+
+impl AppState {
+    pub fn delivery(&self, key: &DraftKey) -> Option<&Delivery> {
+        self.deliveries
+            .iter()
+            .find(|(draft, _)| draft == key)
+            .map(|(_, delivery)| delivery)
+    }
+
+    /// The last try of a draft that may have arrived. It goes again with the same id.
+    pub fn unconfirmed(&self, key: &DraftKey) -> Option<&Attempt> {
+        self.memory.draft(key)?.attempt.as_ref()
+    }
+
+    pub fn operation(&self, operation: &Operation) -> Option<&Delivery> {
+        self.operations.get(operation)
+    }
+
+    pub fn agent_settings(
+        &self,
+        machine: &MachineId,
+        agent: &str,
+    ) -> Option<&Result<Vec<Setting>>> {
+        self.settings.get(&(machine.clone(), agent.to_owned()))
+    }
+
+    /// Whether a machine is still answering a question about an agent.
+    pub fn agent_settings_loading(&self, machine: &MachineId, agent: &str) -> bool {
+        self.loading_settings
+            .contains(&(machine.clone(), agent.to_owned()))
+    }
+
+    pub fn ask_agent_settings(
+        &mut self,
+        machine: MachineId,
+        agent: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (machine.clone(), agent.clone());
+        if self.settings.get(&key).is_some_and(Result::is_ok)
+            || !self.loading_settings.insert(key.clone())
+        {
+            return;
+        }
+        let task = self.call(&machine, Call::Core(Request::AgentSettings { agent }), cx);
+        cx.spawn(async move |entity, cx| {
+            let result = task.await.and_then(|reply| match reply {
+                Reply::Settings(settings) => Ok(settings),
+                _ => Err(Failure::UnexpectedReply),
+            });
+            let _ = entity.update(cx, |state, cx| {
+                state.loading_settings.remove(&key);
+                state.settings.insert(key.clone(), result);
+                cx.emit(Change::Settings(key.0, key.1));
+            });
+        })
+        .detach();
+    }
+
+    pub fn say(&mut self, session: Key, text: String, cx: &mut Context<Self>) {
+        self.send_message(DraftKey::Session(session.clone()), session, text, cx);
+    }
+
+    fn send_message(
+        &mut self,
+        draft: DraftKey,
+        session: Key,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let id = match self.unconfirmed(&draft) {
+            Some(Attempt::Message { id, text: old }) if *old == text => id.clone(),
+            Some(_) => return,
+            None => Id::random(),
+        };
+        let request = Request::Say {
+            id: id.clone(),
+            session: session.id,
+            text: text.clone(),
+        };
+        let attempt = Attempt::Message {
+            id,
+            text: text.clone(),
+        };
+        self.send_draft(draft, session.machine, text, attempt, request, cx);
+    }
+
+    pub fn start(
+        &mut self,
+        draft: Id,
+        machine: MachineId,
+        mut request: NewSession,
+        cx: &mut Context<Self>,
+    ) {
+        let key = DraftKey::NewSession(draft);
+        request.id = match self.unconfirmed(&key) {
+            Some(Attempt::Start {
+                machine: before,
+                request: old,
+            }) if *before == machine
+                && old.project == request.project
+                && old.agent == request.agent
+                && old.message == request.message
+                && old.settings == request.settings =>
+            {
+                old.id.clone()
+            }
+            Some(_) => return,
+            None => Id::random(),
+        };
+        let attempt = Attempt::Start {
+            machine: machine.clone(),
+            request: request.clone(),
+        };
+        let text = request.message.clone();
+        self.send_draft(key, machine, text, attempt, Request::Start(request), cx);
+    }
+
+    fn send_draft(
+        &mut self,
+        key: DraftKey,
+        machine: MachineId,
+        text: String,
+        attempt: Attempt,
+        request: Request,
+        cx: &mut Context<Self>,
+    ) {
+        if text.trim().is_empty() || self.delivery(&key) == Some(&Delivery::Sending) {
+            return;
+        }
+        let again = self.unconfirmed(&key) == Some(&attempt);
+        self.memory.put_draft(Draft {
+            key: key.clone(),
+            text,
+            attempt: Some(attempt.clone()),
+            not_sent: false,
+        });
+        let write = self.write_memory();
+        self.set_delivery(&key, Delivery::Sending, cx);
+        cx.spawn(async move |entity, cx| {
+            if let Some(write) = write {
+                let failed = write.await.is_err();
+                let _ = entity.update(cx, |state, cx| {
+                    state.set_unsaved(failed, cx);
+                    if failed {
+                        state.save();
+                    }
+                });
+            }
+            let Ok(Some(task)) = entity.update(cx, |state, cx| {
+                (state.unconfirmed(&key) == Some(&attempt))
+                    .then(|| state.call(&machine, Call::Core(request), cx))
+            }) else {
+                return;
+            };
+            let result = task.await.and_then(|reply| match (&attempt, reply) {
+                (Attempt::Start { request, .. }, Reply::Session(info)) if request.id == info.id => {
+                    Ok(())
+                }
+                (Attempt::Message { .. }, Reply::Done) => Ok(()),
+                _ => Err(Failure::UnexpectedReply),
+            });
+            let _ = entity.update(cx, |state, cx| match result {
+                Ok(()) => state.delivered(&key, &attempt, cx),
+                Err(error) => state.not_delivered(&key, &attempt, again, error, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// The machine has the draft. A new session takes the place of its draft.
+    fn delivered(&mut self, key: &DraftKey, attempt: &Attempt, cx: &mut Context<Self>) {
+        if self.unconfirmed(key) != Some(attempt) {
+            return;
+        }
+        let (Attempt::Message { text, .. }
+        | Attempt::Start {
+            request: NewSession { message: text, .. },
+            ..
+        }) = attempt;
+        self.memory.clear_draft(key, text);
+        self.forget_attempt(key);
+        if let (DraftKey::NewSession(draft), Attempt::Start { machine, request }) = (key, attempt) {
+            self.remember_agent(request.agent.clone(), request.settings.clone());
+            self.memory.new_projects.remove(draft);
+            let session = Key {
+                machine: machine.clone(),
+                id: request.id.clone(),
+            };
+            self.update_tabs(|tabs| tabs.started(draft, session), cx);
+        }
+        self.save();
+        self.set_delivery(key, Delivery::Sent, cx);
+    }
+
+    /// Only a draft that surely did not arrive is free to change.
+    fn not_delivered(
+        &mut self,
+        key: &DraftKey,
+        attempt: &Attempt,
+        again: bool,
+        error: Failure,
+        cx: &mut Context<Self>,
+    ) {
+        if self.unconfirmed(key) != Some(attempt) {
+            return;
+        }
+        if matches!(&error, Failure::Refused(problem) if !again || settles_attempt(problem))
+            || error == Failure::Offline && !again
+        {
+            self.forget_attempt(key);
+        }
+        self.set_delivery(key, Delivery::NotSent(error), cx);
+    }
+
+    fn forget_attempt(&mut self, key: &DraftKey) {
+        if let Some(draft) = self
+            .memory
+            .drafts
+            .iter_mut()
+            .find(|draft| draft.key == *key)
+        {
+            draft.attempt = None;
+        }
+    }
+
+    /// A session in the news is as good as the answer to its start.
+    pub(super) fn confirm_starts(&mut self, machine: &MachineId, cx: &mut Context<Self>) {
+        let Some(sessions) = self.machine(machine).map(|machine| &machine.sessions) else {
+            return;
+        };
+        let arrived: Vec<_> = self
+            .memory
+            .drafts
+            .iter()
+            .filter_map(|draft| match &draft.attempt {
+                Some(
+                    attempt @ Attempt::Start {
+                        machine: before,
+                        request,
+                    },
+                ) if before == machine && sessions.contains_key(&request.id) => {
+                    Some((draft.key.clone(), attempt.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (key, attempt) in arrived {
+            self.delivered(&key, &attempt, cx);
+        }
+    }
+
+    fn set_delivery(&mut self, key: &DraftKey, delivery: Delivery, cx: &mut Context<Self>) {
+        if matches!(delivery, Delivery::NotSent(_))
+            && let Some(draft) = self
+                .memory
+                .drafts
+                .iter_mut()
+                .find(|draft| draft.key == *key)
+            && draft.attempt.is_none()
+        {
+            draft.not_sent = true;
+            self.save();
+        }
+        self.deliveries.retain(|(old, _)| old != key);
+        self.deliveries.push((key.clone(), delivery));
+        cx.emit(Change::Draft(key.clone()));
+    }
+
+    /// Sends precisely one of the choices on the named open question.
+    pub fn answer(&mut self, key: Key, question: u64, choice: String, cx: &mut Context<Self>) {
+        let operation = Operation::Answer(key.clone(), question);
+        if self.operation(&operation) == Some(&Delivery::Sending) {
+            return;
+        }
+        let problem = match self.question(&key, question) {
+            Some(ask) if ask.answer.is_none() => {
+                if ask.choices.iter().any(|option| option.id == choice) {
+                    None
+                } else {
+                    Some(Problem::other("This choice is gone."))
+                }
+            }
+            _ => Some(Problem::QuestionGone),
+        };
+        if let Some(problem) = problem {
+            let failure = Delivery::NotSent(Failure::Refused(problem));
+            self.set_operation(operation, failure, cx);
+            return;
+        }
+        self.send_answer(key, question, choice, cx).detach();
+    }
+
+    /// Finds an open or an answered question.
+    fn question(&self, key: &Key, number: u64) -> Option<&Question> {
+        let turns = &self.conversation(key)?.history.turns;
+        turns.iter().rev().find_map(|turn| match turn {
+            Turn::Agent(turn) => turn.questions.iter().find(|ask| ask.number == number),
+            Turn::User { .. } => None,
+        })
+    }
+
+    pub fn reason_action(&self, key: &Key, number: u64) -> ReasonAction {
+        match self.question(key, number) {
+            Some(ask) if ask.answer.is_none() => ReasonAction::Send { stops: true },
+            Some(ask) if denied(ask) => ReasonAction::Send {
+                stops: !self.is_over(key, number),
+            },
+            _ if self
+                .conversation(key)
+                .is_some_and(|view| view.history.newest() >= number) =>
+            {
+                ReasonAction::PutAway
+            }
+            _ => ReasonAction::Wait,
+        }
+    }
+
+    /// Moves a closed question's reason to an empty message box, or discards it.
+    pub fn put_away_reason(
+        &mut self,
+        key: Key,
+        number: u64,
+        move_to_box: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let reason = DraftKey::Denial(key.clone(), number);
+        if !self.can_put_away_reason(&key, number) {
+            return;
+        }
+        let message = DraftKey::Session(key);
+        if move_to_box {
+            if !self.draft(&message).is_empty() {
+                return;
+            }
+            let text = self.draft(&reason).to_owned();
+            self.set_draft(message, text, cx);
+        }
+        self.set_draft(reason, String::new(), cx);
+    }
+
+    pub fn can_put_away_reason(&self, key: &Key, number: u64) -> bool {
+        let draft = DraftKey::Denial(key.clone(), number);
+        self.reason_action(key, number) == ReasonAction::PutAway
+            && self.unconfirmed(&draft).is_none()
+            && self.delivery(&draft) != Some(&Delivery::Sending)
+    }
+
+    /// When a reply got lost, the history knows whether the answer counted.
+    fn send_answer(
+        &mut self,
+        key: Key,
+        question: u64,
+        choice: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let operation = Operation::Answer(key.clone(), question);
+        self.set_operation(operation.clone(), Delivery::Sending, cx);
+        let request = Request::Answer {
+            session: key.id.clone(),
+            question,
+            choice: choice.clone(),
+        };
+        let task = self.call(&key.machine, Call::Core(request), cx);
+        cx.spawn(async move |entity, cx| {
+            let result = done(task.await);
+            entity
+                .update(cx, |state, cx| {
+                    let answer = state.question(&key, question).map(|ask| &ask.answer);
+                    let result = if answer == Some(&Some(Some(choice))) {
+                        Ok(())
+                    } else {
+                        result
+                    };
+                    state.set_operation(operation, delivery(&result), cx);
+                    result
+                })
+                .unwrap_or(Err(Failure::NoAnswer))
+        })
+    }
+
+    /// Where the denial of a question and its reason are.
+    pub fn denial(&self, key: &Key, question: u64) -> Option<Denial> {
+        Some(match self.denials.get(&(key.clone(), question)) {
+            Some(None) => Denial::Denying,
+            Some(Some(_)) => Denial::Stopping,
+            None => match self.delivery(&DraftKey::Denial(key.clone(), question))? {
+                Delivery::Sending => Denial::Sending,
+                Delivery::Sent | Delivery::DeletedExceptAgentCopy => Denial::Sent,
+                Delivery::NotSent(error) => Denial::NotSent(error.clone()),
+            },
+        })
+    }
+
+    /// Denies this question, stops the agent and sends the saved reason as a message.
+    /// The second try goes on where the first one ended.
+    pub fn deny_with_reason(&mut self, key: Key, question: u64, cx: &mut Context<Self>) {
+        let draft = DraftKey::Denial(key.clone(), question);
+        if self.draft(&draft).trim().is_empty()
+            || self.delivery(&draft) == Some(&Delivery::Sending)
+            || self.operation(&Operation::Answer(key.clone(), question)) == Some(&Delivery::Sending)
+        {
+            return;
+        }
+        if let Some(Attempt::Message { text, .. }) = self.unconfirmed(&draft) {
+            self.send_message(draft, key, text.clone(), cx);
+            return;
+        }
+        let ask = self.question(&key, question);
+        let mut denials = ask
+            .into_iter()
+            .flat_map(|ask| &ask.choices)
+            .filter(|choice| !choice.allows)
+            .map(|choice| &choice.id);
+        match ask.and_then(|ask| ask.answer.as_ref()) {
+            Some(Some(answer)) if denials.any(|choice| choice == answer) => {
+                if self.is_over(&key, question) {
+                    let rest = self
+                        .conversation(&key)
+                        .and_then(|view| view.history.last_rest());
+                    if rest.is_some_and(message_waits) {
+                        self.set_delivery(&draft, Delivery::NotSent(waiting_message()), cx);
+                    } else {
+                        self.send_reason(key, question, cx);
+                    }
+                } else {
+                    self.set_delivery(&draft, Delivery::Sending, cx);
+                    self.stop_for_reason(key, question, cx);
+                }
+            }
+            None if let Some(choice) = denials.next().cloned() => {
+                self.denials.insert((key.clone(), question), None);
+                self.set_delivery(&draft, Delivery::Sending, cx);
+                let denied = self.send_answer(key.clone(), question, choice, cx);
+                cx.spawn(async move |entity, cx| {
+                    let result = denied.await;
+                    let _ = entity.update(cx, |state, cx| match result {
+                        Ok(()) => state.stop_for_reason(key, question, cx),
+                        Err(error) => state.keep_reason(key, question, error, cx),
+                    });
+                })
+                .detach();
+            }
+            _ => {
+                let gone = Failure::Refused(Problem::QuestionGone);
+                self.set_delivery(&draft, Delivery::NotSent(gone), cx);
+            }
+        }
+    }
+
+    /// Whether the work that asked has ended. Later work is never stopped for it.
+    fn is_over(&self, key: &Key, question: u64) -> bool {
+        self.conversation(key)
+            .and_then(|view| view.history.last_rest())
+            .is_some_and(|rest| rest.number > question)
+    }
+
+    /// The history says when the agent has stopped, also when the reply gets lost.
+    /// At rest, a stop would drop the messages that still wait.
+    fn stop_for_reason(&mut self, key: Key, question: u64, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(STOP_FOR);
+        let session = key.clone();
+        let late = cx.spawn(async move |entity, cx| {
+            timer.await;
+            let _ = entity.update(cx, |state, cx| {
+                let error = Failure::Refused(Problem::other("the agent has not stopped yet"));
+                state.keep_reason(session, question, error, cx);
+            });
+        });
+        self.denials.insert((key.clone(), question), Some(late));
+        cx.emit(Change::Draft(DraftKey::Denial(key.clone(), question)));
+        let works = self
+            .session(&key)
+            .is_some_and(|row| works(row.session.info.state));
+        if works && !self.is_over(&key, question) {
+            self.stop(key.clone(), cx);
+        }
+        self.send_reasons_after_work(&key, cx);
+    }
+
+    /// Goes on with the reasons that waited for the end of the denied work.
+    pub(super) fn send_reasons_after_work(&mut self, key: &Key, cx: &mut Context<Self>) {
+        for question in self.stopping(key) {
+            if !self.is_over(key, question) {
+                continue;
+            }
+            let rest = self
+                .conversation(key)
+                .and_then(|view| view.history.last_rest());
+            if rest.is_some_and(goes_first) {
+                self.send_reason(key.clone(), question, cx);
+            } else {
+                let error = if rest.is_some_and(message_waits) {
+                    waiting_message()
+                } else {
+                    Failure::Refused(Problem::other(
+                        "the work ended with a problem. Read the last lines",
+                    ))
+                };
+                self.keep_reason(key.clone(), question, error, cx);
+            }
+        }
+    }
+
+    /// The questions whose reasons wait until the agent has stopped.
+    fn stopping(&self, session: &Key) -> Vec<u64> {
+        self.denials
+            .iter()
+            .filter(|((key, _), timer)| key == session && timer.is_some())
+            .map(|((_, question), _)| *question)
+            .collect()
+    }
+
+    fn send_reason(&mut self, key: Key, question: u64, cx: &mut Context<Self>) {
+        self.release_denial(&key, question);
+        let draft = DraftKey::Denial(key.clone(), question);
+        self.deliveries.retain(|(old, _)| *old != draft);
+        let text = self.draft(&draft).to_owned();
+        self.send_message(draft, key, text, cx);
+    }
+
+    /// The reason stays as a text that was not sent.
+    fn keep_reason(&mut self, key: Key, question: u64, error: Failure, cx: &mut Context<Self>) {
+        if self.release_denial(&key, question) {
+            let draft = DraftKey::Denial(key, question);
+            self.set_delivery(&draft, Delivery::NotSent(error), cx);
+        }
+    }
+
+    pub fn stop(&mut self, key: Key, cx: &mut Context<Self>) {
+        self.operate(
+            &key.machine,
+            Operation::Stop(key.clone()),
+            Call::Core(Request::Cancel { session: key.id }),
+            cx,
+        );
+    }
+
+    /// Drops waiting messages when the session is at rest.
+    pub fn drop_waiting(&mut self, key: Key, cx: &mut Context<Self>) {
+        if self.session(&key).is_some_and(|row| {
+            matches!(
+                row.session.info.state,
+                SessionState::Ready | SessionState::Interrupted | SessionState::Failed
+            )
+        }) {
+            self.operate(
+                &key.machine,
+                Operation::Drop(key.clone()),
+                Call::Core(Request::Cancel { session: key.id }),
+                cx,
+            );
+        }
+    }
+
+    pub fn continue_session(&mut self, key: Key, cx: &mut Context<Self>) {
+        self.operate(
+            &key.machine,
+            Operation::Continue(key.clone()),
+            Call::Core(Request::Continue { session: key.id }),
+            cx,
+        );
+    }
+
+    pub fn set(&mut self, key: Key, setting: &Setting, value: String, cx: &mut Context<Self>) {
+        let operation = Operation::Set(key.clone(), setting.id.clone());
+        if self.operation(&operation) == Some(&Delivery::Sending) {
+            return;
+        }
+        if !matches!(
+            setting.category.as_deref(),
+            Some(super::MODEL | super::REASONING)
+        ) || !setting.choices.iter().any(|choice| choice.id == value)
+        {
+            self.finish_setting(
+                operation,
+                Delivery::NotSent(Failure::Refused(Problem::other(
+                    "This setting is unavailable.",
+                ))),
+                cx,
+            );
+            return;
+        }
+        let call = self.call(
+            &key.machine,
+            Call::Core(Request::Set {
+                session: key.id,
+                setting: setting.id.clone(),
+                value: value.clone(),
+            }),
+            cx,
+        );
+        let deadline = cx.background_executor().timer(SET_FOR);
+        let pending = operation.clone();
+        let waiting = cx.spawn(async move |entity, cx| {
+            let answer = async { done(call.await) }.fuse();
+            let timeout = deadline.fuse();
+            futures::pin_mut!(answer, timeout);
+            let result = select_biased! {
+                result = answer => result,
+                () = timeout => Err(Failure::NoAnswer),
+            };
+            let _ = entity.update(cx, |state, cx| {
+                state.finish_setting(pending, delivery(&result), cx);
+            });
+        });
+        self.setting_changes.insert(
+            operation.clone(),
+            SettingChange {
+                value,
+                waiting: Some(waiting),
+            },
+        );
+        self.set_operation(operation, Delivery::Sending, cx);
+    }
+
+    fn finish_setting(&mut self, operation: Operation, delivery: Delivery, cx: &mut Context<Self>) {
+        if delivery == Delivery::NotSent(Failure::NoAnswer) {
+            if let Some(change) = self.setting_changes.get_mut(&operation) {
+                change.waiting.take();
+            }
+        } else {
+            self.setting_changes.remove(&operation);
+        }
+        self.set_operation(operation, delivery, cx);
+    }
+
+    /// The new value confirms the change. A fresh snapshot ends any other wait.
+    pub(super) fn setting_news(
+        &mut self,
+        machine: &MachineId,
+        session: Option<&Key>,
+        cx: &mut Context<Self>,
+    ) {
+        let changes: Vec<_> = self
+            .setting_changes
+            .iter()
+            .filter_map(|(operation, change)| {
+                let Operation::Set(key, setting) = operation else {
+                    return None;
+                };
+                if &key.machine != machine || session.is_some_and(|session| session != key) {
+                    return None;
+                }
+                let row = self.session(key);
+                let confirmed = row.and_then(|row| row.session.info.settings.get(setting))
+                    == Some(&change.value);
+                let result = if confirmed {
+                    Some(Delivery::Sent)
+                } else if session.is_none() && change.waiting.is_some() {
+                    Some(Delivery::NotSent(Failure::NoAnswer))
+                } else {
+                    None
+                };
+                Some((operation.clone(), row.is_some(), result))
+            })
+            .collect();
+        for (operation, exists, result) in changes {
+            if !exists {
+                self.setting_changes.remove(&operation);
+                self.operations.remove(&operation);
+            } else if let Some(result) = result {
+                self.finish_setting(operation, result, cx);
+            }
+        }
+    }
+
+    pub fn rename(&mut self, key: Key, title: String, cx: &mut Context<Self>) {
+        self.operate(
+            &key.machine,
+            Operation::Rename(key.clone()),
+            Call::Rename(key.id, title),
+            cx,
+        );
+    }
+
+    pub fn archive(&mut self, key: Key, cx: &mut Context<Self>) {
+        self.operate(
+            &key.machine,
+            Operation::Archive(key.clone()),
+            Call::Core(Request::Archive { session: key.id }),
+            cx,
+        );
+    }
+
+    pub fn restore(&mut self, key: Key, cx: &mut Context<Self>) {
+        self.operate(
+            &key.machine,
+            Operation::Restore(key.clone()),
+            Call::Core(Request::Unarchive { session: key.id }),
+            cx,
+        );
+    }
+
+    pub fn mark_run_seen(&mut self, key: Key, cx: &mut Context<Self>) {
+        self.operate(
+            &key.machine,
+            Operation::SeeRun(key.clone()),
+            Call::SeeRun(key.id),
+            cx,
+        );
+    }
+
+    /// Opens the window that asks before this session is deleted.
+    pub fn ask_delete(&mut self, key: Key, cx: &mut Context<Self>) {
+        if self.deleting.is_none() && self.session(&key).is_some() {
+            self.deleting = Some(key);
+            cx.emit(Change::Layout);
+        }
+    }
+
+    /// The session in the open delete window.
+    pub fn deleting(&self) -> Option<&Key> {
+        self.deleting.as_ref()
+    }
+
+    pub fn close_delete(&mut self, cx: &mut Context<Self>) {
+        self.deleting = None;
+        cx.emit(Change::Layout);
+    }
+
+    /// Forgets the result of an action that the user has read.
+    pub fn forget(&mut self, operation: Operation, cx: &mut Context<Self>) {
+        if self.operation(&operation) != Some(&Delivery::Sending) {
+            self.operations.remove(&operation);
+            cx.emit(Change::Operation(operation));
+        }
+    }
+
+    /// Asks the daemon to compare the displayed session and warning before deleting.
+    pub fn delete_checked(
+        &mut self,
+        key: Key,
+        reviewed: SessionInfo,
+        unmerged: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if key.id != reviewed.id {
+            return;
+        }
+        self.operate(
+            &key.machine,
+            Operation::Delete(key.clone()),
+            Call::DeleteChecked(Box::new(reviewed), unmerged),
+            cx,
+        );
+    }
+
+    /// The news is enough to confirm the session has been deleted.
+    pub(super) fn confirm_deletions(
+        &mut self,
+        gone: impl Fn(&Key) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let deleted: Vec<_> = self
+            .operations
+            .iter()
+            .filter_map(|(operation, result)| {
+                let Operation::Delete(key) = operation else {
+                    return None;
+                };
+                (gone(key)
+                    && matches!(
+                        result,
+                        Delivery::Sending | Delivery::NotSent(Failure::NoAnswer)
+                    ))
+                .then(|| operation.clone())
+            })
+            .collect();
+        for operation in deleted {
+            self.set_operation(operation, Delivery::Sent, cx);
+        }
+    }
+
+    fn operate(
+        &mut self,
+        machine: &MachineId,
+        operation: Operation,
+        call: Call,
+        cx: &mut Context<Self>,
+    ) {
+        if self.operation(&operation) == Some(&Delivery::Sending) {
+            return;
+        }
+        self.set_operation(operation.clone(), Delivery::Sending, cx);
+        let task = self.call(machine, call, cx);
+        cx.spawn(async move |entity, cx| {
+            let reply = task.await;
+            let copy_stays = matches!(reply, Ok(Reply::DeletedExceptAgentCopy));
+            let result = done(reply);
+            let _ = entity.update(cx, |state, cx| {
+                let current = state.operation(&operation);
+                if current != Some(&Delivery::Sending)
+                    && !(copy_stays && current == Some(&Delivery::Sent))
+                {
+                    return;
+                }
+                let shown = if copy_stays {
+                    Delivery::DeletedExceptAgentCopy
+                } else {
+                    delivery(&result)
+                };
+                state.set_operation(operation.clone(), shown, cx);
+                if let (Operation::Stop(key), Err(error)) = (operation, result)
+                    && error != Failure::NoAnswer
+                {
+                    for question in state.stopping(&key) {
+                        state.keep_reason(key.clone(), question, error.clone(), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Forgets what was said before the state changed, and a stop when the work is `over`.
+    pub(super) fn forget_work(&mut self, over: bool, changed: impl Fn(&Key) -> bool) {
+        self.operations
+            .retain(|operation, delivery| match operation {
+                Operation::Stop(key) => !changed(key) || !over,
+                Operation::Drop(key) => !changed(key),
+                Operation::Continue(key) => !changed(key) || *delivery == Delivery::Sending,
+                Operation::Answer(key, _) => {
+                    !changed(key) || !matches!(delivery, Delivery::NotSent(_))
+                }
+                _ => true,
+            });
+    }
+
+    fn set_operation(&mut self, operation: Operation, delivery: Delivery, cx: &mut Context<Self>) {
+        self.operations.insert(operation.clone(), delivery);
+        cx.emit(Change::Operation(operation));
+    }
+
+    fn call(&self, machine: &MachineId, call: Call, cx: &Context<Self>) -> Task<Result<Reply>> {
+        let daemon = self.daemons.get(machine).cloned();
+        let executor = cx.background_executor().clone();
+        cx.background_executor().spawn(async move {
+            let daemon = daemon.ok_or(Failure::Offline)?;
+            request(daemon, call, executor).await
+        })
+    }
+}
+
+fn denied(ask: &Question) -> bool {
+    matches!(&ask.answer, Some(Some(answer))
+        if ask.choices.iter().any(|choice| !choice.allows && choice.id == *answer))
+}
+
+fn message_waits(rest: &Rest) -> bool {
+    let ending = Ending::new(rest.state, rest.reason.clone());
+    ending.waits.is_some()
+        && ending.text.is_some_and(|text| {
+            text.ends_with("It goes to the agent before your next one.")
+                || text.ends_with("They go to the agent before your next one.")
+        })
+}
+
+fn waiting_message() -> Failure {
+    Failure::Refused(Problem::other(
+        "another message waits. Choose Continue or Drop, then try again",
+    ))
+}
+
+/// Whether the next message goes to the agent at once. A message that still waits
+/// would go before it, and the daemon says so at the end of the reason.
+fn goes_first(rest: &Rest) -> bool {
+    const ENDS: [&str; 3] = [
+        "You stopped the agent.",
+        "The agent was done before you stopped it.",
+        "The agent stopped before it was done.",
+    ];
+    let more = rest.reason.as_deref().map_or(Some(""), |reason| {
+        ENDS.iter().find_map(|end| reason.strip_prefix(end))
+    });
+    rest.state == SessionState::Ready
+        && (more.is_some_and(|more| more.is_empty() || more.starts_with(" The job waits for you."))
+            || rest
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("You dropped what still waited: ")))
+}
+
+/// These refusals come after the daemon has checked for the original request.
+fn settles_attempt(problem: &Problem) -> bool {
+    matches!(problem, Problem::Busy | Problem::NotFound { .. })
+}
+
+fn done(reply: Result<Reply>) -> Result<()> {
+    match reply? {
+        Reply::Done | Reply::Session(_) | Reply::DeletedExceptAgentCopy => Ok(()),
+        _ => Err(Failure::UnexpectedReply),
+    }
+}
+
+fn delivery(result: &Result<()>) -> Delivery {
+    match result {
+        Ok(()) => Delivery::Sent,
+        Err(error) => Delivery::NotSent(error.clone()),
+    }
+}
+
+/// `Offline` means that no try reached the machine.
+async fn request(
+    daemon: Arc<dyn Daemon>,
+    call: Call,
+    executor: BackgroundExecutor,
+) -> Result<Reply> {
+    let end = executor.now() + TRY_FOR;
+    let mut failure = Failure::Offline;
+    loop {
+        let answer = call.send(daemon.as_ref()).fuse();
+        let timeout = executor.timer(call.patience()).fuse();
+        futures::pin_mut!(answer, timeout);
+        let result = select_biased! {
+            reply = answer => reply,
+            () = timeout => Err(Failure::NoAnswer),
+        };
+        let result = match result {
+            Ok(Reply::Problem(problem)) => Err(Failure::Refused(problem)),
+            other => other,
+        };
+        match result {
+            Err(Failure::Offline) => {}
+            Err(Failure::NoAnswer) => failure = Failure::NoAnswer,
+            Err(Failure::Refused(problem))
+                if failure == Failure::NoAnswer
+                    && matches!(call, Call::Core(Request::Start(_) | Request::Say { .. }))
+                    && !settles_attempt(&problem) =>
+            {
+                return Err(failure);
+            }
+            other => return other,
+        }
+        if !call.can_repeat() || executor.now() + PAUSE >= end {
+            return Err(failure);
+        }
+        executor.timer(PAUSE).await;
+    }
+}

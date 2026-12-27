@@ -1,0 +1,379 @@
+//! Drafts and the controls below the message box.
+
+use super::{ConversationPage, MARGIN, column, draft_key, rows::failure};
+use crate::pages::machine_icon;
+use essorun_blocks::{
+    attachments,
+    button::Button,
+    look::{Icon, TextStyle, colours},
+    menu::{Menu, MenuRow, MenuSide, MenuState},
+    message_box::{Labels, Layout, MessageBox, MessageEvent},
+    row_button::RowButton,
+};
+use essorun_core::api::Setting;
+use essorun_desktop::{
+    daemon::{Failure, Key},
+    state::{AppState, Delivery, MODEL, Operation, REASONING},
+};
+use gpui_kit::{
+    App, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
+    ParentElement, Styled, Subscription, TestSupportExt as _, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+
+pub(super) struct Composer {
+    input: Entity<MessageBox>,
+    menu: Entity<MenuState>,
+    enabled: bool,
+    knows_agent: bool,
+    _input: Subscription,
+    _menu: Subscription,
+}
+
+impl Composer {
+    pub fn new(
+        state: &Entity<AppState>,
+        key: &Key,
+        window: &mut Window,
+        cx: &mut Context<ConversationPage>,
+    ) -> Self {
+        let input = cx.new(|cx| {
+            MessageBox::new(
+                "message-box",
+                Layout::Conversation,
+                "Message",
+                "Write a message",
+                labels("Send"),
+                window,
+                cx,
+            )
+        });
+        let saved = state.read(cx).draft(&draft_key(key)).to_owned();
+        let held = state.read(cx).unconfirmed(&draft_key(key)).is_some();
+        input.update(cx, |input, cx| {
+            input.set_attachments_enabled(false, cx);
+            input.set_text(saved, window, cx);
+            if held {
+                input.hold_for_reply(window, cx);
+            }
+        });
+        let changes = cx.subscribe_in(&input, window, |page, input, event, _, cx| match event {
+            MessageEvent::Changed => {
+                let text = input.read(cx).draft(cx).text;
+                let key = draft_key(&page.key);
+                page.state
+                    .update(cx, |state, cx| state.set_draft(key, text, cx));
+            }
+            MessageEvent::Send(draft) => page.send(draft.text.clone(), cx),
+            _ => {}
+        });
+        let menu = cx.new(|cx| MenuState::new(cx));
+        let menu_updates = cx.observe(&menu, |_, _, cx| cx.notify());
+        Self {
+            input,
+            menu,
+            enabled: true,
+            knows_agent: false,
+            _input: changes,
+            _menu: menu_updates,
+        }
+    }
+
+    pub fn focus(&self, cx: &App) -> FocusHandle {
+        self.input.read(cx).focus_handle(cx)
+    }
+
+    pub fn restore(
+        &self,
+        state: &Entity<AppState>,
+        key: &Key,
+        window: &mut Window,
+        cx: &mut Context<ConversationPage>,
+    ) {
+        let key = draft_key(key);
+        let draft = state.read(cx).draft(&key);
+        if draft.is_empty() && state.read(cx).delivery(&key) == Some(&Delivery::Sent) {
+            self.input.update(cx, |input, cx| {
+                input.sent(window, cx);
+                if !input.draft(cx).text.is_empty() {
+                    input.set_text("", window, cx);
+                }
+            });
+        } else {
+            let text = draft.to_owned();
+            let held = state.read(cx).unconfirmed(&key).is_some();
+            self.input.update(cx, |input, cx| {
+                input.failed(cx);
+                if input.draft(cx).text != text {
+                    input.set_text(text, window, cx);
+                }
+                if held {
+                    input.hold_for_reply(window, cx);
+                }
+            });
+        }
+    }
+}
+
+pub(super) fn labels(send: &str) -> Labels {
+    Labels {
+        add_attachment: "Add pictures and files".into(),
+        send: send.to_owned().into(),
+        shelf: "Pictures and files".into(),
+        attachments: attachments::Labels {
+            picture: "Picture".into(),
+            unavailable: "Picture unavailable".into(),
+            remove_picture: "Remove picture".into(),
+            remove_file: "Remove file".into(),
+        },
+    }
+}
+
+impl ConversationPage {
+    fn send(&self, text: String, cx: &mut Context<Self>) {
+        let key = self.key.clone();
+        self.state.update(cx, |state, cx| state.say(key, text, cx));
+    }
+
+    pub(super) fn composer_view(
+        &mut self,
+        short: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let state = self.state.read(cx);
+        let draft = draft_key(&self.key);
+        let delivery = state.delivery(&draft).cloned();
+        let error = if delivery == Some(Delivery::Sending) {
+            None
+        } else if state.unconfirmed(&draft).is_some() {
+            Some("The machine did not confirm the message. Try again: it arrives only once.".into())
+        } else {
+            failure(delivery.as_ref())
+                .map(|reason| format!("Not sent. {reason}"))
+                .or_else(|| state.draft_not_sent(&draft).then(|| "Not sent.".into()))
+        }
+        .filter(|_| !state.draft(&draft).is_empty());
+        let machine = state.machine(&self.key.machine);
+        let machine_symbol = machine_icon(machine);
+        let machine = machine.map_or_else(|| "Machine".to_owned(), |machine| machine.name.clone());
+        let info = state.session(&self.key).map(|row| &row.session.info);
+        let values = info.map(|info| &info.settings);
+        let offered = state.agent_settings(&self.key.machine, self.agent_id(cx));
+        let settings = offered.and_then(|result| result.as_ref().ok());
+        let value = |category: &str| {
+            let setting = settings.and_then(|settings| {
+                settings
+                    .iter()
+                    .find(|setting| setting.category.as_deref() == Some(category))
+            });
+            let id = values
+                .and_then(|values| values.get(setting.map_or(category, |setting| &setting.id)));
+            let label = id
+                .or_else(|| setting.map(|setting| &setting.current))
+                .map(|id| {
+                    setting
+                        .and_then(|setting| setting.choices.iter().find(|choice| &choice.id == id))
+                        .map_or_else(|| id.clone(), |choice| choice.name.clone())
+                });
+            (setting, label)
+        };
+        let (model, model_name) = value(MODEL);
+        let (reasoning, effort) = value(REASONING);
+        let mode = state
+            .session(&self.key)
+            .and_then(|row| row.session.mode.clone())
+            .unwrap_or_else(|| "Permission mode".into());
+        let mode_icon = if mode == "YOLO" {
+            Icon::Unlock
+        } else {
+            Icon::Lock
+        };
+        let pending = [model, reasoning].into_iter().flatten().any(|setting| {
+            state.operation(&Operation::Set(self.key.clone(), setting.id.clone()))
+                == Some(&Delivery::Sending)
+        });
+        let setting_error = [model, reasoning]
+            .into_iter()
+            .flatten()
+            .find_map(|setting| {
+                let result = state.operation(&Operation::Set(self.key.clone(), setting.id.clone()));
+                match result {
+                    Some(Delivery::NotSent(Failure::NoAnswer)) => {
+                        Some("The change was not confirmed.".into())
+                    }
+                    _ => failure(result).map(|reason| format!("Setting kept. {reason}")),
+                }
+            });
+        let enabled = !pending && delivery != Some(Delivery::Sending) && info.is_some();
+        let fallback_model = model_name.clone().unwrap_or_else(|| "Model".into());
+        let opened = self.composer.menu.read(cx).is_open();
+        let mut menu = None;
+        if opened {
+            let mut rows = Menu::new("model-menu", "Model and reasoning", px(263.));
+            if let Some(model) = model {
+                rows = rows.heading(format!(
+                    "Models that {} offers on {machine}",
+                    self.agent(cx)
+                ));
+                rows = self.setting_rows(rows, model, cx);
+            }
+            if let Some(reasoning) = reasoning {
+                rows = rows.divider().heading("How much it thinks first");
+                rows = self.setting_rows(rows, reasoning, cx);
+            }
+            if settings.is_none() {
+                let message = offered
+                    .and_then(|reply| reply.as_ref().err())
+                    .map_or_else(|| "Loading models…".into(), ToString::to_string);
+                rows = rows.heading(message);
+                if offered.is_some() {
+                    rows = rows.row(
+                        MenuRow::new("retry-models", "Try again")
+                            .on_click(cx.listener(|page, _, _, cx| page.get_models(cx))),
+                    );
+                }
+            }
+            menu = Some(rows.overlay(&self.composer.menu));
+        }
+        if self.composer.enabled != enabled {
+            self.composer.enabled = enabled;
+            self.composer
+                .input
+                .update(cx, |input, cx| input.set_send_enabled(enabled, cx));
+        }
+        let c = colours(cx);
+        let wrapped = self.bounds.size.width > px(0.) && self.bounds.size.width < px(400.);
+        let trigger = RowButton::new("conversation-model", fallback_model.clone())
+            .when_some(effort, RowButton::detail)
+            .open(opened)
+            .disabled(pending)
+            .on_click(cx.listener(|page, _, window, cx| {
+                page.get_models(cx);
+                page.composer.menu.update(cx, |menu, cx| {
+                    menu.open_below(MenuSide::Right, px(6.), window, cx)
+                });
+            }));
+        column()
+            .id("conversation-composer")
+            .test_support()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .px(px(MARGIN))
+            .pb(px(if short { 0. } else { 22. }))
+            .gap(px(if short { 0. } else { 8. }))
+            .when_some(error, |footer, reason| {
+                footer.child(self.message_problem(reason, cx))
+            })
+            .when(delivery == Some(Delivery::Sending), |footer| {
+                footer.child(TextStyle::Text12.line("Sending…", c.text_quiet))
+            })
+            .when_some(setting_error, |footer, reason| {
+                footer.child(TextStyle::Text12.paragraph(reason, c.failed, Default::default()))
+            })
+            .children(self.reason_drafts(cx))
+            .child(self.composer.input.clone())
+            .child(
+                div()
+                    .id("conversation-options")
+                    .test_support()
+                    .flex()
+                    .when(wrapped, |row| row.flex_col())
+                    .justify_between()
+                    .min_w_0()
+                    .px(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .min_w_0()
+                            .gap(px(18.))
+                            .child(RowButton::new("machine", machine).icon(machine_symbol))
+                            .child(
+                                RowButton::new("permission-mode", mode)
+                                    .icon(mode_icon)
+                                    .open(false)
+                                    .disabled(true),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .min_w_0()
+                            .child(self.composer.menu.read(cx).anchor(trigger)),
+                    ),
+            )
+            .children(menu)
+    }
+
+    fn set_choice(&self, setting: &Setting, choice: String, cx: &mut Context<Self>) {
+        let key = self.key.clone();
+        self.state
+            .update(cx, |state, cx| state.set(key, setting, choice, cx));
+    }
+
+    fn setting_rows(&self, mut menu: Menu, setting: &Setting, cx: &Context<Self>) -> Menu {
+        let selected = self
+            .state
+            .read(cx)
+            .session(&self.key)
+            .and_then(|row| row.session.info.settings.get(&setting.id))
+            .unwrap_or(&setting.current);
+        for (index, choice) in setting.choices.iter().enumerate() {
+            let value = choice.id.clone();
+            let which = setting.clone();
+            menu = menu.row(
+                MenuRow::new(format!("{}-{index}", setting.id), choice.name.clone())
+                    .selected(&value == selected)
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.set_choice(&which, value.clone(), cx)
+                    })),
+            );
+        }
+        menu
+    }
+
+    /// The names of the agents come with the news of the machine, often after
+    /// the page is there. The row below the box also needs what the agent offers.
+    pub(super) fn meet_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.knows_agent {
+            return;
+        }
+        let Some(words) = self.agent_name(cx).map(|name| format!("Write to {name}")) else {
+            return;
+        };
+        self.composer.knows_agent = true;
+        self.composer
+            .input
+            .update(cx, |input, cx| input.set_placeholder(words, window, cx));
+        self.get_models(cx);
+    }
+
+    fn get_models(&self, cx: &mut Context<Self>) {
+        let agent = self.agent_id(cx).to_owned();
+        let machine = self.key.machine.clone();
+        self.state
+            .update(cx, |state, cx| state.ask_agent_settings(machine, agent, cx));
+    }
+
+    fn message_problem(&self, reason: String, cx: &Context<Self>) -> Div {
+        let c = colours(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                TextStyle::Text12
+                    .paragraph(reason, c.failed, Default::default())
+                    .flex_1(),
+            )
+            .child(
+                Button::new("retry-message", "Try again")
+                    .disabled(!self.composer.enabled)
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        let text = page.state.read(cx).draft(&draft_key(&page.key)).to_owned();
+                        page.send(text, cx);
+                    })),
+            )
+    }
+}

@@ -27,7 +27,7 @@ With the app, a user can:
 3. **Writing.** Can the message box handle all letters, different keyboards and a pasted picture?
 4. **Resources.** How much memory does the app use, how fast does it open, and how long does a build take?
 
-Step M1 answers these questions with a small program, the crate `crates/desktop-proof`. It is removed when M3 has replaced it. The answers go into `docs/results/mac-app-proof.md`, and the [limits](#how-each-step-is-checked) for the later steps come from its numbers. If one answer is bad, the work stops and the maintainer decides how to go on.
+Step M1 answered these questions with a small program. M3 has replaced and removed it. The answers are in the [results](../results/mac-app-proof.md), and the [limits](#how-each-step-is-checked) for the later steps come from its numbers. If one answer is bad, the work stops and the maintainer decides how to go on.
 
 ## How the app is built
 
@@ -130,11 +130,10 @@ The [UI page](../ui.md#not-decided-or-not-drawn) lists it. The builder makes it 
 
 ## Questions before each step
 
-They are in the [open questions](../open-questions.md). A step starts when the maintainer has answered its questions.
+They are in the [open questions](../open-questions.md). A step starts when the maintainer has answered its questions. Those of M3 are answered: [which sessions the list shows](../decisions/0067-recent-sessions-in-the-list.md), [how small a part can be](../decisions/0068-smallest-size-of-a-part.md), and [with which tabs the app opens](../decisions/0069-open-with-the-tabs-of-last-time.md).
 
 | Before | Questions |
 | --- | --- |
-| M3 | Which earlier sessions does the list on the left show? How small can a part be? Does the app open with the tabs of last time? |
 | M4 | When an agent cannot start, does the app offer another one? |
 | M5 | How does the work of a normal session become a commit? |
 | M6 | When does a job leave "Needs you"? Does a job have the buttons **Run now**, **Run again** and **Edit**? |
@@ -172,13 +171,16 @@ The phone apps, versions for Windows and Linux, moving a running session between
   - [GPUI Kit](https://github.com/longbridge/gpui-kit) 1.1, without its ready-made look. It brings GPUI 0.3, the text box, long lists, tabs and splitting, Markdown, and tools that click through a window and take pictures.
   - [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) 0.26. It understands what a program writes into a terminal, and Essorun draws it. The other option, [`libghostty-vt`](https://github.com/uzaaft/libghostty-rs), needs one more compiler.
 - This command opens the window with all building blocks: `cargo run -p essorun-blocks --features testing --example gallery`. It has to run in the folder `crates/blocks`, because the Mac app needs a newer Rust than the rest. After `--`, it accepts `--light`, `--group cards` for one group, and `--drawings <folder>` to show the drawings next to the blocks.
+- This command opens the app with the example daemon: `cargo run -p essorun-desktop --features example`, in the folder `crates/desktop`. After `--`, it accepts `--light`, `--dark`, `--entries 10000` for long conversations, and `--writing` for agents that write all the time. It keeps its tabs and texts in a folder of its own, `Essorun Example`.
+- This command measures the speed: `cargo test --release -p essorun-desktop --all-features measure_ -- --ignored --nocapture`.
+- The code of the terminal from M1 is in commit 555f492, in `crates/desktop-proof/src/terminal`. M7 can start from it.
 - The tests that make pictures need the graphics card, so they run only with `-- --include-ignored`. The check on GitHub leaves them out. With the variable `ESSORUN_PICTURES`, they save their pictures in that folder.
 - Dictation starts only in a real Mac app (`.app`), as the [proof](../results/mac-app-proof.md#tried-by-hand) showed. A test by hand that needs dictation has to use an `.app`.
 - The tools that click through the app are never in the installed version. With them, another program on the Mac could control the app.
 - The app never writes the text of a conversation into a log.
 - The libraries of the app are only for the Mac, so builds on Linux leave them out. On GitHub, the app gets a check of its own, which runs only when the app or a crate that it uses has changed. The general check leaves the app out.
 - The maintainer gives the drawings to the builder. Icons and status marks are used as SVG files from Figma. Pictures of the screens stay out of the repository, except the four on the UI page.
-- GPUI Kit has no smallest size that the app can choose for a part, and no double click on the line between two parts. The builder of M3 writes both in Essorun. The maintainer did not want to wait for GPUI Kit.
+- The parts and their lines are written in Essorun, because GPUI Kit has no smallest size that the app can choose, and no double click on the line between two parts.
 - Left to the builder: the names of modules, how the state is stored, and how the example daemon is written.
 
 ## Progress
@@ -186,8 +188,8 @@ The phone apps, versions for Windows and Linux, moving a running session between
 | Step | Status |
 | --- | --- |
 | M1. Proof | Done. The [results](../results/mac-app-proof.md) are written, and the libraries are [decided](../decisions/0065-gpui-kit-and-alacritty-terminal.md) |
-| M2. Building blocks | Built, and waits for the maintainer. What was not drawn is a [suggestion](../open-questions.md#apps) |
-| M3. Window | Not started |
+| M2. Building blocks | Done. What was not drawn is a [suggestion](../open-questions.md#apps) |
+| M3. Window | Built, and waits for the maintainer. What was not drawn is a [suggestion](../open-questions.md#apps) |
 | M4. Sessions | Not started |
 | M5. Changed files | Not started |
 | M6. Jobs | Not started |
