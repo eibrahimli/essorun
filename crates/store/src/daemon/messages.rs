@@ -20,8 +20,8 @@ use essorun_core::{
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    Change, DaemonStore, Safety, from_number, history, is_active, key, known_key, runs, save_state,
-    state, to_id,
+    Attached, Change, DaemonStore, Safety, attachments, from_number, history, is_active, key,
+    known_key, runs, save_state, state, to_id,
 };
 use crate::{Error, Result};
 
@@ -30,6 +30,7 @@ use crate::{Error, Result};
 #[must_use]
 pub struct Message {
     pub text: String,
+    pub files: Vec<Attached>,
     pub receipt: Receipt,
 }
 
@@ -72,6 +73,7 @@ impl DaemonStore {
         session: &Id,
         id: &Id,
         text: &str,
+        files: &[Id],
         next: &Change,
         at: Moment,
     ) -> Result<Said> {
@@ -80,19 +82,37 @@ impl DaemonStore {
                 return Ok(Said::NoSession);
             };
             if let Some((owner, old_text)) = find(db, id)? {
-                return Ok(if owner == key && old_text == text {
-                    Said::Again
-                } else {
-                    Said::IdInUse
-                });
+                let old_files = attachments::for_message(db, id)?;
+                return Ok(
+                    if owner == key
+                        && old_text == text
+                        && old_files.iter().map(|one| &one.id).eq(files)
+                    {
+                        Said::Again
+                    } else {
+                        Said::IdInUse
+                    },
+                );
             }
             if is_active(state(db, key)?) {
                 return Ok(Said::Busy);
             }
+            if !files.is_empty() && runs::state_of(db, key)?.is_some() {
+                return Err(Error::Attachment("a job cannot have attached files".into()));
+            }
             let sql = "INSERT INTO messages (id, session, text) VALUES (?, ?, ?)";
             db.execute(sql, params![id.as_str(), key, text])?;
+            let files = attachments::claim(db, id, files)?;
             db.execute("UPDATE sessions SET archived = 0 WHERE key = ?", [key])?;
-            history::append(db, key, &[Item::User { text: text.into() }], at)?;
+            history::append(
+                db,
+                key,
+                &[Item::User {
+                    text: text.into(),
+                    files,
+                }],
+                at,
+            )?;
             save_state(db, key, next, at)?;
             Ok(Said::New)
         })
@@ -146,12 +166,18 @@ impl DaemonStore {
             save_state(db, key, &Change::to(SessionState::Working), at)?;
             let sql = "SELECT newest FROM sessions WHERE key = ?";
             let after = db.query_row(sql, [key], |row| row.get(0))?;
+            let id = to_id(id)?;
+            let files = attachments::for_message(db, &id)?;
             let receipt = Receipt {
-                id: to_id(id)?,
+                id,
                 session: session.clone(),
                 after,
             };
-            Ok(Some(Message { text, receipt }))
+            Ok(Some(Message {
+                text,
+                files,
+                receipt,
+            }))
         })
     }
 
@@ -288,13 +314,7 @@ pub(super) fn ready(db: &Connection, key: i64) -> Result<Vec<String>> {
 }
 
 fn waiting(db: &Connection, key: i64, which: &'static str) -> Result<Vec<String>> {
-    let sql = format!(
-        "SELECT substr(text, 1, 1000) FROM messages
-         WHERE session = ?1 AND state = 'waiting' AND {which} ORDER BY number"
-    );
-    let mut all = db.prepare_cached(&sql)?;
-    let all = all.query_map([key], |row| row.get(0))?;
-    Ok(all.collect::<rusqlite::Result<_>>()?)
+    descriptions(db, key, "waiting", which)
 }
 
 /// The session to which a message belongs, and its text.
@@ -307,11 +327,39 @@ fn find(db: &Connection, message: &Id) -> Result<Option<(i64, String)>> {
 }
 
 pub(super) fn beginnings(db: &Connection, key: i64, state: &str) -> Result<Vec<String>> {
-    let sql = "SELECT substr(text, 1, 1000) FROM messages
-        WHERE session = ? AND state = ? ORDER BY number";
-    let mut all = db.prepare_cached(sql)?;
-    let all = all.query_map(params![key, state], |row| row.get(0))?;
-    Ok(all.collect::<rusqlite::Result<_>>()?)
+    descriptions(db, key, state, ALL)
+}
+
+fn descriptions(
+    db: &Connection,
+    key: i64,
+    state: &str,
+    which: &'static str,
+) -> Result<Vec<String>> {
+    let sql = format!(
+        "SELECT id, substr(text, 1, 1000) FROM messages
+         WHERE session = ?1 AND state = ?2 AND {which} ORDER BY number"
+    );
+    let mut all = db.prepare_cached(&sql)?;
+    let rows = all.query_map(params![key, state], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    rows.map(|row| {
+        let (id, text) = row?;
+        if !text.trim().is_empty() {
+            return Ok(text);
+        }
+        let names = attachments::for_message(db, &to_id(id)?)?
+            .into_iter()
+            .map(|file| file.info.name)
+            .collect::<Vec<_>>();
+        Ok(if names.is_empty() {
+            text
+        } else {
+            names.join(", ")
+        })
+    })
+    .collect()
 }
 
 pub(super) fn count(db: &Connection, key: i64, state: &str) -> Result<i64> {

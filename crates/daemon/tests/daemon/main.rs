@@ -16,3 +16,6 @@ mod sessions;
 mod stress;
 #[cfg(target_os = "linux")]
 mod systemd;
+
+#[path = "attachments.rs"]
+mod sessions_attachments;

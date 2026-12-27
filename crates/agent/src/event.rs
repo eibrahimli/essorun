@@ -232,6 +232,7 @@ impl Drop for PermissionAsk {
 /// the one that we set, it is killed at once.
 pub(crate) struct Guard {
     kind: AgentKind,
+    mode: &'static str,
     pid: i32,
     state: Mutex<GuardState>,
 }
@@ -245,9 +246,10 @@ struct GuardState {
 }
 
 impl Guard {
-    pub fn new(kind: AgentKind, pid: i32) -> Self {
+    pub fn new(kind: AgentKind, mode: &'static str, pid: i32) -> Self {
         Self {
             kind,
+            mode,
             pid,
             state: Mutex::default(),
         }
@@ -286,10 +288,10 @@ impl Guard {
     /// already killed.
     fn check(&self, mode: &str) -> bool {
         let mut state = self.state();
-        if !state.on || mode == session::mode(self.kind) {
+        if !state.on || mode == self.mode {
             return true;
         }
-        if session::narrower_modes(self.kind).contains(&mode) {
+        if session::narrower_modes(self.kind, self.mode).contains(&mode) {
             state.narrowed = true;
             return true;
         }

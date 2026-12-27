@@ -158,13 +158,27 @@ impl Follow {
 /// daemon knows its id, so the work is done only once.
 fn when_cut_off(request: &Request) -> Option<Trouble> {
     let repeat = match request {
-        Request::Say { id, session, .. } => {
-            format!("essorun say {} --repeat {id} \"...\"", session.short())
+        Request::AddFile { .. } => {
+            return Some(Trouble::text(
+                "the upload was cut off. Try the message again with the same files",
+            ));
         }
-        Request::Start(new) => format!(
-            "essorun start --project {} --agent {} --repeat {} \"...\"",
-            new.project, new.agent, new.id
-        ),
+        Request::Say {
+            id, session, files, ..
+        } => {
+            let hint = attachment_hint(files);
+            format!(
+                "essorun say {} --repeat {id} \"...\"{hint}",
+                session.short()
+            )
+        }
+        Request::Start(new) => {
+            let hint = attachment_hint(&new.files);
+            format!(
+                "essorun start --project {} --agent {} --repeat {} \"...\"{hint}",
+                new.project, new.agent, new.id
+            )
+        }
         Request::AddJob(_)
         | Request::RunJob { .. }
         | Request::PauseJob { .. }
@@ -172,6 +186,14 @@ fn when_cut_off(request: &Request) -> Option<Trouble> {
         _ => return None,
     };
     Some(Trouble::MayHaveArrived { repeat })
+}
+
+fn attachment_hint(files: &[Id]) -> &'static str {
+    if files.is_empty() {
+        ""
+    } else {
+        " (add the same --file arguments)"
+    }
 }
 
 async fn send(stream: &mut BufReader<UnixStream>, request: &Request) -> Result<()> {

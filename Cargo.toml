@@ -18,6 +18,7 @@ unused_must_use = "deny"
 all = { level = "deny", priority = -1 }
 
 [workspace.dependencies]
+base64 = "0.23"
 essorun-agent = { path = "crates/agent" }
 essorun-core = { path = "crates/core" }
 essorun-store = { path = "crates/store" }

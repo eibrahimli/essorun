@@ -1,17 +1,27 @@
 //! Starting the agent of a session and opening its conversation.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use essorun_agent::{
     Agent, AgentEvent, AgentKind, Error, OpenedSession, SessionLimits, Setting, StartOptions,
     StopReport, process,
 };
-use essorun_core::id::Id;
+use essorun_core::{api::SessionInfo, id::Id};
 use essorun_store::daemon::{Details, Program};
-use essorun_workspace::Project;
+use essorun_workspace::{Checkout, Project};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::{folders, hub::Hub, log, point};
+use super::prepare::{Git, workspace_of};
+use crate::{
+    folders,
+    hub::{Hub, OpenWorkspace},
+    log, point,
+};
 
 /// An open agent with its conversation.
 pub struct Live {
@@ -25,6 +35,8 @@ pub struct Live {
     programs: Vec<Program>,
     /// The agent did not know the old conversation, so this is a new one.
     pub began_again: bool,
+    /// Keeps new projects out of this workspace until the agent has stopped.
+    _workspace: Arc<OpenWorkspace>,
 }
 
 /// A choice of the user that the agent does not accept.
@@ -105,28 +117,51 @@ fn with_start_times(numbers: &[i32]) -> Vec<Program> {
 
 /// Starts the agent and opens the conversation, or continues it. The errors are
 /// texts for the user. When this is dropped, the agent is killed.
-pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
+pub async fn agent(hub: Arc<Hub>, git: Git, details: Details) -> Result<Live, String> {
     let info = &details.info;
     let text = |error: Error| error.to_string();
     let kind = AgentKind::from_id(&info.agent).ok_or("Essorun does not know this agent")?;
     // An agent does not always notice itself that its sandbox does not work.
     let command = hub.agent_for_session(kind).await?;
-    let project = open_project(&hub, &info.project, Needs::Nothing).await;
-    let project = project.map_err(|error| error.to_string())?;
     let start = details.start_commit.as_deref().unwrap_or_default();
     // From the commit and not from the workspace, which an agent can change.
-    let rules = project
-        .read(start, kind.rules_file())
+    let file = kind.rules_file();
+    let (rules, read_only) = if info.new_worktree {
+        let project = open_project(&hub, &info.project, Needs::Nothing).await;
+        let project = project.map_err(|error| error.to_string())?;
+        let rules = project.read(start, file).await;
+        let read_only = vec![project.git_folder.clone()];
+        let workspace = workspace_of(&details);
+        essorun_workspace::spawn(async move {
+            let _until_it_is_done = git.lock_owned().await;
+            project.protect_submodules(&workspace).await
+        })
         .await
+        .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
+        (rules, read_only)
+    } else {
+        let checkout = saved_checkout(&hub, &info.workspace).await?;
+        checkout
+            .check_for_nested_repositories()
+            .await
+            .map_err(|error| error.to_string())?;
+        (
+            checkout.read(&checkout.commit, file).await,
+            checkout.git_paths,
+        )
+    };
+    let rules = rules.map_err(|error| error.to_string())?;
+    let workspace = reserve_workspace(&hub, info, read_only).await?;
     let temp = hub.folders.temp(&info.id);
     folders::make(&temp).map_err(|error| error.to_string())?;
     let options = StartOptions {
         kind,
         limits: SessionLimits {
-            workspace: info.workspace.clone(),
+            workspace: workspace.folder.clone(),
             temp,
-            read_only: vec![project.git_folder],
+            read_only: workspace.read_only.clone(),
+            attached: Some(hub.folders.attachments()),
             hidden: vec![hub.folders.private()],
         },
         state: hub.folders.agents(),
@@ -145,6 +180,7 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
             set: BTreeMap::new(),
             programs,
             began_again,
+            _workspace: workspace,
         }),
         Err(error) => {
             let report = agent.stop().await;
@@ -152,6 +188,51 @@ pub async fn agent(hub: Arc<Hub>, details: Details) -> Result<Live, String> {
             Err(error)
         }
     }
+}
+
+async fn reserve_workspace(
+    hub: &Hub,
+    info: &SessionInfo,
+    read_only: Vec<PathBuf>,
+) -> Result<Arc<OpenWorkspace>, String> {
+    let workspace = Arc::new(OpenWorkspace {
+        session: info.id.clone(),
+        folder: info
+            .workspace
+            .canonicalize()
+            .map_err(|error| error.to_string())?,
+        read_only,
+    });
+    let mut open = hub.open_workspaces.lock().await;
+    let projects = hub
+        .database
+        .read(|store| store.projects())
+        .await
+        .map_err(|error| error.to_string())?;
+    for project in projects {
+        if project.name == info.project {
+            continue;
+        }
+        let folder = &project.folder;
+        // Check the saved path too, even when the folder is gone or has moved.
+        if workspace.exposes_project_folder(folder)
+            || folder
+                .canonicalize()
+                .is_ok_and(|real| workspace.exposes_project_folder(&real))
+            || Checkout::git_folders(folder)
+                .await
+                .is_ok_and(|paths| paths.iter().any(|path| workspace.exposes(path)))
+        {
+            return Err(format!(
+                "The project \"{0}\" or its Git folder is inside this workspace. \
+                 Work in a new worktree or remove the project with \"essorun project remove {0}\".",
+                project.name
+            ));
+        }
+    }
+    open.retain(|workspace| workspace.strong_count() > 0);
+    open.push(Arc::downgrade(&workspace));
+    Ok(workspace)
 }
 
 /// The value is true when a new conversation takes the place of an old one.
@@ -205,13 +286,17 @@ async fn may_begin_again(hub: &Hub, id: &Id) -> Result<bool, String> {
 pub enum NoProject {
     /// It can come back, when only its disk is not connected. The value is what
     /// we still know about it.
-    #[error(
-        "the project in {} is gone. It was deleted or moved, or its disk is not connected now",
-        .0.folder.display()
-    )]
+    #[error("{}", project_gone(&.0.folder))]
     Gone(Box<Project>),
     #[error("the project cannot be opened: {0}")]
     Other(String),
+}
+
+fn project_gone(folder: &Path) -> String {
+    format!(
+        "the project in {} is gone. It was deleted or moved, or its disk is not connected now",
+        folder.display()
+    )
 }
 
 /// What the project is opened for.
@@ -222,6 +307,37 @@ pub enum Needs {
     /// The session has its workspace already. It must stay usable when the user
     /// gives the main branch another name.
     Nothing,
+}
+
+/// A checkout is safe to open only when it is apart from Essorun's data.
+pub async fn checkout(hub: &Hub, folder: &Path) -> Result<Checkout, String> {
+    let folder = folder.canonicalize().map_err(|error| match error.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => project_gone(folder),
+        _ => error.to_string(),
+    })?;
+    let base = hub.folders.base();
+    if base.starts_with(&folder) || folder.starts_with(base) {
+        return Err("this project contains Essorun's own folder or is inside it".into());
+    }
+    let checkout = Checkout::open(&folder)
+        .await
+        .map_err(|error| error.to_string())?;
+    if checkout
+        .git_paths
+        .iter()
+        .any(|path| path.starts_with(base) || base.starts_with(path))
+    {
+        return Err("the project's Git data overlaps Essorun's own folder".into());
+    }
+    Ok(checkout)
+}
+
+pub async fn saved_checkout(hub: &Hub, folder: &Path) -> Result<Checkout, String> {
+    let checkout = checkout(hub, folder).await?;
+    if checkout.folder != folder {
+        return Err("the project's folder has moved".into());
+    }
+    Ok(checkout)
 }
 
 /// Finds the project of a session on the disk.

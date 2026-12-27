@@ -107,6 +107,7 @@ How many devices and machines you have, their public keys, who added or removed 
 
 **What stays possible:**
 
+- Every agent on a machine can read files you attached in other sessions on that machine.
 - Somebody with your unlocked phone can do everything that you can, until you remove it.
 - Somebody who controls the server **and** has a phone that you removed can still use a machine that has not heard of the removal. Essorun notices this only when the confirmation of that machine arrives.
 - The server can hold messages back. A new device cannot tell whether the newest ones are missing.
@@ -121,6 +122,14 @@ How many devices and machines you have, their public keys, who added or removed 
 ## Setup commands
 
 On a Mac, a project's setup command can ask a system service outside the sandbox to check HTTPS certificates.
+
+## Git in an agent's folder
+
+Essorun refuses to start an agent in the project's folder when its index or current commit lists a submodule, or another worktree of the same repository is inside it. In a separate worktree, Essorun marks submodules so that ordinary Git commands skip them. It reapplies the marks each time the agent starts. In a sparse checkout, Git would take the marks away again, so a separate worktree of a project with submodules always has all files.
+
+A separate clone inside the project can still be changed by an agent if neither Git nor Essorun lists it. If you run Git in that checkout, it can run programs from settings that the agent wrote there.
+
+Essorun leaves new embedded repositories out of its commits, and everything that is put in place of a submodule. A run names them, and Essorun warns before it deletes them with the session. If you run `git add -A` yourself, Git warns when it adds one. Later Git commands can then open it and run programs from its settings.
 
 ## Jobs that make a pull request
 

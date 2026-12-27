@@ -243,6 +243,8 @@ impl NewSessionPage {
         {
             let id = self.id().clone();
             let request = NewSession {
+                files: Vec::new(),
+                new_worktree: true,
                 id: id.clone(),
                 project: target.project,
                 agent: target.agent,

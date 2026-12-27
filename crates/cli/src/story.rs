@@ -120,11 +120,19 @@ impl Story {
 
     pub fn show(&mut self, entry: &Entry) {
         match &entry.item {
-            Item::User { text } => {
+            Item::User { text, files } => {
                 self.close();
                 // It is made safe first, because that can make new lines.
                 for line in clean::text(text).lines() {
                     screen::line(&format!("> {line}"));
+                }
+                for file in files {
+                    let name = clean::text(&file.name);
+                    screen::line(&format!(
+                        "  {name} ({} · {} bytes)",
+                        file.kind.label(),
+                        file.size
+                    ));
                 }
             }
             Item::Text { text } => self.text(Last::Text, text),
@@ -279,11 +287,16 @@ pub fn is_working(state: SessionState) -> bool {
 /// What this session is, and where the user finds the work of the agent.
 pub fn introduce(session: &SessionInfo) {
     let workspace = session.workspace.display().to_string();
+    let branch = if session.branch.is_empty() {
+        "Detached HEAD"
+    } else {
+        &session.branch
+    };
     for (what, text) in [
         ("Project:", session.project.as_str()),
         ("Agent:", &session.agent),
         ("State:", state_word(session.state)),
-        ("Branch:", &session.branch),
+        ("Branch:", branch),
         ("Workspace:", &workspace),
     ] {
         screen::line(&format!("{what:<10} {}", clean::line(text)));

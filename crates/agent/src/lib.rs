@@ -18,7 +18,7 @@ pub mod process;
 pub mod sandbox;
 mod session;
 
-pub use client::{Agent, AgentFeatures, StartOptions};
+pub use client::{Agent, AgentFeatures, PromptFile, StartOptions};
 pub use command::{AgentCommand, AgentKind, Installed, clean_environment};
 pub use delete::delete_copy;
 pub use error::{Error, Result};

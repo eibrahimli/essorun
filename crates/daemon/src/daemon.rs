@@ -18,6 +18,7 @@ use essorun_core::{
     id::Id,
 };
 use essorun_store::daemon::{Details, Planned, Recovery, Removed, Started};
+use essorun_workspace::Checkout;
 use tokio::{
     sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, oneshot, watch},
     task::JoinSet,
@@ -220,12 +221,52 @@ impl Daemon {
                 most,
             } => self.read(&session, after, most).await,
             Request::Follow { .. } => other("this line cannot be used to follow a session"),
-            Request::Say { id, session, text } => {
-                if let Some(refused) = check_message(&text) {
+            Request::AddFile {
+                id,
+                name,
+                size,
+                offset,
+                bytes,
+            } => {
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
+                use essorun_core::attachments::PIECE_BYTES;
+                use essorun_store::daemon::Piece;
+
+                if bytes.len() > PIECE_BYTES.div_ceil(3) * 4 {
+                    return other("a piece can have at most 1 MB");
+                }
+                let Ok(bytes) = STANDARD.decode(bytes) else {
+                    return other("the piece must be in base64");
+                };
+                let piece = Piece {
+                    id,
+                    name,
+                    size,
+                    offset,
+                    bytes,
+                };
+                self.hub
+                    .uploads
+                    .add(&self.hub, piece)
+                    .await
+                    .map_or_else(other, |()| Reply::Done)
+            }
+            Request::Say {
+                id,
+                session,
+                text,
+                files,
+            } => {
+                if let Some(refused) = check_message(&text, !files.is_empty()) {
                     return refused;
                 }
-                self.ask_session(&session, |reply| Command::Say { id, text, reply })
-                    .await
+                self.ask_session(&session, |reply| Command::Say {
+                    id,
+                    text,
+                    files,
+                    reply,
+                })
+                .await
             }
             Request::Answer {
                 session,
@@ -271,6 +312,7 @@ impl Daemon {
                 };
                 self.ask_session(&session, command).await
             }
+            Request::Rename { session, title } => self.rename(session, &title).await,
             Request::Archive { session } => self.archive(&session, true).await,
             Request::Unarchive { session } => self.archive(&session, false).await,
             Request::Delete { session, anyway } => {
@@ -294,6 +336,27 @@ impl Daemon {
             Request::RunJob { id, job } => self.run_job(id, job).await,
             Request::Runs { job, before, most } => self.runs(job, before, most).await,
             Request::RetryRun { run } => self.retry_run(run).await,
+        }
+    }
+
+    async fn rename(&self, session: Id, title: &str) -> Reply {
+        let title = match words::renamed_title(title) {
+            Ok(title) => title.to_owned(),
+            Err(reason) => return other(reason),
+        };
+        let id = session.clone();
+        let renamed = self
+            .hub
+            .database
+            .change(move |store| store.rename(&id, &title))
+            .await;
+        match renamed {
+            Ok(Some(info)) => {
+                self.hub.news.tell(&session);
+                Reply::Session(info)
+            }
+            Ok(None) => no_session(&session),
+            Err(error) => other(error),
         }
     }
 
@@ -343,6 +406,7 @@ impl Daemon {
         if let Err(reason) = check_project(&settings) {
             return other(reason);
         }
+        let mut open = self.hub.open_workspaces.lock().await;
         let hidden = [self.hub.folders.private()];
         let opened = essorun_workspace::Project::open(
             &settings.folder,
@@ -351,6 +415,25 @@ impl Daemon {
         );
         match opened.await {
             Ok(project) => {
+                open.retain(|workspace| workspace.strong_count() > 0);
+                if !open.is_empty() {
+                    let git = match Checkout::git_folders(&project.folder).await {
+                        Ok(paths) => paths,
+                        Err(error) => return other(error),
+                    };
+                    if let Some(workspace) =
+                        open.iter().filter_map(Weak::upgrade).find(|workspace| {
+                            workspace.exposes_project_folder(&project.folder)
+                                || git.iter().any(|path| workspace.exposes(path))
+                        })
+                    {
+                        return other(format!(
+                            "The project \"{}\" or its Git folder is inside an open session's workspace. \
+                             Run \"essorun archive {}\" first.",
+                            settings.name, workspace.session
+                        ));
+                    }
+                }
                 settings.folder = project.folder;
                 settings.main_branch = Some(project.main_branch);
             }
@@ -410,7 +493,7 @@ impl Daemon {
         if *self.hub.stopping.borrow() {
             return stopping();
         }
-        if let Some(refused) = check_message(&new.message) {
+        if let Some(refused) = check_message(&new.message, !new.files.is_empty()) {
             return refused;
         }
         if AgentKind::from_id(&new.agent).is_none() {
@@ -419,16 +502,31 @@ impl Daemon {
         if new.settings.contains_key("mode") {
             return other(essorun_agent::Error::ModeIsFixed);
         }
-        match self.hub.project(&new.project).await {
-            Ok(Some(_)) => {}
+        let settings = match self.hub.project(&new.project).await {
+            Ok(Some(settings)) => settings,
             Ok(None) => return not_found("project", &new.project),
             Err(error) => return other(error),
-        }
+        };
         let id = new.id.clone();
+        let (workspace, branch) = if new.new_worktree {
+            (
+                self.hub.folders.workspace(&id),
+                format!("essorun/session/{id}"),
+            )
+        } else {
+            match session::checkout(&self.hub, &settings.folder).await {
+                Ok(checkout) => (checkout.folder, checkout.branch),
+                Err(error) => return other(error),
+            }
+        };
+        let mut title = words::title(&new.message);
+        if title.is_empty() && !new.files.is_empty() {
+            title = "Attachments".into();
+        }
         let planned = Planned {
-            title: words::title(&new.message),
-            branch: format!("essorun/session/{id}"),
-            workspace: self.hub.folders.workspace(&id),
+            title,
+            branch,
+            workspace,
         };
         let started = self
             .hub
@@ -514,8 +612,8 @@ impl Follower {
     }
 }
 
-pub(crate) fn check_message(text: &str) -> Option<Reply> {
-    if text.trim().is_empty() {
+pub(crate) fn check_message(text: &str, has_files: bool) -> Option<Reply> {
+    if text.trim().is_empty() && !has_files {
         return Some(other("the message is empty"));
     }
     (text.len() > LONGEST_MESSAGE).then(|| {

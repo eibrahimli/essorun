@@ -359,6 +359,7 @@ impl Folder {
             workspace,
             temp,
             read_only: Vec::new(),
+            attached: None,
             hidden: vec![hidden],
         })
     }

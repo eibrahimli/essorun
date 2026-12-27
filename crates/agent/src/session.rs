@@ -7,6 +7,7 @@ use std::{
     io::ErrorKind,
     os::unix::fs::{DirBuilderExt, symlink},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use agent_client_protocol::v1::schema::Meta;
@@ -26,6 +27,9 @@ pub struct SessionLimits {
     /// would allow it. This is the Git folder of the project: with it, an agent
     /// could change the user's own branches. Essorun makes the commits.
     pub read_only: Vec<PathBuf>,
+    /// The folder with the files that the user attached to messages. The agent
+    /// may read them without a question, and never change them.
+    pub attached: Option<PathBuf>,
     /// Folders that the agent may not read, such as the keys of the daemon.
     pub hidden: Vec<PathBuf>,
 }
@@ -33,7 +37,7 @@ pub struct SessionLimits {
 impl SessionLimits {
     /// Makes sure that every limit means what it says. A limit that an agent
     /// understands in another way would be worse than none.
-    pub(crate) fn checked(&self, home: &Home) -> Result<Self> {
+    pub(crate) fn checked(&self, kind: AgentKind, home: &Home) -> Result<Self> {
         let all = |paths: &[PathBuf]| {
             paths
                 .iter()
@@ -44,23 +48,54 @@ impl SessionLimits {
             workspace: real(&self.workspace)?,
             temp: real(&self.temp)?,
             read_only: all(&self.read_only)?,
+            attached: self.attached.as_deref().map(real).transpose()?,
             hidden: all(&self.hidden)?,
         };
+        limits.read_only.extend(limits.attached.clone());
         if limits.hidden.is_empty() {
             return Err(Error::Limits("there is no hidden folder".into()));
-        }
-        // Codex would let the agent write to these.
-        for closed in limits.read_only.iter().chain(&limits.hidden) {
-            for open in [&limits.workspace, &limits.temp] {
-                if closed.starts_with(open) || open.starts_with(closed) {
-                    return Err(wrong(closed, "this folder and the workspace are not apart"));
-                }
-            }
         }
         for path in &home.private {
             limits.hidden.push(real(path)?);
         }
+        let overlaps = |one: &Path, other: &Path| one.starts_with(other) || other.starts_with(one);
+        for closed in &limits.hidden {
+            if overlaps(closed, &limits.workspace) || overlaps(closed, &limits.temp) {
+                return Err(wrong(
+                    closed,
+                    "this path and the workspace or temporary folder overlap",
+                ));
+            }
+        }
+        for closed in &limits.read_only {
+            if limits.workspace.starts_with(closed) || overlaps(closed, &limits.temp) {
+                return Err(wrong(
+                    closed,
+                    "this path would make a writable folder read only",
+                ));
+            }
+        }
+        if kind == AgentKind::ClaudeCode {
+            for path in limits
+                .protected_inside_workspace()
+                .chain(limits.attached.as_deref())
+            {
+                if text(path).contains(['(', ')']) {
+                    return Err(wrong(
+                        path,
+                        "Claude Code cannot have a safe rule for this path",
+                    ));
+                }
+            }
+        }
         Ok(limits)
+    }
+
+    fn protected_inside_workspace(&self) -> impl Iterator<Item = &Path> {
+        self.read_only
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|path| path.starts_with(&self.workspace))
     }
 }
 
@@ -96,9 +131,23 @@ pub struct OpenedSession {
 /// Codex gets the rules in a variable, and Linux limits the size of those.
 const MOST_RULES: usize = 48 * 1024;
 
+const CODEX_PROFILE: &str = "permission-profile:essorun";
+
+/// The connector offers a mode only for a profile that is in the settings file of
+/// Codex. What the profile really allows comes with each conversation, see
+/// [`codex`]. If that were missing one day, this one lets the agent change nothing.
+/// Codex refuses the file when it does not name a profile to start with.
+const CODEX_FILE: &str = "\
+default_permissions = \"essorun\"
+
+[permissions.essorun]
+extends = \":read-only\"
+";
+
 /// The mode in which an agent works freely inside its workspace.
-pub(crate) fn mode(kind: AgentKind) -> &'static str {
+pub(crate) fn mode(kind: AgentKind, limits: &SessionLimits) -> &'static str {
     match kind {
+        AgentKind::Codex if limits.protected_inside_workspace().next().is_some() => CODEX_PROFILE,
         AgentKind::Codex => "workspace-write",
         AgentKind::ClaudeCode => "acceptEdits",
     }
@@ -106,8 +155,9 @@ pub(crate) fn mode(kind: AgentKind) -> &'static str {
 
 /// Modes that an agent may choose by itself, for example to make a plan first.
 /// They allow less than [`mode`] and never more.
-pub(crate) fn narrower_modes(kind: AgentKind) -> &'static [&'static str] {
+pub(crate) fn narrower_modes(kind: AgentKind, mode: &str) -> &'static [&'static str] {
     match kind {
+        AgentKind::Codex if mode == CODEX_PROFILE => &[],
         AgentKind::Codex => &["read-only"],
         AgentKind::ClaudeCode => &["default", "plan"],
     }
@@ -156,6 +206,7 @@ impl Home {
         let mut env = Vec::new();
         if kind == AgentKind::Codex {
             link_login(&codex_login, &ours.join("auth.json"))?;
+            write_settings(&ours.join("config.toml")).map_err(Error::Start)?;
             env.push(("CODEX_HOME".into(), ours.into()));
         }
         Ok(Self { env, private })
@@ -167,6 +218,20 @@ impl Home {
     pub fn environment(&self) -> impl Iterator<Item = (OsString, OsString)> {
         self.env.iter().cloned()
     }
+}
+
+/// Codex can write into this file too, for example that it trusts a project. So
+/// each start makes it new. Another session may read it at the same moment.
+fn write_settings(file: &Path) -> std::io::Result<()> {
+    if fs::read(file).is_ok_and(|text| text == CODEX_FILE.as_bytes()) {
+        return Ok(());
+    }
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let new = file.with_extension(format!("{}-{number}", std::process::id()));
+    fs::write(&new, CODEX_FILE)?;
+    fs::rename(new, file)?;
+    Ok(())
 }
 
 /// Codex writes a new login through the link into the user's own file, and
@@ -203,7 +268,7 @@ pub(crate) fn environment(
     match kind {
         AgentKind::Codex => {
             let config = codex(limits, rules).to_string();
-            environment.push(("INITIAL_AGENT_MODE".into(), mode(kind).into()));
+            environment.push(("INITIAL_AGENT_MODE".into(), mode(kind, limits).into()));
             environment.push(("CODEX_CONFIG".into(), config.into()));
         }
         AgentKind::ClaudeCode => {
@@ -238,9 +303,9 @@ const CODEX_WITHOUT: [&str; 13] = [
 /// - The settings of the user could open the sandbox and start programs outside
 ///   of it: servers, hooks, rules that allow a command, and `notify`. Codex gets
 ///   a settings folder of its own instead ([`Home`]).
-/// - `sandbox_workspace_write` is what the connector sends with every message.
-/// - The profile is only there to hide folders. The connector replaces the rest
-///   of it with the values above.
+/// - For a separate worktree the connector sends `sandbox_workspace_write`.
+/// - When the workspace contains protected paths, the named mode sends its
+///   permission profile with every turn. The legacy mode has no such path rules.
 /// - Its connector trusts every project. A `.codex` folder in the project could
 ///   then start programs outside the sandbox. "untrusted" turns that off.
 /// - Everybody can use `/tmp`. The session gets a folder of its own instead.
@@ -276,6 +341,16 @@ fn codex(limits: &SessionLimits, rules: Option<&str>) -> Value {
         "projects": table(vec![(text(&limits.workspace), untrusted)]),
         "features": table(CODEX_WITHOUT.iter().map(off).collect()),
     });
+    if limits.protected_inside_workspace().next().is_some() {
+        config
+            .as_object_mut()
+            .unwrap()
+            .remove("sandbox_workspace_write");
+        let profile = &mut config["permissions"]["essorun"];
+        profile["filesystem"][":slash_tmp"] = json!("read");
+        profile["filesystem"][":tmpdir"] = json!("read");
+        profile["network"]["enabled"] = json!(false);
+    }
     if let Some(rules) = rules {
         config["developer_instructions"] = json!(introduce(AgentKind::Codex, rules));
     }
@@ -315,16 +390,18 @@ pub(crate) fn meta(kind: AgentKind, limits: &SessionLimits, rules: Option<&str>)
 /// That is why Essorun sends the text of it.
 fn claude_code(limits: &SessionLimits) -> Value {
     let hidden = limits.hidden.iter().map(|folder| text(folder));
-    let no_reading = limits
-        .hidden
-        .iter()
+    let rule = |tool: &str, path: &Path| {
         // Two slashes mean "from the root of the disk".
-        .flat_map(|path| {
-            [
-                format!("Read(/{})", text(path)),
-                format!("Read(/{}/**)", text(path)),
-            ]
-        });
+        [
+            format!("{tool}(/{})", text(path)),
+            format!("{tool}(/{}/**)", text(path)),
+        ]
+    };
+    let no_reading = limits.hidden.iter().flat_map(|path| rule("Read", path));
+    let no_editing = limits
+        .protected_inside_workspace()
+        .flat_map(|path| rule("Edit", path));
+    let reading = limits.attached.iter().flat_map(|path| rule("Read", path));
     let read_only = limits.read_only.iter().map(|folder| text(folder));
     // Claude Code itself opens this folder, which belongs to all projects.
     let read_only = read_only.chain(["~/.npm/_logs".into()]);
@@ -348,7 +425,8 @@ fn claude_code(limits: &SessionLimits) -> Value {
                 },
                 "permissions": {
                     "blockWritesOutsideWorkingDirectories": true,
-                    "deny": no_reading.collect::<Vec<_>>(),
+                    "allow": reading.collect::<Vec<_>>(),
+                    "deny": no_reading.chain(no_editing).collect::<Vec<_>>(),
                 },
             },
         } },
@@ -375,13 +453,14 @@ mod tests {
             workspace: make("workspace"),
             temp: make("temp"),
             read_only: vec![make("project/.git")],
+            attached: None,
             hidden: vec![make("keys")],
         };
         let home = Home {
             env: Vec::new(),
             private: vec![make("login")],
         };
-        let checked = |limits: &SessionLimits| limits.checked(&home);
+        let checked = |limits: &SessionLimits| limits.checked(AgentKind::Codex, &home);
         assert_eq!(checked(&good).unwrap().hidden.len(), 2);
 
         let link = base.path().join("link");
@@ -408,7 +487,7 @@ mod tests {
         bad(&|limits| limits.hidden = vec![make("keys[1]")]);
         bad(&|limits| limits.hidden = vec![make("workspace/keys")]);
         bad(&|limits| limits.hidden = vec![base.path().into()]);
-        bad(&|limits| limits.read_only = vec![make("workspace/fixed")]);
+        bad(&|limits| limits.read_only = vec![make("workspace")]);
         bad(&|limits| limits.read_only = vec![make("temp/fixed")]);
     }
 
@@ -430,6 +509,13 @@ mod tests {
         let link = state.join("codex/auth.json");
         assert_eq!(fs::read_link(&link).unwrap(), login);
         assert_eq!(home.env[0].0, "CODEX_HOME");
+        // Whatever Codex wrote into its settings is gone at the next start.
+        let settings = state.join("codex/config.toml");
+        assert_eq!(fs::read_to_string(&settings).unwrap(), CODEX_FILE);
+        fs::write(&settings, "[projects.\"/p\"]\ntrust_level = \"trusted\"\n").unwrap();
+        prepare().unwrap();
+        assert_eq!(fs::read_to_string(&settings).unwrap(), CODEX_FILE);
+        assert_eq!(fs::read_dir(state.join("codex")).unwrap().count(), 2);
 
         // A real file there would be a copy of the login. That must not happen.
         fs::remove_file(&link).unwrap();

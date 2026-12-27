@@ -17,6 +17,7 @@ fn row(
     SessionRow {
         session: Session {
             info: SessionInfo {
+                new_worktree: true,
                 id: key.id.clone(),
                 project: "shop".into(),
                 title: title.into(),

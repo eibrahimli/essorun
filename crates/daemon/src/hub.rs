@@ -1,7 +1,8 @@
 //! What all sessions share.
 
 use std::{
-    sync::{Arc, Mutex, PoisonError},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError, Weak},
     time::Duration,
 };
 
@@ -25,14 +26,35 @@ use crate::{
     limits::Limits,
     news::News,
     places::Places,
+    uploads::Uploads,
     workspaces::Workspaces,
 };
+
+pub struct OpenWorkspace {
+    pub session: Id,
+    pub folder: PathBuf,
+    pub read_only: Vec<PathBuf>,
+}
+
+impl OpenWorkspace {
+    pub fn exposes_project_folder(&self, folder: &Path) -> bool {
+        // Another name for the same checkout is fine if its Git marker is protected.
+        if folder == self.folder {
+            return self.exposes(&folder.join(".git"));
+        }
+        self.exposes(folder)
+    }
+
+    pub fn exposes(&self, path: &Path) -> bool {
+        path.starts_with(&self.folder) && !self.read_only.iter().any(|git| path.starts_with(git))
+    }
+}
 
 pub struct Hub {
     pub folders: Folders,
     pub limits: Limits,
     pub database: Database,
-    /// Only the jobs use it.
+    pub uploads: Uploads,
     pub clock: Arc<dyn Clock>,
     /// Rings when the next time of a job may have changed.
     pub jobs_changed: Notify,
@@ -42,6 +64,8 @@ pub struct Hub {
     pub places: Arc<Places>,
     /// For workspaces that are being made.
     pub preparing: Semaphore,
+    /// Adding a project and starting an agent must see the same projects.
+    pub open_workspaces: tokio::sync::Mutex<Vec<Weak<OpenWorkspace>>>,
     /// For a short start of an agent that gets no message, such as asking for
     /// its models. There is only one of these at a time, besides the others.
     pub short_visit: tokio::sync::Mutex<()>,

@@ -16,6 +16,7 @@ name = "essorun"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 clap.workspace = true
 essorun-core.workspace = true
 # Only to find the time zone of this machine.

@@ -16,6 +16,7 @@
 //! Every function needs only a moment, but it waits for the disk, so call it
 //! from a thread that may wait.
 
+mod attachments;
 mod history;
 mod jobs;
 mod messages;
@@ -39,6 +40,7 @@ use crate::{
     file::{self, Safety},
 };
 
+pub use attachments::{Attached, Discarded, Piece, unlink_uploads};
 pub use jobs::{Added, Changed, Decided, Plan, RunNow};
 pub use messages::{Message, MessageEnd, Receipt, Said};
 pub use programs::Program;
@@ -49,7 +51,11 @@ pub use sessions::{Details, Planned, Started};
 
 /// Each step leads to the next version. A step that was once released is never
 /// changed.
-const STEPS: [&str; 2] = [include_str!("tables-1.sql"), include_str!("tables-2.sql")];
+const STEPS: [&str; 3] = [
+    include_str!("tables-1.sql"),
+    include_str!("tables-2.sql"),
+    include_str!("tables-3.sql"),
+];
 
 /// The new state of a session, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]

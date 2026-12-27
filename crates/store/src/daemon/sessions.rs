@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use essorun_core::{
     api::{Item, Moment, NewSession, SessionInfo, SessionState},
@@ -49,7 +49,7 @@ const COLUMNS: &str = "id, project, agent, title, state, archived, created, chan
      workspace, newest, settings, start_commit, conversation, \
      EXISTS (SELECT 1 FROM messages WHERE session = sessions.key \
         AND state IN ('sending', 'done', 'unknown')), \
-     deleting, (SELECT id FROM runs WHERE session = sessions.key)";
+     deleting, (SELECT id FROM runs WHERE session = sessions.key), new_worktree";
 
 /// SQLite and our own words can both be wrong, so there are two kinds of errors.
 fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
@@ -61,6 +61,7 @@ fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
     let (start_commit, conversation) = (row.get(12)?, row.get(13)?);
     let (talked, deleting): (_, u32) = (row.get(14)?, row.get(15)?);
     let run: Option<String> = row.get(16)?;
+    let new_worktree = row.get(17)?;
     let build = || {
         Ok(Details {
             info: SessionInfo {
@@ -74,6 +75,7 @@ fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
                 changed: Moment(changed),
                 branch,
                 workspace: workspace.into(),
+                new_worktree,
                 run: run.map(to_id).transpose()?,
                 newest: to_number(newest),
                 settings: from_json(&settings)?,
@@ -104,7 +106,7 @@ pub(super) fn is_used(db: &Connection, id: &Id) -> Result<bool> {
 /// Two jobs can have the same name for Git and start at the same time. This adds
 /// a number to the name of the branch until no other session has it.
 pub(super) fn free_branch(db: &Connection, wanted: String) -> Result<String> {
-    let sql = "SELECT EXISTS (SELECT 1 FROM sessions WHERE branch = ?)";
+    let sql = "SELECT EXISTS (SELECT 1 FROM sessions WHERE new_worktree AND branch = ?)";
     let mut find = db.prepare_cached(sql)?;
     let (mut branch, mut number) = (wanted.clone(), 1);
     while find.query_row([&branch], |row| row.get(0))? {
@@ -124,8 +126,8 @@ pub(super) fn insert(
 ) -> Result<i64> {
     db.execute(
         "INSERT INTO sessions (id, project, agent, title, state, created, changed,
-            branch, workspace, settings)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9)",
+            branch, workspace, settings, new_worktree)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10)",
         params![
             new.id.as_str(),
             new.project,
@@ -136,6 +138,7 @@ pub(super) fn insert(
             planned.branch,
             planned.workspace.to_str().ok_or(Error::Unreadable)?,
             to_json(&new.settings)?,
+            new.new_worktree,
         ],
     )?;
     let key = db.last_insert_rowid();
@@ -146,6 +149,7 @@ pub(super) fn insert(
     let first = [
         Item::User {
             text: new.message.clone(),
+            files: super::attachments::claim(db, &new.id, &new.files)?,
         },
         Item::State {
             state: SessionState::Preparing,
@@ -202,6 +206,28 @@ impl DaemonStore {
         all.map(|one| Ok(one??.info)).collect()
     }
 
+    pub fn shares_checkout(&self, session: &Id, folder: &Path) -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM sessions WHERE workspace = ? AND id != ?
+            AND NOT new_worktree AND NOT archived AND NOT deleting)";
+        let folder = folder.to_str().ok_or(Error::Unreadable)?;
+        Ok(self
+            .db
+            .query_row(sql, params![folder, session.as_str()], |row| row.get(0))?)
+    }
+
+    pub fn rename(&mut self, session: &Id, title: &str) -> Result<Option<SessionInfo>> {
+        self.change(Safety::OnDisk, |db| {
+            let Some(key) = key(db, session)? else {
+                return Ok(None);
+            };
+            db.execute(
+                "UPDATE sessions SET title = ? WHERE key = ?",
+                params![title, key],
+            )?;
+            Ok(Some(info(db, key)?))
+        })
+    }
+
     /// The workspace is made now. Returns `true` when an earlier try did not
     /// come to an end, so that something may be left of it.
     pub fn start_preparing(&mut self, session: &Id) -> Result<bool> {
@@ -256,8 +282,8 @@ impl DaemonStore {
     pub fn set_branch(&mut self, session: &Id, branch: &str) -> Result<bool> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
-            let sql = "UPDATE sessions SET branch = ?1 WHERE key = ?2
-                AND NOT EXISTS (SELECT 1 FROM sessions WHERE branch = ?1 AND key != ?2)";
+            let sql = "UPDATE sessions SET branch = ?1 WHERE key = ?2 AND new_worktree
+                AND NOT EXISTS (SELECT 1 FROM sessions WHERE new_worktree AND branch = ?1 AND key != ?2)";
             Ok(db.execute(sql, params![branch, key])? == 1)
         })
     }

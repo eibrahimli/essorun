@@ -488,7 +488,7 @@ fn database_has(jobs: &Jobs, word: &str) -> bool {
 fn with_a_password(jobs: &Jobs) -> &'static str {
     let there = jobs.machine.home().join("remote.git");
     let real = format!(
-        "url.file://me:hunter2@localhost{}.insteadOf",
+        "url.file://me:hunter2-is-private@localhost{}.insteadOf",
         there.display()
     );
     let address = "https://github.com/ada/my-app.git";
@@ -498,7 +498,7 @@ fn with_a_password(jobs: &Jobs) -> &'static str {
         &format!("url.{}", there.display()),
     ]);
     jobs.git(&["config", &real, address]);
-    "hunter2"
+    "hunter2-is-private"
 }
 
 /// The address of the remote can hold a password.

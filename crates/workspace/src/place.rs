@@ -24,7 +24,7 @@ use crate::{
     git::{self, Git, Input, line, problem},
     newest::{Start, newest},
     remove_tree,
-    stage::{check_out, look},
+    stage::{LeftOut, check_out, is_sparse, look, mark_submodules},
     to_the_end,
     work::Work,
 };
@@ -58,17 +58,7 @@ pub async fn open(folder: &Path, main_branch: Option<&str>, hidden: &[PathBuf]) 
     if !folder.is_dir() {
         return Err(Error::NotAGitProject);
     }
-    // Only here Git looks for its folder, because this is the user's own one.
-    let ask = async |args: &[&str]| -> Result<Option<PathBuf>> {
-        let mut command = git::plain_command()?;
-        let settings = git::environment(Path::new(""), &[]);
-        command.envs(settings).env_remove("GIT_DIR");
-        command.args(args).current_dir(&folder);
-        let answer = git::run(command, Input::Nothing).await?;
-        let output = answer.output.strip_suffix(b"\n").unwrap_or(&answer.output);
-        let path = PathBuf::from(OsStr::from_bytes(output));
-        Ok(answer.status.success().then_some(path))
-    };
+    let ask = async |args: &[&str]| ask_here(&folder, args).await;
     let cannot = |reason: &str| Error::Git {
         what: "open the project",
         reason: reason.into(),
@@ -131,6 +121,142 @@ pub async fn open(folder: &Path, main_branch: Option<&str>, hidden: &[PathBuf]) 
         main_branch,
         hidden: hidden.to_vec(),
     })
+}
+
+/// Git discovers the checkout only for queries that need its own HEAD or paths.
+async fn ask_here(folder: &Path, args: &[&str]) -> Result<Option<PathBuf>> {
+    let answer = git_here(folder, args).await?;
+    let output = answer.output.strip_suffix(b"\n").unwrap_or(&answer.output);
+    let path = PathBuf::from(OsStr::from_bytes(output));
+    Ok(answer.status.success().then_some(path))
+}
+
+async fn git_here(folder: &Path, args: &[&str]) -> Result<git::Answer> {
+    let mut command = git::plain_command()?;
+    let settings = git::environment(Path::new(""), &[]);
+    command.envs(settings).env_remove("GIT_DIR");
+    git::local_only(&mut command);
+    command.args(args).current_dir(folder);
+    git::run(command, Input::Nothing).await
+}
+
+/// The state and Git paths of the user's checkout, found without changing it.
+pub struct Checkout {
+    pub folder: PathBuf,
+    pub branch: String,
+    pub commit: String,
+    pub git_paths: Vec<PathBuf>,
+    common: PathBuf,
+}
+
+impl Checkout {
+    /// The real Git folders of a checkout, without reading its branch or commit.
+    pub async fn git_folders(folder: &Path) -> Result<[PathBuf; 2]> {
+        let local = ask_here(folder, &["rev-parse", "--absolute-git-dir"]).await?;
+        let common = ask_here(
+            folder,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .await?;
+        let (Some(local), Some(common)) = (local, common) else {
+            return Err(Error::NotAGitProject);
+        };
+        Ok([local.canonicalize()?, common.canonicalize()?])
+    }
+
+    pub async fn open(folder: &Path) -> Result<Self> {
+        let folder = folder.canonicalize()?;
+        let marker = folder.join(".git");
+        let kind = marker.symlink_metadata()?.file_type();
+        // Keep the marker itself protected. A symlink would be resolved by
+        // the agent's path rules and leave the marker without that protection.
+        if !(kind.is_dir() || kind.is_file()) {
+            return Err(Error::NotAGitProject);
+        }
+        let ask = async |args: &[&str]| ask_here(&folder, args).await;
+        let top = ask(&["rev-parse", "--show-toplevel"]).await?;
+        if top.map(|top| top.canonicalize()).transpose()?.as_ref() != Some(&folder) {
+            return Err(Error::NotAGitProject);
+        }
+        let [local, common] = Self::git_folders(&folder).await?;
+        let head = ask(&["symbolic-ref", "--quiet", "HEAD"]).await?;
+        let branch = head.map_or_else(String::new, |head| {
+            let head = head.to_string_lossy();
+            head.strip_prefix("refs/heads/").unwrap_or(&head).to_owned()
+        });
+        let commit = ask(&["rev-parse", "--verify", "HEAD^{commit}"]).await?;
+        let commit =
+            commit.ok_or_else(|| other("the project's folder has no commit at HEAD".into()))?;
+        let mut git_paths = vec![marker, local, common.clone()];
+        git_paths.sort();
+        git_paths.dedup();
+        Ok(Self {
+            folder,
+            branch,
+            commit: commit.to_string_lossy().into_owned(),
+            git_paths,
+            common,
+        })
+    }
+
+    /// Checks the index, HEAD and Git's worktree list without opening a nested repository.
+    pub async fn check_for_nested_repositories(&self) -> Result<()> {
+        let list = async |what, args: &[&str]| {
+            let answer = git_here(&self.folder, args).await?;
+            if !answer.status.success() {
+                return Err(problem(what, &answer.errors));
+            }
+            Ok(answer.output)
+        };
+        let index = ["ls-files", "--stage", "-z"];
+        let head = ["ls-tree", "-r", "-z", "--full-tree", "HEAD"];
+        for args in [index.as_slice(), head.as_slice()] {
+            let listing = list("list the submodules", args).await?;
+            if let Some(path) = git::parts(&listing).find_map(git::gitlink_path) {
+                let path = OsStr::from_bytes(path);
+                return Err(other(format!(
+                    "The submodule {path:?} is inside the project's folder. Use a new worktree."
+                )));
+            }
+        }
+        let args = ["worktree", "list", "--porcelain", "-z"];
+        let listing = list("list the worktrees", &args).await?;
+        let mut entries = git::parts(&listing).peekable();
+        while let Some(entry) = entries.next() {
+            let Some(path) = entry.strip_prefix(b"worktree ") else {
+                continue;
+            };
+            if entries.next_if_eq(&b"bare".as_slice()).is_some() {
+                continue;
+            }
+            let path = Path::new(OsStr::from_bytes(path));
+            let real = match path.canonicalize() {
+                Ok(real) => real,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if let Ok(inside) = real.strip_prefix(&self.folder)
+                && !inside.as_os_str().is_empty()
+            {
+                return Err(other(format!(
+                    "The worktree {inside:?} is inside the project's folder. Use a new worktree."
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the project rules from a commit, where the agent cannot change them.
+    pub async fn read(&self, commit: &str, file: &str) -> Result<Option<String>> {
+        read_commit(&Git::local(&self.common), commit, file).await
+    }
 }
 
 /// The branch may be only on the remote until now.
@@ -210,7 +336,7 @@ pub async fn create(
         }
         Err(error) => {
             // The first problem is the one that the user has to know.
-            let _ = remove(project, &workspace).await;
+            let _ = remove_created(project, &workspace).await;
             Err(error)
         }
     }
@@ -223,7 +349,7 @@ async fn fill(
     files: Vec<PathBuf>,
 ) -> Result<()> {
     let what = "make the branch";
-    let own = own_folder(project, &workspace.folder)?.ok_or_else(|| not_ours(workspace))?;
+    let own = own_folder(project, &[&workspace.folder])?.ok_or_else(|| not_ours(workspace))?;
     // Git made it with the rights that it uses in the project.
     fs::set_permissions(&workspace.folder, fs::Permissions::from_mode(0o700))?;
     fs::write(own.join(BRANCH), &workspace.branch)?;
@@ -302,7 +428,7 @@ fn must_exist(project: &Project) -> Result<()> {
 
 /// The folder that Git has for a workspace. The workspace itself is not asked,
 /// because an agent can write there.
-fn own_folder(project: &Project, folder: &Path) -> Result<Option<PathBuf>> {
+fn own_folder(project: &Project, folders: &[&Path]) -> Result<Option<PathBuf>> {
     must_exist(project)?;
     let all = match fs::read_dir(project.git_folder.join("worktrees")) {
         Ok(all) => all,
@@ -316,7 +442,10 @@ fn own_folder(project: &Project, folder: &Path) -> Result<Option<PathBuf>> {
         };
         let text = text.strip_suffix(b"\n").unwrap_or(&text);
         let file = own.join(OsStr::from_bytes(text));
-        if file.parent().is_some_and(|parent| parent == folder) {
+        if file.parent().is_some_and(|parent| {
+            folders.contains(&parent)
+                || real(parent).is_ok_and(|parent| folders.contains(&parent.as_path()))
+        }) {
             return Ok(Some(own));
         }
     }
@@ -325,7 +454,7 @@ fn own_folder(project: &Project, folder: &Path) -> Result<Option<PathBuf>> {
 
 /// A workspace that we made, as Git knows it.
 fn find(project: &Project, workspace: &Workspace) -> Result<PathBuf> {
-    let own = own_folder(project, &real(&workspace.folder)?)?;
+    let own = own_folder(project, &[&real(&workspace.folder)?])?;
     let own = own.filter(|own| own.join(BRANCH).exists());
     own.ok_or_else(|| not_ours(workspace))
 }
@@ -339,9 +468,12 @@ fn other(text: String) -> Error {
 }
 
 pub async fn read(project: &Project, commit: &str, file: &str) -> Result<Option<String>> {
-    let what = "read a file of a commit";
     must_exist(project)?;
-    let git = Git::new(&project.git_folder);
+    read_commit(&Git::new(&project.git_folder), commit, file).await
+}
+
+async fn read_commit(git: &Git, commit: &str, file: &str) -> Result<Option<String>> {
+    let what = "read a file of a commit";
     let commit = format!("{commit}^{{commit}}");
     let args = ["rev-parse", "--verify", "--end-of-options", &commit];
     let commit = line(&git.run(what, &args).await?);
@@ -384,12 +516,23 @@ pub async fn submodules(project: &Project, commit: &str) -> Result<Vec<PathBuf>>
     let listing = Git::new(&project.git_folder)
         .run("list the submodules", &args)
         .await?;
-    let paths = git::parts(&listing).filter_map(|entry| {
-        let gitlink = entry.strip_prefix(b"160000 ")?;
-        let name = gitlink.splitn(2, |&byte| byte == b'\t').nth(1)?;
-        Some(PathBuf::from(OsStr::from_bytes(name)))
-    });
+    let paths = git::parts(&listing)
+        .filter_map(git::gitlink_path)
+        .map(|path| PathBuf::from(OsStr::from_bytes(path)));
     Ok(paths.collect())
+}
+
+pub async fn protect_submodules(project: &Project, workspace: &Workspace) -> Result<()> {
+    let own = find(project, workspace)?;
+    let has_submodules = mark_submodules(&own, &own.join("index"), &workspace.start, true).await?;
+    if has_submodules && is_sparse(&own).await? {
+        return Err(problem(
+            "keep the submodules closed",
+            b"the workspace is a sparse checkout. Run git sparse-checkout disable in it and try \
+              again",
+        ));
+    }
+    Ok(())
 }
 
 pub async fn unmerged(project: &Project, workspace: &Workspace) -> Result<Unmerged> {
@@ -420,7 +563,10 @@ pub async fn unmerged(project: &Project, workspace: &Workspace) -> Result<Unmerg
     let mut files = 0;
     if folder.symlink_metadata().is_ok() {
         let before = branch.unwrap_or_else(|| workspace.start.clone());
-        files = look(project, &folder, &own, &before).await?.count().await?;
+        files = look(project, &folder, &own, &workspace.start, &before)
+            .await?
+            .count()
+            .await?;
     }
     Ok(Unmerged { commits, files })
 }
@@ -464,7 +610,10 @@ pub async fn commit(
     let (tree, staged) = match saved {
         Some(mut state) => (work.on_parent(&mut state, &parent).await?, None),
         None => {
-            let staged = look(project, &folder, &own, &parent).await?.stage().await?;
+            let staged = look(project, &folder, &own, &workspace.start, &parent)
+                .await?
+                .stage()
+                .await?;
             if !staged.changed {
                 let _ = staged.finish(project, &parent).await;
                 return Ok(None);
@@ -478,6 +627,31 @@ pub async fn commit(
             return Ok(None);
         }
         work.keep_tree(&tree, &parent).await?;
+    }
+
+    // The trees are read from Git's objects. Neither the worktree nor a submodule is opened.
+    let links = [
+        "diff-tree",
+        "-r",
+        "--raw",
+        "--no-commit-id",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "-z",
+        &parent,
+        &tree,
+    ];
+    let changes = git
+        .run("check the submodules of the commit", &links)
+        .await?;
+    let changes_submodule = git::parts(&changes).step_by(2).any(|entry| {
+        let mut modes = entry.split(|&byte| byte == b' ');
+        modes.next() == Some(b":160000") || modes.next() == Some(b"160000")
+    });
+    if changes_submodule {
+        return Err(cannot(
+            "a submodule entry would change. Your work is still in the workspace".into(),
+        ));
     }
 
     // Saving a stop and writing the commit cannot overlap.
@@ -574,22 +748,27 @@ pub async fn end_work(project: &Project, workspace: &Workspace) -> Result<bool> 
     Ok(state.tree != work.start_tree().await?)
 }
 
-pub async fn left_out(
-    project: &Project,
-    workspace: &Workspace,
-    commit: &str,
-) -> Result<Vec<PathBuf>> {
+pub async fn left_out(project: &Project, workspace: &Workspace, commit: &str) -> Result<LeftOut> {
     let own = find(project, workspace)?;
     work(project, workspace, &own).left_out(commit).await
 }
 
-pub async fn remove(project: &Project, workspace: &Workspace) -> Result<()> {
+pub async fn remove(project: &Project, workspace: &Workspace, root: &Path) -> Result<()> {
+    let folder = removal_folder(workspace, root)?;
+    remove_owned(project, workspace, folder).await
+}
+
+/// Rolls back a workspace just returned by creation in this crate.
+pub(super) async fn remove_created(project: &Project, workspace: &Workspace) -> Result<()> {
+    remove_owned(project, workspace, workspace.folder.clone()).await
+}
+
+async fn remove_owned(project: &Project, workspace: &Workspace, folder: PathBuf) -> Result<()> {
     let what = "remove the workspace";
     let cannot = |reason: String| Error::Git { what, reason };
-    let folder = maybe_gone(workspace)?;
     let there = folder.symlink_metadata().ok();
     let worktrees = lock_worktrees(&project.git_folder).await;
-    let Some(own) = own_folder(project, &folder)? else {
+    let Some(own) = own_folder(project, &[&folder, &workspace.folder])? else {
         // It was removed before.
         return match there {
             None => Ok(()),
@@ -650,19 +829,36 @@ pub async fn remove(project: &Project, workspace: &Workspace) -> Result<()> {
     Ok(())
 }
 
-/// The folder of a workspace. It may be gone, together with the one above it.
-fn maybe_gone(workspace: &Workspace) -> Result<PathBuf> {
-    match real(&workspace.folder) {
-        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-            Ok(workspace.folder.clone())
-        }
-        folder => folder,
+/// Even when the project is missing, a removal needs a direct child of the
+/// trusted workspace root. Ancestors may be links, but the root and child
+/// themselves must be directories. Git may still record the old path after
+/// Essorun's data has moved.
+fn removal_folder(workspace: &Workspace, root: &Path) -> Result<PathBuf> {
+    let path = &workspace.folder;
+    let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
+        return Err(not_ours(workspace));
+    };
+    let real_root = root.canonicalize()?;
+    if !root.symlink_metadata()?.is_dir() {
+        return Err(not_ours(workspace));
+    }
+    match parent.canonicalize() {
+        Ok(parent) if parent == real_root => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound && path.is_absolute() => {}
+        Ok(_) => return Err(not_ours(workspace)),
+        Err(error) => return Err(error.into()),
+    }
+    let folder = real_root.join(name);
+    match folder.symlink_metadata() {
+        Ok(data) if data.is_dir() => Ok(folder),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(folder),
+        _ => Err(not_ours(workspace)),
     }
 }
 
-pub async fn forget(project: &Project, workspace: &Workspace) -> Result<()> {
-    let folder = maybe_gone(workspace)?;
-    match own_folder(project, &folder) {
+pub async fn forget(project: &Project, workspace: &Workspace, root: &Path) -> Result<()> {
+    let folder = removal_folder(workspace, root)?;
+    match own_folder(project, &[&folder, &workspace.folder]) {
         Ok(None) | Err(Error::ProjectGone(_)) => {}
         Ok(Some(_)) => {
             return Err(other(format!(

@@ -335,10 +335,12 @@ impl Machine {
 
     pub fn new_session(&self, message: &str) -> NewSession {
         NewSession {
+            files: Vec::new(),
             id: Id::random(),
             project: "my-app".into(),
             agent: "codex".into(),
             message: message.into(),
+            new_worktree: true,
             settings: Default::default(),
         }
     }
@@ -353,6 +355,7 @@ impl Machine {
 
     pub fn try_to_say(&self, session: &Id, text: &str) -> Reply {
         self.ask(Request::Say {
+            files: Vec::new(),
             id: Id::random(),
             session: session.clone(),
             text: text.into(),
@@ -507,7 +510,7 @@ pub fn story(history: &[Entry]) -> Vec<String> {
                 continue;
             }
             Item::Text { text } => format!("text: {text}"),
-            Item::User { text } => format!("user: {text}"),
+            Item::User { text, .. } => format!("user: {text}"),
             Item::Thought { text } => format!("thought: {text}"),
             Item::Tool(step) => format!("tool: {step:?}"),
             Item::Plan { steps } => format!("plan: {steps:?}"),

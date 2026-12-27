@@ -13,7 +13,7 @@ use essorun_core::{
 
 use crate::{
     arguments::{AddProject, Arguments, Command, ConnectorsCommand, ProjectCommand, Start},
-    connectors,
+    attachments, connectors,
     line::{Line, Result, Trouble},
     open::{self, Options},
     question::Question,
@@ -38,12 +38,32 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             session,
             message,
             repeat,
+            files,
         } => {
-            let session = tool.find(&session).await?.id;
+            let info = tool.find(&session).await?;
+            let repeats = repeat.is_some();
+            let id = repeat.unwrap_or_else(Id::random);
+            let files = if !files.is_empty() && story::is_working(info.state) {
+                if !repeats {
+                    return Err(Problem::Busy.into());
+                }
+                // A repeat may already have reached the daemon. The file ids
+                // are the same, so the daemon can acknowledge it without an upload.
+                (0..files.len())
+                    .map(|position| essorun_core::attachments::file_id(&id, position))
+                    .collect()
+            } else {
+                if !files.is_empty() && info.run.is_some() {
+                    return Err(Problem::other("a job cannot have attached files").into());
+                }
+                attachments::upload(&tool.line, &id, files).await?
+            };
+            let session = info.id;
             let request = Request::Say {
-                id: repeat.unwrap_or_else(Id::random),
+                id,
                 session: session.clone(),
                 text: message,
+                files,
             };
             let done = format!(
                 "Sent. See the answer with: essorun open {}",
@@ -83,6 +103,25 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             };
             let session = session.id;
             tool.simply(Request::Cancel { session }, done).await
+        }
+        Command::Rename { session, name } => {
+            let session = tool.find(&session).await?.id;
+            let reply = tool
+                .line
+                .ask(&Request::Rename {
+                    session,
+                    title: name,
+                })
+                .await?;
+            let Reply::Session(info) = &reply else {
+                return Err(strange());
+            };
+            if tool.json {
+                screen::json(&reply);
+            } else {
+                screen::line(&format!("The session is now named \"{}\".", info.title));
+            }
+            Ok(())
         }
         Command::Archive { session } => {
             let session = tool.find(&session).await?.id;
@@ -200,11 +239,14 @@ impl Tool {
 
     async fn start(&self, start: Start) -> Result<()> {
         let id = start.repeat.unwrap_or_else(Id::random);
+        let files = attachments::upload(&self.line, &id, start.files).await?;
         let request = Request::Start(NewSession {
             id: id.clone(),
             project: start.project,
             agent: start.agent,
             message: start.message,
+            files,
+            new_worktree: !start.no_new_worktree,
             settings: start.set.into_iter().collect::<BTreeMap<_, _>>(),
         });
         let reply = self.line.ask(&request).await?;

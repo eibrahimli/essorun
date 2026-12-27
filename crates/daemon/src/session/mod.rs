@@ -1,17 +1,16 @@
 //! One session: its workspace, its agent and the messages to it.
 //!
-//! A task of its own takes care of each session, and only this task changes it.
-//! Requests come to it one after the other, so two devices never disturb each
-//! other.
+//! A task of its own takes care of the work of each session. Requests about
+//! its work come to it one after the other.
 //!
 //! # A message never reaches the agent twice, and finished work is never lost
 //!
 //! Three rules make this true:
 //!
-//! 1. **The text can be taken only once.** A message is `waiting` in the
-//!    database. `take_message` is the only way to get its text, and before it
-//!    returns the text, `sending` is written on the disk. From then on the
-//!    message can never be taken again.
+//! 1. **Only one send can be attempted.** A message is `waiting` in the
+//!    database. `take_message` returns its text and file references only after
+//!    it saves `sending` on disk. A message can go back to `waiting` only
+//!    when we know it never left the daemon.
 //! 2. **When we do not know, we do not send.** A new daemon turns every
 //!    `sending` into `unknown`, and nothing leads back from there. The user sees
 //!    "interrupted" and decides.
@@ -23,23 +22,24 @@
 //!
 //! | It dies ... | On the disk | The next start |
 //! | --- | --- | --- |
-//! | before the new session or message is saved | nothing | nothing. The device got no answer and asks again with the same id |
-//! | after that, before the device gets the answer | `waiting` | sends the message. When the device asks again, the id is known, so nothing happens twice |
+//! | between pieces of an upload, or before the message is saved | no message, only any unclaimed uploads | removes those uploads. The device can upload them again from offset zero |
+//! | after the message is saved, before the device gets the answer | `waiting` and its complete files | sends the message. When the device asks again, the id is known, so nothing happens twice |
 //! | while the workspace is made or the setup runs | `waiting`, no start commit | ends what still runs, removes the half workspace and makes a new one. No agent was in it yet |
 //! | while the agent starts, or before its conversation is saved | `waiting` | starts the agent again. An empty conversation may stay behind |
-//! | after `sending` is saved, before the text is sent | `sending` | `unknown`. The agent never got it, but nobody can know that. The user is told |
+//! | after `sending` is saved, before the prompt is sent | `sending` and its files | `unknown`. The user is told that the message may have arrived |
 //! | while the agent works | `sending`, and the answer up to 300 ms ago | `unknown`. The workspace and this part of the answer are kept |
 //! | while a question waits, or after its answer is saved | `sending` | `unknown`, and the question is closed without an answer |
 //! | after the agent is done, before that is saved | `sending` | `unknown`. The work is in the workspace |
 //! | after `done` is saved | `done` | nothing to do |
-//! | while the session is deleted | marked as "deleting" | goes on with deleting. Nothing is sent |
+//! | while the session is deleted | marked as "deleting", with file rows until the files are gone | goes on with deleting. Nothing is sent |
 //!
 //! With `kill -9` nothing that was saved is lost. A power cut can also lose the
 //! last pieces of an answer, because these are not forced onto the disk one by
-//! one. It cannot lose `sending`, `done` or a new message.
+//! one. It cannot lose `sending`, `done` or a new message and its files.
+//! A file that cannot be read leaves the message waiting and the user is told.
 //!
 //! Before anything is sent, a new daemon ends all programs of the old one, so
-//! two agents never work in the same workspace.
+//! a recovered session does not get a second agent.
 //!
 //! An agent that ends or hangs while the daemon goes on is the same case: the
 //! message becomes `unknown`.
@@ -73,16 +73,23 @@ mod prepare;
 mod run;
 mod turn;
 
-use std::{pin::pin, sync::Arc};
+pub(crate) use open::checkout;
 
-use essorun_agent::{AgentEvent, TurnEnd};
+use std::{
+    io::{self, Read},
+    path::Path,
+    pin::pin,
+    sync::Arc,
+};
+
+use essorun_agent::{AgentEvent, PromptFile, TurnEnd};
 use essorun_core::{
     api::{Item, Moment, Problem, Reply, RunState, SessionState},
     id::Id,
 };
 use essorun_store::{
     Result,
-    daemon::{Change, DaemonStore, Details, Retried, Run, RunChange, Said},
+    daemon::{Attached, Change, DaemonStore, Details, Retried, Run, RunChange, Said},
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -118,6 +125,7 @@ pub enum Command {
     Say {
         id: Id,
         text: String,
+        files: Vec<Id>,
         reply: Answer,
     },
     Answer {
@@ -495,10 +503,15 @@ impl Session {
     async fn answer_at_rest(&mut self, command: Command) -> Option<Next> {
         match command {
             Command::Go => return Some(Next::Work),
-            Command::Say { id, text, reply } => {
+            Command::Say {
+                id,
+                text,
+                files,
+                reply,
+            } => {
                 return self
                     .start_work(reply, move |store, session, next, now| {
-                        store.say(session, &id, &text, next, now)
+                        store.say(session, &id, &text, &files, next, now)
                     })
                     .await;
             }
@@ -769,15 +782,19 @@ impl Session {
                 // The store refuses it, because the session is busy.
                 self.retry(reply).await;
             }
-            Command::Say { id, text, reply } => {
+            Command::Say {
+                id,
+                text,
+                files,
+                reply,
+            } => {
                 let session = self.id.clone();
                 let next = Change::to(SessionState::Working);
                 // The store knows whether it is an old request. A new one is
                 // refused there, because the session is busy.
-                let said = self
-                    .hub
-                    .database
-                    .change(move |store| store.say(&session, &id, &text, &next, Moment::now()));
+                let said = self.hub.database.change(move |store| {
+                    store.say(&session, &id, &text, &files, &next, Moment::now())
+                });
                 tell(reply, reply_to_say(said.await, &self.id));
             }
             Command::Answer { reply, .. } => tell(reply, problem(Problem::QuestionGone)),
@@ -951,7 +968,28 @@ impl Session {
             };
             point("sending-saved");
             let live = self.live.as_ref().ok_or(Break::Broken)?;
-            if let Err(error) = live.agent.send(&message.text).await {
+            let mut files = Vec::new();
+            if !message.files.is_empty() {
+                let root = self.hub.folders.attachments();
+                let images = live.agent.features().accepts_images;
+                let made =
+                    tokio::task::spawn_blocking(move || prompt_files(&root, message.files, images))
+                        .await;
+                let Ok(Ok(prompt)) = made else {
+                    self.debts.add(
+                        Owed::GiveBack {
+                            message: message.receipt,
+                        },
+                        0,
+                    );
+                    self.settle_patiently().await?;
+                    return Err(Break::Failed(
+                        "An attached file could not be read. The message was not sent.".into(),
+                    ));
+                };
+                files = prompt;
+            }
+            if let Err(error) = live.agent.send_with_files(&message.text, files).await {
                 // An error means that the text never left us.
                 let message = message.receipt;
                 self.debts.add(Owed::GiveBack { message }, 0);
@@ -1048,7 +1086,7 @@ impl Session {
                 let reused = self.patiently(step).await?.map_err(Break::Failed)?;
                 self.note_last_picture(reused);
             }
-            let step = open::agent(self.hub.clone(), details.clone());
+            let step = open::agent(self.hub.clone(), self.git.clone(), details.clone());
             let live = self.patiently(step).await?.map_err(Break::Failed)?;
             if live.began_again {
                 self.collector.push(notice(
@@ -1176,11 +1214,35 @@ fn reply_to_say(said: Result<Said>, session: &Id) -> Reply {
         )),
         Ok(Said::NoSession) => no_session(session),
         Ok(Said::NothingWaits) => problem(Problem::other("no message waits in this session")),
+        Err(essorun_store::Error::Attachment(reason)) => problem(Problem::other(reason)),
         Err(error) => {
             log::store("a message could not be saved", &error);
             problem(Problem::other(error))
         }
     }
+}
+
+fn prompt_files(root: &Path, files: Vec<Attached>, images: bool) -> io::Result<Vec<PromptFile>> {
+    files
+        .into_iter()
+        .map(|attached| {
+            let file = attached.open(root)?;
+            let size = attached.info.size;
+            if let Some(mime_type) = attached.info.kind.mime_type().filter(|_| images) {
+                let mut bytes = Vec::new();
+                file.take(size + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 != size {
+                    return Err(io::Error::from(io::ErrorKind::InvalidData));
+                }
+                return Ok(PromptFile::Image { bytes, mime_type });
+            }
+            let path = attached.path(root);
+            Ok(PromptFile::Link {
+                name: attached.info.name,
+                path,
+            })
+        })
+        .collect()
 }
 
 pub fn no_session(session: &Id) -> Reply {
@@ -1222,6 +1284,45 @@ async fn at(moment: Option<Instant>) {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attachments_as_links_are_opened_without_reading_their_bytes() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        use essorun_core::api::{FileInfo, FileKind};
+
+        use super::{Attached, Id, PromptFile, prompt_files};
+
+        let root = tempfile::tempdir().unwrap();
+        let size = 6 * 1024 * 1024;
+        let attached = Attached {
+            id: Id::random(),
+            info: FileInfo {
+                name: "notes.bin".into(),
+                size,
+                kind: FileKind::File,
+            },
+        };
+        let path = attached.path(root.path());
+        fs::File::create(&path).unwrap().set_len(size).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let read = || {
+            let stats = fs::read_to_string("/proc/thread-self/io").unwrap();
+            stats
+                .lines()
+                .find_map(|line| line.strip_prefix("rchar: "))
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let before = read();
+        let files = prompt_files(root.path(), vec![attached], true).unwrap();
+        let bytes = read() - before;
+        assert!(bytes < size, "read {bytes} bytes for a {size}-byte link");
+        assert!(matches!(&files[..], [PromptFile::Link { path: file, .. }] if *file == path));
+    }
 
     use super::*;
 

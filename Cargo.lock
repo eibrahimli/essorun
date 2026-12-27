@@ -1992,6 +1992,7 @@ name = "essorun-agent"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "base64 0.23.1",
  "essorun-fake-agent",
  "futures",
  "nix",
@@ -2017,6 +2018,7 @@ dependencies = [
 name = "essorun-cli"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "clap",
  "essorun-core",
  "essorun-daemon",
@@ -2053,6 +2055,7 @@ dependencies = [
 name = "essorun-daemon"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "clap",
  "essorun-agent",
  "essorun-core",
@@ -2086,7 +2089,9 @@ dependencies = [
 name = "essorun-fake-agent"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -2108,6 +2113,7 @@ name = "essorun-store"
 version = "0.1.0"
 dependencies = [
  "essorun-core",
+ "nix",
  "rusqlite",
  "serde",
  "serde_json",
