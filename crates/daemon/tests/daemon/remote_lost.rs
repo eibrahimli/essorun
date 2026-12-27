@@ -187,6 +187,20 @@ async fn a_list_of_a_newer_version_stops_commands_only_until_the_update() {
     s.device.ready(&daemon).await;
 }
 
+fn restore_backup(file: &Path, backup: &[u8]) {
+    // The stopped daemon can have left a WAL from after the backup.
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = file.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        match std::fs::remove_file(sidecar) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("could not clear the test database sidecar: {error}"),
+        }
+    }
+    std::fs::write(file, backup).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_machine_from_an_old_backup_never_mixes_two_histories() {
     let mut s = setup().await;
@@ -213,10 +227,7 @@ async fn a_machine_from_an_old_backup_never_mixes_two_histories() {
     copied(&mut s, &daemon, &id).await;
     let on_server = s.device.entries(&daemon, &id, 0).await;
     assert!(s.machine.stop().0.success());
-    for more in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{more}", file.display()));
-    }
-    std::fs::write(&file, backup).unwrap();
+    restore_backup(&file, &backup);
     s.relay.offline(true);
     s.machine.start();
     // The machine writes more than the server ever had.
@@ -302,9 +313,10 @@ async fn a_daemon_backup_with_only_the_state_behind_is_also_detected() {
     })
     .await;
     assert!(s.machine.stop().0.success());
-    std::fs::write(&file, backup).unwrap();
+    restore_backup(&file, &backup);
     s.relay.offline(true);
     s.machine.start();
+    assert!(!s.machine.info(&id).archived);
     let newest = s.machine.info(&id).newest;
     assert_eq!(
         s.machine.ask(Request::Archive {
@@ -360,7 +372,7 @@ async fn an_inventory_followed_by_failure_does_not_reset_the_retry_delay() {
     let id = s.machine.start_session("say never copied while closed");
     s.machine.wait_for(&id, SessionState::Ready);
     assert!(s.machine.stop().0.success());
-    s.relay.close_for(Kind::Envelope);
+    s.relay.close_for(Some(Kind::Envelope));
     let before = s.relay.count(Kind::Inventory);
     s.relay.offline(false);
     s.machine.start();
@@ -379,6 +391,36 @@ async fn an_inventory_followed_by_failure_does_not_reset_the_retry_delay() {
     })
     .await;
     assert!(ended.is_err(), "the daemon reset its retry delay");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_healthy_idle_copy_check_resets_the_retry_delay() {
+    let mut s = setup().await;
+    s.device.pair(&s.socket, s.address).await;
+    s.relay.close_for(Some(Kind::Confirm));
+    let confirms = s.relay.count(Kind::Confirm);
+    s.device.change(Edit::Refresh).await;
+    until(
+        "three failures have increased the retry delay",
+        async || s.relay.count(Kind::Confirm) >= confirms + 3,
+    )
+    .await;
+    s.relay.quiet_members(true);
+    s.relay.close_for(None);
+    online(&s.socket).await;
+
+    s.relay.quiet_members(false);
+    s.relay.cut_at(Kind::Links);
+    s.device.change(Edit::Refresh).await;
+    s.relay.cut_happened().await;
+    let inventories = s.relay.count(Kind::Inventory);
+    timeout(Duration::from_millis(2500), async {
+        while s.relay.count(Kind::Inventory) <= inventories {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a good idle check should restore the short wait");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

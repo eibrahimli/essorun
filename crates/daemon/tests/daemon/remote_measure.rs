@@ -87,6 +87,44 @@ async fn measure_an_idle_daemon_with_many_sessions() {
     );
 }
 
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn measure_a_copy_note() {
+    use essorun_store::daemon::DaemonStore;
+
+    let mut s = setup();
+    let id = s.machine.start_session("say ready");
+    s.machine.wait_for(&id, SessionState::Ready);
+    let (_server, address) = address(s.folder.path()).await;
+    let mut device = Device::start(address, s.folder.path()).await;
+    let machine = device.pair(&s.socket, address).await;
+    all_copied(&s.socket).await;
+    assert!(s.machine.stop().0.success());
+    let mut store = DaemonStore::open(&s.machine.folder().join("private/daemon.db")).unwrap();
+    let first = store.copy_head(&id).unwrap().unwrap().sent_entry + 1;
+    let count = 500;
+    let item = Item::Notice {
+        text: "one more entry".into(),
+    };
+    let end = store.add(&id, &vec![item; count], Moment::now()).unwrap();
+    assert_eq!(end - first + 1, count as u64);
+    store.make_durable(&id).unwrap();
+    let mut measure = |write| {
+        let mut times = Vec::new();
+        for entry in first..=end {
+            let began = Instant::now();
+            store.note_copy(&machine, &id, entry, 0).unwrap();
+            times.push(began.elapsed());
+        }
+        eprintln!(
+            "MEASURED: {count} copy notes {write}: {} per part (median and quartiles).",
+            spread(times)
+        );
+    };
+    measure("advancing the record");
+    measure("retrying a recorded part");
+}
+
 /// An answer in so many small pieces that each one is an entry of its own.
 fn pieces(count: usize) -> String {
     let two = |number| format!("say piece {number}\nthink {number}\n");

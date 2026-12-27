@@ -53,12 +53,11 @@ pub use sessions::{Details, Planned, Started};
 
 /// Each step leads to the next version. A step that was once released is never
 /// changed.
-const STEPS: [&str; 5] = [
+const STEPS: [&str; 4] = [
     include_str!("tables-1.sql"),
     include_str!("tables-2.sql"),
     include_str!("tables-3.sql"),
     include_str!("tables-4.sql"),
-    include_str!("tables-5.sql"),
 ];
 
 /// The new state of a session, and why.
@@ -365,6 +364,24 @@ mod tests {
         assert_eq!(counter(&store), first + 1);
         drop(store);
         assert_eq!(counter(&DaemonStore::open(&file).unwrap()), first + 1);
+    }
+
+    #[test]
+    fn step_four_adds_copy_records_to_older_sessions() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let old = file::open(&file, &STEPS[..3]).unwrap();
+        old.execute_batch(FILLED).unwrap();
+        drop(old);
+        let new = file::open(&file, &STEPS[..4]).unwrap();
+        let records = new
+            .query_row(
+                "SELECT count(*) FROM sessions WHERE copy_sent_entry = 0 AND copy_sent_state = 0",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(records, 4);
     }
 
     #[test]

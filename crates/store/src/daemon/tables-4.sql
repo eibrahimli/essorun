@@ -36,7 +36,10 @@ BEGIN
 END;
 
 ALTER TABLE sessions ADD COLUMN copy_number INTEGER NOT NULL DEFAULT 1;
--- The server had more of it than this machine, which came back from a backup.
+-- The highest entry and state that may have left under the current pairing.
+ALTER TABLE sessions ADD COLUMN copy_sent_entry INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN copy_sent_state INTEGER NOT NULL DEFAULT 0;
+-- The server had more of it than this machine recorded sending.
 -- From then on, one number means two different texts. Only a new pairing, which
 -- sends everything again, ends this.
 ALTER TABLE sessions ADD COLUMN copy_split INTEGER NOT NULL DEFAULT 0;

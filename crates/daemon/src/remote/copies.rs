@@ -35,7 +35,7 @@ const PAUSE: Duration = Duration::from_secs(5);
 const SEALED_BYTES: usize = 155;
 const MOST_SESSIONS: usize = 100_000;
 const SPLIT: &str = "The server has more of it than this machine recorded sending. This can happen \
-    after restoring a backup or updating from an older version. Pair this machine again to copy all of it.";
+    after restoring a backup. Pair this machine again to copy all of it.";
 const SHORTENED: &str = "This was shortened for the server copy. The full text is on the machine.";
 
 pub(super) struct Copies {
@@ -125,8 +125,7 @@ impl Copies {
         }
     }
 
-    /// Does one small part of the work and says whether it made progress.
-    /// An error ends the connection.
+    /// Reports progress or a healthy idle check. An error ends the connection.
     pub async fn step(
         &mut self,
         daemon: &Daemon,
@@ -136,7 +135,7 @@ impl Copies {
         let began = Instant::now();
         self.look(daemon, &pairing.machine).await?;
         // Deletions can still work when the server is short of space.
-        let progress = if self.delete_pause <= began
+        let worked = if self.delete_pause <= began
             && let Some(id) = self.deletions.first().cloned()
         {
             match self.delete(daemon, client, &pairing.machine, id).await {
@@ -156,7 +155,7 @@ impl Copies {
         {
             self.copy_or_stop(daemon, client, pairing, id).await?
         } else {
-            false
+            self.todo.is_empty() && self.deletions.is_empty() && self.warning().is_none()
         };
         let now = Instant::now();
         let deletes = !self.deletions.is_empty() && self.delete_pause <= now;
@@ -168,7 +167,7 @@ impl Copies {
         } else {
             now
         };
-        Ok(progress)
+        Ok(worked)
     }
 
     fn take(&mut self) -> Option<Id> {

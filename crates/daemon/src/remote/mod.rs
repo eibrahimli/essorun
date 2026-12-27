@@ -207,8 +207,10 @@ async fn connected(
                 let event = event?;
                 match event.kind {
                     Kind::MembersChanged => {
-                        follow(daemon, client, pairing, true).await?;
-                        *backoff = Backoff::default();
+                        // The server also announces the same list on login.
+                        if follow(daemon, client, pairing, true).await? {
+                            *backoff = Backoff::default();
+                        }
                     }
                     Kind::ForwardCommand => work.arrive(&pairing.machine, event.body),
                     Kind::InventoryPage => {},
@@ -255,7 +257,7 @@ async fn follow(
     client: &mut Client,
     pairing: &mut Pairing,
     confirm: bool,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let links = Links::read(client, pairing.list.number()).await?;
     let followed = pairing.list.follow(&pairing.keys, &links.view(), None);
     let list = match followed {
@@ -295,7 +297,7 @@ async fn follow(
             .confirm(&pairing.machine, &pairing.keys.signing);
         ask(client, Frame::new(Kind::Confirm, signed), Kind::Ok).await?;
     }
-    Ok(())
+    Ok(moved)
 }
 
 async fn save_list(

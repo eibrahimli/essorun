@@ -26,6 +26,7 @@ struct Faults {
     full: AtomicU8,
     /// The server shows a list that a newer version made.
     newer_list: AtomicBool,
+    quiet_members: AtomicBool,
     offline: AtomicBool,
     oversized: AtomicU8,
     closed: AtomicU8,
@@ -87,6 +88,10 @@ impl Relay {
         self.faults.newer_list.store(newer, Ordering::SeqCst);
     }
 
+    pub fn quiet_members(&self, quiet: bool) {
+        self.faults.quiet_members.store(quiet, Ordering::SeqCst);
+    }
+
     pub fn offline(&self, offline: bool) {
         self.faults.offline.store(offline, Ordering::SeqCst);
     }
@@ -95,8 +100,10 @@ impl Relay {
         self.faults.oversized.store(kind as u8, Ordering::SeqCst);
     }
 
-    pub fn close_for(&self, kind: Kind) {
-        self.faults.closed.store(kind as u8, Ordering::SeqCst);
+    pub fn close_for(&self, kind: Option<Kind>) {
+        self.faults
+            .closed
+            .store(kind.map_or(0, |kind| kind as u8), Ordering::SeqCst);
     }
 
     pub fn lose_ack_for(&self, kind: Kind) {
@@ -234,6 +241,9 @@ async fn from_server_to(
 ) -> std::io::Result<()> {
     loop {
         let mut frame = frame_of(&mut read).await?;
+        if frame[4] == Kind::MembersChanged as u8 && faults.quiet_members.load(Ordering::SeqCst) {
+            continue;
+        }
         if frame[4] == Kind::Ok as u8 && lose_ack.swap(false, Ordering::SeqCst) {
             faults.ack_lost.store(true, Ordering::SeqCst);
             return Ok(());
