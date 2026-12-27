@@ -1,25 +1,26 @@
 mod speed;
 
-use super::{markdown::web_address, questions::choice_cards};
+use super::{ConversationPage, Page as _, markdown::web_address, questions::choice_cards};
 use crate::{
     app,
     testing::{DesktopTest, picture_of, wait_for_answers},
 };
-use essorun_blocks::look::Theme;
+use essorun_blocks::{look::Theme, testing::Hidden};
 use essorun_core::{
     api::{AnswerChoice, Item, PlanStep, SessionState, ToolState, ToolStep},
     id::Id,
 };
 use essorun_desktop::{
+    clock::Clock,
     conversation::{Question, Turn},
-    daemon::Key,
+    daemon::{Key, News},
     example::{self, Line, Scene},
     memory::DraftKey,
-    state::{Delivery, MODEL, Operation},
-    tabs::{Tab, Tabs},
+    state::{AppState, Delivery, MODEL, Operation, REASONING},
+    tabs::{Axis, Place, Tab, Tabs},
 };
 use gpui_kit::{
-    App, Window, point, px,
+    App, AppContext as _, Role, Window, point, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use std::time::Duration;
@@ -203,6 +204,249 @@ fn the_drawing_places_the_turns_and_the_composer_and_disables_future_tools() {
         for label in ["Terminal", "Changed files, 4", "Workspace access"] {
             assert_eq!(window.find_by_label(label).disabled(), Some(true));
         }
+    });
+}
+
+const LONG_MACHINE: &str = "Virtual private server for the whole development team";
+const LONG_MODEL: &str = "An agent model with a longer name";
+/// The place for the mouse on both sides of a button that shows only its icon.
+const AIR: f32 = 6.;
+
+fn composer_part(width: f32, machine: &str, model: &str, mode: &str) -> Talk {
+    let key = example::key(Scene::Login);
+    let memory = app::drawn_memory();
+    let clock = Clock::manual(example::now(), jiff::tz::TimeZone::UTC);
+    let example = example::Example::new(clock.clone(), Default::default());
+    let mut connections = example.connections();
+    connections
+        .iter_mut()
+        .find(|row| row.0 == key.machine)
+        .unwrap()
+        .1 = machine.into();
+    let mut state = None;
+    let hidden = Hidden::layout(Theme::Dark, width, app::HEIGHT, |window, cx| {
+        let entity = cx.new(|cx| AppState::new(clock, memory, None, connections, cx));
+        state = Some(entity.clone());
+        cx.new(|cx| ConversationPage::new(entity, key.clone(), window, cx))
+            .into()
+    });
+    let mut app = DesktopTest {
+        hidden,
+        state: state.unwrap(),
+        example,
+    };
+    app.advance(example::VISIT);
+    let mut snapshot = app.snapshot(&key.machine);
+    let session = snapshot
+        .sessions
+        .iter_mut()
+        .find(|row| row.info.id == key.id)
+        .unwrap();
+    session.mode = Some(mode.into());
+    session.info.settings.insert(MODEL.into(), model.into());
+    session
+        .info
+        .settings
+        .insert(REASONING.into(), "High".into());
+    app.tell(&key.machine, Ok(News::Snapshot(snapshot)));
+    let mut talk = Talk { app, key };
+    talk.frame(|_, _| {});
+    talk
+}
+
+#[test]
+fn the_options_always_share_one_row_and_the_message_box_stays_level() {
+    for (machine, model) in [("VPS", "GPT-6.3-Astra"), (LONG_MACHINE, LONG_MODEL)] {
+        let mut wide_message = None;
+        for width in [1440., 400., 399., 280.] {
+            let mut talk = composer_part(width, machine, model, "Workspace access");
+            talk.frame(|window, _| {
+                assert_eq!(
+                    window.find("conversation-page").bounds().size.width,
+                    px(width)
+                );
+                let message = window.find("message-box").bounds();
+                let position = (message.top(), message.size.height);
+                assert_eq!(*wide_message.get_or_insert(position), position, "{width}");
+
+                let row = window.find("conversation-options").bounds();
+                let machine = window.find("machine").bounds();
+                let mode = window.find_by_label("Workspace access");
+                let model = window.find("conversation-model").bounds();
+                assert_eq!(row.size.height, px(24.));
+                for bounds in [machine, mode.bounds(), model] {
+                    assert_eq!(bounds.top(), row.top(), "{width}");
+                    assert_eq!(bounds.bottom(), row.bottom(), "{width}");
+                }
+                let air = px(if width < 400. { AIR } else { 0. });
+                assert!(
+                    model.left() - mode.bounds().right() + air >= px(12.),
+                    "{width}"
+                );
+                assert_eq!(mode.role(), Some(Role::Button));
+                assert_eq!(mode.disabled(), Some(true));
+                let mode_contents = window.within("permission-mode");
+                assert_eq!(mode_contents.try_find("row-label").is_none(), width < 400.);
+                if width < 400. {
+                    assert_eq!(mode.bounds().size.width, px(7. + 2. * AIR));
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn narrow_parts_cut_the_machine_then_the_model_and_keep_the_yolo_lock() {
+    let mut full = composer_part(1440., LONG_MACHINE, LONG_MODEL, "YOLO");
+    let widths = |window: &mut Window, _: &mut App| {
+        let machine = window
+            .within("machine")
+            .find("row-label")
+            .bounds()
+            .size
+            .width;
+        let model = window.within("conversation-model");
+        let label = model.find("row-label").bounds().size.width;
+        let detail = model.find("row-detail").bounds().size.width;
+        (machine, label, detail)
+    };
+    let (machine, model, effort) = full.frame(widths);
+
+    let mut narrow = composer_part(399., LONG_MACHINE, LONG_MODEL, "YOLO");
+    let (less_machine, same_model, same_effort) = narrow.frame(widths);
+    assert!(less_machine < machine);
+    assert_eq!(same_model, model);
+    assert_eq!(same_effort, effort);
+
+    let mut smallest = composer_part(280., LONG_MACHINE, LONG_MODEL, "YOLO");
+    let (machine_prefix, less_model, same_effort) = smallest.frame(widths);
+    assert!((px(26.)..=px(36.)).contains(&machine_prefix));
+    assert!(less_model > px(0.) && less_model < model);
+    assert_eq!(same_effort, effort);
+    smallest.frame(|window, cx| {
+        let lock = window.find_by_label("YOLO");
+        let model = window.find("conversation-model").bounds();
+        assert_eq!(lock.role(), Some(Role::Button));
+        assert_eq!(lock.disabled(), Some(true));
+        assert!((lock.bounds().size.width - px(9.92 + 2. * AIR)).abs() <= px(0.5));
+        assert!(model.left() - lock.bounds().right() + px(AIR) >= px(12.));
+        window.hover("permission-mode", cx);
+    });
+    smallest.app.wait(Duration::from_secs(1));
+    smallest.frame(|window, _| {
+        assert_eq!(window.find("text-tooltip").label(), Some("YOLO"));
+    });
+    smallest.click("permission-mode");
+    assert!(!smallest.shows("model-menu"));
+    smallest.click("conversation-model");
+    assert!(smallest.shows("model-menu"));
+    smallest.frame(|window, cx| window.press("escape", cx));
+    assert!(!smallest.shows("model-menu"));
+
+    let key = smallest.key.clone();
+    let mut snapshot = smallest.app.snapshot(&key.machine);
+    let session = snapshot
+        .sessions
+        .iter_mut()
+        .find(|row| row.info.id == key.id)
+        .unwrap();
+    session
+        .info
+        .settings
+        .insert(MODEL.into(), LONG_MODEL.into());
+    session
+        .info
+        .settings
+        .insert(REASONING.into(), LONG_MODEL.repeat(2));
+    smallest
+        .app
+        .tell(&key.machine, Ok(News::Snapshot(snapshot)));
+    let (same_machine, shortest_model, long_effort) = smallest.frame(widths);
+    assert!(same_machine <= machine_prefix + px(3.));
+    assert!(shortest_model >= px(12.) && shortest_model < less_model);
+    assert!(long_effort > effort);
+}
+
+#[test]
+fn the_header_shortens_the_tools_then_the_branch_to_keep_the_project() {
+    let key = example::key(Scene::Login);
+    let mut app = conversation(&key, 1440., 900.);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        let project = window.find("conversation-project").bounds();
+        let branch = window.find("conversation-branch").bounds();
+        let terminal = window.find_by_label("Terminal").bounds();
+        let files = window.find_by_label("Changed files, 4").bounds();
+        for (place, drawn) in [
+            (project.left(), 280.),
+            (branch.left(), 337.69),
+            (terminal.top(), 40.),
+            (files.left(), 1309.39),
+            (files.right(), 1430.68),
+        ] {
+            assert!((place - px(drawn)).abs() <= px(1.), "{place} vs {drawn}");
+        }
+        assert_eq!(terminal.left(), px(1222.));
+        window.click("hide-list", cx);
+    });
+
+    let mut row = app
+        .snapshot(&key.machine)
+        .sessions
+        .into_iter()
+        .find(|row| row.info.id == key.id)
+        .unwrap();
+    let project = "shop-web-checkout-service";
+    let branch = "fix-checkout-session-for-customers-with-long-addresses";
+    row.info.project = project.into();
+    row.info.branch = branch.into();
+    app.tell(&key.machine, Ok(News::Session(row.clone())));
+
+    let (project_width, branch_width) = app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        (
+            window.find("conversation-project").bounds().size.width,
+            window.find("conversation-branch").bounds().size.width,
+        )
+    });
+    for width in [400., 280.] {
+        app.hidden.update(|window, cx| {
+            window.resize(size(px(width), px(900.)));
+            window.bounds_changed(cx);
+            window.render_frame(cx);
+        });
+        app.hidden.update(|window, cx| {
+            window.render_frame(cx);
+            let header = window.find("conversation-header").bounds();
+            let name = window.find_by_label(project).bounds();
+            let terminal = window.find_by_label("Terminal");
+            let files = window.find_by_label("Changed files, 4");
+            assert_eq!(header.size.width, px(width));
+            assert_eq!(name.size.width, project_width);
+            assert!(terminal.bounds().size.width < px(32.));
+            assert!(files.bounds().size.width < px(45.));
+            assert_eq!(terminal.disabled(), Some(true));
+            assert_eq!(files.disabled(), Some(true));
+            assert!(name.right() < terminal.bounds().left());
+            assert_eq!(files.bounds().right(), header.right() - px(10.));
+            if width == 400. {
+                let shortened = window.find_by_label(branch).bounds();
+                assert!(shortened.size.width >= px(40.));
+                assert!(shortened.size.width < branch_width);
+                assert!(shortened.right() < terminal.bounds().left());
+            } else {
+                assert!(window.try_find("conversation-branch").is_none());
+            }
+        });
+    }
+
+    row.info.project = "shop".into();
+    app.tell(&key.machine, Ok(News::Session(row)));
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        let shortened = window.find_by_label(branch).bounds();
+        assert!(shortened.size.width >= px(40.));
+        assert!(shortened.size.width < branch_width);
     });
 }
 
@@ -811,6 +1055,29 @@ fn small_parts() {
             );
         }
     }
+}
+
+/// Three narrow parts beside each other, without the list.
+#[test]
+#[ignore = "Needs graphics to take a picture"]
+fn narrow_parts() {
+    picture_of(
+        "narrow-parts",
+        (1000., 600.),
+        || {
+            let session = |scene| Tab::Session(example::key(scene));
+            let mut memory = app::drawn_memory();
+            memory.tabs = Tabs::single(vec![session(Scene::Login)], 0);
+            for (part, scene) in [(1, Scene::Styles), (2, Scene::Translate)] {
+                memory
+                    .tabs
+                    .open(session(scene), Place::Split(part, Axis::Right));
+            }
+            memory.show_list = false;
+            memory
+        },
+        wait_for_answers,
+    );
 }
 
 /// The states that have no drawing.

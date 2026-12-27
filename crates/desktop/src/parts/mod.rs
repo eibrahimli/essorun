@@ -204,7 +204,9 @@ impl Parts {
                 div()
                     .h_full()
                     .flex()
+                    .items_center()
                     .flex_none()
+                    .pr(px(8.))
                     .child(titlebar_space().w(px(74.)).h_full())
                     .child(
                         IconButton::new("show-list", "Show list", Icon::List).on_click(

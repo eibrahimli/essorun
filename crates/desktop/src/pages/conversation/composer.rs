@@ -242,9 +242,10 @@ impl ConversationPage {
                 .update(cx, |input, cx| input.set_send_enabled(enabled, cx));
         }
         let c = colours(cx);
-        let wrapped = self.bounds.size.width > px(0.) && self.bounds.size.width < px(400.);
+        let narrow = self.bounds.size.width > px(0.) && self.bounds.size.width < px(400.);
         let trigger = RowButton::new("conversation-model", fallback_model.clone())
             .when_some(effort, RowButton::detail)
+            .prioritise_detail(narrow)
             .open(opened)
             .disabled(pending)
             .on_click(cx.listener(|page, _, window, cx| {
@@ -278,7 +279,8 @@ impl ConversationPage {
                     .id("conversation-options")
                     .test_support()
                     .flex()
-                    .when(wrapped, |row| row.flex_col())
+                    .h(px(24.))
+                    .gap(px(12.))
                     .justify_between()
                     .min_w_0()
                     .px(px(14.))
@@ -287,10 +289,15 @@ impl ConversationPage {
                             .flex()
                             .min_w_0()
                             .gap(px(18.))
+                            // Leave room for both icons and a few machine letters first.
+                            .when(narrow, |left| {
+                                left.flex_grow(1.).flex_shrink_0().flex_basis(px(76.))
+                            })
                             .child(RowButton::new("machine", machine).icon(machine_symbol))
                             .child(
                                 RowButton::new("permission-mode", mode)
                                     .icon(mode_icon)
+                                    .icon_only(narrow)
                                     .open(false)
                                     .disabled(true),
                             ),
@@ -300,7 +307,7 @@ impl ConversationPage {
                             .flex()
                             .justify_end()
                             .min_w_0()
-                            .child(self.composer.menu.read(cx).anchor(trigger)),
+                            .child(self.composer.menu.read(cx).anchor(trigger).min_w_0()),
                     ),
             )
             .children(menu)

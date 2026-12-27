@@ -2,14 +2,17 @@
 
 use crate::{
     button::{Click, on_click},
-    choice::{control_icon, menu_trigger},
+    choice::{control_icon, control_icon_width, menu_trigger},
     look::{Icon, TextStyle, colours, focus_border},
 };
 use gpui::{
-    App, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce,
+    App, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement, Pixels, RenderOnce,
     SharedString, StatefulInteractiveElement as _, Styled, Window, base,
     prelude::FluentBuilder as _, px,
 };
+
+const PADDING: f32 = 9.;
+const GAP: f32 = 6.;
 
 /// An icon and label, optionally followed by a count.
 #[derive(IntoElement)]
@@ -18,6 +21,7 @@ pub struct ToolButton {
     label: SharedString,
     icon: Icon,
     count: Option<usize>,
+    icon_only: bool,
     open: Option<bool>,
     menu: bool,
     disabled: bool,
@@ -31,6 +35,7 @@ impl ToolButton {
             label: label.into(),
             icon,
             count: None,
+            icon_only: false,
             open: None,
             menu: false,
             disabled: false,
@@ -41,6 +46,24 @@ impl ToolButton {
     pub fn count(mut self, count: usize) -> Self {
         self.count = Some(count);
         self
+    }
+
+    /// Hides the visible label and keeps the icon, count and accessible name.
+    pub fn icon_only(mut self, icon_only: bool) -> Self {
+        self.icon_only = icon_only;
+        self
+    }
+
+    /// The space this button needs before its contents are shortened.
+    pub fn ideal_width(&self, window: &Window) -> Pixels {
+        let mut width = px(2. * (PADDING + 1.) + control_icon_width(self.icon));
+        if !self.icon_only {
+            width += px(GAP) + TextStyle::Text12.line_width(self.label.clone(), window);
+        }
+        if let Some(count) = self.count {
+            width += px(GAP) + TextStyle::Text12.line_width(count.to_string(), window);
+        }
+        width
     }
 
     /// Reports whether the tool's menu or panel is open.
@@ -92,8 +115,8 @@ impl RenderOnce for ToolButton {
             .h(px(24.))
             .min_w_0()
             .max_w_full()
-            .gap(px(6.))
-            .px(px(9.))
+            .gap(px(GAP))
+            .px(px(PADDING))
             .border_1()
             .border_color(if self.menu && open && !self.disabled {
                 c.text
@@ -109,7 +132,9 @@ impl RenderOnce for ToolButton {
                 )
             })
             .child(control_icon(self.icon, icon))
-            .child(TextStyle::Text12.line(self.label, text))
+            .when(!self.icon_only, |b| {
+                b.child(TextStyle::Text12.line(self.label, text))
+            })
             .when_some(self.count, |b, count| {
                 b.child(
                     TextStyle::Text12
@@ -134,6 +159,7 @@ mod tests {
     struct Tools {
         terminal: bool,
         files: bool,
+        compact: bool,
     }
 
     impl Render for Tools {
@@ -145,6 +171,7 @@ mod tests {
                 .gap(px(4.))
                 .child(
                     ToolButton::new("terminal", "Terminal", Icon::Terminal)
+                        .icon_only(self.compact)
                         .menu()
                         .open(self.terminal)
                         .on_click(cx.listener(|tools, _: &ClickEvent, _, cx| {
@@ -154,6 +181,7 @@ mod tests {
                 )
                 .child(
                     ToolButton::new("files", "Changed files", Icon::Files)
+                        .icon_only(self.compact)
                         .count(4)
                         .open(self.files)
                         .on_click(cx.listener(|tools, _: &ClickEvent, _, cx| {
@@ -190,6 +218,34 @@ mod tests {
             assert_eq!(window.find("files").expanded(), Some(false));
         });
     }
+
+    #[test]
+    fn compact_tools_keep_their_names_count_and_keyboard_action() {
+        let mut hidden = Hidden::layout(Theme::Light, 240., 40., |_, cx| {
+            cx.new(|_| Tools {
+                compact: true,
+                ..Tools::default()
+            })
+            .into()
+        });
+        hidden.update(|window, cx| {
+            window.render_frame(cx);
+            let terminal = window.find_by_label("Terminal").bounds();
+            let files = window.find_by_label("Changed files, 4");
+            assert_eq!(files.role(), Some(Role::Button));
+            assert!(terminal.size.width < px(32.));
+            assert!((files.bounds().size.width - terminal.size.width) > px(8.));
+            assert!(files.bounds().size.width < px(45.));
+            window.press("tab", cx);
+            window.press("tab", cx);
+            window.press("enter", cx);
+            assert_eq!(
+                window.find_by_label("Changed files, 4").expanded(),
+                Some(true)
+            );
+        });
+    }
+
     #[test]
     #[ignore = "requires Metal to check pixels"]
     fn the_open_menu_colours_all_four_edges() {

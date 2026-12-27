@@ -158,7 +158,11 @@ pub(crate) fn tight_icon(icon: Icon, size: f32, width: f32, colour: Rgba) -> Div
 }
 
 pub(crate) fn control_icon(icon: Icon, colour: Rgba) -> Div {
-    let width = match icon {
+    tight_icon(icon, icon.size(), control_icon_width(icon), colour)
+}
+
+pub(crate) fn control_icon_width(icon: Icon) -> f32 {
+    match icon {
         Icon::Agent | Icon::Server => 9.33,
         Icon::Cube => 8.75,
         Icon::Effort => 8.17,
@@ -168,8 +172,7 @@ pub(crate) fn control_icon(icon: Icon, colour: Rgba) -> Div {
         Icon::Lock => 7.,
         Icon::Unlock => 9.92,
         _ => icon.size(),
-    };
-    tight_icon(icon, icon.size(), width, colour)
+    }
 }
 
 #[cfg(all(test, feature = "testing"))]

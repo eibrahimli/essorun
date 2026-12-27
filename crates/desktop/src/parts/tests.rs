@@ -33,6 +33,30 @@ fn pairs() -> Memory {
     memory
 }
 
+#[test]
+fn show_list_is_centred_between_the_lights_and_the_first_tab() {
+    let mut app = DesktopTest::open(Theme::Dark, 1440., 900., app::drawn_memory(), false);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        let hide = window.find_by_label("Hide list").bounds();
+        window.click("hide-list", cx);
+
+        let show = window.find_by_label("Show list");
+        let first = window.find(session(Scene::Login).element_name()).bounds();
+        let button = show.bounds();
+        assert_eq!(show.role(), Some(Role::Button));
+        assert_eq!(button.size, hide.size);
+        assert_eq!(button.center().y, px(17.));
+        assert_eq!(button.center().y, first.center().y);
+        assert_eq!(button.left() - px(66.), px(8.));
+        assert_eq!(first.left() - button.right(), px(8.));
+
+        window.click("show-list", cx);
+        assert!(window.try_find("show-list").is_none());
+        assert_eq!(window.find_by_label("Tabs").bounds().left(), px(264.));
+    });
+}
+
 pub(crate) fn four_parts_memory() -> Memory {
     let mut memory = pairs();
     memory

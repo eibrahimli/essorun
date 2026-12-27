@@ -6,6 +6,7 @@ mod focus;
 mod fonts;
 pub mod icon;
 pub mod text;
+mod tooltip;
 mod visible;
 
 pub use assets::Assets;
@@ -14,6 +15,7 @@ pub use focus::{focus_border, focus_ring};
 pub use fonts::{CODE_FONT, TEXT_FONT};
 pub use icon::{Icon, Logo};
 pub use text::TextStyle;
+pub use tooltip::TextTooltip;
 pub use visible::VisibleText;
 
 use gpui::{

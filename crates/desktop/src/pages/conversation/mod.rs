@@ -167,7 +167,13 @@ impl ConversationPage {
         }
     }
 
-    fn header(&self, cx: &App) -> impl IntoElement + use<> {
+    fn header(&self, window: &Window, cx: &App) -> impl IntoElement + use<> {
+        const RIGHT_EDGE: f32 = 10.;
+        const TOOL_GAP: f32 = 3.;
+        const NAME_GAP: f32 = 4.5;
+        const BRANCH_INDENT: f32 = 9.75;
+        const BRANCH_ICON: f32 = 12.;
+
         let c = colours(cx);
         let row = self.state.read(cx).session(&self.key);
         let (project, branch) = row.map_or(("", ""), |row| {
@@ -176,11 +182,28 @@ impl ConversationPage {
                 row.session.info.branch.as_str(),
             )
         });
-        let changed = ToolButton::new("changed-files", "Changed files", Icon::Files).disabled(true);
+        let width = self.bounds.size.width;
+        let measured = width > px(0.);
+        let compact = measured && width <= px(420.);
+        let terminal = ToolButton::new("terminal", "Terminal", Icon::Terminal)
+            .disabled(true)
+            .icon_only(compact);
+        let changed = ToolButton::new("changed-files", "Changed files", Icon::Files)
+            .disabled(true)
+            .icon_only(compact);
         let changed = match row.and_then(|row| row.session.changed_files) {
             Some(count) => changed.count(count as usize),
             None => changed,
         };
+        let project_style = TextStyle::Text12Strong;
+        let project = SharedString::from(project.to_owned());
+        let branch = SharedString::from(branch.to_owned());
+        let branch_space = width
+            - terminal.ideal_width(window)
+            - changed.ideal_width(window)
+            - project_style.line_width(project.clone(), window)
+            - px(MARGIN + RIGHT_EDGE + 2. * (TOOL_GAP + NAME_GAP) + BRANCH_INDENT + BRANCH_ICON);
+        let show_branch = !branch.is_empty() && (!measured || branch_space >= px(40.));
         div()
             .id("conversation-header")
             .test_support()
@@ -189,8 +212,8 @@ impl ConversationPage {
             .flex_none()
             .items_center()
             .pl(px(MARGIN))
-            .pr(px(10.))
-            .gap(px(3.))
+            .pr(px(RIGHT_EDGE))
+            .gap(px(TOOL_GAP))
             .border_b_1()
             .border_color(c.line)
             .child(
@@ -199,12 +222,36 @@ impl ConversationPage {
                     .items_center()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.5))
-                    .child(TextStyle::Text12Strong.line(project.to_owned(), c.text))
-                    .child(Icon::Branch.at(12., c.text_quiet).flex_none().ml(px(9.75)))
-                    .child(TextStyle::Code11.line(branch.to_owned(), c.text_faint)),
+                    .gap(px(NAME_GAP))
+                    .child(
+                        project_style
+                            .line(project.clone(), c.text)
+                            .flex_none()
+                            .max_w_full()
+                            .id("conversation-project")
+                            .test_support()
+                            .role(Role::Label)
+                            .aria_label(project),
+                    )
+                    .when(show_branch, |names| {
+                        names
+                            .child(
+                                Icon::Branch
+                                    .at(BRANCH_ICON, c.text_quiet)
+                                    .flex_none()
+                                    .ml(px(BRANCH_INDENT)),
+                            )
+                            .child(
+                                TextStyle::Code11
+                                    .line(branch.clone(), c.text_faint)
+                                    .id("conversation-branch")
+                                    .test_support()
+                                    .role(Role::Label)
+                                    .aria_label(branch),
+                            )
+                    }),
             )
-            .child(ToolButton::new("terminal", "Terminal", Icon::Terminal).disabled(true))
+            .child(terminal)
             .child(changed)
     }
 
@@ -250,7 +297,7 @@ impl ConversationPage {
 }
 
 impl Render for ConversationPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let short = self.bounds.size.height > px(0.) && self.bounds.size.height < px(280.);
         let question = self.open_question_number(cx);
         let status = self.status(cx);
@@ -298,7 +345,7 @@ impl Render for ConversationPage {
                     _ = page.update(cx, |page, cx| page.measure(bounds, cx));
                 });
             })
-            .when(!short, |page| page.child(self.header(cx)))
+            .when(!short, |page| page.child(self.header(window, cx)))
             .children(self.state_line(cx))
             .children(prompt.map(|prompt| {
                 // The smallest part has room for the buttons only without the edge.

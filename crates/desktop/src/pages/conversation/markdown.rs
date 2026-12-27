@@ -3,14 +3,13 @@
 use super::ConversationPage;
 use essorun_blocks::{
     dialog::{Dialog, DialogButton, DialogOverlay, DialogWidth},
-    look::{TextStyle, VisibleText, colours},
+    look::{TextStyle, TextTooltip, VisibleText, colours},
 };
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, Context, HighlightStyle, ImageSource, IntoElement,
-    MouseButton, Overflow, ParentElement, Render, SharedString, StyleRefinement, Styled,
-    WeakEntity, Window,
+    App, ClickEvent, Context, HighlightStyle, ImageSource, MouseButton, Overflow, SharedString,
+    StyleRefinement, Styled, WeakEntity, Window,
     base::text::{TextView, TextViewState},
-    div, px, rems,
+    px, rems,
 };
 use std::sync::Arc;
 
@@ -24,7 +23,7 @@ pub(super) fn answer(
         .markdown_raw_html(false)
         .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
         .link(|link, _| web_address(&link.url).then(|| link.clone()))
-        .link_tooltip(|url, _, cx| cx.new(|_| Address(url.clone())).into())
+        .link_tooltip(|url, _, cx| TextTooltip::view(url.clone(), cx))
         .on_link_click(move |url, event, window, cx| {
             if !web_address(url) {
                 return;
@@ -115,23 +114,6 @@ fn style(cx: &App) -> gpui_kit::base::text::TextViewStyle {
         .with_code_block(block)
         .with_table(table)
         .with_table_head(TextStyle::Text13Strong.apply(StyleRefinement::default()))
-}
-
-struct Address(SharedString);
-
-impl Render for Address {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = colours(cx);
-        div()
-            .max_w(px(440.))
-            .px(px(8.))
-            .py(px(4.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(c.line)
-            .bg(c.raised)
-            .child(VisibleText::new(&self.0).element(TextStyle::Text12, c.text, c))
-    }
 }
 
 /// Keep relative links, local files and ambiguous addresses inactive.
