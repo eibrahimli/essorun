@@ -101,7 +101,7 @@ impl RenderOnce for ToolButton {
                 c.line
             })
             .rounded(px(6.))
-            .when(self.disabled || (open && !self.menu), |b| b.bg(c.selected))
+            .when(open && !self.menu, |b| b.bg(c.selected))
             .when(!self.disabled, |b| {
                 focus_border(
                     b.cursor_pointer().hover(move |style| style.bg(c.selected)),

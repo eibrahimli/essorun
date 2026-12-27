@@ -106,7 +106,6 @@ impl RenderOnce for RowButton {
             .max_w_full()
             .gap(px(6.))
             .rounded(px(6.))
-            .when(self.disabled, |b| b.bg(c.selected))
             .when_some(focus.filter(|_| !self.disabled), |b, focus| {
                 b.relative()
                     .cursor_pointer()

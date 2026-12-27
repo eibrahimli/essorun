@@ -121,7 +121,6 @@ impl RenderOnce for Choice {
         .rounded(px(7.))
         .border_1()
         .border_color(edge)
-        .when(self.disabled, |b| b.bg(c.selected))
         .when(!self.disabled, |b| {
             focus_border(
                 b.cursor_pointer().hover(move |style| style.bg(c.selected)),

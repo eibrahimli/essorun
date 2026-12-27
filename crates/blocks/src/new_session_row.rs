@@ -76,10 +76,11 @@ impl RenderOnce for NewSessionRow {
             .pl(px(7.))
             .pr(px(9.))
             .gap(px(7.))
-            .hover(|style| style.bg(c.selected))
-            .when(self.disabled, |button| button.bg(c.selected))
             .when(!self.disabled, |button| {
-                focus_border(button.cursor_pointer(), c.text)
+                focus_border(
+                    button.cursor_pointer().hover(|style| style.bg(c.selected)),
+                    c.text,
+                )
             })
             .when_some(self.focus, |button, focus| button.track_focus(&focus))
             .child(Icon::Plus.draw(colour))

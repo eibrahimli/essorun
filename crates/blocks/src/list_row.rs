@@ -263,7 +263,6 @@ pub(crate) fn row_button(
         .disabled(disabled)
         .border_1()
         .border_color(c.text.opacity(0.))
-        .when(disabled, |row| row.bg(c.selected))
         .when(!disabled, |row| focus_border(row, c.text))
 }
 
@@ -412,6 +411,30 @@ mod tests {
                     .editor(IconButton::new("editor", "Rename field", Icon::Edit))
                     .on_click(|_, _, _| panic!("editing")),
                 )
+        }
+    }
+
+    #[test]
+    fn disabling_a_list_row_keeps_its_normal_fill() {
+        let colours = Colours::new(Theme::Dark);
+        for selected in [false, true] {
+            let mut active = list_button(
+                "active".into(),
+                "Active".into(),
+                &colours,
+                8.,
+                selected,
+                false,
+            );
+            let mut disabled = list_button(
+                "disabled".into(),
+                "Disabled".into(),
+                &colours,
+                8.,
+                selected,
+                true,
+            );
+            assert_eq!(disabled.style().background, active.style().background);
         }
     }
 

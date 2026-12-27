@@ -131,7 +131,7 @@ impl RenderOnce for Segments {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(c.text.opacity(0.))
-                    .when(checked || segment.disabled, |b| b.bg(c.selected))
+                    .when(checked, |b| b.bg(c.selected))
                     .when(!segment.disabled, |b| {
                         focus_border(
                             b.cursor_pointer().hover(move |style| style.bg(c.selected)),

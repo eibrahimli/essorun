@@ -143,6 +143,11 @@ impl Field {
         cx.notify();
     }
 
+    /// Reads the value currently in the editor.
+    pub fn value(&self, cx: &App) -> SharedString {
+        self.input.read(cx).value()
+    }
+
     /// Describes an invalid value to assistive technology and draws a Failed border.
     pub fn set_error(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
         self.error = error;
