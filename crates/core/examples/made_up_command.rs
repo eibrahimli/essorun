@@ -59,6 +59,7 @@ fn command(from: &DeviceKeys, list: &DeviceList, machine: &Known, sent: Moment) 
         from: from.id().signer,
         to: machine.id.clone(),
         sent,
+        lifetime_seconds: 600,
         request: Request::Status,
     };
     let locked = command.lock(&from.signing, list);

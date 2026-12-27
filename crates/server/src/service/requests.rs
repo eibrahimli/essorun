@@ -47,8 +47,9 @@ impl Service {
     ) -> Result<Option<Frame>, Problem> {
         use Kind::{
             Answer, Begin, CatchUp, Change, Command, Confirm, Confirmations, Delete, Entries,
-            Entry, Envelope, Envelopes, Forget, Inventory, LetIn, Links, Offer, PairWelcome, Ping,
-            Pong, RestoreChange, SessionState, Start, TakeOffer, TakeWelcome, WordsState,
+            Entry, EntryBatch, Envelope, Envelopes, Forget, Inventory, LetIn, Links, Offer,
+            PairWelcome, Ping, Pong, RestoreChange, SessionState, Start, TakeOffer, TakeWelcome,
+            WordsState,
         };
         let result = if frame.kind == Ping {
             self.peers.get(&peer).unwrap().out.mark(Frame::empty(Pong));
@@ -158,6 +159,25 @@ impl Service {
                     if self.db.entry(id, &entry, &frame.body)? {
                         self.copy_news(id, &entry.session);
                     }
+                    Some(done())
+                }
+                (Access::Machine(id), EntryBatch) => {
+                    let mut fields = Fields::new(&frame.body);
+                    let mut entries = Vec::new();
+                    while !fields.rest().is_empty() {
+                        if entries.len() == wire::PAGE_ROWS {
+                            return Err(Problem::Invalid);
+                        }
+                        let bytes = fields.part()?;
+                        let entry = SealedEntry::from_bytes(bytes).map_err(refused)?;
+                        entry
+                            .own_number(&signer, &entry.session, essorun_core::entry::Kind::Entry)
+                            .map_err(refused)?;
+                        entries.push((entry, bytes));
+                    }
+                    let (first, _) = entries.first().ok_or(Problem::Invalid)?;
+                    self.db.append_entries(id, &entries, frame.body.len())?;
+                    self.copy_news(id, &first.session);
                     Some(done())
                 }
                 (Access::Machine(machine), Delete) => {
@@ -477,7 +497,7 @@ impl Service {
         if peer.confirmed != self.head() {
             return Err(Problem::ListChanged);
         }
-        let machine = *id;
+        let connection = *id;
         let now = Instant::now();
         self.routes.retain(|_, route| now < route.until);
         if self
@@ -503,7 +523,7 @@ impl Service {
         if outgoing.len() >= wire::COMMAND {
             return Err(Problem::Invalid);
         }
-        self.peers[&machine]
+        self.peers[&connection]
             .out
             .send(Frame::new(Kind::ForwardCommand, outgoing), false)?;
         self.routes.insert(
@@ -512,7 +532,7 @@ impl Service {
                 device,
                 signer,
                 machine,
-                until: now + limits::ROUTE_LIFE,
+                until: now + wire::ROUTE_LIFE,
             },
         );
         Ok(Frame::new(Kind::Ok, token.to_vec()))
@@ -524,11 +544,18 @@ impl Service {
         if !letter(fields.rest()) {
             return Err(Problem::Invalid);
         }
+        let peer = self.peers.get(&machine).ok_or(Problem::Missing)?;
+        let Access::Machine(machine) = &peer.access else {
+            return Err(Problem::Forbidden);
+        };
         let route = self
             .routes
             .get(&token)
-            .filter(|route| route.machine == machine && Instant::now() < route.until)
+            .filter(|route| route.machine == *machine && Instant::now() < route.until)
             .ok_or(Problem::Missing)?;
+        if peer.confirmed != self.head() {
+            return Err(Problem::ListChanged);
+        }
         let device = route.device;
         self.routes.remove(&token);
         self.send(device, Frame::new(Kind::ForwardAnswer, body));

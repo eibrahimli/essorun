@@ -79,7 +79,7 @@ struct Pair {
 struct Route {
     device: u64,
     signer: Signer,
-    machine: u64,
+    machine: Id,
     until: Instant,
 }
 
@@ -288,7 +288,7 @@ impl Service {
             return;
         };
         self.routes
-            .retain(|_, route| route.device != id && route.machine != id);
+            .retain(|_, route| route.device != id && Instant::now() < route.until);
         if let Some(approval) = self.approval.as_mut() {
             approval.staged.remove(&id);
         }
@@ -302,6 +302,17 @@ impl Service {
     }
 
     fn fence(&mut self, all: bool) {
+        if all {
+            self.routes.clear();
+        } else if let Some(members) = &self.members {
+            self.routes.retain(|_, route| {
+                members
+                    .head()
+                    .machines()
+                    .iter()
+                    .any(|member| member.id == route.machine)
+            });
+        }
         // Remove every changed peer before enqueuing even a presence notice.
         let revoked: Vec<_> = self
             .peers

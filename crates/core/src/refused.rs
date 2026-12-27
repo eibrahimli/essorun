@@ -23,7 +23,7 @@ pub enum Refused {
     OtherMachine,
     /// Often a wrong clock. The user must see this, so answer the sender.
     #[error(
-        "this command is more than 10 minutes old, so it does not run. If you have just sent it, \
+        "this command arrived too late, so it does not run. If you have just sent it, \
          a clock is wrong: turn on the automatic time on this machine and on your device, and \
          send a new command"
     )]
@@ -33,6 +33,8 @@ pub enum Refused {
          automatic time on this machine and on your device, and send a new command"
     )]
     FromTheFuture(Box<Sender>),
+    #[error("a command must count for between 1 and 600 seconds")]
+    CommandLifetime(Box<Sender>),
     /// Both sides ask the server for the newest list. The device can then send
     /// a new command. When it stays like this, see [`Agreement::Different`].
     ///
@@ -124,6 +126,7 @@ impl Refused {
         match self {
             Self::TooOld(sender)
             | Self::FromTheFuture(sender)
+            | Self::CommandLifetime(sender)
             | Self::OtherList(sender, _)
             | Self::Repeated(sender)
             | Self::NotSaved(sender)
@@ -136,6 +139,8 @@ impl Refused {
 /// Why something was not locked. This is a problem of the own machine.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CannotLock {
+    #[error("a command must count for between 1 and 600 seconds")]
+    CommandLifetime,
     #[error("this is too large")]
     TooLarge,
     #[error("a folder has a name that is not normal text")]

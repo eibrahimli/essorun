@@ -3,7 +3,7 @@
 
 use std::{io::ErrorKind, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 
-use essorun_core::api::{Problem, Reply, Request};
+use essorun_core::api::{LocalRequest, Problem, Reply, Request};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{
@@ -92,6 +92,9 @@ async fn talk(daemon: &Arc<Daemon>, stream: UnixStream) -> std::io::Result<()> {
             return write(&mut writer, &refused("this request is too long")).await;
         }
         let request = serde_json::from_slice(&line);
+        let local = request
+            .is_err()
+            .then(|| serde_json::from_slice::<LocalRequest>(&line));
         drop(line);
         let reply = match request {
             Ok(Request::Follow { session, after }) => {
@@ -100,7 +103,10 @@ async fn talk(daemon: &Arc<Daemon>, stream: UnixStream) -> std::io::Result<()> {
             // It is carried out also when the device hangs up now.
             Ok(request) => daemon.handle(request).await,
             // The text is not repeated, because it could be private.
-            Err(_) => refused("Essorun does not understand this request"),
+            Err(_) => match local {
+                Some(Ok(request)) => daemon.remote.local(&daemon.hub.database, request).await,
+                _ => refused("Essorun does not understand this request"),
+            },
         };
         write(&mut writer, &reply).await?;
     }

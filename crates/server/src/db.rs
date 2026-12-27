@@ -453,6 +453,69 @@ impl Db {
         Ok(true)
     }
 
+    /// Appends a bounded page in one transaction. Reconnect and read inventory
+    /// before trying again when the client cannot tell whether it was saved.
+    pub fn append_entries(
+        &mut self,
+        machine: &Id,
+        entries: &[(SealedEntry, &[u8])],
+        bytes: usize,
+    ) -> Result<(), Problem> {
+        let (first, _) = entries.first().ok_or(Problem::Invalid)?;
+        let (session, key) = (&first.session, first.key.to_bytes());
+        for (offset, (entry, _)) in entries.iter().enumerate() {
+            if entry.session != *session
+                || entry.key != first.key
+                || entry.kind != Kind::Entry
+                || Some(entry.number) != first.number.checked_add(offset as u64)
+            {
+                return Err(Problem::Invalid);
+            }
+        }
+        if self.deleted(machine, session)? {
+            return Err(Problem::Deleted);
+        }
+        let latest: Option<Option<[u8; 8]>> = self
+            .db
+            .query_row(
+                "SELECT tip FROM sessions WHERE machine = ?1 AND session = ?2 AND EXISTS (
+                SELECT 1 FROM envelopes WHERE machine = ?1 AND session = ?2 AND key = ?3)",
+                params![machine.as_str(), session.as_str(), key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(problem)?;
+        let latest = latest
+            .ok_or(Problem::Missing)?
+            .map_or(0, u64::from_be_bytes);
+        if Some(first.number) != latest.checked_add(1) {
+            return Err(Problem::Gap);
+        }
+        let (last, _) = entries.last().expect("there is a first entry");
+        self.room_for_copy(bytes)?;
+        self.change(false, |tx| {
+            let mut insert = tx.prepare_cached("INSERT INTO entries VALUES (?1, ?2, ?3, ?4)")?;
+            for (entry, bytes) in entries {
+                insert.execute(params![
+                    machine.as_str(),
+                    session.as_str(),
+                    entry.number.to_be_bytes(),
+                    bytes
+                ])?;
+            }
+            tx.execute(
+                "UPDATE sessions SET tip = ?3, tip_key = ?4 WHERE machine = ?1 AND session = ?2",
+                params![
+                    machine.as_str(),
+                    session.as_str(),
+                    last.number.to_be_bytes(),
+                    key
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn page_fixture(
         &mut self,

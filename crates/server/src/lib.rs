@@ -50,9 +50,15 @@ impl Config {
     /// Enables an ephemeral IPv4 loopback listener for tests in this process.
     #[doc(hidden)]
     pub fn for_tests(folder: &Path) -> Self {
+        Self::for_tests_on(folder, SocketAddr::from(([127, 0, 0, 1], 0)))
+    }
+
+    /// Reuses a test listener's address after restarting the server.
+    #[doc(hidden)]
+    pub fn for_tests_on(folder: &Path, listen: SocketAddr) -> Self {
         Self {
             folder: folder.into(),
-            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            listen,
             loopback: true,
             restore: false,
         }

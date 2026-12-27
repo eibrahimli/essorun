@@ -188,6 +188,7 @@ fn whoever_was_removed_can_do_nothing_with_the_own_program() {
         from: w.mac.signer(),
         to: w.vps.id().clone(),
         sent: NOW,
+        lifetime_seconds: 600,
         request: essorun_core::api::Request::Status,
     };
     let sent = command.lock(&w.mac.keys.signing, &w.mac.list);

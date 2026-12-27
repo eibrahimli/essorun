@@ -245,6 +245,7 @@ fn command() -> Command {
         from: phone().id().signer,
         to: machine(),
         sent: Moment(1_800_000_000_000),
+        lifetime_seconds: 600,
         request: Request::Say {
             files: Vec::new(),
             id: id("say0000000000001"),

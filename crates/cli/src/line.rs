@@ -3,7 +3,7 @@
 use std::{io::ErrorKind, path::PathBuf, time::Duration};
 
 use essorun_core::{
-    api::{Problem, Reply, Request},
+    api::{LocalRequest, Problem, Reply, Request},
     id::Id,
 };
 use tokio::{
@@ -117,7 +117,11 @@ impl Line {
         }
     }
 
-    async fn ask_once(&self, request: &Request) -> Result<Reply> {
+    pub async fn local(&self, request: &LocalRequest) -> Result<Reply> {
+        self.ask_once(request).await
+    }
+
+    async fn ask_once(&self, request: &impl serde::Serialize) -> Result<Reply> {
         let mut stream = self.connect().await?;
         send(&mut stream, request).await?;
         match receive(&mut stream).await? {
@@ -196,7 +200,7 @@ fn attachment_hint(files: &[Id]) -> &'static str {
     }
 }
 
-async fn send(stream: &mut BufReader<UnixStream>, request: &Request) -> Result<()> {
+async fn send(stream: &mut BufReader<UnixStream>, request: &impl serde::Serialize) -> Result<()> {
     let mut line = serde_json::to_vec(request).map_err(Trouble::text)?;
     line.push(b'\n');
     let sent = stream.get_mut().write_all(&line).await;

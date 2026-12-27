@@ -1,7 +1,7 @@
 //! Nothing gets slow after some years. In a debug build, one check of a
 //! signature takes about 0.3 ms, and nothing here may be much slower than what
-//! has to be checked. The limits are wide, because the machines that run these
-//! tests are busy.
+//! has to be checked. Where available, the limit counts CPU time on this test's
+//! thread so other builds and tests cannot consume its budget.
 
 use std::time::{Duration, Instant};
 
@@ -20,11 +20,29 @@ use crate::{
 
 fn within<T>(limit: u64, what: &str, work: impl FnOnce() -> T) -> T {
     let start = Instant::now();
+    let cpu = cpu_time();
     let result = work();
-    let time = start.elapsed();
-    println!("{what}: {time:?}");
+    let elapsed = start.elapsed();
+    let time = cpu
+        .zip(cpu_time())
+        .map_or(elapsed, |(start, end)| end - start);
+    println!("{what}: {time:?} against the budget, {elapsed:?} elapsed");
     assert!(time < Duration::from_secs(limit), "{what}: {time:?}");
     result
+}
+
+fn cpu_time() -> Option<Duration> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use nix::time::{ClockId, clock_gettime};
+        Some(
+            clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID)
+                .unwrap()
+                .into(),
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
 }
 
 #[test]

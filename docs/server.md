@@ -8,7 +8,16 @@ The server keeps the signed list of devices, their confirmations, and locked
 keys. It can see which machine wrote a copy and how large it is. It cannot
 read the text or the names inside. See [Security](security.md).
 
-No daemon or command-line tool uses the server yet.
+Pair a daemon with [`essorun pair`](command-line.md#connect-this-machine-to-a-server).
+The daemon keeps running if the server goes away. On reconnect it checks the
+signed device list before accepting commands. It compares copies and sends the
+missing entries and session states. A machine that sees a different list stops
+accepting commands until you pair it again. Its status tells you what happened.
+
+A session's full history stays on its machine. If an entry or state is too
+large for the server, the locked copy says it was shortened. After a new
+pairing, the machine sends its sessions from the beginning with new keys.
+Copies from the former pairing stay on the server.
 
 A deleted locked copy can stay in unused parts of the database file until
 those parts are written over.

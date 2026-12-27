@@ -1,6 +1,6 @@
 //! The commands and their options. The comments are the help for the user.
 
-use std::path::PathBuf;
+use std::{net::SocketAddr, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use essorun_core::id::Id;
@@ -105,6 +105,13 @@ pub enum Command {
     Agents,
     /// Show whether everything is all right on this machine
     Status,
+    /// Pair this machine with a server and compare the six words
+    Pair {
+        #[arg(long, value_name = "ADDRESS:PORT")]
+        server: SocketAddr,
+    },
+    /// Forget the pairing on this machine
+    Unpair,
     /// Install the connectors, with which Essorun talks to the agents
     #[command(subcommand)]
     Connectors(ConnectorsCommand),

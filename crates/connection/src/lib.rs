@@ -22,6 +22,7 @@
 //! restore applicant gets only the head number and hash from Links. WordsState
 //! takes an offset; Data contains a more flag and raw ServerState bytes.
 //! Change, LetIn, Confirm, Envelope and Entry take their core encodings.
+//! EntryBatch takes consecutive entries of one session and key, as parts.
 //! Confirmations gives a Page of signed confirmations.
 //!
 //! Offer and PairWelcome put the pairing slot ID before the sealed message.
@@ -99,6 +100,7 @@ numbers!(Kind {
     Envelope = 27, Entry = 28, Delete = 29, Forget = 30,
     Inventory = 31, Envelopes = 32, Entries = 33, SessionState = 34,
     MembersChanged = 35, CopyChanged = 36, MachineChanged = 37, InventoryPage = 38, OnlineMachines = 39,
+    EntryBatch = 40,
 });
 
 numbers!(Role {
@@ -153,7 +155,7 @@ impl Kind {
             Envelopes => 56,
             MembersChanged => 40,
             MachineChanged => 17,
-            InventoryPage => limits::PAGE,
+            InventoryPage | EntryBatch => limits::PAGE,
             OnlineMachines => limits::SMALL,
         }
     }

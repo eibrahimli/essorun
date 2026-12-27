@@ -309,6 +309,7 @@ async fn two_devices_two_machines_pair_relay_and_cut_off_a_removed_phone() {
             from: device.keys.id().signer,
             to: machine.known.id.clone(),
             sent: Moment::now(),
+            lifetime_seconds: 600,
             request: Request::Status,
         };
         let locked = request
@@ -813,6 +814,7 @@ async fn a_slow_machine_does_not_hold_up_other_clients() {
             from: members.owner.keys.id().signer,
             to: machine.known.id.clone(),
             sent: Moment::now(),
+            lifetime_seconds: 600,
             request: Request::Say {
                 files: Vec::new(),
                 id: Id::random(),
@@ -1231,6 +1233,7 @@ async fn readable_content_is_absent_from_wire_database_side_files_and_log() {
         from: list.owner.keys.id().signer,
         to: machine.known.id.clone(),
         sent: Moment::now(),
+        lifetime_seconds: 600,
         request: Request::Say {
             files: Vec::new(),
             id: Id::random(),
@@ -1275,6 +1278,17 @@ async fn readable_content_is_absent_from_wire_database_side_files_and_log() {
             )
             .unwrap()
             .to_bytes();
+        if !repeated {
+            // The device is still listening when the machine reconnects.
+            drop(machine_peer);
+            machine_peer = connect(&machine.keys.signing).await;
+            ok(
+                &mut machine_peer,
+                Kind::Confirm,
+                list.list.confirm(&machine.known.id, &machine.keys.signing),
+            )
+            .await;
+        }
         ok(
             &mut machine_peer,
             Kind::Answer,

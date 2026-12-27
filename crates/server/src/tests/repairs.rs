@@ -314,6 +314,7 @@ fn say(members: &Members, machine: &Person, text: String) -> Vec<u8> {
         from: members.owner.keys.id().signer,
         to: machine.known.id.clone(),
         sent: Moment::now(),
+        lifetime_seconds: 600,
         request: Request::Say {
             files: Vec::new(),
             id: Id::random(),

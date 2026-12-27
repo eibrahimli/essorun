@@ -1,0 +1,186 @@
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use essorun_connection::{Frame, Kind, Problem, Role};
+use essorun_core::{
+    Refused,
+    api::{LocalRequest, Reply},
+    devices::{Kind as MemberKind, Known},
+    id::Id,
+    keys::DeviceKeys,
+    name::Name,
+    pairing::{COUNTS_FOR, PairingCode, UnconfirmedWelcome, Welcome},
+};
+use essorun_store::daemon::Pairing;
+use tokio::{
+    sync::Mutex,
+    time::{Instant, sleep, timeout_at},
+};
+
+use super::{
+    Remote,
+    wire::{Error, Links, ask},
+};
+use crate::{daemon::other, database::Database};
+
+const EXPIRED: &str = "the pairing ended. Start pairing again";
+const NOT_AGREED: &str = "compare the words before agreeing to pair the machine";
+
+pub(super) struct Attempt {
+    ticket: Id,
+    server: SocketAddr,
+    keys: DeviceKeys,
+    known: Known,
+    code: PairingCode,
+    until: Instant,
+    welcome: Mutex<Option<UnconfirmedWelcome>>,
+}
+
+impl Remote {
+    pub async fn local(&self, db: &Database, request: LocalRequest) -> Reply {
+        self.pair(db, request).await.unwrap_or_else(other)
+    }
+
+    async fn pair(&self, db: &Database, request: LocalRequest) -> Result<Reply, Error> {
+        match request {
+            LocalRequest::PairStart { server } => self.offer(server).await,
+            LocalRequest::PairWait { ticket } => self.wait_for_welcome(&ticket).await,
+            LocalRequest::PairAgree { ticket } => self.agree(db, &ticket).await,
+            LocalRequest::Unpair => {
+                let mut pending = self.pending.lock().await;
+                db.change(|store| store.set_pairing(None)).await?;
+                *pending = None;
+                self.set_status(None, None);
+                self.changed.send_modify(|_| {});
+                Ok(Reply::Done)
+            }
+        }
+    }
+
+    async fn offer(&self, server: SocketAddr) -> Result<Reply, Error> {
+        let mut pending = self.pending.lock().await;
+        let keys = DeviceKeys::random();
+        let known = Known {
+            id: Id::random(),
+            device: keys.id(),
+            kind: MemberKind::Machine,
+            name: Name::new("Machine").expect("a short name"),
+        };
+        let code = PairingCode::random();
+        let mut client = super::connect(server, &keys.signing).await?;
+        if client.role() != Role::Unknown {
+            return Err(Error::Text("the server already knows the new pairing keys"));
+        }
+        let mut bytes = code.slot().as_str().as_bytes().to_vec();
+        bytes.extend(known.offer(&code)?);
+        ask(&mut client, Frame::new(Kind::Offer, bytes), Kind::Ok).await?;
+        let ticket = Id::random();
+        let reply = Reply::PairOffer {
+            ticket: ticket.clone(),
+            code: code.to_secret_text().to_string(),
+            words: known.offer_words(),
+        };
+        *pending = Some(Arc::new(Attempt {
+            ticket,
+            server,
+            keys,
+            known,
+            code,
+            until: Instant::now() + Duration::from_millis(COUNTS_FOR as u64),
+            welcome: Mutex::default(),
+        }));
+        Ok(reply)
+    }
+
+    async fn attempt(&self, ticket: &Id) -> Result<Arc<Attempt>, Error> {
+        self.pending
+            .lock()
+            .await
+            .as_ref()
+            .filter(|attempt| attempt.ticket == *ticket && Instant::now() < attempt.until)
+            .cloned()
+            .ok_or(Error::Text(EXPIRED))
+    }
+
+    async fn wait_for_welcome(&self, ticket: &Id) -> Result<Reply, Error> {
+        let attempt = self.attempt(ticket).await?;
+        let mut saved = attempt.welcome.lock().await;
+        if saved.is_none() {
+            *saved = Some(
+                timeout_at(attempt.until, attempt.welcome())
+                    .await
+                    .map_err(|_| Error::Text(EXPIRED))??,
+            );
+        }
+        let words = saved
+            .as_ref()
+            .expect("the welcome arrived")
+            .words()
+            .to_owned();
+        Ok(Reply::PairWords { words })
+    }
+
+    async fn agree(&self, db: &Database, ticket: &Id) -> Result<Reply, Error> {
+        let attempt = self.attempt(ticket).await?;
+        let welcome = attempt
+            .welcome
+            .try_lock()
+            .map_err(|_| Error::Text(NOT_AGREED))?
+            .take()
+            .ok_or(Error::Text(NOT_AGREED))?
+            .user_agreed();
+        let mut client = super::connect(attempt.server, &attempt.keys.signing).await?;
+        let links = Links::read(&mut client, 0).await?;
+        let list = welcome.join(&attempt.keys, &links.view(), None)?.list;
+        let mut pending = self.pending.lock().await;
+        if !pending
+            .as_ref()
+            .is_some_and(|one| Arc::ptr_eq(one, &attempt))
+            || Instant::now() >= attempt.until
+        {
+            return Err(Error::Text(EXPIRED));
+        }
+        let pairing = Pairing {
+            server: attempt.server,
+            machine: attempt.known.id.clone(),
+            keys: DeviceKeys::from_secret_bytes(&attempt.keys.to_secret_bytes())?,
+            list,
+            blocked: None,
+        };
+        if pairing.list.present_signer(&pairing.machine) != Some(pairing.keys.id().signer) {
+            return Err(Refused::Removed.into());
+        }
+        let address = pairing.server;
+        db.change(move |store| store.set_pairing(Some(&pairing)))
+            .await?;
+        *pending = None;
+        self.set_status(Some(super::offline(address)), None);
+        self.changed.send_modify(|_| {});
+        Ok(Reply::Done)
+    }
+}
+
+impl Attempt {
+    async fn welcome(&self) -> Result<UnconfirmedWelcome, Error> {
+        let slot = self.code.slot();
+        let mut client = None;
+        loop {
+            let peer = match client.as_mut() {
+                Some(peer) => peer,
+                None => client.insert(super::connect(self.server, &self.keys.signing).await?),
+            };
+            let frame = Frame::new(Kind::TakeWelcome, slot.as_str().as_bytes().to_vec());
+            match ask(peer, frame, Kind::Data).await {
+                Ok(bytes) => return Ok(Welcome::open(&self.code, &self.known, &bytes)?),
+                Err(Error::Server(Problem::Missing)) => {}
+                // The server cuts the offer connection when its role changes.
+                Err(Error::Wire(
+                    essorun_connection::Error::Io(_) | essorun_connection::Error::Timeout,
+                )) => {
+                    client = None;
+                }
+                Err(error) => return Err(error),
+            }
+            sleep(Duration::from_millis(300)).await;
+        }
+    }
+}

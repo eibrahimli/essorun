@@ -3,11 +3,15 @@
 use std::{
     collections::BTreeMap,
     io::{BufRead, IsTerminal},
+    net::SocketAddr,
     path::Path,
 };
 
 use essorun_core::{
-    api::{NewSession, Problem, ProjectSettings, Reply, Request, SessionInfo, Setting, Status},
+    api::{
+        LocalRequest, NewSession, Problem, ProjectSettings, Reply, Request, SessionInfo, Setting,
+        Status,
+    },
     id::Id,
 };
 
@@ -143,6 +147,8 @@ pub async fn run(arguments: Arguments) -> Result<()> {
         Command::Job(command) => tool.job(command).await,
         Command::Agents => tool.agents().await,
         Command::Status => tool.status().await,
+        Command::Pair { server } => tool.pair(server).await,
+        Command::Unpair => tool.unpair().await,
         Command::Connectors(ConnectorsCommand::Install) => connectors::install(&tool.line).await,
         Command::Daemon(command) => service::run(command, &tool.line).await,
     }
@@ -422,6 +428,58 @@ impl Tool {
         }
         Ok(())
     }
+
+    async fn pair(&self, server: SocketAddr) -> Result<()> {
+        if !can_confirm() {
+            return Err(Trouble::text(
+                "pairing needs a terminal so you can compare and confirm the words",
+            ));
+        }
+        let Reply::PairOffer {
+            ticket,
+            code,
+            words,
+        } = self.line.local(&LocalRequest::PairStart { server }).await?
+        else {
+            return Err(strange());
+        };
+        screen::line("Enter this code on your connected device.");
+        screen::line(&code);
+        screen::line("Compare these words before adding the machine.");
+        screen::line(&words);
+        let Reply::PairWords { words } = self
+            .line
+            .local(&LocalRequest::PairWait {
+                ticket: ticket.clone(),
+            })
+            .await?
+        else {
+            return Err(strange());
+        };
+        screen::line("Compare these words after adding the machine.");
+        screen::line(&words);
+        if !confirm("Do the six words match? Type yes to connect this machine. ") {
+            return Err(Trouble::text("the new pairing was not confirmed"));
+        }
+        match self.line.local(&LocalRequest::PairAgree { ticket }).await? {
+            Reply::Done => screen::line("This machine is paired."),
+            _ => return Err(strange()),
+        }
+        Ok(())
+    }
+
+    async fn unpair(&self) -> Result<()> {
+        let reply = self.line.local(&LocalRequest::Unpair).await?;
+        if reply != Reply::Done {
+            return Err(strange());
+        }
+        if self.json {
+            screen::json(&reply);
+        } else {
+            screen::line("This machine forgot its pairing.");
+        }
+        Ok(())
+    }
 }
 
 /// The daemon runs somewhere else, so it needs the full path.
@@ -482,6 +540,19 @@ pub fn show_status(status: &Status) {
         match &agent.problem {
             Some(problem) => screen::line(&format!("{} cannot work: {problem}.", agent.name)),
             None => screen::line(&format!("{} is ready.", agent.name)),
+        }
+    }
+    if let Some(server) = &status.server {
+        let connection = if server.connected {
+            "connected"
+        } else {
+            "disconnected"
+        };
+        screen::line(&format!("Server {} is {connection}.", server.address));
+        if let Some(pending) = server.pending {
+            screen::line(&format!("Changes still to copy: {pending}."));
+        } else {
+            screen::line("Waiting to compare session copies with the server.");
         }
     }
     for warning in &status.warnings {

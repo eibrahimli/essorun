@@ -186,6 +186,7 @@ impl Try {
             from: phone.signer(),
             to: vps.id().clone(),
             sent: NOW,
+            lifetime_seconds: 600,
             request: Request::Status,
         };
         let answer = Answer {
@@ -328,6 +329,7 @@ fn strange_content_with_a_good_signature_is_refused() {
     let own_id = vps.id().as_str().as_bytes();
     let session = t.session.id.as_str().as_bytes();
     let time = NOW.0.to_be_bytes();
+    let lifetime = 600_u16.to_be_bytes();
     let head = phone.list.members();
     for round in 0..150 {
         let noise = noise.message(200);
@@ -335,7 +337,7 @@ fn strange_content_with_a_good_signature_is_refused() {
         if round % 3 == 0 {
             // Good fields at first, and then strange JSON.
             let name = head.name().to_bytes();
-            content = [own_id, own_id, &time, &name, &noise].concat();
+            content = [own_id, own_id, &time, &lifetime, &name, &noise].concat();
         }
         let label = Label::new("essorun/command/1");
         let command = letter(label, &phone.keys, &vps.known.device.receiver, &content);

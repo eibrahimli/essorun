@@ -1,0 +1,41 @@
+CREATE TABLE remote_pairing (
+    one INTEGER PRIMARY KEY CHECK (one = 1),
+    server TEXT NOT NULL,
+    machine TEXT NOT NULL UNIQUE,
+    keys BLOB NOT NULL,
+    members BLOB NOT NULL,
+    blocked TEXT CHECK (blocked IN ('different', 'removed'))
+) STRICT;
+
+-- IDs never expire, even when a command was refused.
+CREATE TABLE seen_commands (
+    id TEXT NOT NULL PRIMARY KEY,
+    signer BLOB NOT NULL,
+    unfinished INTEGER NOT NULL DEFAULT 1
+) STRICT;
+CREATE INDEX unfinished_commands ON seen_commands(id) WHERE unfinished;
+
+CREATE TABLE session_keys (
+    session INTEGER NOT NULL REFERENCES sessions(key) ON DELETE CASCADE,
+    main BLOB NOT NULL,
+    secret BLOB NOT NULL,
+    PRIMARY KEY (session, main)
+) STRICT;
+
+-- A new pairing has its own server copies. The old copies stay as they were.
+CREATE TABLE remote_deletions (
+    machine TEXT NOT NULL REFERENCES remote_pairing(machine) ON DELETE CASCADE,
+    session TEXT NOT NULL,
+    PRIMARY KEY (machine, session)
+) STRICT;
+CREATE TRIGGER queue_remote_deletion AFTER INSERT ON deleted_sessions
+BEGIN
+    INSERT INTO remote_deletions SELECT machine, NEW.id FROM remote_pairing;
+END;
+
+ALTER TABLE sessions ADD COLUMN copy_number INTEGER NOT NULL DEFAULT 1;
+CREATE TRIGGER count_copy_state
+AFTER UPDATE OF state, title, archived, settings, branch, newest, changed ON sessions
+BEGIN
+    UPDATE sessions SET copy_number = copy_number + 1 WHERE key = NEW.key;
+END;

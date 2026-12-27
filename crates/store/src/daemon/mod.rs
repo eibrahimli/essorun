@@ -23,10 +23,11 @@ mod messages;
 mod programs;
 mod projects;
 mod recovery;
+mod remote;
 mod runs;
 mod sessions;
 
-use std::{path::Path, time::Duration};
+use std::{collections::HashSet, path::Path, time::Duration};
 
 use essorun_core::{
     api::{Moment, SessionState},
@@ -46,15 +47,17 @@ pub use messages::{Message, MessageEnd, Receipt, Said};
 pub use programs::Program;
 pub use projects::Removed;
 pub use recovery::{Reason, Recovery};
+pub use remote::{Blocked, CopyHead, Pairing};
 pub use runs::{Outcome, Retried, Run, RunChange, Target};
 pub use sessions::{Details, Planned, Started};
 
 /// Each step leads to the next version. A step that was once released is never
 /// changed.
-const STEPS: [&str; 3] = [
+const STEPS: [&str; 4] = [
     include_str!("tables-1.sql"),
     include_str!("tables-2.sql"),
     include_str!("tables-3.sql"),
+    include_str!("tables-4.sql"),
 ];
 
 /// The new state of a session, and why.
@@ -92,6 +95,7 @@ impl Change {
 
 pub struct DaemonStore {
     db: Connection,
+    unsaved_commands: HashSet<Id>,
     /// A deleted text can still be in the write-ahead file.
     text_left: bool,
 }
@@ -101,7 +105,11 @@ impl DaemonStore {
         let db = file::open(file, &STEPS)?;
         // Perhaps the last daemon was killed before it could empty that file.
         let text_left = true;
-        Ok(Self { db, text_left })
+        Ok(Self {
+            db,
+            text_left,
+            unsaved_commands: HashSet::new(),
+        })
     }
 
     /// A second connection, so that reading a long history never waits for the
@@ -109,7 +117,11 @@ impl DaemonStore {
     pub fn open_to_read(file: &Path) -> Result<Self> {
         let db = file::open_to_read(file)?;
         let text_left = false;
-        Ok(Self { db, text_left })
+        Ok(Self {
+            db,
+            text_left,
+            unsaved_commands: HashSet::new(),
+        })
     }
 
     /// Lets a test see what happens when the disk is full.
@@ -275,6 +287,57 @@ mod tests {
         INSERT INTO deleted_sessions VALUES ('0000000000000005');
         INSERT INTO programs VALUES ('0000000000000001', 'boot', 123, 456);
     "#;
+
+    #[test]
+    fn a_command_is_remembered_on_disk_or_refused_in_memory() {
+        use essorun_core::{
+            command::{NotSaved, SeenCommands},
+            keys::SigningKey,
+        };
+
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let mut store = DaemonStore::open(&file).unwrap();
+        let signer = SigningKey::random().signer();
+        let saved = Id::random();
+        let refused = Id::random();
+        assert_eq!(store.remember(&saved, signer), Ok(true));
+        store.db.pragma_update(None, "query_only", true).unwrap();
+        assert_eq!(store.remember(&refused, signer), Err(NotSaved));
+        store.db.pragma_update(None, "query_only", false).unwrap();
+        assert_eq!(store.remember(&refused, signer), Ok(false));
+        drop(store);
+        let mut store = DaemonStore::open(&file).unwrap();
+        assert_eq!(store.remember(&saved, signer), Ok(false));
+        assert_eq!(store.remember(&refused, signer), Ok(true));
+    }
+
+    #[test]
+    fn remote_tables_upgrade_existing_sessions_and_track_state_changes() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let old = file::open(&file, &STEPS[..1]).unwrap();
+        old.execute_batch(FILLED).unwrap();
+        drop(old);
+        let mut store = DaemonStore::open(&file).unwrap();
+        let id = to_id("0000000000000003".into()).unwrap();
+        let counter = |store: &DaemonStore| {
+            store
+                .db
+                .query_row(
+                    "SELECT copy_number FROM sessions WHERE id = ?",
+                    [id.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let first = counter(&store);
+        assert!(first > 0);
+        store.rename(&id, "new title").unwrap();
+        assert_eq!(counter(&store), first + 1);
+        drop(store);
+        assert_eq!(counter(&DaemonStore::open(&file).unwrap()), first + 1);
+    }
 
     #[test]
     fn a_database_without_jobs_is_brought_to_the_newest_version() {

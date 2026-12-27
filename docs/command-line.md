@@ -28,6 +28,19 @@ To update, build again, copy both programs again, and run `essorun daemon instal
 
 **Ubuntu 24.04:** the system blocks sandboxes until bubblewrap gets a profile. Then `essorun status` says "this system does not let it work". The fix is on the [Claude Code page](https://code.claude.com/docs/en/sandbox-troubleshooting) and works for both agents.
 
+## Connect this machine to a server
+
+Run `essorun pair --server <address:port>` on the machine that runs the daemon.
+Enter its one-time code on an already connected device, and choose to add a
+machine. Compare the six words before the device adds it. Compare the six
+words shown after it is added, then type `yes` on this machine if they match.
+Only then does this machine accept commands from the devices on the list.
+
+`essorun status` shows the server, whether the daemon is connected, and how
+many entries, session states and deletions still need to reach it. Run
+`essorun unpair` to forget the pairing on this machine. A computer on the
+device list can remove the former machine and delete its copies on the server.
+
 ## Add a project
 
 ```

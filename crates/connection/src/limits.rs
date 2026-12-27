@@ -32,6 +32,8 @@ pub const RETRY_FIRST: Duration = Duration::from_secs(1);
 pub const RETRY_LAST: Duration = Duration::from_secs(30);
 /// Leave time for the person at the server to compare the words.
 pub const APPROVAL: Duration = Duration::from_secs(10 * 60);
+/// How long a device can still get an answer on its original connection.
+pub const ROUTE_LIFE: Duration = Duration::from_secs(10 * 60);
 /// Bound asynchronous messages retained during one client request.
 pub const CLIENT_NEWS: usize = 32;
 /// Allow a command and a page while the caller waits for a reply.

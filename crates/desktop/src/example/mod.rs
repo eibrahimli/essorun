@@ -772,6 +772,7 @@ impl Machine {
                     .filter(|story| !story.session.info.archived)
                     .count() as u32,
                 warnings: Vec::new(),
+                server: None,
             },
             modes: AGENTS
                 .iter()

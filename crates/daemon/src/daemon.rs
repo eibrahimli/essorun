@@ -39,6 +39,7 @@ const LONGEST_NAME: usize = 64;
 
 pub struct Daemon {
     pub(crate) hub: Arc<Hub>,
+    pub(crate) remote: crate::remote::Remote,
     /// The tasks of the sessions that had something to do since the start.
     sessions: Mutex<HashMap<Id, mpsc::Sender<Command>>>,
     tasks: Mutex<JoinSet<()>>,
@@ -64,6 +65,7 @@ impl Daemon {
     pub fn new(hub: Arc<Hub>) -> Arc<Self> {
         Arc::new(Self {
             hub,
+            remote: Default::default(),
             sessions: Mutex::default(),
             tasks: Mutex::default(),
             job_locks: Mutex::default(),
@@ -379,6 +381,8 @@ impl Daemon {
         warnings.extend(self.hub.agents.warning());
         warnings.extend(self.hub.disk_warning());
         warnings.extend(self.clock_warnings().await);
+        let (server, remote_warning) = self.remote.status();
+        warnings.extend(remote_warning);
         let small = |number| u32::try_from(number).unwrap_or(u32::MAX);
         Reply::Status(Status {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -386,6 +390,7 @@ impl Daemon {
             sessions_working: small(working),
             sessions_open: small(open),
             warnings,
+            server,
         })
     }
 

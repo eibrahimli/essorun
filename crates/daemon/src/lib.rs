@@ -41,6 +41,7 @@ mod news;
 mod own_group;
 mod own_memory;
 mod places;
+mod remote;
 mod session;
 mod short_visit;
 #[cfg(debug_assertions)]
@@ -215,9 +216,17 @@ async fn run() -> Result<(), Error> {
     daemon::clean_temp(&hub).await;
     let listener = line::open(&hub.folders.socket()).map_err(Error::Line)?;
     let daemon = Daemon::new(hub.clone());
+    match hub.database.read(|store| store.unfinished_commands()).await {
+        Ok(0) => {}
+        Ok(count) => hub.warn(format!(
+            "{count} remote command(s) lost their receipt. Check the current state before trying again."
+        )),
+        Err(_) => hub.warn("The daemon could not check its remote command receipts.".into()),
+    }
     daemon.resume(recovery).await;
     let devices = tokio::spawn(line::serve(daemon.clone(), listener));
     let jobs = tokio::spawn(jobs::keep_time(daemon.clone()));
+    let remote = tokio::spawn(remote::run(daemon.clone()));
     log::line("ready");
 
     // After a fault, a part of the daemon is missing, and nobody knows what else is
@@ -232,6 +241,7 @@ async fn run() -> Result<(), Error> {
     // No new run after this. One that is just being saved starts next time.
     let _ = jobs.await;
     daemon.finish().await;
+    remote.abort();
     devices.abort();
     let _ = std::fs::remove_file(hub.folders.socket());
     log::line("stopped");

@@ -12,6 +12,7 @@ mod machine;
 mod never_twice;
 mod private;
 mod pull_requests;
+mod remote;
 mod sessions;
 mod stress;
 #[cfg(target_os = "linux")]

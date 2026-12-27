@@ -4,7 +4,7 @@
 //! machine, and locked through the server. Text for people is made by the
 //! command-line tool and the apps, not here.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -168,10 +168,32 @@ pub enum Request {
     },
 }
 
+/// Requests on the private socket of the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum LocalRequest {
+    PairStart { server: SocketAddr },
+    PairWait { ticket: Id },
+    PairAgree { ticket: Id },
+    Unpair,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum Reply {
     Done,
+    PairOffer {
+        ticket: Id,
+        code: String,
+        words: String,
+    },
+    PairWords {
+        words: String,
+    },
     Status(Status),
     Settings(Vec<Setting>),
     Projects(Vec<ProjectSettings>),
@@ -285,6 +307,16 @@ pub struct Status {
     pub sessions_open: u32,
     /// Things that the user should know, such as an almost full disk.
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<ServerStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerStatus {
+    pub address: SocketAddr,
+    pub connected: bool,
+    /// Entries, session states and deletions still to copy. Unknown until compared.
+    pub pending: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

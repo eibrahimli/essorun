@@ -56,8 +56,6 @@ pub const WAITING_FRAMES: usize = 32;
 pub const COMMANDS_PER_DEVICE: usize = 8;
 /// A live command must leave the server promptly.
 pub const COMMAND_LIFE: Duration = Duration::from_secs(30);
-/// Allow a connected machine time to finish a longer request.
-pub const ROUTE_LIFE: Duration = Duration::from_secs(10 * 60);
 /// Leave room for SQLite to write locked entries and its journal.
 pub const DISK_FLOOR: u64 = 24 * 1024 * 1024;
 /// The WAL still needs physical space for new bytes and index pages.
