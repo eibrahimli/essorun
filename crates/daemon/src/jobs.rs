@@ -33,7 +33,7 @@ use essorun_core::{
     id::Id,
     schedule::Skipped,
 };
-use essorun_store::daemon::{Added, Changed, DaemonStore, Decided, Planned, Run, RunNow, Target};
+use essorun_store::daemon::{Added, Changed, Decided, Planned, Run, RunNow, Target};
 use essorun_workspace::{
     Error, Project, PullRequest, PushedBranch, PushedBranches, Remote, RemovedBranch,
 };
@@ -126,7 +126,15 @@ pub async fn keep_time(daemon: Arc<Daemon>) {
             }
         };
         // When it does not work now, it does the next time.
-        let _ = hub.database.change(DaemonStore::clear_deleted_text).await;
+        let attachments = hub.folders.attachments();
+        let now = hub.clock.now();
+        let _ = hub
+            .database
+            .change(move |store| {
+                store.clear_deleted_text()?;
+                store.clear_uploads(&attachments, Some(now))
+            })
+            .await;
         tokio::select! {
             () = &mut stopped => return,
             () = sleep(wait) => {}
@@ -275,7 +283,7 @@ impl Daemon {
                 "the name of a job is one line, without spaces at its ends",
             ));
         }
-        if let Some(refused) = check_message(&job.message) {
+        if let Some(refused) = check_message(&job.message, false) {
             return Some(refused);
         }
         if AgentKind::from_id(&job.agent).is_none() {

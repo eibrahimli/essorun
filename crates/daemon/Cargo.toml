@@ -19,6 +19,7 @@ name = "essorun-daemon"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 clap.workspace = true
 essorun-agent.workspace = true
 essorun-core.workspace = true

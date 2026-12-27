@@ -87,6 +87,7 @@ fn device(
     let mut said = Vec::new();
     let first = format!("say d{number}-start");
     let start = Request::Start(NewSession {
+        files: Vec::new(),
         id: id.clone(),
         project: "my-app".into(),
         agent: "codex".into(),
@@ -109,6 +110,7 @@ fn device(
         };
         let text = format!("say d{number}-{round}{what}");
         let request = Request::Say {
+            files: Vec::new(),
             id: Id::random(),
             session: id.clone(),
             text: text.clone(),

@@ -13,7 +13,7 @@ use essorun_core::{
 
 use crate::{
     arguments::{AddProject, Arguments, Command, ConnectorsCommand, ProjectCommand, Start},
-    connectors,
+    attachments, connectors,
     line::{Line, Result, Trouble},
     open::{self, Options},
     question::Question,
@@ -38,12 +38,16 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             session,
             message,
             repeat,
+            files,
         } => {
             let session = tool.find(&session).await?.id;
+            let id = repeat.unwrap_or_else(Id::random);
+            let files = attachments::upload(&tool.line, &id, files).await?;
             let request = Request::Say {
-                id: repeat.unwrap_or_else(Id::random),
+                id,
                 session: session.clone(),
                 text: message,
+                files,
             };
             let done = format!(
                 "Sent. See the answer with: essorun open {}",
@@ -219,11 +223,13 @@ impl Tool {
 
     async fn start(&self, start: Start) -> Result<()> {
         let id = start.repeat.unwrap_or_else(Id::random);
+        let files = attachments::upload(&self.line, &id, start.files).await?;
         let request = Request::Start(NewSession {
             id: id.clone(),
             project: start.project,
             agent: start.agent,
             message: start.message,
+            files,
             new_worktree: !start.no_new_worktree,
             settings: start.set.into_iter().collect::<BTreeMap<_, _>>(),
         });

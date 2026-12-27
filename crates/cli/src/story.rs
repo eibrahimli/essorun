@@ -120,11 +120,19 @@ impl Story {
 
     pub fn show(&mut self, entry: &Entry) {
         match &entry.item {
-            Item::User { text } => {
+            Item::User { text, files } => {
                 self.close();
                 // It is made safe first, because that can make new lines.
                 for line in clean::text(text).lines() {
                     screen::line(&format!("> {line}"));
+                }
+                for file in files {
+                    let name = clean::text(&file.name);
+                    screen::line(&format!(
+                        "  {name} ({} · {} bytes)",
+                        file.kind.label(),
+                        file.size
+                    ));
                 }
             }
             Item::Text { text } => self.text(Last::Text, text),

@@ -16,6 +16,7 @@
 //! Every function needs only a moment, but it waits for the disk, so call it
 //! from a thread that may wait.
 
+mod attachments;
 mod history;
 mod jobs;
 mod messages;
@@ -39,6 +40,7 @@ use crate::{
     file::{self, Safety},
 };
 
+pub use attachments::{Attached, Piece};
 pub use jobs::{Added, Changed, Decided, Plan, RunNow};
 pub use messages::{Message, MessageEnd, Receipt, Said};
 pub use programs::Program;

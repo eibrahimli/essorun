@@ -1,6 +1,11 @@
 //! One running agent and the conversation with it.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use agent_client_protocol::{
     Agent as AgentRole, ByteStreams, Client, ErrorCode, is_connection_terminated,
@@ -8,6 +13,7 @@ use agent_client_protocol::{
     schema::ProtocolVersion,
     v1::{ConnectionTo, schema as acp},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -53,6 +59,46 @@ pub struct AgentFeatures {
     pub can_close: bool,
     /// Delete the agent's own copy of a conversation.
     pub can_delete: bool,
+    pub accepts_images: bool,
+}
+
+pub enum PromptFile {
+    Image {
+        bytes: Vec<u8>,
+        mime_type: &'static str,
+    },
+    Link {
+        name: String,
+        path: PathBuf,
+    },
+}
+
+impl PromptFile {
+    fn block(self) -> acp::ContentBlock {
+        match self {
+            Self::Image { bytes, mime_type } => {
+                acp::ContentBlock::Image(acp::ImageContent::new(STANDARD.encode(bytes), mime_type))
+            }
+            Self::Link { name, path } => {
+                // Both connectors display the link as text. Escape the label
+                // and encode the file URI independently.
+                let name = name.replace('[', "\\[").replace(']', "\\]");
+                acp::ContentBlock::ResourceLink(acp::ResourceLink::new(name, file_uri(&path)))
+            }
+        }
+    }
+}
+
+fn file_uri(path: &Path) -> String {
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            write!(uri, "%{byte:02X}").expect("writing to a string works");
+        }
+    }
+    uri
 }
 
 /// A running agent. Call [`Agent::stop`] at the end. When it is only dropped,
@@ -173,6 +219,7 @@ impl Agent {
             can_load: can.load_session,
             can_close: can.session_capabilities.close.is_some(),
             can_delete: can.session_capabilities.delete.is_some(),
+            accepts_images: can.prompt_capabilities.image,
         })
     }
 
@@ -311,6 +358,10 @@ impl Agent {
     ///
     /// An error means that the message was not sent.
     pub async fn send(&self, text: &str) -> Result<()> {
+        self.send_with_files(text, Vec::new()).await
+    }
+
+    pub async fn send_with_files(&self, text: &str, files: Vec<PromptFile>) -> Result<()> {
         let id = self.session.clone().ok_or(Error::ConversationMissing)?;
         if is_over(&self.connection) {
             return Err(self.stopped().await);
@@ -318,7 +369,9 @@ impl Agent {
         if !self.events.guard.begin() {
             return Err(Error::Busy);
         }
-        let mut sent = self.send_now(id, text).await;
+        let mut prompt = vec![acp::ContentBlock::from(text)];
+        prompt.extend(files.into_iter().map(PromptFile::block));
+        let mut sent = self.send_now(id, prompt).await;
         if sent.is_err() && is_over(&self.connection) {
             sent = Err(self.stopped().await);
         }
@@ -328,7 +381,7 @@ impl Agent {
         sent
     }
 
-    async fn send_now(&self, id: String, text: &str) -> Result<()> {
+    async fn send_now(&self, id: String, prompt: Vec<acp::ContentBlock>) -> Result<()> {
         // The agent may have chosen a narrower mode for the last answer.
         if self.events.guard.was_narrowed() {
             let request =
@@ -337,11 +390,10 @@ impl Agent {
             self.wait(ASK, "set the mode", answer).await?;
             self.events.guard.start();
         }
-        let text = acp::ContentBlock::Text(acp::TextContent::new(text));
         let events = self.events.clone();
         let connection = self.connection.clone();
         self.connection
-            .prepare_request(acp::PromptRequest::new(id, vec![text]))
+            .prepare_request(acp::PromptRequest::new(id, prompt))
             // This keeps the order: it runs after all earlier events.
             .on_receiving_result(async move |result| {
                 let end = match result {

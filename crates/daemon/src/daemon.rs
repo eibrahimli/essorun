@@ -220,12 +220,56 @@ impl Daemon {
                 most,
             } => self.read(&session, after, most).await,
             Request::Follow { .. } => other("this line cannot be used to follow a session"),
-            Request::Say { id, session, text } => {
-                if let Some(refused) = check_message(&text) {
+            Request::AddFile {
+                id,
+                name,
+                size,
+                offset,
+                bytes,
+            } => {
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
+                use essorun_core::attachments::PIECE_BYTES;
+                use essorun_store::daemon::Piece;
+
+                if bytes.len() > PIECE_BYTES.div_ceil(3) * 4 {
+                    return other("a piece can have at most 1 MB");
+                }
+                let Ok(bytes) = STANDARD.decode(bytes) else {
+                    return other("the piece must be in base64");
+                };
+                let root = self.hub.folders.attachments();
+                let now = self.hub.clock.now();
+                self.hub
+                    .database
+                    .change(move |store| {
+                        let piece = Piece {
+                            id: &id,
+                            name: &name,
+                            size,
+                            offset,
+                            bytes: &bytes,
+                        };
+                        store.add_file(&root, piece, now)
+                    })
+                    .await
+                    .map_or_else(other, |()| Reply::Done)
+            }
+            Request::Say {
+                id,
+                session,
+                text,
+                files,
+            } => {
+                if let Some(refused) = check_message(&text, !files.is_empty()) {
                     return refused;
                 }
-                self.ask_session(&session, |reply| Command::Say { id, text, reply })
-                    .await
+                self.ask_session(&session, |reply| Command::Say {
+                    id,
+                    text,
+                    files,
+                    reply,
+                })
+                .await
             }
             Request::Answer {
                 session,
@@ -432,7 +476,7 @@ impl Daemon {
         if *self.hub.stopping.borrow() {
             return stopping();
         }
-        if let Some(refused) = check_message(&new.message) {
+        if let Some(refused) = check_message(&new.message, !new.files.is_empty()) {
             return refused;
         }
         if AgentKind::from_id(&new.agent).is_none() {
@@ -458,8 +502,12 @@ impl Daemon {
                 Err(error) => return other(error),
             }
         };
+        let mut title = words::title(&new.message);
+        if title.is_empty() && !new.files.is_empty() {
+            title = "Attachments".into();
+        }
         let planned = Planned {
-            title: words::title(&new.message),
+            title,
             branch,
             workspace,
         };
@@ -547,8 +595,8 @@ impl Follower {
     }
 }
 
-pub(crate) fn check_message(text: &str) -> Option<Reply> {
-    if text.trim().is_empty() {
+pub(crate) fn check_message(text: &str, has_files: bool) -> Option<Reply> {
+    if text.trim().is_empty() && !has_files {
         return Some(other("the message is empty"));
     }
     (text.len() > LONGEST_MESSAGE).then(|| {

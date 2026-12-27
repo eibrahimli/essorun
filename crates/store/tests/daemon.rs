@@ -100,6 +100,7 @@ fn project(name: &str) -> ProjectSettings {
 
 fn new_session(message: &str) -> NewSession {
     NewSession {
+        files: Vec::new(),
         id: Id::random(),
         project: "my-app".into(),
         agent: "codex".into(),
@@ -234,7 +235,10 @@ fn the_same_message_twice_is_kept_once() {
     let message = Id::random();
     let mut say = |id: &Id, message: &Id| {
         let next = to(SessionState::Working);
-        place.store.say(id, message, "two", &next, at(4)).unwrap()
+        place
+            .store
+            .say(id, message, "two", &[], &next, at(4))
+            .unwrap()
     };
     assert_eq!(say(&id, &message), Said::New);
     assert_eq!(
@@ -258,8 +262,14 @@ fn an_id_of_another_session_is_refused() {
     let (one, two) = (place.ready(), place.ready());
     let next = to(SessionState::Working);
     let message = Id::random();
-    place.store.say(&one, &message, "x", &next, at(4)).unwrap();
-    let said = place.store.say(&two, &message, "x", &next, at(4)).unwrap();
+    place
+        .store
+        .say(&one, &message, "x", &[], &next, at(4))
+        .unwrap();
+    let said = place
+        .store
+        .say(&two, &message, "x", &[], &next, at(4))
+        .unwrap();
     assert_eq!(said, Said::IdInUse);
 }
 
@@ -273,7 +283,7 @@ fn a_new_message_opens_an_archived_session() {
     let next = to(SessionState::Working);
     place
         .store
-        .say(&id, &Id::random(), "x", &next, at(5))
+        .say(&id, &Id::random(), "x", &[], &next, at(5))
         .unwrap();
     assert_eq!(place.store.sessions(false).unwrap().len(), 1);
 }
@@ -334,7 +344,9 @@ fn a_failed_session_waits_for_the_user_and_then_sends_everything_in_order() {
     place.store.set_state(&id, &failed, &[], at(2)).unwrap();
     assert!(place.open_again().resume.is_empty());
     let next = to(SessionState::Working);
-    let said = place.store.say(&id, &Id::random(), "two", &next, at(3));
+    let said = place
+        .store
+        .say(&id, &Id::random(), "two", &[], &next, at(3));
     assert_eq!(said.unwrap(), Said::New);
     for expected in ["one", "two"] {
         let message = place.store.take_message(&id, at(4)).unwrap().unwrap();
@@ -357,7 +369,10 @@ fn an_interruption_names_what_is_unknown_and_what_still_waits() {
     place.store.set_state(&id, &failed, &[], at(2)).unwrap();
     let next = to(SessionState::Working);
     let two = Id::random();
-    place.store.say(&id, &two, "two", &next, at(3)).unwrap();
+    place
+        .store
+        .say(&id, &two, "two", &[], &next, at(3))
+        .unwrap();
     let _ = place.store.take_message(&id, at(4)).unwrap().unwrap();
     assert!(place.open_again().resume.is_empty());
     let last = place.entries(&id).pop().unwrap();
@@ -367,7 +382,10 @@ fn an_interruption_names_what_is_unknown_and_what_still_waits() {
 
     // The same request comes again, because its answer was lost. That is not
     // the user, so it sends nothing.
-    let again = place.store.say(&id, &two, "two", &next, at(5)).unwrap();
+    let again = place
+        .store
+        .say(&id, &two, "two", &[], &next, at(5))
+        .unwrap();
     assert_eq!(again, Said::Again);
     assert_eq!(place.state(&id), SessionState::Interrupted);
     // The user says so.
@@ -406,7 +424,12 @@ fn an_old_id_with_a_new_text_is_refused() {
     let id = place.ready();
     let next = to(SessionState::Working);
     let message = Id::random();
-    let mut say = |text: &str| place.store.say(&id, &message, text, &next, at(4)).unwrap();
+    let mut say = |text: &str| {
+        place
+            .store
+            .say(&id, &message, text, &[], &next, at(4))
+            .unwrap()
+    };
     assert_eq!(say("two"), Said::New);
     assert_eq!(say("three"), Said::IdInUse);
     assert_eq!(say("two"), Said::Again);
@@ -595,7 +618,7 @@ fn a_delete_that_was_interrupted_goes_on() {
     assert!(recovery.resume.is_empty(), "it is never sent");
     assert!(place.store.take_message(&id, at(3)).unwrap().is_none());
     let next = to(SessionState::Working);
-    let said = place.store.say(&id, &Id::random(), "x", &next, at(3));
+    let said = place.store.say(&id, &Id::random(), "x", &[], &next, at(3));
     assert_eq!(said.unwrap(), Said::NoSession);
     place.store.forget(&id).unwrap();
     assert!(place.open_again().delete.is_empty());
@@ -785,8 +808,12 @@ fn opening_a_step_two_database_keeps_old_sessions_in_worktrees() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
     if version == 3 {
-        db.execute_batch("ALTER TABLE sessions DROP COLUMN new_worktree; PRAGMA user_version = 2")
-            .unwrap();
+        db.execute_batch(
+            "DROP TABLE attachments;
+             ALTER TABLE sessions DROP COLUMN new_worktree;
+             PRAGMA user_version = 2",
+        )
+        .unwrap();
     }
     drop(db);
     let opened = DaemonStore::open(&file).unwrap();

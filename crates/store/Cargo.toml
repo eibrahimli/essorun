@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+nix = { workspace = true, features = ["fs"] }
 essorun-core.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

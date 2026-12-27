@@ -48,6 +48,9 @@ pub enum Command {
     Say {
         session: String,
         message: String,
+        /// Attach a file. You can use this more than once
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<PathBuf>,
         /// Send a message again that was cut off, with the id that was shown then.
         /// It arrives only once
         #[arg(long, value_name = "ID", value_parser = id)]
@@ -148,6 +151,9 @@ pub struct Start {
     /// codex or claude-code
     #[arg(long)]
     pub agent: String,
+    /// Attach a file. You can use this more than once
+    #[arg(long = "file", value_name = "PATH")]
+    pub files: Vec<PathBuf>,
     /// A setting of the agent, such as model=... You can use this more than once
     #[arg(long, value_name = "SETTING=VALUE", value_parser = setting)]
     pub set: Vec<(String, String)>,

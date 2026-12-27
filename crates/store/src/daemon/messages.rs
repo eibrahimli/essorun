@@ -20,8 +20,8 @@ use essorun_core::{
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    Change, DaemonStore, Safety, from_number, history, is_active, key, known_key, runs, save_state,
-    state, to_id,
+    Attached, Change, DaemonStore, Safety, attachments, from_number, history, is_active, key,
+    known_key, runs, save_state, state, to_id,
 };
 use crate::{Error, Result};
 
@@ -30,6 +30,7 @@ use crate::{Error, Result};
 #[must_use]
 pub struct Message {
     pub text: String,
+    pub files: Vec<Attached>,
     pub receipt: Receipt,
 }
 
@@ -72,6 +73,7 @@ impl DaemonStore {
         session: &Id,
         id: &Id,
         text: &str,
+        files: &[Id],
         next: &Change,
         at: Moment,
     ) -> Result<Said> {
@@ -80,19 +82,37 @@ impl DaemonStore {
                 return Ok(Said::NoSession);
             };
             if let Some((owner, old_text)) = find(db, id)? {
-                return Ok(if owner == key && old_text == text {
-                    Said::Again
-                } else {
-                    Said::IdInUse
-                });
+                let old_files = attachments::for_message(db, id)?;
+                return Ok(
+                    if owner == key
+                        && old_text == text
+                        && old_files.iter().map(|one| &one.id).eq(files)
+                    {
+                        Said::Again
+                    } else {
+                        Said::IdInUse
+                    },
+                );
             }
             if is_active(state(db, key)?) {
                 return Ok(Said::Busy);
             }
+            if !files.is_empty() && runs::state_of(db, key)?.is_some() {
+                return Err(Error::Attachment("a job cannot have attached files".into()));
+            }
             let sql = "INSERT INTO messages (id, session, text) VALUES (?, ?, ?)";
             db.execute(sql, params![id.as_str(), key, text])?;
+            let files = attachments::claim(db, id, files)?;
             db.execute("UPDATE sessions SET archived = 0 WHERE key = ?", [key])?;
-            history::append(db, key, &[Item::User { text: text.into() }], at)?;
+            history::append(
+                db,
+                key,
+                &[Item::User {
+                    text: text.into(),
+                    files,
+                }],
+                at,
+            )?;
             save_state(db, key, next, at)?;
             Ok(Said::New)
         })
@@ -146,12 +166,18 @@ impl DaemonStore {
             save_state(db, key, &Change::to(SessionState::Working), at)?;
             let sql = "SELECT newest FROM sessions WHERE key = ?";
             let after = db.query_row(sql, [key], |row| row.get(0))?;
+            let id = to_id(id)?;
+            let files = attachments::for_message(db, &id)?;
             let receipt = Receipt {
-                id: to_id(id)?,
+                id,
                 session: session.clone(),
                 after,
             };
-            Ok(Some(Message { text, receipt }))
+            Ok(Some(Message {
+                text,
+                files,
+                receipt,
+            }))
         })
     }
 

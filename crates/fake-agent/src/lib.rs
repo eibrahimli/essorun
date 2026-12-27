@@ -31,19 +31,24 @@
 //! they can be continued, and `messages.log` with one line for each message
 //! that really reached it. A conversation without a message is not kept, as with
 //! the real agents. Other options: `--no-continue` (cannot continue
-//! conversations), `--forgetful` (does not know old conversations) and
-//! `--signed-out` (asks for a login).
+//! conversations), `--forgetful` (does not know old conversations),
+//! `--signed-out` (asks for a login), and `--no-images` (accepts only links).
+//! It answers each attachment with its kind, byte count and SHA-256.
 
 use std::{
     collections::VecDeque,
+    fmt::Write as _,
     io::{BufRead, Write},
+    os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc::{Receiver, RecvTimeoutError, channel},
     time::{Duration, Instant},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 /// Builds the fake agent when needed and says where it is. Only for tests.
 pub fn path() -> PathBuf {
@@ -81,6 +86,7 @@ struct Options {
     no_continue: bool,
     forgetful: bool,
     signed_out: bool,
+    no_images: bool,
 }
 
 pub fn run() {
@@ -92,6 +98,7 @@ pub fn run() {
             "--no-continue" => options.no_continue = true,
             "--forgetful" => options.forgetful = true,
             "--signed-out" => options.signed_out = true,
+            "--no-images" => options.no_images = true,
             other => panic!("unknown option {other}"),
         }
     }
@@ -173,6 +180,7 @@ impl Fake {
                     "agentInfo": {"name": "fake-agent", "version": "1.0.0"},
                     "agentCapabilities": {
                         "loadSession": !self.options.no_continue,
+                        "promptCapabilities": {"image": !self.options.no_images},
                         "sessionCapabilities": can,
                     },
                     "authMethods": [],
@@ -230,7 +238,10 @@ impl Fake {
     }
 
     fn prompt(&mut self, session: &str, params: &Value) -> Result<Value, (i64, String)> {
-        let text = params["prompt"][0]["text"].as_str().unwrap_or_default();
+        let prompt = params["prompt"]
+            .as_array()
+            .expect("a prompt has content blocks");
+        let text = prompt[0]["text"].as_str().unwrap_or_default();
         let mut log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -243,6 +254,17 @@ impl Fake {
         let mut state = self.load(session);
         state["talked"] = json!(true);
         self.save(session, &state);
+        for block in &prompt[1..] {
+            let Some((kind, bytes)) = attachment(block, self.options.no_images) else {
+                return Err((-32603, "the fake agent could not read an attachment".into()));
+            };
+            let mut answer = format!("{kind} {} ", bytes.len());
+            for byte in Sha256::digest(bytes) {
+                write!(answer, "{byte:02x}").expect("writing to a string works");
+            }
+            answer.push('\n');
+            self.say(session, &answer);
+        }
         for line in text.lines() {
             match self.order(session, line) {
                 Next::Go => {}
@@ -496,6 +518,31 @@ impl Fake {
 
     fn save(&self, session: &str, state: &Value) {
         std::fs::write(self.file(session), state.to_string()).expect("the state can be saved");
+    }
+}
+
+fn attachment(block: &Value, no_images: bool) -> Option<(&str, Vec<u8>)> {
+    match block["type"].as_str()? {
+        "image" if !no_images => Some((
+            block["mimeType"].as_str()?,
+            STANDARD.decode(block["data"].as_str()?).ok()?,
+        )),
+        "resource_link" => {
+            let uri = block["uri"].as_str()?.strip_prefix("file://")?;
+            let mut input = uri.as_bytes().iter().copied();
+            let mut path = Vec::new();
+            while let Some(byte) = input.next() {
+                if byte == b'%' {
+                    let hex = [input.next()?, input.next()?];
+                    path.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+                } else {
+                    path.push(byte);
+                }
+            }
+            let path = PathBuf::from(std::ffi::OsString::from_vec(path));
+            Some(("file", std::fs::read(path).ok()?))
+        }
+        _ => None,
     }
 }
 

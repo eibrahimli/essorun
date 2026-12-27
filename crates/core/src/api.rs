@@ -60,6 +60,15 @@ pub enum Request {
         session: Id,
         after: u64,
     },
+    /// Uploads a piece of a file. The device makes the id. Offsets and sizes
+    /// count bytes before base64 encoding.
+    AddFile {
+        id: Id,
+        name: String,
+        size: u64,
+        offset: u64,
+        bytes: String,
+    },
     /// Sends another message. An archived session is opened again first. The
     /// device makes `id`: when the same request comes twice, because an answer
     /// got lost, the agent still gets the message only once.
@@ -67,6 +76,8 @@ pub enum Request {
         id: Id,
         session: Id,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<Id>,
     },
     /// Answers a question of the agent. `choice` is one of its choices.
     Answer {
@@ -251,6 +262,8 @@ pub struct NewSession {
     /// `codex` or `claude-code`.
     pub agent: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Id>,
     /// Use a separate Git worktree. Otherwise work in the project's checkout.
     #[serde(default = "yes")]
     pub new_worktree: bool,
@@ -491,7 +504,11 @@ pub struct Entry {
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum Item {
     /// A message of the user.
-    User { text: String },
+    User {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<FileInfo>,
+    },
     /// A piece of the answer. When the entry before it is also a `Text`, both
     /// belong together, without a line break.
     Text { text: String },
@@ -519,6 +536,45 @@ pub enum Item {
         state: SessionState,
         reason: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileInfo {
+    pub name: String,
+    pub kind: FileKind,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileKind {
+    File,
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+}
+
+impl FileKind {
+    pub fn mime_type(self) -> Option<&'static str> {
+        match self {
+            Self::File => None,
+            Self::Png => Some("image/png"),
+            Self::Jpeg => Some("image/jpeg"),
+            Self::Webp => Some("image/webp"),
+            Self::Gif => Some("image/gif"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Webp => "WebP",
+            Self::Gif => "GIF",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

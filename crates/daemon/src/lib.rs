@@ -198,7 +198,9 @@ async fn run() -> Result<(), Error> {
     });
     end_leftovers(&hub).await?;
     let now = hub.clock.now();
+    let attachments = hub.folders.attachments();
     let recovery = hub.database.change(move |store| {
+        store.clear_uploads(&attachments, None)?;
         store.recover(now, &|unknown, waiting, run| {
             words::interrupted(words::STOPPED, unknown, waiting, run)
         })

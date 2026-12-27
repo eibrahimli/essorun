@@ -80,7 +80,14 @@ impl Folders {
         if self.socket().as_os_str().len() > LONGEST_SOCKET {
             return Err(Error::TooLong(self.base));
         }
-        for name in ["private", "private/agents", "workspaces", "temp", "cache"] {
+        for name in [
+            "private",
+            "private/agents",
+            "workspaces",
+            "temp",
+            "cache",
+            "attachments",
+        ] {
             make(&self.base.join(name))?;
         }
         Ok(self)
@@ -116,6 +123,10 @@ impl Folders {
 
     pub fn workspace(&self, session: &Id) -> PathBuf {
         self.workspaces().join(session.as_str())
+    }
+
+    pub fn attachments(&self) -> PathBuf {
+        self.base.join("attachments")
     }
 
     pub fn all_temp(&self) -> PathBuf {

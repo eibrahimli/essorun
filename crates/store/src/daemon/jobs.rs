@@ -142,6 +142,7 @@ fn start(
     plan: Plan<'_>,
 ) -> Result<RunInfo> {
     let new = NewSession {
+        files: Vec::new(),
         id: id.clone(),
         project: job.project.clone(),
         agent: job.agent.clone(),

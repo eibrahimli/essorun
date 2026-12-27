@@ -149,6 +149,7 @@ pub(super) fn insert(
     let first = [
         Item::User {
             text: new.message.clone(),
+            files: super::attachments::claim(db, &new.id, &new.files)?,
         },
         Item::State {
             state: SessionState::Preparing,

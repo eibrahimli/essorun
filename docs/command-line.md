@@ -73,6 +73,19 @@ essorun open 4f7a
 - `rename` changes the name shown in Essorun. The Git branch and folder keep their names.
 - `delete` removes the conversation and tries to remove the agent's copy. In a separate worktree it also removes the folder and branch, after checking for unmerged work. Use `--anyway` to confirm that loss. For a session in the project's folder, the folder, branch and changes stay in place. [Codex can keep old text](open-questions.md) in unused parts of its database files for a while.
 
+### Attach pictures and files
+
+```
+essorun start --project my-app --agent codex --file screenshot.png "Fix the login bug"
+essorun say 4f7a --file notes.txt --file example.json "Use these examples"
+```
+
+Use `--file` once for each attachment. From an open conversation, run `essorun say` in another terminal. Jobs take text only.
+
+A message can carry up to 10 files and 20 MB in total. PNG, JPEG, WebP and GIF pictures can have up to 3.5 MB each, 14 MB together and 2000 pixels on the longer side. The command-line tool checks every file before uploading and leaves resizing to you. If you use `--repeat`, give the same files in the same order.
+
+The history shows each attachment's name, kind and size. Essorun keeps the files until you delete the session. An agent that accepts pictures gets them directly. For other attachments, the agent gets a link to a read-only file outside the workspace.
+
 ## Plan a job
 
 A job is a message that Essorun sends to an agent at the times that you choose. Each run gets a session, a workspace and a branch of its own.
@@ -154,5 +167,6 @@ For a separate worktree, you can then merge or push its branch. `essorun open` s
 | `~/.local/share/essorun` on Linux, `~/Library/Application Support/Essorun` on the Mac | Everything of Essorun |
 | `private` in it | The database and the line to the daemon. Agents cannot read this folder |
 | `workspaces` in it | One folder for each session that uses a separate worktree |
+| `attachments` in it | Files sent with messages |
 
 `essorun daemon uninstall` stops the daemon and keeps all of this.

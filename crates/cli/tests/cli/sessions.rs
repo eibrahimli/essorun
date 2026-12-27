@@ -370,3 +370,54 @@ fn rename_and_start_without_a_new_worktree() {
             .contains("A new name")
     );
 }
+
+#[test]
+fn files_on_start_and_say_are_checked_before_upload_and_can_be_repeated() {
+    let machine = Machine::running();
+    let file = machine.home().join("first.txt");
+    let second = machine.home().join("second.txt");
+    std::fs::write(&file, "hello").unwrap();
+    std::fs::write(&second, "bye").unwrap();
+    let file = file.to_str().unwrap();
+    let second = second.to_str().unwrap();
+    let start = [
+        "start",
+        "--project",
+        "my-app",
+        "--agent",
+        "codex",
+        "--file",
+        file,
+        "--file",
+    ];
+    let failed = machine
+        .essorun(&[&start[..], &["missing.txt", "say hello"]].concat())
+        .bad();
+    assert!(failed.contains("could not be read"), "{failed}");
+    assert_eq!(
+        std::fs::read_dir(machine.folder().join("attachments"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let started = machine.json(&[&start[..], &[second, "say hello"]].concat());
+    let session = started["session"]["id"].as_str().unwrap();
+    let open = machine.settled(session);
+    assert!(
+        open.contains("first.txt") && open.contains("second.txt"),
+        "{open}"
+    );
+    let say = [
+        "say",
+        session,
+        "--file",
+        file,
+        "--repeat",
+        "0123456789abcdef",
+        "say again",
+    ];
+    machine.essorun(&say).good();
+    machine.settled(session);
+    machine.essorun(&say).good();
+    assert_eq!(machine.messages(), ["say hello", "say again"]);
+}

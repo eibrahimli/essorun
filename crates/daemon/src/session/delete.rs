@@ -73,7 +73,15 @@ pub async fn go_on(hub: &Hub, details: &Details) -> Reply {
     }
     point("workspace-removed");
     let id = info.id.clone();
-    let forgotten = hub.database.change(move |store| store.forget(&id)).await;
+    let attachments = hub.folders.attachments();
+    let forgotten = hub
+        .database
+        .change(move |store| {
+            store.remove_session_files(&attachments, &id)?;
+            point("attachments-removed");
+            store.forget(&id)
+        })
+        .await;
     hub.news.tell(&info.id);
     match forgotten {
         Ok(()) if copy_is_gone => Reply::Done,

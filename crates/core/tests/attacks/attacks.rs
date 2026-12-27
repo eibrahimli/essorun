@@ -422,6 +422,7 @@ fn nothing_that_the_server_sees_has_a_name_a_text_or_a_key() {
         to: w.vps.id().clone(),
         sent: NOW,
         request: essorun_core::api::Request::Say {
+            files: Vec::new(),
             id: Id::random(),
             session: copy.id.clone(),
             text: "Secrettext".to_owned(),

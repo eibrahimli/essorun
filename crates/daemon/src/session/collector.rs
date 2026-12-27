@@ -140,7 +140,7 @@ impl Collector {
 /// About how much memory an entry needs. Only texts can be large.
 fn size(item: &Item) -> usize {
     match item {
-        Item::User { text }
+        Item::User { text, .. }
         | Item::Text { text }
         | Item::Thought { text }
         | Item::Notice { text } => text.len(),
