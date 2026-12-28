@@ -2021,6 +2021,7 @@ dependencies = [
  "base64",
  "clap",
  "essorun-client",
+ "essorun-connection",
  "essorun-core",
  "essorun-daemon",
  "essorun-fake-agent",

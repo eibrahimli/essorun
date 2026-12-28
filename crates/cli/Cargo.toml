@@ -31,6 +31,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 # The tests run it as a program of its own.
+essorun-connection = { path = "../connection" }
 essorun-daemon = { path = "../daemon" }
 essorun-server = { path = "../server" }
 essorun-fake-agent.workspace = true

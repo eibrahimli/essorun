@@ -7,6 +7,9 @@
 
 mod membership;
 mod pairing;
+mod remote;
+pub use remote::{RemoteFollow, RemoteMachine, RequestClass, SessionCopy, request_class};
+mod seen;
 mod start;
 mod vault;
 mod wire;
@@ -179,6 +182,7 @@ pub fn computer_name() -> essorun_core::name::Name {
 pub struct Computer {
     vault: vault::Vault,
     switch_to: Option<std::net::SocketAddr>,
+    seen_snapshot: std::sync::OnceLock<Vec<SessionSeen>>,
 }
 
 impl Computer {
@@ -186,6 +190,7 @@ impl Computer {
         Ok(Self {
             vault: vault::Vault::open(base.as_ref())?,
             switch_to: None,
+            seen_snapshot: std::sync::OnceLock::new(),
         })
     }
 
@@ -206,58 +211,6 @@ impl Computer {
             .active
             .as_ref()
             .map(|profile| profile.address)
-    }
-
-    pub fn seen(&self, machine: &Id, session: &Id) -> Option<&SeenSession> {
-        self.vault
-            .state
-            .seen
-            .iter()
-            .find(|row| row.machine == *machine && row.session == *session)
-            .map(|row| &row.seen)
-    }
-
-    /// Save a verified history/state position before presenting it to the user.
-    pub fn remember(&mut self, machine: &Id, session: &Id, seen: SeenSession) -> Result<(), Error> {
-        self.vault.reload()?;
-        if self.vault.state.active.is_none() {
-            return Err(Error::NotSetUp);
-        }
-        let mut next = self.vault.state.clone();
-        let row = next
-            .seen
-            .iter_mut()
-            .find(|row| row.machine == *machine && row.session == *session);
-        if let Some(row) = row {
-            for (number, text) in seen.entries {
-                if row
-                    .seen
-                    .entries
-                    .insert(number, text)
-                    .is_some_and(|old| old != text)
-                {
-                    return Err(Refused::Conflict(number).into());
-                }
-            }
-            if let Some(state) = seen.state {
-                if let Some(old) = row.seen.state {
-                    if state.number < old.number {
-                        return Err(Refused::Older.into());
-                    }
-                    if state.number == old.number && state.text != old.text {
-                        return Err(Refused::Conflict(state.number).into());
-                    }
-                }
-                row.seen.state = Some(state);
-            }
-        } else {
-            next.seen.push(SessionSeen {
-                machine: machine.clone(),
-                session: session.clone(),
-                seen,
-            });
-        }
-        self.vault.save(next)
     }
 }
 
@@ -311,12 +264,8 @@ impl Computer {
 
     fn activate(&mut self, profile: vault::Profile) -> Result<(), Error> {
         let mut next = self.vault.state.clone();
-        if self
-            .address()
-            .is_some_and(|address| address != profile.address)
-        {
-            next.seen.clear();
-        }
+        next.seen.clear();
+        self.seen_snapshot.take();
         next.active = Some(profile);
         next.pending = None;
         self.vault

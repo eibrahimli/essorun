@@ -22,8 +22,8 @@ const OPEN_WAIT: Duration = Duration::from_secs(15);
 const REPLY_WAIT: Duration = Duration::from_secs(60);
 const SLOW_REPLY_WAIT: Duration = Duration::from_secs(30 * 60);
 
-fn reply_deadline(request: &Request) -> Instant {
-    let wait = match request {
+pub(crate) fn reply_wait(request: &Request) -> Duration {
+    match request {
         // These paths can wait for programs, workspace cleanup or locks held
         // across slow operations. Session commands also wait in a shared inbox.
         Request::Status
@@ -55,8 +55,11 @@ fn reply_deadline(request: &Request) -> Instant {
         | Request::Rename { .. }
         | Request::Jobs
         | Request::Runs { .. } => REPLY_WAIT,
-    };
-    Instant::now() + wait
+    }
+}
+
+fn reply_deadline(request: &Request) -> Instant {
+    Instant::now() + reply_wait(request)
 }
 
 /// Where Essorun keeps its files on this machine.

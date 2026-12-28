@@ -81,6 +81,15 @@ pub(super) struct Current {
 
 impl Computer {
     pub(super) async fn current(&mut self) -> Result<Current, Error> {
+        self.follow_membership(true).await
+    }
+
+    pub(super) async fn read_current(&mut self) -> Result<Current, Error> {
+        self.vault.reload()?;
+        self.follow_membership(false).await
+    }
+
+    async fn follow_membership(&mut self, mutation: bool) -> Result<Current, Error> {
         let profile = self.vault.state.active.as_ref().ok_or(Error::NotSetUp)?;
         if profile.blocked {
             return Err(Error::DifferentList);
@@ -103,7 +112,11 @@ impl Computer {
             Err(Refused::OtherMembers) => {
                 let mut next = self.vault.state.clone();
                 next.active.as_mut().expect("active profile").blocked = true;
-                self.vault.save(next)?;
+                if mutation {
+                    self.vault.save(next)?;
+                } else {
+                    self.vault.observe(next)?;
+                }
                 return Err(Error::DifferentList);
             }
             Err(error) => return Err(error.into()),
@@ -115,7 +128,11 @@ impl Computer {
                 .as_mut()
                 .expect("active profile")
                 .set_list(&followed.list);
-            self.vault.save(next)?;
+            if mutation {
+                self.vault.save(next)?;
+            } else {
+                self.vault.observe(next)?;
+            }
         }
         if followed.removed_by.is_some() {
             return Err(Error::Removed);
@@ -141,7 +158,7 @@ impl Computer {
             keys,
             id,
             recovery_uses,
-        } = self.current().await?;
+        } = self.read_current().await?;
         let body = list.confirm(&id, &keys.signing);
         if !wire::ask(&mut peer, Frame::new(Kind::Confirm, body), Kind::Ok)
             .await?
@@ -257,7 +274,7 @@ impl Computer {
             }
         }
         if newer || profile.recovery_notices.len() != before {
-            self.vault.save(next)?;
+            self.vault.observe(next)?;
         }
         Ok(())
     }
@@ -267,6 +284,9 @@ impl Computer {
         self.check_no_pending()?;
         let profile = self.vault.state.active.as_ref().expect("active profile");
         let list = profile.list()?;
+        if list.members().name() != snapshot.list {
+            return Err(Error::StaleReview);
+        }
         let mut rows = snapshot.devices.iter().chain(&snapshot.machines);
         let selected = match rows.clone().find(|row| row.id.as_str() == name) {
             Some(row) => row,
@@ -666,6 +686,35 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    #[ignore = "started by the membership test"]
+    fn checkpoint_writer() {
+        let Some(folder) = std::env::var_os("ESSORUN_TEST_CHECKPOINT_WRITER") else {
+            return;
+        };
+        let folder = std::path::PathBuf::from(folder);
+        let mut reader = Computer::open(&folder).unwrap();
+        let (machine, session) = (Id::random(), Id::random());
+        for number in 1_u64.. {
+            reader
+                .remember(
+                    &machine,
+                    &session,
+                    super::super::SeenSession {
+                        entries: [(number, [17; 32])].into(),
+                        state: None,
+                    },
+                )
+                .unwrap();
+            if number <= 2 {
+                std::fs::write(folder.join("reader-ready"), b"").unwrap();
+            }
+            if folder.join("reader-stop").exists() {
+                break;
+            }
+        }
+    }
+
     async fn check_interruptions() {
         let root = tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o700))
@@ -707,6 +756,21 @@ mod tests {
         });
         started.unwrap();
 
+        let mut checkpoints = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "computer::membership::tests::checkpoint_writer",
+                "--ignored",
+            ])
+            .env("ESSORUN_TEST_CHECKPOINT_WRITER", &owner_folder)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        while !owner_folder.join("reader-ready").exists() {
+            assert!(checkpoints.try_wait().unwrap().is_none());
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
         let mut guest = Computer::open(root.path().join("guest")).unwrap();
         let code = guest
             .offer_computer(address, Name::new("Guest").unwrap())
@@ -716,6 +780,51 @@ mod tests {
             .read_offer(&code.code, MemberKind::Computer)
             .await
             .unwrap();
+        let mut reader = Computer::open(&owner_folder).unwrap();
+        let machine = Id::random();
+        let session = Id::random();
+        reader
+            .remember(
+                &machine,
+                &session,
+                super::super::SeenSession {
+                    entries: [(1, [17; 32])].into(),
+                    state: None,
+                },
+            )
+            .unwrap();
+        let reservation = owner.vault.mutation().unwrap();
+        reader
+            .remember(
+                &machine,
+                &session,
+                super::super::SeenSession {
+                    entries: [(2, [17; 32])].into(),
+                    state: None,
+                },
+            )
+            .unwrap();
+        drop(reservation);
+        assert_eq!(reader.recall(&machine, &session, 1..=2).unwrap().1, 2);
+        let other_session = Id::random();
+        let pairing = &reader.vault.state.active.as_ref().unwrap().id;
+        let moved = reader
+            .vault
+            .folder
+            .join(format!("seen.{pairing}.{machine}.{other_session}.head"));
+        std::fs::copy(
+            reader
+                .vault
+                .folder
+                .join(format!("seen.{pairing}.{machine}.{session}.head")),
+            &moved,
+        )
+        .unwrap();
+        assert!(matches!(
+            reader.recall(&machine, &other_session, 1..=2),
+            Err(Error::LockedFile)
+        ));
+        std::fs::remove_file(moved).unwrap();
         let mut current = owner.current().await.unwrap();
         let (change, purpose) = offer.plan(&current).unwrap();
         let mut next = owner.vault.state.clone();
@@ -830,6 +939,8 @@ mod tests {
         let members = owner.members().await.unwrap();
         assert_eq!(members.number, rotated + 1);
         assert_eq!(members.devices.len(), 1);
+        std::fs::write(owner_folder.join("reader-stop"), b"").unwrap();
+        assert!(checkpoints.wait().await.unwrap().success());
         running.abort();
     }
 }

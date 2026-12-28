@@ -23,14 +23,13 @@ pub enum Refused {
     OtherMachine,
     /// Often a wrong clock. The user must see this, so answer the sender.
     #[error(
-        "this command arrived too late, so it does not run. If you have just sent it, \
-         a clock is wrong: turn on the automatic time on this machine and on your device, and \
-         send a new command"
+        "this command arrived too late, so it does not run. If it was sent just now, \
+         the machine's clock may be ahead of the sending device's clock. Check automatic time on both"
     )]
     TooOld(Box<Sender>),
     #[error(
-        "this command comes from the future, so it does not run. A clock is wrong: turn on the \
-         automatic time on this machine and on your device, and send a new command"
+        "the command time on the sending device is ahead of the machine's clock, so the command does not run. \
+         Check automatic time on both"
     )]
     FromTheFuture(Box<Sender>),
     #[error("a command must count for between 1 and 600 seconds")]

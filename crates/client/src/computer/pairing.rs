@@ -93,7 +93,7 @@ impl Computer {
         self.vault.reload()?;
         self.check_no_pending()?;
         let code = PairingCode::from_text(text)?;
-        let mut current = self.current().await?;
+        let mut current = self.read_current().await?;
         let bytes = wire::ask(
             &mut current.peer,
             Frame::new(Kind::TakeOffer, slot(&code)),

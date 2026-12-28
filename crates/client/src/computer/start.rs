@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use super::{
     Computer, Error,
-    vault::{Pending, Profile, decode_change},
+    vault::{Pending, Profile, Review, decode_change},
     wire::{self, Links},
 };
 
@@ -67,7 +67,7 @@ pub struct StartDraft {
     known: Known,
     keys: DeviceKeys,
     source_complete: bool,
-    revision: Option<[u8; 24]>,
+    review: Review,
     proposer: essorun_connection::Client,
 }
 
@@ -113,7 +113,7 @@ impl StartDraft {
             first,
             change,
             approval_words,
-            revision: self.revision,
+            review: self.review,
             proposer: self.proposer,
         })
     }
@@ -124,7 +124,7 @@ pub struct CheckedStart {
     first: bool,
     change: Change,
     approval_words: String,
-    revision: Option<[u8; 24]>,
+    review: Review,
     proposer: essorun_connection::Client,
 }
 
@@ -147,9 +147,9 @@ impl Computer {
         name: Name,
         mode: StartMode<'_>,
     ) -> Result<StartDraft, Error> {
-        let prior = self.vault.revision;
+        let prior = self.vault.review()?;
         self.vault.reload()?;
-        if prior != self.vault.revision {
+        if prior != self.vault.review()? {
             self.switch_to = None;
         }
         if self.switch_to != Some(address) || !self.disposable_join() {
@@ -214,7 +214,7 @@ impl Computer {
             known,
             keys,
             source_complete,
-            revision: self.vault.revision,
+            review: self.vault.review()?,
             proposer,
         })
     }
@@ -237,7 +237,7 @@ impl Computer {
 
     pub async fn start(&mut self, start: CheckedStart) -> Result<(), Error> {
         let _mutation = self.vault.mutation()?;
-        if self.vault.revision != start.revision {
+        if self.vault.review()? != start.review {
             return Err(Error::StaleReview);
         }
         if self.switch_to != Some(start.candidate.address) || !self.disposable_join() {
@@ -357,7 +357,7 @@ impl Computer {
 /// The result of checking a proposed server address with this computer's keys.
 pub struct AddressReview {
     address: SocketAddr,
-    revision: Option<[u8; 24]>,
+    review: Review,
     same_list: bool,
     older: bool,
 }
@@ -421,7 +421,7 @@ impl Computer {
         };
         Ok(AddressReview {
             address,
-            revision: self.vault.revision,
+            review: self.vault.review()?,
             same_list,
             older,
         })
@@ -431,7 +431,7 @@ impl Computer {
     /// preserve the old profile on disk until setup or pairing is complete.
     pub fn accept_address(&mut self, review: AddressReview) -> Result<(), Error> {
         let _mutation = self.vault.mutation()?;
-        if self.vault.revision != review.revision {
+        if self.vault.review()? != review.review {
             return Err(Error::StaleReview);
         }
         if review.same_list {

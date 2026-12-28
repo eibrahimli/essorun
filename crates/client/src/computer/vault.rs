@@ -139,10 +139,22 @@ pub(super) fn decode_change(bytes: &[u8]) -> Result<Change, Error> {
 }
 
 pub(super) struct Vault {
-    folder: PathBuf,
+    pub(super) folder: PathBuf,
     key: Option<Zeroizing<[u8; 32]>>,
     pub revision: Option<[u8; 24]>,
     pub state: State,
+}
+
+#[derive(PartialEq, Eq)]
+struct Operation {
+    active: Option<(SocketAddr, Id, bool)>,
+    pending: Option<Zeroizing<Vec<u8>>>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Review {
+    operation: Operation,
+    list: Option<essorun_core::members::MembersName>,
 }
 
 fn private(metadata: &fs::Metadata) -> bool {
@@ -165,6 +177,10 @@ fn private_file(path: &Path, create: bool) -> Result<File, Error> {
 }
 
 impl Vault {
+    pub(super) fn base(&self) -> Result<&Path, Error> {
+        self.folder.parent().ok_or(Error::PrivateFolder)
+    }
+
     pub fn open(base: &Path) -> Result<Self, Error> {
         DirBuilder::new().recursive(true).mode(0o700).create(base)?;
         let base_meta = fs::symlink_metadata(base)?;
@@ -190,7 +206,7 @@ impl Vault {
         Ok(vault)
     }
 
-    fn lock(&self, file: &str) -> Result<Flock<File>, Error> {
+    pub(super) fn lock(&self, file: &str) -> Result<Flock<File>, Error> {
         let mut file = private_file(&self.folder.join(file), true)?;
         let until = Instant::now() + Duration::from_secs(2);
         loop {
@@ -210,11 +226,118 @@ impl Vault {
 
     // Only writers of server mutations take this lock. The vault stays readable
     // while a server mutation is in flight, including while approval is pending.
-    pub fn mutation(&self) -> Result<Flock<File>, Error> {
+    pub fn mutation(&mut self) -> Result<Flock<File>, Error> {
         let guard = self.lock("computer.mutation")?;
-        let _read = self.lock("computer.lock")?;
-        self.check_revision()?;
+        let before = self.operation();
+        self.reload()?;
+        if self.operation() != before {
+            return Err(Error::StaleReview);
+        }
         Ok(guard)
+    }
+
+    fn operation(&self) -> Operation {
+        let active = self
+            .state
+            .active
+            .as_ref()
+            .map(|one| (one.address, one.id.clone(), one.blocked));
+        let pending = self.state.pending.as_ref().map(|one| {
+            Zeroizing::new(serde_json::to_vec(one).expect("a saved operation serializes"))
+        });
+        Operation { active, pending }
+    }
+
+    pub fn review(&self) -> Result<Review, Error> {
+        let list = self
+            .state
+            .active
+            .as_ref()
+            .map(|profile| profile.list().map(|list| list.members().name()))
+            .transpose()?;
+        Ok(Review {
+            operation: self.operation(),
+            list,
+        })
+    }
+
+    pub fn observe(&mut self, next: State) -> Result<(), Error> {
+        let file = private_file(&self.folder.join("computer.mutation"), true)?;
+        match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+            Ok(_guard) => match self.save(next) {
+                Err(Error::StaleReview) => Ok(()),
+                result => result,
+            },
+            Err((_, nix::errno::Errno::EWOULDBLOCK)) => Ok(()),
+            Err((_, error)) => Err(Error::Storage(error.into())),
+        }
+    }
+
+    pub(super) fn read_record<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+        max: u64,
+    ) -> Result<Option<T>, Error> {
+        let file = match private_file(&self.folder.join(name), false) {
+            Ok(file) => file,
+            Err(Error::Storage(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let key = self.key.as_ref().ok_or(Error::LockedFile)?;
+        let mut bytes = Vec::new();
+        file.take(max + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max {
+            return Err(Error::LockedFile);
+        }
+        let (nonce, text) = bytes.split_at_checked(24).ok_or(Error::LockedFile)?;
+        let nonce: [u8; 24] = nonce.try_into().map_err(|_| Error::LockedFile)?;
+        let plain = XChaCha20Poly1305::new((&**key).into())
+            .decrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: text,
+                    aad: name.as_bytes(),
+                },
+            )
+            .map(Zeroizing::new)
+            .map_err(|_| Error::LockedFile)?;
+        serde_json::from_slice(&plain)
+            .map(Some)
+            .map_err(|_| Error::LockedFile)
+    }
+
+    pub(super) fn write_record(
+        &self,
+        name: &str,
+        value: &impl Serialize,
+        max: u64,
+    ) -> Result<(), Error> {
+        let key = self.key.as_ref().ok_or(Error::LockedFile)?;
+        let plain = Zeroizing::new(serde_json::to_vec(value).map_err(|_| Error::LockedFile)?);
+        if plain.len() as u64 > max.saturating_sub(40) {
+            return Err(Error::LockedFile);
+        }
+        let mut nonce = [0; 24];
+        random(&mut nonce)?;
+        let text = XChaCha20Poly1305::new((&**key).into())
+            .encrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: &plain,
+                    aad: name.as_bytes(),
+                },
+            )
+            .map_err(|_| Error::LockedFile)?;
+        let mut file = tempfile::NamedTempFile::new_in(&self.folder)?;
+        file.write_all(&nonce)?;
+        file.write_all(&text)?;
+        file.as_file().sync_all()?;
+        file.persist(self.folder.join(name))
+            .map_err(|error| error.error)?;
+        fsync(File::open(&self.folder)?).map_err(io::Error::from)?;
+        Ok(())
     }
 
     fn check_revision(&self) -> Result<(), Error> {
