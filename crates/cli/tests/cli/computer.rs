@@ -434,8 +434,17 @@ fn a_saved_late_answer_runs_once_and_a_second_computer_sees_it() {
     joining.send("yes");
     joining.finished(true);
 
-    let session = runner.session("ask-late example.com");
     let remote = ["--machine", "Build machine"];
+    let machines = guest.essorun(&["machines"]).good();
+    let machine_id = machines
+        .lines()
+        .find_map(|line| line.split_once("Build machine ("))
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .unwrap()
+        .0;
+    let invocation = format!("essorun --machine {machine_id}");
+    let empty = guest.essorun(&[&remote[..], &["list"]].concat()).good();
+    let session = runner.session("ask-late example.com");
     eventually("the late question reaches the server", || {
         let listing = guest.essorun(&[&remote[..], &["list"]].concat());
         (listing.worked && listing.out.contains(&session[..6])).then_some(())
@@ -466,6 +475,21 @@ fn a_saved_late_answer_runs_once_and_a_second_computer_sees_it() {
         .unwrap()
         .number
         .to_string();
+    let mut hints = Terminal::run(
+        &guest,
+        &[&remote[..], &["open", &session, "--all"]].concat(),
+    );
+    hints.through("Type the number here, or run: ");
+    assert_eq!(
+        hints.line(),
+        format!("{invocation} answer {} {question} 1", &session[..6])
+    );
+    assert!(
+        empty.contains(&format!(
+            "Start one with: {invocation} start --project <name> --agent codex \"...\""
+        )),
+        "{empty}"
+    );
     relay.loss.store(1, Ordering::SeqCst);
     let mut tool = Terminal::run(
         &owner,
@@ -497,6 +521,12 @@ fn a_saved_late_answer_runs_once_and_a_second_computer_sees_it() {
     ));
     watching.send("/leave");
     watching.finished(true);
+    hints.through("was answered with:");
+    hints.send("1");
+    hints.through("If this is a message, use ");
+    assert_eq!(hints.line(), format!("\"{invocation} say\"."));
+    hints.send("/leave");
+    hints.finished(true);
     eventually("the agent receives the late-answer retry", || {
         runner
             .messages()

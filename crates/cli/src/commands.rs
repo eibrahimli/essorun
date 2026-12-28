@@ -534,16 +534,26 @@ impl Tool {
             if offline {
                 screen::line("The server reports the machine is offline.");
             }
-            screen::line(if self.line.is_remote() && archived {
-                "There are no archived session copies on the server."
-            } else if self.line.is_remote() {
-                "There are no session copies on the server."
-            } else if archived {
-                "There are no archived sessions."
-            } else {
-                "There are no sessions. Start one with: essorun start --project <name> --agent \
-                 codex \"...\""
-            });
+            match (&self.line, archived) {
+                (Line::Remote(_), true) => {
+                    screen::line("There are no archived session copies on the server.");
+                }
+                (Line::Remote(machine), false) if offline || machine.is_former() => {
+                    screen::line("There are no session copies on the server.");
+                }
+                (Line::Local(_), true) => screen::line("There are no archived sessions."),
+                (_, false) => {
+                    let empty = if self.line.is_remote() {
+                        "There are no session copies on the server."
+                    } else {
+                        "There are no sessions."
+                    };
+                    screen::line(&format!(
+                        "{empty} Start one with: {} start --project <name> --agent codex \"...\"",
+                        self.line.invocation()
+                    ));
+                }
+            }
         } else {
             for session in &sessions {
                 let row = story::in_a_list(session);

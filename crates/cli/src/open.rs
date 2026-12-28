@@ -49,7 +49,7 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
     let mut view = View {
         line,
         session,
-        story: Story::new(session, options.full),
+        story: Story::new(session, line.invocation(), options.full),
         is_terminal,
         newest,
         shown: after,
@@ -360,11 +360,11 @@ impl View<'_> {
         // Somebody else was faster, and this was meant as an answer.
         let is_number = text.trim().parse::<u64>().is_ok();
         if is_number && self.story.had_question() {
-            return Typed::Unclear(
+            return Typed::Unclear(format!(
                 "No question is open any more, so nothing was sent. If this is a message, use \
-                 \"essorun say\"."
-                    .into(),
-            );
+                 \"{} say\".",
+                self.line.invocation()
+            ));
         }
         Typed::Message
     }
