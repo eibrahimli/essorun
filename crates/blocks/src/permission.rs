@@ -131,6 +131,7 @@ pub struct Permission {
     in_place_since: Rc<Cell<Option<Instant>>>,
     review: Option<CommandReview>,
     focus: Option<CardFocus>,
+    full_width: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -175,7 +176,14 @@ impl Permission {
             in_place_since: Rc::default(),
             review: None,
             focus: None,
+            full_width: false,
         }
+    }
+
+    /// Lets the conversation column set the width of the card.
+    pub fn full_width(mut self) -> Self {
+        self.full_width = true;
+        self
     }
 
     /// The agent's words for shortened action labels.
@@ -318,7 +326,7 @@ impl Permission {
         .top_0()
         .left_0()
         .size_full()
-        .max_w(CARD_WIDTH)
+        .when(!self.full_width, |tracker| tracker.max_w(CARD_WIDTH))
     }
 
     /// Everything the user must review before allowing the request.
@@ -424,6 +432,7 @@ impl Permission {
             State::NeedsYou,
             c,
         )
+        .when(self.full_width, |card| card.max_w_full())
         .child(
             div()
                 .child(heading(title, State::NeedsYou, c).child(more))
@@ -512,6 +521,7 @@ impl Render for Permission {
                     "",
                     self.labels.retry.clone(),
                 )
+                .when(self.full_width, Problem::full_width)
                 .review_texts(self.texts())
                 .command_label(self.labels.command.clone())
                 .not_sent(title.clone(), detail.clone())

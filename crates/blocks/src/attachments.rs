@@ -10,6 +10,9 @@ use image::{DynamicImage, ImageDecoder, ImageReader, Limits, metadata::Orientati
 use std::{collections::VecDeque, io::Cursor, path::PathBuf, sync::Arc};
 
 const DRAFT_WIDTH: u32 = 88;
+const PICTURE_WIDTH: u32 = 126;
+const PICTURE_HEIGHT: u32 = 80;
+const FILE_WIDTH: f32 = 164.;
 
 /// An original picture or a file to pass on with the text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,56 +105,16 @@ impl Tile {
                 DRAFT_WIDTH as f32,
             ),
             Attachment::File(file) => {
-                let name = VisibleText::new(&file.name());
-                let size = VisibleText::new(&file.size);
-                let remove_label = format!("{} {}", labels.remove_file, name.accessible());
-                let body = div()
-                    .id("attached-file")
-                    .test_support()
-                    .role(Role::Group)
-                    .aria_label(if file.size.is_empty() {
-                        name.accessible().to_string()
-                    } else {
-                        format!("{}, {}", name.accessible(), size.accessible())
-                    })
-                    .w_full()
-                    .h(px(56.))
-                    .rounded(px(6.))
-                    .bg(c.selected)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .pl(px(4.))
-                    .pr(px(10.))
-                    .pt(px(2.))
-                    .child(
-                        div()
-                            .w(px(22.))
-                            .flex_none()
-                            .ml(px(6.))
-                            .child(Icon::File.draw(c.text)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(
-                                name.element(TextStyle::Text13Medium, c.text, c)
-                                    .truncate()
-                                    .line_clamp(1),
-                            )
-                            .when(!file.size.is_empty(), |body| {
-                                body.child(
-                                    size.element(TextStyle::Text12, c.text_quiet, c)
-                                        .truncate()
-                                        .line_clamp(1),
-                                )
-                            }),
-                    );
-                (body.into_any_element(), remove_label, 164.)
+                let name = file.name();
+                (
+                    file_tile(&name, &file.size, cx).w_full().into_any_element(),
+                    format!(
+                        "{} {}",
+                        labels.remove_file,
+                        VisibleText::new(&name).accessible()
+                    ),
+                    FILE_WIDTH,
+                )
             }
         };
 
@@ -197,6 +160,102 @@ impl Tile {
     }
 }
 
+/// A tile with the file name and size.
+pub fn file_tile(name: &str, size: &str, cx: &App) -> impl IntoElement + Styled + use<> {
+    let c = colours(cx);
+    let name = VisibleText::new(name);
+    let size = VisibleText::new(size);
+    div()
+        .id("attached-file")
+        .test_support()
+        .role(Role::Group)
+        .aria_label(if size.accessible().is_empty() {
+            name.accessible().to_string()
+        } else {
+            format!("{}, {}", name.accessible(), size.accessible())
+        })
+        .w(px(FILE_WIDTH))
+        .max_w_full()
+        .h(px(56.))
+        .rounded(px(6.))
+        .bg(c.selected)
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .pl(px(4.))
+        .pr(px(10.))
+        .pt(px(2.))
+        .child(
+            div()
+                .w(px(22.))
+                .flex_none()
+                .ml(px(6.))
+                .child(Icon::File.draw(c.text)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(
+                    name.element(TextStyle::Text13Medium, c.text, c)
+                        .truncate()
+                        .line_clamp(1),
+                )
+                .when(!size.accessible().is_empty(), |body| {
+                    body.child(
+                        size.element(TextStyle::Text12, c.text_quiet, c)
+                            .truncate()
+                            .line_clamp(1),
+                    )
+                }),
+        )
+}
+
+/// A picture whose preview is missing from the history.
+pub fn unavailable_picture(name: &str, note: &str, cx: &App) -> impl IntoElement {
+    let c = colours(cx);
+    let name = VisibleText::new(name);
+    picture_tile(
+        PICTURE_WIDTH,
+        PICTURE_HEIGHT,
+        format!("{}: {note}", name.accessible()).into(),
+        c,
+    )
+    .flex_col()
+    .child(
+        name.element(TextStyle::Text12, c.text, c)
+            .truncate()
+            .px(px(8.)),
+    )
+    .child(TextStyle::Text11.line(note.to_owned(), c.text_faint))
+}
+
+fn picture_tile(
+    width: u32,
+    height: u32,
+    label: SharedString,
+    c: Colours,
+) -> impl IntoElement + ParentElement + Styled + use<> {
+    div()
+        .id("picture")
+        .test_support()
+        .role(Role::Image)
+        .aria_label(label)
+        .w(px(width as f32))
+        .max_w_full()
+        .h(px(height as f32))
+        .flex_none()
+        .relative()
+        .rounded(px(6.))
+        .bg(c.selected)
+        .flex()
+        .items_center()
+        .justify_center()
+}
+
 enum Preview {
     Loading,
     Ready(Arc<RenderImage>),
@@ -220,7 +279,14 @@ impl Picture {
         unavailable: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::load(image, label.into(), unavailable.into(), 126, 80, cx)
+        Self::load(
+            image,
+            label.into(),
+            unavailable.into(),
+            PICTURE_WIDTH,
+            PICTURE_HEIGHT,
+            cx,
+        )
     }
 
     fn load(
@@ -321,21 +387,7 @@ impl Render for Picture {
             ),
             Preview::Ready(_) => (self.label.clone(), None),
         };
-        div()
-            .id("picture")
-            .test_support()
-            .role(Role::Image)
-            .aria_label(label)
-            .w(px(self.width as f32))
-            .max_w_full()
-            .h(px(self.height as f32))
-            .flex_none()
-            .relative()
-            .rounded(px(6.))
-            .bg(c.selected)
-            .flex()
-            .items_center()
-            .justify_center()
+        picture_tile(self.width, self.height, label, c)
             .when_some(note, |tile, note| {
                 tile.child(TextStyle::Text11.line(note, c.text_faint))
             })

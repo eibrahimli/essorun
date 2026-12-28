@@ -25,6 +25,7 @@ pub struct Problem {
     disabled: bool,
     click: Option<Click>,
     other: Option<Button>,
+    full_width: bool,
 }
 
 impl Problem {
@@ -50,7 +51,14 @@ impl Problem {
             disabled: false,
             click: None,
             other: None,
+            full_width: false,
         }
+    }
+
+    /// Lets the conversation column set the width of the card.
+    pub fn full_width(mut self) -> Self {
+        self.full_width = true;
+        self
     }
 
     /// Shows the same review text when a permission answer needs a retry.
@@ -119,6 +127,7 @@ impl RenderOnce for Problem {
             div()
         };
         card(self.id, title.accessible().clone(), state, c)
+            .when(self.full_width, |card| card.max_w_full())
             .child(heading(title, state, c))
             .child(question(&self.message, c))
             .child(

@@ -206,7 +206,13 @@ impl Transcript {
         };
         let open = self.is_open(index);
         let problem = self.problem.filter(|(turn, _)| *turn == index);
-        if turn.has_summary() && problem.is_none() {
+        if problem.is_none()
+            && (turn.has_summary()
+                || turn
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, Block::Text(_))))
+        {
             add(Part::Summary, 0);
         }
         if open {
@@ -349,6 +355,11 @@ impl ConversationPage {
                 window.refresh();
                 cx.stop_propagation();
             })
-            .child(list(scroll, cx.processor(Self::row)).size_full().py(px(6.)))
+            .child(
+                list(scroll, cx.processor(Self::row))
+                    .size_full()
+                    .pt(px(13.))
+                    .pb(px(6.)),
+            )
     }
 }

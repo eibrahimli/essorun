@@ -1,21 +1,22 @@
 //! How each row of a conversation looks.
 
 use super::{
-    ConversationPage, MARGIN, WIDTH, column,
+    ConversationPage, MARGIN, column,
     command::{StepText, distinct_output, unfence},
     history::{Part, Prepared, StepBoxes, TextKey},
     markdown,
     questions::answer_words,
 };
 use essorun_blocks::{
+    attachments::{file_tile, unavailable_picture},
     button::Button,
     command_box::{CommandBox, Kind},
-    look::{Icon, TextStyle, VisibleText, colours, focus_ring},
+    look::{Icon, TextStyle, VisibleText, colours, focus_ring, text::Spacing},
     output_box::{Line, OutputBox, Tone},
     problem::Problem,
     status::{State, Status},
 };
-use essorun_core::api::SessionState;
+use essorun_core::api::{FileInfo, SessionState};
 use essorun_desktop::{
     clock::{MINUTE, SECOND},
     conversation::{AgentTurn, Block, Turn, Waits},
@@ -24,12 +25,12 @@ use essorun_desktop::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Render, Role, StatefulInteractiveElement as _, Styled,
-    Subscription, Task, TestSupportExt as _, Window,
+    IntoElement, ParentElement, Pixels, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, TestSupportExt as _, Window,
     base::{self, cached_unless_a11y, text::TextViewState},
     div,
     prelude::FluentBuilder as _,
-    px,
+    px, relative,
 };
 use std::{collections::hash_map::Entry, time::Duration};
 
@@ -105,7 +106,7 @@ impl ConversationPage {
             .get(turn)
     }
 
-    /// The first row of a turn also has the line above it and the name.
+    /// One visible part of a turn in the centred column.
     pub(super) fn row(
         &mut self,
         index: usize,
@@ -114,48 +115,46 @@ impl ConversationPage {
     ) -> AnyElement {
         let row = self.transcript.rows[index];
         let turn = row.turn;
-        let first = index == 0 || self.transcript.rows[index - 1].turn != turn;
-        let user = row.part == Part::Message;
-        let gap = px(if first { 0. } else { 8. });
-        let after_notice =
-            !first && matches!(self.transcript.rows[index - 1].part, Part::Notice(_));
+        let previous = index
+            .checked_sub(1)
+            .map(|index| self.transcript.rows[index]);
+        let part = previous.map(|row| row.part);
+        let after_notice = matches!(part, Some(Part::Notice(_)));
+        let turn_gap = match (part, row.part) {
+            (None, _) => 0.,
+            (Some(Part::Message), Part::Summary) => 14.,
+            _ => 13.,
+        };
+        let gap = px(if previous.is_some_and(|previous| previous.turn == turn) {
+            8.
+        } else {
+            turn_gap
+        });
+        // The last line has three points of space below its text.
+        let card_gap = if matches!(part, Some(Part::Answer(..) | Part::Message)) {
+            px(13.)
+        } else {
+            gap
+        };
         let content = match row.part {
-            Part::Message => self.message(turn, cx),
-            Part::Summary => self.summary(turn, window, cx).pb(px(1.)),
+            Part::Message => self.message(turn, cx).pt(gap),
+            Part::Summary => self.summary(turn, window, cx).pt(gap),
             Part::Plan => self.plan(turn, cx),
             Part::Step(step) => self.step(turn, step, cx),
-            Part::Answer(block, piece) => div()
-                .pt(px(if after_notice { 8. } else { 2. }))
-                .pb(px(1.))
-                .pr(px(16.))
-                .child(
-                    div()
-                        .id("answer")
-                        .test_support()
-                        .child(self.text((turn, block, piece), cx)),
-                ),
+            Part::Answer(block, piece) => div().pt(px(if after_notice { 8. } else { 3. })).child(
+                div()
+                    .id("answer")
+                    .test_support()
+                    .child(self.text((turn, block, piece), cx)),
+            ),
             Part::Thought(block, piece) => div()
                 .when(after_notice, |row| row.pt(gap))
                 .child(self.thought(turn, block, piece, cx)),
             Part::Notice(block) => div().pt(gap).children(self.notice(turn, block, cx)),
-            Part::Question(question) => self.question(turn, question, gap, cx),
+            Part::Question(question) => self.question(turn, question, card_gap, cx),
             Part::Ending => div().pt(gap).child(self.ending(turn, cx)),
-            Part::StartProblem => self.start_problem(turn, after_notice, cx),
+            Part::StartProblem => self.start_problem(turn, cx).pt(card_gap),
         };
-        let c = colours(cx);
-        let names = match self.agent_id(cx) {
-            "claude-code" => 84.,
-            "antigravity" | "gemini-cli" => 100.,
-            _ => 70.,
-        };
-        let stacked = self.bounds.size.width > px(0.) && self.bounds.size.width < px(400.);
-        let name = (first && row.part != Part::StartProblem).then(|| {
-            if user {
-                TextStyle::Text12Medium.line("You", c.text)
-            } else {
-                TextStyle::Text12Medium.line(self.agent(cx), c.text_quiet)
-            }
-        });
         div()
             .w_full()
             .flex()
@@ -164,27 +163,7 @@ impl ConversationPage {
                     div()
                         .id(("row", index))
                         .test_support()
-                        .when(first && index > 0, |row| {
-                            row.mt(px(6.)).border_t_1().border_color(c.line)
-                        })
-                        .when(first, |row| row.pt(px(9.)))
-                        .flex()
-                        .when(stacked, |row| row.flex_col())
-                        .when(first || !stacked, |row| {
-                            row.child(
-                                div()
-                                    .flex_none()
-                                    .w(px(names))
-                                    .pt(px(if user { 1. } else { 2. }))
-                                    .children(name),
-                            )
-                        })
-                        .child(
-                            content
-                                .min_w_0()
-                                .when(stacked, |content| content.w_full())
-                                .when(!stacked, |content| content.flex_1()),
-                        ),
+                        .child(content.min_w_0().w_full()),
                 ),
             )
             .into_any_element()
@@ -192,22 +171,22 @@ impl ConversationPage {
 
     /// The words of the user as they are, without Markdown.
     fn message(&self, turn: usize, cx: &App) -> Div {
-        let text = match self.turn(turn, cx) {
-            Some(Turn::User { text, .. }) => text.clone(),
-            _ => String::new(),
+        let Some(Turn::User { text, files, .. }) = self.turn(turn, cx) else {
+            return div();
         };
-        let c = colours(cx);
-        TextStyle::Text13
-            .apply(div())
-            .pr(px(16.))
-            .text_color(c.text)
-            .line_height(px(20.))
-            .whitespace_normal()
-            .child(
-                base::SelectableText::new("message", text)
-                    .in_paint_order()
-                    .selection_color(c.text.opacity(0.2).into()),
-            )
+        div().child(
+            div()
+                .id("user-message")
+                .test_support()
+                .role(Role::Group)
+                .aria_label("You")
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(8.))
+                .children((!files.is_empty()).then(|| message_attachments(files, cx)))
+                .children((!text.is_empty()).then(|| message_bubble(text.clone().into(), cx))),
+        )
     }
 
     fn text(&mut self, key: TextKey, cx: &mut Context<Self>) -> Div {
@@ -216,7 +195,7 @@ impl ConversationPage {
         let area = TextStyle::Text13
             .apply(div())
             .text_color(c.text)
-            .line_height(px(20.));
+            .line_height(TextStyle::Text13.line_height(Spacing::Loose));
         let state = self.state.clone();
         let Some((part, source)) = state.read(cx).conversation(&self.key).and_then(|view| {
             let Turn::Agent(turn) = view.history.turns.get(turn)? else {
@@ -285,8 +264,6 @@ impl ConversationPage {
                     .any(|block| matches!(block, Block::Thought(_)))
             });
         div()
-            .pl(px(13.))
-            .pr(px(16.))
             .when(first, |area| {
                 area.pt(px(5.))
                     .child(TextStyle::Text12Strong.line("Thinking", colours(cx).text))
@@ -324,10 +301,16 @@ impl ConversationPage {
                     }
                 });
                 let style = div().flex_1().min_w_0().h(px(20.)).style().clone();
-                div()
-                    .flex()
-                    .child(cached_unless_a11y(words.into(), style, window))
+                div().child(self.agent_line(cx).child(cached_unless_a11y(
+                    words.into(),
+                    style,
+                    window,
+                )))
             };
+        }
+        let line = self.agent_line(cx);
+        if !agent_turn.has_summary() {
+            return div().child(line);
         }
         let words = agent_turn.summary(now);
         let open = self.transcript.is_open(turn);
@@ -336,34 +319,64 @@ impl ConversationPage {
             .read(cx)
             .clone();
         div().child(
-            base::Button::new(("steps", turn))
-                .accessibility_label(format!("Steps. {words}"))
-                .aria_expanded(open)
-                .track_focus(&focus)
-                .relative()
-                .h(px(20.))
-                .max_w_full()
-                .justify_start()
-                .gap(px(3.))
-                .cursor_pointer()
-                .child(focus_ring(px(6.), px(0.), c.text, &focus))
-                .child(
-                    (if open { Icon::Down } else { Icon::Right })
-                        .at(14., c.text_quiet)
-                        .flex_none()
-                        .ml(px(-4.)),
-                )
-                .child(TextStyle::Text12.line(words, c.text_faint))
-                .on_click(cx.listener(move |page, _, _, cx| {
-                    page.transcript.toggle(turn);
-                    cx.notify();
-                })),
+            line.child(
+                base::Button::new(("steps", turn))
+                    .accessibility_label(format!("Steps. {words}"))
+                    .aria_expanded(open)
+                    .track_focus(&focus)
+                    .relative()
+                    .h(px(20.))
+                    .min_w_0()
+                    .justify_start()
+                    .gap(px(3.))
+                    .cursor_pointer()
+                    .child(focus_ring(px(6.), px(0.), c.text, &focus))
+                    .child(
+                        (if open { Icon::Down } else { Icon::Right })
+                            .at(14., c.text_quiet)
+                            .flex_none()
+                            .ml(px(-4.)),
+                    )
+                    .child(TextStyle::Text12.line(words, c.text_faint))
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.transcript.toggle(turn);
+                        cx.notify();
+                    })),
+            ),
         )
+    }
+
+    fn agent_line(&self, cx: &App) -> impl IntoElement + ParentElement + use<> {
+        let agent = SharedString::from(self.agent(cx));
+        div()
+            .id("agent-line")
+            .test_support()
+            .flex()
+            .items_center()
+            .h(px(20.))
+            .gap(px(8.))
+            .child(
+                TextStyle::Text12Medium
+                    .line(agent.clone(), colours(cx).text_quiet)
+                    .id("agent-name")
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(agent)
+                    .max_w(relative(0.45))
+                    .flex_none(),
+            )
     }
 
     /// What the session does now.
     pub(super) fn busy_line(&self, words: String, state: State, cx: &Context<Self>) -> Div {
         busy_words(words, state, cx)
+    }
+
+    pub(super) fn pinned_work(&self, cx: &Context<Self>) -> impl IntoElement {
+        self.agent_line(cx).child(
+            self.busy_line("Working".into(), State::Working, cx)
+                .flex_1(),
+        )
     }
 
     fn notice(&self, turn: usize, block: usize, cx: &App) -> Option<impl IntoElement> {
@@ -402,15 +415,7 @@ impl ConversationPage {
             return div();
         }
         let number = question.number;
-        let width = self.bounds.size.width;
-        div()
-            .pt(px(14.))
-            .pb(px(8.))
-            .when(
-                width >= px(400.) && width < px(WIDTH + 2. * MARGIN),
-                |card| card.pr(px(18.)),
-            )
-            .child(self.question_cards(number, cx))
+        div().pt(gap).child(self.question_cards(number, cx))
     }
 
     /// Why the agent rests. Only the newest one can still have a message that waits.
@@ -478,7 +483,7 @@ impl ConversationPage {
         }))
     }
 
-    fn start_problem(&self, turn: usize, after_notice: bool, cx: &Context<Self>) -> Div {
+    fn start_problem(&self, turn: usize, cx: &Context<Self>) -> Div {
         let state = self.state.read(cx);
         let Some(problem) = state
             .start_problem(&self.key)
@@ -531,6 +536,7 @@ impl ConversationPage {
                 "Try again"
             },
         )
+        .full_width()
         .disabled(sending || machine.is_none_or(|machine| !machine.connected))
         .on_retry(cx.listener(move |page, _, _, cx| {
             page.state.update(cx, |state, cx| {
@@ -556,7 +562,6 @@ impl ConversationPage {
         };
         let c = colours(cx);
         div()
-            .pt(px(if after_notice { 8. } else { 6. }))
             .child(card)
             .child(
                 VisibleText::new(note)
@@ -594,8 +599,6 @@ impl ConversationPage {
         let c = colours(cx);
         let steps = self.agent_turn(turn, cx).map_or(&[][..], |turn| &turn.plan);
         div()
-            .pl(px(13.))
-            .pr(px(16.))
             .child(TextStyle::Text12Strong.line("Plan", c.text))
             .children(steps.iter().map(|step| {
                 let name = if step.done { "Done" } else { "To do" };
@@ -701,8 +704,6 @@ impl ConversationPage {
         }
         let boxed = || div().pt(px(5.));
         div()
-            .pl(px(13.))
-            .pr(px(16.))
             .pt(px(5.))
             .child(
                 VisibleText::new(&boxes.title)
@@ -743,4 +744,69 @@ impl ConversationPage {
             _ => None,
         }
     }
+}
+
+fn message_bubble(text: SharedString, cx: &App) -> impl IntoElement {
+    let c = colours(cx);
+    TextStyle::Text13
+        .apply(div())
+        .id("message-bubble")
+        .test_support()
+        .role(Role::Label)
+        .aria_value(text.clone())
+        .relative()
+        .max_w(relative(0.8))
+        .px(px(14.))
+        .py(px(8.5))
+        .rounded(px(12.))
+        .bg(c.raised)
+        .text_color(c.text)
+        .whitespace_normal()
+        .child(
+            div().id("message-text").test_support().child(
+                base::SelectableText::new("message", text)
+                    .in_paint_order()
+                    .selection_color(c.text.opacity(0.2).into()),
+            ),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(c.line),
+        )
+}
+
+fn message_attachments(files: &[FileInfo], cx: &App) -> impl IntoElement + use<> {
+    div()
+        .id("message-attachments")
+        .test_support()
+        .role(Role::Group)
+        .aria_label("Attachments")
+        .max_w(relative(0.8))
+        .flex()
+        .flex_wrap()
+        .justify_end()
+        .gap(px(8.))
+        .children(files.iter().enumerate().map(|(index, file)| {
+            div()
+                .id(("sent-attachment", index))
+                .child(if file.kind.mime_type().is_some() {
+                    unavailable_picture(&file.name, "Preview unavailable", cx).into_any_element()
+                } else {
+                    file_tile(&file.name, &file_size(file.size), cx).into_any_element()
+                })
+        }))
+}
+
+fn file_size(bytes: u64) -> String {
+    let (size, unit) = match bytes {
+        0..1_000 => (bytes, "B"),
+        1_000..1_000_000 => (bytes / 1_000, "KB"),
+        1_000_000..1_000_000_000 => (bytes / 1_000_000, "MB"),
+        _ => (bytes / 1_000_000_000, "GB"),
+    };
+    format!("{size} {unit}")
 }
