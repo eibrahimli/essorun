@@ -35,6 +35,13 @@ pub struct Options {
     pub json: bool,
 }
 
+#[derive(PartialEq, Eq)]
+enum Connection {
+    Following,
+    Lost,
+    WaitingForHistory,
+}
+
 /// Shows the session until the user leaves. Without a terminal, it ends when
 /// everything was read from the input and the agent is done.
 pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
@@ -81,8 +88,12 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
         None
     };
     let mut input_is_open = true;
-    let mut reconnecting = false;
+    let mut connection = Connection::Following;
     loop {
+        // A typed answer counts only after the history has been shown.
+        // During a break we still read input so that we can refuse it at once.
+        let can_read = connection == Connection::Lost
+            || (connection == Connection::Following && view.shown >= view.newest);
         tokio::select! {
             _ = async { interrupt.as_mut().expect("remote interrupt handler").recv().await }, if interrupt.is_some() => {
                 view.story.close();
@@ -99,14 +110,22 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
                 };
                 match reply {
                     FollowItem::Reconnecting => {
-                        reconnecting = true;
+                        connection = Connection::Lost;
                         view.tell("The connection was lost. Trying again.");
                     }
                     FollowItem::Reconnected => {
+                        // The input and the news can be ready on the same turn.
+                        // Refuse what was already entered before announcing the return.
+                        while let Ok(text) = typed.try_recv() {
+                            if !view.typed(&text, true).await? {
+                                return Ok(());
+                            }
+                        }
+                        connection = Connection::WaitingForHistory;
                         view.tell("The connection is back.");
                     }
                     FollowItem::History(update) => {
-                        reconnecting = false;
+                        connection = Connection::Following;
                         let FollowBatch { batch, gaps, through, offline } = *update;
                         if offline && !view.offline {
                             view.tell(&format!("The server reports the machine is offline. {}.", story::last_known(batch.session.changed)));
@@ -116,11 +135,9 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
                     }
                 }
             }
-            // What is typed can be an answer. So first everything is shown that
-            // was there when the user began.
-            text = typed.recv(), if input_is_open && !reconnecting && view.shown >= view.newest => match text {
+            text = typed.recv(), if input_is_open && can_read => match text {
                 Some(text) => {
-                    if !view.typed(&text).await? {
+                    if !view.typed(&text, connection == Connection::Lost).await? {
                         return Ok(());
                     }
                 }
@@ -132,7 +149,7 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
                 }
             }
         }
-        if !reconnecting && view.is_over() {
+        if connection == Connection::Following && view.is_over() {
             view.story.close();
             return Ok(());
         }
@@ -227,7 +244,8 @@ impl View<'_> {
     }
 
     fn is_over(&self) -> bool {
-        self.leave_after.is_some_and(|last| self.shown >= last)
+        self.leave_after
+            .is_some_and(|last| self.shown >= last.max(self.newest))
             && (self.offline || story::is_at_rest(self.state))
     }
 
@@ -240,16 +258,20 @@ impl View<'_> {
     }
 
     /// Returns `false` when the user wants to leave.
-    async fn typed(&mut self, text: &str) -> Result<bool> {
+    async fn typed(&mut self, text: &str, connection_lost: bool) -> Result<bool> {
         let session = self.session.clone();
         let mut done = None;
         let request = match text.trim() {
-            "" => return Ok(true),
             "/leave" => return Ok(false),
             "/help" => {
                 self.tell(HELP);
                 return Ok(true);
             }
+            _ if connection_lost => {
+                self.tell("Not sent. The connection is lost.");
+                return Ok(true);
+            }
+            "" => return Ok(true),
             "/cancel" => Request::Cancel { session },
             "/continue" => Request::Continue { session },
             _ => match self.understand(text) {
