@@ -377,7 +377,11 @@ impl Session {
     }
 
     async fn verify_repeated_check(&self, run: &Run, details: &Details) -> Result<(), String> {
-        let how = "First save your changes elsewhere, then restore the workspace to the saved run commit and try again.";
+        let how = "First save your changes elsewhere, then restore the workspace of the run and try again.";
+        let saved = run
+            .retry_files
+            .as_deref()
+            .filter(|record| !record.is_empty());
         let commit = run
             .info
             .commit
@@ -391,7 +395,7 @@ impl Session {
                 .map_err(|error| error.to_string())?;
             self.hub
                 .workspaces
-                .run_commit_difference(&project, &workspace, commit)
+                .run_commit_difference(&project, &workspace, commit, saved)
                 .await
                 .map_err(|error| error.to_string())
         };
@@ -417,9 +421,47 @@ impl Session {
                         if files.len() > MOST {
                             names.push_str(&format!(" and {} more", files.len() - MOST));
                         }
-                        format!(
-                            "These files differ ({names}). The check command itself can leave files behind. Delete generated files, or ignore them in Git if every check writes them."
-                        )
+                        let nested = files
+                            .values()
+                            .filter(|kind| **kind == "Git project")
+                            .count();
+                        let advice = "Essorun cannot compare a Git project inside the workspace. You can move it elsewhere or ignore it in Git.";
+                        let names = if nested == 0 {
+                            names
+                        } else {
+                            let text = format!("These paths prevent the retry ({names}). {advice}");
+                            if nested == files.len() {
+                                return Err(text);
+                            }
+                            text
+                        };
+                        if saved.is_some() {
+                            if nested == 0 {
+                                format!(
+                                    "These paths differ from the workspace saved when the run ended ({names}). Restore them to that state."
+                                )
+                            } else {
+                                format!(
+                                    "{names} Restore the other paths to the workspace saved when the run ended."
+                                )
+                            }
+                        } else {
+                            let note = if run.retry_files.is_some() {
+                                " Essorun could not keep a record of the files left out."
+                            } else {
+                                ""
+                            };
+                            let why = if nested == 0 {
+                                format!("These paths do not match the saved run commit ({names}).")
+                            } else {
+                                format!(
+                                    "{names} The other paths do not match the saved run commit."
+                                )
+                            };
+                            format!(
+                                "{why}{note} Delete generated files, or ignore them in Git if the commands always write them."
+                            )
+                        }
                     }
                 };
                 Err(format!("{why} {how}"))
@@ -428,6 +470,38 @@ impl Session {
                 "Essorun could not verify the saved run commit. {} {how}",
                 words::sentence(&error)
             )),
+        }
+    }
+
+    async fn remember_retry_files(
+        &mut self,
+        details: &Details,
+        commit: &str,
+        initial: bool,
+    ) -> String {
+        let (hub, git, id) = (self.hub.clone(), self.git.clone(), self.id.clone());
+        let workspace = workspace_of(details);
+        let save = async {
+            let _git = git.lock().await;
+            let project = open_saved_project(&hub, &details.project, Needs::Nothing)
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            hub.workspaces
+                .remember_retry_files(&project, &workspace, commit, initial)
+                .await
+        };
+        match hub.watched(&id, save).await {
+            Ok(record) => record,
+            Err(error) => {
+                if matches!(error, Error::TooManyRetryFiles) {
+                    self.collector
+                        .push(notice("There are too many files to remember for a retry."));
+                }
+                self.collector.push(notice(
+                    "Essorun could not keep a record of the files left out. A retry will need a workspace that matches the saved commit.",
+                ));
+                String::new()
+            }
         }
     }
 
@@ -516,6 +590,7 @@ impl Session {
             )));
         }
         let (hub, longest) = (self.hub.clone(), self.hub.limits.check);
+        let repeated_commit = run.info.commit.as_deref().filter(|_| repeating);
         let (check, info) = (command.clone(), details.info.clone());
         let (stop, stopped) = oneshot::channel();
         let outcome = async move {
@@ -541,6 +616,18 @@ impl Session {
             Ok(outcome) => outcome,
             Err(Break::Cancelled { wait, reply }) => {
                 let seat = self.seat.take();
+                if let Some(commit) = repeated_commit {
+                    let _ = stop.send(());
+                    let record = if outcome.await.is_ok() {
+                        Some(self.remember_retry_files(&details, commit, false).await)
+                    } else {
+                        None
+                    };
+                    drop(seat);
+                    return self
+                        .save_cancel_with_files(wait, reply, record, async {})
+                        .await;
+                }
                 return self
                     .save_cancel(wait, reply, async move {
                         let _ = stop.send(());
@@ -557,6 +644,12 @@ impl Session {
         };
         self.seat = None;
         point("check-ended");
+        let record = match repeated_commit {
+            Some(commit) if outcome.is_ok() => {
+                Some(self.remember_retry_files(&details, commit, false).await)
+            }
+            _ => None,
+        };
         let (how, output) = match outcome {
             Ok(outcome) => match outcome.ended {
                 Ended::Well => {
@@ -566,7 +659,7 @@ impl Session {
                             RunState::Finished,
                             "The repeated check passed.",
                         );
-                        return self.step(next).await;
+                        return self.step(next.with_retry_files(record)).await;
                     }
                     let text = "The check passed. The work is committed now.";
                     let next = Self::commit_and_end(RunState::Finished, None, text);
@@ -598,7 +691,10 @@ impl Session {
             self.collector
                 .push(notice(words::check_output(command, &how, &output)));
             return self
-                .step(self.repeated_check_failed("The repeated check failed.".into()))
+                .step(
+                    self.repeated_check_failed("The repeated check failed.".into())
+                        .with_retry_files(record),
+                )
                 .await;
         }
         let is_last = run.failed_checks + 1 >= MOST_CHECKS;
@@ -660,9 +756,16 @@ impl Session {
             }
             Ok(None) if is_good => Self::nothing_changed(),
             Ok(None) => Self::end(&outcome, None, "Nothing was changed."),
-            Ok(Some(commit)) => {
+            Ok(Some((commit, fresh))) => {
                 let mut where_it_is = words::committed(&details.info.branch, commit);
-                if run.failed_checks > 0 && outcome == Outcome::checks_failed(run.failed_checks) {
+                let exhausted =
+                    run.failed_checks > 0 && outcome == Outcome::checks_failed(run.failed_checks);
+                let record = if exhausted && *fresh {
+                    Some(self.remember_retry_files(&details, commit, true).await)
+                } else {
+                    None
+                };
+                if exhausted {
                     where_it_is.push(' ');
                     where_it_is.push_str(&words::retry(&self.id));
                 }
@@ -676,13 +779,14 @@ impl Session {
                 if let Some(step) = &mut next.run {
                     step.commit = Some(commit.clone());
                 }
-                next
+                next.with_retry_files(record)
             }
         };
         self.step(next).await?;
         point("commit-saved");
         if let Ok(commit) = made {
-            self.note_left_out(&details, commit).await?;
+            self.note_left_out(&details, commit.map(|(commit, _)| commit))
+                .await?;
         }
         Ok(())
     }
@@ -765,7 +869,7 @@ impl Session {
         workspace: Workspace,
         line: String,
         message: String,
-    ) -> Result<Result<Option<String>, String>, Break> {
+    ) -> Result<Result<Option<(String, bool)>, String>, Break> {
         let (hub, git) = (self.hub.clone(), self.git.clone());
         let (id, settings) = (self.id.clone(), settings.clone());
         let may_commit = Arc::new(Mutex::new(true));
@@ -777,15 +881,19 @@ impl Session {
                 let project = project.map_err(|error| error.to_string())?;
                 let text = |error: Error| error.to_string();
                 match project.find_commit(&workspace, &line).await.map_err(text)? {
-                    Some(known) => Ok(Some(known)),
+                    Some(known) => Ok(Some((known, false))),
                     None => {
                         let made = hub
                             .workspaces
                             .commit_run(&project, &workspace, &message, allowed);
                         match made.await.map_err(text)? {
-                            Some(new) => Ok(Some(new)),
+                            Some(new) => Ok(Some((new, true))),
                             // Perhaps the user committed it by hand.
-                            None => project.new_commit(&workspace).await.map_err(text),
+                            None => Ok(project
+                                .new_commit(&workspace)
+                                .await
+                                .map_err(text)?
+                                .map(|commit| (commit, true))),
                         }
                     }
                 }

@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::{self, File, Metadata},
-    io::{Read, Seek, Write},
+    io::{ErrorKind, Read, Seek, Write},
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, PermissionsExt},
@@ -93,6 +93,98 @@ impl Drop for Scratch {
     }
 }
 
+struct IndexLock(PathBuf);
+
+impl IndexLock {
+    async fn take(path: PathBuf) -> Result<Self> {
+        for pause in 1..=20 {
+            match File::options().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(Self(path)),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists && pause < 20 => {
+                    tokio::time::sleep(Duration::from_millis(10 * pause)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        unreachable!("the last round returns")
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn copy_index(mut index: File, to: &Path) -> std::io::Result<()> {
+    let modified = index.metadata()?.modified()?;
+    let mut copy = File::create(to)?;
+    std::io::copy(&mut index, &mut copy)?;
+    copy.set_modified(modified)
+}
+
+/// Git can't check racy stat entries when it runs outside the worktree.
+/// A metadata-only edit must keep their old timestamp until Git can check
+/// them in the worktree. Publish the live index only after restoring the time.
+async fn rewrite_index<'a>(
+    git: &Git,
+    own: &Path,
+    index: &Path,
+    what: &'static str,
+    commands: impl IntoIterator<Item = (Vec<&'a str>, Input)>,
+) -> Result<()> {
+    let live = index == own.join("index");
+    let _lock = if live {
+        Some(IndexLock::take(own.join("index.lock")).await?)
+    } else {
+        None
+    };
+    let scratch = live.then(|| Scratch::new(own)).transpose()?;
+    let copy = scratch.as_ref().map(|scratch| scratch.0.join("index"));
+    let target = copy.as_deref().unwrap_or(index);
+    if live {
+        match File::open(index) {
+            Ok(file) => copy_index(file, target)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let modified = match target.metadata() {
+        Ok(data) => Some(data.modified()?),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    for (args, input) in commands {
+        let mut command = git.command(&args)?;
+        command.env("GIT_INDEX_FILE", target);
+        let answer = git::run(command, input).await?;
+        if !answer.status.success() {
+            return Err(problem(what, &answer.errors));
+        }
+    }
+    if let Some(modified) = modified {
+        let file = File::open(target)?;
+        if file.metadata()?.modified()? > modified {
+            file.set_modified(modified)?;
+        }
+    }
+    if live {
+        fs::rename(target, index)?;
+    }
+    Ok(())
+}
+
+pub async fn reset_index(own: &Path, commit: &str) -> Result<()> {
+    rewrite_index(
+        &Git::new(own),
+        own,
+        &own.join("index"),
+        "update the index",
+        [(vec!["read-tree", "-i", "--reset", commit], Input::Nothing)],
+    )
+    .await
+}
+
 /// Git in the fence, for one workspace.
 struct Fenced<'a> {
     fence: Fence,
@@ -149,12 +241,9 @@ impl<'a> Fenced<'a> {
         let index = own.join("index");
         if reuse_index
             && index.symlink_metadata().is_ok_and(|data| data.is_file())
-            && let Ok(mut index) = File::open(index)
+            && let Ok(index) = File::open(index)
         {
-            let modified = index.metadata()?.modified()?;
-            let mut copy = File::create(git.file("index"))?;
-            std::io::copy(&mut index, &mut copy)?;
-            copy.set_modified(modified)?;
+            copy_index(index, &git.file("index"))?;
         }
         Ok(git)
     }
@@ -425,13 +514,17 @@ pub async fn mark_submodules(own: &Path, index: &Path, start: &str, skip: bool) 
         let submodules: HashSet<_> = parts(&tree).filter_map(git::gitlink_path).collect();
         to_see.extend(others.into_iter().filter(|path| submodules.contains(path)));
     }
+    let mut commands = Vec::new();
     for (mark, paths) in [("--skip-worktree", to_skip), ("--no-skip-worktree", to_see)] {
         if !paths.is_empty() {
             let mut list = paths.join(&0);
             list.push(0);
-            let args = ["update-index", mark, "-z", "--stdin"];
-            run(&args, Input::Text(list)).await?;
+            let args = vec!["update-index", mark, "-z", "--stdin"];
+            commands.push((args, Input::Text(list)));
         }
+    }
+    if !commands.is_empty() {
+        rewrite_index(&git, own, index, what, commands).await?;
     }
     Ok(found)
 }
@@ -561,7 +654,11 @@ pub async fn commit_file_differences(
         files.insert(PathBuf::from(OsStr::from_bytes(path)), kind);
     }
     for path in rows.filter(|path| !path.is_empty()) {
-        files.insert(PathBuf::from(OsStr::from_bytes(path)), "new");
+        let (path, status) = match path.strip_suffix(b"/") {
+            Some(path) => (path, "Git project"),
+            None => (path, "new"),
+        };
+        files.insert(PathBuf::from(OsStr::from_bytes(path)), status);
     }
     Ok(files)
 }
@@ -601,16 +698,13 @@ pub async fn look_with<'a>(
         .collect();
     let above_submodules: HashSet<_> = submodules.iter().flat_map(|path| parents(path)).collect();
     let git = Fenced::new(project, folder, own, store.objects())?;
-    match fs::copy(own.join("index"), git.file("index")) {
-        Ok(_) => {
+    match File::open(own.join("index")) {
+        Ok(index) => {
+            copy_index(index, &git.file("index"))?;
             // Nothing ran in the fence yet. We look at submodules ourselves.
             mark_submodules(own, &git.file("index"), start, false).await?;
-            // Git looks closer at files that are as new as the index.
-            let time = own.join("index").metadata()?.modified()?;
-            let copy = File::options().write(true).open(git.file("index"))?;
-            copy.set_modified(time)?;
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
     // The old index only saves time. The commit before counts. An empty part
@@ -1121,6 +1215,10 @@ const LARGE_LIST: &str = "essorun-large";
 fn stamp(folder: &Path, path: &[u8]) -> Option<String> {
     let path = folder.join(OsStr::from_bytes(path));
     let data = path.symlink_metadata().ok()?;
+    large_stamp(&data)
+}
+
+pub(super) fn large_stamp(data: &Metadata) -> Option<String> {
     let (size, number) = (data.len(), data.ino());
     let time = (data.ctime(), data.ctime_nsec());
     (data.is_file() && size > LARGEST).then(|| format!("{size} {number} {} {}", time.0, time.1))
@@ -1156,14 +1254,14 @@ fn line_number(text: &[u8]) -> Option<u64> {
 /// The files that were copied from the user's folder. The same file can also
 /// have a second name: a hard link, or on the Mac one with other capital letters
 /// or another way to write an umlaut.
-struct Copied {
+pub(super) struct Copied {
     folder: PathBuf,
     names: HashSet<Vec<u8>>,
     places: HashSet<(u64, u64)>,
 }
 
 impl Copied {
-    fn of(own: &Path, folder: &Path) -> Result<Self> {
+    pub(super) fn of(own: &Path, folder: &Path) -> Result<Self> {
         let names: HashSet<Vec<u8>> = copied(own)?.into_iter().collect();
         let places = names.iter().filter_map(|path| Self::place(folder, path));
         Ok(Self {
@@ -1179,7 +1277,7 @@ impl Copied {
         (!data.is_dir()).then(|| (data.dev(), data.ino()))
     }
 
-    fn has(&self, path: &[u8]) -> bool {
+    pub(super) fn has(&self, path: &[u8]) -> bool {
         let is_same = |place| self.places.contains(&place);
         self.names.contains(path)
             || (!self.places.is_empty() && Self::place(&self.folder, path).is_some_and(is_same))
@@ -1221,9 +1319,7 @@ impl Staged<'_> {
         if only_known_filters(&Git::new(&project.git_folder)).await? {
             return self.git.adopt_index(what, commit).await;
         }
-        let args = ["read-tree", "-i", "--reset", commit];
-        Git::new(self.git.own).run(what, &args).await?;
-        Ok(())
+        reset_index(self.git.own, commit).await
     }
 
     /// Brings the new objects into the project. Git checks each of them, and

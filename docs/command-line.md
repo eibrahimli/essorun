@@ -150,11 +150,11 @@ Once `cancel` answers, you can change files by hand. Those edits go into the com
 
 `job retry` saves the project's current check command when the retry starts. If all three checks failed and Essorun saved a commit, retry runs one check on that commit. The agent stays closed. If the check fails, the history shows its output and you can retry again. If it passes, the run finishes as checked. If the command was removed, the run finishes without a check. In either finished case, Essorun publishes the saved commit when the job asks for a pull request.
 
-The workspace for a repeated check must be on the run's branch at its saved commit, with a matching index and files. Ignored files such as `node_modules` can stay. Save any later work elsewhere and restore the workspace before retrying. Leave the workspace alone while the check runs. Files the check writes stay in the workspace. If you stop the repeated check or the daemon restarts during it, run `job retry` again.
+The workspace for a repeated check must be on the run's branch at its saved commit, with a matching index. Ignored files such as `node_modules` can stay. Essorun remembers the files left out by setup, checks and `--copy` when the run ends, including copies the agent changed. You can retry with those files as they were saved. If something differs, retry names what to restore. Save any later work elsewhere first. If retry finds a Git project inside the workspace, move it elsewhere or ignore it in Git.
 
-If retry refuses the workspace, it names what differs so you can delete files left by the check or ignore them in Git if every check writes them.
+Leave the workspace alone while the check runs. Files the check writes stay in the workspace. A completed check or one you stop updates the saved record. If the daemon stops during the check, the old record stays and a new retry can ask you to restore files.
 
-Runs saved by an older daemon can use this retry when their record includes the failed checks and the saved commit.
+A run from an older daemon, or one whose file record could not be saved, needs a workspace that matches the saved commit.
 
 After a failed commit, a job that asks for a check runs the current command before committing. If the command is missing, the work is committed without a check. If the run already failed for another reason, such as the agent running out of time, the retry repeats the commit and keeps that failure. If Essorun finds the commit already saved, it uses the saved check result for that commit.
 

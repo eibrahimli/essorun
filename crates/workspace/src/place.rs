@@ -23,7 +23,7 @@ use crate::{
     copy::copy,
     git::{self, Git, Input, line, problem},
     newest::{Start, newest},
-    remove_tree,
+    remove_tree, retry_files,
     stage::{self, LeftOut, check_out, is_sparse, look, mark_submodules},
     to_the_end,
     work::Work,
@@ -715,9 +715,7 @@ pub async fn commit(
             let _ = staged.finish(project, &new).await;
         }
         None => {
-            let _ = Git::new(&own)
-                .run("update the index", &["read-tree", "-i", "--reset", &new])
-                .await;
+            let _ = stage::reset_index(&own, &new).await;
         }
     }
     Ok(Some(new))
@@ -727,6 +725,7 @@ pub async fn run_commit_difference(
     project: &Project,
     workspace: &Workspace,
     commit: &str,
+    saved: Option<&str>,
 ) -> Result<Option<RunCommitDifference>> {
     let folder = real(&workspace.folder)?;
     if folder != workspace.folder || !folder.symlink_metadata()?.is_dir() {
@@ -759,7 +758,46 @@ pub async fn run_commit_difference(
     for path in git::parts(&staged) {
         files.insert(PathBuf::from(OsStr::from_bytes(path)), "staged");
     }
-    Ok((!files.is_empty()).then_some(RunCommitDifference::Files(files)))
+    if let Some(saved) = saved {
+        let saved = saved.to_owned();
+        blocking(move || {
+            retry_files::compare(&folder, &own, &mut files, &saved)?;
+            Ok((!files.is_empty()).then_some(RunCommitDifference::Files(files)))
+        })
+        .await
+    } else {
+        Ok((!files.is_empty()).then_some(RunCommitDifference::Files(files)))
+    }
+}
+
+pub async fn remember_retry_files(
+    project: &Project,
+    workspace: &Workspace,
+    commit: &str,
+    initial: bool,
+) -> Result<String> {
+    let difference = run_commit_difference(project, workspace, commit, None).await?;
+    let mut files = match difference {
+        None => BTreeMap::new(),
+        Some(RunCommitDifference::Files(files))
+            if !files.values().any(|kind| *kind == "staged") =>
+        {
+            files
+        }
+        _ => return Err(other("the workspace branch or index changed".into())),
+    };
+    let own = find(project, workspace)?;
+    if initial {
+        let work = work(project, workspace, &own);
+        let allowed = work.left_out(commit).await?.by_commands;
+        let copied = stage::Copied::of(&own, &workspace.folder)?;
+        files.retain(|path, _| {
+            allowed.binary_search(path).is_ok() || copied.has(path.as_os_str().as_bytes())
+        });
+    }
+    files.retain(|_, kind| *kind != "Git project");
+    let folder = workspace.folder.clone();
+    blocking(move || retry_files::remember(&folder, &own, &files)).await
 }
 
 fn on_branch(own: &Path, workspace: &Workspace) -> Result<bool> {

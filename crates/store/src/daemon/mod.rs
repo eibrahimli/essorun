@@ -72,6 +72,13 @@ pub struct Change {
 }
 
 impl Change {
+    pub fn with_retry_files(mut self, files: Option<String>) -> Self {
+        if let Some(run) = &mut self.run {
+            run.retry_files = files;
+        }
+        self
+    }
+
     pub fn to(state: SessionState) -> Self {
         Self {
             state,
@@ -314,13 +321,32 @@ mod tests {
         let old = file::open(&file, &STEPS[..1]).unwrap();
         old.execute_batch(FILLED).unwrap();
         drop(old);
+        let old = file::open(&file, &STEPS[..3]).unwrap();
+        let run = Id::random();
+        old.execute(
+            "INSERT INTO runs (id, job, created, ended, state, session)
+             VALUES (?1, ?1, 0, 1, 'failed', 3)",
+            [run.as_str()],
+        )
+        .unwrap();
+        drop(old);
 
         let id = |number: u8| Id::try_from(format!("{number:016}")).unwrap();
         let mut store = DaemonStore::open(&file).unwrap();
         let all = store.sessions(false).unwrap();
         let titles: Vec<&str> = all.iter().map(|one| one.title.as_str()).collect();
         assert_eq!(titles, ["three", "two", "one"]);
-        assert!(all.iter().all(|one| one.run.is_none()));
+        assert_eq!(all[0].run.as_ref(), Some(&run));
+        assert!(all[1..].iter().all(|one| one.run.is_none()));
+        let record: Option<String> = store
+            .db
+            .query_row(
+                "SELECT retry_files FROM runs WHERE id = ?",
+                [run.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(record, None);
         let entries = |store: &DaemonStore, number| -> Vec<Entry> {
             store.read(&id(number), 0, 100).unwrap().unwrap().1
         };

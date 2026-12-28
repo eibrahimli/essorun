@@ -164,9 +164,22 @@ impl Workspaces for PlainWorkspaces {
         project: &'a Project,
         workspace: &'a Workspace,
         commit: &'a str,
+        saved: Option<&'a str>,
     ) -> Later<'a, Option<RunCommitDifference>> {
         Box::pin(without_fence(
-            project.run_commit_difference(workspace, commit),
+            project.run_commit_difference(workspace, commit, saved),
+        ))
+    }
+
+    fn remember_retry_files<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        commit: &'a str,
+        initial: bool,
+    ) -> Later<'a, String> {
+        Box::pin(without_fence(
+            project.remember_retry_files(workspace, commit, initial),
         ))
     }
 

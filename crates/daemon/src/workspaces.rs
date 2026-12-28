@@ -63,8 +63,19 @@ pub trait Workspaces: Send + Sync {
         project: &'a Project,
         workspace: &'a Workspace,
         commit: &'a str,
+        saved: Option<&'a str>,
     ) -> Later<'a, Option<RunCommitDifference>> {
-        Box::pin(project.run_commit_difference(workspace, commit))
+        Box::pin(project.run_commit_difference(workspace, commit, saved))
+    }
+
+    fn remember_retry_files<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        commit: &'a str,
+        initial: bool,
+    ) -> Later<'a, String> {
+        Box::pin(project.remember_retry_files(workspace, commit, initial))
     }
 
     fn resume_work<'a>(&'a self, project: &'a Project, workspace: &'a Workspace)

@@ -592,7 +592,7 @@ impl Session {
                 .filter(|run| !run.info.state.is_over());
             let stopped = if self.run.is_some() {
                 self.goes_on = false;
-                let stopped = self.stopped_before_sending().await?;
+                let stopped = self.stopped_before_sending(None).await?;
                 if stopped {
                     self.reopen_after_cancel().await;
                 }
@@ -614,7 +614,7 @@ impl Session {
             // The agent was done, but the disk was full, so the next message
             // was not sent yet. This is still the time before sending.
             self.run = run.filter(|run| !run.info.state.is_over());
-            let stopped = self.stopped_before_sending().await;
+            let stopped = self.stopped_before_sending(None).await;
             if matches!(stopped, Ok(true)) {
                 self.reopen_after_cancel().await;
             }
@@ -636,7 +636,7 @@ impl Session {
             .await)
     }
 
-    async fn stopped_before_sending(&mut self) -> Result<bool, Break> {
+    async fn stopped_before_sending(&mut self, files: Option<String>) -> Result<bool, Break> {
         let state = self.run.as_ref().map(|run| run.info.state);
         if state.is_some_and(RunState::is_over) {
             // It was at its end already, and only the disk was full.
@@ -651,7 +651,10 @@ impl Session {
         if let (Some(run), Some(commit)) = (&mut self.run, &committed) {
             run.info.commit = Some(commit.clone());
         }
-        let next = self.stop_here(what, words::YOU_STOPPED_IT).await?;
+        let next = self
+            .stop_here(what, words::YOU_STOPPED_IT)
+            .await?
+            .with_retry_files(files);
         self.owe(|items| Owed::State { items, next });
         self.settle().await
     }
@@ -662,7 +665,18 @@ impl Session {
         reply: Answer,
         finish_check: impl Future<Output = ()> + Send,
     ) -> Result<(), Break> {
-        match self.stopped_before_sending().await {
+        self.save_cancel_with_files(wait, reply, None, finish_check)
+            .await
+    }
+
+    async fn save_cancel_with_files(
+        &mut self,
+        wait: bool,
+        reply: Answer,
+        files: Option<String>,
+        finish_check: impl Future<Output = ()> + Send,
+    ) -> Result<(), Break> {
+        match self.stopped_before_sending(files).await {
             Ok(true) => {
                 finish_check.await;
                 self.reopen_after_cancel().await;

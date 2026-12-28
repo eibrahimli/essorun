@@ -727,7 +727,7 @@ fn after_the_third_failed_check_the_work_is_kept_but_not_sent() {
 }
 
 #[test]
-fn retry_names_files_left_by_the_check_and_lets_the_user_remove_them() {
+fn retry_names_only_changes_to_the_files_left_by_the_check() {
     let check = r#"touch "a$(printf '\033')report" b c d e f g; false"#;
     let jobs = Jobs::new(Some(check), json!({}));
     let mut job = job("write one x\nwrite two y");
@@ -736,28 +736,33 @@ fn retry_names_files_left_by_the_check_and_lets_the_user_remove_them() {
     let id = jobs.run_now(&job);
     let run = jobs.wait_for(&job, RunState::Failed);
     let workspace = jobs.machine.info(&id).workspace;
+    for path in ["a\u{1b}report", "b", "c", "d", "e", "f"] {
+        std::fs::write(workspace.join(path), "later").unwrap();
+    }
     let Reply::Problem(problem) = jobs.retry(&run) else {
         panic!("retry accepted a dirty workspace");
     };
     let text = problem.to_string();
     for path in ["areport", "b", "c", "d", "e"] {
-        assert!(text.contains(&format!("new \"{path}\"")), "{text:?}");
+        assert!(text.contains(&format!("changed \"{path}\"")), "{text:?}");
     }
-    assert!(text.contains("and 2 more"), "{text:?}");
+    assert!(text.contains("and 1 more"), "{text:?}");
     assert!(
-        !text.contains("new \"f\"") && !text.contains('\u{1b}'),
+        !text.contains("\"f\"") && !text.contains("\"g\"") && !text.contains('\u{1b}'),
         "{text:?}"
     );
     assert!(
-        text.contains("check command") && text.contains("ignore them in Git"),
+        text.contains("workspace saved when the run ended"),
         "{text}"
     );
 
     for path in ["a\u{1b}report", "b", "c", "d", "e", "f", "g"] {
-        std::fs::remove_file(workspace.join(path)).unwrap();
+        std::fs::write(workspace.join(path), "").unwrap();
     }
     std::fs::write(workspace.join("one"), "later").unwrap();
     std::fs::remove_file(workspace.join("two")).unwrap();
+    std::fs::remove_file(workspace.join("b")).unwrap();
+    std::fs::write(workspace.join("new-after-run"), "").unwrap();
     let Reply::Problem(problem) = jobs.retry(&run) else {
         panic!("retry accepted changed and deleted files");
     };
@@ -766,7 +771,13 @@ fn retry_names_files_left_by_the_check_and_lets_the_user_remove_them() {
         text.contains("changed \"one\"") && text.contains("deleted \"two\""),
         "{text}"
     );
+    assert!(
+        text.contains("deleted \"b\"") && text.contains("new \"new-after-run\""),
+        "{text}"
+    );
 
+    std::fs::write(workspace.join("b"), "").unwrap();
+    std::fs::remove_file(workspace.join("new-after-run")).unwrap();
     git(&workspace, &["restore", "one", "two"]);
     git(&workspace, &["switch", "-c", "another"]);
     assert!(matches!(jobs.retry(&run), Reply::Problem(problem)
@@ -782,6 +793,429 @@ fn retry_names_files_left_by_the_check_and_lets_the_user_remove_them() {
     ));
     assert!(matches!(jobs.retry(&run), Reply::Run(_)));
     assert_eq!(jobs.wait_for(&job, RunState::Finished).commit, run.commit);
+}
+
+#[test]
+fn retry_of_an_older_run_needs_files_to_match_the_saved_commit() {
+    let mut jobs = Jobs::new(Some("touch generated; false"), json!({}));
+    let mut job = job("write work x");
+    job.check = true;
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    jobs.machine.stop();
+    let db = rusqlite::Connection::open(jobs.machine.folder().join("private/daemon.db")).unwrap();
+    db.execute(
+        "UPDATE runs SET retry_files = NULL WHERE id = ?",
+        [id.as_str()],
+    )
+    .unwrap();
+    drop(db);
+    jobs.machine.start();
+    let Reply::Problem(problem) = jobs.retry(&run) else {
+        panic!("retry accepted a workspace without a record");
+    };
+    let text = problem.to_string();
+    assert!(
+        text.contains("saved run commit") && text.contains("\"generated\""),
+        "{text}"
+    );
+}
+
+#[test]
+fn retry_accepts_a_racy_tracked_setup_change() {
+    let machine = Machine::new();
+    let project = machine.project();
+    std::fs::write(project.join("lock"), "version 1\n").unwrap();
+    git(&project, &["add", "lock"]);
+    git(&project, &["commit", "-qm", "lock"]);
+    git(&project, &["config", "core.trustctime", "false"]);
+    git(&project, &["config", "core.checkStat", "minimal"]);
+    let mut settings = machine.project_settings();
+    // The test setup runs without the fence so it can set the index's time.
+    settings.setup = Some(
+        "touch -t 200001010000 lock && git update-index --refresh &&
+         touch -r lock \"$(git rev-parse --git-path index)\" &&
+         echo 'version 2' > lock && touch -t 200001010000 lock"
+            .into(),
+    );
+    settings.check = Some("false".into());
+    let jobs = Jobs::with_project(machine, settings, json!({}));
+    let mut job = job("write note.txt work");
+    job.check = true;
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    eventually("history names the setup change", || {
+        jobs.machine
+            .story(&id)
+            .iter()
+            .any(|entry| {
+                entry.contains("Changes from setup or checks stayed in the workspace (\"lock\")")
+            })
+            .then_some(())
+    });
+    let workspace = jobs.machine.info(&id).workspace;
+    assert_eq!(
+        git(&workspace, &["--no-optional-locks", "status", "--short"]),
+        "M lock"
+    );
+    assert!(matches!(
+        jobs.machine.ask(Request::ChangeProject(ChangeProject {
+            project: job.project.clone(),
+            check: Edit::Set("grep -qx 'version 2' lock && echo repeated > .env".into()),
+            ..Default::default()
+        })),
+        Reply::Project(_)
+    ));
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    let finished = jobs.wait_for(&job, RunState::Finished);
+    assert_eq!(finished.commit, failed.commit);
+    assert_eq!(jobs.files(&finished), ["note.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(".env")).unwrap(),
+        "repeated\n",
+    );
+    assert!(
+        jobs.machine
+            .story(&id)
+            .iter()
+            .any(|entry| entry.contains("The repeated check passed."))
+    );
+}
+
+#[test]
+fn retry_preserves_setup_and_copied_files_but_refuses_later_edits() {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    for (setup, copy, path) in [
+        (
+            "echo setup > AGENTS.md; touch generated",
+            false,
+            "AGENTS.md",
+        ),
+        ("echo setup > generated", false, "generated"),
+        ("echo setup > generated", true, "sample-copy"),
+        (":", true, "sample-copy"),
+    ] {
+        let machine = Machine::new();
+        let secret = "sample-secret-from-copy";
+        fs::write(machine.project().join("sample-copy"), secret).unwrap();
+        let mut settings = machine.project_settings();
+        settings.setup = Some(setup.into());
+        settings.check = Some("false".into());
+        if copy {
+            settings.copy.push("sample-copy".into());
+            if setup == ":" {
+                fs::write(machine.project().join("generated"), "sample").unwrap();
+                settings.copy.push("generated".into());
+            }
+        }
+        let mut jobs = Jobs::with_project(machine, settings, json!({}));
+        let mut job = pull_request("write work x");
+        job.check = true;
+        jobs.add(&job);
+        let id = jobs.run_now(&job);
+        let failed = jobs.wait_for(&job, RunState::Failed);
+        let workspace = jobs.machine.info(&id).workspace;
+        let file = workspace.join(path);
+        let original = fs::read(&file).unwrap();
+        let time = file.metadata().unwrap().modified().unwrap();
+        let check = if copy || path == "generated" {
+            "test -f generated && echo checked > .env"
+        } else {
+            "test -f generated && grep -qx setup AGENTS.md && echo checked > .env"
+        };
+        assert!(matches!(
+            jobs.machine.ask(Request::ChangeProject(ChangeProject {
+                project: job.project.clone(),
+                check: Edit::Set(check.into()),
+                ..Default::default()
+            })),
+            Reply::Project(_)
+        ));
+        jobs.machine.restart();
+        let refused = |name: &str| {
+            for _ in 0..2 {
+                let Reply::Problem(problem) = jobs.retry(&failed) else {
+                    panic!("retry accepted a later change");
+                };
+                let text = problem.to_string();
+                assert!(text.contains(&format!("\"{name}\"")), "{text}");
+                if path != "generated" {
+                    assert!(!text.contains("\"generated\""), "{text}");
+                }
+            }
+        };
+        fs::write(&file, vec![b'x'; original.len()]).unwrap();
+        fs::File::open(&file).unwrap().set_modified(time).unwrap();
+        refused(path);
+        fs::remove_file(&file).unwrap();
+        refused(path);
+        if path == "AGENTS.md" {
+            git(&workspace, &["restore", "AGENTS.md"]);
+            refused(path);
+            fs::remove_file(&file).unwrap();
+        }
+        symlink("work", &file).unwrap();
+        refused(path);
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, &original).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        refused(path);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(workspace.join("later"), "user work").unwrap();
+        refused("later");
+        fs::remove_file(workspace.join("later")).unwrap();
+        assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+        let finished = jobs.wait_for(&job, RunState::Finished);
+        assert_eq!(finished.commit, failed.commit);
+        assert_eq!(finished.pull_request.as_deref(), Some(PULL));
+        assert_eq!(jobs.files(&finished), ["work"]);
+        assert_eq!(
+            fs::read_to_string(workspace.join(".env")).unwrap(),
+            "checked\n"
+        );
+        if copy {
+            let private = jobs.machine.folder().join("private");
+            for file in ["daemon.db", "daemon.db-wal"] {
+                if let Ok(bytes) = fs::read(private.join(file)) {
+                    assert!(
+                        !bytes
+                            .windows(secret.len())
+                            .any(|part| part == secret.as_bytes())
+                    );
+                }
+            }
+            assert!(!jobs.machine.log().contains(secret));
+            let hash = std::process::Command::new("git")
+                .args(["hash-object", "sample-copy"])
+                .current_dir(jobs.machine.project())
+                .output()
+                .unwrap();
+            let hash = String::from_utf8(hash.stdout).unwrap();
+            let absent = std::process::Command::new("git")
+                .args(["cat-file", "-e", hash.trim()])
+                .current_dir(jobs.machine.project())
+                .status()
+                .unwrap();
+            assert!(!absent.success());
+        }
+    }
+}
+
+#[test]
+fn repeated_checks_can_update_their_outputs_until_the_daemon_dies() {
+    let mut jobs = Jobs::new(Some("echo old > generated; false"), json!({}));
+    let mut job = job("write work x");
+    job.check = true;
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    let workspace = jobs.machine.info(&id).workspace;
+    let change = |jobs: &Jobs, check: &str| {
+        assert!(matches!(
+            jobs.machine.ask(Request::ChangeProject(ChangeProject {
+                project: job.project.clone(),
+                check: Edit::Set(check.into()),
+                ..Default::default()
+            })),
+            Reply::Project(_)
+        ));
+    };
+    change(&jobs, "echo again >> generated; false");
+    for _ in 0..3 {
+        assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+        jobs.wait_for(&job, RunState::Failed);
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("generated")).unwrap(),
+        "old\nagain\nagain\nagain\n"
+    );
+    change(&jobs, "echo stopped > generated; sleep 300");
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    eventually("the check wrote a file", || {
+        (std::fs::read_to_string(workspace.join("generated"))
+            .ok()?
+            .trim()
+            == "stopped")
+            .then_some(())
+    });
+    jobs.cancel(&id);
+    jobs.wait_for(&job, RunState::Failed);
+    change(&jobs, "echo interrupted > generated; sleep 300");
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    eventually("the check wrote a file", || {
+        (std::fs::read_to_string(workspace.join("generated"))
+            .ok()?
+            .trim()
+            == "interrupted")
+            .then_some(())
+    });
+    jobs.machine.kill();
+    jobs.machine.start();
+    jobs.wait_for(&job, RunState::Failed);
+    assert!(matches!(jobs.retry(&failed), Reply::Problem(problem)
+        if problem.to_string().contains("\"generated\"")));
+}
+
+#[test]
+fn retry_accepts_a_copy_as_the_agent_left_it() {
+    let machine = Machine::new();
+    std::fs::write(machine.project().join("sample-copy"), "sample").unwrap();
+    let mut settings = machine.project_settings();
+    settings.check = Some("false".into());
+    settings.copy.push("sample-copy".into());
+    let jobs = Jobs::with_project(machine, settings, json!({}));
+    let mut job = job("write work x\nwrite sample-copy changed");
+    job.check = true;
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    assert_eq!(jobs.files(&failed), ["work"]);
+    let copy = jobs.machine.info(&id).workspace.join("sample-copy");
+    let saved = std::fs::read(&copy).unwrap();
+    assert!(String::from_utf8_lossy(&saved).contains("changed"));
+    std::fs::write(&copy, "later").unwrap();
+    assert!(matches!(jobs.retry(&failed), Reply::Problem(problem)
+        if problem.to_string().contains("changed \"sample-copy\"")));
+    std::fs::write(&copy, saved).unwrap();
+    assert!(matches!(
+        jobs.machine.ask(Request::ChangeProject(ChangeProject {
+            project: job.project.clone(),
+            check: Edit::Set("grep -qx changed sample-copy".into()),
+            ..Default::default()
+        })),
+        Reply::Project(_)
+    ));
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    let finished = jobs.wait_for(&job, RunState::Finished);
+    assert_eq!(finished.commit, failed.commit);
+    assert_eq!(jobs.files(&finished), ["work"]);
+}
+
+#[test]
+fn retry_explains_why_a_nested_git_project_cannot_be_compared() {
+    let jobs = Jobs::new(Some("false"), json!({}));
+    let mut job = job("write work x");
+    job.check = true;
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    let workspace = jobs.machine.info(&id).workspace;
+    let nested = workspace.join("sample-repo");
+    std::fs::create_dir(&nested).unwrap();
+    git(&nested, &["init", "-q"]);
+    git(
+        &nested,
+        &[
+            "-c",
+            "user.name=Sample",
+            "-c",
+            "user.email=sample@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "sample",
+        ],
+    );
+    let Reply::Problem(problem) = jobs.retry(&failed) else {
+        panic!("retry accepted a nested Git project");
+    };
+    let text = problem.to_string();
+    assert!(
+        text.contains("cannot compare a Git project") && text.contains("\"sample-repo\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("move it elsewhere or ignore it in Git"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("workspace saved when the run ended"),
+        "{text}"
+    );
+    std::fs::rename(nested, jobs.machine.home().join("moved-repo")).unwrap();
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    assert_eq!(
+        jobs.wait_for(&job, RunState::Failed).reason.as_deref(),
+        Some("The repeated check failed.")
+    );
+}
+
+#[test]
+fn a_passed_retry_keeps_its_file_record_when_publishing_fails() {
+    let jobs = Jobs::new(Some("echo old > generated; false"), json!({}));
+    let mut job = pull_request("write work x");
+    job.check = true;
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    let workspace = jobs.machine.info(&id).workspace;
+    assert!(matches!(
+        jobs.machine.ask(Request::ChangeProject(ChangeProject {
+            project: job.project.clone(),
+            check: Edit::Set("test -f generated && echo checked >> generated".into()),
+            ..Default::default()
+        })),
+        Reply::Project(_)
+    ));
+    let remote = jobs.machine.home().join("remote.git");
+    let away = remote.with_extension("away");
+    std::fs::rename(&remote, &away).unwrap();
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    assert_eq!(failed.commit, run.commit);
+    assert!(
+        reason(&failed).contains("could not be pushed"),
+        "{failed:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("generated")).unwrap(),
+        "old\nchecked\n"
+    );
+    let db = essorun_store::daemon::DaemonStore::open_to_read(
+        &jobs.machine.folder().join("private/daemon.db"),
+    )
+    .unwrap();
+    assert!(
+        db.run(&id)
+            .unwrap()
+            .unwrap()
+            .retry_files
+            .is_some_and(|files| !files.is_empty())
+    );
+    std::fs::rename(away, remote).unwrap();
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    assert_eq!(jobs.wait_for(&job, RunState::Finished).commit, run.commit);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("generated")).unwrap(),
+        "old\nchecked\n"
+    );
+}
+
+#[test]
+fn retry_reports_when_there_are_too_many_files_to_remember() {
+    let check = "i=0; while [ \"$i\" -lt 1025 ]; do : > \"sample-$i\"; i=$((i + 1)); done; false";
+    let jobs = Jobs::new(Some(check), json!({}));
+    let mut job = job("write work x");
+    job.check = true;
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    assert_eq!(jobs.files(&failed), ["work"]);
+    assert!(
+        jobs.machine
+            .story(&id)
+            .join("\n")
+            .contains("too many files to remember")
+    );
+    assert!(matches!(jobs.retry(&failed), Reply::Problem(problem)
+        if problem.to_string().contains("could not keep a record")));
 }
 
 #[test]

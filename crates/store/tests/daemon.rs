@@ -880,8 +880,11 @@ fn opening_a_step_two_database_keeps_old_sessions_in_worktrees() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
     if version >= 4 {
-        db.execute_batch("ALTER TABLE sessions DROP COLUMN project_settings")
-            .unwrap();
+        db.execute_batch(
+            "ALTER TABLE sessions DROP COLUMN project_settings;
+                          ALTER TABLE runs DROP COLUMN retry_files",
+        )
+        .unwrap();
     }
     if version >= 3 {
         db.execute_batch(
