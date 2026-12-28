@@ -10,15 +10,25 @@ use super::Error;
 
 const MEMBERS_BYTES: usize = 32 * 1024 * 1024;
 
+#[cfg(test)]
+tokio::task_local! { pub(super) static TEST_RELAY: SocketAddr; }
+
 pub(super) async fn connect(address: SocketAddr, signing: &SigningKey) -> Result<Client, Error> {
-    Client::connect(address, signing)
-        .await
-        .map_err(|error| match error {
-            essorun_connection::Error::Io(_) | essorun_connection::Error::Timeout => {
-                Error::Offline(error)
-            }
-            error => error.into(),
-        })
+    async {
+        #[cfg(test)]
+        if let Ok(relay) = TEST_RELAY.try_with(|relay| *relay) {
+            let stream = tokio::net::TcpStream::connect(relay).await?;
+            return Client::authenticate(stream, address, signing).await;
+        }
+        Client::connect(address, signing).await
+    }
+    .await
+    .map_err(|error| match error {
+        essorun_connection::Error::Io(_) | essorun_connection::Error::Timeout => {
+            Error::Offline(error)
+        }
+        error => error.into(),
+    })
 }
 
 pub(super) async fn ask(client: &mut Client, frame: Frame, want: Kind) -> Result<Vec<u8>, Error> {

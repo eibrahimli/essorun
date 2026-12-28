@@ -19,7 +19,7 @@ use nix::{
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{Error, SessionSeen};
+use super::Error;
 
 const HEADER: &[u8] = b"essorun/computer/1\0";
 const MAX_FILE: u64 = 128 * 1024 * 1024;
@@ -28,7 +28,6 @@ const MAX_FILE: u64 = 128 * 1024 * 1024;
 pub(super) struct State {
     pub active: Option<Profile>,
     pub pending: Option<Pending>,
-    pub seen: Vec<SessionSeen>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -39,6 +38,8 @@ pub(super) struct Profile {
     pub list: Vec<u8>,
     pub shown: [u64; 2],
     pub blocked: bool,
+    #[serde(default)]
+    pub confirming_join: bool,
     #[serde(default)]
     pub recovery_notices: Vec<(Id, [u8; 32], u64)>,
 }
@@ -52,6 +53,7 @@ impl Profile {
             list: list.to_secret_bytes().to_vec(),
             shown: [0; 2],
             blocked: false,
+            confirming_join: false,
             recovery_notices: Vec::new(),
         }
     }

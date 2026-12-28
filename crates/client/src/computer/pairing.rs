@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, time::Duration};
 
-use essorun_connection::{Frame, Kind, Problem, Role};
+use essorun_connection::{Client, Frame, Kind, Problem, Role};
 use essorun_core::{
     Refused,
     api::Moment,
@@ -181,6 +181,7 @@ impl Computer {
                         list: Vec::new(),
                         shown: [0; 2],
                         blocked: false,
+                        confirming_join: false,
                         recovery_notices: Vec::new(),
                     },
                     name,
@@ -284,9 +285,48 @@ impl Computer {
         }
         let mut new = candidate.clone();
         new.set_list(&followed.list);
+        new.confirming_join = true;
         let confirmation = followed.list.confirm(&new.id, &keys.signing);
         self.activate(new)?;
-        wire::ask(&mut peer, Frame::new(Kind::Confirm, confirmation), Kind::Ok)
+        self.finish_join_confirmation(&mut peer, confirmation).await
+    }
+
+    /// The user compared the words and this computer saved the pairing.
+    /// Only the confirmation of that pairing may still be outstanding.
+    pub fn confirming_join(&self, address: SocketAddr) -> bool {
+        self.vault
+            .state
+            .active
+            .as_ref()
+            .is_some_and(|profile| profile.address == address && profile.confirming_join)
+    }
+
+    pub async fn resume_join_confirmation(&mut self, address: SocketAddr) -> Result<(), Error> {
+        let _mutation = self.vault.mutation()?;
+        if !self.confirming_join(address) {
+            return Err(Error::StaleReview);
+        }
+        let mut current = self.current().await?;
+        let confirmation = current.list.confirm(&current.id, &current.keys.signing);
+        self.finish_join_confirmation(&mut current.peer, confirmation)
+            .await
+    }
+
+    /// The caller agreed to drop the saved confirmation. The pairing stays.
+    pub fn forget_join_confirmation(&mut self, address: SocketAddr) -> Result<(), Error> {
+        let _mutation = self.vault.mutation()?;
+        if !self.confirming_join(address) {
+            return Err(Error::StaleReview);
+        }
+        self.clear_join_confirmation()
+    }
+
+    async fn finish_join_confirmation(
+        &mut self,
+        peer: &mut Client,
+        confirmation: Vec<u8>,
+    ) -> Result<(), Error> {
+        wire::ask(peer, Frame::new(Kind::Confirm, confirmation), Kind::Ok)
             .await
             .and_then(|body| {
                 if body.is_empty() {
@@ -295,7 +335,14 @@ impl Computer {
                     Err(Error::Protocol)
                 }
             })
-            .map_err(|error| Error::PairedUnconfirmed(Box::new(error)))
+            .map_err(|error| Error::PairedUnconfirmed(Box::new(error)))?;
+        self.clear_join_confirmation()
+    }
+
+    fn clear_join_confirmation(&mut self) -> Result<(), Error> {
+        let mut next = self.vault.state.clone();
+        next.active.as_mut().ok_or(Error::NotSetUp)?.confirming_join = false;
+        self.vault.save(next)
     }
 
     /// The caller declined the comparison and agreed to discard this offer.

@@ -2,9 +2,11 @@
 //! ID, follows the signed list, and sends at most one daemon command.
 
 mod copies;
-pub use copies::{RemoteFollow, SessionCopy};
+pub use copies::{CopyProblem, HistoryGap, RemoteEvent, RemoteFollow, SessionCopy, SessionListing};
 mod saved;
-pub use saved::{RequestClass, request_class};
+pub use saved::{RequestClass, SavedKind, SavedReview, SavedSummary, request_class};
+#[cfg(test)]
+mod tests;
 
 use std::{io, path::PathBuf};
 
@@ -99,37 +101,45 @@ impl RemoteMachine {
     /// verified server copies. Mutations never replay from this call.
     pub async fn ask(&self, request: &Request) -> Result<Reply, Error> {
         match request {
-            Request::Sessions { archived } => self.sessions(*archived).await.map(|copies| {
-                Reply::Sessions(
-                    copies
+            Request::Sessions { archived } => {
+                let listing = self.sessions(*archived).await?;
+                if let Some(problem) = listing.problems.into_iter().next() {
+                    return Err(problem.reason);
+                }
+                Ok(Reply::Sessions(
+                    listing
+                        .sessions
                         .into_iter()
                         .map(|copy| copy.history.session)
                         .collect(),
-                )
-            }),
+                ))
+            }
             Request::Read {
                 session,
                 after,
                 most,
-            } => self
-                .read(session, *after, *most)
-                .await
-                .map(|copy| Reply::History {
+            } => {
+                let copy = self.read(session, *after, *most).await?;
+                if let Some(gap) = copy.gaps.first() {
+                    return Err(invalid(gap));
+                }
+                Ok(Reply::History {
                     session: copy.history.session,
                     entries: copy.history.entries,
-                }),
+                })
+            }
             Request::Follow { .. } => Err(invalid("use the history stream")),
             Request::Watch => Err(invalid("machine news uses the local line")),
             Request::AddProject(_) | Request::RemoveProject { .. } => Err(invalid(
                 "manage project folders on the machine that owns them",
             )),
-            _ => self.command(request).await,
+            _ => self.command(request, false).await,
         }
     }
 
-    async fn command(&self, request: &Request) -> Result<Reply, Error> {
+    async fn command(&self, request: &Request, saved_only: bool) -> Result<Reply, Error> {
         let mut computer = self.computer()?;
-        let saved = self.save_request(&computer, request)?;
+        let saved = self.save_request(&computer, request, saved_only)?;
         let mut current = self
             .connect(&mut computer)
             .await
@@ -190,8 +200,12 @@ impl RemoteMachine {
         })
         .await
         .map_err(|_| no_answer("the reply timed out"))?;
-        if result.is_ok() {
-            saved.answered(&computer, self);
+        match &result {
+            Ok(_) => saved.answered(&computer, self),
+            Err(Error::Refused(problem)) if saved::definite_refusal(problem) => {
+                saved.refused(&computer)
+            }
+            _ => {}
         }
         result.map_err(|error| saved.previous_outcome(error))
     }

@@ -8,7 +8,10 @@
 mod membership;
 mod pairing;
 mod remote;
-pub use remote::{RemoteFollow, RemoteMachine, RequestClass, SessionCopy, request_class};
+pub use remote::{
+    CopyProblem, HistoryGap, RemoteEvent, RemoteFollow, RemoteMachine, RequestClass, SavedKind,
+    SavedReview, SavedSummary, SessionCopy, SessionListing, request_class,
+};
 mod seen;
 mod start;
 mod vault;
@@ -17,7 +20,7 @@ mod wire;
 use std::{collections::BTreeMap, io, path::Path};
 
 use essorun_connection::Problem;
-use essorun_core::{CannotLock, Refused, id::Id, pairing::Mistyped, recovery::WrongWords};
+use essorun_core::{CannotLock, Refused, pairing::Mistyped, recovery::WrongWords};
 use serde::{Deserialize, Serialize};
 
 pub use membership::{EditOutcome, Member, Membership, PendingEdit, Removal};
@@ -164,13 +167,6 @@ impl From<essorun_core::entry::Seen> for SeenItem {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct SessionSeen {
-    machine: Id,
-    session: Id,
-    seen: SeenSession,
-}
-
 /// The first part of the host name, for a new computer's suggested name.
 pub fn computer_name() -> essorun_core::name::Name {
     let host = nix::unistd::gethostname().unwrap_or_default();
@@ -182,7 +178,6 @@ pub fn computer_name() -> essorun_core::name::Name {
 pub struct Computer {
     vault: vault::Vault,
     switch_to: Option<std::net::SocketAddr>,
-    seen_snapshot: std::sync::OnceLock<Vec<SessionSeen>>,
 }
 
 impl Computer {
@@ -190,7 +185,6 @@ impl Computer {
         Ok(Self {
             vault: vault::Vault::open(base.as_ref())?,
             switch_to: None,
-            seen_snapshot: std::sync::OnceLock::new(),
         })
     }
 
@@ -264,8 +258,6 @@ impl Computer {
 
     fn activate(&mut self, profile: vault::Profile) -> Result<(), Error> {
         let mut next = self.vault.state.clone();
-        next.seen.clear();
-        self.seen_snapshot.take();
         next.active = Some(profile);
         next.pending = None;
         self.vault

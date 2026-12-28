@@ -39,6 +39,12 @@ pub struct Membership {
     number: u64,
 }
 
+impl Membership {
+    pub fn version(&self) -> u64 {
+        self.number
+    }
+}
+
 pub struct Removal {
     pub member: Member,
     pub added: Vec<Member>,
@@ -94,8 +100,31 @@ impl Computer {
         if profile.blocked {
             return Err(Error::DifferentList);
         }
+        let peer = wire::connect(profile.address, &profile.keys()?.signing).await?;
+        self.follow_on(peer, mutation).await
+    }
+
+    pub(super) async fn refresh_current(&mut self, current: Current) -> Result<Current, Error> {
+        self.vault.reload()?;
+        let active = self.vault.state.active.as_ref().ok_or(Error::NotSetUp)?;
+        if active.id != current.id {
+            return Err(Error::StaleReview);
+        }
+        let previous = current.list.members().to_bytes();
+        let after = current.list.number().saturating_sub(1);
+        let refreshed = self.follow_on(current.peer, false).await?;
+        if refreshed.list.links(after).first() != Some(&previous) {
+            return Err(Error::DifferentList);
+        }
+        Ok(refreshed)
+    }
+
+    async fn follow_on(&mut self, mut peer: Client, mutation: bool) -> Result<Current, Error> {
+        let profile = self.vault.state.active.as_ref().ok_or(Error::NotSetUp)?;
+        if profile.blocked {
+            return Err(Error::DifferentList);
+        }
         let (id, keys, list) = (profile.id.clone(), profile.keys()?, profile.list()?);
-        let mut peer = wire::connect(profile.address, &keys.signing).await?;
         if !matches!(peer.role(), Role::Device | Role::Removed) {
             // A backup may predate this computer. The login role alone does
             // not prove that the computer was removed.

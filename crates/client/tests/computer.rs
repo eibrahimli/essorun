@@ -118,7 +118,8 @@ async fn setup_checks_words_and_confirms_the_saved_list_after_the_server_disconn
     ));
     drop(computer);
     let mut computer = Computer::open(computer_folder.path()).unwrap();
-    let seen = computer.seen(&machine, &session).unwrap();
+    let (seen, newest) = computer.recall(&machine, &session, 1..=2).unwrap();
+    assert_eq!(newest, 2);
     assert_eq!(
         seen.entries,
         [(first.number, first.text), (second.number, second.text)].into()

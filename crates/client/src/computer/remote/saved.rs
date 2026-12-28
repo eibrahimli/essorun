@@ -4,7 +4,7 @@
 use std::{fs, fs::File};
 
 use essorun_core::{
-    api::{Reply, Request},
+    api::{Moment, Problem, Reply, Request},
     id::Id,
 };
 use nix::{fcntl::Flock, unistd::fsync};
@@ -57,9 +57,11 @@ pub fn request_class(request: &Request) -> RequestClass<'_> {
     RequestClass::Saved { id, piece }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Record {
     request: Request,
+    #[serde(default)]
+    since: Option<Moment>,
 }
 
 struct SavedRequest {
@@ -71,7 +73,325 @@ struct SavedRequest {
 
 pub(super) struct Saved(Option<SavedRequest>);
 
+/// What the user can see about a saved request without opening its full text.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SavedSummary {
+    pub id: Id,
+    pub machine: Id,
+    pub kind: SavedKind,
+    pub preview: String,
+    pub since: Moment,
+    pub may_have_arrived: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SavedKind {
+    Start,
+    Message,
+    AddJob,
+    RunJob,
+    File,
+}
+
+impl std::fmt::Display for SavedKind {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::Start => "start",
+            Self::Message => "message",
+            Self::AddJob => "add job",
+            Self::RunJob => "run job",
+            Self::File => "file",
+        })
+    }
+}
+
+/// The exact saved text and delivery state the caller reviewed before forgetting.
+pub struct SavedReview {
+    pub summary: SavedSummary,
+    scope: Journal,
+    pieces: Vec<ReviewedPiece>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Journal {
+    pairing: Id,
+    machine: Id,
+    id: Id,
+}
+
+#[derive(PartialEq, Eq)]
+struct ReviewedPiece {
+    name: String,
+    record: Record,
+    attempted: bool,
+}
+
+impl Journal {
+    fn parse(name: &str) -> Option<(Self, u64)> {
+        let mut words = name.strip_prefix("request.")?.split('.');
+        let pairing = Id::try_from(words.next()?.to_owned()).ok()?;
+        let machine = Id::try_from(words.next()?.to_owned()).ok()?;
+        let id = Id::try_from(words.next()?.to_owned()).ok()?;
+        let piece = words.next()?.parse().ok()?;
+        words.next().is_none().then_some((
+            Self {
+                pairing,
+                machine,
+                id,
+            },
+            piece,
+        ))
+    }
+
+    fn lock(&self, computer: &Computer) -> Result<Flock<File>, Error> {
+        // Fixed lock names are never unlinked. All pieces of an ID use one lock.
+        computer
+            .vault
+            .lock(&lock_name(&self.id))
+            .map_err(|error| match error {
+                super::ComputerError::InUse => {
+                    no_answer("another process is using the saved request store")
+                }
+                error => invalid(error),
+            })
+    }
+
+    fn belongs_to(&self, machine: &RemoteMachine) -> bool {
+        self.pairing == machine.pairing && self.machine == machine.machine
+    }
+
+    fn retired(&self, computer: &Computer) -> Result<bool, Error> {
+        let profile = computer
+            .vault
+            .state
+            .active
+            .as_ref()
+            .ok_or_else(|| invalid("set up this computer first"))?;
+        Ok(profile.id != self.pairing
+            || profile
+                .list()
+                .map_err(invalid)?
+                .removed_machine(&self.machine)
+                .is_some())
+    }
+}
+
+fn lock_name(id: &Id) -> String {
+    format!("requests.{}.lock", &id.as_str()[..2])
+}
+
+pub(super) fn definite_refusal(problem: &Problem) -> bool {
+    match problem {
+        // A missing session can also mean its worker ended without sending
+        // a receipt after dispatch. The other lookups fail before applying work.
+        Problem::NotFound { what, .. } => what != "session",
+        Problem::NotApplied { .. }
+        | Problem::Exists { .. }
+        | Problem::NotAGitProject
+        | Problem::Busy
+        | Problem::QuestionGone
+        | Problem::UnmergedWork { .. }
+        | Problem::JobRemovalWarning { .. }
+        | Problem::ProjectInUse
+        | Problem::JobBusy
+        | Problem::NothingToRetry => true,
+        Problem::JobRemovalIncomplete { .. } | Problem::Other { .. } => false,
+    }
+}
+
+impl Computer {
+    /// Saved text for previous pairings and machines explicitly removed from this list.
+    pub fn retired_requests(&mut self) -> Result<Vec<SavedReview>, Error> {
+        self.vault.reload().map_err(invalid)?;
+        let profile = self
+            .vault
+            .state
+            .active
+            .as_ref()
+            .ok_or_else(|| invalid("set up this computer first"))?;
+        let list = profile.list().map_err(invalid)?;
+        self.saved_reviews(|scope| {
+            scope.pairing != profile.id || list.removed_machine(&scope.machine).is_some()
+        })
+    }
+
+    /// Forget the previously reviewed text. A confirmed machine action is unaffected.
+    pub fn forget_retired_request(&mut self, review: SavedReview) -> Result<(), Error> {
+        let _lock = review.scope.lock(self)?;
+        self.vault.reload().map_err(invalid)?;
+        if !review.scope.retired(self)? {
+            return Err(invalid("review the saved request again"));
+        }
+        self.forget_review(review)
+    }
+
+    fn saved_reviews(&self, matches: impl Fn(&Journal) -> bool) -> Result<Vec<SavedReview>, Error> {
+        let mut grouped = std::collections::BTreeMap::<Journal, Vec<String>>::new();
+        for entry in fs::read_dir(&self.vault.folder).map_err(invalid)? {
+            let name = entry.map_err(invalid)?.file_name();
+            if let Some(name) = name.to_str()
+                && let Some((scope, _)) = Journal::parse(name)
+                && matches(&scope)
+            {
+                grouped.entry(scope).or_default().push(name.into());
+            }
+        }
+        let mut reviews = Vec::new();
+        let mut attachments = std::collections::BTreeSet::new();
+        for (scope, mut names) in grouped {
+            names.sort_unstable();
+            let mut pieces = Vec::new();
+            for name in names {
+                if let Some(piece) = self.review_piece(name)? {
+                    pieces.push(piece);
+                }
+            }
+            let Some(first) = pieces.first() else {
+                continue;
+            };
+            let (kind, text) = preview(&first.record.request);
+            let since = first
+                .record
+                .since
+                .unwrap_or_else(|| file_time(self, &first.name));
+            for file in files(&first.record.request) {
+                attachments.insert(Journal {
+                    pairing: scope.pairing.clone(),
+                    machine: scope.machine.clone(),
+                    id: file.clone(),
+                });
+            }
+            let summary = SavedSummary {
+                id: scope.id.clone(),
+                machine: scope.machine.clone(),
+                kind,
+                since,
+                preview: text
+                    .split_whitespace()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(100)
+                    .collect(),
+                may_have_arrived: pieces.iter().any(|piece| piece.attempted),
+            };
+            reviews.push(SavedReview {
+                scope,
+                summary,
+                pieces,
+            });
+        }
+        reviews
+            .retain(|row| row.summary.kind != SavedKind::File || !attachments.contains(&row.scope));
+        reviews.sort_by_key(|row| row.summary.since);
+        Ok(reviews)
+    }
+
+    fn review_piece(&self, name: String) -> Result<Option<ReviewedPiece>, Error> {
+        let Some(record) = self.vault.read_record(&name, MAX_SAVED).map_err(invalid)? else {
+            return Ok(None);
+        };
+        let attempted = self
+            .vault
+            .read_record(&attempt(&name), 128)
+            .map_err(invalid)?
+            .unwrap_or(false);
+        Ok(Some(ReviewedPiece {
+            name,
+            record,
+            attempted,
+        }))
+    }
+
+    fn forget_review(&self, review: SavedReview) -> Result<(), Error> {
+        let mut current = Vec::new();
+        for entry in fs::read_dir(&self.vault.folder).map_err(invalid)? {
+            let name = entry.map_err(invalid)?.file_name();
+            if let Some(name) = name.to_str()
+                && Journal::parse(name).is_some_and(|(scope, _)| scope == review.scope)
+                && let Some(piece) = self.review_piece(name.into())?
+            {
+                current.push(piece);
+            }
+        }
+        current.sort_by(|a, b| a.name.cmp(&b.name));
+        if current != review.pieces {
+            return Err(invalid("the saved request changed. Review it again"));
+        }
+        for piece in &current {
+            if !forget(self, &piece.name) {
+                return Err(invalid("could not forget the saved request"));
+            }
+        }
+        // Disk records for the file pieces belong to the same saved message.
+        // The parent lock is already held, including when a piece shares its bucket.
+        let parent_bucket = lock_name(&review.scope.id);
+        for file in current
+            .iter()
+            .flat_map(|piece| files(&piece.record.request))
+        {
+            let scope = Journal {
+                id: file.clone(),
+                ..review.scope.clone()
+            };
+            let _file = if lock_name(file) == parent_bucket {
+                None
+            } else {
+                Some(scope.lock(self)?)
+            };
+            for entry in fs::read_dir(&self.vault.folder).map_err(invalid)? {
+                let name = entry.map_err(invalid)?.file_name();
+                if let Some(name) = name.to_str()
+                    && Journal::parse(name).is_some_and(|(old, _)| old == scope)
+                    && !forget(self, name)
+                {
+                    return Err(invalid(
+                        "the saved request was removed, but a saved attachment could not be removed",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn preview(request: &Request) -> (SavedKind, &str) {
+    match request {
+        Request::Start(start) => (SavedKind::Start, &start.message),
+        Request::Say { text, .. } => (SavedKind::Message, text),
+        Request::AddJob(job) => (SavedKind::AddJob, &job.name),
+        Request::RunJob { job, .. } => (SavedKind::RunJob, job.as_str()),
+        Request::AddFile { name, .. } => (SavedKind::File, name),
+        _ => unreachable!("only saved requests have a journal"),
+    }
+}
+
+fn file_time(computer: &Computer, name: &str) -> Moment {
+    fs::metadata(computer.vault.folder.join(name))
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|time| i64::try_from(time.as_millis()).ok())
+        .map_or(Moment(0), Moment)
+}
+
 impl RemoteMachine {
+    pub fn saved_requests(&self) -> Result<Vec<SavedReview>, Error> {
+        self.computer()?
+            .saved_reviews(|scope| scope.belongs_to(self))
+    }
+
+    pub fn forget_saved_request(&self, review: SavedReview) -> Result<(), Error> {
+        if !review.scope.belongs_to(self) {
+            return Err(invalid("review the saved request again"));
+        }
+        let computer = self.computer()?;
+        let _lock = review.scope.lock(&computer)?;
+        computer.forget_review(review)
+    }
+
     fn request_prefix(&self, id: &Id) -> String {
         format!("request.{}.{}.{id}.", self.pairing, self.machine)
     }
@@ -79,7 +399,7 @@ impl RemoteMachine {
     /// Keep a retryable request before any of its bytes are sent.
     pub fn prepare(&self, request: &Request) -> Result<(), Error> {
         let computer = self.computer()?;
-        self.save_request(&computer, request)?;
+        self.save_request(&computer, request, false)?;
         Ok(())
     }
 
@@ -128,21 +448,24 @@ impl RemoteMachine {
         for request in &requests {
             for file in files(request) {
                 for piece in self.pending(file)? {
-                    if self.ask(&piece).await? != Reply::Done {
+                    if self.command(&piece, true).await? != Reply::Done {
                         return Err(Error::Uncertain(Failure::UnexpectedReply));
                     }
                 }
             }
-            reply = self.ask(request).await?;
+            reply = self.command(request, true).await?;
         }
         Ok(reply)
     }
 
-    pub(super) fn clean_files(&self, computer: &Computer, request: &Request) {
+    pub(super) fn clean_files(&self, computer: &Computer, request: &Request, parent: &Id) {
         for file in files(request) {
             if let Ok(names) = self.saved_names(computer, file) {
                 for name in names {
-                    if let Ok(_lock) = computer.vault.lock(&format!("{name}.lock")) {
+                    let name_of_lock = lock_name(file);
+                    if name_of_lock == lock_name(parent) {
+                        forget(computer, &name);
+                    } else if let Ok(_lock) = computer.vault.lock(&name_of_lock) {
                         forget(computer, &name);
                     }
                 }
@@ -154,20 +477,18 @@ impl RemoteMachine {
         &self,
         computer: &Computer,
         request: &Request,
+        saved_only: bool,
     ) -> Result<Saved, Error> {
         let RequestClass::Saved { id, piece } = request_class(request) else {
             return Ok(Saved(None));
         };
         let name = format!("{}{:020}", self.request_prefix(id), piece);
-        let guard = computer
-            .vault
-            .lock(&format!("{name}.lock"))
-            .map_err(|error| match error {
-                super::ComputerError::InUse => {
-                    no_answer("another process is using this saved request")
-                }
-                error => invalid(error),
-            })?;
+        let scope = Journal {
+            pairing: self.pairing.clone(),
+            machine: self.machine.clone(),
+            id: id.clone(),
+        };
+        let guard = scope.lock(computer)?;
         let record = match computer
             .vault
             .read_record::<Record>(&name, MAX_SAVED)
@@ -175,9 +496,15 @@ impl RemoteMachine {
         {
             Some(record) if record.request == *request => record,
             Some(_) => return Err(invalid("this ID already has a different saved request")),
+            None if saved_only => {
+                return Err(invalid(
+                    "the saved request was forgotten or already answered",
+                ));
+            }
             None => {
                 let record = Record {
                     request: request.clone(),
+                    since: Some(Moment::now()),
                 };
                 computer
                     .vault
@@ -259,7 +586,9 @@ impl Saved {
             && forget(computer, &saved.name)
         {
             // A crash before this cleanup leaves the exact original ID saved.
-            machine.clean_files(computer, &saved.record.request);
+            if let RequestClass::Saved { id, .. } = request_class(&saved.record.request) {
+                machine.clean_files(computer, &saved.record.request, id);
+            }
         }
     }
 }
