@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, BufReader, BufWriter, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::mpsc,
 };
@@ -182,13 +182,33 @@ struct SaveRef<'a> {
 /// A private folder on this device. The caller does file work off the UI thread.
 pub struct Disk {
     folder: PathBuf,
+    base: Option<PathBuf>,
 }
 
 impl Disk {
     pub fn new(folder: PathBuf) -> Self {
-        Self { folder }
+        Self { folder, base: None }
     }
 
+    /// Opens the desktop's private folder, even before the daemon has run.
+    pub fn local(base: PathBuf) -> io::Result<Self> {
+        let disk = Self {
+            folder: base.join("private/app"),
+            base: Some(base),
+        };
+        disk.prepare()?;
+        Ok(disk)
+    }
+
+    fn prepare(&self) -> io::Result<()> {
+        if let Some(base) = &self.base {
+            private_folder(base)?;
+            private_folder(&base.join("private"))?;
+        }
+        private_folder(&self.folder)
+    }
+
+    #[cfg(feature = "example")]
     pub fn example_path(home: &Path) -> PathBuf {
         home.join("Library")
             .join("Application Support")
@@ -197,6 +217,9 @@ impl Disk {
 
     /// Reads the preferences and puts an unreadable or newer file aside.
     pub fn read(&self) -> io::Result<Option<Memory>> {
+        if self.folder.symlink_metadata().is_ok() {
+            self.prepare()?;
+        }
         self.remove_unfinished();
         let path = self.folder.join("memory.json");
         let file = match File::open(&path) {
@@ -229,11 +252,7 @@ impl Disk {
     }
 
     pub fn write(&self, memory: &Memory) -> io::Result<()> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.folder)?;
-        fs::set_permissions(&self.folder, fs::Permissions::from_mode(0o700))?;
+        self.prepare()?;
         let temp = self.folder.join(format!("{UNFINISHED}{}", Id::random()));
         let mut writer = BufWriter::new(
             OpenOptions::new()
@@ -259,6 +278,31 @@ impl Disk {
         }
         result
     }
+}
+
+fn private_folder(path: &Path) -> io::Result<()> {
+    let why = |reason| io::Error::new(io::ErrorKind::PermissionDenied, reason);
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        }
+        Err(error) => return Err(error),
+    }
+    let data = fs::symlink_metadata(path)?;
+    if !data.is_dir() {
+        return Err(why(format!("{} is not a folder.", path.display())));
+    }
+    if data.uid() != nix::unistd::getuid().as_raw() {
+        return Err(why(format!("{} belongs to somebody else.", path.display())));
+    }
+    if data.mode() & 0o077 != 0 {
+        return Err(why(format!(
+            "Other people can open this folder. Close it with: chmod 700 \"{}\"",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 type Order = (Memory, oneshot::Sender<io::Result<()>>);
@@ -290,6 +334,30 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn creates_private_daemon_folders_and_refuses_an_open_one() {
+        let parent = tempfile::tempdir().unwrap();
+        let base = parent.path().join("Essorun");
+        let private = base.join("private");
+        let disk = Disk::local(base.clone()).unwrap();
+        assert_eq!(disk.folder, private.join("app"));
+        for path in [&base, &private, &disk.folder] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            matches!(Disk::local(base), Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(
+            fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
 
     #[test]
     fn keeps_an_unsent_draft_private_and_puts_a_newer_file_aside() {
@@ -333,7 +401,7 @@ mod tests {
     #[test]
     fn broken_values_and_an_unfinished_write_do_not_cost_the_drafts() {
         let folder = tempfile::tempdir().unwrap();
-        let disk = Disk::new(folder.path().into());
+        let disk = Disk::new(folder.path().join("preferences"));
         let key = DraftKey::NewSession(Id::random());
         let mut memory = Memory {
             tabs: Tabs::single(vec![crate::tabs::Tab::Look], 0),
@@ -346,7 +414,7 @@ mod tests {
             not_sent: false,
         });
         disk.write(&memory).unwrap();
-        let path = folder.path().join("memory.json");
+        let path = disk.folder.join("memory.json");
         let good: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let mut old = good.clone();
         old.pointer_mut("/memory/drafts/0")
@@ -358,7 +426,7 @@ mod tests {
         let read = disk.read().unwrap().unwrap();
         assert_eq!(read.draft(&key).unwrap().text, "Still mine");
         assert!(!read.draft(&key).unwrap().not_sent);
-        let unfinished = folder.path().join(".memory-1");
+        let unfinished = disk.folder.join(".memory-1");
         for (place, tabs_stay) in [
             ("/memory/tabs/tree/part/selected", true),
             ("/memory/tabs/tree", false),

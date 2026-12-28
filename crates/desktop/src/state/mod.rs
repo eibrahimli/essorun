@@ -2,9 +2,11 @@
 
 mod catalogue;
 mod requests;
+mod start_problem;
 
 pub use catalogue::{MODEL, Machine, Need, Project, ProjectSessions, REASONING, SessionRow};
 pub use requests::{Delivery, Denial, Operation, ReasonAction};
+pub use start_problem::StartProblem;
 
 use crate::{
     clock::Clock,
@@ -15,7 +17,7 @@ use crate::{
 };
 use essorun_blocks::look;
 use essorun_core::{
-    api::{Entry, Moment, Setting},
+    api::{Entry, Item, Moment, Setting},
     id::Id,
 };
 use futures::{SinkExt, StreamExt, channel::mpsc};
@@ -23,6 +25,7 @@ use gpui_kit::{Context, EventEmitter, Task};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    task::Poll,
     time::Duration,
 };
 
@@ -51,11 +54,17 @@ pub type Connection = (MachineId, String, Arc<dyn Daemon>);
 pub struct Conversation {
     pub history: History,
     pub failure: Option<Failure>,
+    has_files: bool,
 }
 
 struct Saving {
     writer: Writer,
     changed: mpsc::UnboundedSender<()>,
+    _task: Task<()>,
+}
+
+struct Watching {
+    pause: Duration,
     _task: Task<()>,
 }
 
@@ -65,17 +74,21 @@ pub struct AppState {
     daemons: BTreeMap<MachineId, Arc<dyn Daemon>>,
     histories: BTreeMap<Key, Conversation>,
     follows: BTreeMap<Key, Task<()>>,
-    _watch: Vec<Task<()>>,
+    watches: BTreeMap<MachineId, Watching>,
     settings: BTreeMap<(MachineId, String), crate::daemon::Result<Vec<Setting>>>,
     loading_settings: BTreeSet<(MachineId, String)>,
     deliveries: Vec<(DraftKey, Delivery)>,
     operations: BTreeMap<Operation, Delivery>,
+    list_waits: BTreeMap<Operation, Option<Task<()>>>,
     setting_changes: BTreeMap<Operation, requests::SettingChange>,
     /// Denials with a reason. A timer is there while the agent stops.
     denials: BTreeMap<(Key, u64), Option<Task<()>>>,
+    answers: BTreeMap<(Key, u64), String>,
+    other_starts: BTreeMap<Key, u64>,
     memory: Memory,
     saving: Option<Saving>,
-    unsaved: bool,
+    unsaved: Option<String>,
+    settings_opened: bool,
     timer: Option<(Moment, Task<()>)>,
     deleting: Option<Key>,
 }
@@ -96,23 +109,27 @@ impl AppState {
             daemons: BTreeMap::new(),
             histories: BTreeMap::new(),
             follows: BTreeMap::new(),
-            _watch: Vec::new(),
+            watches: BTreeMap::new(),
             settings: BTreeMap::new(),
             loading_settings: BTreeSet::new(),
             deliveries: Vec::new(),
             operations: BTreeMap::new(),
+            list_waits: BTreeMap::new(),
             setting_changes: BTreeMap::new(),
             denials: BTreeMap::new(),
+            answers: BTreeMap::new(),
+            other_starts: BTreeMap::new(),
             memory,
             saving: writer.map(|writer| keep_saving(writer, cx)),
-            unsaved: false,
+            unsaved: None,
+            settings_opened: false,
             timer: None,
             deleting: None,
         };
         for (id, name, daemon) in connections {
             state.machines.push(Machine::new(id.clone(), name));
-            state.daemons.insert(id.clone(), daemon.clone());
-            state._watch.push(watch(id, daemon, cx));
+            state.daemons.insert(id.clone(), daemon);
+            state.start_watch(&id, cx);
         }
         state
     }
@@ -127,6 +144,19 @@ impl AppState {
 
     pub fn machine(&self, id: &MachineId) -> Option<&Machine> {
         self.machines.iter().find(|machine| &machine.id == id)
+    }
+
+    /// Describes a failure in terms of the machine that received the request.
+    pub fn failure_words(&self, id: &MachineId, failure: &Failure) -> String {
+        if self.machine(id).is_some_and(|machine| {
+            machine.is_this_mac()
+                && (*failure == Failure::Offline
+                    || *failure == Failure::NoAnswer && machine.not_running())
+        }) {
+            crate::daemon::MAC_NOT_RUNNING.into()
+        } else {
+            failure.to_string()
+        }
     }
 
     pub fn default_machine(&self) -> Option<&Machine> {
@@ -171,7 +201,7 @@ impl AppState {
         history.failure = None;
         let after = history.history.newest();
         let session = key.id.clone();
-        let (mut send, mut receive) = mpsc::channel(128);
+        let (mut send, mut receive) = mpsc::channel(2);
         let source = cx.background_executor().spawn(async move {
             let mut stream = daemon.follow(session, after);
             while let Some(entry) = stream.next().await {
@@ -186,13 +216,14 @@ impl AppState {
             let _source = source;
             while let Some(entry) = receive.next().await {
                 let Ok(keep) =
-                    entity.update(cx, |state, cx| state.history_entry(&task_key, entry, cx))
+                    entity.update(cx, |state, cx| state.history_batch(&task_key, entry, cx))
                 else {
                     return;
                 };
                 if !keep {
                     break;
                 }
+                next_batch().await;
             }
             let _ = entity.update(cx, |state, cx| {
                 state.follows.remove(&task_key);
@@ -205,33 +236,62 @@ impl AppState {
         self.follows.insert(key, task);
     }
 
-    fn history_entry(
+    fn history_batch(
         &mut self,
         key: &Key,
-        entry: crate::daemon::Result<Entry>,
+        entries: crate::daemon::Result<Vec<Entry>>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(conversation) = self.histories.get_mut(key) else {
             return false;
         };
-        match entry.and_then(|entry| {
-            conversation
-                .history
-                .push(entry)
-                .map_err(|_| Failure::UnexpectedReply)
-        }) {
-            Ok(changed) => {
-                if !changed.turns.is_empty() || changed.questions {
-                    cx.emit(Change::History(key.clone(), changed));
+        let mut turns = BTreeSet::new();
+        let mut questions = false;
+        let mut answers = Vec::new();
+        let result = entries.and_then(|entries| {
+            for entry in entries {
+                if entry.number > conversation.history.newest() {
+                    match &entry.item {
+                        Item::User { files, .. } => conversation.has_files |= !files.is_empty(),
+                        Item::Answered { question, choice } => {
+                            answers.push((*question, choice.clone()));
+                        }
+                        _ => {}
+                    }
                 }
-                self.send_reasons_after_work(key, cx);
-                true
+                let changed = conversation
+                    .history
+                    .push(entry)
+                    .map_err(|_| Failure::UnexpectedReply)?;
+                turns.extend(changed.turns);
+                questions |= changed.questions;
             }
-            Err(error) => {
-                conversation.failure = Some(error);
-                false
-            }
+            Ok(())
+        });
+        let keep = result.is_ok();
+        if let Err(failure) = result {
+            conversation.failure = Some(failure);
         }
+        if !turns.is_empty() || questions {
+            cx.emit(Change::History(
+                key.clone(),
+                Changed {
+                    turns: turns.into_iter().collect(),
+                    questions,
+                },
+            ));
+        }
+        if keep {
+            let newest = conversation.history.newest();
+            self.operations.retain(|operation, _| {
+                !matches!(operation, Operation::RetryStart(one, entry) if one == key && *entry < newest)
+            });
+            for (question, choice) in answers {
+                self.confirm_answer(key, question, choice.as_deref(), cx);
+            }
+            self.send_reasons_after_work(key, cx);
+        }
+        keep
     }
 
     pub fn memory(&self) -> &Memory {
@@ -247,6 +307,7 @@ impl AppState {
         let before = self.memory.tabs.clone();
         change(&mut self.memory.tabs);
         if before != self.memory.tabs {
+            self.settings_opened &= self.tabs().active_part().active() == &Tab::Look;
             let open: BTreeSet<_> = self
                 .memory
                 .tabs
@@ -279,6 +340,16 @@ impl AppState {
         if already_open {
             cx.emit(Change::FocusPage);
         }
+    }
+
+    /// Opens settings in response to the user, including over a startup problem.
+    pub fn open_settings(&mut self, place: Place, cx: &mut Context<Self>) {
+        self.settings_opened = true;
+        self.open_tab(Tab::Look, place, cx);
+    }
+
+    pub fn settings_opened(&self) -> bool {
+        self.settings_opened
     }
 
     pub fn new_tab(&mut self, place: Place, cx: &mut Context<Self>) -> Id {
@@ -468,11 +539,11 @@ impl AppState {
     }
 
     /// Whether texts and tabs would be lost now if the app closed.
-    pub fn unsaved(&self) -> bool {
-        self.unsaved
+    pub fn unsaved(&self) -> Option<&str> {
+        self.unsaved.as_deref()
     }
 
-    pub fn set_unsaved(&mut self, unsaved: bool, cx: &mut Context<Self>) {
+    pub fn set_unsaved(&mut self, unsaved: Option<String>, cx: &mut Context<Self>) {
         if self.unsaved != unsaved {
             self.unsaved = unsaved;
             cx.emit(Change::Saving);
@@ -566,10 +637,12 @@ impl AppState {
     /// Closes the tabs of sessions that are gone. Their unsent texts wait in a new session.
     fn forget_sessions(&mut self, gone: impl Fn(&Key) -> bool, cx: &mut Context<Self>) {
         self.confirm_deletions(&gone, cx);
+        self.other_starts.retain(|key, _| !gone(key));
+        self.answers.retain(|(key, _), _| !gone(key));
         self.setting_changes
             .retain(|operation, _| !matches!(operation, Operation::Set(key, _) if gone(key)));
         self.operations
-            .retain(|operation, _| !matches!(operation, Operation::Set(key, _) if gone(key)));
+            .retain(|operation, _| !matches!(operation, Operation::Set(key, _) | Operation::RetryStart(key, _) if gone(key)));
         let lost: Vec<_> = self
             .memory
             .drafts
@@ -606,10 +679,64 @@ impl AppState {
         cx.emit(Change::Time);
     }
 
-    /// Refreshes the time labels after the Mac has slept.
+    /// Refreshes the time labels and retries paused connections after sleep.
     pub fn wake(&mut self, cx: &mut Context<Self>) {
         cx.emit(Change::Time);
         self.timer(cx);
+        let paused: Vec<_> = self
+            .machines
+            .iter()
+            .filter(|machine| !machine.connected && !machine.asking)
+            .map(|machine| machine.id.clone())
+            .collect();
+        for id in paused {
+            self.try_again(&id, cx);
+        }
+    }
+
+    /// Ends the current pause so the machine can be tried now.
+    pub fn try_again(&mut self, id: &MachineId, cx: &mut Context<Self>) {
+        if self
+            .machine(id)
+            .is_some_and(|machine| !machine.connected && !machine.asking)
+        {
+            self.start_watch(id, cx);
+        }
+    }
+
+    fn start_watch(&mut self, id: &MachineId, cx: &mut Context<Self>) {
+        let Some(daemon) = self.daemons.get(id).cloned() else {
+            return;
+        };
+        let Some(machine) = self.machines.iter_mut().find(|machine| &machine.id == id) else {
+            return;
+        };
+        machine.asking = true;
+        let pause = self
+            .watches
+            .get(id)
+            .map_or(FIRST_PAUSE, |watching| watching.pause);
+        self.watches.insert(
+            id.clone(),
+            Watching {
+                pause,
+                _task: watch(id.clone(), daemon, cx),
+            },
+        );
+        cx.emit(Change::Catalogue);
+    }
+
+    fn pause_watch(&mut self, id: &MachineId, cx: &mut Context<Self>) {
+        let Some(watching) = self.watches.get_mut(id) else {
+            return;
+        };
+        let timer = cx.background_executor().timer(watching.pause);
+        let id = id.clone();
+        watching.pause = longer(watching.pause);
+        watching._task = cx.spawn(async move |entity, cx| {
+            timer.await;
+            let _ = entity.update(cx, |state, cx| state.try_again(&id, cx));
+        });
     }
 
     fn timer(&mut self, cx: &mut Context<Self>) {
@@ -652,13 +779,17 @@ impl AppState {
         let Some(machine) = self.machines.iter_mut().find(|machine| &machine.id == id) else {
             return;
         };
-        machine.asking = false;
         match news {
             Ok(News::Snapshot(snapshot)) => {
                 machine.connected = true;
+                machine.asking = false;
+                machine.failure = None;
+                if let Some(watching) = self.watches.get_mut(id) {
+                    watching.pause = FIRST_PAUSE;
+                }
                 machine.status = Some(snapshot.status);
                 machine.modes = snapshot.modes;
-                machine.projects = snapshot.projects;
+                machine.replace_projects(snapshot.projects);
                 machine.jobs = snapshot
                     .jobs
                     .into_iter()
@@ -699,6 +830,26 @@ impl AppState {
                 }
                 cx.emit(Change::Catalogue);
             }
+            Ok(News::Status(status)) => {
+                machine.status = Some(status);
+                cx.emit(Change::Catalogue);
+            }
+            Ok(News::Project(project)) => {
+                if let Some(old) = machine
+                    .projects
+                    .iter_mut()
+                    .find(|old| old.name == project.name)
+                {
+                    *old = project;
+                } else {
+                    machine.projects.push(project);
+                }
+                cx.emit(Change::Catalogue);
+            }
+            Ok(News::ProjectDeleted(name)) => {
+                machine.projects.retain(|project| project.name != name);
+                cx.emit(Change::Catalogue);
+            }
             Ok(News::Session(session)) => {
                 let key = Key {
                     machine: id.clone(),
@@ -731,6 +882,7 @@ impl AppState {
                         || old.session.mode != session.mode
                         || a.branch != b.branch
                         || a.agent != b.agent
+                        || a.new_worktree != b.new_worktree
                 });
                 machine.sessions.insert(
                     key.id.clone(),
@@ -770,8 +922,11 @@ impl AppState {
                 machine.jobs.remove(&job);
                 cx.emit(Change::Catalogue);
             }
-            Err(_) => {
+            Err(failure) => {
                 machine.connected = false;
+                machine.asking = false;
+                machine.failure = Some(failure);
+                self.pause_watch(id, cx);
                 cx.emit(Change::Catalogue);
             }
         }
@@ -799,8 +954,9 @@ fn keep_saving(writer: Writer, cx: &mut Context<AppState>) -> Saving {
                 else {
                     return;
                 };
-                let failed = write.await.is_err();
-                let _ = entity.update(cx, |state, cx| state.set_unsaved(failed, cx));
+                let problem = write.await.err().map(|error| error.to_string());
+                let failed = problem.is_some();
+                let _ = entity.update(cx, |state, cx| state.set_unsaved(problem, cx));
                 if !failed {
                     break;
                 }
@@ -819,27 +975,30 @@ fn longer(pause: Duration) -> Duration {
     (pause * 2).min(LONGEST_PAUSE)
 }
 
-/// Asks a machine for its news, and asks again when it stops answering.
+/// Gives the window a chance to handle input between batches.
+async fn next_batch() {
+    let mut rescheduled = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut rescheduled, true) {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
+/// Reads the snapshot and news for one connection.
 fn watch(id: MachineId, daemon: Arc<dyn Daemon>, cx: &mut Context<AppState>) -> Task<()> {
-    let (mut send, mut receive) = mpsc::channel(128);
-    let executor = cx.background_executor().clone();
+    let (mut send, mut receive) = mpsc::channel(8);
     let source = cx.background_executor().spawn(async move {
-        let mut pause = FIRST_PAUSE;
+        let mut stream = daemon.watch();
         loop {
-            let mut stream = daemon.watch();
-            loop {
-                let news = stream.next().await.unwrap_or(Err(Failure::NoAnswer));
-                let failed = news.is_err();
-                if send.send(news).await.is_err() {
-                    return;
-                }
-                if failed {
-                    break;
-                }
-                pause = FIRST_PAUSE;
+            let news = stream.next().await.unwrap_or(Err(Failure::NoAnswer));
+            let failed = news.is_err();
+            if send.send(news).await.is_err() || failed {
+                return;
             }
-            executor.timer(pause).await;
-            pause = longer(pause);
         }
     });
     cx.spawn(async move |entity, cx| {

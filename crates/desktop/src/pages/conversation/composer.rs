@@ -1,6 +1,6 @@
 //! Drafts and the controls below the message box.
 
-use super::{ConversationPage, MARGIN, column, draft_key, rows::failure};
+use super::{ConversationPage, MARGIN, column, draft_key};
 use crate::pages::machine_icon;
 use essorun_blocks::{
     attachments,
@@ -148,7 +148,7 @@ impl ConversationPage {
         } else if state.unconfirmed(&draft).is_some() {
             Some("The machine did not confirm the message. Try again: it arrives only once.".into())
         } else {
-            failure(delivery.as_ref())
+            self.failure(delivery.as_ref(), cx)
                 .map(|reason| format!("Not sent. {reason}"))
                 .or_else(|| state.draft_not_sent(&draft).then(|| "Not sent.".into()))
         }
@@ -181,13 +181,8 @@ impl ConversationPage {
         let (reasoning, effort) = value(REASONING);
         let mode = state
             .session(&self.key)
-            .and_then(|row| row.session.mode.clone())
-            .unwrap_or_else(|| "Permission mode".into());
-        let mode_icon = if mode == "YOLO" {
-            Icon::Unlock
-        } else {
-            Icon::Lock
-        };
+            .and_then(|row| row.session.mode.clone());
+        let machine_room = if mode.is_some() { 76. } else { 40. };
         let pending = [model, reasoning].into_iter().flatten().any(|setting| {
             state.operation(&Operation::Set(self.key.clone(), setting.id.clone()))
                 == Some(&Delivery::Sending)
@@ -201,7 +196,9 @@ impl ConversationPage {
                     Some(Delivery::NotSent(Failure::NoAnswer)) => {
                         Some("The change was not confirmed.".into())
                     }
-                    _ => failure(result).map(|reason| format!("Setting kept. {reason}")),
+                    _ => self
+                        .failure(result, cx)
+                        .map(|reason| format!("Setting kept. {reason}")),
                 }
             });
         let enabled = !pending && delivery != Some(Delivery::Sending) && info.is_some();
@@ -289,18 +286,26 @@ impl ConversationPage {
                             .flex()
                             .min_w_0()
                             .gap(px(18.))
-                            // Leave room for both icons and a few machine letters first.
                             .when(narrow, |left| {
-                                left.flex_grow(1.).flex_shrink_0().flex_basis(px(76.))
+                                left.flex_grow(1.)
+                                    .flex_shrink_0()
+                                    .flex_basis(px(machine_room))
                             })
                             .child(RowButton::new("machine", machine).icon(machine_symbol))
-                            .child(
-                                RowButton::new("permission-mode", mode)
-                                    .icon(mode_icon)
-                                    .icon_only(narrow)
-                                    .open(false)
-                                    .disabled(true),
-                            ),
+                            .when_some(mode, |left, mode| {
+                                let icon = if mode == "YOLO" {
+                                    Icon::Unlock
+                                } else {
+                                    Icon::Lock
+                                };
+                                left.child(
+                                    RowButton::new("permission-mode", mode)
+                                        .icon(icon)
+                                        .icon_only(narrow)
+                                        .open(false)
+                                        .disabled(true),
+                                )
+                            }),
                     )
                     .child(
                         div()

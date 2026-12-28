@@ -80,11 +80,25 @@ The [window](plans/mac-app.md#progress) of the Mac app also has things that nobo
 - **Archived sessions** are on the page of their project, with **Bring back** and **Delete**.
 - **Shortcuts:** Cmd-N and Cmd-T for a new session, Cmd-W to close a tab, Cmd-1 to Cmd-9 and Ctrl-Tab to change it, Cmd-\ and Shift-Cmd-\ to split, Option-Cmd-S for the list, and Cmd-comma for the settings.
 
+The [work with the real daemon](plans/mac-app.md#progress) needed some more things that nobody has drawn or decided. The builder made them like this. Which of them do we want?
+
+- **When there is nothing to show yet**, because no daemon answers or no project exists, **New session** is grey. The settings can still be opened.
+- **The permission mode** of a real session is not shown yet, because the daemon does not say it. That comes with step M9.
+- **Start with another agent** is there when the session has no answer yet. It starts a second session with the same message, with the model that the user chose last for that agent. The first session stays. The button is not there for messages with files, and not for a session in the project's own folder.
+- **Another problem than the agent**, such as a setup command that fails, has the title "The session could not start" and offers no other agent.
+- **Deleting while the agent works:** the window offers **Stop the agent**, and then asks again.
+- **When the Mac's own daemon stops** while the app is open, the tabs stay, and **Try again** connects at once.
+- **After 30 seconds without an answer**, a message counts as not confirmed. **Try again** sends the same one, so it never arrives twice.
+
+One question came up on the way:
+
+- How does the user change the settings of a project later? `essorun project add` refuses a project that exists already, so today the project has to be removed and added again. The suggestion is a command that changes them, while sessions and jobs stay.
+
 These questions came up in the [plan for the Mac app](plans/mac-app.md), which says before which step each one needs an answer:
 
 - When does a finished or failed job leave "Needs you"? The suggestion is when the user has opened the run, on any device. The daemon has to remember this.
 - How long does a terminal stay open? The suggestion is until the user closes it, its program ends, or the daemon stops. Closing the app does not end it.
-- Does the Mac app bring the daemon and the command-line tool with it? The suggestion is yes, because all three must have the same version.
+- The Mac app [brings the daemon with it](decisions/0076-the-app-brings-the-daemon.md). Does it bring the command-line tool too? The suggestion is yes, because all three must have the same version.
 - Which Macs can use the app? The suggestion is macOS 15 or newer, because that is the oldest one that GitHub offers for tests, and only Apple chips at first.
 
 ## Logo and name
