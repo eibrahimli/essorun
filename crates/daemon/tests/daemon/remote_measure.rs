@@ -54,8 +54,9 @@ async fn measure_an_idle_daemon_with_many_sessions() {
     for _ in 0..500 {
         let id = Id::random();
         let sql = "INSERT INTO sessions(id,project,agent,title,state,created,changed,branch,
-            workspace,settings,newest,durable)
-            VALUES (?,'my-app','codex','Old session','ready',1,1,'main','/w','{}',1,1)";
+            workspace,settings,newest,durable,project_settings)
+            VALUES (?,'my-app','codex','Old session','ready',1,1,'main','/w','{}',1,1,
+                (SELECT settings FROM projects WHERE name = 'my-app'))";
         change.execute(sql, [id.as_str()]).unwrap();
         let item = r#"{"text":{"text":"an old answer"}}"#;
         let key = change.last_insert_rowid();

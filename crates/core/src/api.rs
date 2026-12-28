@@ -40,6 +40,7 @@ pub enum Request {
     },
 
     AddProject(ProjectSettings),
+    ChangeProject(ChangeProject),
     Projects,
     /// Forgets a project. Its folder stays. Refused while it has sessions or jobs.
     RemoveProject {
@@ -83,6 +84,14 @@ pub enum Request {
     },
     /// Answers a question of the agent. `choice` is one of its choices.
     Answer {
+        session: Id,
+        question: u64,
+        choice: String,
+    },
+    /// An answer that the sending computer saves under its own request ID.
+    /// A retry can confirm the same recorded choice for this question.
+    AnswerSaved {
+        id: Id,
         session: Id,
         question: u64,
         choice: String,
@@ -225,6 +234,7 @@ pub enum Reply {
     },
     Status(Status),
     Settings(Vec<Setting>),
+    Project(ProjectSettings),
     Projects(Vec<ProjectSettings>),
     Session(SessionInfo),
     Sessions(Vec<SessionInfo>),
@@ -397,6 +407,58 @@ pub struct ProjectSettings {
     pub setup: Option<String>,
     /// Checks the result of a job, such as `npm test`.
     pub check: Option<String>,
+}
+
+/// Changes only the named settings of a project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeProject {
+    pub project: String,
+    /// Removing this setting asks the daemon to find the main branch again.
+    #[serde(default, skip_serializing_if = "Edit::is_keep")]
+    pub main_branch: Edit<String>,
+    /// A new list replaces the whole list.
+    #[serde(default, skip_serializing_if = "Edit::is_keep")]
+    pub copy: Edit<Vec<PathBuf>>,
+    #[serde(default, skip_serializing_if = "Edit::is_keep")]
+    pub setup: Edit<String>,
+    #[serde(default, skip_serializing_if = "Edit::is_keep")]
+    pub check: Edit<String>,
+}
+
+impl ChangeProject {
+    pub fn is_empty(&self) -> bool {
+        self.main_branch.is_keep()
+            && self.copy.is_keep()
+            && self.setup.is_keep()
+            && self.check.is_keep()
+    }
+}
+
+/// In a change request, omit a field to keep it, send null to remove it,
+/// or send a value to set it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Edit<T> {
+    #[default]
+    #[serde(skip)]
+    Keep,
+    Remove,
+    Set(T),
+}
+
+impl<T> Edit<T> {
+    fn is_keep(&self) -> bool {
+        matches!(self, Self::Keep)
+    }
+
+    pub fn apply(self, setting: &mut Option<T>) {
+        match self {
+            Self::Keep => {}
+            Self::Remove => *setting = None,
+            Self::Set(value) => *setting = Some(value),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -738,6 +800,9 @@ impl FileKind {
 #[serde(rename_all = "kebab-case")]
 pub struct ToolStep {
     pub id: String,
+    /// The programmatic name when the agent supplies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub title: Option<String>,
     /// `read`, `edit`, `execute` and so on.
     pub kind: Option<String>,

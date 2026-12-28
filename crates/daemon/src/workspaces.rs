@@ -10,7 +10,7 @@ use std::{
 };
 
 use essorun_workspace::{
-    LeftOut, Project, Remote, Result, Source, Unmerged, Workspace,
+    LeftOut, Project, Remote, Result, RunCommitDifference, Source, Unmerged, Workspace,
     fence::{Fence, Outcome},
 };
 use tokio::sync::{Mutex, oneshot};
@@ -57,6 +57,26 @@ pub trait Workspaces: Send + Sync {
         workspace: &'a Workspace,
         after_setup: bool,
     ) -> Later<'a, ()>;
+
+    fn run_commit_difference<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        commit: &'a str,
+        saved: Option<&'a str>,
+    ) -> Later<'a, Option<RunCommitDifference>> {
+        Box::pin(project.run_commit_difference(workspace, commit, saved))
+    }
+
+    fn remember_retry_files<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        commit: &'a str,
+        initial: bool,
+    ) -> Later<'a, String> {
+        Box::pin(project.remember_retry_files(workspace, commit, initial))
+    }
 
     fn resume_work<'a>(&'a self, project: &'a Project, workspace: &'a Workspace)
     -> Later<'a, bool>;

@@ -9,8 +9,9 @@ use crate::{
 };
 use gpui::{
     AnyElement, AnyView, App, ClipboardEntry, Context, Div, ElementId, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, Global, IntoElement, KeyBinding, MouseButton, Render,
-    RenderOnce, Rgba, Role, ScrollHandle, SharedString, Stateful, Subscription, Window, base,
+    EventEmitter, FocusHandle, Focusable, Global, IntoElement, KeyBinding, KeyDownEvent,
+    MouseButton, NoAction, Render, RenderOnce, Rgba, Role, ScrollHandle, SharedString, Stateful,
+    Subscription, Window, base,
     base::{
         TestSupportExt as _,
         input::{Enter, Escape, InputAccessibility, InputEvent, Paste, Textarea, TextareaState},
@@ -34,6 +35,8 @@ pub(crate) fn init_keys(cx: &mut App) {
     cx.set_global(WritingKeys);
     let context = Some("Writing > Input");
     cx.bind_keys([
+        // The key event tells us whether Return is held.
+        KeyBinding::new("enter", NoAction, Some("ConversationMessage > Input")),
         KeyBinding::new(
             "alt-enter",
             Enter {
@@ -62,11 +65,21 @@ pub enum Layout {
     Task(AnyView),
 }
 
+/// The action shown at the end of the message box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrimaryAction {
+    #[default]
+    Send,
+    Stop,
+    Stopping,
+}
+
 /// The actions a caller can handle. Read the current draft on `Changed`.
 #[derive(Clone, Debug)]
 pub enum MessageEvent {
     Changed,
     Send(Draft),
+    Stop,
     AddAttachment,
     Removed(Attachment),
 }
@@ -101,6 +114,9 @@ pub struct MessageBox {
     attachments: Vec<Tile>,
     next_id: usize,
     send_enabled: bool,
+    action: PrimaryAction,
+    action_paused: bool,
+    action_revision: usize,
     attachments_enabled: bool,
     send_focus: FocusHandle,
     shelf_scroll: ScrollHandle,
@@ -133,6 +149,9 @@ impl MessageBox {
             attachments: Vec::new(),
             next_id: 0,
             send_enabled: true,
+            action: PrimaryAction::Send,
+            action_paused: false,
+            action_revision: 0,
             attachments_enabled: true,
             send_focus: cx.focus_handle().tab_stop(true),
             shelf_scroll: ScrollHandle::new(),
@@ -228,6 +247,23 @@ impl MessageBox {
         cx.notify();
     }
 
+    /// Changes the action. A paused button keeps its look but takes no press.
+    /// Return in the text still sends when the action is `Send`.
+    pub fn set_primary_action(
+        &mut self,
+        action: PrimaryAction,
+        paused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.action != action || self.action_paused != paused {
+            self.action = action;
+            self.action_paused = paused;
+            // End any press that began on an earlier action.
+            self.action_revision += 1;
+            cx.notify();
+        }
+    }
+
     /// Keeps a restored draft readable while the caller checks an earlier send.
     pub fn hold_for_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         lock(&self.text, window, cx);
@@ -273,7 +309,10 @@ impl MessageBox {
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_send(cx) && !matches!(self.layout, Layout::Task(_)) {
+        if self.action == PrimaryAction::Send
+            && self.can_send(cx)
+            && !matches!(self.layout, Layout::Task(_))
+        {
             lock(&self.text, window, cx);
             self.focus_handle(cx).focus(window, cx);
             cx.emit(MessageEvent::Send(self.draft(cx)));
@@ -290,6 +329,18 @@ impl MessageBox {
             cx,
         ) {
             self.send(window, cx);
+        }
+    }
+
+    fn return_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "enter"
+            && !event.keystroke.modifiers.modified()
+            && self.focus_handle(cx).is_focused(window)
+        {
+            cx.stop_propagation();
+            if !event.is_held && !self.text.read(cx).is_composing() {
+                self.send(window, cx);
+            }
         }
     }
 
@@ -355,30 +406,70 @@ impl MessageBox {
         }))
     }
 
-    fn send_button(&self, cx: &Context<Self>) -> base::Button {
+    fn primary_button(&self, cx: &Context<Self>) -> impl IntoElement {
         let c = colours(cx);
-        let enabled = self.can_send(cx);
-        base::Button::new("send-message")
-            .accessibility_label(self.labels.send.clone())
-            .track_focus(&self.send_focus)
-            .disabled(!enabled)
-            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+        let revision = self.action_revision;
+        let (label, enabled) = match self.action {
+            PrimaryAction::Send => (self.labels.send.clone(), self.can_send(cx)),
+            PrimaryAction::Stop => ("Stop".into(), true),
+            PrimaryAction::Stopping => ("Stopping".into(), false),
+        };
+        let ink = if enabled {
+            c.main_button_text
+        } else {
+            c.text_faint
+        };
+        let focus = self.send_focus.clone();
+        div()
+            .id(("message-action", revision))
             .flex_none()
-            .relative()
-            .w(px(26.))
-            .h(px(24.))
-            .rounded(px(7.))
-            .bg(if enabled { c.main_button } else { c.selected })
-            .when(enabled, |button| {
-                button
-                    .cursor_pointer()
-                    .child(focus_ring(px(7.), px(2.), c.text, &self.send_focus))
+            .capture_key_down(move |event, window, cx| {
+                if event.is_held
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                    && focus.is_focused(window)
+                {
+                    cx.stop_propagation();
+                }
             })
-            .child(Icon::Up.draw(if enabled {
-                c.main_button_text
-            } else {
-                c.text_faint
-            }))
+            .child(
+                base::Button::new("send-message")
+                    .accessibility_label(label)
+                    .track_focus(&self.send_focus)
+                    .disabled(!enabled || self.action_paused)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.action_revision == revision && !this.action_paused {
+                            match this.action {
+                                PrimaryAction::Send => this.send(window, cx),
+                                PrimaryAction::Stop => cx.emit(MessageEvent::Stop),
+                                PrimaryAction::Stopping => {}
+                            }
+                        }
+                    }))
+                    .relative()
+                    .w(px(26.))
+                    .h(px(24.))
+                    .rounded(px(7.))
+                    .bg(if enabled { c.main_button } else { c.selected })
+                    .when(enabled && !self.action_paused, |button| {
+                        button.cursor_pointer()
+                    })
+                    .when(enabled, |button| {
+                        button.child(focus_ring(px(7.), px(2.), c.text, &self.send_focus))
+                    })
+                    .when(self.action == PrimaryAction::Send, |button| {
+                        button.child(Icon::Up.draw(ink))
+                    })
+                    .when(self.action != PrimaryAction::Send, |button| {
+                        button.child(
+                            div()
+                                .id("stop-mark")
+                                .test_support()
+                                .size(px(10.))
+                                .rounded(px(2.))
+                                .bg(ink),
+                        )
+                    }),
+            )
     }
 
     fn shelf(&mut self, window: &Window, cx: &Context<Self>) -> Div {
@@ -435,6 +526,11 @@ impl Render for MessageBox {
         };
         let shelf = (!self.attachments.is_empty()).then(|| self.shelf(window, cx));
         let control = writing_keys(frame(self.id.clone(), 710., 12., edge, cx))
+            .when(conversation, |control| {
+                control
+                    .key_context("Writing ConversationMessage")
+                    .capture_key_down(cx.listener(Self::return_key))
+            })
             .child(focus_ring(px(12.), px(0.), c.text, &self.focus_handle(cx)))
             .test_support()
             .capture_action(cx.listener(Self::enter))
@@ -471,7 +567,7 @@ impl Render for MessageBox {
                         .gap(px(8.))
                         .child(self.add_button(cx))
                         .child(edit_area(&self.text).flex_1().py(px(3.5)))
-                        .child(self.send_button(cx)),
+                        .child(self.primary_button(cx)),
                 ),
             Layout::Expanded => control
                 .min_h(px(96.))
@@ -487,7 +583,7 @@ impl Render for MessageBox {
                         .flex()
                         .justify_between()
                         .child(self.add_button(cx))
-                        .child(self.send_button(cx)),
+                        .child(self.primary_button(cx)),
                 ),
             Layout::Task(footer) => control
                 .max_w(px(640.))
@@ -694,7 +790,7 @@ mod tests {
     use gpui::{
         ClipboardItem, ElementInputHandler, ExternalPaths, Image, ImageFormat, InputHandler, point,
         size,
-        test::{TestInput, TestQueryExt as _, TestWindowExt as _},
+        test::{TestEventExt as _, TestInput, TestQueryExt as _, TestWindowExt as _},
     };
     use std::{cell::RefCell, io::Cursor, path::PathBuf, rc::Rc};
 
@@ -796,6 +892,89 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    #[test]
+    fn stop_shares_the_send_button_space_and_keeps_the_draft_editable() {
+        let mut test = Fixture::new(770., |_| Layout::Conversation);
+        let send = test.update(|message, _, window, cx| {
+            let send = window.find_by_label("Send message").bounds();
+            message.update(cx, |message, cx| {
+                message.set_primary_action(PrimaryAction::Stop, false, cx)
+            });
+            send
+        });
+        test.update(|_, _, window, cx| {
+            window.render_frame(cx);
+            let stop = window.find_by_label("Stop");
+            let mark = window.find("stop-mark").bounds();
+            assert_eq!(stop.role(), Some(Role::Button));
+            assert_eq!(stop.bounds(), send);
+            assert_eq!(send.size, size(px(26.), px(24.)));
+            assert_eq!(mark.size, size(px(10.), px(10.)));
+            assert_eq!(mark.center(), send.center());
+            window.click("send-message", cx);
+        });
+        test.update(|message, _, window, cx| {
+            message.update(cx, |message, cx| {
+                message.set_primary_action(PrimaryAction::Stopping, false, cx)
+            });
+            window.render_frame(cx);
+            let stopping = window.find_by_label("Stopping");
+            assert_eq!(stopping.role(), Some(Role::Button));
+            assert_eq!(stopping.disabled(), Some(true));
+            assert_eq!(stopping.bounds(), send);
+            window.press("enter", cx);
+            window.click("send-message", cx);
+            window.click("message", cx);
+            window.input("Still writing.", cx);
+            window.press("enter", cx);
+            assert_eq!(message.read(cx).draft(cx).text, "Still writing.");
+        });
+        assert!(test.sent().is_empty());
+        assert_eq!(
+            test.events
+                .borrow()
+                .iter()
+                .filter(|event| matches!(event, MessageEvent::Stop))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn holding_return_cannot_send_when_the_editor_switches_to_send() {
+        let mut test = Fixture::new(770., |_| Layout::Conversation);
+        test.update(|message, _, window, cx| {
+            message.update(cx, |message, cx| {
+                message.set_primary_action(PrimaryAction::Stop, false, cx)
+            });
+            window.click("message", cx);
+            window.input("Keep this draft.", cx);
+            window.key_down("shift-enter", false, cx);
+            window.key_down("shift-enter", true, cx);
+            window.key_up("shift-enter", cx);
+            window.key_down("alt-enter", false, cx);
+            window.key_down("alt-enter", true, cx);
+            window.key_up("alt-enter", cx);
+            window.input("Keep this too.", cx);
+            window.key_down("enter", false, cx);
+            message.update(cx, |message, cx| {
+                message.set_primary_action(PrimaryAction::Send, true, cx)
+            });
+            window.key_down("enter", true, cx);
+            window.key_up("enter", cx);
+            assert_eq!(
+                message.read(cx).draft(cx).text,
+                "Keep this draft.\n\n\n\nKeep this too."
+            );
+        });
+        assert!(test.sent().is_empty());
+
+        test.update(|_, _, window, cx| window.press("enter", cx));
+        let sent = test.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].text, "Keep this draft.\n\n\n\nKeep this too.");
     }
 
     #[test]

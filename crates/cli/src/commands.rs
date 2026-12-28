@@ -9,8 +9,8 @@ use std::{
 
 use essorun_core::{
     api::{
-        LocalRequest, NewSession, Problem, ProjectSettings, Reply, Request, SessionInfo, Setting,
-        Status,
+        ChangeProject, Edit, LocalRequest, NewSession, Problem, ProjectSettings, Reply, Request,
+        SessionInfo, Setting, Status,
     },
     id::Id,
     name::Name,
@@ -394,6 +394,31 @@ impl Tool {
                      --project {name} --agent codex \"...\""
                 );
                 self.simply(Request::AddProject(settings), &done).await
+            }
+            ProjectCommand::Change(change) => {
+                let edit = ChangeProject {
+                    project: change.name,
+                    main_branch: project_edit(change.main_branch, change.no_main_branch),
+                    copy: project_edit(
+                        (!change.copy.is_empty()).then_some(change.copy),
+                        change.no_copy,
+                    ),
+                    setup: project_edit(change.setup, change.no_setup),
+                    check: project_edit(change.check, change.no_check),
+                };
+                if edit.is_empty() {
+                    return Err(Trouble::text("name at least one project setting to change"));
+                }
+                let reply = self.line.ask(&Request::ChangeProject(edit)).await?;
+                let Reply::Project(project) = &reply else {
+                    return Err(strange());
+                };
+                if self.json {
+                    screen::json(&reply);
+                } else {
+                    show_project(project);
+                }
+                Ok(())
             }
             ProjectCommand::Remove { name } => {
                 let done = format!("The project \"{name}\" is forgotten. Its folder stays.");
@@ -835,6 +860,14 @@ fn project_settings(add: AddProject) -> Result<ProjectSettings> {
         setup: add.setup,
         check: add.check,
     })
+}
+
+fn project_edit<T>(value: Option<T>, remove: bool) -> Edit<T> {
+    match (value, remove) {
+        (Some(value), _) => Edit::Set(value),
+        (None, true) => Edit::Remove,
+        (None, false) => Edit::Keep,
+    }
 }
 
 fn show_project(project: &ProjectSettings) {

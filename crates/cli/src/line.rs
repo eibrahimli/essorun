@@ -187,6 +187,20 @@ impl Line {
             let Self::Remote(machine) = self else {
                 unreachable!()
             };
+            let saved = match request {
+                Request::Answer {
+                    session,
+                    question,
+                    choice,
+                } => Some(Request::AnswerSaved {
+                    id: Id::random(),
+                    session: session.clone(),
+                    question: *question,
+                    choice: choice.clone(),
+                }),
+                _ => None,
+            };
+            let request = saved.as_ref().unwrap_or(request);
             if request_class(request) == RequestClass::ReadOnly {
                 return machine.ask(request).await.map_err(Trouble::Reading);
             }

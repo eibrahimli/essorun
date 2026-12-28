@@ -92,7 +92,7 @@ pub fn examples(window: &mut Window, cx: &mut App) -> Vec<Example> {
                 MessageEvent::AddAttachment => view.update(cx, |this, cx| {
                     this.add_attachment(form_file(), cx);
                 }),
-                MessageEvent::Changed | MessageEvent::Removed(_) => {}
+                MessageEvent::Changed | MessageEvent::Removed(_) | MessageEvent::Stop => {}
             })
             .detach();
         Example::new(name, drawing, move |_, _| {

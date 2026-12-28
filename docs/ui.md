@@ -15,7 +15,7 @@ This page describes how the apps look and work. The reasons are in the [decision
 | Phone | Made for [quick answers](decisions/0035-phone-for-quick-answers.md). It opens with the "Needs you" list, then the sessions that are still running |
 | Mac | [Tabs, in a window that can be split freely](decisions/0055-split-the-window-freely.md). It opens with [the tabs of last time](decisions/0069-open-with-the-tabs-of-last-time.md) |
 
-"Needs you" lists agents that wait for an answer, failed jobs and finished jobs.
+"Needs you" lists agents that wait for an answer, [failed sessions](decisions/0077-a-failed-session-needs-you.md), failed jobs and finished jobs.
 
 ## Look
 
@@ -109,6 +109,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 - Dragging a tab, or a session from the list, [splits the window](decisions/0055-split-the-window-freely.md). An outline shows where it will land. A part has [a smallest size](decisions/0068-smallest-size-of-a-part.md).
 - Below each project, the list shows the open sessions and those that [changed in the last 24 hours](decisions/0067-recent-sessions-in-the-list.md).
 - The app opens with [the parts and tabs of last time](decisions/0069-open-with-the-tabs-of-last-time.md).
+- [User messages stand on the right](decisions/0079-user-messages-on-the-right.md). Their bubbles are at most 80 percent of the column, and pictures and files sit above the text. The agent's name and work summary sit above its answer. Answers, questions and notices start on the left and use the whole column. The column is centred and is at most 710 points wide.
 - The button **Terminal** of a chat [opens a copy of the conversation](decisions/0056-chat-or-terminal.md) in the agent's own terminal, or a plain terminal below the chat.
 - A row [below the message box](decisions/0058-buttons-below-the-message-box.md) shows the machine, the permission mode, the model and the reasoning. In a narrow part [it stays one row](decisions/0071-one-row-below-the-box.md). On the phone they are inside the box, without the machine.
 
@@ -146,7 +147,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 | Conversation | The steps of an agent are folded into one line, such as "Worked for 4 min". One tap opens them |
 | Questions and permissions | The question, the full command and the buttons are together. [**Allow** counts once](decisions/0041-allow-means-once.md), and the conversation has **More choices**: deny and say why, which [stops the agent](decisions/0070-a-reason-stops-the-agent.md), or change the permission mode |
 | Pictures and files | You can [add them to a message](decisions/0053-pictures-and-files-in-a-message.md) with **+**. They appear above the text |
-| A working agent | You see what it is doing, and you can [stop it](decisions/0049-stop-a-working-agent.md) |
+| A working agent | You see what it is doing. [Stop takes the place of Send](decisions/0049-stop-a-working-agent.md) in the message box. You can keep writing your next message |
 | Menu of a session | [Rename, archive or delete it](decisions/0054-rename-a-session.md). It opens with a right click on the Mac, and by holding a finger on the session on the phone |
 | New session | [One message box](decisions/0042-one-message-box.md), with buttons for the project, machine, agent, model, reasoning and [permission mode](#permission-modes). They are already filled in. On the Mac, they are [below the box](decisions/0058-buttons-below-the-message-box.md), a switch above it changes from Chat to [Terminal](decisions/0056-chat-or-terminal.md), and a checkbox decides about a [new worktree](decisions/0057-new-worktree-checkbox.md) |
 | A machine that is asleep | [Nothing is sent to it](decisions/0043-no-work-for-a-sleeping-machine.md), and the VPS is offered |
@@ -180,7 +181,7 @@ This list was checked on 25 December 2026. OpenCode and Antigravity CLI were ask
 
 ## Which screens are drawn
 
-There are 59 screens for the phone and 43 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
+There are 59 screens for the phone and 44 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
 
 | Group | Phone | Mac |
 | --- | --- | --- |
@@ -192,7 +193,7 @@ There are 59 screens for the phone and 43 for the Mac. In Figma they are in the 
 | Getting back in | The three ways, type the 24 words | The three ways, type the 24 words |
 | Settings | Machines and settings, one machine, one device, add a device, recovery key, notifications, look | Machines, devices, add a phone, remove a device, recovery key, notifications, look |
 | Empty | No sessions, no jobs, nothing needs you | No projects |
-| Problems | Mac asleep, private network off, server does not answer, agent not signed in, interrupted job, disk almost full | Private network off, agent not signed in |
+| Problems | Mac asleep, private network off, server does not answer, agent not signed in, interrupted job, disk almost full | Private network off, agent not signed in, Essorun is not running |
 
 The names, texts, codes and models in the drawings are examples. Buttons, colours and text styles are shared parts in Figma: change one, and it changes on every screen.
 
@@ -200,5 +201,5 @@ The names, texts, codes and models in the drawings are examples. Buttons, colour
 
 - Some buttons and settings in the drawings are only suggestions. They are listed in the [open questions](open-questions.md#apps).
 - Not drawn: messages for a wrong code or a wrong word, the small menus for choosing a number, dragging a file into the window, dragging a session into the middle of a part or onto a row of tabs, an empty part, the message about a file that is too large, and how the bands move.
-- Also not drawn for the Mac: the opened steps of an agent, lists, tables and long code in an answer, a question with several choices, the warning before a session is deleted, a session that is being prepared or waits for a free place, a daemon that does not run, the words to compare when pairing, and which machines do not know yet that a device was removed.
+- Also not drawn for the Mac: the opened steps of an agent, lists, tables and long code in an answer, a question with several choices, the warning before a session is deleted, a session that is being prepared or waits for a free place, the button that starts another agent, the words to compare when pairing, and which machines do not know yet that a device was removed.
 - The real pairing code is longer than the one in the drawings.

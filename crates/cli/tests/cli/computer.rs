@@ -391,6 +391,131 @@ fn pair_machine(computer: &Machine, runner: &Machine, address: &str) {
 }
 
 #[test]
+fn a_saved_late_answer_runs_once_and_a_second_computer_sees_it() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (_server, address) = server(&folder, None, false);
+    let relay = Relay::start(address.parse().unwrap());
+    let owner = Machine::computer();
+    let guest = Machine::computer();
+    let mut runner = Machine::new();
+    runner.start_through(relay.address);
+    runner.essorun(&["project", "add", "my-app"]).good();
+    let mut local = admin(&folder, "first-start");
+    let mut setup = Terminal::run(&owner, &["setup", "--server", &address, "--name", "Owner"]);
+    save_words(&mut setup);
+    approve(&mut setup, &mut local);
+    pair_machine(&owner, &runner, &address);
+    for edit in [
+        &["project", "add", "my-app"][..],
+        &["project", "change", "my-app", "--no-check"][..],
+        &["project", "remove", "my-app"][..],
+    ] {
+        let error = owner
+            .essorun(&[&["--machine", "Build machine"], edit].concat())
+            .bad();
+        assert_eq!(
+            error.trim(),
+            "Manage project folders on the machine that owns them."
+        );
+    }
+
+    let mut joining = Terminal::run(
+        &guest,
+        &["setup", "--server", &address, "--join", "--name", "Guest"],
+    );
+    joining.through("Enter this code on your connected computer.\r\n");
+    let code = joining.line();
+    let mut adding = Terminal::run(&owner, &["add", "computer", &code]);
+    adding.through("Type yes to add it. ");
+    adding.send("yes");
+    adding.finished(true);
+    joining.through("Type yes to connect this computer. ");
+    joining.send("yes");
+    joining.finished(true);
+
+    let session = runner.session("ask-late example.com");
+    let remote = ["--machine", "Build machine"];
+    eventually("the late question reaches the server", || {
+        let listing = guest.essorun(&[&remote[..], &["list"]].concat());
+        (listing.worked && listing.out.contains(&session[..6])).then_some(())
+    });
+    let mut watching = Terminal::run(
+        &guest,
+        &[
+            "--json",
+            "--machine",
+            "Build machine",
+            "open",
+            &session,
+            "--all",
+        ],
+    );
+    watching.through("You can still answer");
+    let question = runner
+        .typing(&["--json", "open", &session, "--all"], "")
+        .good()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<essorun_core::api::Reply>(line).ok())
+        .find_map(|reply| match reply {
+            essorun_core::api::Reply::History { entries, .. } => entries
+                .into_iter()
+                .find(|entry| matches!(entry.item, essorun_core::api::Item::Question { .. })),
+            _ => None,
+        })
+        .unwrap()
+        .number
+        .to_string();
+    relay.loss.store(1, Ordering::SeqCst);
+    let mut tool = Terminal::run(
+        &owner,
+        &[
+            "--machine",
+            "Build machine",
+            "answer",
+            &session,
+            &question,
+            "yes",
+        ],
+    );
+    eventually("the relay dropped the answer receipt", || {
+        (relay.loss.load(Ordering::SeqCst) == 2).then_some(())
+    });
+    tool.tool.0.kill().unwrap();
+    tool.finished(false);
+    let saved = owner.json(&["--machine", "Build machine", "retry-saved"]);
+    let [row] = saved.as_array().unwrap().as_slice() else {
+        panic!("{saved}")
+    };
+    assert_eq!(row["kind"], "answer");
+    let id = row["id"].as_str().unwrap();
+    owner
+        .essorun(&["--machine", "Build machine", "retry-saved", id])
+        .good();
+    watching.through(&format!(
+        "\"answered\":{{\"question\":{question},\"choice\":\"yes\"}}"
+    ));
+    watching.send("/leave");
+    watching.finished(true);
+    eventually("the agent receives the late-answer retry", || {
+        runner
+            .messages()
+            .iter()
+            .any(|message| message.starts_with("The user answered after your turn ended."))
+            .then_some(())
+    });
+    runner.settled(&session);
+    assert_eq!(
+        runner
+            .messages()
+            .iter()
+            .filter(|message| message.starts_with("The user answered after your turn ended."))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn unpair_asks_before_dropping_an_offline_deletion() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");

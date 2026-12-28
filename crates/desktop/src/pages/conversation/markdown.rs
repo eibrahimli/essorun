@@ -6,12 +6,93 @@ use essorun_blocks::{
     look::{TextStyle, TextTooltip, VisibleText, colours},
 };
 use gpui_kit::{
-    App, ClickEvent, Context, HighlightStyle, ImageSource, MouseButton, Overflow, SharedString,
-    StyleRefinement, Styled, WeakEntity, Window,
-    base::text::{TextView, TextViewState},
+    App, ClickEvent, Context, Entity, HighlightStyle, ImageSource, MouseButton, Overflow,
+    SharedString, StyleRefinement, Styled, Task, WeakEntity, Window,
+    base::text::{
+        MarkdownExtensions, MarkdownNode, MarkdownParseContext, TextView, TextViewState,
+        editor_host::{BlockNode, parse_markdown},
+        markdown_ast::Node,
+    },
     px, rems,
 };
 use std::sync::Arc;
+
+pub(super) fn has_line_break(text: &str) -> bool {
+    text.trim_end_matches(['\r', '\n']).contains(['\r', '\n'])
+}
+
+/// Prepare prose breaks off the window thread as each piece grows.
+pub(super) fn set_answer(text: &Entity<TextViewState>, source: String, cx: &mut App) -> Task<()> {
+    let prepared = cx
+        .background_executor()
+        .spawn(async move { keep_line_breaks(source) });
+    let text = text.downgrade();
+    cx.spawn(async move |cx| {
+        let source = prepared.await;
+        _ = text.update(cx, |text, cx| text.set_text(&source, cx));
+    })
+}
+
+fn keep_line_breaks(source: String) -> String {
+    let extensions = MarkdownExtensions::default()
+        .raw_html(false)
+        .block_parser(|node, cx| {
+            let mut breaks = Vec::new();
+            if matches!(node, Node::Paragraph(_) | Node::Blockquote(_)) {
+                prose_breaks(node, cx, &mut breaks);
+            }
+            Some(MarkdownNode::new("breaks", breaks))
+        });
+    let Ok(blocks) = parse_markdown(&source, Arc::new(extensions)) else {
+        return source;
+    };
+    let mut breaks = blocks
+        .iter()
+        .flat_map(|block| match block {
+            BlockNode::Custom { node, .. } => node.data::<Vec<usize>>().into_iter().flatten(),
+            _ => None.into_iter().flatten(),
+        })
+        .copied()
+        .peekable();
+    if breaks.peek().is_none() {
+        return source;
+    }
+    let mut result = String::with_capacity(source.len());
+    let mut start = 0;
+    for end in breaks {
+        result.push_str(&source[start..end]);
+        result.push_str("  ");
+        start = end;
+    }
+    result.push_str(&source[start..]);
+    result
+}
+
+fn prose_breaks(node: &Node, cx: &MarkdownParseContext<'_>, breaks: &mut Vec<usize>) {
+    match node {
+        Node::Text(text) => {
+            let Some((source, position)) = cx.node_source(node).zip(text.position.as_ref()) else {
+                return;
+            };
+            breaks.extend(
+                source
+                    .match_indices(['\r', '\n'])
+                    .filter_map(|(at, newline)| {
+                        (newline == "\r" || !source[..at].ends_with('\r'))
+                            .then_some(cx.offset() + position.start.offset + at)
+                    }),
+            );
+        }
+        Node::List(_) | Node::Table(_) => {}
+        _ => {
+            if let Some(children) = node.children() {
+                for child in children {
+                    prose_breaks(child, cx, breaks);
+                }
+            }
+        }
+    }
+}
 
 pub(super) fn answer(
     state: &gpui_kit::Entity<TextViewState>,
@@ -130,4 +211,42 @@ pub(super) fn web_address(address: &str) -> bool {
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
     (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
         && !host.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_numbered_answer_keeps_each_line_as_it_arrives() {
+        let mut source = String::new();
+        let mut lines = Vec::new();
+        for number in 1..=400 {
+            lines.push(number.to_string());
+            source.push_str(&format!("{number}\n"));
+            if [12, 100, 400].contains(&number) {
+                let ready = keep_line_breaks(source.clone());
+                assert_eq!(ready.lines().map(str::trim_end).collect::<Vec<_>>(), lines);
+                let blocks = parse_markdown(&ready, Arc::default()).unwrap();
+                let [BlockNode::Paragraph(p)] = blocks.as_slice() else {
+                    panic!("expected one paragraph");
+                };
+                let rendered: String = p.children().iter().map(|run| run.text()).collect();
+                assert_eq!(rendered.trim_end(), lines.join("\n"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_breaks_use_markdown_structure_and_keep_crlf() {
+        let code = "```sh\nprintf '%s' \\\n  example\n```";
+        let list = "- First\n  continued\n- Second";
+        let table = "| Name | Value |\n| --- | --- |\n| Count | 400 |";
+        let prose = "**First\r\nsecond**\r\nthird\\\r\nfourth  \r\nfifth";
+        let source = format!("{code}\n\n{list}\n\n{table}\n\n{prose}");
+        let expected = format!(
+            "{code}\n\n{list}\n\n{table}\n\n**First  \r\nsecond**  \r\nthird\\\r\nfourth  \r\nfifth"
+        );
+        assert_eq!(keep_line_breaks(source), expected);
+    }
 }

@@ -1,20 +1,25 @@
 //! Exercises splitting and tab movement through the hidden Mac window.
 
 use crate::{app, testing::DesktopTest};
-use essorun_blocks::look::Theme;
+use essorun_blocks::look::{self, Theme};
 use essorun_core::{
     api::{Reply, Request},
     id::Id,
 };
 use essorun_desktop::{
+    clock::Clock,
     daemon::{Daemon as _, Key, MachineId},
     example::{self, Scene},
     memory::{Draft, DraftKey, Memory, SavedSession},
+    state::AppState,
     tabs::{Axis, Place, Rect, Tab},
 };
 use gpui_kit::{
-    App, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, PlatformInput, Point, Role, ScrollDelta, Window, point, px,
+    App, AppContext as _, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, PlatformInput, Point, Role, ScrollDelta, TestAppContext,
+    VisualTestContext, Window,
+    base::Root,
+    point, px, size,
     test::{ClickOptions, TestQueryExt as _, TestWindowExt as _},
 };
 use std::time::Duration;
@@ -31,6 +36,67 @@ fn pairs() -> Memory {
         .move_tab(translate, Place::Split(1, Axis::Right));
     memory.tabs.select(1, 0);
     memory
+}
+
+#[test]
+fn both_conversations_stay_in_the_accessibility_tree() {
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| look::init(Theme::Dark, cx));
+    let clock = Clock::manual(example::now(), jiff::tz::TimeZone::UTC);
+    let example =
+        example::Example::at_start(clock.clone(), Default::default(), example::Start::Drawn);
+    let state = cx.new(|cx| AppState::new(clock, pairs(), None, example.connections(), cx));
+    let window = cx.open_window(size(px(app::WIDTH), px(app::HEIGHT)), |window, cx| {
+        let view = app::content(state.clone(), window, cx);
+        let surface = cx.new(|cx| look::Surface::new(view, window, cx));
+        Root::new(surface, window, cx)
+    });
+    let mut cx = VisualTestContext::from_window(window.into(), &cx);
+    state.update(&mut cx, |state, cx| {
+        state.advance(example::VISIT, cx);
+        example.advance();
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(!window.is_a11y_active());
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_accessibility_activation();
+
+    let check_tree = |cx: &mut VisualTestContext, draft: &str| {
+        cx.update(|window, cx| {
+            // A forced refresh would redraw even the cached conversation.
+            window.draw(cx).clear(cx);
+            let json = window
+                .debug_a11y_tree_json()
+                .expect("an accessibility tree");
+            let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let nodes = tree["nodes"].as_object().unwrap();
+            let labels = || {
+                nodes
+                    .values()
+                    .filter_map(|node| node["aria"]["label"].as_str())
+            };
+            for label in ["fix-login-clock", "translate-checkout", "Allow", "Stop"] {
+                assert!(labels().any(|name| name == label), "missing {label}");
+            }
+            assert_eq!(labels().filter(|label| *label == "Message").count(), 2);
+            assert!(labels().any(|label| label.starts_with("Working for ")));
+            if !draft.is_empty() {
+                assert!(nodes.values().any(|node| node["aria"]["value"] == draft));
+            }
+        });
+    };
+    check_tree(&mut cx, "");
+
+    let draft = DraftKey::Session(example::key(Scene::Translate));
+    for words in ["One", "One more", "One more change."] {
+        state.update(&mut cx, |state, cx| {
+            state.set_draft(draft.clone(), words.into(), cx)
+        });
+        cx.run_until_parked();
+        check_tree(&mut cx, words);
+    }
 }
 
 #[test]

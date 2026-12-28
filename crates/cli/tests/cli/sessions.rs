@@ -2,10 +2,123 @@
 
 use std::{
     io::{BufRead, BufReader, Write},
+    os::unix::{fs::DirBuilderExt, net::UnixListener},
     process::Stdio,
 };
 
 use crate::machine::{Machine, eventually};
+
+#[test]
+fn project_change_prints_its_settings_and_can_clear_them() {
+    let machine = Machine::running();
+    let changed = machine
+        .essorun(&[
+            "project",
+            "change",
+            "my-app",
+            "--copy",
+            ".env",
+            "--copy",
+            ".cache/stamp",
+            "--setup",
+            "make setup",
+            "--check",
+            "make check",
+        ])
+        .good();
+    for text in [
+        "my-app",
+        "main",
+        ".env",
+        ".cache/stamp",
+        "make setup",
+        "make check",
+    ] {
+        assert!(changed.contains(text), "{changed}");
+    }
+
+    let reply = machine.json(&["project", "change", "my-app", "--copy", ".other"]);
+    assert_eq!(reply["project"]["copy"], serde_json::json!([".other"]));
+    assert_eq!(reply["project"]["setup"], "make setup");
+    let cleared = machine.json(&[
+        "project",
+        "change",
+        "my-app",
+        "--no-copy",
+        "--no-setup",
+        "--no-check",
+        "--no-main-branch",
+    ]);
+    assert_eq!(cleared["project"]["copy"], serde_json::json!([]));
+    assert!(cleared["project"]["setup"].is_null());
+    assert!(cleared["project"]["check"].is_null());
+    assert_eq!(cleared["project"]["main_branch"], "main");
+    assert!(
+        machine
+            .essorun(&[
+                "project",
+                "change",
+                "my-app",
+                "--setup",
+                "true",
+                "--no-setup",
+            ])
+            .bad()
+            .contains("cannot be used with")
+    );
+
+    // The tool can refuse an empty change before it connects.
+    let offline = Machine::new();
+    let error = offline.essorun(&["project", "change", "my-app"]).bad();
+    assert!(
+        error.contains("Name at least one project setting to change."),
+        "{error}"
+    );
+}
+
+#[test]
+fn project_change_shows_the_usual_error_from_an_older_daemon() {
+    let machine = Machine::new();
+    let private = machine.folder().join("private");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&private)
+        .unwrap();
+    let listener = UnixListener::bind(private.join("daemon.sock")).unwrap();
+    let child = machine
+        .command(&["project", "change", "my-app", "--no-setup"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut socket = eventually("the tool connects", || listener.accept().ok()).0;
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut request = String::new();
+    BufReader::new(&socket).read_line(&mut request).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&request).unwrap(),
+        serde_json::json!({
+            "change-project": { "project": "my-app", "setup": null }
+        })
+    );
+    socket
+        .write_all(
+            b"{\"problem\":{\"other\":{\"text\":\"Essorun does not understand this request\"}}}\n",
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("Essorun does not understand this request"),
+        "{error}"
+    );
+}
 
 #[test]
 fn the_whole_way() {

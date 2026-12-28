@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use essorun_core::{
     api::{
-        DeleteReview, JobInfo, News, Problem, ProjectSettings, Reply, Request, RunState,
-        SessionInfo, SessionState, Status,
+        ChangeProject, DeleteReview, Edit, JobInfo, News, Problem, ProjectSettings, Reply, Request,
+        RunState, SessionInfo, SessionState, Status,
     },
     id::Id,
 };
@@ -88,6 +88,26 @@ impl Catalogue {
             self.apply(news);
             wanted(news)
         });
+    }
+}
+
+#[test]
+fn both_open_watches_receive_the_changed_project() {
+    let machine = Machine::running();
+    let mut devices = [watch(&machine), watch(&machine)];
+    for device in &mut devices {
+        snapshot(device);
+    }
+    let reply = machine.ask(Request::ChangeProject(ChangeProject {
+        project: "my-app".into(),
+        setup: Edit::Set("make setup".into()),
+        ..Default::default()
+    }));
+    let Reply::Project(project) = reply else {
+        panic!("{reply:?}")
+    };
+    for device in &mut devices {
+        until(device, |news| *news == News::Project(project.clone()));
     }
 }
 
@@ -415,8 +435,9 @@ fn a_large_snapshot_does_not_depend_on_a_silent_device() {
         let id = format!("{number:016x}");
         transaction.execute(
             "INSERT INTO sessions (id, project, agent, title, state, archived, created, changed,
-                branch, workspace, settings)
-             VALUES (?1, 'my-app', 'codex', 'test session', 'ready', 1, 0, 0, 'main', '/sample', ?2)",
+                branch, workspace, settings, project_settings)
+             VALUES (?1, 'my-app', 'codex', 'test session', 'ready', 1, 0, 0, 'main', '/sample', ?2,
+                 (SELECT settings FROM projects WHERE name = 'my-app'))",
             rusqlite::params![id, settings],
         ).unwrap();
     }

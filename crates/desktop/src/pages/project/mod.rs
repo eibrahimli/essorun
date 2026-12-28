@@ -2,6 +2,7 @@
 
 mod items;
 mod rows;
+mod settings;
 mod words;
 
 use self::items::{Groups, Item};
@@ -14,7 +15,7 @@ use essorun_blocks::{
     notice::Notice,
 };
 use essorun_desktop::{
-    daemon::Key,
+    daemon::{Key, MAC_NOT_RUNNING},
     state::{AppState, Change},
     tabs::Place,
 };
@@ -37,6 +38,7 @@ pub struct ProjectPage {
     pressed: bool,
     show_all: bool,
     show_archive: bool,
+    settings: settings::Settings,
     menu: Entity<MenuState>,
     menu_key: Option<Key>,
     _updates: Subscription,
@@ -71,6 +73,7 @@ impl Page for ProjectPage {
             pressed: false,
             show_all: false,
             show_archive: false,
+            settings: settings::Settings::new(cx),
             menu: cx.new(|cx| MenuState::new(cx)),
             menu_key: None,
             _updates: updates,
@@ -103,7 +106,7 @@ impl ProjectPage {
                         .iter()
                         .any(|project| project.name == self.name)
             })
-            .map(|machine| machine.name.clone())
+            .map(|machine| machine.id.clone())
             .collect();
         let items = if self.unknown(state) {
             vec![Item::Header]
@@ -146,7 +149,7 @@ impl ProjectPage {
                 .any(|project| project.name == self.name)
     }
 
-    fn header(&self, width: Pixels, cx: &App) -> Div {
+    fn header(&self, width: Pixels, owner: Entity<Self>, cx: &App) -> Div {
         let c = colours(cx);
         let state = self.state.read(cx);
         let machines: Vec<_> = state
@@ -174,7 +177,14 @@ impl ProjectPage {
             .child(
                 Button::new("project-settings", "Settings")
                     .width(px(92.))
-                    .disabled(true),
+                    .track_focus(&self.settings.open_button)
+                    .on_click(move |_, window, cx| {
+                        owner.update(cx, |page, cx| {
+                            page.settings.open = true;
+                            page.settings.back.focus(window, cx);
+                            cx.notify();
+                        });
+                    }),
             )
             .child(
                 Button::new("project-new-session", "New session")
@@ -272,6 +282,9 @@ impl ProjectPage {
 
 impl Render for ProjectPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.settings.open {
+            return self.settings(cx).into_any_element();
+        }
         if self.dirty && !self.pressed {
             self.refresh(cx);
         }
@@ -341,13 +354,39 @@ impl Render for ProjectPage {
                     let width = width.get();
                     let page = owner.read(cx);
                     match &items[index] {
-                        Item::Header => page.header(width, cx).into_any_element(),
-                        Item::Offline(machine) => Notice::new(
-                            "project-offline",
-                            format!("{machine} is not answering."),
-                            "You can still read its sessions.",
-                        )
-                        .into_any_element(),
+                        Item::Header => page.header(width, owner.clone(), cx).into_any_element(),
+                        Item::Offline(id) => {
+                            let state = page.state.read(cx);
+                            let Some(machine) = state.machine(id) else {
+                                return div().into_any_element();
+                            };
+                            let local = machine.not_running();
+                            let title = if local {
+                                MAC_NOT_RUNNING.into()
+                            } else {
+                                format!("{} is not answering.", machine.name)
+                            };
+                            let state = page.state.clone();
+                            let id = id.clone();
+                            div()
+                                .child(Notice::new(
+                                    "project-offline",
+                                    title,
+                                    "You can still read its sessions.",
+                                ))
+                                .when(local, |row| {
+                                    row.child(
+                                        Button::new("project-reconnect", "Try again").on_click(
+                                            move |_, _, cx| {
+                                                state.update(cx, |state, cx| {
+                                                    state.try_again(&id, cx)
+                                                });
+                                            },
+                                        ),
+                                    )
+                                })
+                                .into_any_element()
+                        }
                         Item::Open => section("Open", width, 0., cx).into_any_element(),
                         Item::Earlier => section("Earlier", width, 23., cx).into_any_element(),
                         Item::Archive => section("Archive", width, 0., cx).into_any_element(),
@@ -375,6 +414,7 @@ impl Render for ProjectPage {
             base::ScrollbarAxis::Vertical,
         )
         .children(self.session_menu(cx))
+        .into_any_element()
     }
 }
 
@@ -424,5 +464,5 @@ fn link(
     focus_border(button, c.text)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "example"))]
 mod tests;

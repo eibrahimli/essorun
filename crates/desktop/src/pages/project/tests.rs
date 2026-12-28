@@ -1,6 +1,7 @@
 use crate::{app, testing::DesktopTest};
 use essorun_blocks::look::Theme;
 use essorun_desktop::{
+    daemon::News,
     example::{self, Scene},
     memory::DraftKey,
     state::Operation,
@@ -36,12 +37,14 @@ fn project_columns_and_controls_match_the_drawing_and_show_all_sessions() {
         let settings = window.find("project-settings");
         assert_eq!(settings.bounds().origin, point(px(1204.), px(66.)));
         assert_eq!(settings.role(), Some(Role::Button));
-        assert_eq!(settings.disabled(), Some(true));
+        assert_ne!(settings.disabled(), Some(true));
         window.click("project-settings", cx);
         assert_eq!(
             app.state.read(cx).tabs().active_part().active(),
             &Tab::Project("shop".into())
         );
+        assert!(window.try_find("project-settings-page").is_some());
+        window.click("back-to-project", cx);
 
         let row = window.within(FIRST);
         assert_eq!(row.find("second").bounds().left(), px(688.));
@@ -73,6 +76,77 @@ fn project_columns_and_controls_match_the_drawing_and_show_all_sessions() {
             state.memory().new_projects.get(id).map(String::as_str),
             Some("shop")
         );
+    });
+}
+
+#[test]
+fn project_settings_matches_the_drawing_and_copies_the_command() {
+    let mut app = project(1440., 900., true);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        window.press("tab", cx);
+        assert_eq!(window.find("project-settings").focused(), Some(true));
+        window.press("enter", cx);
+        assert_eq!(window.find("back-to-project").focused(), Some(true));
+        for (bounds, x, y) in [
+            (window.find("project-settings-title").bounds(), 288., 62.),
+            (window.find("back-to-project").bounds(), 1304., 66.),
+            (window.within("folder").find("vps").bounds(), 476., 169.),
+            (window.within("folder").find("mac").bounds(), 808., 169.),
+            (window.find("project-add-command").bounds(), 288., 351.),
+        ] {
+            assert!((bounds.left() - px(x)).abs() <= px(1.), "{bounds:?}");
+            assert!((bounds.top() - px(y)).abs() <= px(1.), "{bounds:?}");
+        }
+        assert_eq!(
+            window.find("project-settings-command-intro").value(),
+            Some("You choose these when you add the project, in its folder, with this command:")
+        );
+        assert_eq!(
+            window.within("files").find("mac").label(),
+            Some(".env, .env.test")
+        );
+        assert_eq!(
+            window.within("setup").find("vps").label(),
+            Some("npm install")
+        );
+        window.press("tab", cx);
+        assert_eq!(
+            window.within("project-add-command").find("copy").focused(),
+            Some(true)
+        );
+        window.press("space", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("essorun project add .")
+        );
+        window.press("shift-tab", cx);
+        window.press("enter", cx);
+        assert_eq!(window.find("project-settings").focused(), Some(true));
+    });
+}
+
+#[test]
+fn long_project_values_wrap_at_a_narrow_width_and_scroll_by_key() {
+    let mut app = project(825., 500., true);
+    let machine = example::key(Scene::Styles).machine;
+    let mut settings = app.snapshot(&machine).projects.remove(0);
+    let command = format!("run {}", "x".repeat(1200));
+    settings.setup = Some(command.clone());
+    settings.check = None;
+    settings.copy = (0..100).map(|i| format!(".env.{i}").into()).collect();
+    app.tell(&machine, Ok(News::Project(settings)));
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("project-settings", cx);
+        let value = window.within("setup").find("mac");
+        assert_eq!(value.label(), Some(command.as_str()));
+        assert!(value.bounds().size.height > px(100.));
+        assert!(value.bounds().right() <= px(801.));
+        assert_eq!(window.within("check").find("mac").label(), Some("none"));
+        let check = window.find("check").bounds().top();
+        window.press("end", cx);
+        assert!(window.find("check").bounds().top() < check);
     });
 }
 
@@ -346,5 +420,27 @@ fn a_cancelled_delete_leaves_no_failure_in_the_row() {
         assert!(window.try_find("list-notice").is_none());
         let label = window.within(FIRST).find("row").label().unwrap().to_owned();
         assert!(!label.contains("Could not"), "{label}");
+    });
+}
+
+#[test]
+fn a_long_project_name_keeps_the_back_button_inside_the_page() {
+    let name = "A project with a long name ".repeat(20);
+    let mut memory = app::drawn_memory();
+    memory.tabs = Tabs::single(vec![Tab::Project(name.clone())], 0);
+    let mut app = DesktopTest::open(Theme::Dark, 825., 500., memory, false);
+    let machine = example::key(Scene::Styles).machine;
+    let mut settings = app.snapshot(&machine).projects.remove(0);
+    settings.name = name.clone();
+    app.tell(&machine, Ok(News::Project(settings)));
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("project-settings", cx);
+        let back = window.find("back-to-project");
+        assert_eq!(back.label(), Some(format!("Back to {name}").as_str()));
+        assert!(back.bounds().size.width > px(112.));
+        assert!(back.bounds().right() <= px(801.));
+        window.press("enter", cx);
+        assert!(window.try_find("project-settings-page").is_none());
     });
 }

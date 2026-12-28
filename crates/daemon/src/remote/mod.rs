@@ -497,6 +497,13 @@ impl Work {
                 Request::Read { .. } | Request::Follow { .. } | Request::Sessions { .. } => {
                     other("read the locked session copy on the server")
                 }
+                Request::AddProject(_)
+                | Request::ChangeProject(_)
+                | Request::RemoveProject { .. } => {
+                    Reply::Problem(essorun_core::api::Problem::NotApplied {
+                        text: "manage project folders on the machine that owns them".into(),
+                    })
+                }
                 request => daemon.handle(request).await,
             };
             point("remote/request-done");

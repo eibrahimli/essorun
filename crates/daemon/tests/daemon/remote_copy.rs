@@ -111,8 +111,9 @@ fn seed(file: &Path, workspace: std::path::PathBuf) -> Vec<Id> {
     let ids = (0..200).map(|_| Id::random()).collect::<Vec<_>>();
     {
         let mut session = tx.prepare(
-            "INSERT INTO sessions(id,project,agent,title,state,created,changed,branch,workspace,settings,newest,durable)
-            VALUES (?,'my-app','codex','Old session','ready',1,1,'main',?,'{}',?,?)",
+            "INSERT INTO sessions(id,project,agent,title,state,created,changed,branch,workspace,settings,newest,durable,project_settings)
+            VALUES (?,'my-app','codex','Old session','ready',1,1,'main',?,'{}',?,?,
+                (SELECT settings FROM projects WHERE name = 'my-app'))",
         ).unwrap();
         let mut entry = tx.prepare("INSERT INTO entries VALUES (?,?,1,?)").unwrap();
         for (index, id) in ids.iter().enumerate() {

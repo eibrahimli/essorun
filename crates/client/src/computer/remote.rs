@@ -191,9 +191,11 @@ impl RemoteMachine {
             }
             Request::Follow { .. } => Err(invalid("use the history stream")),
             Request::Watch => Err(invalid("machine news uses the local line")),
-            Request::AddProject(_) | Request::RemoveProject { .. } => Err(invalid(
-                "manage project folders on the machine that owns them",
-            )),
+            Request::AddProject(_) | Request::ChangeProject(_) | Request::RemoveProject { .. } => {
+                Err(invalid(
+                    "manage project folders on the machine that owns them",
+                ))
+            }
             _ => self.command(request, false, &mut progress).await,
         }
     }

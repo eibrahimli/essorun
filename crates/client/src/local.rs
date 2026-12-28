@@ -30,11 +30,13 @@ pub(crate) fn reply_wait(request: &Request) -> Duration {
         | Request::Watch
         | Request::AgentSettings { .. }
         | Request::AddProject(_)
+        | Request::ChangeProject(_)
         | Request::RemoveProject { .. }
         | Request::Start(_)
         | Request::AddFile { .. }
         | Request::Say { .. }
         | Request::Answer { .. }
+        | Request::AnswerSaved { .. }
         | Request::Cancel { .. }
         | Request::Continue { .. }
         | Request::Set { .. }
@@ -340,6 +342,11 @@ mod tests {
         };
         let session = Id::random();
         let requests = [
+            Request::ChangeProject(essorun_core::api::ChangeProject {
+                project: "example".into(),
+                main_branch: essorun_core::api::Edit::Remove,
+                ..Default::default()
+            }),
             Request::AddJob(job.clone()),
             Request::PauseJob {
                 job: job.id.clone(),

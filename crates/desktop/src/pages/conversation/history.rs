@@ -1,16 +1,17 @@
 //! The rows of a conversation, their scroll position and their prepared text.
 
-use super::ConversationPage;
+use super::{ConversationPage, command::Field};
 use essorun_blocks::{command_box::CommandBox, output_box::OutputBox};
 use essorun_desktop::conversation::{Block, Changed, Turn};
 use gpui_kit::{
     App, Context, Entity, FocusHandle, FollowMode, InteractiveElement, IntoElement, ListAlignment,
     ListOffset, ListState, ParentElement, Pixels, Role, StatefulInteractiveElement, Styled,
-    Subscription, TestSupportExt as _, base::text::TextViewState, div, list, px,
+    Subscription, Task, TestSupportExt as _, base::text::TextViewState, div, list, px,
 };
 use std::{
     collections::{BTreeSet, HashMap},
     ops::Range,
+    path::PathBuf,
 };
 
 /// The height of a row that was never drawn.
@@ -35,6 +36,7 @@ pub(super) enum Part {
     Notice(usize),
     Question(usize),
     Ending,
+    StartProblem,
 }
 
 #[derive(Clone, Copy)]
@@ -49,13 +51,19 @@ pub(super) struct Prepared {
     pub text: Entity<TextViewState>,
     pub len: usize,
     pub frame: usize,
+    pub prepare: Option<Task<()>>,
     pub _updates: Subscription,
 }
 
 pub(super) struct StepBoxes {
     pub command: Entity<CommandBox>,
     pub output: Entity<OutputBox>,
+    pub title: String,
+    pub files: Vec<String>,
     pub shown: String,
+    pub fields: Vec<Field>,
+    pub has_output: bool,
+    pub workspace: Option<PathBuf>,
     pub changed: u64,
     pub frame: usize,
 }
@@ -73,6 +81,7 @@ pub(super) struct Transcript {
     pub pinned: bool,
     /// Only pictures begin later than with the first turn.
     first: usize,
+    problem: Option<(usize, bool)>,
 }
 
 impl Transcript {
@@ -91,6 +100,7 @@ impl Transcript {
             frame: 0,
             pinned: false,
             first: 0,
+            problem: None,
         }
     }
 
@@ -150,9 +160,14 @@ impl Transcript {
         self.list.set_follow_mode(FollowMode::Tail);
     }
 
-    fn sync(&mut self, turns: &[Turn]) {
+    fn sync(&mut self, turns: &[Turn], problem: Option<(usize, bool)>) {
         if turns.len() < self.turns {
             self.clear();
+        }
+        if self.problem != problem {
+            self.changed.extend(self.problem.map(|(turn, _)| turn));
+            self.changed.extend(problem.map(|(turn, _)| turn));
+            self.problem = problem;
         }
         for turn in std::mem::take(&mut self.changed) {
             if (self.first..self.turns).contains(&turn) {
@@ -190,7 +205,14 @@ impl Transcript {
             return add(Part::Message, 0);
         };
         let open = self.is_open(index);
-        if turn.has_summary() {
+        let problem = self.problem.filter(|(turn, _)| *turn == index);
+        if problem.is_none()
+            && (turn.has_summary()
+                || turn
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, Block::Text(_))))
+        {
             add(Part::Summary, 0);
         }
         if open {
@@ -221,7 +243,9 @@ impl Transcript {
                 }
             }
         }
-        if (turn.ending.as_ref()).is_some_and(|ending| ending.text.is_some()) {
+        if let Some((_, alternate)) = problem {
+            add(Part::StartProblem, alternate.into());
+        } else if (turn.ending.as_ref()).is_some_and(|ending| ending.text.is_some()) {
             add(Part::Ending, 0);
         }
     }
@@ -275,7 +299,7 @@ impl Transcript {
 
 impl ConversationPage {
     pub(super) fn sync_transcript(&mut self, cx: &App) {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "example"))]
         if self.key == essorun_desktop::example::key(essorun_desktop::example::Scene::Login)
             && let Some(start) = cx.try_global::<crate::testing::ConversationPictureStart>()
             && start.0 != self.transcript.first
@@ -283,9 +307,18 @@ impl ConversationPage {
             self.transcript.clear();
             self.transcript.first = start.0;
         }
-        let conversation = self.state.read(cx).conversation(&self.key);
-        self.transcript
-            .sync(conversation.map_or(&[], |view| &view.history.turns));
+        let state = self.state.read(cx);
+        let conversation = state.conversation(&self.key);
+        let problem = state.start_problem(&self.key).map(|problem| {
+            (
+                problem.turn,
+                state.other_agent(&self.key, problem.entry).is_some(),
+            )
+        });
+        self.transcript.sync(
+            conversation.map_or(&[], |view| &view.history.turns),
+            problem,
+        );
     }
 
     pub(super) fn history_view(
@@ -322,6 +355,11 @@ impl ConversationPage {
                 window.refresh();
                 cx.stop_propagation();
             })
-            .child(list(scroll, cx.processor(Self::row)).size_full().py(px(6.)))
+            .child(
+                list(scroll, cx.processor(Self::row))
+                    .size_full()
+                    .pt(px(13.))
+                    .pb(px(6.)),
+            )
     }
 }

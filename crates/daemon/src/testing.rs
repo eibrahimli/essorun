@@ -19,7 +19,7 @@ use std::{
 use essorun_agent::{AgentCommand, AgentKind};
 use essorun_core::api::Moment;
 use essorun_workspace::{
-    LeftOut, Project, Remote, Source, Unmerged, Workspace,
+    LeftOut, Project, Remote, RunCommitDifference, Source, Unmerged, Workspace,
     fence::{Ended, Fence, Outcome},
     testing::{create, without_fence},
 };
@@ -161,6 +161,30 @@ impl Agents for FakeAgents {
 pub struct PlainWorkspaces;
 
 impl Workspaces for PlainWorkspaces {
+    fn run_commit_difference<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        commit: &'a str,
+        saved: Option<&'a str>,
+    ) -> Later<'a, Option<RunCommitDifference>> {
+        Box::pin(without_fence(
+            project.run_commit_difference(workspace, commit, saved),
+        ))
+    }
+
+    fn remember_retry_files<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        commit: &'a str,
+        initial: bool,
+    ) -> Later<'a, String> {
+        Box::pin(without_fence(
+            project.remember_retry_files(workspace, commit, initial),
+        ))
+    }
+
     fn create<'a>(
         &'a self,
         project: &'a Project,

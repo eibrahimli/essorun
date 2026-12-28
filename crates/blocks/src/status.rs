@@ -233,7 +233,7 @@ mod tests {
 
     #[test]
     fn a_tick_leaves_a_cached_neighbour_alone() {
-        use gpui::Entity;
+        use gpui::{Entity, base::cached_unless_a11y};
         use std::{cell::Cell, rc::Rc};
 
         struct Neighbour(Rc<Cell<usize>>);
@@ -246,11 +246,19 @@ mod tests {
 
         struct Page(Entity<Neighbour>, Entity<Marks>);
         impl Render for Page {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 div()
                     .flex()
-                    .child(self.0.clone().cached(Default::default()))
-                    .child(self.1.clone().cached(Default::default()))
+                    .child(cached_unless_a11y(
+                        self.0.clone().into(),
+                        Default::default(),
+                        window,
+                    ))
+                    .child(cached_unless_a11y(
+                        self.1.clone().into(),
+                        Default::default(),
+                        window,
+                    ))
             }
         }
 

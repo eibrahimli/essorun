@@ -1,18 +1,22 @@
 //! Permission review and a reason that follows a denial.
 
-use super::{ConversationPage, rows::failure};
+use super::{
+    ConversationPage,
+    command::{Input, distinct_output},
+};
 use essorun_blocks::{
     button::Button,
     dialog::{Dialog, DialogButton, DialogState, DialogWidth},
     field::{Field, FieldEvent},
-    look::{Icon, TextStyle, colours},
+    look::{Icon, TextStyle, VisibleText, colours},
     menu::{Menu, MenuRow, MenuState},
     permission::{Answer, Labels, Permission, PermissionState, Request},
     status::State,
 };
-use essorun_core::api::{AnswerChoice, SessionState, ToolStep};
+use essorun_core::api::{AnswerChoice, SessionState};
 use essorun_desktop::{
     conversation::Question,
+    daemon::Failure,
     memory::DraftKey,
     state::{Delivery, Denial, Operation, ReasonAction},
 };
@@ -30,7 +34,51 @@ struct Review {
     title: String,
     command: String,
     change: String,
+    source: String,
     choices: Vec<AnswerChoice>,
+}
+
+impl Review {
+    fn new(question: &Question, workspace: Option<&std::path::Path>) -> Self {
+        let step = &question.step;
+        let source = step.input.as_deref().unwrap_or_default();
+        let input = Input::new(source, workspace);
+        let title = match &input.host {
+            Some(host) if question.network_access => format!("Connect to {host}?"),
+            _ => question_title(question),
+        };
+        let output = step
+            .output
+            .as_deref()
+            .and_then(|output| distinct_output(step.input.as_deref(), output));
+        let change = input
+            .fields
+            .iter()
+            .map(|field| field.text().into())
+            .chain(step.files.iter().map(|file| file.to_string_lossy()))
+            .chain(output.map(Into::into))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Self {
+            number: question.number,
+            title,
+            command: input.command,
+            change,
+            source: source.into(),
+            choices: question.choices.clone(),
+        }
+    }
+
+    fn request(&self, index: usize, agent: &str) -> Request {
+        Request::new(
+            format!("{}/{index}", self.number),
+            format!("{agent} needs your permission"),
+            self.title.clone(),
+            self.command.clone(),
+        )
+        .change(self.change.clone())
+        .source(self.source.clone())
+    }
 }
 
 struct Card {
@@ -115,13 +163,7 @@ impl ConversationPage {
         else {
             return div().into_any_element();
         };
-        let review = Review {
-            number,
-            title: question_title(question),
-            command: question.step.input.clone().unwrap_or_default(),
-            change: change(&question.step),
-            choices: question.choices.clone(),
-        };
+        let review = self.review(question, cx);
         let delivery = state
             .read(cx)
             .operation(&Operation::Answer(self.key.clone(), number))
@@ -144,8 +186,16 @@ impl ConversationPage {
             let permission = match (delivery.as_ref(), attempted_answer) {
                 (Some(Delivery::NotSent(_)), Some(answer)) => PermissionState::NotSent {
                     answer,
-                    title: "Not sent".into(),
-                    detail: failure(delivery.as_ref()).unwrap_or_default().into(),
+                    title: if delivery == Some(Delivery::NotSent(Failure::NoAnswer)) {
+                        "Not confirmed"
+                    } else {
+                        "Not sent"
+                    }
+                    .into(),
+                    detail: self
+                        .failure(delivery.as_ref(), cx)
+                        .unwrap_or_default()
+                        .into(),
                 },
                 _ if sending => PermissionState::Sending,
                 _ => PermissionState::Waiting,
@@ -171,6 +221,20 @@ impl ConversationPage {
             .when(review.choices.is_empty(), |group| {
                 group
                     .child(TextStyle::Text13.paragraph(review.title, c.text, Default::default()))
+                    .when(!review.command.trim().is_empty(), |group| {
+                        group.child(VisibleText::new(&review.command).element(
+                            TextStyle::Code12,
+                            c.text,
+                            c,
+                        ))
+                    })
+                    .when(!review.change.trim().is_empty(), |group| {
+                        group.child(VisibleText::lines(&review.change).element(
+                            TextStyle::Code12,
+                            c.text,
+                            c,
+                        ))
+                    })
                     .child(TextStyle::Text12.line("The agent offered no choices.", c.text_quiet))
             })
             .when(
@@ -192,23 +256,23 @@ impl ConversationPage {
     ) -> Entity<Permission> {
         let number = review.number;
         let key = (number, index);
-        let agent = self.agent(cx);
-        let request = Request::new(
-            format!("{number}/{index}"),
-            format!("{agent} needs your permission"),
-            review.title.clone(),
-            review.command.clone(),
-        )
-        .change(review.change.clone());
+        let request = review.request(index, &self.agent(cx));
         let card = self.questions.cards.entry(key).or_insert_with(|| {
             let (deny, allow) = pair;
+            let simple = review.choices.len() == 2 && deny.is_some() && allow.is_some();
+            let label = |choice: Option<&AnswerChoice>, name: &str| {
+                choice
+                    .filter(|_| !simple)
+                    .map_or_else(|| name.to_owned(), |choice| choice.name.clone())
+                    .into()
+            };
             let labels = Labels {
-                deny: deny.map_or("Deny".into(), |choice| choice.name.clone().into()),
-                allow: allow.map_or("Allow".into(), |choice| choice.name.clone().into()),
+                deny: label(deny, "Deny"),
+                allow: label(allow, "Allow"),
                 more: "More choices".into(),
                 retry: "Try again".into(),
                 command: "Requested action".into(),
-                scroll_hint: "Scroll to read the whole command".into(),
+                scroll_hint: "Scroll to read the whole request".into(),
             };
             let deny_id = deny.map(|choice| choice.id.clone());
             let allow_id = allow.map(|choice| choice.id.clone());
@@ -220,17 +284,31 @@ impl ConversationPage {
                 request.clone(),
                 labels,
                 state.clone(),
-                move |_, answer, _, cx| {
+                move |request, answer, _, cx| {
                     let choice = match answer {
                         Answer::Deny => deny_id.as_ref(),
                         Answer::Allow => allow_id.as_ref(),
                     };
                     if let Some(choice) = choice {
-                        _ = page.update(cx, |page, cx| page.answer(number, choice.clone(), cx));
+                        _ = page.update(cx, |page, cx| {
+                            if answer == Answer::Deny
+                                || page.review_matches(number, index, request, cx)
+                            {
+                                page.answer(number, choice.clone(), cx);
+                            }
+                        });
                     }
                 },
             )
+            .full_width()
             .nothing_to_read("The agent did not say what it wants to do, so you cannot allow it.");
+            let description = |choice: Option<&AnswerChoice>, label| {
+                choice
+                    .filter(|choice| simple && choice.name != label)
+                    .map(|choice| choice.name.clone().into())
+            };
+            let builder =
+                builder.answer_descriptions(description(deny, "Deny"), description(allow, "Allow"));
             let builder = match (deny, allow) {
                 (None, _) => builder.only(Answer::Allow),
                 (_, None) => builder.only(Answer::Deny),
@@ -257,6 +335,25 @@ impl ConversationPage {
             card.state = state;
         }
         card.view.clone()
+    }
+
+    fn review(&self, question: &Question, cx: &App) -> Review {
+        let workspace = self
+            .state
+            .read(cx)
+            .session(&self.key)
+            .map(|row| row.session.info.workspace.as_path());
+        Review::new(question, workspace)
+    }
+
+    fn review_matches(&self, number: u64, index: usize, shown: &Request, cx: &App) -> bool {
+        self.state
+            .read(cx)
+            .conversation(&self.key)
+            .and_then(|view| view.history.question(number))
+            .is_some_and(|question| {
+                self.review(question, cx).request(index, &self.agent(cx)) == *shown
+            })
     }
 
     fn answer(&mut self, number: u64, choice: String, cx: &mut Context<Self>) {
@@ -463,9 +560,10 @@ impl ConversationPage {
                 } else if put_away {
                     "This question is closed. Your reason is still here.".into()
                 } else {
-                    reason_words(state.denial(key, number), draft.not_sent)
+                    reason_words(state, key, state.denial(key, number), draft.not_sent)
                 };
-                let retry = unconfirmed || failure(delivery).is_some() || draft.not_sent;
+                let retry =
+                    unconfirmed || matches!(delivery, Some(Delivery::NotSent(_))) || draft.not_sent;
                 let can_review =
                     matches!(state.reason_action(key, number), ReasonAction::Send { .. });
                 Some(
@@ -550,12 +648,20 @@ impl ConversationPage {
 }
 
 /// Where the reason for a denial is on its way to the agent.
-fn reason_words(denial: Option<Denial>, not_sent: bool) -> String {
+fn reason_words(
+    state: &essorun_desktop::state::AppState,
+    key: &essorun_desktop::daemon::Key,
+    denial: Option<Denial>,
+    not_sent: bool,
+) -> String {
     match denial {
         Some(Denial::Denying) => "Denying…".into(),
         Some(Denial::Stopping) => "Denied. The agent stops, then it gets your reason…".into(),
         Some(Denial::Sending | Denial::Sent) => "Your reason is on its way…".into(),
-        Some(Denial::NotSent(problem)) => format!("Your reason was not sent. {problem}"),
+        Some(Denial::NotSent(problem)) => format!(
+            "Your reason was not sent. {}",
+            state.failure_words(&key.machine, &problem)
+        ),
         None if not_sent => "Your reason was not sent.".into(),
         None => "Your reason is a draft.".into(),
     }
@@ -596,22 +702,30 @@ fn question_title(question: &Question) -> String {
         .unwrap_or_else(|| "Review the requested action.".into())
 }
 
-/// The files and the new text, which the user also reads before Allow.
-fn change(step: &ToolStep) -> String {
-    let files = step.files.iter().map(|file| file.to_string_lossy());
-    let parts = files.chain(step.output.iter().map(|text| text.into()));
-    parts.collect::<Vec<_>>().join("\n")
-}
-
 pub(super) fn answer_words(question: &Question) -> String {
     let id = question.answer.as_ref().and_then(Option::as_ref);
-    let choice = (question.choices.iter()).find(|choice| Some(&choice.id) == id);
+    let choice = question
+        .choices
+        .iter()
+        .find(|choice| Some(&choice.id) == id);
     let (deny, allow) = choice_pair(&question.choices);
     let words = match choice {
-        None => "Question closed",
+        None => "Question closed without an answer",
         choice if choice == allow => "Allowed once",
         choice if choice == deny => "Denied",
         Some(choice) => &choice.name,
     };
-    format!("{words} · {}", question_title(question))
+    let action = if choice.is_some_and(|choice| choice.allows)
+        || (choice.is_none() && question.network_access)
+    {
+        let input = Input::new(question.step.input.as_deref().unwrap_or_default(), None);
+        match input.host {
+            Some(host) if question.network_access => format!("connect to {host}"),
+            _ if !input.command.trim().is_empty() => input.command,
+            _ => question_title(question),
+        }
+    } else {
+        question_title(question)
+    };
+    format!("{words} · {action}")
 }

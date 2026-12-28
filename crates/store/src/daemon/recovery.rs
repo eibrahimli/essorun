@@ -143,6 +143,9 @@ impl DaemonStore {
                     recovery.delete.push(id);
                     continue;
                 }
+                if super::late_answers::pending(db, key)? {
+                    continue;
+                }
                 close_questions(db, key, at)?;
                 if let Some(run) = busy_run(db, key)? {
                     match recover_run(db, key, &id, &run, reason, at)? {
@@ -208,6 +211,17 @@ fn recover_run(
     reason: Reason<'_>,
     at: Moment,
 ) -> Result<Next> {
+    if run.state == RunState::Checking
+        && runs::find(db, id)?.is_some_and(|run| run.can_repeat_check())
+    {
+        // The check may have run already. Another attempt needs a new request.
+        let short = "Essorun restarted during the repeated check.";
+        let text = format!("{short} Run essorun job retry {} to try again.", id.short());
+        let next = Change::because(SessionState::Failed, text)
+            .with_run(RunChange::because(RunState::Failed, short));
+        save_state(db, key, &next, at)?;
+        return Ok(Next::Wait);
+    }
     let too_often = run.restarts >= MOST_RESTARTS;
     let note = |text: &str| append(db, key, &[Item::Notice { text: text.into() }], at);
     let next = if matches!(

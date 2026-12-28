@@ -8,17 +8,22 @@
 //! objects of it, which are checked before they get into the project.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::{self, File, Metadata},
-    io::{Read, Seek, Write},
+    io::{self, ErrorKind, Read, Seek, Write},
     os::unix::{
         ffi::OsStrExt,
-        fs::{MetadataExt, PermissionsExt},
+        fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
+};
+
+use nix::{
+    errno::Errno,
+    fcntl::{Flock, FlockArg, OFlag},
 };
 
 use crate::{
@@ -93,6 +98,170 @@ impl Drop for Scratch {
     }
 }
 
+struct IndexLock {
+    path: PathBuf,
+    guard: Flock<File>,
+}
+
+impl IndexLock {
+    const GUARD: &str = "essorun-index-lock";
+    const MARK: &[u8] = b"Essorun index lock\n";
+
+    fn try_guard(path: &Path, create: bool) -> io::Result<Option<Flock<File>>> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(create)
+            .mode(0o600)
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+            .open(path);
+        let file = match file {
+            Ok(file) => file,
+            Err(error) if !create && error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other(
+                "the Essorun index lock guard is not a file",
+            ));
+        }
+        match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+            Ok(guard) => Ok(Some(guard)),
+            Err((_, Errno::EWOULDBLOCK)) => Ok(None),
+            Err((_, error)) => Err(error.into()),
+        }
+    }
+
+    // The guard stays in the worktree's Git directory. Only its hard link can
+    // be ours, and only the daemon holding the advisory lock may remove it.
+    fn clear_owned(path: &Path, guard: &File) -> io::Result<()> {
+        let file = match path.symlink_metadata() {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let guard = guard.metadata()?;
+        if file.dev() == guard.dev() && file.ino() == guard.ino() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    async fn take(path: PathBuf) -> Result<Self> {
+        let marker = path.with_file_name(Self::GUARD);
+        for pause in 1..=20 {
+            if let Some(guard) = Self::try_guard(&marker, true)? {
+                Self::clear_owned(&path, &guard)?;
+                if guard.metadata()?.len() != Self::MARK.len() as u64 {
+                    guard.write_all_at(Self::MARK, 0)?;
+                    guard.set_len(Self::MARK.len() as u64)?;
+                }
+                match fs::hard_link(&marker, &path) {
+                    Ok(()) => return Ok(Self { path, guard }),
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if pause < 20 {
+                tokio::time::sleep(Duration::from_millis(10 * pause)).await;
+            }
+        }
+        Err(problem(
+            "lock the workspace index",
+            b"index.lock is held by another operation",
+        ))
+    }
+
+    fn recover(own: &Path) -> Result<()> {
+        let path = own.join("index.lock");
+        if path.symlink_metadata().is_ok_and(|data| data.is_file())
+            && let Some(guard) = Self::try_guard(&own.join(Self::GUARD), false)?
+        {
+            Self::clear_owned(&path, &guard)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        let _ = Self::clear_owned(&self.path, &self.guard);
+    }
+}
+
+pub fn recover_index_lock(own: &Path) -> Result<()> {
+    IndexLock::recover(own)
+}
+
+fn copy_index(mut index: File, to: &Path) -> std::io::Result<()> {
+    let modified = index.metadata()?.modified()?;
+    let mut copy = File::create(to)?;
+    std::io::copy(&mut index, &mut copy)?;
+    copy.set_modified(modified)
+}
+
+/// Git can't check racy stat entries when it runs outside the worktree.
+/// A metadata-only edit must keep their old timestamp until Git can check
+/// them in the worktree. Publish the live index only after restoring the time.
+async fn rewrite_index<'a>(
+    git: &Git,
+    own: &Path,
+    index: &Path,
+    what: &'static str,
+    commands: impl IntoIterator<Item = (Vec<&'a str>, Input)>,
+) -> Result<()> {
+    let live = index == own.join("index");
+    let _lock = if live {
+        Some(IndexLock::take(own.join("index.lock")).await?)
+    } else {
+        None
+    };
+    let scratch = live.then(|| Scratch::new(own)).transpose()?;
+    let copy = scratch.as_ref().map(|scratch| scratch.0.join("index"));
+    let target = copy.as_deref().unwrap_or(index);
+    if live {
+        match File::open(index) {
+            Ok(file) => copy_index(file, target)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let modified = match target.metadata() {
+        Ok(data) => Some(data.modified()?),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    for (args, input) in commands {
+        let mut command = git.command(&args)?;
+        command.env("GIT_INDEX_FILE", target);
+        let answer = git::run(command, input).await?;
+        if !answer.status.success() {
+            return Err(problem(what, &answer.errors));
+        }
+    }
+    if let Some(modified) = modified {
+        let file = File::open(target)?;
+        if file.metadata()?.modified()? > modified {
+            file.set_modified(modified)?;
+        }
+    }
+    if live {
+        fs::rename(target, index)?;
+    }
+    Ok(())
+}
+
+pub async fn reset_index(own: &Path, commit: &str) -> Result<()> {
+    rewrite_index(
+        &Git::new(own),
+        own,
+        &own.join("index"),
+        "update the index",
+        [(vec!["read-tree", "-i", "--reset", commit], Input::Nothing)],
+    )
+    .await
+}
+
 /// Git in the fence, for one workspace.
 struct Fenced<'a> {
     fence: Fence,
@@ -130,6 +299,7 @@ impl<'a> Fenced<'a> {
         folder: &Path,
         own: &'a Path,
         head: &str,
+        reuse_index: bool,
     ) -> Result<Self> {
         let mut git = Self::new(project, folder, own, &project.git_folder.join("objects"))?;
         git.count_only = true;
@@ -146,13 +316,11 @@ impl<'a> Fenced<'a> {
             }
         }
         let index = own.join("index");
-        if index.symlink_metadata().is_ok_and(|data| data.is_file())
-            && let Ok(mut index) = File::open(index)
+        if reuse_index
+            && index.symlink_metadata().is_ok_and(|data| data.is_file())
+            && let Ok(index) = File::open(index)
         {
-            let modified = index.metadata()?.modified()?;
-            let mut copy = File::create(git.file("index"))?;
-            std::io::copy(&mut index, &mut copy)?;
-            copy.set_modified(modified)?;
+            copy_index(index, &git.file("index"))?;
         }
         Ok(git)
     }
@@ -423,13 +591,17 @@ pub async fn mark_submodules(own: &Path, index: &Path, start: &str, skip: bool) 
         let submodules: HashSet<_> = parts(&tree).filter_map(git::gitlink_path).collect();
         to_see.extend(others.into_iter().filter(|path| submodules.contains(path)));
     }
+    let mut commands = Vec::new();
     for (mark, paths) in [("--skip-worktree", to_skip), ("--no-skip-worktree", to_see)] {
         if !paths.is_empty() {
             let mut list = paths.join(&0);
             list.push(0);
-            let args = ["update-index", mark, "-z", "--stdin"];
-            run(&args, Input::Text(list)).await?;
+            let args = vec!["update-index", mark, "-z", "--stdin"];
+            commands.push((args, Input::Text(list)));
         }
+    }
+    if !commands.is_empty() {
+        rewrite_index(&git, own, index, what, commands).await?;
     }
     Ok(found)
 }
@@ -480,7 +652,7 @@ pub async fn changed_files(
     start: &str,
     head: &str,
 ) -> Result<u32> {
-    let git = Fenced::for_count(project, folder, own, head).await?;
+    let git = Fenced::for_count(project, folder, own, head, true).await?;
     // The copied index is only a shortcut for the files whose stat data
     // already matches HEAD. A split index, for example, needs a fresh copy.
     let script = r#"{ "$0" read-tree -i --reset "$2" ||
@@ -529,6 +701,45 @@ pub async fn changed_files(
     Ok(u32::try_from(names.len()).unwrap_or(u32::MAX))
 }
 
+/// Reads the worktree against a fresh index for the saved commit.
+pub async fn commit_file_differences(
+    project: &Project,
+    folder: &Path,
+    own: &Path,
+    commit: &str,
+) -> Result<BTreeMap<PathBuf, &'static str>> {
+    let git = Fenced::for_count(project, folder, own, commit, false).await?;
+    let script = r#""$0" read-tree -i --reset "$1" &&
+        "$0" update-index -q --refresh --ignore-submodules &&
+        "$0" diff-files --name-status --no-renames --ignore-submodules=none -z &&
+        printf '\0' &&
+        "$0" ls-files -o --exclude-standard -z"#;
+    let output = git.read(READ, script, &[commit]).await?;
+    let mut rows = output.split(|byte| *byte == 0);
+    let mut files = BTreeMap::new();
+    let bad_format = || problem(READ, b"Git returned an incomplete list of changed files");
+    loop {
+        let status = rows.next().ok_or_else(bad_format)?;
+        if status.is_empty() {
+            break;
+        }
+        let path = rows
+            .next()
+            .filter(|path| !path.is_empty())
+            .ok_or_else(bad_format)?;
+        let kind = if status == b"D" { "deleted" } else { "changed" };
+        files.insert(PathBuf::from(OsStr::from_bytes(path)), kind);
+    }
+    for path in rows.filter(|path| !path.is_empty()) {
+        let (path, status) = match path.strip_suffix(b"/") {
+            Some(path) => (path, "Git project"),
+            None => (path, "new"),
+        };
+        files.insert(PathBuf::from(OsStr::from_bytes(path)), status);
+    }
+    Ok(files)
+}
+
 /// What is still in the workspace, but not in the commit of a run.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct LeftOut {
@@ -564,16 +775,13 @@ pub async fn look_with<'a>(
         .collect();
     let above_submodules: HashSet<_> = submodules.iter().flat_map(|path| parents(path)).collect();
     let git = Fenced::new(project, folder, own, store.objects())?;
-    match fs::copy(own.join("index"), git.file("index")) {
-        Ok(_) => {
+    match File::open(own.join("index")) {
+        Ok(index) => {
+            copy_index(index, &git.file("index"))?;
             // Nothing ran in the fence yet. We look at submodules ourselves.
             mark_submodules(own, &git.file("index"), start, false).await?;
-            // Git looks closer at files that are as new as the index.
-            let time = own.join("index").metadata()?.modified()?;
-            let copy = File::options().write(true).open(git.file("index"))?;
-            copy.set_modified(time)?;
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
     // The old index only saves time. The commit before counts. An empty part
@@ -1084,6 +1292,10 @@ const LARGE_LIST: &str = "essorun-large";
 fn stamp(folder: &Path, path: &[u8]) -> Option<String> {
     let path = folder.join(OsStr::from_bytes(path));
     let data = path.symlink_metadata().ok()?;
+    large_stamp(&data)
+}
+
+pub(super) fn large_stamp(data: &Metadata) -> Option<String> {
     let (size, number) = (data.len(), data.ino());
     let time = (data.ctime(), data.ctime_nsec());
     (data.is_file() && size > LARGEST).then(|| format!("{size} {number} {} {}", time.0, time.1))
@@ -1119,14 +1331,14 @@ fn line_number(text: &[u8]) -> Option<u64> {
 /// The files that were copied from the user's folder. The same file can also
 /// have a second name: a hard link, or on the Mac one with other capital letters
 /// or another way to write an umlaut.
-struct Copied {
+pub(super) struct Copied {
     folder: PathBuf,
     names: HashSet<Vec<u8>>,
     places: HashSet<(u64, u64)>,
 }
 
 impl Copied {
-    fn of(own: &Path, folder: &Path) -> Result<Self> {
+    pub(super) fn of(own: &Path, folder: &Path) -> Result<Self> {
         let names: HashSet<Vec<u8>> = copied(own)?.into_iter().collect();
         let places = names.iter().filter_map(|path| Self::place(folder, path));
         Ok(Self {
@@ -1142,7 +1354,7 @@ impl Copied {
         (!data.is_dir()).then(|| (data.dev(), data.ino()))
     }
 
-    fn has(&self, path: &[u8]) -> bool {
+    pub(super) fn has(&self, path: &[u8]) -> bool {
         let is_same = |place| self.places.contains(&place);
         self.names.contains(path)
             || (!self.places.is_empty() && Self::place(&self.folder, path).is_some_and(is_same))
@@ -1184,9 +1396,7 @@ impl Staged<'_> {
         if only_known_filters(&Git::new(&project.git_folder)).await? {
             return self.git.adopt_index(what, commit).await;
         }
-        let args = ["read-tree", "-i", "--reset", commit];
-        Git::new(self.git.own).run(what, &args).await?;
-        Ok(())
+        reset_index(self.git.own, commit).await
     }
 
     /// Brings the new objects into the project. Git checks each of them, and
@@ -1216,6 +1426,51 @@ impl Staged<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_orphaned_index_lock_can_be_taken_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("index.lock");
+        let guard = folder.path().join("essorun-index-lock");
+        fs::write(&guard, "Essorun index lock\n").unwrap();
+        fs::hard_link(&guard, &path).unwrap();
+        // A killed process leaves the link but releases its advisory lock.
+        let lock = IndexLock::take(path.clone()).await.unwrap();
+        assert!(path.exists());
+        drop(lock);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_foreign_index_lock_is_reported_and_left_in_place() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("index.lock");
+        fs::write(&path, "Essorun index lock\n").unwrap();
+        let error = reset_index(folder.path(), "HEAD").await.unwrap_err();
+        assert!(error.to_string().contains("index.lock"), "{error}");
+        assert_eq!(fs::read_to_string(path).unwrap(), "Essorun index lock\n");
+    }
+
+    #[tokio::test]
+    async fn another_rewrite_waits_for_the_live_index_lock() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("index.lock");
+        let first = IndexLock::take(path.clone()).await.unwrap();
+        recover_index_lock(folder.path()).unwrap();
+        assert!(path.exists());
+        let mut next = std::pin::pin!(IndexLock::take(path.clone()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut next)
+                .await
+                .is_err()
+        );
+        assert!(path.exists());
+        drop(first);
+        let next = next.await.unwrap();
+        assert!(path.exists());
+        drop(next);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn a_filter_that_fails_is_named() {

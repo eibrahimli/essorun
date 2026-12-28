@@ -56,6 +56,8 @@ pub enum TurnEnd {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolStep {
     pub id: String,
+    /// The programmatic name, separate from the title shown to the user.
+    pub name: Option<String>,
     /// A short description, for example the command.
     pub title: Option<String>,
     /// `read`, `edit`, `execute` and so on.
@@ -129,6 +131,8 @@ pub struct PermissionChoice {
 pub struct PermissionAsk {
     pub step: ToolStep,
     pub choices: Vec<PermissionChoice>,
+    /// The prompt in progress when this question arrived for its conversation.
+    pub turn: Option<u64>,
     responder: Option<Box<Responder<acp::RequestPermissionResponse>>>,
 }
 
@@ -136,6 +140,7 @@ impl PermissionAsk {
     pub(crate) fn new(
         request: acp::RequestPermissionRequest,
         responder: Responder<acp::RequestPermissionResponse>,
+        turn: Option<u64>,
     ) -> Self {
         // "Always allow" is left out: some agents then write a lasting rule into
         // the user's own settings, which also counts outside Essorun.
@@ -159,6 +164,7 @@ impl PermissionAsk {
         Self {
             step: update_to_step(request.tool_call),
             choices,
+            turn,
             responder: Some(Box::new(responder)),
         }
     }
@@ -243,6 +249,8 @@ struct GuardState {
     on: bool,
     narrowed: bool,
     busy: bool,
+    turn: u64,
+    prompting: Option<String>,
 }
 
 impl Guard {
@@ -276,7 +284,21 @@ impl Guard {
     }
 
     pub fn end(&self) {
-        self.state().busy = false;
+        let mut state = self.state();
+        state.busy = false;
+        state.prompting = None;
+    }
+
+    pub fn prompt(&self, session: &str) -> u64 {
+        let mut state = self.state();
+        state.turn += 1;
+        state.prompting = Some(session.into());
+        state.turn
+    }
+
+    pub fn turn_of(&self, session: &str) -> Option<u64> {
+        let state = self.state();
+        (state.prompting.as_deref() == Some(session)).then_some(state.turn)
     }
 
     pub fn check_settings(&self, settings: &[Setting]) -> bool {
@@ -333,6 +355,7 @@ impl Events {
             }
             acp::SessionUpdate::ToolCall(call) => AgentEvent::Tool(ToolStep {
                 id: call.tool_call_id.0.to_string(),
+                name: call.name,
                 title: Some(call.title),
                 kind: Some(tool_kind(call.kind)),
                 state: Some(tool_state(call.status)),
@@ -380,6 +403,7 @@ pub(crate) fn update_to_step(update: acp::ToolCallUpdate) -> ToolStep {
     let fields = update.fields;
     ToolStep {
         id: update.tool_call_id.0.to_string(),
+        name: fields.name,
         title: fields.title,
         kind: fields.kind.map(tool_kind),
         state: fields.status.map(tool_state),

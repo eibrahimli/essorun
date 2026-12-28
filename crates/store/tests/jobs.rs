@@ -4,8 +4,8 @@ use std::{collections::BTreeMap, path::Path};
 
 use essorun_core::{
     api::{
-        Item, JobInfo, JobResult, JobSettings, Moment, NewSession, ProjectSettings, RunState,
-        SessionState,
+        ChangeProject, Edit, Item, JobInfo, JobResult, JobSettings, Moment, NewSession,
+        ProjectSettings, RunState, SessionState,
     },
     id::Id,
     schedule::{Clock, Repeat, Schedule, Skipped},
@@ -657,6 +657,34 @@ fn only_a_failed_last_step_can_be_repeated() {
 
 /// Since the commit failed, somebody can have changed the work.
 #[test]
+fn an_old_run_with_an_exhausted_check_and_a_saved_commit_can_retry() {
+    let (mut place, job) = Place::with_job("nightly");
+    let run = place.started(&job, at(15));
+    let fail = "The check failed 3 times.";
+    for _ in 0..3 {
+        let mut check = RunChange::to(RunState::Committing);
+        check.failed_check = true;
+        check.outcome = Some(Outcome {
+            state: RunState::Failed,
+            reason: Some(fail.into()),
+        });
+        place.set(&run, &step(SessionState::Working, check));
+    }
+    let mut failed = RunChange::because(RunState::Failed, fail);
+    failed.commit = Some("sample-commit".into());
+    place.set(&run, &step(SessionState::Failed, failed));
+    let retry = |place: &mut Place| place.store.retry_run(&run, "again", at(20)).unwrap();
+    assert!(matches!(retry(&mut place), Retried::Yes(info) if info.state == RunState::Checking));
+    assert_eq!(retry(&mut place), Retried::Busy);
+    let recovery = place.open_again(at(21));
+    assert!(recovery.resume.is_empty());
+    assert!(recovery.reopen_work.is_empty());
+    assert_eq!(place.state(&run).0, RunState::Failed);
+    assert!(matches!(retry(&mut place), Retried::Yes(info)
+        if info.commit.as_deref() == Some("sample-commit")));
+}
+
+#[test]
 fn a_failed_commit_is_repeated_from_the_check() {
     for (check, end, expected) in [
         (true, RunState::Finished, RunState::Checking),
@@ -682,6 +710,78 @@ fn a_failed_commit_is_repeated_from_the_check() {
         assert!(matches!(retried, Retried::Yes(_)));
         assert_eq!(place.state(&run).0, expected, "{end:?}");
     }
+}
+
+#[test]
+fn retry_saves_one_current_check_in_the_same_write_as_the_step() {
+    let (mut place, job) = Place::with_job("nightly");
+    let run = place.started(&job, at(15));
+    let before = place.store.details(&run).unwrap().unwrap().project;
+    let mut failed = RunChange::because(RunState::Failed, "commit failed");
+    failed.again = Some(RunState::Committing);
+    place.set(&run, &step(SessionState::Failed, failed));
+    let initial = ChangeProject {
+        project: job.project,
+        main_branch: Edit::Set("next".into()),
+        check: Edit::Set("make check".into()),
+        copy: Edit::Set(vec![".sample".into()]),
+        setup: Edit::Set("make setup".into()),
+    };
+    place.store.change_project(initial.clone()).unwrap();
+    place.open_again(at(19));
+    assert_eq!(place.store.details(&run).unwrap().unwrap().project, before);
+
+    let file = place.folder.path().join("daemon.db");
+    let race = std::sync::Barrier::new(3);
+    let replies = std::thread::scope(|scope| {
+        let retries = [(), ()].map(|()| {
+            let mut store = DaemonStore::open(&file).unwrap();
+            let (race, run) = (&race, &run);
+            scope.spawn(move || {
+                race.wait();
+                store.retry_run(run, "again", at(20)).unwrap()
+            })
+        });
+        race.wait();
+        place
+            .store
+            .change_project(ChangeProject {
+                check: Edit::Set("make verify".into()),
+                ..initial.clone()
+            })
+            .unwrap();
+        retries.map(|retry| retry.join().unwrap())
+    });
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|reply| matches!(reply, Retried::Yes(_)))
+            .count(),
+        1
+    );
+    assert!(replies.contains(&Retried::Nothing));
+    assert_eq!(place.state(&run).0, RunState::Checking);
+    let saved = place.store.details(&run).unwrap().unwrap().project;
+    assert!(matches!(
+        saved.check.as_deref(),
+        Some("make check" | "make verify")
+    ));
+    assert_eq!(
+        saved,
+        ProjectSettings {
+            check: saved.check.clone(),
+            ..before
+        }
+    );
+    place
+        .store
+        .change_project(ChangeProject {
+            check: Edit::Remove,
+            ..initial
+        })
+        .unwrap();
+    place.open_again(at(21));
+    assert_eq!(place.store.details(&run).unwrap().unwrap().project, saved);
 }
 
 /// A message to a run that waits for the user is only a talk. It neither takes the

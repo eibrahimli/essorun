@@ -1,11 +1,12 @@
 //! The page for one session.
 
+mod command;
 mod composer;
 mod history;
 mod markdown;
 mod questions;
 mod rows;
-#[cfg(test)]
+#[cfg(all(test, feature = "example"))]
 mod tests;
 
 use super::{Caption, Page, mark};
@@ -13,7 +14,7 @@ use composer::Composer;
 use essorun_blocks::{
     button::Button,
     dialog::DialogState,
-    look::{Icon, TextStyle, colours},
+    look::{Icon, TextStyle, VisibleText, colours},
     status::State,
     tool_button::ToolButton,
 };
@@ -73,6 +74,7 @@ impl Page for ConversationPage {
                     Operation::Stop(key)
                     | Operation::Drop(key)
                     | Operation::Continue(key)
+                    | Operation::RetryStart(key, _)
                     | Operation::Answer(key, _)
                     | Operation::Set(key, _),
                 ) if *key == page.key => {}
@@ -89,9 +91,9 @@ impl Page for ConversationPage {
                     }
                 }
                 Change::Catalogue => page.meet_agent(window, cx),
-                Change::Time => {}
                 _ => return,
             }
+            page.sync_composer_action(cx);
             cx.notify();
         });
         let mut page = Self {
@@ -107,6 +109,7 @@ impl Page for ConversationPage {
             _updates: updates,
         };
         page.meet_agent(window, cx);
+        page.sync_composer_action(cx);
         page
     }
 
@@ -261,26 +264,52 @@ impl ConversationPage {
         let failure = conversation.and_then(|view| view.failure.as_ref());
         let c = colours(cx);
         let line = || column().flex_none().px(px(MARGIN)).py(px(8.));
-        let content = |text| {
-            line().child(TextStyle::Text12.paragraph(text, c.text_quiet, Default::default()))
+        let content = |text: String| {
+            line().child(
+                VisibleText::new(&text)
+                    .labelled("conversation-status", TextStyle::Text12, c.text_quiet, c)
+                    .role(Role::Status)
+                    .aria_label(text)
+                    .test_support(),
+            )
         };
-        if let Some(failure) = failure {
-            return Some(content(failure.to_string()).child(
-                Button::new("retry-history", "Try again").on_click(cx.listener(
-                    |page, _, _, cx| {
+        let stopped = state
+            .machine(&self.key.machine)
+            .is_some_and(|machine| machine.not_running());
+        if stopped || failure.is_some() {
+            let words = if stopped {
+                essorun_desktop::daemon::MAC_NOT_RUNNING.into()
+            } else {
+                state.failure_words(&self.key.machine, failure?)
+            };
+            return Some(
+                content(words).child(Button::new("retry-history", "Try again").on_click(
+                    cx.listener(move |page, _, _, cx| {
                         let key = page.key.clone();
-                        page.state
-                            .update(cx, |state, cx| state.read_history(key, cx));
+                        page.state.update(cx, |state, cx| {
+                            if stopped {
+                                state.try_again(&key.machine, cx);
+                            } else {
+                                state.read_history(key, cx);
+                            }
+                        });
                         cx.notify();
-                    },
+                    }),
                 )),
-            ));
+            );
         }
         let status = self.status(cx);
         let busy = |words: &str| Some(line().child(self.busy_line(words.into(), State::Quiet, cx)));
         let words = match status {
             Some(SessionState::Preparing) => return busy("Preparing the workspace…"),
             Some(SessionState::Waiting) => return busy("Waiting for a free place…"),
+            Some(_)
+                if state
+                    .session(&self.key)
+                    .is_some_and(|row| row.session.info.archived) =>
+            {
+                "This session is archived. Sending a message brings it back."
+            }
             Some(_) if conversation.is_none_or(|view| view.history.turns.is_empty()) => {
                 let row = state.session(&self.key)?;
                 if row.session.info.newest == 0 {
@@ -304,21 +333,22 @@ impl Render for ConversationPage {
         self.sync_transcript(cx);
         self.sync_questions(cx);
         let working = status == Some(SessionState::Working);
-        let no_working_turn = self
-            .state
-            .read(cx)
-            .conversation(&self.key)
-            .is_none_or(|view| !view.history.is_working());
+        let state = self.state.read(cx);
+        let known = state
+            .session(&self.key)
+            .map_or(0, |row| row.session.info.newest);
+        // After a stop, the history can be ahead of the news that the agent still works.
+        let no_working_turn = state.conversation(&self.key).is_none_or(|view| {
+            let has_ended = (view.history.last_rest()).is_some_and(|rest| rest.number > known);
+            !view.history.is_working() && !has_ended
+        });
         let pinned = (short && question.is_some()) || (working && (short || no_working_turn));
         self.transcript.set_pinned(pinned);
         let page = cx.weak_entity();
         let measured = self.bounds;
         let scroll = self.transcript.list.clone();
         let prompt = if pinned && working && question.is_none() {
-            Some(
-                self.busy_line("Working".into(), State::Working, cx)
-                    .into_any_element(),
-            )
+            Some(self.pinned_work(cx).into_any_element())
         } else {
             question
                 .filter(|_| pinned)

@@ -2,6 +2,7 @@
 
 use super::{
     AppState, Change, Context, Draft, DraftKey, Key, MachineId, Setting, catalogue::works,
+    start_problem::sign_in_for,
 };
 use crate::{
     conversation::{Ending, Question, Rest, Turn},
@@ -9,7 +10,10 @@ use crate::{
     memory::Attempt,
 };
 use essorun_core::{
-    api::{NewSession, Problem, Reply, Request, SessionInfo, SessionState},
+    api::{
+        AgentStatus, DeleteReview, Moment, NewSession, Problem, Reply, Request, SessionInfo,
+        SessionState,
+    },
     id::Id,
 };
 use futures::{FutureExt, future::BoxFuture, select_biased};
@@ -18,7 +22,8 @@ use std::{sync::Arc, time::Duration};
 
 /// How long a message, a start or an answer is tried before it is "Not sent".
 const TRY_FOR: Duration = Duration::from_secs(6);
-const SET_FOR: Duration = Duration::from_secs(10);
+const SEND_FOR: Duration = Duration::from_secs(30);
+const LIST_WAIT: Duration = Duration::from_secs(1);
 const PAUSE: Duration = Duration::from_millis(500);
 /// The daemon ends an agent that has not stopped after ten seconds.
 const STOP_FOR: Duration = Duration::from_secs(30);
@@ -30,6 +35,8 @@ pub enum Delivery {
     Sent,
     /// The session is deleted, but the agent's own copy stays on the machine.
     DeletedExceptAgentCopy,
+    /// The session is gone, with a warning about what could not be removed.
+    DeletedWithWarning(Failure),
     NotSent(Failure),
 }
 
@@ -57,6 +64,7 @@ pub enum Operation {
     Stop(Key),
     Drop(Key),
     Continue(Key),
+    RetryStart(Key, u64),
     Set(Key, String),
     Rename(Key),
     Archive(Key),
@@ -65,50 +73,66 @@ pub enum Operation {
     SeeRun(Key),
 }
 
+impl Operation {
+    /// The session or run that received the command.
+    pub fn key(&self) -> &Key {
+        match self {
+            Self::Answer(key, _)
+            | Self::Stop(key)
+            | Self::Drop(key)
+            | Self::Continue(key)
+            | Self::RetryStart(key, _)
+            | Self::Set(key, _)
+            | Self::Rename(key)
+            | Self::Archive(key)
+            | Self::Restore(key)
+            | Self::Delete(key)
+            | Self::SeeRun(key) => key,
+        }
+    }
+}
+
 pub(super) struct SettingChange {
     value: String,
     waiting: Option<Task<()>>,
 }
 
+/// A stop request and the newest history entry known when it began.
+pub(super) struct Stop {
+    request: Id,
+    after: u64,
+}
+
 enum Call {
     Core(Request),
-    Rename(Id, String),
     SeeRun(Id),
-    DeleteChecked(Box<SessionInfo>, Option<String>),
 }
 
 impl Call {
     fn send(&self, daemon: &dyn Daemon) -> BoxFuture<'static, Result<Reply>> {
         match self {
             Self::Core(request) => daemon.request(request.clone()),
-            Self::Rename(id, title) => daemon.rename(id.clone(), title.clone()),
             Self::SeeRun(id) => daemon.mark_seen(id.clone()),
-            Self::DeleteChecked(info, work) => daemon.delete_checked(*info.clone(), work.clone()),
         }
     }
 
-    /// Whether a second try counts only once.
+    /// A stable request id identifies the same start or message on a second try.
     fn can_repeat(&self) -> bool {
-        matches!(
-            self,
-            Self::Core(Request::Start(_) | Request::Say { .. } | Request::Answer { .. })
-        )
+        matches!(self, Self::Core(Request::Start(_) | Request::Say { .. }))
     }
 
-    /// How long one try may take. An agent needs up to a minute to start and to stop.
-    fn patience(&self) -> Duration {
-        Duration::from_secs(match self {
+    fn patience(&self, daemon: &dyn Daemon) -> Option<Duration> {
+        match self {
             Self::Core(
-                Request::AgentSettings { .. }
-                | Request::Cancel { .. }
-                | Request::Continue { .. }
-                | Request::Archive { .. }
-                | Request::Delete { .. },
-            )
-            | Self::DeleteChecked(..) => 180,
-            _ if self.can_repeat() => 2,
-            _ => 10,
-        })
+                request @ (Request::Start(_) | Request::Say { .. } | Request::Answer { .. }),
+            ) => Some(
+                daemon
+                    .request_timeout(request)
+                    .map_or(SEND_FOR, |time| time.min(SEND_FOR)),
+            ),
+            Self::Core(request) => daemon.request_timeout(request),
+            Self::SeeRun(_) => Some(Duration::from_secs(10)),
+        }
     }
 }
 
@@ -129,6 +153,15 @@ impl AppState {
         self.operations.get(operation)
     }
 
+    /// A session action that is still waiting for the machine in the list.
+    pub fn pending_list_action(&self) -> Option<&Operation> {
+        self.list_waits.iter().find_map(|(operation, timer)| {
+            (timer.is_none()
+                && !matches!(operation, Operation::Delete(key) if self.deleting() == Some(key)))
+            .then_some(operation)
+        })
+    }
+
     pub fn agent_settings(
         &self,
         machine: &MachineId,
@@ -143,6 +176,20 @@ impl AppState {
             .contains(&(machine.clone(), agent.to_owned()))
     }
 
+    /// Keeps the sign-in command available until a new settings reply arrives.
+    pub fn agent_settings_sign_in(
+        &self,
+        machine: &MachineId,
+        agent: &AgentStatus,
+    ) -> Option<&'static str> {
+        let Err(Failure::Refused(Problem::Other { text })) =
+            self.agent_settings(machine, &agent.id)?
+        else {
+            return None;
+        };
+        sign_in_for(text, agent)
+    }
+
     pub fn ask_agent_settings(
         &mut self,
         machine: MachineId,
@@ -155,7 +202,7 @@ impl AppState {
         {
             return;
         }
-        let task = self.call(&machine, Call::Core(Request::AgentSettings { agent }), cx);
+        let task = self.settings_reply(&machine, agent, cx);
         cx.spawn(async move |entity, cx| {
             let result = task.await.and_then(|reply| match reply {
                 Reply::Settings(settings) => Ok(settings),
@@ -168,6 +215,15 @@ impl AppState {
             });
         })
         .detach();
+    }
+
+    pub(super) fn settings_reply(
+        &self,
+        machine: &MachineId,
+        agent: String,
+        cx: &Context<Self>,
+    ) -> Task<Result<Reply>> {
+        self.call(machine, Call::Core(Request::AgentSettings { agent }), cx)
     }
 
     pub fn say(&mut self, session: Key, text: String, cx: &mut Context<Self>) {
@@ -242,6 +298,7 @@ impl AppState {
         if text.trim().is_empty() || self.delivery(&key) == Some(&Delivery::Sending) {
             return;
         }
+        let before = self.message_position(&key);
         let again = self.unconfirmed(&key) == Some(&attempt);
         self.memory.put_draft(Draft {
             key: key.clone(),
@@ -253,12 +310,12 @@ impl AppState {
         self.set_delivery(&key, Delivery::Sending, cx);
         cx.spawn(async move |entity, cx| {
             if let Some(write) = write {
-                let failed = write.await.is_err();
+                let problem = write.await.err().map(|error| error.to_string());
                 let _ = entity.update(cx, |state, cx| {
-                    state.set_unsaved(failed, cx);
-                    if failed {
+                    if problem.is_some() {
                         state.save();
                     }
+                    state.set_unsaved(problem, cx);
                 });
             }
             let Ok(Some(task)) = entity.update(cx, |state, cx| {
@@ -269,21 +326,45 @@ impl AppState {
             };
             let result = task.await.and_then(|reply| match (&attempt, reply) {
                 (Attempt::Start { request, .. }, Reply::Session(info)) if request.id == info.id => {
-                    Ok(())
+                    Ok(Some(info))
                 }
-                (Attempt::Message { .. }, Reply::Done) => Ok(()),
+                (Attempt::Message { .. }, Reply::Done) => Ok(None),
                 _ => Err(Failure::UnexpectedReply),
             });
             let _ = entity.update(cx, |state, cx| match result {
-                Ok(()) => state.delivered(&key, &attempt, cx),
-                Err(error) => state.not_delivered(&key, &attempt, again, error, cx),
+                Ok(info) => state.delivered(&key, &attempt, info, cx),
+                Err(error) => {
+                    let busy = error == Failure::Refused(Problem::Busy);
+                    state.not_delivered(&key, &attempt, again, error, cx);
+                    if busy
+                        && let DraftKey::Session(session) = &key
+                        && state.message_position(&key) != before
+                    {
+                        state.clear_busy_messages(|key| key == session, cx);
+                    }
+                }
             });
         })
         .detach();
     }
 
+    /// Marks the session news that was known when a message was sent.
+    fn message_position(&self, draft: &DraftKey) -> Option<(SessionState, u64, Moment)> {
+        let DraftKey::Session(key) = draft else {
+            return None;
+        };
+        let info = &self.session(key)?.session.info;
+        Some((info.state, info.newest, info.changed))
+    }
+
     /// The machine has the draft. A new session takes the place of its draft.
-    fn delivered(&mut self, key: &DraftKey, attempt: &Attempt, cx: &mut Context<Self>) {
+    fn delivered(
+        &mut self,
+        key: &DraftKey,
+        attempt: &Attempt,
+        info: Option<SessionInfo>,
+        cx: &mut Context<Self>,
+    ) {
         if self.unconfirmed(key) != Some(attempt) {
             return;
         }
@@ -301,6 +382,23 @@ impl AppState {
                 machine: machine.clone(),
                 id: request.id.clone(),
             };
+            if let Some(info) = info
+                && let Some(machine) = self.machines.iter_mut().find(|one| one.id == *machine)
+            {
+                machine
+                    .sessions
+                    .entry(session.id.clone())
+                    .or_insert_with(|| super::SessionRow {
+                        key: session.clone(),
+                        since: info.changed,
+                        session: crate::daemon::Session {
+                            info,
+                            changed_files: None,
+                            mode: None,
+                        },
+                    });
+                cx.emit(Change::Catalogue);
+            }
             self.update_tabs(|tabs| tabs.started(draft, session), cx);
         }
         self.save();
@@ -360,11 +458,16 @@ impl AppState {
             })
             .collect();
         for (key, attempt) in arrived {
-            self.delivered(&key, &attempt, cx);
+            self.delivered(&key, &attempt, None, cx);
         }
     }
 
-    fn set_delivery(&mut self, key: &DraftKey, delivery: Delivery, cx: &mut Context<Self>) {
+    pub(super) fn set_delivery(
+        &mut self,
+        key: &DraftKey,
+        delivery: Delivery,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(delivery, Delivery::NotSent(_))
             && let Some(draft) = self
                 .memory
@@ -373,12 +476,39 @@ impl AppState {
                 .find(|draft| draft.key == *key)
             && draft.attempt.is_none()
         {
-            draft.not_sent = true;
+            draft.not_sent = !busy_message(key, &delivery);
             self.save();
         }
         self.deliveries.retain(|(old, _)| old != key);
         self.deliveries.push((key.clone(), delivery));
         cx.emit(Change::Draft(key.clone()));
+    }
+
+    /// Clears a busy refusal once the machine reports that the work is over.
+    pub(super) fn clear_busy_messages(
+        &mut self,
+        changed: impl Fn(&Key) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let ready: Vec<_> = self
+            .deliveries
+            .iter()
+            .filter_map(|(draft, delivery)| {
+                let DraftKey::Session(key) = draft else {
+                    return None;
+                };
+                (busy_message(draft, delivery)
+                    && changed(key)
+                    && self
+                        .session(key)
+                        .is_some_and(|row| !works(row.session.info.state)))
+                .then(|| draft.clone())
+            })
+            .collect();
+        self.deliveries.retain(|(draft, _)| !ready.contains(draft));
+        for draft in ready {
+            cx.emit(Change::Draft(draft));
+        }
     }
 
     /// Sends precisely one of the choices on the named open question.
@@ -469,6 +599,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let operation = Operation::Answer(key.clone(), question);
+        self.answers.insert((key.clone(), question), choice.clone());
         self.set_operation(operation.clone(), Delivery::Sending, cx);
         let request = Request::Answer {
             session: key.id.clone(),
@@ -487,10 +618,30 @@ impl AppState {
                         result
                     };
                     state.set_operation(operation, delivery(&result), cx);
+                    if !matches!(result, Err(Failure::NoAnswer)) {
+                        state.answers.remove(&(key, question));
+                    }
                     result
                 })
                 .unwrap_or(Err(Failure::NoAnswer))
         })
+    }
+
+    pub(super) fn confirm_answer(
+        &mut self,
+        key: &Key,
+        question: u64,
+        choice: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .answers
+            .remove(&(key.clone(), question))
+            .as_deref()
+            .is_some_and(|sent| Some(sent) == choice)
+        {
+            self.set_operation(Operation::Answer(key.clone(), question), Delivery::Sent, cx);
+        }
     }
 
     /// Where the denial of a question and its reason are.
@@ -500,7 +651,9 @@ impl AppState {
             Some(Some(_)) => Denial::Stopping,
             None => match self.delivery(&DraftKey::Denial(key.clone(), question))? {
                 Delivery::Sending => Denial::Sending,
-                Delivery::Sent | Delivery::DeletedExceptAgentCopy => Denial::Sent,
+                Delivery::Sent
+                | Delivery::DeletedExceptAgentCopy
+                | Delivery::DeletedWithWarning(_) => Denial::Sent,
                 Delivery::NotSent(error) => Denial::NotSent(error.clone()),
             },
         })
@@ -562,11 +715,11 @@ impl AppState {
         }
     }
 
-    /// Whether the work that asked has ended. Later work is never stopped for it.
-    fn is_over(&self, key: &Key, question: u64) -> bool {
+    /// Whether the history shows an end to work after this entry.
+    fn is_over(&self, key: &Key, entry: u64) -> bool {
         self.conversation(key)
             .and_then(|view| view.history.last_rest())
-            .is_some_and(|rest| rest.number > question)
+            .is_some_and(|rest| rest.number > entry)
     }
 
     /// The history says when the agent has stopped, also when the reply gets lost.
@@ -642,12 +795,65 @@ impl AppState {
     }
 
     pub fn stop(&mut self, key: Key, cx: &mut Context<Self>) {
-        self.operate(
+        let operation = Operation::Stop(key.clone());
+        if self.operation(&operation) == Some(&Delivery::Sending) {
+            return;
+        }
+        let news = self.session(&key).map_or(0, |row| row.session.info.newest);
+        let history = self
+            .conversation(&key)
+            .map_or(0, |view| view.history.newest());
+        let request = Id::random();
+        self.stops.insert(
+            key.clone(),
+            Stop {
+                request: request.clone(),
+                after: news.max(history),
+            },
+        );
+        self.set_operation(operation.clone(), Delivery::Sending, cx);
+        let task = self.call(
             &key.machine,
-            Operation::Stop(key.clone()),
-            Call::Core(Request::Cancel { session: key.id }),
+            Call::Core(Request::Cancel {
+                session: key.id.clone(),
+            }),
             cx,
         );
+        cx.spawn(async move |entity, cx| {
+            let result = done(task.await);
+            let _ = entity.update(cx, |state, cx| {
+                if state
+                    .stops
+                    .get(&key)
+                    .is_none_or(|stop| stop.request != request)
+                {
+                    return;
+                }
+                state.set_operation(operation, delivery(&result), cx);
+                if let Err(error) = result
+                    && error != Failure::NoAnswer
+                {
+                    for question in state.stopping(&key) {
+                        state.keep_reason(key.clone(), question, error.clone(), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Clears a stop when the ordered history shows that its work ended.
+    pub(super) fn confirm_stop(&mut self, key: &Key, cx: &mut Context<Self>) {
+        if self
+            .stops
+            .get(key)
+            .is_some_and(|stop| self.is_over(key, stop.after))
+        {
+            self.stops.remove(key);
+            let operation = Operation::Stop(key.clone());
+            self.operations.remove(&operation);
+            cx.emit(Change::Operation(operation));
+        }
     }
 
     /// Drops waiting messages when the session is at rest.
@@ -674,6 +880,25 @@ impl AppState {
             Call::Core(Request::Continue { session: key.id }),
             cx,
         );
+    }
+
+    pub(super) fn retry_failed_start(&mut self, key: Key, entry: u64, cx: &mut Context<Self>) {
+        self.operate(
+            &key.machine,
+            Operation::RetryStart(key.clone(), entry),
+            Call::Core(Request::Continue { session: key.id }),
+            cx,
+        );
+    }
+
+    /// Reads the current title and state for a new delete review.
+    pub fn read_delete_review(&self, key: &Key, cx: &Context<Self>) -> Task<Result<Reply>> {
+        let request = Request::Read {
+            session: key.id.clone(),
+            after: 0,
+            most: 1,
+        };
+        self.call(&key.machine, Call::Core(request), cx)
     }
 
     pub fn set(&mut self, key: Key, setting: &Setting, value: String, cx: &mut Context<Self>) {
@@ -704,16 +929,9 @@ impl AppState {
             }),
             cx,
         );
-        let deadline = cx.background_executor().timer(SET_FOR);
         let pending = operation.clone();
         let waiting = cx.spawn(async move |entity, cx| {
-            let answer = async { done(call.await) }.fuse();
-            let timeout = deadline.fuse();
-            futures::pin_mut!(answer, timeout);
-            let result = select_biased! {
-                result = answer => result,
-                () = timeout => Err(Failure::NoAnswer),
-            };
+            let result = done(call.await);
             let _ = entity.update(cx, |state, cx| {
                 state.finish_setting(pending, delivery(&result), cx);
             });
@@ -729,7 +947,10 @@ impl AppState {
     }
 
     fn finish_setting(&mut self, operation: Operation, delivery: Delivery, cx: &mut Context<Self>) {
-        if delivery == Delivery::NotSent(Failure::NoAnswer) {
+        if matches!(
+            delivery,
+            Delivery::NotSent(Failure::NoAnswer | Failure::UnexpectedReply)
+        ) {
             if let Some(change) = self.setting_changes.get_mut(&operation) {
                 change.waiting.take();
             }
@@ -783,7 +1004,10 @@ impl AppState {
         self.operate(
             &key.machine,
             Operation::Rename(key.clone()),
-            Call::Rename(key.id, title),
+            Call::Core(Request::Rename {
+                session: key.id,
+                title,
+            }),
             cx,
         );
     }
@@ -807,6 +1031,13 @@ impl AppState {
     }
 
     pub fn mark_run_seen(&mut self, key: Key, cx: &mut Context<Self>) {
+        if !self.machine(&key.machine).is_some_and(|machine| {
+            machine.jobs.values().any(|job| {
+                job.seen.is_some() && job.info.last_runs.iter().any(|run| run.id == key.id)
+            })
+        }) {
+            return;
+        }
         self.operate(
             &key.machine,
             Operation::SeeRun(key.clone()),
@@ -855,7 +1086,13 @@ impl AppState {
         self.operate(
             &key.machine,
             Operation::Delete(key.clone()),
-            Call::DeleteChecked(Box::new(reviewed), unmerged),
+            Call::Core(Request::DeleteReviewed(DeleteReview {
+                session: reviewed.id,
+                title: reviewed.title,
+                state: reviewed.state,
+                archived: reviewed.archived,
+                unmerged,
+            })),
             cx,
         );
     }
@@ -876,7 +1113,8 @@ impl AppState {
                 (gone(key)
                     && matches!(
                         result,
-                        Delivery::Sending | Delivery::NotSent(Failure::NoAnswer)
+                        Delivery::Sending
+                            | Delivery::NotSent(Failure::NoAnswer | Failure::UnexpectedReply)
                     ))
                 .then(|| operation.clone())
             })
@@ -904,24 +1142,30 @@ impl AppState {
             let result = done(reply);
             let _ = entity.update(cx, |state, cx| {
                 let current = state.operation(&operation);
+                let deleting = matches!(operation, Operation::Delete(_));
+                let deleted = deleting && current == Some(&Delivery::Sent);
+                let warning = match &result {
+                    Err(failure @ Failure::Refused(problem))
+                        if deleting && (deleted || problem.to_string().starts_with(
+                            "the session is gone, but its files could not be removed completely:"
+                        )) => Some(failure.clone()),
+                    _ => None,
+                };
                 if current != Some(&Delivery::Sending)
-                    && !(copy_stays && current == Some(&Delivery::Sent))
+                    && !(deleted && (copy_stays || warning.is_some()))
                 {
                     return;
                 }
-                let shown = if copy_stays {
+                let shown = if let Some(warning) = warning {
+                    Delivery::DeletedWithWarning(warning)
+                } else if copy_stays {
                     Delivery::DeletedExceptAgentCopy
+                } else if deleting && result.is_ok() {
+                    return;
                 } else {
                     delivery(&result)
                 };
-                state.set_operation(operation.clone(), shown, cx);
-                if let (Operation::Stop(key), Err(error)) = (operation, result)
-                    && error != Failure::NoAnswer
-                {
-                    for question in state.stopping(&key) {
-                        state.keep_reason(key.clone(), question, error.clone(), cx);
-                    }
-                }
+                state.set_operation(operation, shown, cx);
             });
         })
         .detach();
@@ -929,11 +1173,14 @@ impl AppState {
 
     /// Forgets what was said before the state changed, and a stop when the work is `over`.
     pub(super) fn forget_work(&mut self, over: bool, changed: impl Fn(&Key) -> bool) {
+        if over {
+            self.stops.retain(|key, _| !changed(key));
+        }
         self.operations
             .retain(|operation, delivery| match operation {
                 Operation::Stop(key) => !changed(key) || !over,
                 Operation::Drop(key) => !changed(key),
-                Operation::Continue(key) => !changed(key) || *delivery == Delivery::Sending,
+                Operation::Continue(key) => !changed(key),
                 Operation::Answer(key, _) => {
                     !changed(key) || !matches!(delivery, Delivery::NotSent(_))
                 }
@@ -942,6 +1189,31 @@ impl AppState {
     }
 
     fn set_operation(&mut self, operation: Operation, delivery: Delivery, cx: &mut Context<Self>) {
+        if delivery == Delivery::Sending
+            && matches!(
+                operation,
+                Operation::Rename(_)
+                    | Operation::Archive(_)
+                    | Operation::Restore(_)
+                    | Operation::Delete(_)
+                    | Operation::SeeRun(_)
+            )
+        {
+            let timer = cx.background_executor().timer(LIST_WAIT);
+            let pending = operation.clone();
+            let task = cx.spawn(async move |entity, cx| {
+                timer.await;
+                let _ = entity.update(cx, |state, cx| {
+                    if let Some(wait) = state.list_waits.get_mut(&pending) {
+                        wait.take();
+                        cx.emit(Change::Operation(pending));
+                    }
+                });
+            });
+            self.list_waits.insert(operation.clone(), Some(task));
+        } else {
+            self.list_waits.remove(&operation);
+        }
         self.operations.insert(operation.clone(), delivery);
         cx.emit(Change::Operation(operation));
     }
@@ -954,6 +1226,11 @@ impl AppState {
             request(daemon, call, executor).await
         })
     }
+}
+
+fn busy_message(key: &DraftKey, delivery: &Delivery) -> bool {
+    matches!(key, DraftKey::Session(_))
+        && *delivery == Delivery::NotSent(Failure::Refused(Problem::Busy))
 }
 
 fn denied(ask: &Question) -> bool {
@@ -1023,20 +1300,26 @@ async fn request(
     let end = executor.now() + TRY_FOR;
     let mut failure = Failure::Offline;
     loop {
-        let answer = call.send(daemon.as_ref()).fuse();
-        let timeout = executor.timer(call.patience()).fuse();
-        futures::pin_mut!(answer, timeout);
-        let result = select_biased! {
-            reply = answer => reply,
-            () = timeout => Err(Failure::NoAnswer),
+        let answer = call.send(daemon.as_ref());
+        let result = if let Some(patience) = call.patience(daemon.as_ref()) {
+            let answer = answer.fuse();
+            let timeout = executor.timer(patience).fuse();
+            futures::pin_mut!(answer, timeout);
+            select_biased! {
+                reply = answer => reply,
+                () = timeout => Err(Failure::NoAnswer),
+            }
+        } else {
+            answer.await
         };
         let result = match result {
             Ok(Reply::Problem(problem)) => Err(Failure::Refused(problem)),
             other => other,
         };
         match result {
-            Err(Failure::Offline) => {}
-            Err(Failure::NoAnswer) => failure = Failure::NoAnswer,
+            Err(Failure::Offline)
+                if call.can_repeat() || matches!(call, Call::Core(Request::Answer { .. })) => {}
+            Err(Failure::NoAnswer) if call.can_repeat() => failure = Failure::NoAnswer,
             Err(Failure::Refused(problem))
                 if failure == Failure::NoAnswer
                     && matches!(call, Call::Core(Request::Start(_) | Request::Say { .. }))
@@ -1046,7 +1329,7 @@ async fn request(
             }
             other => return other,
         }
-        if !call.can_repeat() || executor.now() + PAUSE >= end {
+        if executor.now() + PAUSE >= end {
             return Err(failure);
         }
         executor.timer(PAUSE).await;

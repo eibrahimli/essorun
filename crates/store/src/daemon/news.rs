@@ -105,23 +105,35 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::{daemon::DaemonStore, file::Safety};
+    use crate::{
+        daemon::{DaemonStore, to_json},
+        file::Safety,
+    };
 
     #[test]
     fn copy_bookkeeping_does_not_make_session_news() {
-        use essorun_core::api::Moment;
+        use essorun_core::api::{Moment, ProjectSettings};
 
         let dir = tempfile::tempdir().unwrap();
         let mut store = DaemonStore::open(&dir.path().join("store")).unwrap();
         let id = Id::random();
         store
             .change(Safety::Soon, |db| {
-                db.execute("INSERT INTO projects VALUES ('p', '{}')", [])?;
+                let settings = ProjectSettings {
+                    name: "p".into(),
+                    folder: "/sample".into(),
+                    main_branch: Some("main".into()),
+                    copy: Vec::new(),
+                    setup: None,
+                    check: None,
+                };
+                let settings = to_json(&settings)?;
+                db.execute("INSERT INTO projects VALUES ('p', ?)", [&settings])?;
                 db.execute(
                     "INSERT INTO sessions (id, project, agent, title, state, created, changed,
-                    branch, workspace, settings, newest)
-                 VALUES (?, 'p', 'codex', 'test', 'ready', 0, 0, 'main', '/sample', '{}', 1)",
-                    [id.as_str()],
+                    branch, workspace, settings, newest, project_settings)
+                 VALUES (?, 'p', 'codex', 'test', 'ready', 0, 0, 'main', '/sample', '{}', 1, ?)",
+                    [id.as_str(), &settings],
                 )?;
                 Ok(())
             })
@@ -161,11 +173,23 @@ mod tests {
         let id = Id::random();
         store
             .change(Safety::Soon, |db| {
-                db.execute("INSERT INTO projects VALUES ('p', '{}')", [])?;
+                let settings = essorun_core::api::ProjectSettings {
+                    name: "p".into(),
+                    folder: "/sample".into(),
+                    main_branch: Some("main".into()),
+                    copy: Vec::new(),
+                    setup: None,
+                    check: None,
+                };
+                db.execute(
+                    "INSERT INTO projects VALUES ('p', ?)",
+                    [to_json(&settings)?],
+                )?;
                 db.execute(
                     "INSERT INTO sessions (id, project, agent, title, state, created, changed,
-                    branch, workspace, settings)
-                 VALUES (?, 'p', 'codex', 'before', 'ready', 0, 0, 'main', '/sample', '{}')",
+                    branch, workspace, settings, project_settings)
+                 VALUES (?, 'p', 'codex', 'before', 'ready', 0, 0, 'main', '/sample', '{}',
+                    (SELECT settings FROM projects WHERE name = 'p'))",
                     [id.as_str()],
                 )?;
                 Ok(())

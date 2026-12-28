@@ -562,6 +562,21 @@ async fn a_device_can_start_a_job_answer_its_question_and_cancel() {
         device.order(&daemon, Request::Projects).await,
         Reply::Projects(_)
     ));
+    assert_eq!(
+        device
+            .order(
+                &daemon,
+                Request::ChangeProject(essorun_core::api::ChangeProject {
+                    project: "my-app".into(),
+                    check: essorun_core::api::Edit::Set("test".into()),
+                    ..Default::default()
+                })
+            )
+            .await,
+        Reply::Problem(essorun_core::api::Problem::NotApplied {
+            text: "manage project folders on the machine that owns them".into()
+        })
+    );
     assert!(matches!(
         device
             .order(

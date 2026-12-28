@@ -27,7 +27,9 @@ pub struct Request {
     title: SharedString,
     question: SharedString,
     command: SharedString,
+    folder: Option<SharedString>,
     change: SharedString,
+    source: SharedString,
 }
 
 impl Request {
@@ -42,13 +44,27 @@ impl Request {
             title: title.into(),
             question: question.into(),
             command: command.into(),
+            folder: None,
             change: SharedString::default(),
+            source: SharedString::default(),
         }
+    }
+
+    /// The folder shown on its own line after the command.
+    pub fn folder(mut self, folder: impl Into<SharedString>) -> Self {
+        self.folder = Some(folder.into());
+        self
     }
 
     /// The files and the new text, which the user reads after the command.
     pub fn change(mut self, change: impl Into<SharedString>) -> Self {
         self.change = change.into();
+        self
+    }
+
+    /// Require a fresh review when the source changes, even if it reads the same.
+    pub fn source(mut self, source: impl Into<SharedString>) -> Self {
+        self.source = source.into();
         self
     }
 
@@ -103,6 +119,8 @@ pub struct Permission {
     id: ElementId,
     request: Request,
     labels: Labels,
+    deny_description: Option<SharedString>,
+    allow_description: Option<SharedString>,
     state: PermissionState,
     answer: SendAnswer,
     only: Option<Answer>,
@@ -113,6 +131,7 @@ pub struct Permission {
     in_place_since: Rc<Cell<Option<Instant>>>,
     review: Option<CommandReview>,
     focus: Option<CardFocus>,
+    full_width: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -145,6 +164,8 @@ impl Permission {
             id: id.into(),
             request,
             labels,
+            deny_description: None,
+            allow_description: None,
             state,
             answer: Rc::new(answer),
             only: None,
@@ -155,7 +176,25 @@ impl Permission {
             in_place_since: Rc::default(),
             review: None,
             focus: None,
+            full_width: false,
         }
+    }
+
+    /// Lets the conversation column set the width of the card.
+    pub fn full_width(mut self) -> Self {
+        self.full_width = true;
+        self
+    }
+
+    /// The agent's words for shortened action labels.
+    pub fn answer_descriptions(
+        mut self,
+        deny: Option<SharedString>,
+        allow: Option<SharedString>,
+    ) -> Self {
+        self.deny_description = deny;
+        self.allow_description = allow;
+        self
     }
 
     /// The caller opens its menu at the event and closes it on Escape.
@@ -186,6 +225,18 @@ impl Permission {
         state: PermissionState,
         cx: &mut Context<Self>,
     ) {
+        let state = if self.request != request
+            && matches!(
+                state,
+                PermissionState::NotSent {
+                    answer: Answer::Allow,
+                    ..
+                }
+            ) {
+            PermissionState::Waiting
+        } else {
+            state
+        };
         if self.request != request
             || (state == PermissionState::Waiting && self.state != PermissionState::Waiting)
         {
@@ -275,22 +326,36 @@ impl Permission {
         .top_0()
         .left_0()
         .size_full()
-        .max_w(CARD_WIDTH)
+        .when(!self.full_width, |tracker| tracker.max_w(CARD_WIDTH))
     }
 
-    /// The command, the change or both.
+    /// Everything the user must review before allowing the request.
     fn texts(&self) -> Vec<VisibleText> {
         let Request {
-            command, change, ..
+            command,
+            folder,
+            change,
+            ..
         } = &self.request;
         let mut texts = Vec::new();
         if !command.trim().is_empty() {
             texts.push(VisibleText::new(command));
         }
+        texts.extend(folder.iter().map(|folder| VisibleText::new(folder)));
         if !change.trim().is_empty() {
             texts.push(VisibleText::lines(change));
         }
         texts
+    }
+
+    fn answer_button(&self, answer: Answer) -> Button {
+        let (id, label, description) = match answer {
+            Answer::Deny => ("deny", &self.labels.deny, &self.deny_description),
+            Answer::Allow => ("allow", &self.labels.allow, &self.allow_description),
+        };
+        Button::new(id, label.clone())
+            .when_some(description.clone(), Button::description)
+            .when(answer == Answer::Allow, Button::main)
     }
 
     fn command_at_end(&self) -> bool {
@@ -367,6 +432,7 @@ impl Permission {
             State::NeedsYou,
             c,
         )
+        .when(self.full_width, |card| card.max_w_full())
         .child(
             div()
                 .child(heading(title, State::NeedsYou, c).child(more))
@@ -391,12 +457,7 @@ impl Permission {
                                 .into_iter()
                                 .filter(|answer| self.only.is_none_or(|only| only == *answer))
                                 .map(|answer| {
-                                    let (id, label) = match answer {
-                                        Answer::Deny => ("deny", self.labels.deny.clone()),
-                                        Answer::Allow => ("allow", self.labels.allow.clone()),
-                                    };
-                                    Button::new(id, label)
-                                        .when(answer == Answer::Allow, Button::main)
+                                    self.answer_button(answer)
                                         .disabled(
                                             disabled
                                                 || (answer == Answer::Allow
@@ -457,19 +518,17 @@ impl Render for Permission {
                     self.id.clone(),
                     self.request.title.clone(),
                     self.request.question.clone(),
-                    if self.request.command.is_empty() {
-                        self.request.change.clone()
-                    } else {
-                        self.request.command.clone()
-                    },
+                    "",
                     self.labels.retry.clone(),
                 )
+                .when(self.full_width, Problem::full_width)
+                .review_texts(self.texts())
                 .command_label(self.labels.command.clone())
                 .not_sent(title.clone(), detail.clone())
                 .disabled(self.pause != Pause::Ready)
                 .when(answer == Answer::Allow && self.only.is_none(), |card| {
                     card.other(
-                        Button::new("deny", self.labels.deny.clone())
+                        self.answer_button(Answer::Deny)
                             .disabled(self.pause != Pause::Ready)
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 if !event.first_focus()
@@ -1166,6 +1225,40 @@ mod tests {
             events.answers.borrow().last(),
             Some(&("first".into(), Answer::Deny))
         );
+    }
+
+    #[test]
+    fn a_changed_request_has_to_be_reviewed_before_it_can_be_allowed_again() {
+        let (mut hidden, page, events) = open(640., COMMAND);
+        ready(&mut hidden);
+        hidden.update(|window, cx| window.click("allow", cx));
+        hidden.update(|window, cx| {
+            let card = page.read(cx).card.clone();
+            let state = PermissionState::NotSent {
+                answer: Answer::Allow,
+                title: "Not sent".into(),
+                detail: "The machine is offline.".into(),
+            };
+            card.update(cx, |view, cx| {
+                view.set_state(&request("first", COMMAND), state.clone(), cx);
+                view.set_request(
+                    request("first", "git status").folder("in /another/folder"),
+                    state,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("retry").is_none());
+            assert_eq!(
+                window.find("command").description(),
+                Some("git status\nin /another/folder")
+            );
+            window.click("allow", cx);
+            assert_eq!(events.answers.borrow().len(), 1);
+        });
+        ready(&mut hidden);
+        hidden.update(|window, cx| window.click("allow", cx));
+        assert_eq!(events.answers.borrow().len(), 2);
     }
 
     #[test]

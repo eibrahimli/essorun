@@ -161,6 +161,24 @@ These settings stay on this machine and are [never read from the project](decisi
 
 Git submodule folders stay empty in a new workspace. The setup command cannot fill them with `git submodule update`.
 
+## Change a project
+
+```
+essorun project change my-app --setup "pnpm install"
+```
+
+Run this on the machine that owns the project. Give one or more options. The command prints the saved settings. The project keeps its name, folder, sessions and jobs.
+
+- Use `--copy FILE` once for each file in the new list. It replaces the whole list. Use `--no-copy` to clear it.
+- Use `--setup COMMAND` or `--check COMMAND` to set a command. Use `--no-setup` or `--no-check` to remove it. New runs of a job that asks for a check finish without a check if the command is gone.
+- Use `--main-branch BRANCH` to choose the branch or `--no-main-branch` to find it again, as with `project add`. Both options need the saved project folder and a branch that Git knows. You can edit the copy list, setup or check while the folder is unavailable.
+
+Each session or job run keeps the settings that were saved when it started. That includes a session still waiting for its workspace or running setup. A ready workspace keeps its files and branch. The next session or run uses the new settings.
+
+A run keeps its saved check command across attempts and daemon restarts. [`job retry`](#plan-a-job) saves the project's current check command for that run. A run that publishes uses its saved remote and pull request base. Essorun checks the remote's current Git settings for that run before pushing or opening a pull request. On upgrade, existing sessions and runs take the project settings saved at that time and keep any publishing destination they already saved.
+
+The warning before deletion counts commits that no other local or remote-tracking branch contains. It also counts changed files in the workspace. For a pushed branch, job removal checks the saved destination against the project's current Git settings. If it cannot verify that the branch is safe to remove, it leaves it on the remote.
+
 ## Work with an agent
 
 ```
@@ -194,6 +212,15 @@ essorun open 4f7a
 - `rename` changes the name shown in Essorun. The Git branch and folder keep their names.
 - `delete` removes the conversation and tries to remove the agent's copy. In a separate worktree it also removes the folder and branch, after checking for unmerged work. Use `--anyway` to confirm that loss. For a session in the project's folder, the folder, branch and changes stay in place. [Codex can keep old text](open-questions.md) in unused parts of its database files for a while.
 
+### Answer after the agent has finished
+
+If the agent finishes its turn with a question open, the session still shows **Needs you**. You can answer hours later, even after Essorun restarts. The agent's program closes while you wait.
+
+- You can answer on another computer with `--machine`. If the result is uncertain, use the saved ID with `retry-saved`. The session history shows the recorded choice.
+- If you allow it, Essorun asks the agent to try the work again if it still needs to. If the agent asks for the same permission during that reply, Essorun gives your answer once. The history shows the message and the automatic answer. If Essorun restarts after saving the retry message, any questions in that reply go to you.
+- If you refuse it, Essorun saves the answer without starting the agent. When several questions wait, you can answer them in any order. Essorun sends one message after the last answer if you allowed anything.
+- A new message closes the questions as unanswered and goes to the agent. `cancel` also closes them. `continue` leaves them open and asks you to answer. Archiving hides the session and keeps its questions. Deleting the session removes them with the history.
+
 ### Attach pictures and files
 
 ```
@@ -223,14 +250,15 @@ essorun runs nightly
 - **`--check`** runs the check command of the project when the agent is done. It runs in the workspace, so it can pass because of a file that is not in the commit. When it fails, the agent tries to repair its work. After three failed checks the run has failed, and its work is still committed.
 - When the agent changed nothing, there is no check, no commit and no pull request.
 - The agent can ask you something, as in every session. Then the run waits for your answer.
+- A run with a late question waits before it checks, commits or opens a pull request. After a late Yes, the agent goes on in the same run. If all the late answers are No, the run takes its next step. A new message or `cancel` stops the run until you use `continue`.
 
 | You want to | Command |
 | --- | --- |
 | Start a run now | `essorun job run nightly` |
 | Start no new runs for a while | `essorun job pause nightly` |
 | Go on with it | `essorun job resume nightly` |
-| Repeat the last step of the newest run, for example when `gh` was not signed in | `essorun job retry nightly` |
-| Repeat the last step of another run, also when its job is removed | `essorun job retry 4f7a` |
+| Retry the newest run, for example after all checks failed or when `gh` was not signed in | `essorun job retry nightly` |
+| Retry another run, also when its job is removed | `essorun job retry 4f7a` |
 | Stop a run that works | `essorun cancel 4f7a` |
 | Let a stopped or interrupted run go on | `essorun continue 4f7a` |
 | Remove the job and stop its active run | `essorun job remove nightly` |
@@ -249,7 +277,17 @@ A run and its session have the same id. `essorun runs` and `essorun list` show i
 
 Once `cancel` answers, you can change files by hand. Those edits go into the commit when the run goes on. If the work was already committed, the history says so, and later edits stay in the workspace. You can also commit by hand in the workspace of the run. Finish every merge or rebase there before the run goes on. Do not take commits back or change them (`git reset`, `git commit --amend`) until the run is over, because Essorun can then no longer tell for every file what is work.
 
-`job retry` repeats a failed commit, push or pull request. When the commit failed and the job has a check, it begins with the check. When you stopped a run during the push, the branch or the pull request may already be there. `job retry` looks for both and never makes a second one.
+`job retry` saves the project's current check command when the retry starts. If all three checks failed and Essorun saved a commit, retry runs one check on that commit. The agent stays closed. If the check fails, the history shows its output and you can retry again. If it passes, the run finishes as checked. If the command was removed, the run finishes without a check. In either finished case, Essorun publishes the saved commit when the job asks for a pull request.
+
+The workspace for a repeated check must be on the run's branch at its saved commit, with a matching index. Ignored files such as `node_modules` can stay. Essorun remembers the files left out by setup, checks and `--copy` when the run ends, including copies the agent changed. You can retry with those files as they were saved. If something differs, retry names what to restore. Save any later work elsewhere first. If retry finds a Git project inside the workspace, move it elsewhere or ignore it in Git.
+
+Leave the workspace alone while the check runs. Files the check writes stay in the workspace. A completed check or one you stop updates the saved record. If the daemon stops during the check, the old record stays and a new retry can ask you to restore files.
+
+A run from an older daemon, or one whose file record could not be saved, needs a workspace that matches the saved commit.
+
+After a failed commit, a job that asks for a check runs the current command before committing. If the command is missing, the work is committed without a check. If the run already failed for another reason, such as the agent running out of time, the retry repeats the commit and keeps that failure. If Essorun finds the commit already saved, it uses the saved check result for that commit.
+
+A retry of a push or pull request uses the saved commit and its check result. When you stopped a run during the push, the branch or the pull request may already be there. `job retry` looks for both and never makes a second one.
 
 Essorun pushes only the commit that it made itself. When you committed something by hand in the workspace of the run, push the branch yourself, and then use `job retry`.
 

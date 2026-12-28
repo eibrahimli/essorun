@@ -93,6 +93,36 @@ fn a_number_without_a_question_is_not_sent_to_the_agent() {
     assert_eq!(machine.messages().len(), 1);
 }
 
+#[test]
+fn a_question_can_be_answered_in_open_after_the_turn_and_a_restart() {
+    let mut machine = Machine::running();
+    let id = machine
+        .session("on-late ask-network SandboxNetworkAccess example.com yes\nask-late example.com");
+    eventually("the question outlives the turn", || {
+        machine
+            .settled(&id)
+            .contains("You can still answer")
+            .then_some(())
+    });
+    machine.stop();
+    machine.start();
+
+    let list = machine.essorun(&["list"]).good();
+    assert!(list.contains("needs you"), "{list}");
+    let open = machine.settled(&id);
+    let question = number(&open, "Website access");
+    assert!(!open.contains("Nobody answered"), "{open}");
+    let answered = machine.typing(&["open", &id], "1\n").good();
+    assert!(
+        answered.contains(&format!("You answered question {question}")),
+        "{answered}"
+    );
+    eventually("the agent gets the earlier answer", || {
+        let open = machine.settled(&id);
+        (open.contains("automatically answered") && open.contains("example.com: yes")).then_some(())
+    });
+}
+
 /// What the agent writes is indented, and what Essorun says is not. So an agent
 /// cannot write a question that looks real.
 #[test]

@@ -35,6 +35,15 @@ pub struct Options {
     pub writing: bool,
 }
 
+/// What the example Mac has when the window opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Start {
+    #[default]
+    Drawn,
+    NoProjects,
+    NotRunning,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fault {
     Refuse,
@@ -57,6 +66,7 @@ pub const VISIT: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug)]
 pub enum Scene {
     Login,
+    SignIn,
     Translate,
     Styles,
     Pdf,
@@ -66,6 +76,7 @@ pub enum Scene {
 pub fn key(scene: Scene) -> Key {
     let (machine, number) = match scene {
         Scene::Login => ("vps", 1),
+        Scene::SignIn => ("vps", 90),
         Scene::Translate => ("vps", 2),
         Scene::Styles => ("mac", 3),
         Scene::Pdf => ("vps", 4),
@@ -84,15 +95,35 @@ fn id(number: u32) -> Id {
 /// The example machines share the app's clock. Tests drive them explicitly.
 pub struct Example {
     machines: [Arc<ExampleDaemon>; 2],
+    start: Start,
 }
 
 impl Example {
     pub fn new(clock: Clock, options: Options) -> Self {
+        Self::at_start(clock, options, Start::Drawn)
+    }
+
+    /// Starts with the full example or with only the Mac.
+    pub fn at_start(clock: Clock, options: Options, start: Start) -> Self {
+        let mac = ExampleDaemon::new(clock.clone(), true, options);
+        {
+            let mut state = mac.state.lock().expect("example state");
+            match start {
+                Start::Drawn => {}
+                Start::NoProjects => {
+                    state.projects.clear();
+                    state.sessions.clear();
+                    state.jobs.clear();
+                }
+                Start::NotRunning => state.line = Line::Down,
+            }
+        }
         Self {
             machines: [
-                Arc::new(ExampleDaemon::new(clock.clone(), false, options)),
-                Arc::new(ExampleDaemon::new(clock, true, options)),
+                Arc::new(ExampleDaemon::new(clock, false, options)),
+                Arc::new(mac),
             ],
+            start,
         }
     }
 
@@ -130,6 +161,7 @@ impl Example {
         self.machines
             .iter()
             .zip([("vps", "VPS"), ("mac", "Mac")])
+            .skip(usize::from(self.start != Start::Drawn))
             .map(|(daemon, (id, name))| {
                 (
                     MachineId(id.into()),
@@ -142,7 +174,7 @@ impl Example {
 
     pub fn machine(&self, id: &MachineId) -> Option<&Arc<ExampleDaemon>> {
         match id.0.as_str() {
-            "vps" => Some(&self.machines[0]),
+            "vps" if self.start == Start::Drawn => Some(&self.machines[0]),
             "mac" => Some(&self.machines[1]),
             _ => None,
         }
@@ -183,6 +215,8 @@ struct Machine {
     agent_copy_stays: bool,
     next_stop: Option<Fault>,
     line: Line,
+    settings_delay: Duration,
+    settings_problems: BTreeMap<String, Problem>,
     /// Agents that are asked for their models, and when they answer.
     visits: Vec<(Moment, String, oneshot::Sender<Reply>)>,
 }
@@ -428,9 +462,24 @@ impl Story {
 
 impl ExampleDaemon {
     fn new(clock: Clock, mac: bool, options: Options) -> Self {
+        let mut machine = fixtures::machine(mac, options);
+        if let Some(shop) = machine.projects.iter_mut().find(|one| one.name == "shop") {
+            shop.folder = if mac {
+                "~/Code/shop"
+            } else {
+                "~/projects/shop"
+            }
+            .into();
+            shop.copy = if mac {
+                vec![".env".into(), ".env.test".into()]
+            } else {
+                vec![".env".into()]
+            };
+            shop.setup = Some("npm install".into());
+        }
         Self {
             clock,
-            state: Arc::new(Mutex::new(fixtures::machine(mac, options))),
+            state: Arc::new(Mutex::new(machine)),
         }
     }
 
@@ -454,6 +503,15 @@ impl ExampleDaemon {
     /// Leaves a message that the agent did not get.
     pub fn leave_waiting(&self, session: &Id, message: &str) {
         self.story(session, |story| story.waiting = Some(message.into()));
+    }
+
+    /// Adds the failed session from the sign-in drawing to this machine.
+    pub fn show_sign_in_problem(&self) {
+        let mut machine = self.state.lock().expect("example state");
+        let story = fixtures::sign_in_problem();
+        let row = story.session.clone();
+        machine.sessions.insert(row.info.id.clone(), story);
+        machine.news(News::Session(row));
     }
 
     fn story(&self, session: &Id, change: impl FnOnce(&mut Story)) {
@@ -487,10 +545,25 @@ impl ExampleDaemon {
     fn visit(&self, agent: String) -> BoxFuture<'static, Result<Reply>> {
         let (send, receive) = oneshot::channel();
         let mut machine = self.state.lock().expect("example state");
-        let due = Moment(self.clock.now().0 + VISIT.as_millis() as i64);
+        let due = Moment(self.clock.now().0 + machine.settings_delay.as_millis() as i64);
         machine.visits.push((due, agent, send));
         machine.wake();
         async move { receive.await.map_err(|_| Failure::NoAnswer) }.boxed()
+    }
+
+    /// Makes settings take as long as they can on a real machine.
+    pub fn delay_settings(&self) {
+        self.state.lock().expect("example state").settings_delay = Duration::from_secs(60);
+    }
+
+    /// Changes what the agent reports when asked for its settings.
+    pub fn set_settings_problem(&self, agent: &str, problem: Option<Problem>) {
+        let mut machine = self.state.lock().expect("example state");
+        if let Some(problem) = problem {
+            machine.settings_problems.insert(agent.into(), problem);
+        } else {
+            machine.settings_problems.remove(agent);
+        }
     }
 
     /// Simulates a failure of the next rename.
@@ -621,7 +694,20 @@ impl Daemon for ExampleDaemon {
         receive.boxed()
     }
 
-    fn follow(&self, session: Id, after: u64) -> BoxStream<'static, Result<Entry>> {
+    fn request_timeout(&self, request: &Request) -> Option<Duration> {
+        Some(Duration::from_secs(match request {
+            Request::Start(_) | Request::Say { .. } | Request::Answer { .. } => 2,
+            Request::AgentSettings { .. }
+            | Request::Cancel { .. }
+            | Request::Continue { .. }
+            | Request::Archive { .. }
+            | Request::Delete { .. }
+            | Request::DeleteReviewed(_) => 180,
+            _ => 10,
+        }))
+    }
+
+    fn follow(&self, session: Id, after: u64) -> BoxStream<'static, Result<Vec<Entry>>> {
         let mut machine = self.state.lock().expect("example state");
         if machine.line != Line::Up {
             return stream::iter([Err(Failure::Offline)]).boxed();
@@ -632,32 +718,15 @@ impl Daemon for ExampleDaemon {
         let start = usize::try_from(after)
             .unwrap_or(usize::MAX)
             .min(story.entries.len());
-        let initial = story.entries[start..].to_vec();
+        let initial: Vec<_> = story.entries[start..]
+            .chunks(128)
+            .map(<[Entry]>::to_vec)
+            .collect();
         let (send, receive) = mpsc::unbounded();
         story.watchers.push(send);
         stream::iter(initial.into_iter().map(Ok))
-            .chain(receive)
+            .chain(receive.map(|entry| entry.map(|entry| vec![entry])))
             .boxed()
-    }
-
-    fn rename(&self, session: Id, title: String) -> BoxFuture<'static, Result<Reply>> {
-        let state = self.state.clone();
-        connected(state, move |machine| {
-            if let Some(reply) = refuse(machine.next_rename.take()) {
-                return reply;
-            }
-            let title = title.trim();
-            if title.is_empty() {
-                return Ok(Reply::Problem(Problem::other("Enter a name.")));
-            }
-            let Some(story) = machine.sessions.get_mut(&session) else {
-                return Ok(Reply::Problem(missing("session", session)));
-            };
-            story.session.info.title = title.into();
-            let row = story.session.clone();
-            machine.news(News::Session(row));
-            Ok(Reply::Done)
-        })
     }
 
     fn mark_seen(&self, run: Id) -> BoxFuture<'static, Result<Reply>> {
@@ -670,47 +739,13 @@ impl Daemon for ExampleDaemon {
             else {
                 return Ok(Reply::Problem(missing("run", run)));
             };
-            if !job.seen.contains(&run) {
-                job.seen.push(run);
+            let seen = job.seen.get_or_insert_with(Vec::new);
+            if !seen.contains(&run) {
+                seen.push(run);
             }
             let job = job.clone();
             machine.news(News::Job(job));
             Ok(Reply::Done)
-        })
-    }
-
-    fn delete_checked(
-        &self,
-        reviewed: SessionInfo,
-        unmerged: Option<String>,
-    ) -> BoxFuture<'static, Result<Reply>> {
-        let state = self.state.clone();
-        let clock = self.clock.clone();
-        connected(state, move |machine| {
-            let story = machine.sessions.get(&reviewed.id);
-            let current = story.filter(|story| {
-                let info = &story.session.info;
-                info.title == reviewed.title
-                    && info.state == reviewed.state
-                    && info.archived == reviewed.archived
-            });
-            let confirmed = current.is_some_and(|story| {
-                unmerged
-                    .as_ref()
-                    .is_none_or(|work| story.unmerged && work == UNMERGED_WORK)
-            });
-            if !confirmed {
-                return Ok(Reply::Problem(Problem::other(
-                    "The session changed. Open Delete again to review it.",
-                )));
-            }
-            machine.request(
-                Request::Delete {
-                    session: reviewed.id,
-                    anyway: unmerged.is_some(),
-                },
-                clock.now(),
-            )
         })
     }
 }
@@ -816,7 +851,9 @@ impl Machine {
         }
         for (_, agent, send) in self.visits.extract_if(.., |(due, ..)| *due <= now) {
             let known = AGENTS.iter().any(|(id, _)| *id == agent);
-            let _ = send.send(if known {
+            let _ = send.send(if let Some(problem) = self.settings_problems.get(&agent) {
+                Reply::Problem(problem.clone())
+            } else if known {
                 Reply::Settings(fixtures::start_settings(&agent))
             } else {
                 Reply::Problem(missing("agent", agent))
@@ -951,6 +988,69 @@ impl Machine {
                 story.session.info.settings.insert(setting, value);
                 Ok(())
             }),
+            Request::Rename { session, title } => {
+                if let Some(reply) = refuse(self.next_rename.take()) {
+                    return reply;
+                }
+                let title_trimmed = title.trim();
+                let invalid = if title
+                    .chars()
+                    .any(|letter| letter.is_control() || matches!(letter, '\u{2028}' | '\u{2029}'))
+                {
+                    Some("the name must be one line without control characters")
+                } else if title_trimmed.is_empty() {
+                    Some("the name is empty")
+                } else if title_trimmed.chars().count() > 81 {
+                    Some("the name is too long")
+                } else {
+                    None
+                };
+                if let Some(reason) = invalid {
+                    return Ok(Reply::Problem(Problem::other(reason)));
+                }
+                let Some(story) = self.sessions.get_mut(&session) else {
+                    return Ok(Reply::Problem(missing("session", session)));
+                };
+                story.session.info.title = title_trimmed.into();
+                let row = story.session.clone();
+                self.news(News::Session(row.clone()));
+                Reply::Session(row.info)
+            }
+            Request::DeleteReviewed(review) => {
+                let changed =
+                    || Problem::other("The session changed. Open Delete again to review it.");
+                let refusal = match self.sessions.get(&review.session) {
+                    None => Some(missing("session", &review.session)),
+                    Some(story) if !review.matches(&story.session.info) => Some(changed()),
+                    Some(story)
+                        if matches!(
+                            story.session.info.state,
+                            SessionState::Working
+                                | SessionState::Preparing
+                                | SessionState::NeedsYou
+                        ) =>
+                    {
+                        Some(Problem::Busy)
+                    }
+                    Some(story) => match (story.unmerged, review.unmerged.as_deref()) {
+                        (false, None) | (true, Some(UNMERGED_WORK)) => None,
+                        (true, None) => Some(Problem::UnmergedWork {
+                            what: UNMERGED_WORK.into(),
+                        }),
+                        _ => Some(changed()),
+                    },
+                };
+                if let Some(problem) = refusal {
+                    return Ok(Reply::Problem(problem));
+                }
+                return self.request(
+                    Request::Delete {
+                        session: review.session,
+                        anyway: review.unmerged.is_some(),
+                    },
+                    now,
+                );
+            }
             Request::Archive { session } => self.change(session, |story| {
                 if matches!(
                     story.session.info.state,
@@ -1182,14 +1282,14 @@ fn refuse(fault: Option<Fault>) -> Option<Result<Reply>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{clock::MINUTE, memory::Memory, state::Need};
+    use crate::{memory::Memory, state::Need};
 
     #[test]
     fn checked_delete_rename_and_seen_respect_a_cut_or_silent_line() {
         let clock = Clock::manual(now(), jiff::tz::TimeZone::UTC);
         let example = Example::new(clock, Options::default());
         let login = key(Scene::Login);
-        let session = login.id;
+        let session = id(8);
         let daemon = example.machine(&login.machine).unwrap();
         let snapshot = || {
             let Some(Some(Ok(News::Snapshot(snapshot)))) = daemon.watch().next().now_or_never()
@@ -1206,7 +1306,7 @@ mod tests {
                 job.info
                     .last_runs
                     .iter()
-                    .find(|run| !job.seen.contains(&run.id))
+                    .find(|run| !job.seen.as_ref().unwrap().contains(&run.id))
             })
             .unwrap()
             .id
@@ -1221,9 +1321,20 @@ mod tests {
             .clone();
         let send = |session: &Id| {
             [
-                daemon.delete_checked(reviewed.clone(), None).now_or_never(),
                 daemon
-                    .rename(session.clone(), "A different name".into())
+                    .request(Request::DeleteReviewed(essorun_core::api::DeleteReview {
+                        session: reviewed.id.clone(),
+                        title: reviewed.title.clone(),
+                        state: reviewed.state,
+                        archived: reviewed.archived,
+                        unmerged: None,
+                    }))
+                    .now_or_never(),
+                daemon
+                    .request(Request::Rename {
+                        session: session.clone(),
+                        title: "A different name".into(),
+                    })
                     .now_or_never(),
                 daemon.mark_seen(run.clone()).now_or_never(),
             ]
@@ -1241,7 +1352,12 @@ mod tests {
                 .iter()
                 .any(|row| row.info.id == renamed && row.info.title != "A different name")
         );
-        assert!(!unchanged.jobs.iter().any(|job| job.seen.contains(&run)));
+        assert!(
+            !unchanged
+                .jobs
+                .iter()
+                .any(|job| job.seen.as_ref().unwrap().contains(&run))
+        );
         daemon.set_line(Line::Silent);
         assert!(send(&renamed).iter().all(Option::is_none));
         daemon.set_line(Line::Up);
@@ -1253,7 +1369,12 @@ mod tests {
                 .iter()
                 .any(|row| row.info.id == renamed && row.info.title == "A different name")
         );
-        assert!(changed.jobs.iter().any(|job| job.seen.contains(&run)));
+        assert!(
+            changed
+                .jobs
+                .iter()
+                .any(|job| job.seen.as_ref().unwrap().contains(&run))
+        );
     }
 
     #[test]
@@ -1345,8 +1466,10 @@ mod tests {
         assert_eq!(shop.open[2].files().as_deref(), Some("11 files changed"));
         assert_eq!(shop.earlier[1].time(&clock), "Yesterday");
         assert_eq!(
-            crate::state::drawing_next_job(&machines),
-            Some(Moment(now().0 + 60 * MINUTE))
+            crate::state::drawing_next_job(&machines)
+                .map(|at| clock.time(at))
+                .as_deref(),
+            Some("17:00")
         );
     }
 }

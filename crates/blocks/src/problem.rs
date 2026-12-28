@@ -18,13 +18,14 @@ pub struct Problem {
     id: ElementId,
     title: SharedString,
     message: SharedString,
-    command: SharedString,
+    texts: Vec<VisibleText>,
     command_label: Option<SharedString>,
     retry: SharedString,
     not_sent: Option<(SharedString, SharedString)>,
     disabled: bool,
     click: Option<Click>,
     other: Option<Button>,
+    full_width: bool,
 }
 
 impl Problem {
@@ -35,18 +36,35 @@ impl Problem {
         command: impl Into<SharedString>,
         retry: impl Into<SharedString>,
     ) -> Self {
+        let command = command.into();
         Self {
             id: id.into(),
             title: title.into(),
             message: message.into(),
-            command: command.into(),
+            texts: (!command.is_empty())
+                .then(|| VisibleText::new(&command))
+                .into_iter()
+                .collect(),
             command_label: None,
             retry: retry.into(),
             not_sent: None,
             disabled: false,
             click: None,
             other: None,
+            full_width: false,
         }
+    }
+
+    /// Lets the conversation column set the width of the card.
+    pub fn full_width(mut self) -> Self {
+        self.full_width = true;
+        self
+    }
+
+    /// Shows the same review text when a permission answer needs a retry.
+    pub(crate) fn review_texts(mut self, texts: Vec<VisibleText>) -> Self {
+        self.texts = texts;
+        self
     }
 
     /// Names the scroll area for the command.
@@ -93,24 +111,36 @@ impl RenderOnce for Problem {
             State::Failed
         };
         let title = VisibleText::new(&self.title);
-        let command = VisibleText::new(&self.command);
-        let command_label = self
-            .command_label
-            .unwrap_or_else(|| command.accessible().clone());
-        let review = window.use_keyed_state((self.id.clone(), "problem-review"), cx, |_, cx| {
-            CommandReview::new(cx)
-        });
+        let has_command = !self.texts.is_empty();
+        let command = if let Some(first) = self.texts.first() {
+            let label = self
+                .command_label
+                .unwrap_or_else(|| first.accessible().clone());
+            let review =
+                window.use_keyed_state((self.id.clone(), "problem-review"), cx, |_, cx| {
+                    CommandReview::new(cx)
+                });
+            review
+                .read(cx)
+                .draw("problem-command", self.texts, label, None, c)
+        } else {
+            div()
+        };
         card(self.id, title.accessible().clone(), state, c)
+            .when(self.full_width, |card| card.max_w_full())
             .child(heading(title, state, c))
             .child(question(&self.message, c))
             .child(
-                footer(review.read(cx).draw(
-                    "problem-command",
-                    vec![command],
-                    command_label,
-                    None,
-                    c,
-                ))
+                (if has_command {
+                    footer(command)
+                } else {
+                    div()
+                        .flex()
+                        .justify_end()
+                        .items_center()
+                        .min_h(px(28.))
+                        .mt(px(9.))
+                })
                 .when_some(self.not_sent, |row, (label, detail)| {
                     let label = VisibleText::new(&label);
                     let detail = VisibleText::new(&detail);
@@ -152,19 +182,22 @@ impl RenderOnce for Problem {
                     )
                 })
                 .child(
-                    actions().children(self.other).child(
-                        Button::new("retry", self.retry)
-                            .main()
-                            .width(px(86.))
-                            .disabled(self.disabled || self.click.is_none())
-                            .when_some(self.click, |button, click| {
-                                button.on_click(move |event, window, cx| {
-                                    if !event.first_focus() && event.click_count() == 1 {
-                                        click(event, window, cx);
-                                    }
-                                })
-                            }),
-                    ),
+                    actions()
+                        .when(self.other.is_some(), |row| row.flex_wrap())
+                        .children(self.other)
+                        .child(
+                            Button::new("retry", self.retry)
+                                .main()
+                                .min_width(px(86.))
+                                .disabled(self.disabled || self.click.is_none())
+                                .when_some(self.click, |button, click| {
+                                    button.on_click(move |event, window, cx| {
+                                        if !event.first_focus() && event.click_count() == 1 {
+                                            click(event, window, cx);
+                                        }
+                                    })
+                                }),
+                        ),
                 ),
             )
     }
@@ -221,6 +254,32 @@ mod tests {
             assert_eq!(tries.get(), 2);
         });
     }
+    #[test]
+    fn the_busy_retry_label_fits_its_button() {
+        struct Busy;
+
+        impl Render for Busy {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                Problem::new(
+                    "problem",
+                    "Codex could not start",
+                    "Sign in first.",
+                    "codex login",
+                    "Trying again…",
+                )
+            }
+        }
+
+        let mut hidden = Hidden::layout(Theme::Dark, 320., 160., |_, cx| cx.new(|_| Busy).into());
+        hidden.update(|window, cx| {
+            window.render_frame(cx);
+            let retry = window.find("retry");
+            let label = TextStyle::Text12Strong.line_width("Trying again…", window);
+            assert!(retry.bounds().size.width >= label + px(28.));
+            assert!(retry.bounds().right() <= window.find("problem").bounds().right());
+        });
+    }
+
     #[test]
     fn a_long_unsent_command_scrolls_without_pushing_retry_away() {
         struct LongCommand;

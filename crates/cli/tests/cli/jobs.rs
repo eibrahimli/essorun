@@ -288,11 +288,38 @@ fn the_last_step_can_be_tried_again_after_the_job_is_removed() {
     let command: Vec<&str> = retry.split(' ').skip(1).collect();
     let retry = machine.essorun(&command).good();
     assert!(retry.contains("tries it again"), "{retry}");
+    assert!(
+        retry.contains("Any check uses the project's check command saved for this retry."),
+        "{retry}"
+    );
     let open = machine.settled(&run);
     assert!(
         open.contains("The work is committed on the branch"),
         "{open}"
     );
+}
+
+#[test]
+fn retry_can_check_a_failed_runs_saved_commit() {
+    let machine = Machine::running();
+    let set_check = |check| {
+        machine
+            .essorun(&["project", "change", "my-app", "--check", check])
+            .good();
+    };
+    set_check("false");
+    let new = [&NIGHTLY[..], &["--time", "07:15", "--check", "write new x"]].concat();
+    at_home(&machine, &new).good();
+    machine.essorun(&["job", "run", "nightly"]).good();
+    runs_until(&machine, "nightly", "failed");
+    set_check("true");
+    let retried = machine.essorun(&["job", "retry", "nightly"]).good();
+    assert!(
+        retried.contains("retries the check of its saved commit"),
+        "{retried}"
+    );
+    runs_until(&machine, "nightly", "finished");
+    assert_eq!(machine.messages().len(), 3);
 }
 
 #[test]

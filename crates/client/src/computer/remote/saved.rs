@@ -35,10 +35,11 @@ pub fn request_class(request: &Request) -> RequestClass<'_> {
         | Watch
         | Follow { .. } => return RequestClass::ReadOnly,
         Start(new) => (&new.id, 0),
-        Say { id, .. } | RunJob { id, .. } => (id, 0),
+        Say { id, .. } | AnswerSaved { id, .. } | RunJob { id, .. } => (id, 0),
         AddJob(job) => (&job.id, 0),
         AddFile { id, offset, .. } => (id, *offset),
         AddProject(_)
+        | ChangeProject(_)
         | RemoveProject { .. }
         | Answer { .. }
         | Cancel { .. }
@@ -89,6 +90,7 @@ pub struct SavedSummary {
 pub enum SavedKind {
     Start,
     Message,
+    Answer,
     AddJob,
     RunJob,
     File,
@@ -99,6 +101,7 @@ impl std::fmt::Display for SavedKind {
         out.write_str(match self {
             Self::Start => "start",
             Self::Message => "message",
+            Self::Answer => "answer",
             Self::AddJob => "add job",
             Self::RunJob => "run job",
             Self::File => "file",
@@ -363,6 +366,7 @@ fn preview(request: &Request) -> (SavedKind, &str) {
     match request {
         Request::Start(start) => (SavedKind::Start, &start.message),
         Request::Say { text, .. } => (SavedKind::Message, text),
+        Request::AnswerSaved { choice, .. } => (SavedKind::Answer, choice),
         Request::AddJob(job) => (SavedKind::AddJob, &job.name),
         Request::RunJob { job, .. } => (SavedKind::RunJob, job.as_str()),
         Request::AddFile { name, .. } => (SavedKind::File, name),
@@ -592,7 +596,10 @@ impl Saved {
             (Request::Start(start), Reply::Session(info)) => info.id == start.id,
             (Request::AddJob(job), Reply::Job(info)) => info.job.id == job.id,
             (Request::RunJob { id, job }, Reply::Run(info)) => info.id == *id && info.job == *job,
-            (Request::Say { .. } | Request::AddFile { .. }, Reply::Done) => true,
+            (
+                Request::Say { .. } | Request::AddFile { .. } | Request::AnswerSaved { .. },
+                Reply::Done,
+            ) => true,
             _ => false,
         }
     }

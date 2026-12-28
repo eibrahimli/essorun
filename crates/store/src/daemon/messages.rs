@@ -20,8 +20,8 @@ use essorun_core::{
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    Attached, Change, DaemonStore, Safety, attachments, from_number, history, is_active, key,
-    known_key, runs, save_state, state, to_id,
+    Attached, Change, DaemonStore, RunChange, Safety, attachments, from_number, history, is_active,
+    key, known_key, late_answers, runs, save_state, state, to_id,
 };
 use crate::{Error, Result};
 
@@ -37,7 +37,7 @@ pub struct Message {
 /// Names a message that was taken, without its text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
-    id: Id,
+    pub id: Id,
     session: Id,
     /// The number of the last entry before the answer.
     after: i64,
@@ -63,6 +63,7 @@ pub enum Said {
     NoSession,
     /// The user wanted to go on, but there is nothing to send.
     NothingWaits,
+    NeedsAnswer,
 }
 
 impl DaemonStore {
@@ -94,7 +95,8 @@ impl DaemonStore {
                     },
                 );
             }
-            if is_active(state(db, key)?) {
+            let late = late_answers::pending(db, key)?;
+            if !late && is_active(state(db, key)?) {
                 return Ok(Said::Busy);
             }
             if !files.is_empty() && runs::state_of(db, key)?.is_some() {
@@ -104,6 +106,17 @@ impl DaemonStore {
             db.execute(sql, params![id.as_str(), key, text])?;
             let files = attachments::claim(db, id, files)?;
             db.execute("UPDATE sessions SET archived = 0 WHERE key = ?", [key])?;
+            let mut next = next.clone();
+            if late {
+                history::close_questions(db, key, at)?;
+                if runs::state_of(db, key)? == Some(RunState::NeedsYou) {
+                    let stopped = RunChange::because(
+                        RunState::Interrupted,
+                        "You sent a new message while the run waited for an answer.",
+                    );
+                    next = next.with_run(stopped);
+                }
+            }
             history::append(
                 db,
                 key,
@@ -113,7 +126,7 @@ impl DaemonStore {
                 }],
                 at,
             )?;
-            save_state(db, key, next, at)?;
+            save_state(db, key, &next, at)?;
             Ok(Said::New)
         })
     }
@@ -128,6 +141,9 @@ impl DaemonStore {
     pub fn go_on(&mut self, session: &Id, next: &Change, text: &str, at: Moment) -> Result<Said> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
+            if late_answers::pending(db, key)? {
+                return Ok(Said::NeedsAnswer);
+            }
             if ready(db, key)?.is_empty() && !runs::go_on(db, key, text, at)? {
                 return Ok(Said::NothingWaits);
             }
@@ -146,7 +162,7 @@ impl DaemonStore {
                 return Ok(None);
             };
             // An agent works on one message at a time.
-            if count(db, key, "sending")? > 0 {
+            if count(db, key, "sending")? > 0 || late_answers::pending(db, key)? {
                 return Ok(None);
             }
             let which = which_are_ready(db, key)?;
@@ -212,7 +228,11 @@ impl DaemonStore {
                         AND number > ?2 AND number <= ?3 AND item GLOB '{"text"*')"#;
                 db.execute(sql, params![key, message.after, from_number(through)])?;
             }
-            history::close_questions(db, key, at)?;
+            if next.state != SessionState::NeedsYou {
+                history::close_questions(db, key, at)?;
+            } else if end != MessageEnd::Done {
+                return Err(Error::WrongStep);
+            }
             save_state(db, key, next, at)
         })
     }
@@ -292,6 +312,8 @@ const ALL: &str = "TRUE";
 /// The task of a run has the id of its session.
 const FROM_USER: &str = "NOT own AND NOT (id = (SELECT id FROM sessions WHERE key = ?1) \
      AND EXISTS (SELECT 1 FROM runs WHERE session = ?1))";
+// own = 2 is a retry Essorun wrote for a late answer, including in a talk.
+const FOR_TALK: &str = "(own = 2 OR (NOT own AND id <> (SELECT id FROM sessions WHERE key = ?1)))";
 const OF_THE_RUN: &str = "(own OR id = (SELECT id FROM sessions WHERE key = ?1))";
 
 /// A talk and the work of a run never mix, because the work is published. What the
@@ -299,7 +321,7 @@ const OF_THE_RUN: &str = "(own OR id = (SELECT id FROM sessions WHERE key = ?1))
 /// the other way round, and the task waits.
 fn which_are_ready(db: &Connection, key: i64) -> Result<&'static str> {
     Ok(match runs::state_of(db, key)? {
-        Some(RunState::Interrupted) => FROM_USER,
+        Some(RunState::Interrupted) => FOR_TALK,
         Some(run) if !run.is_over() => OF_THE_RUN,
         _ => ALL,
     })

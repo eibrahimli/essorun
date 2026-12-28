@@ -29,6 +29,8 @@
 //! | after `sending` is saved, before the prompt is sent | `sending` and its files | `unknown`. The user is told that the message may have arrived |
 //! | while the agent works | `sending`, and the answer up to 300 ms ago | `unknown`. The workspace and this part of the answer are kept |
 //! | while a question waits, or after its answer is saved | `sending` | `unknown`, and the question is closed without an answer |
+//! | after a turn finishes with an open question | `done` and an open question | keeps the question open without starting an agent |
+//! | after the last late answer is saved | the answer and any retry message | sends the waiting message by the usual rules. Any automatic permission is forgotten |
 //! | after the agent is done, before that is saved | `sending` | `unknown`. The work is in the workspace |
 //! | after `done` is saved | `done` | nothing to do |
 //! | while the session is deleted | marked as "deleting", with file rows until the files are gone | goes on with deleting. Nothing is sent |
@@ -76,6 +78,7 @@ mod turn;
 pub(crate) use open::checkout;
 
 use std::{
+    collections::HashMap,
     io::{self, Read},
     path::Path,
     pin::pin,
@@ -89,7 +92,9 @@ use essorun_core::{
 };
 use essorun_store::{
     Result,
-    daemon::{Attached, Change, DaemonStore, Details, Retried, Run, RunChange, Said},
+    daemon::{
+        Attached, Change, DaemonStore, Details, LatePermission, Retried, Run, RunChange, Said,
+    },
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -206,6 +211,8 @@ pub struct Session {
     collector: Collector,
     /// What has to be saved.
     debts: Debts,
+    /// Permissions by retry message. They live only in this daemon.
+    late_permissions: HashMap<Id, Vec<LatePermission>>,
     /// The agent is done, and the user wants the next message to be sent. That
     /// happens as soon as everything is saved.
     goes_on: bool,
@@ -260,6 +267,7 @@ impl Session {
             git: Git::default(),
             collector: Collector::default(),
             debts: Debts::default(),
+            late_permissions: HashMap::new(),
             goes_on: false,
             run: None,
             run_waits: false,
@@ -527,6 +535,17 @@ impl Session {
                     .await;
             }
             Command::Continue { reply } => {
+                match self.look_up(|store, id| store.has_late_questions(id)).await {
+                    Ok(true) => {
+                        tell(reply, reply_to_say(Ok(Said::NeedsAnswer), &self.id));
+                        return None;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        tell(reply, stopping());
+                        return Some(Next::End);
+                    }
+                }
                 if let Err(reason) = self.resume_work_on_request(RunState::Interrupted).await {
                     tell(reply, problem(Problem::other(reason)));
                     return None;
@@ -552,7 +571,13 @@ impl Session {
             Command::DeleteReviewed { review, reply } => {
                 return Some(Next::DeleteReviewed { review, reply });
             }
-            Command::Answer { reply, .. } => tell(reply, problem(Problem::QuestionGone)),
+            Command::Answer {
+                question,
+                choice,
+                reply,
+            } => {
+                return self.answer_at_rest_question(question, choice, reply).await;
+            }
             Command::Cancel { wait, reply, .. } => match self.cancel_at_rest(wait).await {
                 Ok(answer) => tell(reply, answer),
                 Err(_) => return Some(Next::End),
@@ -585,6 +610,29 @@ impl Session {
     /// Nothing is done now, so this drops the messages that wait. When only the task
     /// of a run waits, the run is over with it.
     async fn cancel_at_rest(&mut self, wait: bool) -> Result<Reply, Break> {
+        if self
+            .look_up(|store, id| store.has_late_questions(id))
+            .await?
+        {
+            let mut next =
+                Change::because(SessionState::Ready, "You closed the unanswered questions.");
+            if self
+                .look_up(|store, id| store.run(id))
+                .await?
+                .is_some_and(|run| run.info.state == RunState::NeedsYou)
+            {
+                next = next.with_run(RunChange::because(
+                    RunState::Interrupted,
+                    words::YOU_STOPPED_IT,
+                ));
+            }
+            let id = self.id.clone();
+            return Ok(self
+                .short_change(move |store| {
+                    store.drop_waiting(&id, &next, Moment::now()).map(|_| ())
+                })
+                .await);
+        }
         if wait {
             self.run = self
                 .look_up(|store, id| store.run(id))
@@ -592,7 +640,7 @@ impl Session {
                 .filter(|run| !run.info.state.is_over());
             let stopped = if self.run.is_some() {
                 self.goes_on = false;
-                let stopped = self.stopped_before_sending().await?;
+                let stopped = self.stopped_before_sending(None).await?;
                 if stopped {
                     self.reopen_after_cancel().await;
                 }
@@ -614,7 +662,7 @@ impl Session {
             // The agent was done, but the disk was full, so the next message
             // was not sent yet. This is still the time before sending.
             self.run = run.filter(|run| !run.info.state.is_over());
-            let stopped = self.stopped_before_sending().await;
+            let stopped = self.stopped_before_sending(None).await;
             if matches!(stopped, Ok(true)) {
                 self.reopen_after_cancel().await;
             }
@@ -636,7 +684,7 @@ impl Session {
             .await)
     }
 
-    async fn stopped_before_sending(&mut self) -> Result<bool, Break> {
+    async fn stopped_before_sending(&mut self, files: Option<String>) -> Result<bool, Break> {
         let state = self.run.as_ref().map(|run| run.info.state);
         if state.is_some_and(RunState::is_over) {
             // It was at its end already, and only the disk was full.
@@ -651,7 +699,10 @@ impl Session {
         if let (Some(run), Some(commit)) = (&mut self.run, &committed) {
             run.info.commit = Some(commit.clone());
         }
-        let next = self.stop_here(what, words::YOU_STOPPED_IT).await?;
+        let next = self
+            .stop_here(what, words::YOU_STOPPED_IT)
+            .await?
+            .with_retry_files(files);
         self.owe(|items| Owed::State { items, next });
         self.settle().await
     }
@@ -662,7 +713,18 @@ impl Session {
         reply: Answer,
         finish_check: impl Future<Output = ()> + Send,
     ) -> Result<(), Break> {
-        match self.stopped_before_sending().await {
+        self.save_cancel_with_files(wait, reply, None, finish_check)
+            .await
+    }
+
+    async fn save_cancel_with_files(
+        &mut self,
+        wait: bool,
+        reply: Answer,
+        files: Option<String>,
+        finish_check: impl Future<Output = ()> + Send,
+    ) -> Result<(), Break> {
+        match self.stopped_before_sending(files).await {
             Ok(true) => {
                 finish_check.await;
                 self.reopen_after_cancel().await;
@@ -1011,22 +1073,32 @@ impl Session {
                 };
                 files = prompt;
             }
-            if let Err(error) = live.agent.send_with_files(&message.text, files).await {
-                // An error means that the text never left us.
-                let message = message.receipt;
-                self.debts.add(Owed::GiveBack { message }, 0);
-                self.close_agent().await;
-                self.settle_patiently().await?;
-                // The agent may have ended while it was idle.
-                if is_second_try || !matches!(error, essorun_agent::Error::Stopped { .. }) {
-                    return Err(Break::Failed(error.to_string()));
+            let prompt = match live.agent.send_turn(&message.text, files).await {
+                Ok(prompt) => prompt,
+                Err(error) => {
+                    // An error means that the text never left us.
+                    let message = message.receipt;
+                    self.debts.add(Owed::GiveBack { message }, 0);
+                    self.close_agent().await;
+                    self.settle_patiently().await?;
+                    // The agent may have ended while it was idle.
+                    if is_second_try || !matches!(error, essorun_agent::Error::Stopped { .. }) {
+                        return Err(Break::Failed(error.to_string()));
+                    }
+                    is_second_try = true;
+                    continue;
                 }
-                is_second_try = true;
-                continue;
-            }
+            };
             point("sent");
             is_second_try = false;
-            if !self.turn(message.receipt, &beginning).await? {
+            let permissions = self
+                .late_permissions
+                .remove(&message.receipt.id)
+                .unwrap_or_default();
+            if !self
+                .turn(message.receipt, &beginning, permissions, prompt)
+                .await?
+            {
                 return Ok(());
             }
         }
@@ -1326,6 +1398,7 @@ fn reply_to_say(said: Result<Said>, session: &Id) -> Reply {
         )),
         Ok(Said::NoSession) => no_session(session),
         Ok(Said::NothingWaits) => problem(Problem::other("no message waits in this session")),
+        Ok(Said::NeedsAnswer) => problem(Problem::other("Answer the open questions to go on.")),
         Err(essorun_store::Error::Attachment(reason)) => problem(Problem::other(reason)),
         Err(error) => {
             log::store("a message could not be saved", &error);
