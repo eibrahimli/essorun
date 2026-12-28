@@ -11,6 +11,10 @@
 //! | `recall` | answers with the word |
 //! | `wait <milliseconds>` | works for that long, and can be cancelled |
 //! | `ask <title>` | asks for permission, then says `allowed` or `refused` |
+//! | `ask-late <host>` | asks for network access and ends the turn without waiting |
+//! | `on-late <order>` | runs this order when Essorun sends its late-answer message |
+//! | `ask-network <tool> <host> <choice>` | asks with the given tool, input and Yes option |
+//! | `ask-elsewhere <tool> <host> <choice>` | like `ask-network`, with a different ACP session id |
 //! | `write <path> <text>` | writes a file, relative to the workspace |
 //! | `run <command>` | runs a command and sends its output, the way Claude Code does |
 //! | `read <path>` | reads a file and sends its text |
@@ -274,7 +278,13 @@ impl Fake {
             answer.push('\n');
             self.say(session, &answer);
         }
-        for line in text.lines() {
+        let retry = self.load(session)["on-late"].clone();
+        let orders = if text.starts_with("The user answered after your turn ended.") {
+            retry.as_str().unwrap_or_default()
+        } else {
+            text
+        };
+        for line in orders.lines() {
             match self.order(session, line) {
                 Next::Go => {}
                 Next::Cancelled => return Ok(json!({"stopReason": "cancelled"})),
@@ -310,6 +320,35 @@ impl Fake {
                 Some(true) => self.say(session, "allowed"),
                 Some(false) => self.say(session, "refused"),
             },
+            "ask-late" => {
+                self.network_ask(session, "SandboxNetworkAccess", rest, "yes");
+            }
+            "on-late" => {
+                let mut state = self.load(session);
+                let mut orders = state["on-late"].as_str().unwrap_or_default().to_owned();
+                orders.push_str(rest);
+                orders.push('\n');
+                state["on-late"] = json!(orders);
+                self.save(session, &state);
+            }
+            "ask-network" | "ask-elsewhere" => {
+                let mut words = rest.split_whitespace();
+                let (tool, host, choice) = (
+                    words.next().unwrap(),
+                    words.next().unwrap(),
+                    words.next().unwrap(),
+                );
+                let asked_in = if order == "ask-network" {
+                    session
+                } else {
+                    "another-session"
+                };
+                let id = self.network_ask(asked_in, tool, host, choice);
+                let Some(answer) = self.wait_for_answer(session, &id) else {
+                    return Next::Cancelled;
+                };
+                self.say(session, &format!("{host}: {answer}\n"));
+            }
             "write" => {
                 let (path, text) = rest.split_once(' ').unwrap_or((rest, ""));
                 let step = self.step(session, "Write a file", "edit");
@@ -408,21 +447,60 @@ impl Fake {
 
     /// `None` means that the user cancelled.
     fn ask(&mut self, session: &str, title: &str) -> Option<bool> {
+        let id = self.send_ask(
+            session,
+            "Bash",
+            title,
+            json!({"command": title}),
+            "yes",
+            "allow_once",
+        );
+        self.wait_for_answer(session, &id)
+            .map(|choice| matches!(choice.as_str(), "yes" | "always"))
+    }
+
+    fn network_ask(&mut self, session: &str, tool: &str, host: &str, choice: &str) -> String {
+        let (choice, kind) = choice
+            .strip_prefix("refuse-")
+            .map_or((choice, "allow_once"), |choice| (choice, "reject_once"));
+        self.send_ask(
+            session,
+            tool,
+            "Website access",
+            json!({"host": host}),
+            choice,
+            kind,
+        )
+    }
+
+    fn send_ask(
+        &mut self,
+        session: &str,
+        tool: &str,
+        title: &str,
+        input: Value,
+        choice: &str,
+        kind: &str,
+    ) -> String {
         self.next_id += 1;
         let id = format!("ask-{}", self.next_id);
         write(&json!({
             "jsonrpc": "2.0", "id": id, "method": "session/request_permission",
             "params": {
                 "sessionId": session,
-                "toolCall": {"toolCallId": id, "title": title, "kind": "execute",
-                    "status": "pending", "rawInput": {"command": title}},
+                "toolCall": {"toolCallId": id, "name": tool, "title": title, "kind": "execute",
+                    "status": "pending", "rawInput": input},
                 "options": [
-                    {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": choice, "name": "Allow", "kind": kind},
                     {"optionId": "always", "name": "Always allow", "kind": "allow_always"},
                     {"optionId": "no", "name": "Refuse", "kind": "reject_once"},
                 ],
             },
         }));
+        id
+    }
+
+    fn wait_for_answer(&mut self, session: &str, id: &str) -> Option<String> {
         loop {
             let Ok(message) = self.receiver.recv() else {
                 std::process::exit(0);
@@ -430,10 +508,7 @@ impl Fake {
             if message["id"] == json!(id) && message["method"].is_null() {
                 let outcome = &message["result"]["outcome"];
                 return match outcome["outcome"].as_str() {
-                    Some("selected") => Some(matches!(
-                        outcome["optionId"].as_str(),
-                        Some("yes" | "always")
-                    )),
+                    Some("selected") => outcome["optionId"].as_str().map(str::to_owned),
                     _ => None,
                 };
             }

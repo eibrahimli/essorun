@@ -143,6 +143,9 @@ impl DaemonStore {
                     recovery.delete.push(id);
                     continue;
                 }
+                if super::late_answers::pending(db, key)? {
+                    continue;
+                }
                 close_questions(db, key, at)?;
                 if let Some(run) = busy_run(db, key)? {
                     match recover_run(db, key, &id, &run, reason, at)? {

@@ -6,6 +6,7 @@ mod faults;
 mod full_disk;
 mod job_kills;
 mod jobs;
+mod late_answers;
 mod limits;
 mod long;
 mod machine;

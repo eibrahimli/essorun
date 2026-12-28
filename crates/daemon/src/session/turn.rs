@@ -2,14 +2,14 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use essorun_agent::{AgentEvent, PermissionAsk, TurnEnd};
-use essorun_core::api::{Moment, Problem, Reply, RunState, SessionState};
-use essorun_store::daemon::{Change, MessageEnd, Receipt, RunChange};
+use essorun_agent::{AgentEvent, PermissionAsk, PermissionKind, TurnEnd};
+use essorun_core::api::{Item, Moment, Problem, Reply, RunState, SessionState};
+use essorun_store::daemon::{Change, LateAnswer, LatePermission, MessageEnd, Receipt, RunChange};
 use tokio::time::{Duration, Instant, MissedTickBehavior, interval};
 
 use super::{
-    Answer, Break, Command, Session, at, broken, next_command, next_event, owed::Owed, problem,
-    tell,
+    Answer, Break, Command, Next, Session, at, broken, next_command, next_event, owed::Owed,
+    problem, tell,
 };
 use crate::{log, places::Rest, point, words};
 
@@ -47,6 +47,8 @@ const SAVE_WORKED: Duration = Duration::from_secs(60);
 /// What happens while the agent works on one message.
 #[derive(Default)]
 struct Turn {
+    permissions: Vec<LatePermission>,
+    prompt: u64,
     /// Questions that could not be saved yet, so nobody has seen them.
     unsaved: VecDeque<PermissionAsk>,
     /// Questions that nobody answered yet, by the number of their entry.
@@ -94,14 +96,24 @@ impl Stopwatch {
 impl Session {
     /// Waits for the whole answer and saves it. `beginning` is that of the
     /// message, to name it. Returns `true` when the next message may be sent.
-    pub(super) async fn turn(&mut self, message: Receipt, beginning: &str) -> Result<bool, Break> {
-        let mut turn = Turn::default();
+    pub(super) async fn turn(
+        &mut self,
+        message: Receipt,
+        beginning: &str,
+        permissions: Vec<LatePermission>,
+        prompt: u64,
+    ) -> Result<bool, Break> {
+        let mut turn = Turn {
+            permissions,
+            prompt,
+            ..Turn::default()
+        };
         let before = self.worked();
         let over = self.listen(&mut turn, before).await;
         let was_cancelled = turn.cancelled_until.is_some();
         let too_long = turn.too_long;
         self.save_worked(before + turn.worked.total()).await;
-        // Nobody answers the open questions any more.
+        let waits = !was_cancelled && !too_long && !turn.questions.is_empty();
         drop(turn);
         self.look().await;
         if too_long && !matches!(over, Over::Deleted(_) | Over::Stopping | Over::Broken) {
@@ -110,6 +122,15 @@ impl Session {
         let why = match over {
             Over::Ended(end) => {
                 point("turn-ended");
+                if end == TurnEnd::Done && waits {
+                    self.close_agent().await;
+                    let next = Change::because(
+                        SessionState::NeedsYou,
+                        "The agent finished its turn. You can still answer.",
+                    );
+                    self.finish(message, MessageEnd::Done, next).await?;
+                    return Ok(false);
+                }
                 return self.ended(message, end, was_cancelled).await;
             }
             Over::Gone => {
@@ -368,14 +389,34 @@ impl Session {
         while self.settle().await?
             && let Some(ask) = turn.unsaved.front()
         {
-            let (id, step) = (self.id.clone(), words::step(ask.step.clone()));
+            let (id, step) = (self.id.clone(), words::permission_step(ask.step.clone()));
             let choices = words::choices(ask);
-            let asked = self
-                .hub
-                .database
-                .change(move |store| store.ask(&id, step, choices, Moment::now()));
+            let matches = if ask.turn == Some(turn.prompt) {
+                turn.permissions
+                    .iter()
+                    .position(|permission| matches_ask(permission, ask))
+            } else {
+                None
+            };
+            let automatic = matches.map(|index| {
+                let permission = &turn.permissions[index];
+                (permission.question, permission.choice.id.clone())
+            });
+            if automatic.is_some() {
+                point("before-automatic-answer");
+            }
+            let asked = self.hub.database.change(move |store| {
+                let at = Moment::now();
+                if let Some((previous, choice)) = automatic {
+                    let item = Item::Question { step, choices };
+                    store.answer_automatically(&id, item, previous, &choice, at)?;
+                    Ok(None)
+                } else {
+                    store.ask(&id, step, choices, at).map(Some)
+                }
+            });
             match asked.await {
-                Ok(number) => {
+                Ok(Some(number)) => {
                     self.hub.news.tell(&self.id);
                     turn.questions
                         .extend(turn.unsaved.pop_front().map(|ask| (number, ask)));
@@ -386,6 +427,18 @@ impl Session {
                         self.rest_while_asking();
                     }
                 }
+                Ok(None) => {
+                    self.hub.news.tell(&self.id);
+                    point("automatic-answer-saved");
+                    if let (Some(index), Some(ask)) = (matches, turn.unsaved.pop_front()) {
+                        let choice = turn.permissions.remove(index).choice.id;
+                        if turn.questions.is_empty() {
+                            turn.answered.push((ask, choice));
+                        } else {
+                            ask.choose(&choice);
+                        }
+                    }
+                }
                 Err(error) if error.is_temporary() => {
                     self.debts.failed();
                     return Ok(());
@@ -394,6 +447,61 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    pub(super) async fn answer_at_rest_question(
+        &mut self,
+        question: u64,
+        choice: String,
+        reply: Answer,
+    ) -> Option<Next> {
+        if self.flush().await.is_err() {
+            tell(reply, problem(Problem::QuestionGone));
+            return Some(Next::End);
+        }
+        if !self.debts.is_empty() {
+            tell(reply, problem(Problem::other(essorun_store::Error::Full)));
+            return None;
+        }
+        point("before-late-answer");
+        let (id, chosen) = (self.id.clone(), choice.clone());
+        let saved = self.hub.database.change(move |store| {
+            let next = store
+                .run(&id)?
+                .filter(|run| run.info.state == RunState::NeedsYou)
+                .map(|run| Self::after_work(&run));
+            store.answer_late(&id, question, &chosen, next.as_ref(), Moment::now())
+        });
+        match saved.await {
+            Ok(LateAnswer::Saved { go_on, retry }) => {
+                self.hub.news.tell(&self.id);
+                point("late-answer-saved");
+                if let Some(retry) = retry {
+                    self.late_permissions
+                        .insert(retry.message, retry.permissions);
+                }
+                tell(reply, Reply::Done);
+                go_on.then_some(Next::Work)
+            }
+            Ok(LateAnswer::Gone) => {
+                tell(reply, problem(Problem::QuestionGone));
+                None
+            }
+            Ok(LateAnswer::UnknownChoice) => {
+                tell(
+                    reply,
+                    problem(Problem::NotFound {
+                        what: "choice".into(),
+                        name: choice,
+                    }),
+                );
+                None
+            }
+            Err(error) => {
+                tell(reply, problem(Problem::other(error)));
+                None
+            }
+        }
     }
 
     fn rest_while_asking(&self) {
@@ -518,4 +626,24 @@ impl Session {
         }
         Ok(())
     }
+}
+
+fn matches_ask(permission: &LatePermission, ask: &PermissionAsk) -> bool {
+    let step = &permission.step;
+    if step.name.is_none()
+        || step.input.is_none()
+        || step.name != ask.step.name
+        || step.kind != ask.step.kind
+        || step.input != ask.step.input
+    {
+        return false;
+    }
+    let mut matching = ask
+        .choices
+        .iter()
+        .filter(|choice| choice.id == permission.choice.id);
+    matching
+        .next()
+        .is_some_and(|choice| choice.kind == PermissionKind::AllowOnce)
+        && matching.next().is_none()
 }

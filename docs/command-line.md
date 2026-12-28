@@ -75,6 +75,14 @@ essorun open 4f7a
 - `rename` changes the name shown in Essorun. The Git branch and folder keep their names.
 - `delete` removes the conversation and tries to remove the agent's copy. In a separate worktree it also removes the folder and branch, after checking for unmerged work. Use `--anyway` to confirm that loss. For a session in the project's folder, the folder, branch and changes stay in place. [Codex can keep old text](open-questions.md) in unused parts of its database files for a while.
 
+### Answer after the agent has finished
+
+If the agent finishes its turn with a question open, the session still shows **Needs you**. You can answer hours later, even after Essorun restarts. The agent's program closes while you wait.
+
+- If you allow it, Essorun asks the agent to try the work again if it still needs to. If the agent asks for the same permission during that reply, Essorun gives your answer once. The history shows the message and the automatic answer. If Essorun restarts after saving the retry message, any questions in that reply go to you.
+- If you refuse it, Essorun saves the answer without starting the agent. When several questions wait, you can answer them in any order. Essorun sends one message after the last answer if you allowed anything.
+- A new message closes the questions as unanswered and goes to the agent. `cancel` also closes them. `continue` leaves them open and asks you to answer. Archiving hides the session and keeps its questions. Deleting the session removes them with the history.
+
 ### Attach pictures and files
 
 ```
@@ -104,6 +112,7 @@ essorun runs nightly
 - **`--check`** runs the check command of the project when the agent is done. It runs in the workspace, so it can pass because of a file that is not in the commit. When it fails, the agent tries to repair its work. After three failed checks the run has failed, and its work is still committed.
 - When the agent changed nothing, there is no check, no commit and no pull request.
 - The agent can ask you something, as in every session. Then the run waits for your answer.
+- A run with a late question waits before it checks, commits or opens a pull request. After a late Yes, the agent goes on in the same run. If all the late answers are No, the run takes its next step. A new message or `cancel` stops the run until you use `continue`.
 
 | You want to | Command |
 | --- | --- |
