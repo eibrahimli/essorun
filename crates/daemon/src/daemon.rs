@@ -5,17 +5,20 @@
 
 use std::{
     collections::HashMap,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
 use essorun_agent::AgentKind;
 use essorun_core::{
-    api::{AgentStatus, Moment, NewSession, Problem, ProjectSettings, Reply, Request, SessionInfo},
+    api::{
+        AgentStatus, ChangeProject, Edit, Moment, NewSession, Problem, ProjectSettings, Reply,
+        Request, SessionInfo,
+    },
     id::Id,
 };
 use essorun_store::daemon::{Details, Planned, Recovery, Removed, Started};
-use essorun_workspace::Checkout;
+use essorun_workspace::{Checkout, Project};
 use tokio::{
     sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, oneshot, watch},
     task::JoinSet,
@@ -201,6 +204,7 @@ impl Daemon {
             Request::Status => self.status().await,
             Request::AgentSettings { agent } => self.agent_settings(&agent).await,
             Request::AddProject(settings) => self.add_project(settings).await,
+            Request::ChangeProject(edit) => self.change_project(edit).await,
             Request::Projects => {
                 let projects = self.hub.database.read(|store| store.projects());
                 projects.await.map_or_else(other, Reply::Projects)
@@ -407,13 +411,10 @@ impl Daemon {
             return other(reason);
         }
         let mut open = self.hub.open_workspaces.lock().await;
-        let hidden = [self.hub.folders.private()];
-        let opened = essorun_workspace::Project::open(
-            &settings.folder,
-            settings.main_branch.as_deref(),
-            &hidden,
-        );
-        match opened.await {
+        match self
+            .open_registration(&settings.folder, settings.main_branch.as_deref())
+            .await
+        {
             Ok(project) => {
                 open.retain(|workspace| workspace.strong_count() > 0);
                 if !open.is_empty() {
@@ -437,10 +438,7 @@ impl Daemon {
                 settings.folder = project.folder;
                 settings.main_branch = Some(project.main_branch);
             }
-            Err(essorun_workspace::Error::NotAGitProject) => {
-                return Reply::Problem(Problem::NotAGitProject);
-            }
-            Err(error) => return other(error),
+            Err(problem) => return Reply::Problem(problem),
         }
         let added = self
             .hub
@@ -454,6 +452,67 @@ impl Daemon {
             }),
             Err(error) => other(error),
         }
+    }
+
+    async fn change_project(&self, mut edit: ChangeProject) -> Reply {
+        if edit.is_empty() {
+            return other("name at least one project setting to change");
+        }
+        if let Edit::Set(copy) = &edit.copy
+            && let Err(reason) = check_copy(copy)
+        {
+            return other(reason);
+        }
+        let _registration = if matches!(edit.main_branch, Edit::Keep) {
+            None
+        } else {
+            // Until this edit is saved, add_project cannot register a new
+            // project under this name if the old one is removed.
+            let registration = self.hub.open_workspaces.lock().await;
+            let settings = match self.hub.project(&edit.project).await {
+                Ok(Some(settings)) => settings,
+                Ok(None) => return not_found("project", &edit.project),
+                Err(error) => return other(error),
+            };
+            let branch = match &edit.main_branch {
+                Edit::Set(branch) => Some(branch.as_str()),
+                _ => None,
+            };
+            let opened = match self.open_registration(&settings.folder, branch).await {
+                Ok(opened) => opened,
+                Err(problem) => return Reply::Problem(problem),
+            };
+            if opened.folder != settings.folder {
+                return other("the project's folder has moved");
+            }
+            edit.main_branch = Edit::Set(opened.main_branch);
+            Some(registration)
+        };
+        let name = edit.project.clone();
+        match self
+            .hub
+            .database
+            .change(move |store| store.change_project(edit))
+            .await
+        {
+            Ok(Some(settings)) => Reply::Project(settings),
+            Ok(None) => not_found("project", &name),
+            Err(error) => other(error),
+        }
+    }
+
+    async fn open_registration(
+        &self,
+        folder: &Path,
+        branch: Option<&str>,
+    ) -> Result<Project, Problem> {
+        let hidden = [self.hub.folders.private()];
+        Project::open(folder, branch, &hidden)
+            .await
+            .map_err(|error| match error {
+                essorun_workspace::Error::NotAGitProject => Problem::NotAGitProject,
+                error => Problem::other(error),
+            })
     }
 
     async fn remove_project(&self, project: String) -> Reply {
@@ -637,11 +696,15 @@ fn check_project(settings: &ProjectSettings) -> Result<(), &'static str> {
     if !settings.folder.is_absolute() {
         return Err("the folder of the project must be a full path");
     }
+    check_copy(&settings.copy)
+}
+
+fn check_copy(copy: &[PathBuf]) -> Result<(), &'static str> {
     let inside = |path: &Path| {
         let mut parts = path.components();
         path.components().next().is_some() && parts.all(|part| matches!(part, Component::Normal(_)))
     };
-    if !settings.copy.iter().all(|path| inside(path)) {
+    if !copy.iter().all(|path| inside(path)) {
         return Err("files to copy must be inside the project, for example \".env\"");
     }
     Ok(())

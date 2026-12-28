@@ -14,6 +14,7 @@ mod newest;
 mod place;
 mod publish;
 mod pull_request;
+mod retry_files;
 mod stage;
 mod work;
 
@@ -22,6 +23,12 @@ pub use place::Checkout;
 pub use publish::{PushedBranch, PushedBranches, RemovedBranch};
 pub use pull_request::{PullRequest, harmless, quoted};
 pub use stage::LeftOut;
+
+pub enum RunCommitDifference {
+    Checkout,
+    Commit,
+    Files(std::collections::BTreeMap<PathBuf, &'static str>),
+}
 
 #[cfg(debug_assertions)]
 pub mod testing {
@@ -79,6 +86,8 @@ pub enum Error {
          name it in .gitignore, or use Git LFS for it"
     )]
     TooLarge(PathBuf),
+    #[error("there are too many files to remember for a retry")]
+    TooManyRetryFiles,
     #[error("Git could not {what}: {reason}")]
     Git { what: &'static str, reason: String },
     /// The branch or the pull request did not get to the Git host.
@@ -257,6 +266,27 @@ impl Project {
     /// Counts paths changed since the start of the session in a throwaway index.
     pub async fn changed_files(&self, workspace: &Workspace, own_checkout: bool) -> Result<u32> {
         place::changed_files(self, workspace, own_checkout).await
+    }
+
+    /// Checks the branch, index and non-ignored files against the run's saved commit.
+    pub async fn run_commit_difference(
+        &self,
+        workspace: &Workspace,
+        commit: &str,
+        saved: Option<&str>,
+    ) -> Result<Option<RunCommitDifference>> {
+        place::run_commit_difference(self, workspace, commit, saved).await
+    }
+
+    /// Remembers differences for a retry. The first record uses the work picture's
+    /// list of command output. Later records follow an already verified check.
+    pub async fn remember_retry_files(
+        &self,
+        workspace: &Workspace,
+        commit: &str,
+        initial: bool,
+    ) -> Result<String> {
+        place::remember_retry_files(self, workspace, commit, initial).await
     }
 
     /// Commits changes on the workspace branch as the user of this machine.

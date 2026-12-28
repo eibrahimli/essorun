@@ -309,8 +309,24 @@ impl Tool {
             }
         };
         let short = run.short().to_owned();
-        let done = format!("The run {short} tries it again. See it with: essorun open {short}");
-        self.simply(Request::RetryRun { run }, &done).await
+        let reply = self.line.ask(&Request::RetryRun { run }).await?;
+        if self.json {
+            screen::json(&reply);
+        } else {
+            let Reply::Run(run) = reply else {
+                return Err(strange());
+            };
+            let action = if run.state == RunState::Checking && run.commit.is_some() {
+                "retries the check of its saved commit"
+            } else {
+                "tries it again"
+            };
+            screen::line(&format!(
+                "The run {short} {action}. Any check uses the project's check command saved for this retry. \
+                 See it with: essorun open {short}"
+            ));
+        }
+        Ok(())
     }
 }
 

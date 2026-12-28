@@ -14,7 +14,7 @@
 //! with each of them.
 
 use essorun_core::{
-    api::{Item, JobSettings, Moment, RunInfo, RunState, SessionState},
+    api::{Item, JobSettings, Moment, ProjectSettings, RunInfo, RunState, SessionState},
     id::Id,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -31,6 +31,15 @@ use crate::{Error, Result};
 pub struct Outcome {
     pub state: RunState,
     pub reason: Option<String>,
+}
+
+impl Outcome {
+    pub fn checks_failed(times: u32) -> Self {
+        Self {
+            state: RunState::Failed,
+            reason: Some(format!("The check failed {times} times.")),
+        }
+    }
 }
 
 /// Where the branch of a run goes, when it becomes a pull request.
@@ -61,6 +70,8 @@ pub struct Run {
     /// The step that is done next when the user wants to go on.
     pub again: Option<RunState>,
     pub failed_checks: u32,
+    /// Opaque workspace record. An empty string means it could not be saved.
+    pub retry_files: Option<String>,
     /// How long the agent worked, in milliseconds.
     pub worked: u64,
     pub target: Option<Target>,
@@ -70,6 +81,16 @@ pub struct Run {
     pub branch_gone: bool,
     /// The session is hidden but its deletion may still need to finish.
     pub deleting: bool,
+}
+
+impl Run {
+    /// Also recognizes runs saved before check-only retries existed.
+    pub fn can_repeat_check(&self) -> bool {
+        self.settings.as_ref().is_some_and(|job| job.check)
+            && self.info.commit.is_some()
+            && self.failed_checks > 0
+            && self.outcome.as_ref() == Some(&Outcome::checks_failed(self.failed_checks))
+    }
 }
 
 /// The next step of a run. What is `None` stays as it was, except for the reason
@@ -85,6 +106,7 @@ pub struct RunChange {
     pub pull_request: Option<String>,
     /// The check has failed once more.
     pub failed_check: bool,
+    pub retry_files: Option<String>,
     /// What Essorun itself wants to tell the agent. It waits like every other
     /// message and goes to the agent at most once.
     pub message: Option<String>,
@@ -100,6 +122,7 @@ impl RunChange {
             commit: None,
             pull_request: None,
             failed_check: false,
+            retry_files: None,
             message: None,
         }
     }
@@ -126,7 +149,7 @@ pub enum Retried {
 const COLUMNS: &str = "runs.id, job, planned, runs.created, ended, runs.state, reason, \
      sessions.id, sessions.branch, commit_id, pull_request, \
      runs.settings, outcome, again, failed_checks, worked, remote, base, repository, pushed, \
-     runs.session IS NOT NULL AND sessions.id IS NULL";
+     runs.session IS NOT NULL AND sessions.id IS NULL, retry_files";
 
 /// A session that is being deleted does not count any more.
 const TABLES: &str = "runs LEFT JOIN sessions \
@@ -155,6 +178,7 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
         (row.get(15)?, row.get(16)?, row.get(17)?);
     let (repository, pushed): (Option<_>, u32) = (row.get(18)?, row.get(19)?);
     let deleting = row.get(20)?;
+    let retry_files = row.get(21)?;
     let build = || {
         Ok(Run {
             info: RunInfo {
@@ -175,6 +199,7 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
             outcome: outcome.map(|text| from_json(&text)).transpose()?,
             again: again.map(|word| from_word(&word)).transpose()?,
             failed_checks,
+            retry_files,
             worked: u64::try_from(worked).unwrap_or(0),
             target: remote
                 .zip(base)
@@ -267,6 +292,7 @@ pub(super) fn forget_lost(db: &Connection) -> Result<()> {
 pub(super) fn forget_text(db: &Connection, session: &Id) -> Result<()> {
     let sql = "UPDATE runs SET settings = NULL, remote = NULL, base = NULL, repository = NULL,
             answer_after = NULL, answer_through = NULL, check_prompt = NULL, outcome = NULL,
+            retry_files = NULL,
             reason = CASE WHEN state = ?2 AND reason != ?3 THEN ?4 ELSE reason END
         WHERE id = ?1";
     let failed = to_word(RunState::Failed)?;
@@ -331,7 +357,8 @@ pub(super) fn change(db: &Connection, session: i64, next: &RunChange, at: Moment
             restarts = 0, stopping = CASE WHEN ?4 IS NULL THEN stopping ELSE 0 END,
             wanted = wanted OR state = ?10,
             check_prompt = CASE WHEN ?9 THEN ?11 ELSE check_prompt END,
-            pushed = CASE WHEN ?2 = 'pushing' AND pushed = 3 THEN 0 ELSE pushed END
+            pushed = CASE WHEN ?2 = 'pushing' AND pushed = 3 THEN 0 ELSE pushed END,
+            retry_files = coalesce(?12, retry_files)
         WHERE session = ?1";
     db.prepare_cached(sql)?.execute(params![
         session,
@@ -345,6 +372,7 @@ pub(super) fn change(db: &Connection, session: i64, next: &RunChange, at: Moment
         next.failed_check,
         to_word(RunState::Interrupted)?,
         next.message,
+        next.retry_files,
     ])?;
     if next.state.is_over() {
         // What Essorun itself wanted to tell the agent has no meaning any more.
@@ -432,6 +460,7 @@ fn step_again(run: &Run) -> Option<RunState> {
     let has_check = run.settings.as_ref().is_some_and(|job| job.check);
     let has_failed = |end: &Outcome| end.state == RunState::Failed;
     match run.again {
+        None if run.can_repeat_check() => Some(RunState::Checking),
         Some(RunState::Committing)
             if has_check && !run.outcome.as_ref().is_some_and(has_failed) =>
         {
@@ -505,12 +534,15 @@ impl DaemonStore {
     }
 
     /// Does the failed last step of a run again, or begins with the check when
-    /// that step was the commit. `note` is for the history.
+    /// that step was the commit. Saves the current check command with the retry.
     pub fn retry_run(&mut self, run: &Id, note: &str, at: Moment) -> Result<Retried> {
         self.change(Safety::OnDisk, |db| {
             let Some(found) = find(db, run)? else {
                 return Ok(Retried::NoRun);
             };
+            if found.info.state == RunState::Checking && found.can_repeat_check() {
+                return Ok(Retried::Busy);
+            }
             let (RunState::Failed, Some(step)) = (found.info.state, step_again(&found)) else {
                 return Ok(Retried::Nothing);
             };
@@ -520,7 +552,23 @@ impl DaemonStore {
             if is_active(state(db, session)?) {
                 return Ok(Retried::Busy);
             }
-            db.execute("UPDATE sessions SET archived = 0 WHERE key = ?", [session])?;
+            let sql = "SELECT sessions.project_settings, projects.settings FROM sessions
+                JOIN projects ON projects.name = sessions.project WHERE sessions.key = ?";
+            let (saved, project): (String, String) =
+                db.query_row(sql, [session], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut saved: ProjectSettings = from_json(&saved)?;
+            let project: ProjectSettings = from_json(&project)?;
+            if saved.check != project.check {
+                saved.check = project.check;
+                db.execute(
+                    "UPDATE runs SET check_prompt = NULL WHERE session = ?",
+                    [session],
+                )?;
+            }
+            db.execute(
+                "UPDATE sessions SET archived = 0, project_settings = ?2 WHERE key = ?1",
+                params![session, to_json(&saved)?],
+            )?;
             let next = Change::because(SessionState::Working, note);
             save_state(db, session, &next.with_run(RunChange::to(step)), at)?;
             Ok(Retried::Yes(Box::new(known(db, run)?)))

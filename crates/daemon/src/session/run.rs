@@ -20,8 +20,8 @@
 //!   GitHub itself refuses a second one for the same branch.
 //!
 //! "Try again" of the user goes the same way. After a failed commit, a run with a
-//! check begins with the check again: the user can have changed the work since then,
-//! and nothing may be called checked that was not.
+//! check begins with the project's current check command: the user can have
+//! changed the work or the command since then.
 //!
 //! # What a pull request holds
 //!
@@ -36,19 +36,19 @@
 
 use std::{pin::pin, sync::Arc, time::Duration};
 
-use essorun_core::api::{JobResult, RunState, SessionState};
+use essorun_core::api::{JobResult, ProjectSettings, RunState, SessionState};
 use essorun_store::daemon::{Change, Details, Outcome, Run, RunChange, Target};
 use essorun_workspace::{
-    Error, LeftOut, PullRequest, Remote, Workspace,
+    Error, LeftOut, PullRequest, Remote, RunCommitDifference, Workspace,
     fence::{Cache, Ended, Fence},
 };
 use tokio::sync::{Mutex, oneshot};
 
 use super::{
-    Break, Session, broken,
-    open::{Needs, open_project},
+    Break, Session,
+    open::{Needs, open_saved_project},
     owed::Owed,
-    prepare::{named_paths, workspace_of},
+    prepare::{named_path, named_paths, workspace_of},
 };
 use crate::{
     folders,
@@ -69,7 +69,7 @@ const NOT_CHECKED: Outcome = Outcome {
 enum Work {
     Nothing,
     Something,
-    /// The run has its commit already. So its work was checked before.
+    /// The run has its commit already. It keeps its saved outcome.
     Committed,
 }
 
@@ -115,7 +115,7 @@ impl Session {
         let resumes = essorun_workspace::spawn(async move {
             let _until_it_is_done = git.lock_owned().await;
             let resume = async {
-                let project = open_project(&hub, &details.info.project, Needs::Nothing).await;
+                let project = open_saved_project(&hub, &details.project, Needs::Nothing).await;
                 let project = project.map_err(|error| error.to_string())?;
                 let workspace = workspace_of(&details);
                 let resumed = hub.workspaces.resume_work(&project, &workspace);
@@ -145,16 +145,24 @@ impl Session {
             .look_up(|store, id| store.run(id))
             .await
             .map_err(|_| "the run could not be read")?;
-        if !run.is_some_and(|run| {
-            run.info.state == waiting
-                && matches!(run.again, Some(RunState::Checking | RunState::Committing))
-        }) {
+        let Some(run) = run.filter(|run| run.info.state == waiting) else {
             return Ok(());
+        };
+        let repeating =
+            waiting == RunState::Failed && run.again.is_none() && run.can_repeat_check();
+        if !repeating && !matches!(run.again, Some(RunState::Checking | RunState::Committing)) {
+            return Ok(());
+        }
+        if repeating {
+            self.close_agent().await;
         }
         let details = self
             .details()
             .await
             .map_err(|_| "the session could not be read")?;
+        if repeating {
+            return self.verify_repeated_check(&run, &details).await;
+        }
         let reused = self.resume_work(&details).await?;
         self.note_last_picture(reused);
         self.flush()
@@ -215,9 +223,9 @@ impl Session {
     ) -> Result<(Details, Option<Remote>), Break> {
         let job = run.settings.as_ref().ok_or(Break::Broken)?;
         let wanted = words::run_branch(job, run.info.planned.unwrap_or(run.info.created));
-        let (hub, name) = (self.hub.clone(), details.info.project.clone());
-        let opened = self.patiently(async move {
-            let project = open_project(&hub, &name, Needs::MainBranch).await;
+        let hub = self.hub.clone();
+        let opened = self.patiently(async {
+            let project = open_saved_project(&hub, &details.project, Needs::MainBranch).await;
             project.map_err(|error| error.to_string())
         });
         let project = opened.await?.map_err(Break::Failed)?;
@@ -312,7 +320,12 @@ impl Session {
     /// The run is stopped in the step in which it is. The text is there when the user
     /// cannot continue, but let the step be done again. `None` for a normal session.
     pub(super) fn stopped_step(&self, reason: &str) -> Option<(RunChange, Option<String>)> {
-        let state = self.run.as_ref()?.info.state;
+        let run = self.run.as_ref()?;
+        let state = run.info.state;
+        if state == RunState::Checking && run.can_repeat_check() {
+            let step = RunChange::because(RunState::Failed, reason);
+            return Some((step, Some(words::retry(&self.id))));
+        }
         let (end, how) = match state {
             RunState::Committing => (RunState::Failed, Some(words::retry(&self.id))),
             RunState::Pushing => {
@@ -337,12 +350,12 @@ impl Session {
     async fn look_at_work(&mut self, details: &Details) -> Result<Result<Work, String>, Break> {
         let (hub, id) = (self.hub.clone(), self.id.clone());
         let git = self.git.clone();
-        let (name, workspace) = (details.info.project.clone(), workspace_of(details));
+        let (settings, workspace) = (details.project.clone(), workspace_of(details));
         let text = |error: Error| error.to_string();
         let closes = essorun_workspace::spawn(async move {
             let _until_it_is_done = git.lock_owned().await;
             let look = async {
-                let project = open_project(&hub, &name, Needs::Nothing).await;
+                let project = open_saved_project(&hub, &settings, Needs::Nothing).await;
                 let project = project.map_err(|error| error.to_string())?;
                 let line = words::run_line(&id);
                 let known = project.find_commit(&workspace, &line).await;
@@ -369,6 +382,163 @@ impl Session {
             .unwrap_or_else(|_| Err("it was not carried out".into())))
     }
 
+    async fn verify_repeated_check(&self, run: &Run, details: &Details) -> Result<(), String> {
+        let how = "First save your changes elsewhere, then restore the workspace of the run and try again.";
+        let saved = run
+            .retry_files
+            .as_deref()
+            .filter(|record| !record.is_empty());
+        let commit = run
+            .info
+            .commit
+            .as_deref()
+            .ok_or("the run has no saved commit")?;
+        let workspace = workspace_of(details);
+        let check = async {
+            let _git = self.git.lock().await;
+            let project = open_saved_project(&self.hub, &details.project, Needs::Nothing)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.hub
+                .workspaces
+                .run_commit_difference(&project, &workspace, commit, saved)
+                .await
+                .map_err(|error| error.to_string())
+        };
+        match self.hub.watched(&self.id, check).await {
+            Ok(None) => Ok(()),
+            Ok(Some(difference)) => {
+                let why = match difference {
+                    RunCommitDifference::Checkout => {
+                        "Another branch is checked out or the workspace is on a detached commit."
+                            .into()
+                    }
+                    RunCommitDifference::Commit => {
+                        "The run's branch has another commit now.".into()
+                    }
+                    RunCommitDifference::Files(files) => {
+                        const MOST: usize = 5;
+                        let mut names = files
+                            .iter()
+                            .take(MOST)
+                            .map(|(path, kind)| format!("{kind} {}", named_path(path)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if files.len() > MOST {
+                            names.push_str(&format!(" and {} more", files.len() - MOST));
+                        }
+                        let nested = files
+                            .values()
+                            .filter(|kind| **kind == "Git project")
+                            .count();
+                        let advice = "Essorun cannot compare a Git project inside the workspace. You can move it elsewhere or ignore it in Git.";
+                        let names = if nested == 0 {
+                            names
+                        } else {
+                            let text = format!("These paths prevent the retry ({names}). {advice}");
+                            if nested == files.len() {
+                                return Err(text);
+                            }
+                            text
+                        };
+                        if saved.is_some() {
+                            if nested == 0 {
+                                format!(
+                                    "These paths differ from the workspace saved when the run ended ({names}). Restore them to that state."
+                                )
+                            } else {
+                                format!(
+                                    "{names} Restore the other paths to the workspace saved when the run ended."
+                                )
+                            }
+                        } else {
+                            let note = if run.retry_files.is_some() {
+                                " Essorun could not keep a record of the files left out."
+                            } else {
+                                ""
+                            };
+                            let why = if nested == 0 {
+                                format!("These paths do not match the saved run commit ({names}).")
+                            } else {
+                                format!(
+                                    "{names} The other paths do not match the saved run commit."
+                                )
+                            };
+                            format!(
+                                "{why}{note} Delete generated files, or ignore them in Git if the commands always write them."
+                            )
+                        }
+                    }
+                };
+                Err(format!("{why} {how}"))
+            }
+            Err(error) => Err(format!(
+                "Essorun could not verify the saved run commit. {} {how}",
+                words::sentence(&error)
+            )),
+        }
+    }
+
+    async fn remember_retry_files(
+        &mut self,
+        details: &Details,
+        commit: &str,
+        initial: bool,
+    ) -> String {
+        let (hub, git, id) = (self.hub.clone(), self.git.clone(), self.id.clone());
+        let workspace = workspace_of(details);
+        let save = async {
+            let _git = git.lock().await;
+            let project = open_saved_project(&hub, &details.project, Needs::Nothing)
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            hub.workspaces
+                .remember_retry_files(&project, &workspace, commit, initial)
+                .await
+        };
+        match hub.watched(&id, save).await {
+            Ok(record) => record,
+            Err(error) => {
+                if matches!(error, Error::TooManyRetryFiles) {
+                    self.collector
+                        .push(notice("There are too many files to remember for a retry."));
+                }
+                self.collector.push(notice(
+                    "Essorun could not keep a record of the files left out. A retry will need a workspace that matches the saved commit.",
+                ));
+                String::new()
+            }
+        }
+    }
+
+    fn repeated_check_failed(&self, reason: String) -> Change {
+        let text = format!("{reason} {}", words::retry(&self.id));
+        Change::because(SessionState::Failed, text)
+            .with_run(RunChange::because(RunState::Failed, reason))
+    }
+
+    fn repeated_check_end(run: &Run, state: RunState, text: &str) -> Change {
+        let outcome = Outcome {
+            state,
+            reason: None,
+        };
+        if run
+            .settings
+            .as_ref()
+            .is_some_and(|job| job.result == JobResult::PullRequest)
+        {
+            let mut next = RunChange::to(RunState::Pushing);
+            next.outcome = Some(outcome);
+            Change::because(SessionState::Working, text).with_run(next)
+        } else {
+            let mut end = Self::end(&outcome, None, text);
+            if let Some(step) = &mut end.run {
+                step.outcome = Some(outcome);
+            }
+            end
+        }
+    }
+
     /// Runs the check command of the project in the fence.
     async fn check(&mut self, run: &Run) -> Result<(), Break> {
         point("checking");
@@ -376,38 +546,57 @@ impl Session {
         self.close_agent().await;
         self.wait_for_place().await?;
         let details = self.details().await?;
-        match self.look_at_work(&details).await? {
-            Ok(Work::Something) => {}
-            Ok(Work::Nothing) => {
-                self.step(Self::nothing_changed()).await?;
-                return self.note_left_out(&details, None).await;
+        let repeating = run.can_repeat_check();
+        if repeating {
+            if let Err(reason) = self.verify_repeated_check(run, &details).await {
+                return self.step(self.repeated_check_failed(reason)).await;
             }
-            Ok(Work::Committed) => {
-                let text = "The work is committed already.";
-                let end = run.outcome.clone().unwrap_or(NOT_CHECKED);
-                let next = Self::commit_and_end(end.state, end.reason, text);
-                return self.step(next).await;
-            }
-            Err(reason) => {
-                log::session(&self.id, "nobody could see what the agent changed");
-                let reason = words::sentence(&reason);
-                let reason = format!("Essorun could not see what the agent changed. {reason}");
-                self.reopen_after_failure(&details).await;
-                return self.step(self.failed_at(RunState::Checking, reason)).await;
+        } else {
+            match self.look_at_work(&details).await? {
+                Ok(Work::Something) => {}
+                Ok(Work::Nothing) => {
+                    self.step(Self::nothing_changed()).await?;
+                    return self.note_left_out(&details, None).await;
+                }
+                Ok(Work::Committed) => {
+                    let text = "The work is committed already.";
+                    let end = run.outcome.clone().unwrap_or(NOT_CHECKED);
+                    let next = Self::commit_and_end(end.state, end.reason, text);
+                    return self.step(next).await;
+                }
+                Err(reason) => {
+                    log::session(&self.id, "nobody could see what the agent changed");
+                    let reason = words::sentence(&reason);
+                    let reason = format!("Essorun could not see what the agent changed. {reason}");
+                    self.reopen_after_failure(&details).await;
+                    return self.step(self.failed_at(RunState::Checking, reason)).await;
+                }
             }
         }
         point("work-closed");
-        let project = self.hub.project(&details.info.project).await;
-        let project = project.map_err(|error| broken(&error))?;
-        let Some(command) = project.and_then(|project| project.check) else {
+        let Some(command) = &details.project.check else {
+            if repeating {
+                let next = Self::repeated_check_end(
+                    run,
+                    RunState::FinishedNotChecked,
+                    "The project has no check command.",
+                );
+                return self.step(next).await;
+            }
             let next = Self::commit_and_end(
                 RunState::FinishedNotChecked,
                 None,
-                "This project has no check command any more. The work is committed now.",
+                "This run has no check command. The work is committed now.",
             );
             return self.step(next).await;
         };
+        if repeating {
+            self.collector.push(notice(format!(
+                "Essorun repeats the check with \"{command}\"."
+            )));
+        }
         let (hub, longest) = (self.hub.clone(), self.hub.limits.check);
+        let repeated_commit = run.info.commit.as_deref().filter(|_| repeating);
         let (check, info) = (command.clone(), details.info.clone());
         let (stop, stopped) = oneshot::channel();
         let outcome = async move {
@@ -433,6 +622,18 @@ impl Session {
             Ok(outcome) => outcome,
             Err(Break::Cancelled { wait, reply }) => {
                 let seat = self.seat.take();
+                if let Some(commit) = repeated_commit {
+                    let _ = stop.send(());
+                    let record = if outcome.await.is_ok() {
+                        Some(self.remember_retry_files(&details, commit, false).await)
+                    } else {
+                        None
+                    };
+                    drop(seat);
+                    return self
+                        .save_cancel_with_files(wait, reply, record, async {})
+                        .await;
+                }
                 return self
                     .save_cancel(wait, reply, async move {
                         let _ = stop.send(());
@@ -449,9 +650,23 @@ impl Session {
         };
         self.seat = None;
         point("check-ended");
+        let record = match repeated_commit {
+            Some(commit) if outcome.is_ok() => {
+                Some(self.remember_retry_files(&details, commit, false).await)
+            }
+            _ => None,
+        };
         let (how, output) = match outcome {
             Ok(outcome) => match outcome.ended {
                 Ended::Well => {
+                    if repeating {
+                        let next = Self::repeated_check_end(
+                            run,
+                            RunState::Finished,
+                            "The repeated check passed.",
+                        );
+                        return self.step(next.with_retry_files(record)).await;
+                    }
                     let text = "The check passed. The work is committed now.";
                     let next = Self::commit_and_end(RunState::Finished, None, text);
                     return self.step(next).await;
@@ -470,18 +685,34 @@ impl Session {
             Err(reason) => {
                 log::session(&self.id, "the check could not run");
                 let reason = format!("The check could not run: {}.", reason.trim_end_matches('.'));
+                if repeating {
+                    return self.step(self.repeated_check_failed(reason)).await;
+                }
                 let text = format!("{reason} The work is committed now.");
                 let next = Self::commit_and_end(RunState::Failed, Some(reason), text);
                 return self.step(next).await;
             }
         };
+        if repeating {
+            self.collector
+                .push(notice(words::check_output(command, &how, &output)));
+            return self
+                .step(
+                    self.repeated_check_failed("The repeated check failed.".into())
+                        .with_retry_files(record),
+                )
+                .await;
+        }
         let is_last = run.failed_checks + 1 >= MOST_CHECKS;
         let mut next = if is_last {
             self.collector
-                .push(notice(words::check_output(&command, &how, &output)));
-            let reason = format!("The check failed {MOST_CHECKS} times.");
-            let text = format!("{reason} The work is committed now.");
-            Self::commit_and_end(RunState::Failed, Some(reason), text)
+                .push(notice(words::check_output(command, &how, &output)));
+            let outcome = Outcome::checks_failed(MOST_CHECKS);
+            let text = format!(
+                "{} The work is committed now.",
+                outcome.reason.as_deref().unwrap_or_default()
+            );
+            Self::commit_and_end(outcome.state, outcome.reason, text)
         } else {
             let opens = self.open_work(&details);
             if let Err(reason) = self.patiently(opens).await? {
@@ -493,7 +724,7 @@ impl Session {
             }
             point("check-work-opened");
             let mut step = RunChange::to(RunState::Working);
-            step.message = Some(words::check_failed(&command, &how, &output));
+            step.message = Some(words::check_failed(command, &how, &output));
             let text = "The check failed, so the agent gets its output and works on.";
             Change::because(SessionState::Working, text).with_run(step)
         };
@@ -517,7 +748,7 @@ impl Session {
         };
         let line = words::run_line(&self.id);
         let message = words::commit_message(job, &line);
-        let made = self.commit_once(&details.info.project, workspace, line, message);
+        let made = self.commit_once(&details.project, workspace, line, message);
         let made = made.await?;
         point("committed");
         let is_good = outcome.state != RunState::Failed;
@@ -531,8 +762,19 @@ impl Session {
             }
             Ok(None) if is_good => Self::nothing_changed(),
             Ok(None) => Self::end(&outcome, None, "Nothing was changed."),
-            Ok(Some(commit)) => {
-                let where_it_is = words::committed(&details.info.branch, commit);
+            Ok(Some((commit, fresh))) => {
+                let mut where_it_is = words::committed(&details.info.branch, commit);
+                let exhausted =
+                    run.failed_checks > 0 && outcome == Outcome::checks_failed(run.failed_checks);
+                let record = if exhausted && *fresh {
+                    Some(self.remember_retry_files(&details, commit, true).await)
+                } else {
+                    None
+                };
+                if exhausted {
+                    where_it_is.push(' ');
+                    where_it_is.push_str(&words::retry(&self.id));
+                }
                 let mut next = if is_good && job.result == JobResult::PullRequest {
                     let text = format!("{where_it_is} The branch goes to the remote now.");
                     Change::because(SessionState::Working, text)
@@ -543,13 +785,14 @@ impl Session {
                 if let Some(step) = &mut next.run {
                     step.commit = Some(commit.clone());
                 }
-                next
+                next.with_retry_files(record)
             }
         };
         self.step(next).await?;
         point("commit-saved");
         if let Ok(commit) = made {
-            self.note_left_out(&details, commit).await?;
+            self.note_left_out(&details, commit.map(|(commit, _)| commit))
+                .await?;
         }
         Ok(())
     }
@@ -569,11 +812,11 @@ impl Session {
         commit: Option<String>,
     ) -> Result<(), Break> {
         let (hub, git, id) = (self.hub.clone(), self.git.clone(), self.id.clone());
-        let (name, workspace) = (details.info.project.clone(), workspace_of(details));
+        let (settings, workspace) = (details.project.clone(), workspace_of(details));
         let listing = essorun_workspace::spawn(async move {
             let _until_it_is_done = git.lock_owned().await;
             let list = async {
-                let Ok(project) = open_project(&hub, &name, Needs::Nothing).await else {
+                let Ok(project) = open_saved_project(&hub, &settings, Needs::Nothing).await else {
                     return LeftOut::default();
                 };
                 let commit = commit.as_deref().unwrap_or(&workspace.start);
@@ -628,31 +871,35 @@ impl Session {
     /// The inner error is for the user.
     async fn commit_once(
         &mut self,
-        project: &str,
+        settings: &ProjectSettings,
         workspace: Workspace,
         line: String,
         message: String,
-    ) -> Result<Result<Option<String>, String>, Break> {
+    ) -> Result<Result<Option<(String, bool)>, String>, Break> {
         let (hub, git) = (self.hub.clone(), self.git.clone());
-        let (id, project) = (self.id.clone(), project.to_owned());
+        let (id, settings) = (self.id.clone(), settings.clone());
         let may_commit = Arc::new(Mutex::new(true));
         let allowed = may_commit.clone();
         let made = essorun_workspace::spawn(async move {
             let _until_it_is_done = git.lock_owned().await;
             let commit = async {
-                let project = open_project(&hub, &project, Needs::Nothing).await;
+                let project = open_saved_project(&hub, &settings, Needs::Nothing).await;
                 let project = project.map_err(|error| error.to_string())?;
                 let text = |error: Error| error.to_string();
                 match project.find_commit(&workspace, &line).await.map_err(text)? {
-                    Some(known) => Ok(Some(known)),
+                    Some(known) => Ok(Some((known, false))),
                     None => {
                         let made = hub
                             .workspaces
                             .commit_run(&project, &workspace, &message, allowed);
                         match made.await.map_err(text)? {
-                            Some(new) => Ok(Some(new)),
+                            Some(new) => Ok(Some((new, true))),
                             // Perhaps the user committed it by hand.
-                            None => project.new_commit(&workspace).await.map_err(text),
+                            None => Ok(project
+                                .new_commit(&workspace)
+                                .await
+                                .map_err(text)?
+                                .map(|commit| (commit, true))),
                         }
                     }
                 }
@@ -678,7 +925,7 @@ impl Session {
             return None;
         }
         let details = self.details().await.ok()?;
-        let project = open_project(&self.hub, &details.info.project, Needs::Nothing)
+        let project = open_saved_project(&self.hub, &details.project, Needs::Nothing)
             .await
             .ok()?;
         project
@@ -701,15 +948,11 @@ impl Session {
         let remote = saved_remote(run.target.clone().ok_or(Break::Broken)?);
         let request = PullRequest::new(&remote, &branch).ok_or(Break::Broken)?;
         if !run.pushed {
-            let (hub, id, name) = (
-                self.hub.clone(),
-                self.id.clone(),
-                details.info.project.clone(),
-            );
+            let (hub, id, settings) = (self.hub.clone(), self.id.clone(), details.project.clone());
             let commit = commit.clone();
             let remote = remote.clone();
             let pushed = self.patiently(async move {
-                let project = open_project(&hub, &name, Needs::Nothing).await;
+                let project = open_saved_project(&hub, &settings, Needs::Nothing).await;
                 let project = project.map_err(|error| error.to_string())?;
                 let line = words::run_line(&id);
                 let push = project.push(&remote, &workspace, &line, &commit, hub.limits.push);
@@ -743,13 +986,13 @@ impl Session {
         let text = words::pull_request(&answer, &details.info.workspace, home.as_deref());
         let title = words::run_title(job);
         let (hub, id) = (self.hub.clone(), self.id.clone());
-        let (name, commit) = (details.info.project, commit.clone());
+        let (settings, commit) = (details.project, commit.clone());
         let made = self.patiently(async move {
             let make = async {
                 if let Some(known) = request.find().await? {
                     return Ok(known);
                 }
-                let project = open_project(&hub, &name, Needs::Nothing).await;
+                let project = open_saved_project(&hub, &settings, Needs::Nothing).await;
                 let project = project.map_err(|error| Error::NotPublished(error.to_string()))?;
                 project
                     .check_pushed(&remote, &branch, &commit, hub.limits.push)
@@ -849,7 +1092,7 @@ impl Session {
 }
 
 async fn reopen_paused_work(hub: &Hub, details: &Details) -> Result<(), String> {
-    let project = open_project(hub, &details.info.project, Needs::Nothing).await;
+    let project = open_saved_project(hub, &details.project, Needs::Nothing).await;
     let project = project.map_err(|error| error.to_string())?;
     hub.workspaces
         .begin_work(&project, &workspace_of(details), false)

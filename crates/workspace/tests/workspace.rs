@@ -175,6 +175,118 @@ async fn a_commit_without_setup_or_check_needs_no_saved_picture() {
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn saving_a_picture_keeps_a_racy_setup_change_visible() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        sample.git(
+            "git config core.trustctime false; git config core.checkStat minimal;
+             echo 'version 1' > lock; git add lock; git commit -qm lock",
+        );
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        racy_edit(folder);
+        assert_eq!(
+            sh(folder, "git --no-optional-locks status --short"),
+            " M lock"
+        );
+        assert_eq!(project.changed_files(&workspace, false).await.unwrap(), 1);
+        project.begin_work(&workspace, true).await.unwrap();
+        fs::write(folder.join("note"), "agent work\n").unwrap();
+        assert!(project.end_work(&workspace).await.unwrap());
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only HEAD {commit}")),
+            "note"
+        );
+        assert_eq!(
+            sh(folder, "git --no-optional-locks status --short"),
+            " M lock"
+        );
+        assert_eq!(project.changed_files(&workspace, false).await.unwrap(), 2);
+        assert_eq!(
+            project
+                .left_out(&workspace, &commit)
+                .await
+                .unwrap()
+                .by_commands,
+            [PathBuf::from("lock")],
+        );
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+fn racy_edit(folder: &Path) {
+    // Give the cached file and the index the same tick, then change only
+    // the contents. Git must treat the cached stat data as racy.
+    sh(
+        folder,
+        "touch -t 200001010000 lock && git update-index --refresh &&
+         touch -r lock \"$(git rev-parse --git-path index)\" &&
+         echo 'version 2' > lock && touch -t 200001010000 lock",
+    );
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn protecting_submodules_keeps_a_racy_edit_visible_for_the_next_commit() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        add_submodule_entries(&sample.project);
+        sample.git(
+            "git config core.trustctime false; git config core.checkStat minimal;
+             echo 'version 1' > lock; git add lock; git commit -qm lock",
+        );
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        sh(
+            folder,
+            "git update-index --no-skip-worktree 'vendor/space here'",
+        );
+        racy_edit(folder);
+        project.protect_submodules(&workspace).await.unwrap();
+        assert_eq!(
+            sh(folder, "git ls-files -t -- 'vendor/space here'"),
+            "S vendor/space here",
+        );
+        assert_eq!(
+            sh(folder, "git --no-optional-locks status --short"),
+            " M lock"
+        );
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(sample.git(&format!("show {commit}:lock")), "version 2");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn reopening_a_workspace_clears_an_orphaned_index_lock() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        let own = sh(folder, "git rev-parse --absolute-git-dir");
+        let lock = Path::new(&own).join("index.lock");
+        let guard = Path::new(&own).join("essorun-index-lock");
+        fs::write(&guard, "Essorun index lock\n").unwrap();
+        fs::hard_link(&guard, &lock).unwrap();
+        project.protect_submodules(&workspace).await.unwrap();
+        assert!(!lock.exists());
+        sh(folder, "git update-index --refresh");
+
+        project.begin_work(&workspace, true).await.unwrap();
+        fs::write(folder.join("note"), "agent work\n").unwrap();
+        assert!(project.end_work(&workspace).await.unwrap());
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(sh(folder, "git diff --cached --name-only"), "");
+        assert_eq!(sample.git(&format!("show {commit}:note")), "agent work");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn check_output_is_left_out_of_the_commit() {
     essorun_workspace::testing::without_fence(async {
         let sample = Sample::in_temp();

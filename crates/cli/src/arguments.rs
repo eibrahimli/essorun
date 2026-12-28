@@ -117,6 +117,8 @@ pub enum Command {
 pub enum ProjectCommand {
     /// Add a folder with a Git project
     Add(AddProject),
+    /// Change the settings of an existing project
+    Change(ChangeProject),
     /// List the projects
     List,
     /// Forget a project. Its folder stays
@@ -142,6 +144,35 @@ pub struct AddProject {
     /// A command that checks the result of a job, such as "npm test"
     #[arg(long, value_name = "COMMAND")]
     pub check: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ChangeProject {
+    pub name: String,
+    /// Choose the branch from which new worktrees start
+    #[arg(long, conflicts_with = "no_main_branch")]
+    pub main_branch: Option<String>,
+    /// Find the main branch again, as when adding a project
+    #[arg(long)]
+    pub no_main_branch: bool,
+    /// Replace the list of ignored files to copy. Use once for each file
+    #[arg(long, value_name = "FILE", conflicts_with = "no_copy")]
+    pub copy: Vec<PathBuf>,
+    /// Stop copying ignored files into new workspaces
+    #[arg(long)]
+    pub no_copy: bool,
+    /// Set the command that prepares a new workspace
+    #[arg(long, value_name = "COMMAND", conflicts_with = "no_setup")]
+    pub setup: Option<String>,
+    /// Remove the setup command
+    #[arg(long)]
+    pub no_setup: bool,
+    /// Set the command that checks the result of a job
+    #[arg(long, value_name = "COMMAND", conflicts_with = "no_check")]
+    pub check: Option<String>,
+    /// Remove the check command
+    #[arg(long)]
+    pub no_check: bool,
 }
 
 #[derive(Debug, Args)]
@@ -247,8 +278,7 @@ pub enum JobCommand {
         #[arg(long)]
         anyway: bool,
     },
-    /// Repeat the last step of a failed run: the commit, the push or the pull
-    /// request. After a failed commit, the check of the project comes first
+    /// Retry a failed step. If all checks failed, check the saved commit once
     Retry {
         /// The name of the job, or the first letters of a run
         job: String,

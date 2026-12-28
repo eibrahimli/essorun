@@ -11,7 +11,10 @@ use essorun_agent::{
     Agent, AgentEvent, AgentKind, Error, OpenedSession, SessionLimits, Setting, StartOptions,
     StopReport, process,
 };
-use essorun_core::{api::SessionInfo, id::Id};
+use essorun_core::{
+    api::{ProjectSettings, SessionInfo},
+    id::Id,
+};
 use essorun_store::daemon::{Details, Program};
 use essorun_workspace::{Checkout, Project};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -127,7 +130,7 @@ pub async fn agent(hub: Arc<Hub>, git: Git, details: Details) -> Result<Live, St
     // From the commit and not from the workspace, which an agent can change.
     let file = kind.rules_file();
     let (rules, read_only) = if info.new_worktree {
-        let project = open_project(&hub, &info.project, Needs::Nothing).await;
+        let project = open_saved_project(&hub, &details.project, Needs::Nothing).await;
         let project = project.map_err(|error| error.to_string())?;
         let rules = project.read(start, file).await;
         let read_only = vec![project.git_folder.clone()];
@@ -345,6 +348,15 @@ pub async fn open_project(hub: &Hub, name: &str, needs: Needs) -> Result<Project
     let other = |text: &dyn std::fmt::Display| NoProject::Other(text.to_string());
     let settings = hub.project(name).await.map_err(|error| other(&error))?;
     let settings = settings.ok_or_else(|| other(&"Essorun does not know it any more"))?;
+    open_saved_project(hub, &settings, needs).await
+}
+
+/// Opens the Git project with the chosen settings, which may belong to a session.
+pub async fn open_saved_project(
+    hub: &Hub,
+    settings: &ProjectSettings,
+    needs: Needs,
+) -> Result<Project, NoProject> {
     let hidden = [hub.folders.private()];
     let main_branch = settings.main_branch.as_deref();
     let open = |main_branch| Project::open(&settings.folder, main_branch, &hidden);
@@ -355,12 +367,12 @@ pub async fn open_project(hub: &Hub, name: &str, needs: Needs) -> Result<Project
     opened.map_err(|error| {
         let is_gone = matches!(error, essorun_workspace::Error::ProjectGone(_));
         if !is_gone && settings.folder.exists() {
-            return other(&error);
+            return NoProject::Other(error.to_string());
         }
         NoProject::Gone(Box::new(Project {
             git_folder: settings.folder.join(".git"),
-            main_branch: settings.main_branch.unwrap_or_default(),
-            folder: settings.folder,
+            main_branch: settings.main_branch.clone().unwrap_or_default(),
+            folder: settings.folder.clone(),
             hidden: hidden.into(),
         }))
     })

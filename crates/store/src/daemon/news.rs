@@ -97,7 +97,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::{daemon::DaemonStore, file::Safety};
+    use crate::{
+        daemon::{DaemonStore, to_json},
+        file::Safety,
+    };
 
     #[test]
     fn a_rename_after_the_review_read_prevents_marking_a_delete() {
@@ -106,11 +109,23 @@ mod tests {
         let id = Id::random();
         store
             .change(Safety::Soon, |db| {
-                db.execute("INSERT INTO projects VALUES ('p', '{}')", [])?;
+                let settings = essorun_core::api::ProjectSettings {
+                    name: "p".into(),
+                    folder: "/sample".into(),
+                    main_branch: Some("main".into()),
+                    copy: Vec::new(),
+                    setup: None,
+                    check: None,
+                };
+                db.execute(
+                    "INSERT INTO projects VALUES ('p', ?)",
+                    [to_json(&settings)?],
+                )?;
                 db.execute(
                     "INSERT INTO sessions (id, project, agent, title, state, created, changed,
-                    branch, workspace, settings)
-                 VALUES (?, 'p', 'codex', 'before', 'ready', 0, 0, 'main', '/sample', '{}')",
+                    branch, workspace, settings, project_settings)
+                 VALUES (?, 'p', 'codex', 'before', 'ready', 0, 0, 'main', '/sample', '{}',
+                    (SELECT settings FROM projects WHERE name = 'p'))",
                     [id.as_str()],
                 )?;
                 Ok(())
