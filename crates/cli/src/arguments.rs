@@ -130,6 +130,11 @@ pub enum Command {
     Add(AddMember),
     /// Remove a device or machine from your signed list
     Remove { name: String },
+    /// Delete the server copies of a machine that left the signed list
+    ForgetCopies {
+        #[arg(value_name = "MACHINE")]
+        name: String,
+    },
     /// Replace the 24 recovery words
     NewWords,
     /// Forget a saved setup, pairing or list change on this computer
@@ -365,6 +370,14 @@ mod tests {
     #[test]
     fn the_commands_fit_together() {
         Arguments::command().debug_assert();
+    }
+
+    #[test]
+    fn a_former_machine_is_the_subject_of_forget_copies() {
+        let args =
+            Arguments::try_parse_from(["essorun", "forget-copies", "Former machine"]).unwrap();
+        assert!(args.machine.is_none());
+        assert!(matches!(args.command, Command::ForgetCopies { name } if name == "Former machine"));
     }
 
     #[test]

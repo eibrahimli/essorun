@@ -65,8 +65,9 @@ impl Tool {
             return Err(strange());
         };
         screen::line(&format!(
-            "The job \"{name}\" is added. It runs {}.\nSee it with: essorun jobs",
-            next(&job)
+            "The job \"{name}\" is added. It runs {}.\nSee it with: {} jobs",
+            next(&job),
+            self.line.invocation()
         ));
         Ok(())
     }
@@ -85,10 +86,11 @@ impl Tool {
             return Ok(());
         }
         if jobs.is_empty() {
-            screen::line(
-                "There are no jobs. Add one with: essorun schedule --project <name> --agent codex \
+            screen::line(&format!(
+                "There are no jobs. Add one with: {} schedule --project <name> --agent codex \
                  --daily --time 07:15 \"...\"",
-            );
+                self.line.invocation()
+            ));
         }
         jobs.iter().for_each(show_job);
         Ok(())
@@ -96,7 +98,9 @@ impl Tool {
 
     /// Finds a job by its name, or by the first letters of its id.
     async fn find_job(&self, name: &str) -> Result<JobInfo> {
-        self.matching_job(name).await?.ok_or_else(|| no_job(name))
+        self.matching_job(name)
+            .await?
+            .ok_or_else(|| self.no_job(name))
     }
 
     async fn matching_job(&self, name: &str) -> Result<Option<JobInfo>> {
@@ -155,8 +159,10 @@ impl Tool {
                     job,
                 };
                 let short = id.short();
-                let done =
-                    format!("The run {short} has started. See it with: essorun open {short}");
+                let done = format!(
+                    "The run {short} has started. See it with: {} open {short}",
+                    self.line.invocation()
+                );
                 self.simply(request, &done).await
             }
             JobCommand::Pause { job } => self.pause(&job, true).await,
@@ -260,7 +266,8 @@ impl Tool {
         let name = &job.job.name;
         screen::line(&if paused {
             format!(
-                "The job \"{name}\" is paused. It starts no new runs until: essorun job resume {}",
+                "The job \"{name}\" is paused. It starts no new runs until: {} job resume {}",
+                self.line.invocation(),
                 quoted(name)
             )
         } else {
@@ -283,7 +290,7 @@ impl Tool {
                 let ids = runs.map(|run| run.id);
                 ids.filter(|id| id.as_str().starts_with(start)).collect()
             }
-            (None, Some(_)) => return Err(no_job(name)),
+            (None, Some(_)) => return Err(self.no_job(name)),
             // A run and its session have the same id.
             (None, None) => {
                 let sessions = self.beginning_with(name).await?;
@@ -294,9 +301,10 @@ impl Tool {
         let run = match &found[..] {
             [run] => run.clone(),
             [] => {
+                let tool = self.line.invocation();
                 return Err(Trouble::text(format!(
-                    "there is no job and no run with the name \"{}\". Look at \"essorun jobs\" and \
-                     \"essorun runs <job>\"",
+                    "there is no job and no run with the name \"{}\". Look at \"{tool} jobs\" and \
+                     \"{tool} runs <job>\"",
                     run.unwrap_or(name)
                 )));
             }
@@ -309,8 +317,18 @@ impl Tool {
             }
         };
         let short = run.short().to_owned();
-        let done = format!("The run {short} tries it again. See it with: essorun open {short}");
+        let done = format!(
+            "The run {short} tries it again. See it with: {} open {short}",
+            self.line.invocation()
+        );
         self.simply(Request::RetryRun { run }, &done).await
+    }
+
+    fn no_job(&self, name: &str) -> Trouble {
+        Trouble::text(format!(
+            "there is no job with the name \"{name}\". Look at \"{} jobs\"",
+            self.line.invocation()
+        ))
     }
 }
 
@@ -376,12 +394,6 @@ fn show_removal(removal: &JobRemoval, delete_here: bool, delete_pushed: bool) {
     } else if !removal.kept_pushed.is_empty() {
         screen::line("The branches on GitHub stay.");
     }
-}
-
-fn no_job(name: &str) -> Trouble {
-    Trouble::text(format!(
-        "there is no job with the name \"{name}\". Look at \"essorun jobs\""
-    ))
 }
 
 /// For a command that the user can copy.

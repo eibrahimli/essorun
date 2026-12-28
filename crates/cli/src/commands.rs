@@ -37,6 +37,7 @@ pub async fn run(arguments: Arguments) -> Result<()> {
                     | Command::Devices
                     | Command::Add(_)
                     | Command::Remove { .. }
+                    | Command::ForgetCopies { .. }
                     | Command::NewWords
                     | Command::ForgetPending
                     | Command::Connectors(_)
@@ -46,6 +47,18 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             return Err(Trouble::text(
                 "this command needs to run on the computer itself",
             ));
+        }
+        Some(name)
+            if matches!(
+                arguments.command,
+                Command::List { .. } | Command::Open { .. }
+            ) =>
+        {
+            Line::Remote(
+                essorun_client::computer::Computer::find()?
+                    .history_machine(name)
+                    .await?,
+            )
         }
         Some(name) => Line::machine(name).await?,
         None => Line::find()?,
@@ -62,6 +75,7 @@ pub async fn run(arguments: Arguments) -> Result<()> {
         }
         Command::List { archived } => tool.list(archived).await,
         Command::Open { session, all, full } => {
+            tool.show_former_machine();
             let session = tool.find(&session).await?.id;
             tool.open(&session, all, full).await
         }
@@ -191,6 +205,7 @@ pub async fn run(arguments: Arguments) -> Result<()> {
         Command::Devices => crate::computer::members(false).await,
         Command::Add(add) => crate::computer::add(add).await,
         Command::Remove { name } => crate::computer::remove(&name).await,
+        Command::ForgetCopies { name } => crate::computer::forget_copies(&name).await,
         Command::NewWords => crate::computer::new_words().await,
         Command::ForgetPending => crate::computer::forget_pending(),
         Command::Pair { server, name } => tool.pair(server, name).await,
@@ -210,6 +225,22 @@ pub struct Tool {
 }
 
 impl Tool {
+    fn show_former_machine(&self) {
+        if let Line::Remote(machine) = &self.line
+            && machine.is_former()
+        {
+            let adder = machine.added_by().map_or_else(
+                || "Who added it is unknown.".into(),
+                |name| format!("Added by {name}."),
+            );
+            let text = format!("{} is out of the signed list. {adder}", machine.name());
+            if self.json {
+                screen::error(&text);
+            } else {
+                screen::line(&text);
+            }
+        }
+    }
     async fn saved_requests(&self, id: Option<&Id>, forget: bool, old: bool) -> Result<()> {
         use essorun_client::computer::{Computer, SavedSummary};
         if old && self.line.is_remote() {
@@ -451,6 +482,7 @@ impl Tool {
     }
 
     async fn list(&self, archived: bool) -> Result<()> {
+        self.show_former_machine();
         let (sessions, offline, problems) = match &self.line {
             Line::Remote(machine) => {
                 let listing = machine.sessions(archived).await.map_err(Trouble::Reading)?;
@@ -639,7 +671,7 @@ impl Tool {
             };
             if self.json {
                 let text = settings.err().unwrap_or_default();
-                screen::json(&Reply::Problem(Problem::Other { text }));
+                screen::json(&Reply::Problem(Problem::other(text)));
                 continue;
             }
             screen::line(&format!("{} (--agent {})", agent.name, agent.id));
@@ -711,7 +743,14 @@ impl Tool {
         let mut question = "Do the six words match? Type yes to connect this machine. ";
         while confirm(question) {
             let ticket = ticket.clone();
-            match self.line.local(&LocalRequest::PairAgree { ticket }).await {
+            let Some(deletions) = self.review_copy_deletions().await? else {
+                break;
+            };
+            match self
+                .line
+                .local(&LocalRequest::PairAgreeReviewed { ticket, deletions })
+                .await
+            {
                 Ok(Reply::Done) => {
                     screen::line("This machine is paired.");
                     return Ok(());
@@ -727,13 +766,19 @@ impl Tool {
             }
         }
         Err(Trouble::text(
-            "this machine is not paired. Your other device has added it already, so remove it \
-             there with a computer",
+            "the new pairing was not saved on this machine. Your other device has added it \
+             already, so remove it there with a computer",
         ))
     }
 
     async fn unpair(&self) -> Result<()> {
-        let reply = self.line.local(&LocalRequest::Unpair).await?;
+        let Some(deletions) = self.review_copy_deletions().await? else {
+            return Err(Trouble::text("the pairing was left in place"));
+        };
+        let reply = self
+            .line
+            .local(&LocalRequest::UnpairReviewed { deletions })
+            .await?;
         if reply != Reply::Done {
             return Err(strange());
         }
@@ -746,6 +791,29 @@ impl Tool {
             );
         }
         Ok(())
+    }
+
+    async fn review_copy_deletions(&self) -> Result<Option<u64>> {
+        let Reply::PairingReview { deletions } =
+            self.line.local(&LocalRequest::PairingReview).await?
+        else {
+            return Err(strange());
+        };
+        if deletions > 0 {
+            let count = if deletions == 1 {
+                "1 session copy deletion has".to_owned()
+            } else {
+                format!("{deletions} session copy deletions have")
+            };
+            screen::error(&format!(
+                "{count} not reached the server. These copies may stay on the server."
+            ));
+            if !can_confirm() || !confirm("Forget these waiting deletions? Type yes to continue. ")
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(deletions))
     }
 }
 

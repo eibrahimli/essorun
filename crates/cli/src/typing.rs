@@ -365,8 +365,8 @@ impl Drop for Mode {
 impl Mode {
     /// Reads the terminal from now on. The end of the messages means that the
     /// user wants to leave.
-    pub fn begin(sender: mpsc::Sender<String>) -> std::io::Result<Self> {
-        let mode = Self::set(false)?;
+    pub fn begin(sender: mpsc::Sender<String>, handle_interrupt: bool) -> std::io::Result<Self> {
+        let mode = Self::set(false, handle_interrupt)?;
         std::thread::spawn(move || {
             if let Err(error) = read_terminal(&sender) {
                 screen::error(&format!("The terminal could not be read: {error}"));
@@ -376,10 +376,10 @@ impl Mode {
     }
     /// Keep terminal line editing while hiding recovery words.
     pub fn hidden() -> std::io::Result<Self> {
-        Self::set(true)
+        Self::set(true, false)
     }
 
-    fn set(secret: bool) -> std::io::Result<Self> {
+    fn set(secret: bool, handle_interrupt: bool) -> std::io::Result<Self> {
         // Before any other thread begins, so that all of them have it. The
         // signals come to `watch_signals` then.
         let signals = SigSet::from_iter([
@@ -391,7 +391,7 @@ impl Mode {
         signals.thread_block()?;
         let mode = Self(());
         change(secret)?;
-        std::thread::spawn(move || watch_signals(signals, secret));
+        std::thread::spawn(move || watch_signals(signals, secret, handle_interrupt));
         Ok(mode)
     }
 }
@@ -433,12 +433,16 @@ fn change(secret: bool) -> std::io::Result<()> {
 }
 
 /// Puts the terminal back, and then does what the signal does without us.
-fn watch_signals(signals: SigSet, secret: bool) {
+fn watch_signals(signals: SigSet, secret: bool, handle_interrupt: bool) {
     while let Ok(signal) = again(|| signals.wait()) {
         let changed = restore_terminal();
         // All of them, so that `kill` also ends a program that Ctrl-Z stopped.
         let _ = signals.thread_unblock();
         let _ = raise(signal);
+        if handle_interrupt && signal == Signal::SIGINT {
+            // The async command reports its delivery status and exits.
+            return;
+        }
         // Still here: the program was stopped with Ctrl-Z and goes on now, or
         // it was told to ignore this signal.
         let _ = signals.thread_block();

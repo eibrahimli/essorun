@@ -1,18 +1,27 @@
 //! The CLI's local and remote connections, with messages for the terminal.
 
-use std::{io::ErrorKind, path::PathBuf, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    io::ErrorKind,
+    path::PathBuf,
+    time::Duration,
+};
 
 use essorun_client::{
     Error, Failure, History,
     computer::{
-        Computer, HistoryGap, RemoteEvent, RemoteFollow, RemoteMachine, RequestClass, request_class,
+        CommandProgress, Computer, HistoryGap, RemoteEvent, RemoteFollow, RemoteMachine,
+        RequestClass, request_class,
     },
 };
 use essorun_core::{
     api::{LocalRequest, Problem, Reply, Request},
     id::Id,
 };
-use tokio::time::sleep;
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    time::sleep,
+};
 
 /// What went wrong, in words for the user.
 #[derive(Debug, thiserror::Error)]
@@ -144,7 +153,15 @@ impl Line {
                 "choose a machine with --machine to retry a saved request",
             ));
         };
-        machine.retry(id).await.map_err(Trouble::Remote)
+        let progress = RemoteProgress::new(Some(id.clone()));
+        let mut interrupt = signal(SignalKind::interrupt()).map_err(Trouble::text)?;
+        tokio::select! {
+            biased;
+            result = machine.retry_with_progress(id, |event| progress.event(event)) => {
+                result.map_err(|error| Trouble::text(format!("{}. The saved ID is {id}", remote_message(&error))))
+            }
+            _ = interrupt.recv() => Err(progress.interrupted()),
+        }
     }
 
     pub fn upload_trouble(&self, message: &Request, error: Trouble) -> Trouble {
@@ -170,10 +187,18 @@ impl Line {
             let Self::Remote(machine) = self else {
                 unreachable!()
             };
-            return machine
-                .ask(request)
-                .await
-                .map_err(|error| remote_trouble(machine, request, error));
+            if request_class(request) == RequestClass::ReadOnly {
+                return machine.ask(request).await.map_err(Trouble::Reading);
+            }
+            let progress = RemoteProgress::new(None);
+            let mut interrupt = signal(SignalKind::interrupt()).map_err(Trouble::text)?;
+            return tokio::select! {
+                biased;
+                result = machine.ask_with_progress(request, |event| progress.event(event)) => {
+                    result.map_err(|error| remote_trouble(machine, request, error))
+                }
+                _ = interrupt.recv() => Err(progress.interrupted()),
+            };
         };
         let mut answer = Self::ask_once(socket, request).await;
         // The CLI keeps its retry policy for requests it knows how to repeat.
@@ -229,6 +254,59 @@ impl Line {
             ),
         };
         Ok(Follow { source })
+    }
+}
+
+struct RemoteProgress {
+    parent: Option<Id>,
+    saved: RefCell<Option<Id>>,
+    may_have_arrived: Cell<bool>,
+    reported: Cell<bool>,
+}
+
+impl RemoteProgress {
+    fn new(parent: Option<Id>) -> Self {
+        Self {
+            parent,
+            saved: RefCell::default(),
+            may_have_arrived: Cell::new(false),
+            reported: Cell::new(false),
+        }
+    }
+
+    fn event(&self, event: CommandProgress) {
+        match event {
+            CommandProgress::Prepared {
+                id,
+                may_have_arrived,
+            } => {
+                self.saved.replace(id);
+                self.may_have_arrived
+                    .set(self.may_have_arrived.get() || may_have_arrived);
+            }
+            CommandProgress::Sending { .. } => self.may_have_arrived.set(true),
+            CommandProgress::NoAnswerYet { .. } if !self.reported.replace(true) => {
+                crate::screen::error(&format!("No answer yet.{}", self.saved_id()));
+            }
+            CommandProgress::NoAnswerYet { .. } => {}
+        }
+    }
+
+    fn saved_id(&self) -> String {
+        self.parent
+            .as_ref()
+            .or(self.saved.borrow().as_ref())
+            .map(|id| format!(" The saved ID is {id}."))
+            .unwrap_or_default()
+    }
+
+    fn interrupted(&self) -> Trouble {
+        let text = if self.may_have_arrived.get() {
+            "It is not known whether this arrived."
+        } else {
+            "Not sent."
+        };
+        Trouble::text(format!("{text}{}", self.saved_id()))
     }
 }
 
@@ -328,7 +406,7 @@ pub fn read_message(error: &Error) -> String {
         Error::NotSent(Failure::UnexpectedReply) => "the server sent an unexpected reply".into(),
         Error::NotSent(Failure::Refused(problem)) | Error::Refused(problem) => problem.to_string(),
         Error::InvalidRequest(reason) => reason.to_string(),
-        Error::Uncertain(reason) => reason.to_string(),
+        Error::NotSent(reason) | Error::Uncertain(reason) => reason.to_string(),
     }
 }
 
@@ -412,6 +490,7 @@ fn stream_trouble(failure: Failure) -> Trouble {
             "Essorun cannot be reached on this machine: {error}"
         )),
         Failure::NoAnswer(_) => Trouble::Ended,
+        Failure::CommandOutcome { text, .. } => Trouble::text(text),
         Failure::UnexpectedReply => Trouble::text(
             "this version of \"essorun\" does not understand the daemon. Both must have the same \
              version",

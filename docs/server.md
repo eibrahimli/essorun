@@ -17,7 +17,13 @@ accepting commands until you pair it again. Its status tells you what happened.
 A session's full history stays on its machine. If an entry or state is too
 large for the server, the locked copy says it was shortened. After a new
 pairing, the machine sends its sessions from the beginning with new keys.
-Copies from the former pairing stay on the server.
+Copies from the former pairing stay on the server. After removing the old
+machine from the device list, a connected computer can read those copies or
+delete them with `essorun forget-copies <machine-id>`.
+
+A phone can refresh the list to repair shared recovery data. Each phone can
+make three such changes in 24 hours. If the server reports that the membership
+history is full, make a new start from a computer with the latest list.
 
 If one session cannot be copied, the others still are, and `essorun status`
 names the session and the reason. Before sending a batch of entries or a session

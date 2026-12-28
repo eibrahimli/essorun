@@ -66,7 +66,9 @@ fn in_terminal(machine: &Machine, args: &[&str], typed: &str) -> (bool, String) 
 fn a_yes_that_failed_can_be_said_again() {
     let machine = Machine::new();
     let mut replies = started();
+    replies.push(json!({"pairing-review": {"deletions": 0}}));
     replies.push(json!({"problem": {"other": {"text": "The connection timed out."}}}));
+    replies.push(json!({"pairing-review": {"deletions": 0}}));
     replies.push(json!("done"));
     let daemon = daemon(&machine, replies);
     let (worked, shown) = in_terminal(&machine, PAIR, "yes\nyes\n");
@@ -82,8 +84,26 @@ fn a_yes_that_failed_can_be_said_again() {
     }
     let asked = daemon.join().unwrap();
     assert_eq!(asked[0]["pair-start"]["name"], "Office Mac");
-    assert_eq!(asked[2], asked[3]);
-    assert!(asked[3]["pair-agree"]["ticket"].is_string());
+    assert_eq!(asked[2], json!("pairing-review"));
+    assert_eq!(asked[2], asked[4]);
+    assert_eq!(asked[3], asked[5]);
+    assert!(asked[3]["pair-agree-reviewed"]["ticket"].is_string());
+}
+
+#[test]
+fn pairing_reviews_deletions_before_replacing_the_keys() {
+    let machine = Machine::new();
+    let mut replies = started();
+    replies[0]["pair-offer"]["replacing"] = json!("10.0.0.2:7000");
+    replies.push(json!({"pairing-review": {"deletions": 2}}));
+    replies.push(json!("done"));
+    let daemon = daemon(&machine, replies);
+    let (worked, shown) = in_terminal(&machine, PAIR, "yes\nyes\nyes\n");
+    assert!(worked, "{shown}");
+    assert!(shown.contains("2 session copy deletions have not reached the server."));
+    let asked = daemon.join().unwrap();
+    assert_eq!(asked[2], json!("pairing-review"));
+    assert_eq!(asked[3]["pair-agree-reviewed"]["deletions"], 2);
 }
 
 #[test]
@@ -115,13 +135,22 @@ fn pairing_again_asks_before_showing_the_new_code() {
 #[test]
 fn unpair_says_that_the_machine_stays_in_the_list() {
     let machine = Machine::new();
-    let daemon = daemon(&machine, vec![json!("done")]);
+    let daemon = daemon(
+        &machine,
+        vec![json!({"pairing-review": {"deletions": 0}}), json!("done")],
+    );
     let shown = machine.essorun(&["unpair"]).good();
     assert!(
         shown.contains("still in the list of your devices"),
         "{shown}"
     );
-    assert_eq!(daemon.join().unwrap(), [json!("unpair")]);
+    assert_eq!(
+        daemon.join().unwrap(),
+        [
+            json!("pairing-review"),
+            json!({"unpair-reviewed": {"deletions": 0}})
+        ]
+    );
 }
 
 #[test]

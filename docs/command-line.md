@@ -48,12 +48,16 @@ session or the job before you send the command again. After you have seen this
 once, the next start of the daemon forgets it.
 
 `essorun unpair` forgets the pairing on this machine only. The machine stays in
-the list of your devices until a computer removes it there. That computer can
-then delete its copies on the server too.
+the list of your devices until a computer removes it there.
 
 If you run `essorun pair` again, it shows the current server and asks whether
 to replace the pairing. The old pairing stays in its device list until a
 computer removes it.
+Before either command drops deletions that are still waiting to reach the
+server, Essorun shows their count and asks you to agree. Those session copies
+may stay on the old server. To delete them after removing the machine, run
+`essorun forget-copies <machine>` on a connected computer. Essorun shows the
+number of copies and asks you to agree before deleting them.
 
 ## Use another machine
 
@@ -74,13 +78,19 @@ essorun --machine "Build machine" start --project <name> --agent codex "Check th
 Essorun shows the last known state and when it changed. Keep `open` running
 to see more entries as they reach the server. Essorun reports gaps and
 changes to history it has already seen.
+After a machine leaves the device list, its remaining copies appear under
+“Former machines with copies” in `essorun machines`. Use the old ID or name
+with `list` and `open` to read them, including after getting back in with
+recovery words. If a new pairing uses the same name, use the old ID.
 
 Use `--file` on a remote `start` or `say` as you would on this machine.
 Essorun keeps the text and files of a saved request in its private folder.
 If it gives you a saved ID, use `essorun --machine <name> retry-saved <id>`
 to send that same request. Check the session or job first if Essorun says
 it is not known whether the request arrived. Essorun never retries a remote
-command on its own. Add and remove project folders on the machine that owns them.
+command on its own. After a few seconds without an answer, the command shows
+the saved ID if it has one. Press Ctrl+C to stop waiting and see whether the
+command may have arrived. Add and remove project folders on the machine that owns them.
 
 Run `essorun --machine <name> retry-saved` to list saved requests, or add
 `<id> --forget` to review and forget one. Forgetting removes the saved text

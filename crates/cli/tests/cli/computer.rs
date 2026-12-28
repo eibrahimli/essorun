@@ -181,12 +181,20 @@ impl Relay {
     }
 
     fn contains(&self, text: &str) -> bool {
-        self.wire.lock().unwrap().iter().any(|frame| {
-            frame
-                .windows(text.len())
-                .any(|bytes| bytes == text.as_bytes())
-        })
+        self.wire
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|frame| contains_text(frame, text))
     }
+}
+
+fn contains_text(bytes: &[u8], text: &str) -> bool {
+    let first = text.as_bytes()[0];
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(at, &byte)| byte == first && bytes[at..].starts_with(text.as_bytes()))
 }
 
 fn server(folder: &Path, listen: Option<&str>, restore: bool) -> (Process, String) {
@@ -349,6 +357,304 @@ fn approve(tool: &mut Terminal, local: &mut BufReader<UnixStream>) {
     tool.finished(true);
 }
 
+fn pair_machine(computer: &Machine, runner: &Machine, address: &str) {
+    let mut pairing = Terminal::run(
+        runner,
+        &["pair", "--server", address, "--name", "Build machine"],
+    );
+    pairing.through("Enter this code on your connected device.\r\n");
+    let code = pairing.line();
+    pairing.through("Compare these words before adding the machine.\r\n");
+    let before = pairing.line();
+    let mut adding = Terminal::run(computer, &["add", "machine", &code]);
+    assert!(adding.through("Type yes to add it. ").contains(&before));
+    adding.send("yes");
+    adding.through("Compare these words after adding the device.\r\n");
+    let after = adding.line();
+    adding.finished(true);
+    pairing.through("Compare these words after adding the machine.\r\n");
+    assert_eq!(pairing.line(), after);
+    pairing.through("Type yes to connect this machine. ");
+    pairing.send("yes");
+    pairing.finished(true);
+    eventually("the paired machine confirms", || {
+        let shown = computer.essorun(&["machines"]).good();
+        shown
+            .lines()
+            .any(|row| {
+                row.contains("Build machine")
+                    && row.contains(" · online")
+                    && !row.contains("not confirmed")
+            })
+            .then_some(())
+    });
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
+fn unpair_asks_before_dropping_an_offline_deletion() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (running, address) = server(&folder, None, false);
+    let computer = Machine::new();
+    let mut runner = Machine::new();
+    runner.start();
+    runner.essorun(&["project", "add", "my-app"]).good();
+    let mut local = admin(&folder, "first-start");
+    let mut setup = Terminal::run(
+        &computer,
+        &["setup", "--server", &address, "--name", "Office"],
+    );
+    save_words(&mut setup);
+    approve(&mut setup, &mut local);
+    pair_machine(&computer, &runner, &address);
+    let rows = computer.essorun(&["machines"]).good();
+    let old_machine = rows
+        .lines()
+        .find_map(|line| line.strip_prefix("Build machine ("))
+        .unwrap()
+        .split_once(')')
+        .unwrap()
+        .0;
+    let title = "Copy to keep until reviewed";
+    let session = runner.session(title);
+    runner.settled(&session);
+    eventually("the server has the copy", || {
+        computer
+            .essorun(&["--machine", "Build machine", "list"])
+            .good()
+            .contains(&session[..6])
+            .then_some(())
+    });
+    drop((local, running));
+    runner.essorun(&["delete", &session, "--anyway"]).good();
+    for (answer, success) in [("no", false), ("yes", true)] {
+        let mut unpair = Terminal::run(&runner, &["unpair"]);
+        unpair.through("1 session copy deletion has not reached the server.");
+        unpair.through("Type yes to continue. ");
+        unpair.send(answer);
+        unpair.finished(success);
+    }
+    let (_running, _) = server(&folder, Some(&address), false);
+    pair_machine(&computer, &runner, &address);
+    let mut remove = Terminal::run(&computer, &["remove", old_machine]);
+    remove.through("Type yes to remove it. ");
+    remove.send("yes");
+    remove.finished(true);
+    let machines = computer.essorun(&["machines"]).good();
+    assert!(machines.contains("Former machines with copies"));
+    let old = computer.essorun(&["--machine", old_machine, "list"]).good();
+    assert!(old.contains(title) && old.contains("out of the signed list"));
+    let new = computer
+        .essorun(&["--machine", "Build machine", "list"])
+        .good();
+    assert!(!new.contains(title));
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
+fn lost_answers_leave_one_result_per_saved_id() {
+    check_lost_answers(0..2);
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
+fn more_lost_answers_leave_one_result_per_saved_id() {
+    check_lost_answers(2..3);
+}
+
+fn check_lost_answers(rounds: std::ops::Range<u8>) {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (_server, address) = server(&folder, None, false);
+    let relay = Relay::start(address.parse().unwrap());
+    let computer = Machine::new();
+    let mut runner = Machine::new();
+    runner.start_through(relay.address);
+    runner.essorun(&["project", "add", "my-app"]).good();
+    let mut local = admin(&folder, "first-start");
+    let mut setup = Terminal::run(
+        &computer,
+        &["setup", "--server", &address, "--name", "Office"],
+    );
+    save_words(&mut setup);
+    approve(&mut setup, &mut local);
+    pair_machine(&computer, &runner, &address);
+    let session = runner.session("Session for repeated answer loss");
+    runner.settled(&session);
+    eventually("the server has the message session", || {
+        let listing = computer.essorun(&["--machine", "Build machine", "list"]);
+        (listing.worked && listing.out.contains(&session[..6])).then_some(())
+    });
+
+    let lost = |args: &[&str], kind: &str, skip_lookup: bool, show_progress: bool| {
+        relay
+            .loss
+            .store(if skip_lookup { 3 } else { 1 }, Ordering::SeqCst);
+        let args = [&["--json", "--machine", "Build machine"][..], args].concat();
+        let mut child = Process(
+            computer
+                .command(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        eventually(
+            "the daemon answered and the relay dropped the answer",
+            || (relay.loss.load(Ordering::SeqCst) == 2).then_some(()),
+        );
+        let saved = computer.json(&["--machine", "Build machine", "retry-saved"]);
+        let [row] = saved.as_array().unwrap().as_slice() else {
+            panic!("unexpected saved requests: {saved}")
+        };
+        assert_eq!(row["kind"], kind);
+        let id = row["id"].as_str().unwrap().to_owned();
+        if show_progress {
+            let mut fd = [PollFd::new(
+                child.0.stderr.as_ref().unwrap().as_fd(),
+                PollFlags::POLLIN,
+            )];
+            assert_ne!(poll(&mut fd, 9000_u16).unwrap(), 0, "no waiting message");
+        }
+        kill(
+            Pid::from_raw(i32::try_from(child.0.id()).unwrap()),
+            Signal::SIGINT,
+        )
+        .unwrap();
+        let status = eventually("the interrupted command reports its result", || {
+            child.0.try_wait().unwrap()
+        });
+        assert!(!status.success());
+        let mut output = String::new();
+        child
+            .0
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut output)
+            .unwrap();
+        assert!(output.is_empty(), "{output}");
+        let mut error = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut error)
+            .unwrap();
+        if show_progress {
+            assert!(
+                error.contains(&format!("No answer yet. The saved ID is {id}")),
+                "{error}"
+            );
+        }
+        assert!(
+            error.contains(&format!(
+                "It is not known whether this arrived. The saved ID is {id}"
+            )),
+            "{error}"
+        );
+        let reply = computer.json(&["--machine", "Build machine", "retry-saved", &id]);
+        (id, reply)
+    };
+
+    for round in rounds {
+        let say = format!("Unique message from round {round}");
+        let say_id = essorun_core::id::Id::random();
+        let (saved, reply) = lost(
+            &["say", &session, "--repeat", say_id.as_str(), &say],
+            "message",
+            false,
+            round == 0,
+        );
+        assert_eq!(saved, say_id.as_str());
+        assert_eq!(reply, "done");
+        assert!(runner.settled(&session).contains(&say));
+
+        let start = format!("Unique session from round {round}");
+        let (started, reply) = lost(
+            &["start", "--project", "my-app", "--agent", "codex", &start],
+            "start",
+            false,
+            false,
+        );
+        assert_eq!(reply["session"]["id"], started);
+        assert!(runner.settled(&started).contains(&start));
+        let sessions = runner.json(&["list"]);
+        assert_eq!(
+            sessions["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["id"] == started)
+                .count(),
+            1
+        );
+
+        let name = format!("loss-round-{round}");
+        let message = format!("Unique job input from round {round}");
+        let (job, reply) = lost(
+            &[
+                "schedule",
+                "--project",
+                "my-app",
+                "--agent",
+                "codex",
+                "--name",
+                &name,
+                "--every",
+                "24h",
+                &message,
+            ],
+            "add-job",
+            false,
+            false,
+        );
+        assert_eq!(reply["job"]["job"]["id"], job);
+        let jobs = runner.json(&["jobs"]);
+        assert_eq!(
+            jobs["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["job"]["name"] == name)
+                .count(),
+            1
+        );
+
+        let (run, reply) = lost(&["job", "run", &name], "run-job", true, false);
+        assert_eq!(reply["run"]["id"], run);
+        let runs = runner.json(&["runs", &name]);
+        assert_eq!(runs["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(runs["runs"][0]["id"], run);
+        eventually("the run has a session", || {
+            runner
+                .essorun(&["list"])
+                .good()
+                .contains(&run[..6])
+                .then_some(())
+        });
+        assert!(runner.settled(&run).contains(&message));
+        let messages = runner.messages();
+        for expected in [say, start, message] {
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|text| text.contains(&expected))
+                    .count(),
+                1,
+                "{expected}"
+            );
+        }
+    }
+}
+
 #[test]
 #[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
 fn first_start_pair_remove_and_get_back_in() {
@@ -369,32 +675,7 @@ fn first_start_pair_remove_and_get_back_in() {
     let old = save_words(&mut first);
     approve(&mut first, &mut local);
 
-    let mut pairing = Terminal::run(
-        &runner,
-        &["pair", "--server", &address, "--name", "Build machine"],
-    );
-    pairing.through("Enter this code on your connected device.\r\n");
-    let code = pairing.line();
-    pairing.through("Compare these words before adding the machine.\r\n");
-    let before = pairing.line();
-    let mut adding = Terminal::run(&computer, &["add", "machine", &code]);
-    assert!(adding.through("Type yes to add it. ").contains(&before));
-    adding.send("yes");
-    adding.through("Compare these words after adding the device.\r\n");
-    let after = adding.line();
-    adding.finished(true);
-    pairing.through("Compare these words after adding the machine.\r\n");
-    assert_eq!(pairing.line(), after);
-    pairing.through("Type yes to connect this machine. ");
-    pairing.send("yes");
-    pairing.finished(true);
-    eventually("the paired machine confirms", || {
-        let shown = computer.essorun(&["machines"]).good();
-        (shown.contains("Build machine")
-            && shown.contains("online")
-            && !shown.contains("not confirmed"))
-        .then_some(())
-    });
+    pair_machine(&computer, &runner, &address);
     let text = "Private example sentence from the fake agent test";
     let confidential = "Private attachment bytes from the fake agent test";
     let file = computer.home().join("notes.txt");
@@ -423,6 +704,11 @@ fn first_start_pair_remove_and_get_back_in() {
         ],
     );
     eventually("the daemon wrote the first file piece", || {
+        if let Some(status) = upload.tool.0.try_wait().unwrap() {
+            let mut shown = String::new();
+            let _ = upload.pty.read_to_string(&mut shown);
+            panic!("the upload exited before its answer was dropped ({status}): {shown}");
+        }
         (proxy.loss.load(Ordering::SeqCst) == 2).then_some(())
     });
     upload.tool.0.kill().unwrap();
@@ -511,7 +797,11 @@ fn first_start_pair_remove_and_get_back_in() {
     });
     watching.send(typed_after);
     watching.through(&format!("> {update}"));
-    watching.send("/leave");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(watching.tool.0.id()).unwrap()),
+        nix::sys::signal::Signal::SIGINT,
+    )
+    .unwrap();
     watching.finished(true);
 
     assert!(runner.settled(&session).contains(update));
@@ -821,11 +1111,13 @@ fn first_start_pair_remove_and_get_back_in() {
     removal.send("yes");
     removal.through("Removed Build machine.");
     removal.finished(true);
+    let former = computer.essorun(&["machines"]).good();
+    assert!(former.contains("Former machines with copies") && former.contains("Build machine"));
     assert!(
-        !computer
-            .essorun(&["machines"])
+        computer
+            .essorun(&["--machine", "Build machine", "list"])
             .good()
-            .contains("Build machine")
+            .contains(info.id.short())
     );
     let retired = computer.essorun(&["retry-saved", "--old"]).good();
     assert!(retired.contains(refused_id.as_str()) && retired.contains("Retired request text"));
@@ -890,32 +1182,127 @@ fn first_start_pair_remove_and_get_back_in() {
         "{reason}"
     );
     assert!(recovered.essorun(&["devices"]).good().contains("Recovered"));
+    let former = recovered.essorun(&["machines"]).good();
+    let machine_id = former
+        .lines()
+        .find(|line| line.starts_with("Build machine ("))
+        .unwrap()
+        .split_once('(')
+        .unwrap()
+        .1
+        .split_once(')')
+        .unwrap()
+        .0;
+    assert!(former.contains("added by Office"));
+    assert!(
+        recovered
+            .essorun(&["--machine", "Build machine", "list"])
+            .good()
+            .contains(info.id.short())
+    );
+    let history = recovered
+        .typing(&["--machine", machine_id, "open", &session, "--all"], "")
+        .good();
+    assert!(history.contains("out of the signed list") && history.contains(text));
+    assert!(
+        recovered
+            .essorun(&["--machine", machine_id, "status"])
+            .bad()
+            .contains("signed list")
+    );
+    let mut forgetting = Terminal::run(&recovered, &["forget-copies", machine_id]);
+    forgetting.through("session copies");
+    forgetting.through("Type yes to continue.");
+    forgetting.send("yes");
+    forgetting.through("confirmed deletion");
+    forgetting.finished(true);
+    assert!(
+        !recovered
+            .essorun(&["machines"])
+            .good()
+            .contains("Build machine")
+    );
+    let plain = [
+        text,
+        confidential,
+        update,
+        saved_text,
+        lost,
+        renamed,
+        "Build machine",
+        "Second computer",
+        &old,
+        &rotated,
+        &new,
+    ];
     for file in std::fs::read_dir(&folder).unwrap() {
         let file = file.unwrap();
         if file.file_type().unwrap().is_file() {
             let bytes = std::fs::read(file.path()).unwrap();
-            for plain in [
-                text,
-                confidential,
-                update,
-                saved_text,
-                lost,
-                renamed,
-                "Build machine",
-                "Second computer",
-                &old,
-                &rotated,
-                &new,
-            ] {
-                assert!(
-                    !bytes
-                        .windows(plain.len())
-                        .any(|part| part == plain.as_bytes())
-                );
-                assert!(!proxy.contains(plain));
-            }
+            assert!(plain.iter().all(|text| !contains_text(&bytes, text)));
         }
     }
+    assert!(plain.iter().all(|text| !proxy.contains(text)));
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
+fn recovery_reads_a_lost_machine_from_its_previous_list() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (_server, address) = server(&folder, None, false);
+    let computer = Machine::new();
+    let runner = Machine::running();
+    let mut local = admin(&folder, "first-start");
+    let mut setup = Terminal::run(
+        &computer,
+        &["setup", "--server", &address, "--name", "Office"],
+    );
+    let words = save_words(&mut setup);
+    approve(&mut setup, &mut local);
+    pair_machine(&computer, &runner, &address);
+    let text = "History from the lost machine";
+    let session = runner.session(text);
+    assert!(runner.settled(&session).contains(text));
+    eventually("the session copy is ready", || {
+        let listing = computer.essorun(&["--machine", "Build machine", "list"]);
+        (listing.worked && listing.out.contains(text) && listing.out.contains("ready"))
+            .then_some(())
+    });
+    drop((runner, computer));
+    let recovered = Machine::new();
+    let mut local = admin(&folder, "new-start");
+    let mut setup = Terminal::run(&recovered, &["setup", "--server", &address, "--with-words"]);
+    setup.through("Enter your 24 recovery words. ");
+    setup.send(&words);
+    save_words(&mut setup);
+    approve(&mut setup, &mut local);
+    let machines = recovered.essorun(&["machines"]).good();
+    assert!(
+        machines.contains("Former machines with copies") && machines.contains("added by Office")
+    );
+    let machine = machines
+        .lines()
+        .find(|line| line.starts_with("Build machine ("))
+        .unwrap()
+        .split_once('(')
+        .unwrap()
+        .1
+        .split_once(')')
+        .unwrap()
+        .0;
+    assert!(
+        recovered
+            .essorun(&["--machine", "Build machine", "list"])
+            .good()
+            .contains(text)
+    );
+    assert!(
+        recovered
+            .typing(&["--machine", machine, "open", &session, "--all"], "")
+            .good()
+            .contains(text)
+    );
 }
 
 #[test]

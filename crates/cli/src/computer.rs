@@ -189,13 +189,17 @@ fn checkpoint_cleanup(computer: &mut Computer) {
 
 pub async fn members(machines: bool) -> Result<()> {
     let mut computer = Computer::find()?;
-    let snapshot = computer.members().await?;
+    let snapshot = if machines {
+        computer.members_with_former().await?
+    } else {
+        computer.members().await?
+    };
     let rows = if machines {
         &snapshot.machines
     } else {
         &snapshot.devices
     };
-    if rows.is_empty() {
+    if rows.is_empty() && (!machines || snapshot.former_machines.is_empty()) {
         screen::line(if machines {
             "No machines."
         } else {
@@ -204,6 +208,19 @@ pub async fn members(machines: bool) -> Result<()> {
     }
     for row in rows {
         show_member(row);
+    }
+    if machines && !snapshot.former_machines.is_empty() {
+        screen::line("Former machines with copies");
+        for row in &snapshot.former_machines {
+            let adder = row.added_by.as_ref().map_or_else(
+                || "who added it is unknown".into(),
+                |name| format!("added by {name}"),
+            );
+            screen::line(&format!(
+                "{} ({}) · out of the signed list · {adder}",
+                row.name, row.id
+            ));
+        }
     }
     if !snapshot.keys_complete {
         screen::line("Some session keys or device names are missing.");
@@ -217,6 +234,52 @@ pub async fn members(machines: bool) -> Result<()> {
     computer.mark_shown(&snapshot, machines)?;
     if machines {
         checkpoint_cleanup(&mut computer);
+    }
+    Ok(())
+}
+
+pub async fn forget_copies(name: &str) -> Result<()> {
+    require_terminal()?;
+    let machine = Computer::find()?.history_machine(name).await?;
+    let review = machine
+        .review_forgetting()
+        .await
+        .map_err(Trouble::Reading)?;
+    if review.count() == 0 {
+        screen::line("The server shows no copies for this machine.");
+        return Ok(());
+    }
+    screen::line(&format!(
+        "Forget {} session copies of {} on the server?",
+        review.count(),
+        machine.name()
+    ));
+    if !confirm("Type yes to continue. ") {
+        return Err(cancelled());
+    }
+    let outcome = machine
+        .forget_copies(review)
+        .await
+        .map_err(Trouble::Reading)?;
+    screen::line(&format!(
+        "The server confirmed deletion of {} session copies.",
+        outcome.confirmed
+    ));
+    if outcome.not_attempted > 0 {
+        screen::line(&format!(
+            "Deletion was not requested for the remaining {} copies.",
+            outcome.not_attempted
+        ));
+    }
+    if let Some(problem) = outcome.problem {
+        let session = problem.session;
+        let why = crate::line::read_message(&problem.reason);
+        let text = if matches!(problem.reason, essorun_client::Error::Uncertain(_)) {
+            format!("The server did not confirm deletion of {session}. {why}")
+        } else {
+            format!("The server refused deletion of {session}. {why}")
+        };
+        return Err(Trouble::text(text));
     }
     Ok(())
 }

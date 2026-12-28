@@ -9,6 +9,7 @@ use essorun_core::{
     api::{Problem, Reply, Request, SessionInfo, SessionState},
     id::Id,
 };
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -68,8 +69,13 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
     }
     let mut follow = line.follow(session, after).await?;
     let (sender, mut typed) = mpsc::channel(1);
+    let mut interrupt = if line.is_remote() {
+        Some(signal(SignalKind::interrupt()).map_err(Trouble::text)?)
+    } else {
+        None
+    };
     let _mode = if is_terminal {
-        Some(Mode::begin(sender).map_err(Trouble::text)?)
+        Some(Mode::begin(sender, interrupt.is_some()).map_err(Trouble::text)?)
     } else {
         read_lines(sender);
         None
@@ -78,6 +84,10 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
     let mut reconnecting = false;
     loop {
         tokio::select! {
+            _ = async { interrupt.as_mut().expect("remote interrupt handler").recv().await }, if interrupt.is_some() => {
+                view.story.close();
+                return Ok(());
+            }
             reply = follow.next() => {
                 let Some(reply) = reply? else {
                     view.story.close();
