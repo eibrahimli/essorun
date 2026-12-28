@@ -48,9 +48,16 @@ The [drawings of the apps](ui.md) also contain these suggestions. Which of them 
 - Jobs have the buttons **Run now**, **Run again** and **Edit**. The daemon has to support them.
 - The page of a machine shows its safety check, its free disk space and which agents are signed in. The daemon has to report this.
 - While the server does not answer, the app tries again every few seconds.
-- A new session starts in a mode that asks before risky steps: Workspace access for Codex, Accept edits for Claude Code and Antigravity CLI, Auto Edit for Gemini CLI, and Ask for OpenCode. The normal mode of OpenCode, Build, asks almost nothing.
-- YOLO counts for one session only. The next one starts in the normal way again.
-- Choosing YOLO for a session shows a warning first. The texts of both warnings, for a session and for a job, are suggestions too.
+- A new session starts in a mode that asks before risky steps: **Ask for approval** for Codex and OpenCode, and **Accept edits** for Claude Code, Antigravity CLI and Gemini CLI.
+- **Full access** counts for one session only. The next one starts in the normal way again.
+- Choosing **Full access** for a session shows a warning first. The texts of both warnings, for a session and for a job, are suggestions too.
+
+The [names of the permission modes](decisions/0080-same-names-for-permission-modes.md) are decided. These things about them are suggestions. Do we want them?
+
+- The [table on the UI page](ui.md#permission-modes) says which mode of each agent stands behind a name. The short explanations there are suggestions too.
+- Two modes fit none of the four names: Read-only of Codex, and Build of OpenCode, which asks almost nothing. The menu leaves them out at first.
+- The phone has no mouse. There, the explanation stands below each name.
+- **Full access** uses the yellow that "Needs you" has already, so there is no new colour.
 
 The [building blocks](plans/mac-app.md#progress) of the Mac app needed some things that nobody has drawn or decided. The builder made them like this. Which of them do we want?
 
