@@ -144,7 +144,7 @@ They are in the [open questions](../open-questions.md). A step starts when the m
 | M6 | When does a job leave "Needs you"? Does a job have the buttons **Run now**, **Run again** and **Edit**? |
 | M7 | How long does a terminal stay open? Is **Open a copy** there only for agents that can do it? |
 | M8 | What does the page of a machine show? Does a new recovery key ask for the fingerprint first? Does the app try again by itself while the server does not answer? |
-| M9 | In which mode does a new session start? Does YOLO count for one session only, and which warning comes before it? |
+| M9 | In which mode does a new session start? Does **Full access** count for one session only, and which warning comes before it? Are the [suggestions about the names](../open-questions.md#apps) right? |
 | M10 | Which notifications does the Mac show? How is the app signed and updated? Does it bring the command-line tool with it? How do the connectors get Node.js? Which Macs can use it? |
 
 For M10: an app that opens on other Macs without a warning needs [Apple's paid account](https://developer.apple.com/programs/), which costs 99 US dollars a year.
