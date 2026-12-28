@@ -120,6 +120,15 @@ impl Machine {
         machine
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn keychain_scope(&self) -> essorun_client::computer::TestKeychainGuard {
+        let keychain = self
+            .keychain
+            .as_ref()
+            .expect("this test machine needs a fixture Keychain");
+        essorun_client::computer::use_test_keychain(keychain.path())
+    }
+
     pub fn home(&self) -> &Path {
         &self.home
     }

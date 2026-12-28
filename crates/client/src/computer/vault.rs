@@ -625,7 +625,7 @@ mod platform {
             write!(account, "{byte:02x}").expect("writing to a string");
         }
         #[cfg(any(test, feature = "test-keychain"))]
-        let keychain = security::test_keychain();
+        let keychain = Some(security::test_keychain());
         #[cfg(not(any(test, feature = "test-keychain")))]
         let keychain: Option<PathBuf> = None;
         let keychain = keychain.as_deref();

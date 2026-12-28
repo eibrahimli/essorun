@@ -1581,6 +1581,8 @@ fn killed_membership_tool_keeps_the_same_offer_and_changes() {
         .enable_all()
         .build()
         .unwrap();
+    #[cfg(target_os = "macos")]
+    let _scope = owner.keychain_scope();
     let mut owner = essorun_client::computer::Computer::open(owner.folder()).unwrap();
     let list = runtime.block_on(owner.members()).unwrap();
     assert_eq!(

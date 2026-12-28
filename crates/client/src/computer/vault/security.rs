@@ -245,9 +245,6 @@ pub(crate) mod fixture {
 }
 
 #[cfg(all(target_os = "macos", any(test, feature = "test-keychain")))]
-pub(super) fn test_keychain() -> Option<std::path::PathBuf> {
-    let path = fixture::path();
-    #[cfg(test)]
-    assert!(path.is_some(), "a unit test must use its own Keychain");
-    path
+pub(super) fn test_keychain() -> std::path::PathBuf {
+    fixture::path().expect("this test must select a fixture Keychain with use_test_keychain")
 }

@@ -12,6 +12,8 @@ publish.workspace = true
 workspace = true
 
 [features]
+# Integration tests compile the client as a dependency without cfg(test).
+# Require a fixture for Keychain access in that build too.
 test-keychain = []
 
 [dependencies]
