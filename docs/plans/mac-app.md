@@ -74,12 +74,12 @@ Each step ends with something you can try. It has a pull request of its own, or 
 
 ### Which screens belong to which step
 
-These are all 43 screens of the Mac, with the names from the [UI page](../ui.md#which-screens-are-drawn).
+These are all 44 screens of the Mac, with the names from the [UI page](../ui.md#which-screens-are-drawn).
 
 | Step | Screens |
 | --- | --- |
 | M3 | Main window, more choices, two agents, four parts, drag a session to split, menu of a tab, new session with the list of models and the reasoning, project, menu of a session, look |
-| M4 | Project settings, no projects, agent not signed in |
+| M4 | Project settings, no projects, agent not signed in, Essorun is not running |
 | M5 | Changed files |
 | M6 | Jobs, new job |
 | M7 | Terminal button of a chat, copy of a chat in a terminal, plain terminal below a chat, new session with Terminal, an agent in its own terminal, plain terminal |
@@ -145,7 +145,7 @@ They are in the [open questions](../open-questions.md). A step starts when the m
 | M7 | How long does a terminal stay open? Is **Open a copy** there only for agents that can do it? |
 | M8 | What does the page of a machine show? Does a new recovery key ask for the fingerprint first? Does the app try again by itself while the server does not answer? |
 | M9 | In which mode does a new session start? Does YOLO count for one session only, and which warning comes before it? |
-| M10 | Which notifications does the Mac show? How is the app signed and updated? Does it bring the daemon with it? Which Macs can use it? |
+| M10 | Which notifications does the Mac show? How is the app signed and updated? Does it bring the command-line tool with it? How do the connectors get Node.js? Which Macs can use it? |
 
 For M10: an app that opens on other Macs without a warning needs [Apple's paid account](https://developer.apple.com/programs/), which costs 99 US dollars a year.
 
@@ -195,8 +195,8 @@ The phone apps, versions for Windows and Linux, moving a running session between
 | --- | --- |
 | M1. Proof | Done. The [results](../results/mac-app-proof.md) are written, and the libraries are [decided](../decisions/0065-gpui-kit-and-alacritty-terminal.md) |
 | M2. Building blocks | Done. What was not drawn is a [suggestion](../open-questions.md#apps) |
-| M3. Window | Built, and waits for the maintainer. What was not drawn is a [suggestion](../open-questions.md#apps) |
-| M4. Sessions | The daemon can send machine news, count changed files and check a reviewed delete. The Mac pages still use the example daemon |
+| M3. Window | Done. What was not drawn is a [suggestion](../open-questions.md#apps) |
+| M4. Sessions | Built, and waits for the maintainer. What was not drawn is a [suggestion](../open-questions.md#apps) |
 | M5. Changed files | Not started |
 | M6. Jobs | Not started |
 | M7. Terminals | Not started |

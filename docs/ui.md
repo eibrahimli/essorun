@@ -180,7 +180,7 @@ This list was checked on 25 December 2026. OpenCode and Antigravity CLI were ask
 
 ## Which screens are drawn
 
-There are 59 screens for the phone and 43 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
+There are 59 screens for the phone and 44 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
 
 | Group | Phone | Mac |
 | --- | --- | --- |
@@ -192,7 +192,7 @@ There are 59 screens for the phone and 43 for the Mac. In Figma they are in the 
 | Getting back in | The three ways, type the 24 words | The three ways, type the 24 words |
 | Settings | Machines and settings, one machine, one device, add a device, recovery key, notifications, look | Machines, devices, add a phone, remove a device, recovery key, notifications, look |
 | Empty | No sessions, no jobs, nothing needs you | No projects |
-| Problems | Mac asleep, private network off, server does not answer, agent not signed in, interrupted job, disk almost full | Private network off, agent not signed in |
+| Problems | Mac asleep, private network off, server does not answer, agent not signed in, interrupted job, disk almost full | Private network off, agent not signed in, Essorun is not running |
 
 The names, texts, codes and models in the drawings are examples. Buttons, colours and text styles are shared parts in Figma: change one, and it changes on every screen.
 
@@ -200,5 +200,5 @@ The names, texts, codes and models in the drawings are examples. Buttons, colour
 
 - Some buttons and settings in the drawings are only suggestions. They are listed in the [open questions](open-questions.md#apps).
 - Not drawn: messages for a wrong code or a wrong word, the small menus for choosing a number, dragging a file into the window, dragging a session into the middle of a part or onto a row of tabs, an empty part, the message about a file that is too large, and how the bands move.
-- Also not drawn for the Mac: the opened steps of an agent, lists, tables and long code in an answer, a question with several choices, the warning before a session is deleted, a session that is being prepared or waits for a free place, a daemon that does not run, the words to compare when pairing, and which machines do not know yet that a device was removed.
+- Also not drawn for the Mac: the opened steps of an agent, lists, tables and long code in an answer, a question with several choices, the warning before a session is deleted, a session that is being prepared or waits for a free place, the button that starts another agent, the words to compare when pairing, and which machines do not know yet that a device was removed.
 - The real pairing code is longer than the one in the drawings.
