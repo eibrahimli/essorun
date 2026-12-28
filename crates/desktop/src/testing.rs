@@ -19,6 +19,8 @@ use gpui_kit::{
 };
 use std::{path::PathBuf, time::Duration};
 
+mod empty;
+
 pub struct DesktopTest {
     pub hidden: Hidden,
     pub state: Entity<AppState>,
@@ -37,8 +39,26 @@ impl DesktopTest {
         writer: Option<Writer>,
         pictures: bool,
     ) -> Self {
+        Self::at_start(
+            theme,
+            (width, height),
+            memory,
+            writer,
+            pictures,
+            example::Start::Drawn,
+        )
+    }
+
+    fn at_start(
+        theme: Theme,
+        (width, height): (f32, f32),
+        memory: Memory,
+        writer: Option<Writer>,
+        pictures: bool,
+        start: example::Start,
+    ) -> Self {
         let clock = Clock::manual(example::now(), jiff::tz::TimeZone::UTC);
-        let example = Example::new(clock.clone(), Default::default());
+        let example = Example::at_start(clock.clone(), Default::default(), start);
         let connections = example.connections();
         let mut state = None;
         let build = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
@@ -612,6 +632,135 @@ fn a_stale_permission_click_cannot_answer_and_unmerged_work_is_refused() {
 }
 
 #[test]
+fn stopping_for_delete_requires_a_new_confirmation_of_the_work() {
+    let mut app = DesktopTest::open(Theme::Dark, WIDTH, HEIGHT, app::drawn_memory(), false);
+    let key = Key {
+        id: "0000000000000006".to_owned().try_into().unwrap(),
+        ..example::key(Scene::Login)
+    };
+    app.hidden.update(|_, cx| {
+        app.state.update(cx, |state, cx| {
+            state.say(key.clone(), "Check the changes.".into(), cx);
+        });
+    });
+    app.hidden.update(|_, cx| {
+        app.state
+            .update(cx, |state, cx| state.ask_delete(key.clone(), cx))
+    });
+    app.example
+        .machine(&key.machine)
+        .unwrap()
+        .stop_slowly(&key.id, Duration::from_secs(10));
+    click_delete_button(&mut app, "confirm-delete", false);
+    click_delete_button(&mut app, "stop-for-delete", true);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("delete-detail").value(),
+            Some("Waiting for the agent to stop…")
+        );
+        assert!(window.try_find("delete-state").is_none());
+    });
+    app.advance(Duration::from_secs(10));
+    wait_for_delete_view(&mut app, "delete-state");
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(app.state.read(cx).session(&key).is_some());
+        assert!(window.try_find("delete-state").is_some());
+    });
+    click_delete_button(&mut app, "confirm-delete", false);
+    wait_for_delete_view(&mut app, "delete-detail");
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .find("delete-detail")
+                .value()
+                .unwrap()
+                .contains("3 commits and 2 changed files")
+        );
+        assert!(app.state.read(cx).session(&key).is_some());
+    });
+    click_delete_button(&mut app, "confirm-delete", true);
+    app.hidden
+        .update(|_, cx| assert!(app.state.read(cx).session(&key).is_none()));
+}
+
+#[test]
+fn changed_delete_review_shows_the_current_title_before_asking_again() {
+    let mut app = DesktopTest::open(Theme::Light, WIDTH, HEIGHT, app::drawn_memory(), false);
+    let key = Key {
+        id: "0000000000000006".to_owned().try_into().unwrap(),
+        ..example::key(Scene::Login)
+    };
+    app.hidden.update(|_, cx| {
+        app.state
+            .update(cx, |state, cx| state.ask_delete(key.clone(), cx))
+    });
+    click_delete_button(&mut app, "confirm-delete", false);
+    app.hidden.update(|_, cx| {
+        app.state.update(cx, |state, cx| {
+            state.rename(key.clone(), "Changed in the terminal".into(), cx)
+        })
+    });
+    click_delete_button(&mut app, "confirm-delete", false);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("confirm-delete").disabled(), Some(true));
+        assert!(app.state.read(cx).session(&key).is_some());
+    });
+    click_delete_button(&mut app, "review-delete-again", true);
+    wait_for_delete_view(&mut app, "delete-state");
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("delete-subject").value(),
+            Some("Changed in the terminal")
+        );
+        assert!(app.state.read(cx).session(&key).is_some());
+    });
+    click_delete_button(&mut app, "confirm-delete", false);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("confirm-delete").label(), Some("Delete anyway"));
+        assert!(app.state.read(cx).session(&key).is_some());
+    });
+}
+
+fn wait_for_delete_view(app: &mut DesktopTest, id: &'static str) {
+    for _ in 0..100 {
+        if app.hidden.update(|window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).is_some()
+        }) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the delete dialog did not show {id}");
+}
+
+fn click_delete_button(app: &mut DesktopTest, id: &'static str, keyboard: bool) {
+    app.hidden.update(|window, cx| window.render_frame(cx));
+    app.wait(Duration::from_millis(310));
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        if keyboard {
+            for _ in 0..6 {
+                if window.find(id).focused() == Some(true) {
+                    break;
+                }
+                window.press("tab", cx);
+            }
+            assert_eq!(window.find(id).focused(), Some(true));
+            window.press("space", cx);
+        } else {
+            window.click(id, cx);
+        }
+    });
+}
+
+#[test]
 fn starting_a_session_keeps_a_refused_draft_then_prepares_and_finishes() {
     use essorun_core::{api::NewSession, id::Id};
     let mut app = DesktopTest::open(Theme::Dark, WIDTH, HEIGHT, app::drawn_memory(), false);
@@ -725,8 +874,8 @@ fn an_unanswered_start_stays_held_when_an_automatic_try_is_refused() {
 #[test]
 fn failed_and_unconfirmed_drafts_are_in_the_list_after_reopening() {
     let folder = tempfile::tempdir().unwrap();
-    let disk = Disk::new(folder.path().into());
-    let writer = Writer::start(Disk::new(folder.path().into())).unwrap();
+    let disk = Disk::new(folder.path().join("preferences"));
+    let writer = Writer::start(Disk::new(folder.path().join("preferences"))).unwrap();
     let mut app = DesktopTest::build(
         Theme::Dark,
         (WIDTH, HEIGHT),
@@ -817,7 +966,7 @@ fn an_attempt_is_on_disk_before_delivery_even_without_the_save_timer() {
             assert!(saved.draft(&draft).unwrap().attempt.is_some());
         } else {
             app.hidden
-                .update(|_, cx| assert!(app.state.read(cx).unsaved()));
+                .update(|_, cx| assert!(app.state.read(cx).unsaved().is_some()));
         }
     }
 }
@@ -826,7 +975,9 @@ fn an_attempt_is_on_disk_before_delivery_even_without_the_save_timer() {
 fn a_failed_write_is_shown_and_tried_again_and_quitting_saves_at_once() {
     let parent = tempfile::tempdir().unwrap();
     let folder = parent.path().join("preferences");
-    std::fs::write(&folder, "in the way").unwrap();
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+    fs::create_dir(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
     let writer = Writer::start(Disk::new(folder.clone())).unwrap();
     let mut app = DesktopTest::build(
         Theme::Dark,
@@ -849,18 +1000,27 @@ fn a_failed_write_is_shown_and_tried_again_and_quitting_saves_at_once() {
     };
     write(&mut app, "One");
     app.hidden.cx.advance_clock(Duration::from_secs(1));
-    app.wait_until(|state| state.unsaved());
+    app.wait_until(|state| state.unsaved().is_some());
     app.hidden.update(|window, cx| {
         window.render_frame(cx);
         assert_eq!(
             window.find("unsaved").label(),
             Some("Your texts are not saved.")
         );
+        assert!(
+            window
+                .find("unsaved")
+                .description()
+                .unwrap()
+                .contains("Other people can open this folder. Close it with: chmod 700")
+        );
+        window.click("hide-list", cx);
+        assert!(window.try_find("unsaved").is_some());
     });
 
-    std::fs::remove_file(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
     app.hidden.cx.advance_clock(Duration::from_secs(2));
-    app.wait_until(|state| !state.unsaved());
+    app.wait_until(|state| state.unsaved().is_none());
     assert_eq!(saved().as_deref(), Some("One"));
 
     write(&mut app, "One two");
@@ -882,11 +1042,21 @@ pub(crate) fn picture_of(
     memory: impl Fn() -> Memory,
     steps: impl Fn(&mut DesktopTest),
 ) {
+    picture_at_start(name, (width, height), memory, steps, example::Start::Drawn);
+}
+
+fn picture_at_start(
+    name: &str,
+    (width, height): (f32, f32),
+    memory: impl Fn() -> Memory,
+    steps: impl Fn(&mut DesktopTest),
+    start: example::Start,
+) {
     for (theme, folder) in [(Theme::Dark, "dark"), (Theme::Light, "light")] {
         if let Some(path) = std::env::var_os("ESSORUN_PICTURES") {
             std::fs::create_dir_all(PathBuf::from(path).join(folder)).unwrap();
         }
-        let mut app = DesktopTest::open(theme, width, height, memory(), true);
+        let mut app = DesktopTest::at_start(theme, (width, height), memory(), None, true, start);
         steps(&mut app);
         let _ = app.hidden.picture(&format!("{folder}/{name}"));
     }
@@ -923,6 +1093,13 @@ macro_rules! drawing {
             picture($name, $memory, $steps);
         }
     };
+    ($test:ident, $name:literal, $memory:expr, $steps:expr, $start:expr) => {
+        #[test]
+        #[ignore = "Needs graphics to take a picture"]
+        fn $test() {
+            picture_at_start($name, (WIDTH, HEIGHT), $memory, $steps, $start);
+        }
+    };
 }
 
 /// Allow and Deny need half a second before they are active.
@@ -939,6 +1116,29 @@ drawing!(
     "main-window",
     app::drawn_memory,
     wait_for_answers
+);
+drawing!(
+    essorun_not_running,
+    "essorun-not-running",
+    Memory::default,
+    |_| {},
+    example::Start::NotRunning
+);
+drawing!(
+    no_projects_yet,
+    "no-projects-yet",
+    Memory::default,
+    |_| {},
+    example::Start::NoProjects
+);
+drawing!(
+    project_settings,
+    "project-settings",
+    || one_extra(Tab::Project("shop".into())),
+    |app| app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("project-settings", cx);
+    })
 );
 drawing!(more_choices, "more-choices", app::drawn_memory, |app| {
     wait_for_answers(app);
@@ -1060,4 +1260,51 @@ drawing!(
 );
 drawing!(look, "look", || one_extra(Tab::Look), |_| {});
 
+drawing!(
+    agent_not_signed_in,
+    "agent-not-signed-in",
+    app::drawn_memory,
+    show_sign_in_problem
+);
+
+pub(crate) fn show_sign_in_problem(app: &mut DesktopTest) {
+    let key = example::key(Scene::SignIn);
+    app.example
+        .machine(&key.machine)
+        .unwrap()
+        .show_sign_in_problem();
+    app.hidden.update(|_, _| {});
+    app.hidden.update(|window, cx| {
+        app.state.update(cx, |state, cx| {
+            state.open_tab(Tab::Session(key), Place::At(1, 1), cx)
+        });
+        window.render_frame(cx);
+    });
+}
+
 mod clumsy;
+
+#[test]
+fn the_delete_review_only_offers_to_stop_an_agent_that_can_be_stopped() {
+    let mut app = DesktopTest::open(Theme::Dark, WIDTH, HEIGHT, app::drawn_memory(), false);
+    let key = example::key(Scene::Pdf);
+    app.hidden.update(|_, cx| {
+        app.state
+            .update(cx, |state, cx| state.ask_delete(key.clone(), cx));
+    });
+    click_delete_button(&mut app, "confirm-delete", false);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stop-for-delete").is_some());
+    });
+    app.line(&key, Line::Down);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stop-for-delete").is_none());
+        let detail = window.find("delete-detail");
+        let words = detail.value().unwrap();
+        assert!(words.starts_with("Not deleted."), "{words}");
+        assert!(!words.contains("The agent is still working."), "{words}");
+        assert!(window.try_find("review-delete-again").is_some());
+    });
+}

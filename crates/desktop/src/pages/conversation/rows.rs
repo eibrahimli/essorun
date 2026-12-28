@@ -2,6 +2,7 @@
 
 use super::{
     ConversationPage, MARGIN, WIDTH, column,
+    command::{StepText, distinct_output, unfence},
     history::{Part, Prepared, StepBoxes, TextKey},
     markdown,
     questions::answer_words,
@@ -11,20 +12,81 @@ use essorun_blocks::{
     command_box::{CommandBox, Kind},
     look::{Icon, TextStyle, VisibleText, colours, focus_ring},
     output_box::{Line, OutputBox, Tone},
+    problem::Problem,
     status::{State, Status},
 };
-use essorun_core::api::{SessionState, ToolState};
+use essorun_core::api::SessionState;
 use essorun_desktop::{
+    clock::{MINUTE, SECOND},
     conversation::{AgentTurn, Block, Turn, Waits},
     daemon::Key,
-    state::{Delivery, Operation},
+    state::{AppState, Change, Delivery, Operation},
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, InteractiveElement, IntoElement, ParentElement,
-    Pixels, StatefulInteractiveElement as _, Styled, TestSupportExt as _, Window, base,
-    base::text::TextViewState, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Render, Role, StatefulInteractiveElement as _, Styled,
+    Subscription, Task, TestSupportExt as _, Window,
+    base::{self, cached_unless_a11y, text::TextViewState},
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
-use std::collections::hash_map::Entry;
+use std::{collections::hash_map::Entry, time::Duration};
+
+/// Redraws the elapsed time without refreshing the transcript.
+struct WorkingWords {
+    state: Entity<AppState>,
+    key: Key,
+    turn: usize,
+    _changes: Subscription,
+    tick: Option<Task<()>>,
+}
+
+impl Render for WorkingWords {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.state.read(cx);
+        let clock = state.clock();
+        let now = clock.now();
+        let turn = state
+            .conversation(&self.key)
+            .and_then(|view| view.history.turns.get(self.turn));
+        let words = if let Some(Turn::Agent(turn)) = turn {
+            if self.tick.is_none() && turn.is_working() && !clock.is_manual() && window.is_visible()
+            {
+                let elapsed = turn.work_duration(now);
+                let unit = if elapsed < MINUTE { SECOND } else { MINUTE };
+                let delay = Duration::from_millis((unit - elapsed % unit) as u64);
+                let timer = cx.background_executor().timer(delay);
+                self.tick = Some(cx.spawn(async move |entity, cx| {
+                    timer.await;
+                    _ = entity.update(cx, |words, cx| {
+                        words.tick = None;
+                        cx.notify();
+                    });
+                }));
+            }
+            turn.summary(now)
+        } else {
+            "Working".into()
+        };
+        busy_words(words, State::Working, cx)
+    }
+}
+
+fn busy_words(words: String, state: State, cx: &App) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .h(px(20.))
+        .gap(px(8.))
+        .child(Status::new("busy-mark", words.clone(), state))
+        .child(
+            TextStyle::Text12
+                .line(words, colours(cx).text_quiet)
+                .flex_1(),
+        )
+}
 
 impl ConversationPage {
     fn agent_turn<'a>(&self, turn: usize, cx: &'a App) -> Option<&'a AgentTurn> {
@@ -55,20 +117,30 @@ impl ConversationPage {
         let first = index == 0 || self.transcript.rows[index - 1].turn != turn;
         let user = row.part == Part::Message;
         let gap = px(if first { 0. } else { 8. });
+        let after_notice =
+            !first && matches!(self.transcript.rows[index - 1].part, Part::Notice(_));
         let content = match row.part {
             Part::Message => self.message(turn, cx),
             Part::Summary => self.summary(turn, window, cx).pb(px(1.)),
             Part::Plan => self.plan(turn, cx),
             Part::Step(step) => self.step(turn, step, cx),
             Part::Answer(block, piece) => div()
-                .pt(px(2.))
+                .pt(px(if after_notice { 8. } else { 2. }))
                 .pb(px(1.))
                 .pr(px(16.))
-                .child(self.text((turn, block, piece), cx)),
-            Part::Thought(block, piece) => self.thought(turn, block, piece, cx),
+                .child(
+                    div()
+                        .id("answer")
+                        .test_support()
+                        .child(self.text((turn, block, piece), cx)),
+                ),
+            Part::Thought(block, piece) => div()
+                .when(after_notice, |row| row.pt(gap))
+                .child(self.thought(turn, block, piece, cx)),
             Part::Notice(block) => div().pt(gap).children(self.notice(turn, block, cx)),
             Part::Question(question) => self.question(turn, question, gap, cx),
             Part::Ending => div().pt(gap).child(self.ending(turn, cx)),
+            Part::StartProblem => self.start_problem(turn, after_notice, cx),
         };
         let c = colours(cx);
         let names = match self.agent_id(cx) {
@@ -77,7 +149,7 @@ impl ConversationPage {
             _ => 70.,
         };
         let stacked = self.bounds.size.width > px(0.) && self.bounds.size.width < px(400.);
-        let name = first.then(|| {
+        let name = (first && row.part != Part::StartProblem).then(|| {
             if user {
                 TextStyle::Text12Medium.line("You", c.text)
             } else {
@@ -161,26 +233,31 @@ impl ConversationPage {
             return area;
         };
         let len = source.len();
+        let keep_breaks =
+            |source: &str| matches!(part, Part::Answer(..)) && markdown::has_line_break(source);
         let frame = self.transcript.frame;
         let text = match self.transcript.answers.entry(key) {
             Entry::Occupied(mut entry) => {
                 let ready = entry.get_mut();
                 ready.frame = frame;
                 if ready.len != len {
-                    // A piece only grows, until its end moves to the next piece.
-                    let more = source.get(ready.len..).map(str::to_owned);
-                    let all = more.is_none().then(|| source.clone());
                     ready.len = len;
-                    ready.text.update(cx, |text, cx| match (more, all) {
-                        (Some(more), _) => text.push_str(&more, cx),
-                        (None, all) => text.set_text(&all.unwrap_or_default(), cx),
-                    });
+                    let source = source.clone();
+                    ready.prepare = if keep_breaks(&source) {
+                        Some(markdown::set_answer(&ready.text, source, cx))
+                    } else {
+                        ready.text.update(cx, |text, cx| text.set_text(&source, cx));
+                        None
+                    };
                 }
                 ready.text.clone()
             }
             Entry::Vacant(entry) => {
                 let source = source.clone();
-                let text = cx.new(|cx| TextViewState::markdown(&source, cx));
+                let keep_breaks = keep_breaks(&source);
+                let text = cx
+                    .new(|cx| TextViewState::markdown(if keep_breaks { "" } else { &source }, cx));
+                let prepare = keep_breaks.then(|| markdown::set_answer(&text, source, cx));
                 let updates = cx.observe(&text, move |page, _, cx| {
                     page.transcript.remeasure(turn, part);
                     cx.notify();
@@ -190,6 +267,7 @@ impl ConversationPage {
                         text,
                         len,
                         frame,
+                        prepare,
                         _updates: updates,
                     })
                     .text
@@ -219,19 +297,37 @@ impl ConversationPage {
     fn summary(&self, turn: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let c = colours(cx);
         let now = self.state.read(cx).clock().now();
-        let Some((words, works)) = self
-            .agent_turn(turn, cx)
-            .map(|turn| (turn.summary(now), turn.is_working()))
-        else {
+        let Some(agent_turn) = self.agent_turn(turn, cx) else {
             return div();
         };
-        if works && self.status(cx) == Some(SessionState::Working) {
+        if agent_turn.is_working() && self.status(cx) == Some(SessionState::Working) {
             return if self.transcript.pinned {
                 div()
             } else {
-                self.busy_line(words, State::Working, cx)
+                let words = window.use_keyed_state(("working-words", turn), cx, |_, cx| {
+                    let state = self.state.clone();
+                    let key = self.key.clone();
+                    let changes =
+                        cx.subscribe(&state, |words: &mut WorkingWords, _, change, cx| {
+                            if matches!(change, Change::Time)
+                                || matches!(change, Change::History(key, _) if *key == words.key)
+                            {
+                                cx.notify();
+                            }
+                        });
+                    WorkingWords {
+                        state,
+                        key,
+                        turn,
+                        _changes: changes,
+                        tick: None,
+                    }
+                });
+                let style = div().flex_1().min_w_0().h(px(20.)).style().clone();
+                self.busy_controls(cached_unless_a11y(words.into(), style, window), cx)
             };
         }
+        let words = agent_turn.summary(now);
         let open = self.transcript.is_open(turn);
         let focus = window
             .use_keyed_state("steps-focus", cx, |_, cx| cx.focus_handle())
@@ -265,6 +361,10 @@ impl ConversationPage {
 
     /// What the session does now, and the button that stops it.
     pub(super) fn busy_line(&self, words: String, state: State, cx: &Context<Self>) -> Div {
+        self.busy_controls(busy_words(words, state, cx).flex_1().into_any_element(), cx)
+    }
+
+    fn busy_controls(&self, words: AnyElement, cx: &Context<Self>) -> Div {
         let c = colours(cx);
         let delivery = self
             .state
@@ -278,8 +378,7 @@ impl ConversationPage {
                     .items_center()
                     .h(px(20.))
                     .gap(px(8.))
-                    .child(Status::new("busy-mark", words.clone(), state))
-                    .child(TextStyle::Text12.line(words, c.text_quiet).flex_1())
+                    .child(words)
                     .child(
                         Button::new("stop", if stopping { "Stopping…" } else { "Stop" })
                             .when(!stopping, |button| button.width(px(60.)))
@@ -290,19 +389,23 @@ impl ConversationPage {
                             })),
                     ),
             )
-            .children(failure(delivery).map(|words| {
+            .children(self.failure(delivery, cx).map(|words| {
                 TextStyle::Text12
                     .paragraph(words, c.failed, Default::default())
                     .mt(px(8.))
             }))
     }
 
-    fn notice(&self, turn: usize, block: usize, cx: &App) -> Option<Div> {
+    fn notice(&self, turn: usize, block: usize, cx: &App) -> Option<impl IntoElement> {
         let Block::Notice(words) = self.agent_turn(turn, cx)?.blocks.get(block)? else {
             return None;
         };
         let c = colours(cx);
-        Some(VisibleText::lines(words).element(TextStyle::Text12, c.text_quiet, c))
+        Some(
+            VisibleText::lines(words)
+                .labelled("turn-notice", TextStyle::Text12, c.text_quiet, c)
+                .test_support(),
+        )
     }
 
     fn question(
@@ -319,13 +422,11 @@ impl ConversationPage {
             return div();
         };
         if question.answer.is_some() {
-            return div()
-                .pt(gap)
-                .child(VisibleText::new(&answer_words(question)).element(
-                    TextStyle::Text12,
-                    c.text_faint,
-                    c,
-                ));
+            return div().pt(gap).child(
+                VisibleText::new(&answer_words(question))
+                    .labelled("answer-words", TextStyle::Text12, c.text_faint, c)
+                    .test_support(),
+            );
         }
         if self.transcript.pinned {
             return div();
@@ -400,15 +501,120 @@ impl ConversationPage {
                 .child(button("continue", "Continue", Operation::Continue))
                 .child(button("drop", "Drop", Operation::Drop)),
         )
-        .children(failure(asked).map(|words| {
+        .children(self.failure(asked, cx).map(|words| {
             TextStyle::Text12
                 .paragraph(words, c.failed, Default::default())
                 .mt(px(8.))
         }))
     }
 
+    fn start_problem(&self, turn: usize, after_notice: bool, cx: &Context<Self>) -> Div {
+        let state = self.state.read(cx);
+        let Some(problem) = state
+            .start_problem(&self.key)
+            .filter(|problem| problem.turn == turn)
+        else {
+            return self.ending(turn, cx);
+        };
+        let agent = self.agent(cx);
+        let machine = state.machine(&self.key.machine);
+        let name = machine.map_or("this machine", |machine| machine.name.as_str());
+        let command = problem.command.unwrap_or_default();
+        let reason = if problem.sign_in && !command.is_empty() {
+            if machine.is_some_and(|machine| machine.is_this_mac()) {
+                format!("{agent} is not signed in on this Mac. Sign in, then try again:")
+            } else {
+                format!("{agent} is not signed in on {name}. Sign in there, then try again:")
+            }
+        } else if problem.connector_missing {
+            format!("The connector for {agent} is not installed.")
+        } else {
+            let reason = problem.reason.strip_suffix('.').unwrap_or(problem.reason);
+            let reason = if command.is_empty() {
+                problem.reason
+            } else {
+                reason.strip_suffix(command).unwrap_or(reason).trim_end()
+            };
+            let mut letters = reason.chars();
+            letters
+                .next()
+                .into_iter()
+                .flat_map(char::to_uppercase)
+                .chain(letters)
+                .collect()
+        };
+        let delivery = state.operation(&Operation::RetryStart(self.key.clone(), problem.entry));
+        let sending = matches!(delivery, Some(Delivery::Sending | Delivery::Sent));
+        let entry = problem.entry;
+        let mut card = Problem::new(
+            "agent-start-problem",
+            if problem.agent {
+                format!("{agent} could not start")
+            } else {
+                "The session could not start".into()
+            },
+            reason,
+            command,
+            if sending {
+                "Trying again…"
+            } else {
+                "Try again"
+            },
+        )
+        .disabled(sending || machine.is_none_or(|machine| !machine.connected))
+        .on_retry(cx.listener(move |page, _, _, cx| {
+            page.state.update(cx, |state, cx| {
+                state.retry_start(page.key.clone(), entry, cx)
+            });
+        }));
+        if let Some(other) = state.other_agent(&self.key, entry) {
+            let id = other.id.clone();
+            card = card.other(
+                Button::new("start-with-agent", format!("Start with {}", other.name)).on_click(
+                    cx.listener(move |page, _, _, cx| {
+                        page.state.update(cx, |state, cx| {
+                            state.start_with(page.key.clone(), entry, &id, cx)
+                        });
+                    }),
+                ),
+            );
+        }
+        let note = if problem.sign_in {
+            "Your message is kept. Essorun never sees or stores the login."
+        } else {
+            "Your message is kept."
+        };
+        let c = colours(cx);
+        div()
+            .pt(px(if after_notice { 8. } else { 6. }))
+            .child(card)
+            .child(
+                VisibleText::new(note)
+                    .labelled("agent-start-note", TextStyle::Text12, c.text_faint, c)
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(note)
+                    .mt(px(10.)),
+            )
+            .children(self.failure(delivery, cx).map(|words| {
+                VisibleText::new(&words)
+                    .element(TextStyle::Text12, c.failed, c)
+                    .mt(px(8.))
+            }))
+    }
+
     fn rests(&self, cx: &App) -> bool {
-        matches!(
+        self.state.read(cx).session(&self.key).is_some_and(|row| {
+            self.state
+                .read(cx)
+                .conversation(&self.key)
+                .is_some_and(|view| {
+                    view.history.last_rest().is_some_and(|rest| {
+                        rest.number >= row.session.info.newest
+                            && rest.number == view.history.newest()
+                    })
+                })
+        }) && matches!(
             self.status(cx),
             Some(SessionState::Ready | SessionState::Interrupted | SessionState::Failed)
         )
@@ -443,52 +649,39 @@ impl ConversationPage {
             return div();
         };
         let tool = &step.tool;
-        let mut title = tool
-            .title
-            .as_ref()
-            .or(tool.kind.as_ref())
-            .map_or("Step", String::as_str)
-            .to_owned();
-        if let Some(state) = tool.state {
-            title.push_str(match state {
-                ToolState::Waiting => " · Waiting",
-                ToolState::Running => " · Working",
-                ToolState::Done => " · Done",
-                ToolState::Failed => " · Failed",
-            });
-        }
-        let body = div()
-            .pl(px(13.))
-            .pr(px(16.))
-            .pt(px(5.))
-            .child(VisibleText::new(&title).element(TextStyle::Text12, c.text, c))
-            .children(tool.files.iter().map(|file| {
-                VisibleText::new(&file.to_string_lossy()).element(
-                    TextStyle::Code11,
-                    c.text_quiet,
-                    c,
-                )
-            }))
-            .children(
-                tool.exit
-                    .map(|code| TextStyle::Code11.line(format!("Exit code {code}"), c.text_quiet)),
-            );
-        let (has_command, has_output) = (
-            tool.input.as_ref().is_some_and(|input| !input.is_empty()),
-            tool.output.is_some(),
-        );
+        let exit = tool.exit;
         let changed = step.changed;
         let key = (turn, index);
+        let workspace = state
+            .read(cx)
+            .session(&self.key)
+            .map(|row| row.session.info.workspace.as_path());
         let known = self.transcript.steps.get(&key);
-        let news = known.is_none_or(|boxes| boxes.changed != changed).then(|| {
-            let lines: Vec<_> = tool
-                .output
-                .iter()
-                .flat_map(|output| output.split('\n'))
-                .map(|line| Line::new(line.to_owned(), Tone::Normal))
-                .collect();
-            (tool.input.clone().unwrap_or_default(), lines)
-        });
+        let news = known
+            .is_none_or(|boxes| boxes.changed != changed || boxes.workspace.as_deref() != workspace)
+            .then(|| {
+                let output = tool
+                    .output
+                    .as_deref()
+                    .and_then(|output| {
+                        if step.question_output {
+                            distinct_output(tool.input.as_deref(), output)
+                        } else {
+                            Some(output)
+                        }
+                    })
+                    .map(|output| {
+                        unfence(output)
+                            .split('\n')
+                            .map(|line| Line::new(line.to_owned(), Tone::Normal))
+                            .collect()
+                    });
+                (
+                    StepText::new(tool, workspace, step.network_access),
+                    output,
+                    workspace.map(std::path::Path::to_path_buf),
+                )
+            });
         let boxes = self
             .transcript
             .steps
@@ -498,36 +691,86 @@ impl ConversationPage {
                     CommandBox::new("tool-command", "", "Copy command", "Copied", Kind::Box)
                 }),
                 output: cx.new(|_| OutputBox::new("tool-output", "Command output", "", Vec::new())),
+                title: String::new(),
+                files: Vec::new(),
                 shown: String::new(),
+                fields: Vec::new(),
+                has_output: false,
+                workspace: None,
                 changed,
                 frame: 0,
             });
         boxes.frame = self.transcript.frame;
-        if let Some((command, lines)) = news {
+        if let Some((
+            StepText {
+                title,
+                files,
+                input,
+            },
+            output,
+            workspace,
+        )) = news
+        {
             boxes.changed = changed;
-            if boxes.shown != command {
-                boxes.shown.clone_from(&command);
+            boxes.workspace = workspace;
+            boxes.title = title;
+            boxes.files = files;
+            boxes.fields = input.fields;
+            if boxes.shown != input.command {
+                boxes.shown.clone_from(&input.command);
                 boxes
                     .command
-                    .update(cx, |view, cx| view.set_text(command, cx));
+                    .update(cx, |view, cx| view.set_text(input.command, cx));
             }
-            boxes
-                .output
-                .update(cx, |view, cx| view.set_lines(lines, cx));
+            boxes.has_output = output.is_some();
+            if let Some(lines) = output {
+                boxes
+                    .output
+                    .update(cx, |view, cx| view.set_lines(lines, cx));
+            }
         }
         let boxed = || div().pt(px(5.));
-        body.when(has_command, |row| {
-            row.child(boxed().child(boxes.command.clone()))
-        })
-        .when(has_output, |row| {
-            row.child(boxed().child(boxes.output.clone()))
-        })
+        div()
+            .pl(px(13.))
+            .pr(px(16.))
+            .pt(px(5.))
+            .child(
+                VisibleText::new(&boxes.title)
+                    .labelled("tool-title", TextStyle::Text12, c.text, c)
+                    .test_support(),
+            )
+            .children(boxes.files.iter().enumerate().map(|(index, file)| {
+                VisibleText::new(file)
+                    .labelled(("tool-file", index), TextStyle::Code11, c.text_quiet, c)
+                    .test_support()
+            }))
+            .children(
+                exit.map(|code| TextStyle::Code11.line(format!("Exit code {code}"), c.text_quiet)),
+            )
+            .when(!boxes.shown.is_empty(), |row| {
+                row.child(boxed().child(boxes.command.clone()))
+            })
+            .children(boxes.fields.iter().enumerate().map(|(index, field)| {
+                let id = if field.folder {
+                    ElementId::from("tool-folder")
+                } else {
+                    ElementId::from(("tool-field", index))
+                };
+                VisibleText::lines(&field.text())
+                    .labelled(id, TextStyle::Code11, c.text_quiet, c)
+                    .test_support()
+            }))
+            .when(boxes.has_output, |row| {
+                row.child(boxed().child(boxes.output.clone()))
+            })
     }
-}
 
-pub(super) fn failure(delivery: Option<&Delivery>) -> Option<String> {
-    match delivery {
-        Some(Delivery::NotSent(error)) => Some(error.to_string()),
-        _ => None,
+    pub(super) fn failure(&self, delivery: Option<&Delivery>, cx: &App) -> Option<String> {
+        match delivery {
+            Some(Delivery::NotSent(error)) => {
+                Some(self.state.read(cx).failure_words(&self.key.machine, error))
+            }
+            _ => None,
+        }
     }
 }

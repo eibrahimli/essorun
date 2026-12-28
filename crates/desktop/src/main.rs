@@ -13,14 +13,14 @@ mod list;
 mod pages;
 #[cfg(target_os = "macos")]
 mod parts;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos", feature = "example"))]
 mod testing;
 
 #[cfg(target_os = "macos")]
 fn main() {
     match app::Options::read(std::env::args().skip(1)) {
         Ok(Some(options)) => app::run(options),
-        Ok(None) => println!("essorun-desktop [--light | --dark] [--entries N] [--writing]"),
+        Ok(None) => println!("{}", app::Options::help()),
         Err(error) => {
             eprintln!("{error}");
             std::process::exit(2);

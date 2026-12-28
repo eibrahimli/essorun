@@ -1,9 +1,10 @@
 //! Draws the tab tree and handles its window interactions.
 
 mod dragging;
+pub(crate) mod empty;
 mod resize;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "example"))]
 pub(crate) mod tests;
 
 use crate::{
@@ -28,7 +29,7 @@ use essorun_desktop::{
 use gpui_kit::{
     AppContext as _, Bounds, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Pixels, Point, Render, Role, StatefulInteractiveElement, Styled,
-    Subscription, TestSupportExt as _, Window, div, point, px, size,
+    Subscription, TestSupportExt as _, Window, base::cached_unless_a11y, div, point, px, size,
 };
 use std::collections::BTreeMap;
 
@@ -37,6 +38,7 @@ const TAB_HEIGHT: f32 = 34.;
 pub struct Parts {
     state: Entity<AppState>,
     pages: BTreeMap<Tab, PageView>,
+    empty: empty::EmptyPages,
     focus: BTreeMap<PartId, (FocusHandle, Subscription)>,
     focused: Option<(PartId, Tab)>,
     shown: BTreeMap<PartId, Tab>,
@@ -55,13 +57,20 @@ pub struct Parts {
 
 impl Parts {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let updates = cx.subscribe(&state, |parts, _, change, cx| {
+        let updates = cx.subscribe(&state, |parts, state, change, cx| {
             if matches!(change, Change::FocusPage) {
                 parts.focus_page = true;
             }
+            if matches!(change, Change::Catalogue) {
+                parts.empty.update(state.read(cx));
+            }
             if matches!(
                 change,
-                Change::Layout | Change::FocusPage | Change::Session(_) | Change::Catalogue
+                Change::Layout
+                    | Change::FocusPage
+                    | Change::Session(_)
+                    | Change::Catalogue
+                    | Change::Saving
             ) {
                 cx.notify();
             }
@@ -71,6 +80,7 @@ impl Parts {
         Self {
             state,
             pages: BTreeMap::new(),
+            empty: empty::EmptyPages::new(cx),
             focus: BTreeMap::new(),
             focused: None,
             shown: BTreeMap::new(),
@@ -94,6 +104,7 @@ impl Parts {
         rect: Rect,
         area: Rect,
         layout: &Layout,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let id = part.id;
@@ -243,11 +254,13 @@ impl Parts {
                             activate.update(cx, |state, cx| activate_part(state, id, cx));
                         }
                     })
-                    .children(
-                        self.pages.get(active).map(|page| {
-                            page.view.clone().cached(div().size_full().style().clone())
-                        }),
-                    ),
+                    .children(self.pages.get(active).map(|page| {
+                        cached_unless_a11y(
+                            page.view.clone(),
+                            div().size_full().style().clone(),
+                            window,
+                        )
+                    })),
             )
     }
 
@@ -318,10 +331,15 @@ impl Parts {
 
 impl Render for Parts {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(page) = self.without_tabs(window, cx) {
+            return page.into_any_element();
+        }
         self.listen_for_escape(window, cx);
         if self.focus_lost.is_none() {
             self.focus_lost = Some(cx.on_focus_lost(window, |parts, window, cx| {
-                if DialogState::is_open_in(window, cx) {
+                if DialogState::is_open_in(window, cx)
+                    || empty::page(parts.state.read(cx)).is_some()
+                {
                     return;
                 }
                 let part = parts.state.read(cx).tabs().active_part();
@@ -396,7 +414,9 @@ impl Render for Parts {
         let parts = layout
             .parts
             .iter()
-            .filter_map(|&(id, rect)| Some(self.part(tabs.part(id)?, rect, area, &layout, cx)))
+            .filter_map(|&(id, rect)| {
+                Some(self.part(tabs.part(id)?, rect, area, &layout, window, cx))
+            })
             .collect::<Vec<_>>();
         let dividers = layout
             .dividers
@@ -439,6 +459,7 @@ impl Render for Parts {
                 }
             }))
             .children(self.tab_menu(&layout, cx))
+            .into_any_element()
     }
 }
 

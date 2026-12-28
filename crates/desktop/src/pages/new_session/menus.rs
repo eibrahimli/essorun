@@ -31,7 +31,7 @@ pub(super) enum Pick {
     Machine(MachineId),
     Agent(String),
     Setting(MachineId, String, &'static str, String),
-    RetrySettings,
+    RetrySettings(MachineId, String),
 }
 
 impl NewSessionPage {
@@ -150,7 +150,7 @@ impl NewSessionPage {
         if choices.failure.is_some() {
             return menu.heading("Models unavailable").row(Self::option(
                 MenuRow::new("retry-models", "Try again"),
-                Pick::RetrySettings,
+                Pick::RetrySettings(machine.id.clone(), agent.id.clone()),
                 cx,
             ));
         }

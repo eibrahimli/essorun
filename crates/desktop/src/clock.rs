@@ -1,4 +1,4 @@
-//! The time shared by the app and its example daemon.
+//! Local times and durations for the app.
 
 use essorun_core::api::Moment;
 use jiff::{Timestamp, tz::TimeZone};
@@ -10,7 +10,8 @@ use std::{
     time::Duration,
 };
 
-pub const MINUTE: i64 = 60_000;
+pub const SECOND: i64 = 1_000;
+pub const MINUTE: i64 = 60 * SECOND;
 pub const DAY: i64 = 24 * 60 * MINUTE;
 
 #[derive(Clone)]
@@ -27,6 +28,14 @@ pub struct Clock {
 }
 
 impl Clock {
+    /// The Mac's wall time in its current time zone.
+    pub fn system() -> Self {
+        Self {
+            source: Source::Running { ahead: 0 },
+            zone: TimeZone::system(),
+        }
+    }
+
     pub fn running(start: Moment, zone: TimeZone) -> Self {
         Self {
             source: Source::Running {

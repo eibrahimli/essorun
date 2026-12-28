@@ -2,13 +2,13 @@ use super::choices::{agent_for, machine_for, select};
 use crate::{app, testing::DesktopTest};
 use essorun_blocks::look::Theme;
 use essorun_core::{
-    api::{AgentStatus, Choice, Setting},
+    api::{AgentStatus, Choice, Problem, SessionState, Setting},
     id::Id,
 };
 use essorun_desktop::{
     daemon::{Failure, Key, MachineId},
     example::{self, Fault, Line, Scene},
-    memory::{Disk, Draft, DraftKey, Memory},
+    memory::{Disk, Draft, DraftKey, Memory, NewSessionChoices},
     state::{Delivery, MODEL, Machine, REASONING},
     tabs::{Tab, Tabs},
 };
@@ -408,6 +408,243 @@ fn a_chosen_model_is_checked_before_the_task_is_sent() {
     });
 }
 
+const SIGN_IN_REFUSAL: &str = "you are not signed in to this agent on this machine. Sign in with the agent's own program first";
+const TASK_TO_KEEP: &str = "Keep this task until I send it.";
+
+fn signed_out_codex(machine: &MachineId, width: f32, remembered: bool) -> (DraftKey, DesktopTest) {
+    let (id, mut memory) = memory();
+    memory.new_session_choices.insert(
+        id.clone(),
+        NewSessionChoices {
+            machine: Some(machine.clone()),
+            agent: Some("claude-code".into()),
+            ..Default::default()
+        },
+    );
+    if remembered {
+        memory.agent_settings.insert(
+            "codex".into(),
+            [(MODEL.into(), "gpt-6.3-astra".into())].into(),
+        );
+    }
+    let mut app = DesktopTest::open(Theme::Dark, width, 420., memory, false);
+    app.example
+        .machine(machine)
+        .unwrap()
+        .set_settings_problem("codex", Some(Problem::other(SIGN_IN_REFUSAL)));
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("new-session-agent", cx);
+        window.click("new-agent-codex", cx);
+    });
+    app.advance(example::VISIT);
+    (DraftKey::NewSession(id), app)
+}
+
+fn task_is_kept(app: &mut DesktopTest, draft: &DraftKey) {
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        let state = app.state.read(cx);
+        assert_eq!(state.draft(draft), TASK_TO_KEEP);
+        assert_eq!(state.delivery(draft), None);
+        assert_eq!(window.find_by_label("Start session").disabled(), Some(true));
+    });
+}
+
+#[test]
+fn signed_out_without_a_model_can_copy_and_retry_until_settings_arrive() {
+    let mac = MachineId("mac".into());
+    let (draft, mut app) = signed_out_codex(&mac, 1440., false);
+    send(&mut app, TASK_TO_KEEP);
+    task_is_kept(&mut app, &draft);
+    app.hidden.update(|window, cx| {
+        assert_eq!(
+            window.find("new-session-sign-in").label(),
+            Some("Codex is not signed in on this Mac. Sign in, then try again:")
+        );
+        window.click("send-message", cx);
+        window.click("copy", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("codex login")
+        );
+        window.click("new-session-retry-settings", cx);
+        assert_eq!(
+            window.find("new-session-retry-settings").label(),
+            Some("Trying again…")
+        );
+    });
+    task_is_kept(&mut app, &draft);
+    app.advance(example::VISIT);
+    task_is_kept(&mut app, &draft);
+    app.hidden.update(|window, cx| {
+        assert_eq!(
+            window.find("new-session-retry-settings").label(),
+            Some("Try again")
+        );
+        window.click("new-session-retry-settings", cx);
+    });
+    app.example
+        .machine(&mac)
+        .unwrap()
+        .set_settings_problem("codex", None);
+    task_is_kept(&mut app, &draft);
+    app.advance(example::VISIT);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-session-sign-in").is_none());
+        assert_ne!(window.find_by_label("Start session").disabled(), Some(true));
+        assert_eq!(app.state.read(cx).draft(&draft), TASK_TO_KEEP);
+        assert_eq!(app.state.read(cx).delivery(&draft), None);
+        window.click("send-message", cx);
+    });
+    let key = started(&mut app);
+    assert_eq!(key.machine, mac);
+    assert_eq!(app.example.user_messages()[&key], [TASK_TO_KEEP]);
+}
+
+#[test]
+fn a_remembered_model_stays_blocked_in_a_narrow_part_and_the_agent_can_change() {
+    let vps = MachineId("vps".into());
+    let (draft, mut app) = signed_out_codex(&vps, 544., true);
+    send(&mut app, TASK_TO_KEEP);
+    task_is_kept(&mut app, &draft);
+    app.hidden.update(|window, cx| {
+        assert_eq!(
+            window.find("new-session-sign-in").label(),
+            Some("Codex is not signed in on VPS. Sign in there, then try again:")
+        );
+        let page = window.find("new-session-page").bounds();
+        let command = window.find("new-session-login-command");
+        let retry = window.find("new-session-retry-settings");
+        assert!(command.bounds().right() <= page.right());
+        assert!(retry.bounds().top() >= command.bounds().bottom());
+        for _ in 0..16 {
+            if window.find("copy").focused() == Some(true) {
+                break;
+            }
+            window.press("tab", cx);
+        }
+        assert_eq!(window.find("copy").focused(), Some(true));
+        window.press("space", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("codex login")
+        );
+        window.press("tab", cx);
+        assert_eq!(
+            window.find("new-session-retry-settings").focused(),
+            Some(true)
+        );
+        window.press("enter", cx);
+        assert_eq!(
+            window.find("new-session-retry-settings").label(),
+            Some("Trying again…")
+        );
+    });
+    task_is_kept(&mut app, &draft);
+    choose_claude(&mut app);
+    app.advance(example::VISIT);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-session-sign-in").is_none());
+        let state = app.state.read(cx);
+        assert_eq!(state.draft(&draft), TASK_TO_KEEP);
+        assert_eq!(state.delivery(&draft), None);
+        assert_ne!(window.find_by_label("Start session").disabled(), Some(true));
+    });
+    send(&mut app, "");
+    let key = started(&mut app);
+    app.hidden.update(|_, cx| {
+        assert_eq!(
+            app.state.read(cx).session(&key).unwrap().session.info.agent,
+            "claude-code"
+        );
+    });
+    assert_eq!(app.example.user_messages()[&key], [TASK_TO_KEEP]);
+}
+
+#[test]
+fn slow_settings_leave_the_task_editable_and_machine_choices_available() {
+    let (id, mut memory) = memory();
+    memory.agent_settings.insert(
+        "claude-code".into(),
+        [(MODEL.into(), "sonnet-5".into())].into(),
+    );
+    let mut app = DesktopTest::open(Theme::Dark, 1440., 900., memory, false);
+    let machine = example::key(Scene::Login).machine;
+    app.example.machine(&machine).unwrap().delay_settings();
+    choose_claude(&mut app);
+    app.advance(Duration::from_secs(59));
+    send(&mut app, "Write this while the agent is being checked.");
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        let state = app.state.read(cx);
+        let draft = DraftKey::NewSession(id);
+        assert_eq!(
+            state.draft(&draft),
+            "Write this while the agent is being checked."
+        );
+        assert!(state.delivery(&draft).is_none());
+        assert_eq!(
+            window.find("new-session-status").label(),
+            Some("Checking your model…")
+        );
+        window.click("new-session-machine", cx);
+        assert!(window.try_find("new-session-machine-menu").is_some());
+        window.press("escape", cx);
+        window.click("new-session-agent", cx);
+        assert!(window.try_find("new-session-agent-menu").is_some());
+        window.press("escape", cx);
+    });
+    app.advance(Duration::from_secs(1));
+    assert_eq!(model(&mut app), "Sonnet 5, High");
+    send(&mut app, "");
+    let key = started(&mut app);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            app.state.read(cx).session(&key).unwrap().session.info.state,
+            SessionState::Preparing
+        );
+        assert_eq!(
+            window.find("busy-mark").label(),
+            Some("Preparing the workspace…")
+        );
+    });
+}
+
+#[test]
+fn unavailable_agents_give_their_full_reasons_without_disabling_writing() {
+    let (draft, mut app) = open();
+    let machine = example::key(Scene::Login).machine;
+    let mut status = app.snapshot(&machine).status;
+    let reason = "The connector could not open the agent. ".repeat(12);
+    for agent in &mut status.agents {
+        agent.problem = Some(reason.clone());
+    }
+    app.tell(&machine, Ok(essorun_desktop::daemon::News::Status(status)));
+    send(&mut app, "Keep this draft.");
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("new-session-status").label(),
+            Some("No agents available")
+        );
+        assert!(
+            window
+                .find("new-session-status")
+                .description()
+                .unwrap()
+                .contains(reason.trim())
+        );
+        assert_eq!(app.state.read(cx).draft(&draft), "Keep this draft.");
+        window.click("new-session-agent", cx);
+        let codex = window.find("new-agent-codex");
+        assert_eq!(codex.disabled(), Some(true));
+        assert_eq!(codex.description(), Some(reason.as_str()));
+    });
+}
 #[test]
 fn the_models_are_asked_for_again_after_a_new_connection() {
     let (_, mut app) = open();
@@ -447,7 +684,7 @@ fn closing_a_draft_keeps_it_and_each_new_tab_has_its_own_text() {
     });
     drop(app);
     let folder = tempfile::tempdir().unwrap();
-    let disk = Disk::new(folder.path().to_path_buf());
+    let disk = Disk::new(folder.path().join("preferences"));
     disk.write(&saved).unwrap();
     let saved = disk.read().unwrap().unwrap();
     let mut app = DesktopTest::open(Theme::Light, 1440., 900., saved, false);
@@ -565,4 +802,46 @@ fn unavailable_choices_fall_back_to_the_first_usable_offer() {
     };
     assert_eq!(select(&models, Some("missing")).name, "First model");
     assert_eq!(select(&models, None).name, "Another model");
+}
+
+#[test]
+fn a_stopped_local_daemon_offers_reconnection_without_sending_the_draft() {
+    let (id, mut memory) = memory();
+    memory.new_projects.insert(id.clone(), "shop".into());
+    let mut app = DesktopTest::open(Theme::Dark, 1440., 900., memory, false);
+    let vps = MachineId("vps".into());
+    let mac = example::key(Scene::Styles);
+    app.tell(
+        &vps,
+        Ok(essorun_desktop::daemon::News::ProjectDeleted("shop".into())),
+    );
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("new-session-message", cx);
+        window.input("Keep this draft.", cx);
+    });
+    app.line(&mac, Line::Down);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        let status = window.find("new-session-status");
+        assert_eq!(
+            status.description(),
+            Some("Essorun is not running on this Mac.")
+        );
+        assert_eq!(
+            window.find("new-session-reconnect").label(),
+            Some("Try again")
+        );
+        window.click("new-session-reconnect", cx);
+        assert_eq!(
+            app.state.read(cx).draft(&DraftKey::NewSession(id)),
+            "Keep this draft."
+        );
+    });
+    assert!(
+        app.example
+            .user_messages()
+            .values()
+            .all(|messages| !messages.iter().any(|text| text == "Keep this draft."))
+    );
 }

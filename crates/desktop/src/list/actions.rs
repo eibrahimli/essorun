@@ -26,6 +26,8 @@ use gpui_kit::{
 pub(super) struct Rename {
     pub row: Row,
     field: Entity<Field>,
+    original: String,
+    retry: bool,
     owner: WeakEntity<List>,
     _events: Subscription,
 }
@@ -103,6 +105,7 @@ impl List {
             return;
         };
         let info = &session.session.info;
+        let retry = self.rename_drafts.contains_key(&key);
         let value = self.rename_drafts.get(&key).unwrap_or(&info.title).clone();
         let symbol = pages::mark(info.state);
         let field = cx.new(|cx| {
@@ -138,6 +141,8 @@ impl List {
         self.rename = Some(Rename {
             row,
             field: field.clone(),
+            original: value,
+            retry,
             owner: cx.weak_entity(),
             _events: events,
         });
@@ -159,6 +164,10 @@ impl List {
         let Some(key) = rename.row.session().cloned() else {
             return;
         };
+        if value == rename.original.trim() && !(rename.retry && restore_focus) {
+            self.finish_edit(window, cx, restore_focus);
+            return;
+        }
         let value = value.to_owned();
         if self
             .state
@@ -191,9 +200,11 @@ impl List {
         if let Operation::Delete(key) = operation {
             if state.deleting() != Some(key) {
                 self.notice = match state.operation(operation) {
-                    Some(Delivery::Sent | Delivery::DeletedExceptAgentCopy) => {
-                        Some(Notice::Deleted(operation.clone()))
-                    }
+                    Some(
+                        Delivery::Sent
+                        | Delivery::DeletedExceptAgentCopy
+                        | Delivery::DeletedWithWarning(_),
+                    ) => Some(Notice::Deleted(operation.clone())),
                     Some(Delivery::NotSent(_)) => Some(Notice::Failed(operation.clone())),
                     _ => self.notice.take(),
                 };
@@ -306,6 +317,32 @@ impl List {
 
     pub(super) fn notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let state = self.state.read(cx);
+        if let Some(action) = state.pending_list_action() {
+            let text = match action {
+                Operation::Rename(_) => "Renaming session…",
+                Operation::Archive(_) => "Archiving session…",
+                Operation::Restore(_) => "Bringing back session…",
+                Operation::Delete(_) => "Deleting session…",
+                Operation::SeeRun(_) => "Marking run as seen…",
+                _ => return None,
+            };
+            let c = colours(cx);
+            return Some(
+                div()
+                    .id("list-waiting")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(text)
+                    .flex_none()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .bg(c.raised)
+                    .border_t_1()
+                    .border_color(c.line)
+                    .child(TextStyle::Text12.line(text, c.text_quiet))
+                    .into_any_element(),
+            );
+        }
         let (title, detail) = match self.notice.as_ref()? {
             Notice::Run { title, detail } => (title.clone(), Some(detail.clone())),
             Notice::Deleted(operation) => {
@@ -313,6 +350,7 @@ impl List {
                     Some(Delivery::DeletedExceptAgentCopy) => {
                         Some("The agent kept its own copy.".into())
                     }
+                    Some(Delivery::DeletedWithWarning(warning)) => Some(warning.to_string()),
                     _ => None,
                 };
                 ("Session deleted.".into(), detail)
@@ -323,7 +361,7 @@ impl List {
                 };
                 let title = match operation {
                     Operation::SeeRun(_) => "Could not mark the run as seen.".into(),
-                    Operation::Delete(_) => "Deletion could not be confirmed.".into(),
+                    Operation::Delete(_) => failure.delete_title().into(),
                     Operation::Rename(key) | Operation::Archive(key) | Operation::Restore(key) => {
                         let action = match operation {
                             Operation::Rename(_) => "rename",
@@ -335,7 +373,10 @@ impl List {
                     }
                     _ => return None,
                 };
-                (title, Some(failure.to_string()))
+                (
+                    title,
+                    Some(state.failure_words(&operation.key().machine, failure)),
+                )
             }
         };
         let c = colours(cx);
@@ -380,7 +421,8 @@ impl List {
                 .child(
                     IconButton::new("close-list-notice", "Close message", Icon::Close)
                         .on_click(cx.listener(|list, _, window, cx| list.close_notice(window, cx))),
-                ),
+                )
+                .into_any_element(),
         )
     }
 }

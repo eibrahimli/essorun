@@ -6,7 +6,7 @@ use essorun_core::{
 };
 use futures::{future::BoxFuture, stream::BoxStream};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 /// The name of a machine in saved tabs and in requests.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -29,6 +29,18 @@ pub enum Failure {
     UnexpectedReply,
 }
 
+pub const MAC_NOT_RUNNING: &str = "Essorun is not running on this Mac.";
+
+impl Failure {
+    /// Says whether the daemon could have deleted a session without replying.
+    pub fn delete_title(&self) -> &'static str {
+        match self {
+            Self::NoAnswer | Self::UnexpectedReply => "Deletion could not be confirmed.",
+            Self::Offline | Self::Refused(_) => "Not deleted.",
+        }
+    }
+}
+
 impl std::fmt::Display for Failure {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -41,7 +53,7 @@ impl std::fmt::Display for Failure {
 }
 
 /// The problems of a daemon begin small and have no full stop. Here they stand alone.
-fn sentence(text: &str) -> String {
+pub(crate) fn sentence(text: &str) -> String {
     let mut letters = text.trim().chars();
     let first = letters.next().into_iter().flat_map(char::to_uppercase);
     let text: String = first.chain(letters).collect();
@@ -66,7 +78,7 @@ pub struct Session {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Job {
     pub info: JobInfo,
-    pub seen: Vec<Id>,
+    pub seen: Option<Vec<Id>>,
 }
 
 /// The current state of a machine.
@@ -84,6 +96,9 @@ pub struct Snapshot {
 #[derive(Clone, Debug)]
 pub enum News {
     Snapshot(Snapshot),
+    Status(Status),
+    Project(ProjectSettings),
+    ProjectDeleted(String),
     Session(Session),
     SessionDeleted(Id),
     Job(Job),
@@ -93,29 +108,15 @@ pub enum News {
 /// Requests, machine news and append-only history from one daemon.
 pub trait Daemon: Send + Sync {
     fn request(&self, request: Request) -> BoxFuture<'static, Result<Reply>>;
-    /// The entries after `after`, then each new one. When this ends, the app continues
-    /// from its last entry after the next snapshot.
-    fn follow(&self, session: Id, after: u64) -> BoxStream<'static, Result<Entry>>;
+    /// An app timer for a daemon that does not bound its own reply times.
+    fn request_timeout(&self, _request: &Request) -> Option<Duration> {
+        None
+    }
 
-    // M4 moves machine news (including file counts and permission modes), renaming and seen runs
-    // into the shared API.
+    /// Batches of entries after `after`, then live entries in order.
+    fn follow(&self, session: Id, after: u64) -> BoxStream<'static, Result<Vec<Entry>>>;
+
     /// A snapshot, then all changes. When this ends or fails, the app asks again after a pause.
     fn watch(&self) -> BoxStream<'static, Result<News>>;
-    fn rename(&self, session: Id, title: String) -> BoxFuture<'static, Result<Reply>>;
     fn mark_seen(&self, run: Id) -> BoxFuture<'static, Result<Reply>>;
-
-    /// Deletes only the session and unmerged work the user reviewed. Compare what the
-    /// user could see: the title, the state, whether it is archived, and the work.
-    /// Its newest entry and its times change with every step of the agent.
-    fn delete_checked(
-        &self,
-        _reviewed: SessionInfo,
-        _unmerged: Option<String>,
-    ) -> BoxFuture<'static, Result<Reply>> {
-        Box::pin(async {
-            Err(Failure::Refused(Problem::other(
-                "This machine cannot safely confirm the deletion.",
-            )))
-        })
-    }
 }

@@ -5,6 +5,7 @@
 pub mod clock;
 pub mod conversation;
 pub mod daemon;
+pub mod local;
 pub mod memory;
 pub mod state;
 pub mod tabs;

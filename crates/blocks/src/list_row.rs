@@ -62,6 +62,7 @@ pub struct ListRow {
     title: SharedString,
     symbol: Symbol,
     detail: Option<SharedString>,
+    spoken_detail: Option<SharedString>,
     nested: bool,
     quiet: bool,
     selected: bool,
@@ -81,6 +82,7 @@ impl ListRow {
             title: title.into(),
             symbol,
             detail: None,
+            spoken_detail: None,
             nested: false,
             quiet: false,
             selected: false,
@@ -96,6 +98,12 @@ impl ListRow {
 
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    /// Gives the detail a spoken form after the mark's name.
+    pub fn spoken_detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.spoken_detail = Some(detail.into());
         self
     }
 
@@ -200,7 +208,10 @@ impl RenderOnce for ListRow {
             self.selected,
             self.disabled,
         )
-        .aria_description(description(self.symbol.name(), self.detail.as_ref()))
+        .aria_description(description(
+            self.symbol.name(),
+            self.spoken_detail.as_ref().or(self.detail.as_ref()),
+        ))
         .when(icon, |row| row.pr(px(10.)))
         .when(self.outlined && !self.disabled, |row| {
             row.border_color(c.text_faint)
