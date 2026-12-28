@@ -455,8 +455,11 @@ fn own_folder(project: &Project, folders: &[&Path]) -> Result<Option<PathBuf>> {
 /// A workspace that we made, as Git knows it.
 fn find(project: &Project, workspace: &Workspace) -> Result<PathBuf> {
     let own = own_folder(project, &[&real(&workspace.folder)?])?;
-    let own = own.filter(|own| own.join(BRANCH).exists());
-    own.ok_or_else(|| not_ours(workspace))
+    let own = own
+        .filter(|own| own.join(BRANCH).exists())
+        .ok_or_else(|| not_ours(workspace))?;
+    stage::recover_index_lock(&own)?;
+    Ok(own)
 }
 
 fn not_ours(workspace: &Workspace) -> Error {

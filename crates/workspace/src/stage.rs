@@ -11,14 +11,19 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::{self, File, Metadata},
-    io::{ErrorKind, Read, Seek, Write},
+    io::{self, ErrorKind, Read, Seek, Write},
     os::unix::{
         ffi::OsStrExt,
-        fs::{MetadataExt, PermissionsExt},
+        fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
+};
+
+use nix::{
+    errno::Errno,
+    fcntl::{Flock, FlockArg, OFlag},
 };
 
 use crate::{
@@ -93,27 +98,99 @@ impl Drop for Scratch {
     }
 }
 
-struct IndexLock(PathBuf);
+struct IndexLock {
+    path: PathBuf,
+    guard: Flock<File>,
+}
 
 impl IndexLock {
+    const GUARD: &str = "essorun-index-lock";
+    const MARK: &[u8] = b"Essorun index lock\n";
+
+    fn try_guard(path: &Path, create: bool) -> io::Result<Option<Flock<File>>> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(create)
+            .mode(0o600)
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+            .open(path);
+        let file = match file {
+            Ok(file) => file,
+            Err(error) if !create && error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other(
+                "the Essorun index lock guard is not a file",
+            ));
+        }
+        match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+            Ok(guard) => Ok(Some(guard)),
+            Err((_, Errno::EWOULDBLOCK)) => Ok(None),
+            Err((_, error)) => Err(error.into()),
+        }
+    }
+
+    // The guard stays in the worktree's Git directory. Only its hard link can
+    // be ours, and only the daemon holding the advisory lock may remove it.
+    fn clear_owned(path: &Path, guard: &File) -> io::Result<()> {
+        let file = match path.symlink_metadata() {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let guard = guard.metadata()?;
+        if file.dev() == guard.dev() && file.ino() == guard.ino() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
     async fn take(path: PathBuf) -> Result<Self> {
+        let marker = path.with_file_name(Self::GUARD);
         for pause in 1..=20 {
-            match File::options().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Self(path)),
-                Err(error) if error.kind() == ErrorKind::AlreadyExists && pause < 20 => {
-                    tokio::time::sleep(Duration::from_millis(10 * pause)).await;
+            if let Some(guard) = Self::try_guard(&marker, true)? {
+                Self::clear_owned(&path, &guard)?;
+                if guard.metadata()?.len() != Self::MARK.len() as u64 {
+                    guard.write_all_at(Self::MARK, 0)?;
+                    guard.set_len(Self::MARK.len() as u64)?;
                 }
-                Err(error) => return Err(error.into()),
+                match fs::hard_link(&marker, &path) {
+                    Ok(()) => return Ok(Self { path, guard }),
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if pause < 20 {
+                tokio::time::sleep(Duration::from_millis(10 * pause)).await;
             }
         }
-        unreachable!("the last round returns")
+        Err(problem(
+            "lock the workspace index",
+            b"index.lock is held by another operation",
+        ))
+    }
+
+    fn recover(own: &Path) -> Result<()> {
+        let path = own.join("index.lock");
+        if path.symlink_metadata().is_ok_and(|data| data.is_file())
+            && let Some(guard) = Self::try_guard(&own.join(Self::GUARD), false)?
+        {
+            Self::clear_owned(&path, &guard)?;
+        }
+        Ok(())
     }
 }
 
 impl Drop for IndexLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = Self::clear_owned(&self.path, &self.guard);
     }
+}
+
+pub fn recover_index_lock(own: &Path) -> Result<()> {
+    IndexLock::recover(own)
 }
 
 fn copy_index(mut index: File, to: &Path) -> std::io::Result<()> {
@@ -1349,6 +1426,51 @@ impl Staged<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_orphaned_index_lock_can_be_taken_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("index.lock");
+        let guard = folder.path().join("essorun-index-lock");
+        fs::write(&guard, "Essorun index lock\n").unwrap();
+        fs::hard_link(&guard, &path).unwrap();
+        // A killed process leaves the link but releases its advisory lock.
+        let lock = IndexLock::take(path.clone()).await.unwrap();
+        assert!(path.exists());
+        drop(lock);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_foreign_index_lock_is_reported_and_left_in_place() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("index.lock");
+        fs::write(&path, "Essorun index lock\n").unwrap();
+        let error = reset_index(folder.path(), "HEAD").await.unwrap_err();
+        assert!(error.to_string().contains("index.lock"), "{error}");
+        assert_eq!(fs::read_to_string(path).unwrap(), "Essorun index lock\n");
+    }
+
+    #[tokio::test]
+    async fn another_rewrite_waits_for_the_live_index_lock() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("index.lock");
+        let first = IndexLock::take(path.clone()).await.unwrap();
+        recover_index_lock(folder.path()).unwrap();
+        assert!(path.exists());
+        let mut next = std::pin::pin!(IndexLock::take(path.clone()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut next)
+                .await
+                .is_err()
+        );
+        assert!(path.exists());
+        drop(first);
+        let next = next.await.unwrap();
+        assert!(path.exists());
+        drop(next);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn a_filter_that_fails_is_named() {

@@ -261,6 +261,32 @@ async fn protecting_submodules_keeps_a_racy_edit_visible_for_the_next_commit() {
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn reopening_a_workspace_clears_an_orphaned_index_lock() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let folder = &workspace.folder;
+        let own = sh(folder, "git rev-parse --absolute-git-dir");
+        let lock = Path::new(&own).join("index.lock");
+        let guard = Path::new(&own).join("essorun-index-lock");
+        fs::write(&guard, "Essorun index lock\n").unwrap();
+        fs::hard_link(&guard, &lock).unwrap();
+        project.protect_submodules(&workspace).await.unwrap();
+        assert!(!lock.exists());
+        sh(folder, "git update-index --refresh");
+
+        project.begin_work(&workspace, true).await.unwrap();
+        fs::write(folder.join("note"), "agent work\n").unwrap();
+        assert!(project.end_work(&workspace).await.unwrap());
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(sh(folder, "git diff --cached --name-only"), "");
+        assert_eq!(sample.git(&format!("show {commit}:note")), "agent work");
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn check_output_is_left_out_of_the_commit() {
     essorun_workspace::testing::without_fence(async {
         let sample = Sample::in_temp();
