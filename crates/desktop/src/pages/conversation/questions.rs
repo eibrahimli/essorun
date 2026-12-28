@@ -300,6 +300,7 @@ impl ConversationPage {
                     }
                 },
             )
+            .full_width()
             .nothing_to_read("The agent did not say what it wants to do, so you cannot allow it.");
             let description = |choice: Option<&AnswerChoice>, label| {
                 choice
