@@ -115,8 +115,19 @@ impl DaemonStore {
         row.optional()?.transpose()
     }
 
-    pub fn set_pairing(&mut self, pairing: Option<&Pairing>) -> Result<()> {
-        self.change(Safety::OnDisk, |db| {
+    pub fn pending_copy_deletions(&self) -> Result<u64> {
+        count_copy_deletions(&self.db)
+    }
+
+    pub fn set_pairing_reviewed(
+        &mut self,
+        pairing: Option<&Pairing>,
+        deletions: u64,
+    ) -> Result<bool> {
+        let changed = self.change(Safety::OnDisk, |db| {
+            if count_copy_deletions(db)? > deletions {
+                return Ok(false);
+            }
             db.execute("DELETE FROM remote_pairing", [])?;
             db.execute("DELETE FROM session_keys", [])?;
             db.execute(
@@ -135,11 +146,11 @@ impl DaemonStore {
                     ],
                 )?;
             }
-            Ok(())
+            Ok(true)
         })?;
         // The WAL might still hold the old secret keys.
-        self.text_left = true;
-        Ok(())
+        self.text_left |= changed;
+        Ok(changed)
     }
 
     pub fn follow_pairing(
@@ -336,6 +347,13 @@ impl DaemonStore {
             Ok(())
         })
     }
+}
+
+fn count_copy_deletions(db: &rusqlite::Connection) -> Result<u64> {
+    let count: i64 = db.query_row("SELECT count(*) FROM remote_deletions", [], |row| {
+        row.get(0)
+    })?;
+    Ok(count as u64)
 }
 
 impl SeenCommands for DaemonStore {

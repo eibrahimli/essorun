@@ -146,6 +146,11 @@ impl Client {
         }
     }
 
+    /// Discard presence updates already received before an operation starts.
+    pub fn clear_machine_news(&mut self) {
+        self.news.clear_machines();
+    }
+
     /// What came before the connection ended is still handed out, and then the
     /// error. So nobody loses a command or an answer that was already here.
     pub async fn receive(&mut self) -> Result<Frame, Error> {

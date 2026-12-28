@@ -123,6 +123,7 @@ numbers!(Problem {
     Forbidden = 1, Invalid = 2, Busy = 3, MachineOff = 4, ListChanged = 5,
     DiskFull = 6, Gap = 7, Missing = 8, Deleted = 9, Closed = 10,
     OlderServer = 11, OlderClient = 12, Storage = 13, OlderState = 14,
+    MembershipFull = 15, PhoneRefreshLimit = 16,
 });
 
 impl Problem {
@@ -142,6 +143,12 @@ impl Problem {
             Self::OlderClient => "The client program is older than this server.",
             Self::Storage => "The server could not save the change.",
             Self::OlderState => "The server already has a newer state.",
+            Self::MembershipFull => {
+                "The membership history is full. Make a new start from a computer."
+            }
+            Self::PhoneRefreshLimit => {
+                "This phone has reached its daily limit for refreshing the list. Use a computer or try again later."
+            }
         }
     }
 }

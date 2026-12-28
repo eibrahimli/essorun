@@ -591,7 +591,7 @@ impl Service {
         if !self.peers.contains_key(&proposal.peer) {
             return ("The device disconnected.\n", false);
         }
-        if let Err(problem) = self.db.save_members(&proposal.state, true, true) {
+        if let Err(problem) = self.db.save_link(&proposal.state, true, true) {
             self.send(proposal.peer, Frame::problem(problem));
             return ("The server could not save the list.\n", false);
         }

@@ -335,7 +335,7 @@ fn reviewed_delete_checks_the_work_again_after_the_agent_closes() {
     let ready = machine.wait_for(&id, SessionState::Ready);
     let answer = delete(&machine, &ready, None);
     assert!(
-        matches!(answer, Reply::Problem(Problem::Other { ref text }) if text.contains("session changed")),
+        matches!(answer, Reply::Problem(Problem::Other { ref text, .. }) if text.contains("session changed")),
         "{answer:?}"
     );
     assert_eq!(

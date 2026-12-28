@@ -196,6 +196,14 @@ pub enum LocalRequest {
         ticket: Id,
     },
     Unpair,
+    PairingReview,
+    PairAgreeReviewed {
+        ticket: Id,
+        deletions: u64,
+    },
+    UnpairReviewed {
+        deletions: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +219,9 @@ pub enum Reply {
     },
     PairWords {
         words: String,
+    },
+    PairingReview {
+        deletions: u64,
     },
     Status(Status),
     Settings(Vec<Setting>),
@@ -310,13 +321,56 @@ pub enum Problem {
     NotApplied { text: String },
     /// The disk is almost full, the sandbox does not work, and so on.
     #[error("{text}")]
-    Other { text: String },
+    Other {
+        text: String,
+        /// Older readers still get the text from the same problem variant.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<CommandOutcome>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommandOutcome {
+    Repeated,
+    AnswerTooLarge,
+    #[serde(other)]
+    Unknown,
 }
 
 impl Problem {
     pub fn other(text: impl ToString) -> Self {
         Self::Other {
             text: text.to_string(),
+            outcome: None,
+        }
+    }
+
+    pub fn with_outcome(outcome: CommandOutcome, text: impl ToString) -> Self {
+        Self::Other {
+            text: text.to_string(),
+            outcome: Some(outcome),
+        }
+    }
+}
+
+#[cfg(test)]
+mod problem_tests {
+    use super::*;
+
+    #[test]
+    fn older_readers_can_read_an_uncertain_reply_as_other() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        enum OldProblem {
+            Other { text: String },
+        }
+        for outcome in [CommandOutcome::Repeated, CommandOutcome::AnswerTooLarge] {
+            let problem = Problem::with_outcome(outcome, "check what happened");
+            let bytes = serde_json::to_vec(&problem).unwrap();
+            let OldProblem::Other { text } = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(text, "check what happened");
+            assert_eq!(serde_json::from_slice::<Problem>(&bytes).unwrap(), problem);
         }
     }
 }

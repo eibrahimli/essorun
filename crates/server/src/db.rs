@@ -9,6 +9,7 @@ use std::{
 
 use essorun_connection::{Problem, limits as wire, put_part};
 use essorun_core::{
+    api::Moment,
     entry::{Kind, SealedEntry},
     envelope::SessionEnvelope,
     id::Id,
@@ -61,6 +62,10 @@ const STEPS: &[&str] = &[
     CREATE TABLE deleted (
         machine TEXT, session TEXT, PRIMARY KEY (machine, session)
     ) STRICT, WITHOUT ROWID;
+    ",
+    "
+    CREATE TABLE phone_refreshes (signer BLOB NOT NULL, used_at INTEGER NOT NULL) STRICT;
+    CREATE INDEX phone_refreshes_by_time ON phone_refreshes(used_at);
     ",
 ];
 
@@ -305,10 +310,56 @@ impl Db {
         open: bool,
         reset: bool,
     ) -> Result<(), Problem> {
+        self.write_members(state, open, reset, false)
+    }
+
+    pub fn save_link(
+        &mut self,
+        state: &ServerState,
+        open: bool,
+        reset: bool,
+    ) -> Result<(), Problem> {
+        self.write_members(state, open, reset, true)
+    }
+
+    fn write_members(
+        &mut self,
+        state: &ServerState,
+        open: bool,
+        reset: bool,
+        new_link: bool,
+    ) -> Result<(), Problem> {
+        if new_link {
+            check_history_size(state)?;
+        }
+        let refresh = new_link
+            .then(|| state.phone_refresh_signer())
+            .flatten()
+            .map(|signer| signer.to_bytes());
+        let now = Moment::now().0;
+        let day_ago = now.saturating_sub(24 * 60 * 60 * 1000);
+        // The service holds its mutex through this check and the write.
+        if let Some(signer) = refresh {
+            let count: i64 = self
+                .db
+                .query_row(
+                    "SELECT count(*) FROM phone_refreshes WHERE signer = ?1 AND used_at > ?2",
+                    params![signer, day_ago],
+                    |row| row.get(0),
+                )
+                .map_err(problem)?;
+            if count >= 3 {
+                return Err(Problem::PhoneRefreshLimit);
+            }
+        }
         let bytes = state.to_bytes();
         #[cfg(test)]
         test_cut("members/before-write");
         self.change(true, |tx| {
+            tx.execute("DELETE FROM phone_refreshes WHERE used_at <= ?1", [day_ago])?;
+            if let Some(signer) = refresh {
+                tx.execute("INSERT INTO phone_refreshes VALUES (?1, ?2)", params![signer, now])?;
+            }
             for machine in state.head().machines() {
                 tx.execute(
                     "INSERT INTO machine_owners VALUES (?1, ?2) ON CONFLICT(machine, signer) DO NOTHING",
@@ -826,6 +877,36 @@ impl Db {
         }
         Ok(out)
     }
+}
+
+pub(crate) fn check_history_size(state: &ServerState) -> Result<(), Problem> {
+    // Charge a page header and a part length to each link. Leave room for
+    // the final page's private data, including recovery-use records.
+    check_history_budget(state.link_bytes(17 + 4), state.head().number())
+}
+
+fn check_history_budget(bytes: usize, links: u64) -> Result<(), Problem> {
+    if bytes.saturating_add(wire::DATA) > wire::MEMBERSHIP_READ_BYTES
+        || links > wire::MEMBERSHIP_READ_LINKS as u64
+    {
+        return Err(Problem::MembershipFull);
+    }
+    Ok(())
+}
+
+#[test]
+fn history_budget_reserves_the_final_page_and_the_reader_link_count() {
+    let bytes = wire::MEMBERSHIP_READ_BYTES - wire::DATA;
+    let links = wire::MEMBERSHIP_READ_LINKS as u64;
+    assert_eq!(check_history_budget(bytes, links), Ok(()));
+    assert_eq!(
+        check_history_budget(bytes + 1, links),
+        Err(Problem::MembershipFull)
+    );
+    assert_eq!(
+        check_history_budget(bytes, links + 1),
+        Err(Problem::MembershipFull)
+    );
 }
 
 #[cfg(test)]

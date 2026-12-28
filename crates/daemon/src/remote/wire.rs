@@ -61,8 +61,8 @@ pub(super) async fn ask(client: &mut Client, frame: Frame, want: Kind) -> Result
 
 pub(super) struct Links(Vec<Vec<u8>>);
 
-const LINK_BYTES: usize = 16 * 1024 * 1024;
-const LINK_COUNT: usize = 65_536;
+const LINK_BYTES: usize = essorun_connection::limits::MEMBERSHIP_READ_BYTES;
+const LINK_COUNT: usize = essorun_connection::limits::MEMBERSHIP_READ_LINKS;
 const TOO_MANY_LINKS: &str =
     "The server sent too much membership history. The connection was closed.";
 

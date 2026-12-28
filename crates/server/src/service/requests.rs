@@ -332,6 +332,7 @@ impl Service {
                     current.map_or_else(|| original.clone(), |stage| stage.state.clone());
                 let head = stage.head().name();
                 stage.catch_up(&links).map_err(refused)?;
+                crate::db::check_history_size(&stage)?;
                 if stage.head().name() != head {
                     let used = current.map_or(0, |stage| stage.used) + frame.body.len();
                     if used > limits::STAGED_BYTES {
@@ -383,6 +384,7 @@ impl Service {
                 device_kind(&state, signer)?;
                 check_final_page(&draft)?;
                 state.apply(&frame.body).map_err(refused)?;
+                crate::db::check_history_size(&state)?;
                 let kind = device_kind(&state, signer)?;
                 self.show_proposal(peer, state, kind)?;
                 Ok(None)
@@ -422,7 +424,7 @@ impl Service {
         }
         check_final_page(&change)?;
         state.apply(bytes).map_err(refused)?;
-        self.db.save_members(&state, false, false)?;
+        self.db.save_link(&state, false, false)?;
         self.changes.push_back((now, signer));
         self.members = Some(state);
         self.fence(false);

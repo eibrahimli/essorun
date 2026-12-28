@@ -13,7 +13,7 @@ use std::{
 use essorun_connection::{Backoff, Client, Fields, Frame, Kind, Problem, Role, limits};
 use essorun_core::{
     Refused,
-    api::{Moment, Reply, Request, ServerStatus},
+    api::{CommandOutcome, Moment, Reply, Request, ServerStatus},
     command::{Answer, LockedCommand},
     id::Id,
     keys::{DeviceKeys, Signer},
@@ -35,6 +35,7 @@ use copies::Copies;
 use wire::{Error, Links, ask};
 
 const MOST_WORKING: usize = 32;
+const WAITING_COMMAND_BYTES: usize = 2 * limits::COMMAND;
 /// After a new start, or when the server comes from a backup.
 const UNKNOWN: &str = "The server does not know this machine. If you made a new start there, pair \
     this machine again. If the server came back from a backup, connect your computer first.";
@@ -225,7 +226,11 @@ async fn connected(
                             *backoff = Backoff::default();
                         }
                     }
-                    Kind::ForwardCommand => work.arrive(&pairing.machine, event.body),
+                    Kind::ForwardCommand => {
+                        if !work.arrive(&pairing.machine, event.body) {
+                            return Err(Error::Text("The waiting remote commands exceeded their byte limit. The connection was closed."));
+                        }
+                    }
                     Kind::InventoryPage => {},
                     _ => return Err(essorun_connection::Error::Invalid.into()),
                 }
@@ -367,17 +372,23 @@ impl Work {
         self.arrived.len() + self.ready.len()
     }
 
-    fn arrive(&mut self, machine: &Id, bytes: Vec<u8>) {
+    fn arrive(&mut self, machine: &Id, mut bytes: Vec<u8>) -> bool {
+        let used: usize = self.arrived.iter().map(|one| one.bytes.capacity()).sum();
+        if used.saturating_add(bytes.capacity()) > WAITING_COMMAND_BYTES {
+            return false;
+        }
         let mut fields = Fields::new(&bytes);
         // Without a route nobody could get an answer.
         if let Ok(route) = fields.array() {
+            bytes.drain(..16);
             self.arrived.push_back(Arrived {
                 machine: machine.clone(),
                 route,
                 until: Instant::now() + limits::ROUTE_LIFE,
-                bytes: fields.rest().to_vec(),
+                bytes,
             });
         }
+        true
     }
 
     /// Takes what this connection still has, before it is given up.
@@ -390,7 +401,7 @@ impl Work {
                 biased;
                 event = client.receive() => match event {
                     Ok(event) if event.kind == Kind::ForwardCommand => {
-                        self.arrive(machine, event.body);
+                        if !self.arrive(machine, event.body) { return; }
                     }
                     Ok(_) => {}
                     Err(_) => return,
@@ -435,7 +446,10 @@ impl Work {
                     done(daemon, sender.command.clone()).await;
                 }
                 let reply = if matches!(refused, Refused::Repeated(_)) {
-                    other(&refused)
+                    Reply::Problem(essorun_core::api::Problem::with_outcome(
+                        CommandOutcome::Repeated,
+                        &refused,
+                    ))
                 } else {
                     Reply::Problem(essorun_core::api::Problem::NotApplied {
                         text: refused.to_string(),
@@ -546,15 +560,17 @@ impl Ready {
                 answer,
                 matches!(self.answer.reply, essorun_core::api::Reply::Status(_)),
             ),
-            Err(_) => (
+            Err(essorun_core::CannotLock::TooLarge) => (
                 lock(&Answer {
                     command: self.answer.command.clone(),
-                    reply: other(
+                    reply: Reply::Problem(essorun_core::api::Problem::with_outcome(
+                        CommandOutcome::AnswerTooLarge,
                         "the command ended, but its answer could not fit. Check its current state",
-                    ),
+                    )),
                 })?,
                 false,
             ),
+            Err(error) => return Err(error.into()),
         };
         let mut body = self.route.to_vec();
         body.extend(answer.to_bytes());
@@ -569,4 +585,21 @@ impl Ready {
             Err(error) => Err(error),
         }
     }
+}
+
+#[test]
+fn pending_commands_have_a_byte_budget() {
+    let mut work = Work::new();
+    let machine = Id::random();
+    for _ in 0..4 {
+        work.arrive(&machine, vec![0; limits::COMMAND - 1]);
+    }
+    assert_eq!(work.arrived.len(), 2);
+    assert!(
+        work.arrived
+            .iter()
+            .map(|one| one.bytes.capacity())
+            .sum::<usize>()
+            <= WAITING_COMMAND_BYTES
+    );
 }

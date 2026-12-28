@@ -115,6 +115,40 @@ pub(super) async fn with_machine(s: &mut Setup) -> (Person, Client, Id, SessionK
 }
 
 #[tokio::test]
+async fn phone_can_repair_recovery_data_but_not_fill_the_chain() {
+    let mut s = setup().await;
+    let phone = Person::new(MemberKind::Phone);
+    s.members.add(&mut s.owner, &phone).await;
+    let mut list = joined(&s.members, &phone);
+    let mut peer = phone.connect(s.running.address).await;
+    for _ in 0..3 {
+        let change = list.change(&phone.keys.signing, Edit::Refresh).unwrap();
+        ok(&mut peer, Kind::Change, change.to_bytes()).await;
+        s.members.follow(&change);
+        list = list
+            .follow(
+                &phone.keys,
+                &s.members.saved.view(phone.keys.id().signer, list.number()),
+                Some(&change),
+            )
+            .unwrap()
+            .list;
+    }
+    let extra = list.change(&phone.keys.signing, Edit::Refresh).unwrap();
+    s.running.task.abort();
+    assert!(matches!((&mut s.running.task).await, Err(error) if error.is_cancelled()));
+    let running = Running::start(s.folder.path()).await;
+    let mut peer = phone.connect(running.address).await;
+    problem(
+        &mut peer,
+        Kind::Change,
+        extra.to_bytes(),
+        Problem::PhoneRefreshLimit,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn large_private_parts_leave_a_readable_final_link() {
     let mut s = setup().await;
     let phone = Person::new(MemberKind::Phone);

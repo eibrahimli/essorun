@@ -136,7 +136,7 @@ mod tests {
             db.execute("UPDATE sessions SET copy_sent_entry = 1, copy_sent_state = 1, copy_split = 1 WHERE id = ?", [id.as_str()])?;
             Ok(())
         }).unwrap();
-        store.set_pairing(None).unwrap();
+        assert!(store.set_pairing_reviewed(None, 0).unwrap());
         assert!(
             seen.lock().unwrap().is_empty(),
             "{:?}",

@@ -24,6 +24,8 @@ use crate::{daemon::other, database::Database};
 
 const EXPIRED: &str = "the pairing ended. Start pairing again";
 const NOT_AGREED: &str = "compare the words before agreeing to pair the machine";
+const DELETIONS_CHANGED: &str =
+    "more session copy deletions are waiting. Review them before changing the pairing";
 
 pub(super) struct Attempt {
     ticket: Id,
@@ -56,16 +58,30 @@ impl Remote {
                     .await
             }
             LocalRequest::PairWait { ticket } => self.wait_for_welcome(&ticket).await,
-            LocalRequest::PairAgree { ticket } => self.agree(db, &ticket).await,
-            LocalRequest::Unpair => {
-                let mut pending = self.pending.lock().await;
-                db.change(|store| store.set_pairing(None)).await?;
-                *pending = None;
-                self.set_status(db, None, None);
-                self.changed.send_modify(|_| {});
-                Ok(Reply::Done)
+            LocalRequest::PairAgree { ticket } => self.agree(db, &ticket, 0).await,
+            LocalRequest::PairAgreeReviewed { ticket, deletions } => {
+                self.agree(db, &ticket, deletions).await
             }
+            LocalRequest::PairingReview => Ok(Reply::PairingReview {
+                deletions: db.read(|store| store.pending_copy_deletions()).await?,
+            }),
+            LocalRequest::Unpair => self.unpair(db, 0).await,
+            LocalRequest::UnpairReviewed { deletions } => self.unpair(db, deletions).await,
         }
+    }
+
+    async fn unpair(&self, db: &Database, deletions: u64) -> Result<Reply, Error> {
+        let mut pending = self.pending.lock().await;
+        if !db
+            .change(move |store| store.set_pairing_reviewed(None, deletions))
+            .await?
+        {
+            return Err(Error::Text(DELETIONS_CHANGED));
+        }
+        *pending = None;
+        self.set_status(db, None, None);
+        self.changed.send_modify(|_| {});
+        Ok(Reply::Done)
     }
 
     async fn offer(&self, db: &Database, server: SocketAddr, name: Name) -> Result<Reply, Error> {
@@ -133,7 +149,7 @@ impl Remote {
         })
     }
 
-    async fn agree(&self, db: &Database, ticket: &Id) -> Result<Reply, Error> {
+    async fn agree(&self, db: &Database, ticket: &Id, deletions: u64) -> Result<Reply, Error> {
         let attempt = self.attempt(ticket).await?;
         // The other device has added this machine already. So when something goes
         // wrong here, the user can say yes again.
@@ -165,8 +181,12 @@ impl Remote {
             return Err(Refused::Removed.into());
         }
         let address = pairing.server;
-        db.change(move |store| store.set_pairing(Some(&pairing)))
-            .await?;
+        if !db
+            .change(move |store| store.set_pairing_reviewed(Some(&pairing), deletions))
+            .await?
+        {
+            return Err(Error::Text(DELETIONS_CHANGED));
+        }
         *pending = None;
         self.set_status(db, Some(super::offline(address)), None);
         self.changed.send_modify(|_| {});

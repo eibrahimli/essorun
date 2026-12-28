@@ -368,8 +368,24 @@ impl DeviceList {
     /// which device added it. Whoever has its keys can still write there, together
     /// with the server, and nobody sees when it was written.
     pub fn removed_machine(&self, machine: &Id) -> Option<&Arc<Member>> {
-        let mut former = self.chain.past().former.iter();
-        former.find(|m| m.kind == Kind::Machine && m.id == *machine)
+        self.former_machines().find(|m| m.id == *machine)
+    }
+
+    pub fn former_machines(&self) -> impl Iterator<Item = &Arc<Member>> {
+        self.chain
+            .past()
+            .former
+            .iter()
+            .filter(|m| m.kind == Kind::Machine)
+    }
+
+    pub fn adder_name(&self, member: &Member) -> Option<Name> {
+        self.members()
+            .roster
+            .everybody()
+            .chain(&self.chain.past().former)
+            .find(|other| other.device.signer == member.added_by)
+            .map(|other| self.name_of(other))
     }
 
     /// The only signer that this machine ever had.

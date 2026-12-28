@@ -13,6 +13,10 @@ pub struct News {
 }
 
 impl News {
+    pub(crate) fn clear_machines(&mut self) {
+        self.machines.clear();
+    }
+
     /// Returns reliable messages to the caller for separate delivery.
     pub fn mark(&mut self, frame: Frame) -> Result<Option<Frame>, Error> {
         let full = self.machines.len() + self.copies.len() >= limits::NEWS_MARKS;
