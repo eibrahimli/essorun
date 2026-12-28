@@ -13,7 +13,7 @@ use essorun_workspace::{
     fence::{Cache, Ended, Fence},
 };
 
-use super::open::{Needs, open_project, saved_checkout};
+use super::open::{Needs, open_saved_project, saved_checkout};
 use crate::{folders, hub::Hub, hub::notice, point, words};
 
 /// Held while Git works on the workspace of a session. Git is never stopped in
@@ -35,7 +35,7 @@ pub async fn remove_old_try(hub: Arc<Hub>, git: Git, details: Details) -> Result
     if !details.info.new_worktree {
         return Ok(());
     }
-    let project = open_project(&hub, &details.info.project, Needs::Nothing).await;
+    let project = open_saved_project(&hub, &details.project, Needs::Nothing).await;
     let project = project.map_err(|error| error.to_string())?;
     let git = git.lock_owned().await;
     let workspace = workspace_of(&details);
@@ -94,10 +94,8 @@ async fn make(
         }
         return Ok(checkout.commit);
     }
-    let settings = hub.project(&info.project).await;
-    let settings = settings.map_err(|error| error.to_string())?;
-    let settings = settings.ok_or("the project does not exist any more")?;
-    let project = open_project(hub, &info.project, Needs::MainBranch).await;
+    let settings = &details.project;
+    let project = open_saved_project(hub, settings, Needs::MainBranch).await;
     let project = project.map_err(|error| error.to_string())?;
     let locked = git.clone().lock_owned().await;
     let (hub_too, plan, copy) = (hub.clone(), workspace_of(details), settings.copy.clone());

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use essorun_core::{
-    api::{Item, Moment, NewSession, SessionInfo, SessionState},
+    api::{Item, Moment, NewSession, ProjectSettings, SessionInfo, SessionState},
     id::Id,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -34,6 +34,8 @@ pub enum Started {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Details {
     pub info: SessionInfo,
+    /// The project settings saved when the session was created.
+    pub project: ProjectSettings,
     /// `None` until the workspace is completely ready.
     pub start_commit: Option<String>,
     /// The agent's own name for the conversation. `None` before the first one.
@@ -49,7 +51,7 @@ const COLUMNS: &str = "id, project, agent, title, state, archived, created, chan
      workspace, newest, settings, start_commit, conversation, \
      EXISTS (SELECT 1 FROM messages WHERE session = sessions.key \
         AND state IN ('sending', 'done', 'unknown')), \
-     deleting, (SELECT id FROM runs WHERE session = sessions.key), new_worktree";
+     deleting, (SELECT id FROM runs WHERE session = sessions.key), new_worktree, project_settings";
 
 /// SQLite and our own words can both be wrong, so there are two kinds of errors.
 fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
@@ -62,6 +64,7 @@ fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
     let (talked, deleting): (_, u32) = (row.get(14)?, row.get(15)?);
     let run: Option<String> = row.get(16)?;
     let new_worktree = row.get(17)?;
+    let project_settings: String = row.get(18)?;
     let build = || {
         Ok(Details {
             info: SessionInfo {
@@ -80,6 +83,7 @@ fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
                 newest: to_number(newest),
                 settings: from_json(&settings)?,
             },
+            project: from_json(&project_settings)?,
             start_commit,
             conversation,
             talked,
@@ -126,8 +130,9 @@ pub(super) fn insert(
 ) -> Result<i64> {
     db.execute(
         "INSERT INTO sessions (id, project, agent, title, state, created, changed,
-            branch, workspace, settings, new_worktree)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10)",
+            branch, workspace, settings, new_worktree, project_settings)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10,
+             (SELECT settings FROM projects WHERE name = ?2))",
         params![
             new.id.as_str(),
             new.project,

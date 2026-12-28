@@ -30,6 +30,7 @@ fn reply_deadline(request: &Request) -> Instant {
         | Request::Watch
         | Request::AgentSettings { .. }
         | Request::AddProject(_)
+        | Request::ChangeProject(_)
         | Request::RemoveProject { .. }
         | Request::Start(_)
         | Request::AddFile { .. }
@@ -317,6 +318,11 @@ mod tests {
         };
         let session = Id::random();
         let requests = [
+            Request::ChangeProject(essorun_core::api::ChangeProject {
+                project: "example".into(),
+                main_branch: essorun_core::api::Edit::Remove,
+                ..Default::default()
+            }),
             Request::AddJob(job.clone()),
             Request::PauseJob {
                 job: job.id.clone(),

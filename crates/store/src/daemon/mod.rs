@@ -53,10 +53,11 @@ pub use sessions::{Details, Planned, Started};
 
 /// Each step leads to the next version. A step that was once released is never
 /// changed.
-const STEPS: [&str; 3] = [
+const STEPS: [&str; 4] = [
     include_str!("tables-1.sql"),
     include_str!("tables-2.sql"),
     include_str!("tables-3.sql"),
+    include_str!("tables-4.sql"),
 ];
 
 /// The new state of a session, and why.
@@ -327,6 +328,7 @@ mod tests {
         assert_eq!(store.programs("boot").unwrap()[0].pid, 123);
         let project: ProjectSettings = store.project("my-app").unwrap().unwrap();
         assert_eq!(project.check.as_deref(), Some("npm test"));
+        assert_eq!(store.details(&id(2)).unwrap().unwrap().project, project);
 
         // The rules for messages are the same as before.
         let recovery = store.recover(Moment(10), &|_, _, _| "why".into()).unwrap();

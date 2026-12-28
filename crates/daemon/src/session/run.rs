@@ -36,7 +36,7 @@
 
 use std::{pin::pin, sync::Arc, time::Duration};
 
-use essorun_core::api::{JobResult, RunState, SessionState};
+use essorun_core::api::{JobResult, ProjectSettings, RunState, SessionState};
 use essorun_store::daemon::{Change, Details, Outcome, Run, RunChange, Target};
 use essorun_workspace::{
     Error, LeftOut, PullRequest, Remote, Workspace,
@@ -45,8 +45,8 @@ use essorun_workspace::{
 use tokio::sync::{Mutex, oneshot};
 
 use super::{
-    Break, Session, broken,
-    open::{Needs, open_project},
+    Break, Session,
+    open::{Needs, open_saved_project},
     owed::Owed,
     prepare::{named_paths, workspace_of},
 };
@@ -115,7 +115,7 @@ impl Session {
         let resumes = essorun_workspace::spawn(async move {
             let _until_it_is_done = git.lock_owned().await;
             let resume = async {
-                let project = open_project(&hub, &details.info.project, Needs::Nothing).await;
+                let project = open_saved_project(&hub, &details.project, Needs::Nothing).await;
                 let project = project.map_err(|error| error.to_string())?;
                 let workspace = workspace_of(&details);
                 let resumed = hub.workspaces.resume_work(&project, &workspace);
@@ -209,9 +209,9 @@ impl Session {
     ) -> Result<(Details, Option<Remote>), Break> {
         let job = run.settings.as_ref().ok_or(Break::Broken)?;
         let wanted = words::run_branch(job, run.info.planned.unwrap_or(run.info.created));
-        let (hub, name) = (self.hub.clone(), details.info.project.clone());
-        let opened = self.patiently(async move {
-            let project = open_project(&hub, &name, Needs::MainBranch).await;
+        let hub = self.hub.clone();
+        let opened = self.patiently(async {
+            let project = open_saved_project(&hub, &details.project, Needs::MainBranch).await;
             project.map_err(|error| error.to_string())
         });
         let project = opened.await?.map_err(Break::Failed)?;
@@ -331,12 +331,12 @@ impl Session {
     async fn look_at_work(&mut self, details: &Details) -> Result<Result<Work, String>, Break> {
         let (hub, id) = (self.hub.clone(), self.id.clone());
         let git = self.git.clone();
-        let (name, workspace) = (details.info.project.clone(), workspace_of(details));
+        let (settings, workspace) = (details.project.clone(), workspace_of(details));
         let text = |error: Error| error.to_string();
         let closes = essorun_workspace::spawn(async move {
             let _until_it_is_done = git.lock_owned().await;
             let look = async {
-                let project = open_project(&hub, &name, Needs::Nothing).await;
+                let project = open_saved_project(&hub, &settings, Needs::Nothing).await;
                 let project = project.map_err(|error| error.to_string())?;
                 let line = words::run_line(&id);
                 let known = project.find_commit(&workspace, &line).await;
@@ -391,13 +391,11 @@ impl Session {
             }
         }
         point("work-closed");
-        let project = self.hub.project(&details.info.project).await;
-        let project = project.map_err(|error| broken(&error))?;
-        let Some(command) = project.and_then(|project| project.check) else {
+        let Some(command) = &details.project.check else {
             let next = Self::commit_and_end(
                 RunState::FinishedNotChecked,
                 None,
-                "This project has no check command any more. The work is committed now.",
+                "This run has no check command. The work is committed now.",
             );
             return self.step(next).await;
         };
@@ -472,7 +470,7 @@ impl Session {
         let is_last = run.failed_checks + 1 >= MOST_CHECKS;
         let mut next = if is_last {
             self.collector
-                .push(notice(words::check_output(&command, &how, &output)));
+                .push(notice(words::check_output(command, &how, &output)));
             let reason = format!("The check failed {MOST_CHECKS} times.");
             let text = format!("{reason} The work is committed now.");
             Self::commit_and_end(RunState::Failed, Some(reason), text)
@@ -487,7 +485,7 @@ impl Session {
             }
             point("check-work-opened");
             let mut step = RunChange::to(RunState::Working);
-            step.message = Some(words::check_failed(&command, &how, &output));
+            step.message = Some(words::check_failed(command, &how, &output));
             let text = "The check failed, so the agent gets its output and works on.";
             Change::because(SessionState::Working, text).with_run(step)
         };
@@ -511,7 +509,7 @@ impl Session {
         };
         let line = words::run_line(&self.id);
         let message = words::commit_message(job, &line);
-        let made = self.commit_once(&details.info.project, workspace, line, message);
+        let made = self.commit_once(&details.project, workspace, line, message);
         let made = made.await?;
         point("committed");
         let is_good = outcome.state != RunState::Failed;
@@ -563,11 +561,11 @@ impl Session {
         commit: Option<String>,
     ) -> Result<(), Break> {
         let (hub, git, id) = (self.hub.clone(), self.git.clone(), self.id.clone());
-        let (name, workspace) = (details.info.project.clone(), workspace_of(details));
+        let (settings, workspace) = (details.project.clone(), workspace_of(details));
         let listing = essorun_workspace::spawn(async move {
             let _until_it_is_done = git.lock_owned().await;
             let list = async {
-                let Ok(project) = open_project(&hub, &name, Needs::Nothing).await else {
+                let Ok(project) = open_saved_project(&hub, &settings, Needs::Nothing).await else {
                     return LeftOut::default();
                 };
                 let commit = commit.as_deref().unwrap_or(&workspace.start);
@@ -622,19 +620,19 @@ impl Session {
     /// The inner error is for the user.
     async fn commit_once(
         &mut self,
-        project: &str,
+        settings: &ProjectSettings,
         workspace: Workspace,
         line: String,
         message: String,
     ) -> Result<Result<Option<String>, String>, Break> {
         let (hub, git) = (self.hub.clone(), self.git.clone());
-        let (id, project) = (self.id.clone(), project.to_owned());
+        let (id, settings) = (self.id.clone(), settings.clone());
         let may_commit = Arc::new(Mutex::new(true));
         let allowed = may_commit.clone();
         let made = essorun_workspace::spawn(async move {
             let _until_it_is_done = git.lock_owned().await;
             let commit = async {
-                let project = open_project(&hub, &project, Needs::Nothing).await;
+                let project = open_saved_project(&hub, &settings, Needs::Nothing).await;
                 let project = project.map_err(|error| error.to_string())?;
                 let text = |error: Error| error.to_string();
                 match project.find_commit(&workspace, &line).await.map_err(text)? {
@@ -672,7 +670,7 @@ impl Session {
             return None;
         }
         let details = self.details().await.ok()?;
-        let project = open_project(&self.hub, &details.info.project, Needs::Nothing)
+        let project = open_saved_project(&self.hub, &details.project, Needs::Nothing)
             .await
             .ok()?;
         project
@@ -695,15 +693,11 @@ impl Session {
         let remote = saved_remote(run.target.clone().ok_or(Break::Broken)?);
         let request = PullRequest::new(&remote, &branch).ok_or(Break::Broken)?;
         if !run.pushed {
-            let (hub, id, name) = (
-                self.hub.clone(),
-                self.id.clone(),
-                details.info.project.clone(),
-            );
+            let (hub, id, settings) = (self.hub.clone(), self.id.clone(), details.project.clone());
             let commit = commit.clone();
             let remote = remote.clone();
             let pushed = self.patiently(async move {
-                let project = open_project(&hub, &name, Needs::Nothing).await;
+                let project = open_saved_project(&hub, &settings, Needs::Nothing).await;
                 let project = project.map_err(|error| error.to_string())?;
                 let line = words::run_line(&id);
                 let push = project.push(&remote, &workspace, &line, &commit, hub.limits.push);
@@ -737,13 +731,13 @@ impl Session {
         let text = words::pull_request(&answer, &details.info.workspace, home.as_deref());
         let title = words::run_title(job);
         let (hub, id) = (self.hub.clone(), self.id.clone());
-        let (name, commit) = (details.info.project, commit.clone());
+        let (settings, commit) = (details.project, commit.clone());
         let made = self.patiently(async move {
             let make = async {
                 if let Some(known) = request.find().await? {
                     return Ok(known);
                 }
-                let project = open_project(&hub, &name, Needs::Nothing).await;
+                let project = open_saved_project(&hub, &settings, Needs::Nothing).await;
                 let project = project.map_err(|error| Error::NotPublished(error.to_string()))?;
                 project
                     .check_pushed(&remote, &branch, &commit, hub.limits.push)
@@ -843,7 +837,7 @@ impl Session {
 }
 
 async fn reopen_paused_work(hub: &Hub, details: &Details) -> Result<(), String> {
-    let project = open_project(hub, &details.info.project, Needs::Nothing).await;
+    let project = open_saved_project(hub, &details.project, Needs::Nothing).await;
     let project = project.map_err(|error| error.to_string())?;
     hub.workspaces
         .begin_work(&project, &workspace_of(details), false)

@@ -3,13 +3,93 @@
 
 use std::os::unix::fs::PermissionsExt;
 
-use essorun_core::api::{Problem, Reply, Request, RunState, SessionState};
+use essorun_core::api::{ChangeProject, Edit, Problem, Reply, Request, RunState, SessionState};
 use serde_json::json;
 
 use crate::{
     jobs::{DAY, Jobs, PULL, pull_request, reason},
     machine::{Machine, alive, eventually, git},
 };
+
+#[test]
+fn a_project_change_keeps_the_running_jobs_check_and_publish_target() {
+    let check = "echo old >> checks; test -f fixed || { echo 'write fixed yes'; exit 7; }";
+    let mut jobs = Jobs::new(Some(check), json!({}));
+    let mut job = pull_request("write new x\nask Ready?");
+    job.check = true;
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let question = jobs.machine.wait_for_question(&id);
+    let info = jobs.machine.info(&id);
+    let lock = jobs
+        .machine
+        .project()
+        .join(format!(".git/refs/heads/{}.lock", info.branch));
+    std::fs::write(&lock, "").unwrap();
+
+    // The new branch would send a run to another remote if it were used here.
+    jobs.git(&["branch", "next"]);
+    jobs.git(&["remote", "add", "other", "."]);
+    jobs.git(&["config", "branch.next.remote", "other"]);
+    let changed = jobs.machine.ask(Request::ChangeProject(ChangeProject {
+        project: "my-app".into(),
+        check: Edit::Set("echo new > checks".into()),
+        main_branch: Edit::Set("next".into()),
+        ..Default::default()
+    }));
+    assert!(matches!(changed, Reply::Project(_)), "{changed:?}");
+
+    assert_eq!(jobs.machine.answer(&id, question, "yes"), Reply::Done);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    assert!(failed.commit.is_none(), "{failed:?}");
+    let checks = info.workspace.join("checks");
+    assert_eq!(std::fs::read_to_string(&checks).unwrap(), "old\nold\n");
+    assert!(info.workspace.join("fixed").exists());
+    std::fs::remove_file(lock).unwrap();
+    jobs.machine.restart();
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    let finished = jobs.wait_for(&job, RunState::Finished);
+    assert_eq!(finished.pull_request.as_deref(), Some(PULL));
+    assert_eq!(std::fs::read_to_string(&checks).unwrap(), "old\nold\nold\n");
+    let pull: serde_json::Value = serde_json::from_str(&jobs.read("pull-text")).unwrap();
+    assert_eq!(pull["base"], "main");
+
+    let reply = remove_job(&jobs, &job, false, true, false).unwrap();
+    let Reply::JobRemoved(removal) = reply else {
+        panic!("{reply:?}");
+    };
+    assert!(removal.deleted_pushed.is_empty());
+    assert_eq!(removal.unverified_pushed.len(), 1);
+    assert_eq!(
+        removal.unverified_pushed[0].branch.as_deref(),
+        Some(info.branch.as_str())
+    );
+    assert_eq!(jobs.pushed(), [info.branch]);
+
+    let mut later = crate::jobs::job("write new x");
+    later.name = "later".into();
+    later.check = true;
+    jobs.add(&later);
+    let id = jobs.run_now(&later);
+    jobs.wait_for(&later, RunState::Finished);
+    let workspace = jobs.machine.info(&id).workspace;
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("checks")).unwrap(),
+        "new\n"
+    );
+    assert!(matches!(
+        jobs.machine.ask(Request::ChangeProject(ChangeProject {
+            project: "my-app".into(),
+            check: Edit::Remove,
+            ..Default::default()
+        })),
+        Reply::Project(_)
+    ));
+    let id = jobs.run_now(&later);
+    let unchecked = jobs.wait_for(&later, RunState::FinishedNotChecked);
+    assert_eq!(unchecked.session.as_ref(), Some(&id));
+    assert!(!jobs.machine.info(&id).workspace.join("checks").exists());
+}
 
 fn remove_job(
     jobs: &Jobs,

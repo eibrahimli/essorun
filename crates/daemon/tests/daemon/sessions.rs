@@ -3,11 +3,164 @@
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Barrier};
 
 use essorun_core::{
-    api::{Item, Problem, ProjectSettings, Reply, Request, SessionState},
+    api::{ChangeProject, Edit, Item, Problem, ProjectSettings, Reply, Request, SessionState},
     id::Id,
 };
 
 use crate::machine::{Machine, eventually, git, story};
+
+#[test]
+fn project_change_checks_only_the_settings_it_changes() {
+    let machine = Machine::running();
+    let patch = ChangeProject {
+        project: "my-app".into(),
+        ..Default::default()
+    };
+    let change = |edit| machine.ask(Request::ChangeProject(edit));
+    let before = machine.ask(Request::Projects);
+    for copy in ["../outside", "/example", ""] {
+        assert!(matches!(change(ChangeProject {
+            copy: Edit::Set(vec![copy.into()]),
+            setup: Edit::Set("true".into()),
+            ..patch.clone()
+        }), Reply::Problem(problem) if problem.to_string().contains("inside the project")));
+    }
+    assert!(matches!(change(ChangeProject {
+        main_branch: Edit::Set("missing".into()),
+        ..patch.clone()
+    }), Reply::Problem(problem) if problem.to_string().contains("missing")));
+    assert!(matches!(change(patch.clone()), Reply::Problem(_)));
+    assert_eq!(machine.ask(Request::Projects), before);
+
+    let folder = machine.project();
+    git(&folder, &["branch", "next"]);
+    let reply = change(ChangeProject {
+        main_branch: Edit::Set("next".into()),
+        ..patch.clone()
+    });
+    assert!(
+        matches!(reply, Reply::Project(p) if p.folder == folder && p.main_branch.as_deref() == Some("next"))
+    );
+    let reply = change(ChangeProject {
+        main_branch: Edit::Remove,
+        ..patch.clone()
+    });
+    assert!(matches!(reply, Reply::Project(p) if p.main_branch.as_deref() == Some("main")));
+
+    std::fs::rename(&folder, machine.home().join("away")).unwrap();
+    let reply = change(ChangeProject {
+        setup: Edit::Set("true".into()),
+        ..patch.clone()
+    });
+    assert!(
+        matches!(reply, Reply::Project(p) if p.folder == folder && p.setup.as_deref() == Some("true"))
+    );
+    assert!(matches!(
+        change(ChangeProject {
+            main_branch: Edit::Remove,
+            ..patch.clone()
+        }),
+        Reply::Problem(_)
+    ));
+    assert!(matches!(
+        change(ChangeProject {
+            project: "missing".into(),
+            setup: Edit::Remove,
+            ..patch
+        }),
+        Reply::Problem(Problem::NotFound { .. })
+    ));
+}
+
+#[test]
+fn a_session_waiting_to_prepare_keeps_the_settings_it_started_with() {
+    let machine = Machine::with_limits(serde_json::json!({ "preparing": 1, "setup": 30_000 }));
+    let folder = machine.project();
+    git(&folder, &["switch", "-c", "next"]);
+    std::fs::write(folder.join("next-file"), "next").unwrap();
+    git(&folder, &["add", "next-file"]);
+    git(&folder, &["commit", "-m", "next"]);
+    git(&folder, &["switch", "main"]);
+
+    let patch = ChangeProject {
+        project: "my-app".into(),
+        ..Default::default()
+    };
+    let change = |edit| machine.ask(Request::ChangeProject(edit));
+    assert!(matches!(
+        change(ChangeProject {
+            copy: Edit::Set(vec![".env".into()]),
+            setup: Edit::Set(
+                "echo old > setup-marker; while test ! -f release; do sleep 0.05; done".into()
+            ),
+            ..patch.clone()
+        }),
+        Reply::Project(_)
+    ));
+    let first = machine.start_session("say first");
+    let first_folder = machine.info(&first).workspace;
+    eventually("the first setup started", || {
+        first_folder.join("setup-marker").is_file().then_some(())
+    });
+    let queued = machine.start_session("say second");
+    let queued_folder = machine.info(&queued).workspace;
+    assert!(!queued_folder.join("setup-marker").exists());
+    assert!(matches!(
+        change(ChangeProject {
+            copy: Edit::Remove,
+            setup: Edit::Set("echo new > setup-marker".into()),
+            main_branch: Edit::Set("next".into()),
+            ..patch
+        }),
+        Reply::Project(_)
+    ));
+    std::fs::write(first_folder.join("release"), "").unwrap();
+    machine.wait_for(&first, SessionState::Ready);
+    eventually("the waiting setup started", || {
+        queued_folder.join("setup-marker").is_file().then_some(())
+    });
+    std::fs::write(queued_folder.join("release"), "").unwrap();
+    machine.wait_for(&queued, SessionState::Ready);
+    let new = machine.start_session("say third");
+    let new_folder = machine.wait_for(&new, SessionState::Ready).workspace;
+    for old in [&first_folder, &queued_folder] {
+        assert_eq!(
+            std::fs::read_to_string(old.join("setup-marker")).unwrap(),
+            "old\n"
+        );
+        assert!(old.join(".env").exists());
+        assert!(!old.join("next-file").exists());
+    }
+    assert_eq!(
+        std::fs::read_to_string(new_folder.join("setup-marker")).unwrap(),
+        "new\n"
+    );
+    assert!(!new_folder.join(".env").exists());
+    assert!(new_folder.join("next-file").exists());
+
+    for file in ["setup-marker", "release"] {
+        std::fs::remove_file(first_folder.join(file)).unwrap();
+    }
+    std::fs::write(first_folder.join("unmerged"), "work").unwrap();
+    let delete = |session| {
+        machine.ask(Request::Delete {
+            session,
+            anyway: false,
+        })
+    };
+    assert!(matches!(
+        delete(first.clone()),
+        Reply::Problem(Problem::UnmergedWork { .. })
+    ));
+    git(&first_folder, &["add", "unmerged"]);
+    git(&first_folder, &["commit", "-m", "sample work"]);
+    assert!(matches!(
+        delete(first.clone()),
+        Reply::Problem(Problem::UnmergedWork { what }) if what == "1 commit"
+    ));
+    git(&first_folder, &["branch", "saved-work"]);
+    assert_eq!(delete(first), Reply::Done);
+}
 
 #[test]
 fn the_whole_life_of_a_session() {

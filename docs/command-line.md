@@ -42,6 +42,24 @@ These settings stay on this machine and are [never read from the project](decisi
 
 Git submodule folders stay empty in a new workspace. The setup command cannot fill them with `git submodule update`.
 
+## Change a project
+
+```
+essorun project change my-app --setup "pnpm install"
+```
+
+Give one or more options. The command prints the saved settings. The project keeps its name, folder, sessions and jobs.
+
+- Use `--copy FILE` once for each file in the new list. It replaces the whole list. Use `--no-copy` to clear it.
+- Use `--setup COMMAND` or `--check COMMAND` to set a command. Use `--no-setup` or `--no-check` to remove it. New runs of a job that asks for a check finish without a check if the command is gone.
+- Use `--main-branch BRANCH` to choose the branch or `--no-main-branch` to find it again, as with `project add`. Both options need the saved project folder and a branch that Git knows. You can edit the copy list, setup or check while the folder is unavailable.
+
+Each session or job run keeps the settings that were saved when it started. That includes a session still waiting for its workspace or running setup. A ready workspace keeps its files and branch. The next session or run uses the new settings.
+
+A run keeps its check command for every attempt, including `job retry` and after a daemon restart. A run that publishes still uses its saved remote and pull request base. Essorun checks the remote's current Git settings for that run before pushing or opening a pull request. On upgrade, existing sessions and runs take the project settings saved at that time and keep any publishing destination they already saved.
+
+The warning before deletion counts commits that no other local or remote-tracking branch contains. It also counts changed files in the workspace. For a pushed branch, job removal checks the saved destination against the project's current Git settings. If it cannot verify that the branch is safe to remove, it leaves it on the remote.
+
 ## Work with an agent
 
 ```

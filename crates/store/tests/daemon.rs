@@ -8,7 +8,10 @@ use std::{
 };
 
 use essorun_core::{
-    api::{AnswerChoice, Entry, Item, Moment, NewSession, ProjectSettings, SessionState, ToolStep},
+    api::{
+        AnswerChoice, ChangeProject, Edit, Entry, Item, Moment, NewSession, ProjectSettings,
+        SessionState, ToolStep,
+    },
     id::Id,
 };
 use essorun_store::{
@@ -164,6 +167,75 @@ fn projects_are_kept_until_they_are_removed() {
     place.store.forget(&id).unwrap();
     assert_eq!(place.store.remove_project("my-app").unwrap(), Removed::Done);
     assert!(place.store.projects().unwrap().is_empty());
+}
+
+#[test]
+fn concurrent_project_changes_keep_both_edits_and_cannot_recreate_a_project() {
+    let mut place = Place::new();
+    let old = place.start("before");
+    let race = std::sync::Barrier::new(2);
+    let patch = ChangeProject {
+        project: "my-app".into(),
+        ..Default::default()
+    };
+    std::thread::scope(|scope| {
+        let edits = [
+            ChangeProject {
+                setup: Edit::Remove,
+                ..patch.clone()
+            },
+            ChangeProject {
+                check: Edit::Set("make check".into()),
+                ..patch.clone()
+            },
+        ];
+        let writers = edits.map(|edit| {
+            let mut store = DaemonStore::open(&place.file()).unwrap();
+            let race = &race;
+            scope.spawn(move || {
+                race.wait();
+                store.change_project(edit).unwrap().unwrap()
+            })
+        });
+        for writer in writers {
+            writer.join().unwrap();
+        }
+    });
+    let expected = ProjectSettings {
+        setup: None,
+        check: Some("make check".into()),
+        ..project("my-app")
+    };
+    assert_eq!(
+        place.store.project("my-app").unwrap(),
+        Some(expected.clone())
+    );
+    let new = place.start("after");
+    place.open_again();
+    assert_eq!(
+        place.store.details(&old).unwrap().unwrap().project,
+        project("my-app")
+    );
+    assert_eq!(
+        place.store.details(&new).unwrap().unwrap().project,
+        expected
+    );
+
+    place.store.forget(&old).unwrap();
+    place.store.forget(&new).unwrap();
+    let mut other = DaemonStore::open(&place.file()).unwrap();
+    assert_eq!(other.remove_project("my-app").unwrap(), Removed::Done);
+    assert_eq!(
+        place
+            .store
+            .change_project(ChangeProject {
+                copy: Edit::Remove,
+                ..patch
+            })
+            .unwrap(),
+        None
+    );
+    assert!(other.projects().unwrap().is_empty());
 }
 
 #[test]
@@ -807,6 +879,10 @@ fn opening_a_step_two_database_keeps_old_sessions_in_worktrees() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
+    if version >= 4 {
+        db.execute_batch("ALTER TABLE sessions DROP COLUMN project_settings")
+            .unwrap();
+    }
     if version >= 3 {
         db.execute_batch(
             "DROP TABLE attachments;
