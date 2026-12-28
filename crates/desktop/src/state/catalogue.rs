@@ -193,10 +193,18 @@ pub enum Need<'a> {
 
 impl Need<'_> {
     pub fn time(&self, clock: &Clock) -> String {
+        let now = clock.now();
+        let waiting = |since| {
+            if minutes(since, now) == 0 {
+                "now".into()
+            } else {
+                age(since, now)
+            }
+        };
         match self {
             Self::Session(row) if row.session.info.state == SessionState::Failed => row.time(clock),
-            Self::Session(row) => row.age(clock),
-            Self::Run { run, .. } if waits(run) => age(run_time(run), clock.now()),
+            Self::Session(row) => waiting(row.since),
+            Self::Run { run, .. } if waits(run) => waiting(run_time(run)),
             Self::Run { run, .. } => {
                 format!("{} {}", run_word(run.state), clock.time(run_time(run)))
             }

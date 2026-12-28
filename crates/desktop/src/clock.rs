@@ -10,7 +10,8 @@ use std::{
     time::Duration,
 };
 
-pub const MINUTE: i64 = 60_000;
+pub const SECOND: i64 = 1_000;
+pub const MINUTE: i64 = 60 * SECOND;
 pub const DAY: i64 = 24 * 60 * MINUTE;
 
 #[derive(Clone)]

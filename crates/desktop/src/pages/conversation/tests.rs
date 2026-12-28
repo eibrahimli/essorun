@@ -1,6 +1,11 @@
 mod speed;
 
-use super::{ConversationPage, Page as _, markdown::web_address, questions::choice_cards};
+use super::{
+    ConversationPage, Page as _,
+    command::{Input, distinct_output},
+    markdown::web_address,
+    questions::choice_cards,
+};
 use crate::{
     app,
     testing::{DesktopTest, picture_of, show_sign_in_problem, wait_for_answers},
@@ -20,7 +25,7 @@ use essorun_desktop::{
     tabs::{Axis, Place, Tab, Tabs},
 };
 use gpui_kit::{
-    App, AppContext as _, Role, Window, point, px, size,
+    App, AppContext as _, Role, ScrollDelta, Window, point, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use std::time::Duration;
@@ -29,6 +34,109 @@ fn conversation(key: &Key, width: f32, height: f32) -> DesktopTest {
     let mut memory = app::drawn_memory();
     memory.tabs = Tabs::single(vec![Tab::Session(key.clone())], 0);
     DesktopTest::open(Theme::Dark, width, height, memory, false)
+}
+
+const START_NOTICE: &str =
+    "This project has no remote, so the session starts from the branch \"main\" on this machine.";
+
+#[test]
+fn a_notice_leaves_space_before_an_answer_or_a_failed_start() {
+    for failed in [false, true] {
+        let key = Key {
+            machine: example::key(Scene::Styles).machine,
+            ..example::key(Scene::SignIn)
+        };
+        let mut talk = Talk::open(example::key(Scene::Styles));
+        talk.app
+            .example
+            .machine(&key.machine)
+            .unwrap()
+            .show_sign_in_problem();
+        let state = talk.app.state.clone();
+        talk.frame(|_, cx| {
+            state.update(cx, |state, cx| {
+                state.open_tab(Tab::Session(key.clone()), Place::Current, cx)
+            });
+        });
+        talk.key = key;
+        let last = if failed {
+            Item::State {
+                state: SessionState::Failed,
+                reason: Some("You are not signed in to this agent on this machine. Sign in with the agent's own program first. The message \"Test it\" was not sent and still waits. It goes to the agent before your next one. Continue to send it now, or cancel to drop it.".into()),
+            }
+        } else {
+            Item::Text {
+                text: "The project tests passed.".into(),
+            }
+        };
+        talk.add([
+            Item::User {
+                text: "Test it".into(),
+                files: Vec::new(),
+            },
+            Item::State {
+                state: SessionState::Working,
+                reason: None,
+            },
+            Item::Notice {
+                text: START_NOTICE.into(),
+            },
+            last,
+        ]);
+        talk.frame(|window, _| {
+            let notice = window.find("turn-notice");
+            let next = window.find(if failed {
+                "agent-start-problem"
+            } else {
+                "answer"
+            });
+            let top = next.bounds().top();
+            let row = (0..10_usize)
+                .filter_map(|index| window.try_find(("row", index)))
+                .map(|row| row.bounds())
+                .find(|row| row.top() <= top && top < row.bottom())
+                .expect("the row after the notice");
+            let padding = top - row.top();
+            assert!((padding - px(8.)).abs() <= px(1.), "{padding}");
+            assert!(top - notice.bounds().bottom() >= px(7.));
+            if failed {
+                assert_eq!(
+                    window
+                        .within("agent-start-problem")
+                        .find("question")
+                        .value(),
+                    Some("Codex is not signed in on this Mac. Sign in, then try again:")
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn elapsed_seconds_update_in_the_busy_line() {
+    let mut talk = Talk::open(session(8));
+    talk.add([
+        Item::User {
+            text: "Test it".into(),
+            files: Vec::new(),
+        },
+        Item::State {
+            state: SessionState::Working,
+            reason: None,
+        },
+    ]);
+    talk.app.advance(Duration::from_secs(12));
+    talk.frame(|window, _| {
+        assert_eq!(window.find("busy-mark").label(), Some("Working for 12 s"));
+    });
+    talk.rest("The tests passed.");
+    talk.frame(|window, _| {
+        assert!(window.try_find("busy-mark").is_none());
+        assert_eq!(
+            window.find_by_label("Steps. Worked for 12 s").role(),
+            Some(Role::Button)
+        );
+    });
 }
 
 #[test]
@@ -41,6 +149,13 @@ fn failed_start_matches_the_drawing_and_retry_sends_the_existing_message() {
     talk.frame(|window, cx| {
         let card = window.find("agent-start-problem");
         assert_eq!(card.label(), Some("Codex could not start"));
+        assert_eq!(
+            window
+                .within("agent-start-problem")
+                .find("question")
+                .value(),
+            Some("Codex is not signed in on VPS. Sign in there, then try again:")
+        );
         let bounds = card.bounds();
         for (actual, drawn) in [
             (bounds.left(), 567.),
@@ -884,7 +999,9 @@ fn a_question_shows_what_was_known_and_sends_the_real_id() {
         let details = window.find_by_label("Requested action");
         assert_eq!(details.description(), Some("rm -rf build\nthe new text"));
         assert_eq!(window.find_all("allow").len(), 1);
-        assert_ne!(window.find_by_label("Refuse").disabled(), Some(true));
+        let deny = window.find_by_label("Deny");
+        assert_ne!(deny.disabled(), Some(true));
+        assert_eq!(deny.description(), Some("Refuse"));
     });
     talk.click("allow");
     assert_eq!(talk.questions()[0].1, Some(Some("yes".into())));
@@ -894,6 +1011,298 @@ fn a_question_shows_what_was_known_and_sends_the_real_id() {
     talk.frame(|window, _| assert_eq!(window.find("allow").disabled(), Some(true)));
     talk.click("deny");
     assert_eq!(talk.questions()[1].1, Some(Some("no".into())));
+}
+
+const CODEX_COMMAND: &str = "/bin/zsh -lc 'curl -sI https://example.com | head -1'";
+const CODEX_INPUT: &str = r#"{"command":"/bin/zsh -lc 'curl -sI https://example.com | head -1'","cwd":"/…/workspaces/wnmdwj45ct8h24d4"}"#;
+const CODEX_FOLDER: &str = "/…/workspaces/wnmdwj45ct8h24d4";
+const CLAUDE_COMMAND: &str = "curl -sI https://example.com | head -1";
+const CLAUDE_INPUT: &str = r#"{"command":"curl -sI https://example.com | head -1","description":"Fetch HTTP status line from example.com"}"#;
+const CLAUDE_DESCRIPTION: &str = "description: Fetch HTTP status line from example.com";
+const HOST_INPUT: &str = r#"{"host":"example.com"}"#;
+const HOST_OUTPUT: &str = "```json\n{\n  \"host\": \"example.com\"\n}\n```";
+
+#[test]
+fn inputs_keep_the_command_and_every_other_field_in_order() {
+    let workspace = std::path::Path::new(CODEX_FOLDER);
+    let here = Input::new(CODEX_INPUT, Some(workspace));
+    assert_eq!(here.command, CODEX_COMMAND);
+    assert!(here.fields.is_empty());
+    let elsewhere = Input::new(CODEX_INPUT, None);
+    assert_eq!(elsewhere.fields[0].text, format!("in {CODEX_FOLDER}"));
+    let claude = Input::new(CLAUDE_INPUT, None);
+    assert_eq!(claude.command, CLAUDE_COMMAND);
+    assert_eq!(claude.fields[0].text, CLAUDE_DESCRIPTION);
+    let more = Input::new(
+        r#"{"description":" Keep this ","command":" git status\n","run_in_background":false,"timeout":120000,"future_field":{"args":[1,"two"],"extra":null},"cwd":null}"#,
+        None,
+    );
+    assert_eq!(more.command, " git status\n");
+    assert_eq!(
+        more.fields
+            .iter()
+            .map(|field| field.text.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "description:  Keep this ",
+            "run in background: false",
+            "timeout: 120000",
+            r#"future field: {"args":[1,"two"],"extra":null}"#,
+            "cwd: null",
+        ]
+    );
+    for input in [
+        "git status",
+        r#"["git","status"]"#,
+        r#"{"command":"git status","command":"git push"}"#,
+        r#"{"future":{"args":[{"repeat":1,"repeat":2}]}}"#,
+        r#"{"command":"git status","cwd":"#,
+    ] {
+        let shown = Input::new(input, Some(workspace));
+        assert_eq!(shown.command, input);
+        assert!(shown.fields.is_empty());
+    }
+}
+
+#[test]
+fn only_json_that_repeats_the_input_is_left_out() {
+    for output in [
+        HOST_INPUT,
+        HOST_OUTPUT,
+        "```\n{ \"host\": \"example.com\" }\n```",
+    ] {
+        assert_eq!(distinct_output(Some(HOST_INPUT), output), None);
+    }
+    let input = r#"{"future":{"b":[false,null],"a":"a"}}"#;
+    assert_eq!(
+        distinct_output(Some(input), r#"{"future":{"a":"\u0061","b":[false,null]}}"#),
+        None
+    );
+    for (input, output) in [
+        (HOST_INPUT, r#"{"host":"example.org"}"#),
+        (HOST_INPUT, r#"{"host":"example.com","host":"example.com"}"#),
+        (HOST_INPUT, "A connection is needed."),
+        (
+            HOST_INPUT,
+            "```json\n{\"host\":\"example.com\"}\n```\nMore text",
+        ),
+        (
+            r#"{"value":100000000000000000001}"#,
+            r#"{"value":100000000000000000002}"#,
+        ),
+    ] {
+        assert_eq!(distinct_output(Some(input), output), Some(output));
+    }
+}
+
+#[test]
+fn claude_command_shows_the_description_and_can_be_allowed_with_a_click() {
+    let mut talk = Talk::open(example::key(Scene::Styles));
+    talk.add([Item::Question {
+        step: ToolStep {
+            input: Some(CLAUDE_INPUT.into()),
+            ..step("shell")
+        },
+        choices: yes_or_no(),
+    }]);
+    talk.wait();
+    talk.frame(|window, _| {
+        assert_eq!(
+            window.find_by_label("Requested action").description(),
+            Some(format!("{CLAUDE_COMMAND}\n{CLAUDE_DESCRIPTION}").as_str())
+        );
+    });
+    talk.click("allow");
+    assert_eq!(talk.questions()[0].1, Some(Some("yes".into())));
+    talk.frame(|window, _| {
+        assert_eq!(
+            window.find("answer-words").value(),
+            Some(format!("Allowed once · {CLAUDE_COMMAND}").as_str())
+        );
+    });
+}
+
+#[test]
+fn claude_network_question_names_the_host_and_answers_that_question() {
+    let mut talk = Talk::open(example::key(Scene::Styles));
+    let id = "63aa0000-0000-4000-8000-000000000000";
+    let input = Some(HOST_INPUT.into());
+    let asked = ToolStep {
+        title: Some("example.com".into()),
+        kind: Some("other".into()),
+        input: input.clone(),
+        output: Some(HOST_OUTPUT.into()),
+        ..step(id)
+    };
+    let mut choices = yes_or_no();
+    choices[0].name = "Yes".into();
+    choices[0].id = "allow-once".into();
+    choices[1].name = "No".into();
+    choices[1].id = "reject".into();
+    talk.add([
+        Item::Tool(ToolStep {
+            title: Some("SandboxNetworkAccess".into()),
+            kind: Some("other".into()),
+            state: Some(ToolState::Waiting),
+            input,
+            ..step(id)
+        }),
+        Item::Question {
+            step: asked.clone(),
+            choices: choices.clone(),
+        },
+        Item::Question {
+            step: ToolStep {
+                id: "another".into(),
+                ..asked
+            },
+            choices,
+        },
+    ]);
+    talk.wait();
+    let questions = talk.questions();
+    talk.frame(|window, cx| {
+        let mut network = window.within(format!("permission-{}-0", questions[0].0));
+        assert_eq!(
+            network.find("question").value(),
+            Some("Connect to example.com?")
+        );
+        assert_eq!(
+            network.find("command").description(),
+            Some("host: example.com")
+        );
+        network.click("allow", cx);
+    });
+    assert_eq!(
+        talk.questions(),
+        vec![
+            (questions[0].0, Some(Some("allow-once".into()))),
+            (questions[1].0, None)
+        ]
+    );
+    talk.frame(|window, _| {
+        let other = window.within(format!("permission-{}-0", questions[1].0));
+        assert_eq!(other.find("question").value(), Some("example.com"));
+        assert_eq!(
+            window.find("answer-words").value(),
+            Some("Allowed once · connect to example.com")
+        );
+    });
+}
+
+#[test]
+fn a_long_field_must_be_read_and_a_changed_field_requires_a_fresh_review() {
+    let mut talk = Talk::open(example::key(Scene::Styles));
+    let field = "Read this full value. ".repeat(120);
+    let tool = |name| ToolStep {
+        input: Some(format!(
+            r#"{{"command":"git status","{name}":{}}}"#,
+            serde_json::to_string(&field).unwrap()
+        )),
+        ..step("long")
+    };
+    talk.add([Item::Question {
+        step: tool("extra_text"),
+        choices: yes_or_no(),
+    }]);
+    talk.wait();
+    talk.frame(|window, cx| {
+        let action = window.find("command");
+        assert_eq!(action.role(), Some(Role::ScrollView));
+        assert_eq!(action.bounds().size.height, px(160.));
+        assert_eq!(
+            action.description(),
+            Some(format!("git status\nextra text: {field}").as_str())
+        );
+        assert_eq!(window.find("allow").disabled(), Some(true));
+        window.scroll("command", ScrollDelta::Pixels(point(px(0.), px(-22.))), cx);
+        window.click("allow", cx);
+        for _ in 0..32 {
+            if window.find("command").focused() == Some(true) {
+                break;
+            }
+            window.press("tab", cx);
+        }
+        assert_eq!(window.find("command").focused(), Some(true));
+        window.press("end", cx);
+    });
+    assert_eq!(talk.questions()[0].1, None);
+    talk.frame(|window, _| assert_ne!(window.find("allow").disabled(), Some(true)));
+    talk.add([Item::Tool(tool("extra text"))]);
+    talk.wait();
+    talk.frame(|window, cx| {
+        assert_eq!(window.find("allow").disabled(), Some(true));
+        window.scroll(
+            "command",
+            ScrollDelta::Pixels(point(px(0.), px(-10_000.))),
+            cx,
+        );
+    });
+    talk.click("allow");
+    assert_eq!(talk.questions()[0].1, Some(Some("yes".into())));
+}
+
+#[test]
+fn codex_permission_shows_the_command_folder_and_short_buttons() {
+    let mut talk = Talk::open(example::key(Scene::Styles));
+    let mut choices = yes_or_no();
+    choices[0].name = "Yes, proceed".into();
+    choices[1].name = "No, and tell Codex what to do differently".into();
+    talk.add([Item::Question {
+        step: ToolStep {
+            input: Some(CODEX_INPUT.into()),
+            ..step("shell")
+        },
+        choices,
+    }]);
+    talk.wait();
+    talk.frame(|window, cx| {
+        assert_eq!(
+            window.find_by_label("Requested action").description(),
+            Some(format!("{CODEX_COMMAND}\nin {CODEX_FOLDER}").as_str())
+        );
+        for (id, label, description) in [
+            ("deny", "Deny", "No, and tell Codex what to do differently"),
+            ("allow", "Allow", "Yes, proceed"),
+        ] {
+            let button = window.find(id);
+            assert_eq!(button.label(), Some(label));
+            assert_eq!(button.description(), Some(description));
+        }
+        for _ in 0..32 {
+            if window.find("allow").focused() == Some(true) {
+                break;
+            }
+            window.press("tab", cx);
+        }
+        assert_eq!(window.find("allow").focused(), Some(true));
+        window.press("space", cx);
+    });
+    assert_eq!(talk.questions()[0].1, Some(Some("yes".into())));
+}
+
+#[test]
+fn with_more_than_two_choices_the_agent_names_each_button() {
+    let mut talk = Talk::open(example::key(Scene::Styles));
+    let mut choices = yes_or_no();
+    choices[0].name = "Yes, proceed".into();
+    choices.push(AnswerChoice {
+        id: "reject-permanently".into(),
+        name: "Reject always".into(),
+        allows: false,
+    });
+    talk.add([Item::Question {
+        step: ToolStep {
+            input: Some(CODEX_INPUT.into()),
+            ..step("shell")
+        },
+        choices,
+    }]);
+    talk.frame(|window, _| {
+        for label in ["Yes, proceed", "Refuse", "Reject always"] {
+            assert_eq!(window.find_by_label(label).role(), Some(Role::Button));
+        }
+    });
 }
 
 #[test]
@@ -1108,10 +1517,24 @@ fn an_open_step_shows_its_newest_command_and_output() {
         assert_eq!(window.find("tool-command").label(), Some("make"));
         assert_eq!(window.find(("line", 0_usize)).value(), Some("10%"));
     });
-    talk.add([run("make all", "20%")]);
+    talk.add([run(CODEX_INPUT, "20%")]);
     talk.frame(|window, _| {
-        assert_eq!(window.find("tool-command").label(), Some("make all"));
+        assert_eq!(window.find("tool-command").label(), Some(CODEX_COMMAND));
+        assert_eq!(
+            window.find("tool-folder").value(),
+            Some(format!("in {CODEX_FOLDER}").as_str())
+        );
         assert_eq!(window.find(("line", 0_usize)).value(), Some("20%"));
+    });
+    talk.add([run(CLAUDE_INPUT, "HTTP/2 200")]);
+    talk.frame(|window, _| {
+        assert_eq!(window.find("tool-command").label(), Some(CLAUDE_COMMAND));
+        assert_eq!(
+            window.find(("tool-field", 0_usize)).value(),
+            Some(CLAUDE_DESCRIPTION)
+        );
+        assert!(window.try_find("tool-folder").is_none());
+        assert_eq!(window.find(("line", 0_usize)).value(), Some("HTTP/2 200"));
     });
 }
 

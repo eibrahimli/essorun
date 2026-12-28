@@ -18,7 +18,7 @@ pub struct Problem {
     id: ElementId,
     title: SharedString,
     message: SharedString,
-    command: SharedString,
+    texts: Vec<VisibleText>,
     command_label: Option<SharedString>,
     retry: SharedString,
     not_sent: Option<(SharedString, SharedString)>,
@@ -35,11 +35,15 @@ impl Problem {
         command: impl Into<SharedString>,
         retry: impl Into<SharedString>,
     ) -> Self {
+        let command = command.into();
         Self {
             id: id.into(),
             title: title.into(),
             message: message.into(),
-            command: command.into(),
+            texts: (!command.is_empty())
+                .then(|| VisibleText::new(&command))
+                .into_iter()
+                .collect(),
             command_label: None,
             retry: retry.into(),
             not_sent: None,
@@ -47,6 +51,12 @@ impl Problem {
             click: None,
             other: None,
         }
+    }
+
+    /// Shows the same review text when a permission answer needs a retry.
+    pub(crate) fn review_texts(mut self, texts: Vec<VisibleText>) -> Self {
+        self.texts = texts;
+        self
     }
 
     /// Names the scroll area for the command.
@@ -93,21 +103,20 @@ impl RenderOnce for Problem {
             State::Failed
         };
         let title = VisibleText::new(&self.title);
-        let has_command = !self.command.is_empty();
-        let command = if !has_command {
-            div()
-        } else {
-            let command = VisibleText::new(&self.command);
+        let has_command = !self.texts.is_empty();
+        let command = if let Some(first) = self.texts.first() {
             let label = self
                 .command_label
-                .unwrap_or_else(|| command.accessible().clone());
+                .unwrap_or_else(|| first.accessible().clone());
             let review =
                 window.use_keyed_state((self.id.clone(), "problem-review"), cx, |_, cx| {
                     CommandReview::new(cx)
                 });
             review
                 .read(cx)
-                .draw("problem-command", vec![command], label, None, c)
+                .draw("problem-command", self.texts, label, None, c)
+        } else {
+            div()
         };
         card(self.id, title.accessible().clone(), state, c)
             .child(heading(title, state, c))

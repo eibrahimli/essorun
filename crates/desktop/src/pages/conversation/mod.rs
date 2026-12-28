@@ -1,5 +1,6 @@
 //! The page for one session.
 
+mod command;
 mod composer;
 mod history;
 mod markdown;
@@ -90,7 +91,6 @@ impl Page for ConversationPage {
                     }
                 }
                 Change::Catalogue => page.meet_agent(window, cx),
-                Change::Time => {}
                 _ => return,
             }
             cx.notify();

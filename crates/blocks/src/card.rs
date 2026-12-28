@@ -68,9 +68,10 @@ pub(crate) fn heading(text: VisibleText, state: State, c: Colours) -> Div {
 
 pub(crate) fn question(text: &str, c: Colours) -> Div {
     let text = VisibleText::new(text);
-    div()
-        .mt(px(4.))
-        .child(text.labelled("question", TextStyle::Text13Strong, c.text, c))
+    div().mt(px(4.)).child(
+        text.labelled("question", TextStyle::Text13Strong, c.text, c)
+            .test_support(),
+    )
 }
 
 /// The command and the actions. In a narrow card the actions go below.

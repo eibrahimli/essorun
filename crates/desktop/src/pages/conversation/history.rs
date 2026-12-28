@@ -1,12 +1,12 @@
 //! The rows of a conversation, their scroll position and their prepared text.
 
-use super::ConversationPage;
+use super::{ConversationPage, command::Field};
 use essorun_blocks::{command_box::CommandBox, output_box::OutputBox};
 use essorun_desktop::conversation::{Block, Changed, Turn};
 use gpui_kit::{
     App, Context, Entity, FocusHandle, FollowMode, InteractiveElement, IntoElement, ListAlignment,
     ListOffset, ListState, ParentElement, Pixels, Role, StatefulInteractiveElement, Styled,
-    Subscription, TestSupportExt as _, base::text::TextViewState, div, list, px,
+    Subscription, Task, TestSupportExt as _, base::text::TextViewState, div, list, px,
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -50,6 +50,7 @@ pub(super) struct Prepared {
     pub text: Entity<TextViewState>,
     pub len: usize,
     pub frame: usize,
+    pub prepare: Option<Task<()>>,
     pub _updates: Subscription,
 }
 
@@ -57,6 +58,9 @@ pub(super) struct StepBoxes {
     pub command: Entity<CommandBox>,
     pub output: Entity<OutputBox>,
     pub shown: String,
+    pub fields: Vec<Field>,
+    pub has_output: bool,
+    pub host: Option<String>,
     pub changed: u64,
     pub frame: usize,
 }

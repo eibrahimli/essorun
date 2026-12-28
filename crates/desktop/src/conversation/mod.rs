@@ -6,7 +6,7 @@ mod markdown;
 pub use ending::{Ending, Waits};
 pub use markdown::Passage;
 
-use crate::clock::MINUTE;
+use crate::clock::{MINUTE, SECOND};
 use essorun_core::api::{
     AnswerChoice, Entry, Item, Moment, PlanStep, SessionState, ToolState, ToolStep,
 };
@@ -39,6 +39,10 @@ pub enum Block {
 pub struct Step {
     pub tool: ToolStep,
     pub changed: u64,
+    /// The tool named this step SandboxNetworkAccess.
+    pub network_access: bool,
+    /// The last output was supplied by a question rather than by the tool.
+    pub question_output: bool,
 }
 
 /// `step` is all that was known about it when the user answered.
@@ -46,6 +50,8 @@ pub struct Step {
 pub struct Question {
     pub number: u64,
     pub step: ToolStep,
+    /// The question belongs to a network access step.
+    pub network_access: bool,
     pub choices: Vec<AnswerChoice>,
     pub answer: Option<Option<String>>,
 }
@@ -71,6 +77,11 @@ impl AgentTurn {
         self.working_since.is_some()
     }
 
+    /// Time spent working, in milliseconds.
+    pub fn work_duration(&self, now: Moment) -> i64 {
+        self.worked.unwrap_or(0).saturating_add(self.span(now))
+    }
+
     /// Whether there is a line above the answer. A notice between two turns has none.
     pub fn has_summary(&self) -> bool {
         self.is_working()
@@ -82,9 +93,14 @@ impl AgentTurn {
 
     /// The line above the answer, using the clock while the agent is busy.
     pub fn summary(&self, now: Moment) -> String {
-        let length = (self.worked.unwrap_or(0) + self.span(now)) / MINUTE;
+        let duration = self.work_duration(now);
+        let length = if duration < MINUTE {
+            format!("{} s", duration / SECOND)
+        } else {
+            format!("{} min", duration / MINUTE)
+        };
         if self.is_working() {
-            let mut line = format!("Working for {length} min");
+            let mut line = format!("Working for {length}");
             if let Some(tool) = self.running.last().and_then(|index| self.tools.get(*index)) {
                 let tool = &tool.tool;
                 let file = tool
@@ -104,7 +120,7 @@ impl AgentTurn {
             }
             return line;
         }
-        let mut words = vec![format!("Worked for {length} min")];
+        let mut words = vec![format!("Worked for {length}")];
         if !self.reads.is_empty() {
             words.push(format!(
                 "read {} {}",
@@ -133,7 +149,7 @@ impl AgentTurn {
     /// The agent is done, or waits for the user.
     fn rest(&mut self, at: Moment) {
         if self.is_working() {
-            self.worked = Some(self.worked.unwrap_or(0) + self.span(at));
+            self.worked = Some(self.work_duration(at));
             self.working_since = None;
         }
     }
@@ -276,7 +292,7 @@ impl History {
             Item::Text { text } => self.text(false, after_text, &text),
             Item::Thought { text } => self.text(true, after_text, &text),
             Item::Tool(step) => {
-                let (turn, _) = self.tool(number, step);
+                let (turn, _) = self.tool(number, step, false);
                 Changed::turn(turn)
             }
             Item::Plan { steps } => {
@@ -287,8 +303,10 @@ impl History {
             Item::Notice { text } => self.notice(text),
             Item::Question { step, choices } => {
                 // The question names only what is new about its step.
-                let (of, tool) = self.tool(number, step);
-                let step = self.agent_at(of).tools[tool].tool.clone();
+                let (of, tool) = self.tool(number, step, true);
+                let tool = &self.agent_at(of).tools[tool];
+                let step = tool.tool.clone();
+                let network_access = tool.network_access;
                 let turn = self.agent();
                 let agent = self.agent_at(turn);
                 agent.rest(at);
@@ -297,6 +315,7 @@ impl History {
                 agent.questions.push(Question {
                     number,
                     step,
+                    network_access,
                     choices,
                     answer: None,
                 });
@@ -359,7 +378,7 @@ impl History {
     }
 
     /// Joins what is new about a step with what is known, and returns its place.
-    fn tool(&mut self, number: u64, step: ToolStep) -> (usize, usize) {
+    fn tool(&mut self, number: u64, step: ToolStep, question: bool) -> (usize, usize) {
         let id = step.id.clone();
         let (turn, index, counted) = if let Some(place) = self.tools.get(&id).copied() {
             place
@@ -372,6 +391,8 @@ impl History {
                     ..ToolStep::default()
                 },
                 changed: number,
+                network_access: false,
+                question_output: false,
             });
             (turn, agent.tools.len() - 1, 0)
         };
@@ -382,6 +403,17 @@ impl History {
         }
         let old = &mut agent.tools[index];
         old.changed = number;
+        if !question && let Some(title) = &step.title {
+            old.network_access = title == "SandboxNetworkAccess";
+        }
+        if step.output.is_some()
+            || step
+                .more_output
+                .as_ref()
+                .is_some_and(|text| !text.is_empty())
+        {
+            old.question_output = question;
+        }
         let update_tests = step.state.is_some()
             || step.output.is_some()
             || step.title.is_some()
@@ -413,11 +445,14 @@ impl History {
         if open.is_empty() {
             return;
         }
-        let step = self.agent_at(turn).tools[tool].tool.clone();
+        let tool = &self.agent_at(turn).tools[tool];
+        let step = tool.tool.clone();
+        let network_access = tool.network_access;
         for (turn, question) in open {
             let question = &mut self.agent_at(turn).questions[question];
             if question.step.id == step.id {
                 question.step = step.clone();
+                question.network_access = network_access;
             }
         }
     }

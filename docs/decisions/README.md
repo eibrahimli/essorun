@@ -83,6 +83,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0071](0071-one-row-below-the-box.md) | In a narrow part, the row below the box stays one row | The permission mode shows only its lock |
 | [0073](0073-offer-the-other-agent.md) | When an agent cannot start, the app offers another one | The work can go on, and the user makes the choice |
 | [0074](0074-the-app-brings-the-daemon.md) | The Mac app brings the daemon and starts it | The user installs nothing separately |
+| [0075](0075-a-failed-session-needs-you.md) | A failed session is under "Needs you" | It leaves the list when the user does something with it |
 
 ## Adding a decision
 

@@ -416,7 +416,7 @@ fn a_job_that_waits_is_shown_with_its_name_and_opens_its_conversation() {
         app.hidden.update(|window, cx| {
             let row = window.find("need-session-vps-0000000000000220");
             assert_eq!(row.label(), Some("Update packages"));
-            assert_eq!(row.description(), Some(format!("{mark}, 0 min").as_str()));
+            assert_eq!(row.description(), Some(format!("{mark}, now").as_str()));
             window.click("need-session-vps-0000000000000220", cx);
             assert_eq!(
                 app.state.read(cx).tabs().active_part().active(),
@@ -854,7 +854,7 @@ fn unmerged_work_requires_a_second_click_and_a_changed_session_survives_it() {
             assert_eq!(
                 window.find("delete-detail").value(),
                 Some(
-                    "Not deleted. This work is not merged yet and will be lost: \
+                    "This work is not merged yet and will be lost: \
                      3 commits and 2 changed files."
                 )
             );

@@ -14,6 +14,7 @@ pub(crate) type Click = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub struct Button {
     id: ElementId,
     label: SharedString,
+    description: Option<SharedString>,
     main: bool,
     disabled: bool,
     small: bool,
@@ -31,6 +32,7 @@ impl Button {
         Self {
             id: id.into(),
             label: label.into(),
+            description: None,
             main: false,
             disabled: false,
             small: false,
@@ -42,6 +44,12 @@ impl Button {
             focusable: true,
             open: None,
         }
+    }
+
+    /// Adds context for the screen reader.
+    pub(crate) fn description(mut self, description: SharedString) -> Self {
+        self.description = Some(description);
+        self
     }
 
     /// The main action, with a solid fill.
@@ -133,6 +141,9 @@ impl RenderOnce for Button {
         let label = self.label.clone();
         let control = base::Button::new(self.id)
             .accessibility_label(self.label.clone())
+            .when_some(self.description, |button, description| {
+                button.aria_description(description)
+            })
             .focusable(self.focusable)
             .when_some(focus.as_ref(), |button, focus| button.track_focus(focus))
             .when_some(self.open, |button, open| button.aria_expanded(open))

@@ -15,7 +15,7 @@ This page describes how the apps look and work. The reasons are in the [decision
 | Phone | Made for [quick answers](decisions/0035-phone-for-quick-answers.md). It opens with the "Needs you" list, then the sessions that are still running |
 | Mac | [Tabs, in a window that can be split freely](decisions/0055-split-the-window-freely.md). It opens with [the tabs of last time](decisions/0069-open-with-the-tabs-of-last-time.md) |
 
-"Needs you" lists agents that wait for an answer, failed jobs and finished jobs.
+"Needs you" lists agents that wait for an answer, [failed sessions](decisions/0075-a-failed-session-needs-you.md), failed jobs and finished jobs.
 
 ## Look
 

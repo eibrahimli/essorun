@@ -90,10 +90,9 @@ The [work with the real daemon](plans/mac-app.md#progress) needed some more thin
 - **When the Mac's own daemon stops** while the app is open, the tabs stay, and **Try again** connects at once.
 - **After 30 seconds without an answer**, a message counts as not confirmed. **Try again** sends the same one, so it never arrives twice.
 
-Two questions came up on the way:
+One question came up on the way:
 
-- Should a session that failed also be under "Needs you"? The drawing of an agent that is not signed in shows it there. The [UI page](ui.md#in-short) names only failed jobs. When would it leave the list?
-- How does the user change the settings of a project later? `essorun project add` refuses a project that exists already, so today the project has to be removed and added again.
+- How does the user change the settings of a project later? `essorun project add` refuses a project that exists already, so today the project has to be removed and added again. The suggestion is a command that changes them, while sessions and jobs stay.
 
 These questions came up in the [plan for the Mac app](plans/mac-app.md), which says before which step each one needs an answer:
 

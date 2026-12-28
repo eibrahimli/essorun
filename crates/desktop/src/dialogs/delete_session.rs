@@ -342,10 +342,7 @@ impl DeleteSession {
             }
             Step::Stopping => Some("Waiting for the agent to stop…".into()),
             Step::Checking => Some("Checking the current session…".into()),
-            _ => review.work.as_ref().map(|work| {
-                let work = work.trim_end_matches('.');
-                format!("Not deleted. This work is not merged yet and will be lost: {work}.")
-            }),
+            _ => review.work.as_deref().map(unmerged_warning),
         };
         let label = if waiting {
             "Deleting…"
@@ -468,4 +465,18 @@ impl Render for DeleteSession {
             .map(|review| self.dialog(review, cx).overlay(&self.overlay));
         div().absolute().size_0().children(dialog)
     }
+}
+
+fn unmerged_warning(work: &str) -> String {
+    let work = work.trim_end_matches('.');
+    format!("This work is not merged yet and will be lost: {work}.")
+}
+
+#[cfg(test)]
+#[test]
+fn the_delete_warning_names_the_work_that_would_be_lost() {
+    assert_eq!(
+        unmerged_warning("1 changed file."),
+        "This work is not merged yet and will be lost: 1 changed file."
+    );
 }
