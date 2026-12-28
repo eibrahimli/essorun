@@ -354,18 +354,26 @@ pub(super) fn change(db: &Connection, session: i64, next: &RunChange, at: Moment
         db.prepare_cached(sql)?.execute([session])?;
     }
     if let Some(text) = &next.message {
-        tell_agent(db, session, text, at)?;
+        tell_agent(db, session, text, false, at)?;
     }
     Ok(())
 }
 
 /// Saves a message of our own. The user sees it in the history.
-pub(super) fn tell_agent(db: &Connection, session: i64, text: &str, at: Moment) -> Result<()> {
-    let sql = "INSERT INTO messages (id, session, text, own) VALUES (?, ?, ?, 1)";
-    db.execute(sql, params![Id::random().as_str(), session, text])?;
+pub(super) fn tell_agent(
+    db: &Connection,
+    session: i64,
+    text: &str,
+    for_late_answer: bool,
+    at: Moment,
+) -> Result<Id> {
+    let sql = "INSERT INTO messages (id, session, text, own) VALUES (?, ?, ?, ?)";
+    let id = Id::random();
+    let own = if for_late_answer { 2 } else { 1 };
+    db.execute(sql, params![id.as_str(), session, text, own])?;
     let text = format!("Essorun wrote to the agent:\n{text}");
     history::append(db, session, &[Item::Notice { text }], at)?;
-    Ok(())
+    Ok(id)
 }
 
 /// The user deletes the session, so the run cannot go on.

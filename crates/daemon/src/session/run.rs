@@ -174,6 +174,12 @@ impl Session {
         loop {
             // The next step counts only when the last one is on the disk.
             self.settle_patiently().await?;
+            if self
+                .look_up(|store, id| store.has_late_questions(id))
+                .await?
+            {
+                return Ok(());
+            }
             // The loop goes on by itself.
             self.goes_on = false;
             let run = self.look_up(|store, id| store.run(id)).await?;

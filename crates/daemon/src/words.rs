@@ -18,6 +18,9 @@ pub fn step(step: agent::ToolStep) -> ToolStep {
     let short = |text: Option<String>| text.map(shorten);
     ToolStep {
         id: step.id,
+        name: step
+            .name
+            .filter(|name| !name.is_empty() && name.len() <= LONGEST_FIELD),
         title: short(step.title),
         kind: step.kind,
         state: step.state.map(|state| match state {
@@ -32,6 +35,18 @@ pub fn step(step: agent::ToolStep) -> ToolStep {
         more_output: step.more_output,
         exit: step.exit,
     }
+}
+
+pub fn permission_step(mut ask: agent::ToolStep) -> ToolStep {
+    // Only the displayed, complete input may be approved in advance.
+    if ask
+        .input
+        .as_ref()
+        .is_none_or(|input| input.len() > LONGEST_FIELD)
+    {
+        ask.name = None;
+    }
+    step(ask)
 }
 
 pub fn plan(steps: Vec<(String, bool)>) -> Vec<PlanStep> {

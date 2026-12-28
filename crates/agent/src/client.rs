@@ -160,7 +160,8 @@ impl Agent {
                     )
                     .on_receive_request(
                         async move |request: acp::RequestPermissionRequest, responder, _| {
-                            let ask = PermissionAsk::new(request, responder);
+                            let turn = asks.guard.turn_of(&request.session_id.0);
+                            let ask = PermissionAsk::new(request, responder, turn);
                             asks.send(AgentEvent::Permission(ask));
                             Ok(())
                         },
@@ -362,6 +363,11 @@ impl Agent {
     }
 
     pub async fn send_with_files(&self, text: &str, files: Vec<PromptFile>) -> Result<()> {
+        self.send_turn(text, files).await.map(|_| ())
+    }
+
+    /// Also returns the turn number used to identify its permission requests.
+    pub async fn send_turn(&self, text: &str, files: Vec<PromptFile>) -> Result<u64> {
         let id = self.session.clone().ok_or(Error::ConversationMissing)?;
         if is_over(&self.connection) {
             return Err(self.stopped().await);
@@ -384,7 +390,7 @@ impl Agent {
         sent
     }
 
-    async fn send_now(&self, id: String, prompt: Vec<acp::ContentBlock>) -> Result<()> {
+    async fn send_now(&self, id: String, prompt: Vec<acp::ContentBlock>) -> Result<u64> {
         // The agent may have chosen a narrower mode for the last answer.
         if self.events.guard.was_narrowed() {
             let request =
@@ -395,6 +401,7 @@ impl Agent {
         }
         let events = self.events.clone();
         let connection = self.connection.clone();
+        let turn = events.guard.prompt(&id);
         self.connection
             .prepare_request(acp::PromptRequest::new(id, prompt))
             // This keeps the order: it runs after all earlier events.
@@ -418,6 +425,7 @@ impl Agent {
                 Ok(())
             })
             .map_err(|error| Error::Agent(error.message))
+            .map(|()| turn)
     }
 
     /// Asks the agent to stop working on its answer. [`AgentEvent::TurnEnded`]
