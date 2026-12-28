@@ -7,24 +7,29 @@ use essorun_blocks::{
     button::Button,
     look::{Icon, TextStyle, colours},
     menu::{Menu, MenuRow, MenuSide, MenuState},
-    message_box::{Labels, Layout, MessageBox, MessageEvent},
+    message_box::{Labels, Layout, MessageBox, MessageEvent, PrimaryAction},
     row_button::RowButton,
 };
-use essorun_core::api::Setting;
+use essorun_core::api::{SessionState, Setting};
 use essorun_desktop::{
     daemon::{Failure, Key},
     state::{AppState, Delivery, MODEL, Operation, REASONING},
 };
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
-    ParentElement, Styled, Subscription, TestSupportExt as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    ParentElement, Role, StatefulInteractiveElement as _, Styled, Subscription, Task,
+    TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
+use std::time::Duration;
+
+const ACTION_PAUSE: Duration = Duration::from_millis(500);
 
 pub(super) struct Composer {
     input: Entity<MessageBox>,
     menu: Entity<MenuState>,
     enabled: bool,
+    action: Option<PrimaryAction>,
+    action_pause: Option<Task<()>>,
     knows_agent: bool,
     _input: Subscription,
     _menu: Subscription,
@@ -57,22 +62,33 @@ impl Composer {
                 input.hold_for_reply(window, cx);
             }
         });
-        let changes = cx.subscribe_in(&input, window, |page, input, event, _, cx| match event {
-            MessageEvent::Changed => {
-                let text = input.read(cx).draft(cx).text;
-                let key = draft_key(&page.key);
-                page.state
-                    .update(cx, |state, cx| state.set_draft(key, text, cx));
-            }
-            MessageEvent::Send(draft) => page.send(draft.text.clone(), cx),
-            _ => {}
-        });
+        let changes = cx.subscribe_in(
+            &input,
+            window,
+            |page, input, event, window, cx| match event {
+                MessageEvent::Changed => {
+                    let text = input.read(cx).draft(cx).text;
+                    let key = draft_key(&page.key);
+                    page.state
+                        .update(cx, |state, cx| state.set_draft(key, text, cx));
+                }
+                MessageEvent::Send(draft) => {
+                    if !page.send(draft.text.clone(), false, cx) {
+                        page.composer.restore(&page.state, &page.key, window, cx);
+                    }
+                }
+                MessageEvent::Stop => page.stop(cx),
+                _ => {}
+            },
+        );
         let menu = cx.new(|cx| MenuState::new(cx));
         let menu_updates = cx.observe(&menu, |_, _, cx| cx.notify());
         Self {
             input,
             menu,
             enabled: true,
+            action: None,
+            action_pause: None,
             knows_agent: false,
             _input: changes,
             _menu: menu_updates,
@@ -130,9 +146,75 @@ pub(super) fn labels(send: &str) -> Labels {
 }
 
 impl ConversationPage {
-    fn send(&self, text: String, cx: &mut Context<Self>) {
+    fn can_send(&self, retry: bool, cx: &App) -> bool {
+        let checking = retry
+            && self
+                .state
+                .read(cx)
+                .unconfirmed(&draft_key(&self.key))
+                .is_some();
+        self.composer.enabled && (checking || self.primary_action(cx) == PrimaryAction::Send)
+    }
+
+    fn send(&self, text: String, retry: bool, cx: &mut Context<Self>) -> bool {
+        if !self.can_send(retry, cx) {
+            return false;
+        }
         let key = self.key.clone();
         self.state.update(cx, |state, cx| state.say(key, text, cx));
+        true
+    }
+
+    fn stop(&self, cx: &mut Context<Self>) {
+        if self.composer.action_pause.is_none() && self.primary_action(cx) == PrimaryAction::Stop {
+            let key = self.key.clone();
+            self.state.update(cx, |state, cx| state.stop(key, cx));
+        }
+    }
+
+    fn primary_action(&self, cx: &App) -> PrimaryAction {
+        let state = self.state.read(cx);
+        let stopping = matches!(
+            state.operation(&Operation::Stop(self.key.clone())),
+            Some(Delivery::Sending | Delivery::Sent)
+        );
+        if stopping {
+            return PrimaryAction::Stopping;
+        }
+        let can_stop = match self.status(cx) {
+            Some(SessionState::Preparing | SessionState::Waiting | SessionState::Working) => true,
+            Some(SessionState::NeedsYou) => state
+                .conversation(&self.key)
+                .and_then(|view| view.history.open_question())
+                .is_none_or(|question| question.choices.iter().all(|choice| choice.allows)),
+            _ => false,
+        };
+        if can_stop {
+            PrimaryAction::Stop
+        } else {
+            PrimaryAction::Send
+        }
+    }
+
+    pub(super) fn sync_composer_action(&mut self, cx: &mut Context<Self>) {
+        let action = self.primary_action(cx);
+        if let Some(before) = self.composer.action.replace(action)
+            && (before == PrimaryAction::Send) != (action == PrimaryAction::Send)
+        {
+            let timer = cx.background_executor().timer(ACTION_PAUSE);
+            self.composer.action_pause = Some(cx.spawn(async move |entity, cx| {
+                timer.await;
+                let _ = entity.update(cx, |page, cx| {
+                    page.composer.action_pause = None;
+                    page.sync_composer_action(cx);
+                    cx.notify();
+                });
+            }));
+        }
+        let paused = self.composer.action_pause.is_some();
+        self.composer
+            .input
+            .update(cx, |input, cx| input.set_primary_action(action, paused, cx));
     }
 
     pub(super) fn composer_view(
@@ -143,6 +225,7 @@ impl ConversationPage {
         let state = self.state.read(cx);
         let draft = draft_key(&self.key);
         let delivery = state.delivery(&draft).cloned();
+        let stop_error = self.failure(state.operation(&Operation::Stop(self.key.clone())), cx);
         let error = if delivery == Some(Delivery::Sending) {
             None
         } else if state.unconfirmed(&draft).is_some() {
@@ -260,6 +343,16 @@ impl ConversationPage {
             .px(px(MARGIN))
             .pb(px(if short { 0. } else { 22. }))
             .gap(px(if short { 0. } else { 8. }))
+            .when_some(stop_error, |footer, reason| {
+                footer.child(
+                    TextStyle::Text12
+                        .paragraph(reason.clone(), c.failed, Default::default())
+                        .id("stop-error")
+                        .role(Role::Status)
+                        .aria_label(reason)
+                        .test_support(),
+                )
+            })
             .when_some(error, |footer, reason| {
                 footer.child(self.message_problem(reason, cx))
             })
@@ -381,10 +474,10 @@ impl ConversationPage {
             )
             .child(
                 Button::new("retry-message", "Try again")
-                    .disabled(!self.composer.enabled)
+                    .disabled(!self.can_send(true, cx))
                     .on_click(cx.listener(|page, _, _, cx| {
                         let text = page.state.read(cx).draft(&draft_key(&page.key)).to_owned();
-                        page.send(text, cx);
+                        page.send(text, true, cx);
                     })),
             )
     }

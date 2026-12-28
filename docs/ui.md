@@ -146,7 +146,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 | Conversation | The steps of an agent are folded into one line, such as "Worked for 4 min". One tap opens them |
 | Questions and permissions | The question, the full command and the buttons are together. [**Allow** counts once](decisions/0041-allow-means-once.md), and the conversation has **More choices**: deny and say why, which [stops the agent](decisions/0070-a-reason-stops-the-agent.md), or change the permission mode |
 | Pictures and files | You can [add them to a message](decisions/0053-pictures-and-files-in-a-message.md) with **+**. They appear above the text |
-| A working agent | You see what it is doing, and you can [stop it](decisions/0049-stop-a-working-agent.md) |
+| A working agent | You see what it is doing. [Stop takes the place of Send](decisions/0049-stop-a-working-agent.md) in the message box. You can keep writing your next message |
 | Menu of a session | [Rename, archive or delete it](decisions/0054-rename-a-session.md). It opens with a right click on the Mac, and by holding a finger on the session on the phone |
 | New session | [One message box](decisions/0042-one-message-box.md), with buttons for the project, machine, agent, model, reasoning and [permission mode](#permission-modes). They are already filled in. On the Mac, they are [below the box](decisions/0058-buttons-below-the-message-box.md), a switch above it changes from Chat to [Terminal](decisions/0056-chat-or-terminal.md), and a checkbox decides about a [new worktree](decisions/0057-new-worktree-checkbox.md) |
 | A machine that is asleep | [Nothing is sent to it](decisions/0043-no-work-for-a-sleeping-machine.md), and the VPS is offered |

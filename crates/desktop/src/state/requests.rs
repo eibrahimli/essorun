@@ -11,7 +11,8 @@ use crate::{
 };
 use essorun_core::{
     api::{
-        AgentStatus, DeleteReview, NewSession, Problem, Reply, Request, SessionInfo, SessionState,
+        AgentStatus, DeleteReview, Moment, NewSession, Problem, Reply, Request, SessionInfo,
+        SessionState,
     },
     id::Id,
 };
@@ -94,6 +95,12 @@ impl Operation {
 pub(super) struct SettingChange {
     value: String,
     waiting: Option<Task<()>>,
+}
+
+/// A stop request and the newest history entry known when it began.
+pub(super) struct Stop {
+    request: Id,
+    after: u64,
 }
 
 enum Call {
@@ -291,6 +298,7 @@ impl AppState {
         if text.trim().is_empty() || self.delivery(&key) == Some(&Delivery::Sending) {
             return;
         }
+        let before = self.message_position(&key);
         let again = self.unconfirmed(&key) == Some(&attempt);
         self.memory.put_draft(Draft {
             key: key.clone(),
@@ -325,10 +333,28 @@ impl AppState {
             });
             let _ = entity.update(cx, |state, cx| match result {
                 Ok(info) => state.delivered(&key, &attempt, info, cx),
-                Err(error) => state.not_delivered(&key, &attempt, again, error, cx),
+                Err(error) => {
+                    let busy = error == Failure::Refused(Problem::Busy);
+                    state.not_delivered(&key, &attempt, again, error, cx);
+                    if busy
+                        && let DraftKey::Session(session) = &key
+                        && state.message_position(&key) != before
+                    {
+                        state.clear_busy_messages(|key| key == session, cx);
+                    }
+                }
             });
         })
         .detach();
+    }
+
+    /// Marks the session news that was known when a message was sent.
+    fn message_position(&self, draft: &DraftKey) -> Option<(SessionState, u64, Moment)> {
+        let DraftKey::Session(key) = draft else {
+            return None;
+        };
+        let info = &self.session(key)?.session.info;
+        Some((info.state, info.newest, info.changed))
     }
 
     /// The machine has the draft. A new session takes the place of its draft.
@@ -450,12 +476,39 @@ impl AppState {
                 .find(|draft| draft.key == *key)
             && draft.attempt.is_none()
         {
-            draft.not_sent = true;
+            draft.not_sent = !busy_message(key, &delivery);
             self.save();
         }
         self.deliveries.retain(|(old, _)| old != key);
         self.deliveries.push((key.clone(), delivery));
         cx.emit(Change::Draft(key.clone()));
+    }
+
+    /// Clears a busy refusal once the machine reports that the work is over.
+    pub(super) fn clear_busy_messages(
+        &mut self,
+        changed: impl Fn(&Key) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let ready: Vec<_> = self
+            .deliveries
+            .iter()
+            .filter_map(|(draft, delivery)| {
+                let DraftKey::Session(key) = draft else {
+                    return None;
+                };
+                (busy_message(draft, delivery)
+                    && changed(key)
+                    && self
+                        .session(key)
+                        .is_some_and(|row| !works(row.session.info.state)))
+                .then(|| draft.clone())
+            })
+            .collect();
+        self.deliveries.retain(|(draft, _)| !ready.contains(draft));
+        for draft in ready {
+            cx.emit(Change::Draft(draft));
+        }
     }
 
     /// Sends precisely one of the choices on the named open question.
@@ -662,11 +715,11 @@ impl AppState {
         }
     }
 
-    /// Whether the work that asked has ended. Later work is never stopped for it.
-    fn is_over(&self, key: &Key, question: u64) -> bool {
+    /// Whether the history shows an end to work after this entry.
+    fn is_over(&self, key: &Key, entry: u64) -> bool {
         self.conversation(key)
             .and_then(|view| view.history.last_rest())
-            .is_some_and(|rest| rest.number > question)
+            .is_some_and(|rest| rest.number > entry)
     }
 
     /// The history says when the agent has stopped, also when the reply gets lost.
@@ -742,12 +795,65 @@ impl AppState {
     }
 
     pub fn stop(&mut self, key: Key, cx: &mut Context<Self>) {
-        self.operate(
+        let operation = Operation::Stop(key.clone());
+        if self.operation(&operation) == Some(&Delivery::Sending) {
+            return;
+        }
+        let news = self.session(&key).map_or(0, |row| row.session.info.newest);
+        let history = self
+            .conversation(&key)
+            .map_or(0, |view| view.history.newest());
+        let request = Id::random();
+        self.stops.insert(
+            key.clone(),
+            Stop {
+                request: request.clone(),
+                after: news.max(history),
+            },
+        );
+        self.set_operation(operation.clone(), Delivery::Sending, cx);
+        let task = self.call(
             &key.machine,
-            Operation::Stop(key.clone()),
-            Call::Core(Request::Cancel { session: key.id }),
+            Call::Core(Request::Cancel {
+                session: key.id.clone(),
+            }),
             cx,
         );
+        cx.spawn(async move |entity, cx| {
+            let result = done(task.await);
+            let _ = entity.update(cx, |state, cx| {
+                if state
+                    .stops
+                    .get(&key)
+                    .is_none_or(|stop| stop.request != request)
+                {
+                    return;
+                }
+                state.set_operation(operation, delivery(&result), cx);
+                if let Err(error) = result
+                    && error != Failure::NoAnswer
+                {
+                    for question in state.stopping(&key) {
+                        state.keep_reason(key.clone(), question, error.clone(), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Clears a stop when the ordered history shows that its work ended.
+    pub(super) fn confirm_stop(&mut self, key: &Key, cx: &mut Context<Self>) {
+        if self
+            .stops
+            .get(key)
+            .is_some_and(|stop| self.is_over(key, stop.after))
+        {
+            self.stops.remove(key);
+            let operation = Operation::Stop(key.clone());
+            self.operations.remove(&operation);
+            cx.emit(Change::Operation(operation));
+        }
     }
 
     /// Drops waiting messages when the session is at rest.
@@ -1059,14 +1165,7 @@ impl AppState {
                 } else {
                     delivery(&result)
                 };
-                state.set_operation(operation.clone(), shown, cx);
-                if let (Operation::Stop(key), Err(error)) = (operation, result)
-                    && error != Failure::NoAnswer
-                {
-                    for question in state.stopping(&key) {
-                        state.keep_reason(key.clone(), question, error.clone(), cx);
-                    }
-                }
+                state.set_operation(operation, shown, cx);
             });
         })
         .detach();
@@ -1074,6 +1173,9 @@ impl AppState {
 
     /// Forgets what was said before the state changed, and a stop when the work is `over`.
     pub(super) fn forget_work(&mut self, over: bool, changed: impl Fn(&Key) -> bool) {
+        if over {
+            self.stops.retain(|key, _| !changed(key));
+        }
         self.operations
             .retain(|operation, delivery| match operation {
                 Operation::Stop(key) => !changed(key) || !over,
@@ -1124,6 +1226,11 @@ impl AppState {
             request(daemon, call, executor).await
         })
     }
+}
+
+fn busy_message(key: &DraftKey, delivery: &Delivery) -> bool {
+    matches!(key, DraftKey::Session(_))
+        && *delivery == Delivery::NotSent(Failure::Refused(Problem::Busy))
 }
 
 fn denied(ask: &Question) -> bool {

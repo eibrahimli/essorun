@@ -79,6 +79,7 @@ pub struct AppState {
     loading_settings: BTreeSet<(MachineId, String)>,
     deliveries: Vec<(DraftKey, Delivery)>,
     operations: BTreeMap<Operation, Delivery>,
+    stops: BTreeMap<Key, requests::Stop>,
     list_waits: BTreeMap<Operation, Option<Task<()>>>,
     setting_changes: BTreeMap<Operation, requests::SettingChange>,
     /// Denials with a reason. A timer is there while the agent stops.
@@ -114,6 +115,7 @@ impl AppState {
             loading_settings: BTreeSet::new(),
             deliveries: Vec::new(),
             operations: BTreeMap::new(),
+            stops: BTreeMap::new(),
             list_waits: BTreeMap::new(),
             setting_changes: BTreeMap::new(),
             denials: BTreeMap::new(),
@@ -289,6 +291,7 @@ impl AppState {
             for (question, choice) in answers {
                 self.confirm_answer(key, question, choice.as_deref(), cx);
             }
+            self.confirm_stop(key, cx);
             self.send_reasons_after_work(key, cx);
         }
         keep
@@ -609,8 +612,11 @@ impl AppState {
                 DraftKey::Session(key) | DraftKey::Denial(key, _) => Tab::Session(key.clone()),
                 DraftKey::NewSession(id) => Tab::NewSession(id.clone()),
             };
-            if (draft.not_sent || draft.attempt.is_some())
-                && self.delivery(&draft.key) != Some(&Delivery::Sending)
+            let delivery = self.delivery(&draft.key);
+            if (draft.not_sent
+                || draft.attempt.is_some()
+                || matches!(delivery, Some(Delivery::NotSent(_))))
+                && delivery != Some(&Delivery::Sending)
                 && self.tabs().location(&tab).is_none()
                 && !tabs.contains(&tab)
             {
@@ -639,10 +645,12 @@ impl AppState {
         self.confirm_deletions(&gone, cx);
         self.other_starts.retain(|key, _| !gone(key));
         self.answers.retain(|(key, _), _| !gone(key));
+        self.stops.retain(|key, _| !gone(key));
         self.setting_changes
             .retain(|operation, _| !matches!(operation, Operation::Set(key, _) if gone(key)));
-        self.operations
-            .retain(|operation, _| !matches!(operation, Operation::Set(key, _) | Operation::RetryStart(key, _) if gone(key)));
+        self.operations.retain(|operation, _| {
+            !matches!(operation, Operation::Set(key, _) | Operation::RetryStart(key, _) | Operation::Stop(key) if gone(key))
+        });
         let lost: Vec<_> = self
             .memory
             .drafts
@@ -818,6 +826,7 @@ impl AppState {
                 self.settings
                     .retain(|(machine, _), result| machine != id || result.is_ok());
                 self.forget_work(true, |key| &key.machine == id);
+                self.clear_busy_messages(|key| &key.machine == id, cx);
                 self.setting_news(id, None, cx);
                 let stopped: Vec<_> = self
                     .histories
@@ -894,6 +903,9 @@ impl AppState {
                 );
                 if state_changed {
                     self.forget_work(over, |one| *one == key);
+                }
+                if over {
+                    self.clear_busy_messages(|one| *one == key, cx);
                 }
                 self.setting_news(id, Some(&key), cx);
                 if list_changed {

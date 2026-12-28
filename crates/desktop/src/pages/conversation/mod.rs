@@ -93,6 +93,7 @@ impl Page for ConversationPage {
                 Change::Catalogue => page.meet_agent(window, cx),
                 _ => return,
             }
+            page.sync_composer_action(cx);
             cx.notify();
         });
         let mut page = Self {
@@ -108,6 +109,7 @@ impl Page for ConversationPage {
             _updates: updates,
         };
         page.meet_agent(window, cx);
+        page.sync_composer_action(cx);
         page
     }
 
