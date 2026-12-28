@@ -437,6 +437,7 @@ pub(super) fn machine(mac: bool, options: Options) -> Machine {
         next_stop: None,
         line: Line::Up,
         settings_delay: super::VISIT,
+        settings_problems: BTreeMap::new(),
         visits: Vec::new(),
     };
     for row in primary()

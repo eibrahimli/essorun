@@ -216,6 +216,7 @@ struct Machine {
     next_stop: Option<Fault>,
     line: Line,
     settings_delay: Duration,
+    settings_problems: BTreeMap<String, Problem>,
     /// Agents that are asked for their models, and when they answer.
     visits: Vec<(Moment, String, oneshot::Sender<Reply>)>,
 }
@@ -555,6 +556,16 @@ impl ExampleDaemon {
         self.state.lock().expect("example state").settings_delay = Duration::from_secs(60);
     }
 
+    /// Changes what the agent reports when asked for its settings.
+    pub fn set_settings_problem(&self, agent: &str, problem: Option<Problem>) {
+        let mut machine = self.state.lock().expect("example state");
+        if let Some(problem) = problem {
+            machine.settings_problems.insert(agent.into(), problem);
+        } else {
+            machine.settings_problems.remove(agent);
+        }
+    }
+
     /// Simulates a failure of the next rename.
     pub fn fail_next_rename(&self, fault: Fault) {
         self.state.lock().expect("example state").next_rename = Some(fault);
@@ -839,7 +850,9 @@ impl Machine {
         }
         for (_, agent, send) in self.visits.extract_if(.., |(due, ..)| *due <= now) {
             let known = AGENTS.iter().any(|(id, _)| *id == agent);
-            let _ = send.send(if known {
+            let _ = send.send(if let Some(problem) = self.settings_problems.get(&agent) {
+                Reply::Problem(problem.clone())
+            } else if known {
                 Reply::Settings(fixtures::start_settings(&agent))
             } else {
                 Reply::Problem(missing("agent", agent))

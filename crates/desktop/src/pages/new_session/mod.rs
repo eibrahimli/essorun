@@ -14,6 +14,7 @@ use essorun_blocks::{
     attachments,
     button::Button,
     checkbox::Checkbox,
+    command_box::{CommandBox, Kind},
     list_row::Symbol,
     look::{Icon, TextStyle, VisibleText, colours},
     menu::MenuState,
@@ -29,10 +30,10 @@ use essorun_desktop::{
     state::{AppState, Change, Delivery, MODEL, REASONING},
 };
 use gpui_kit::{
-    App, AppContext as _, ClipboardEntry, Context, Div, Entity, FocusHandle, InteractiveElement,
-    IntoElement, ParentElement, Render, Role, ScrollHandle, Stateful, StatefulInteractiveElement,
-    Styled, Subscription, TestSupportExt as _, Window, base::input::Paste, div, point,
-    prelude::FluentBuilder as _, px, relative,
+    App, AppContext as _, ClipboardEntry, Context, Div, ElementId, Entity, EntityId, FocusHandle,
+    InteractiveElement, IntoElement, ParentElement, Render, RenderOnce, Role, ScrollHandle,
+    Stateful, StatefulInteractiveElement, Styled, Subscription, TestSupportExt as _, Window,
+    base::input::Paste, div, point, prelude::FluentBuilder as _, px, relative,
 };
 use std::collections::BTreeMap;
 
@@ -320,11 +321,15 @@ impl NewSessionPage {
                     .or_default()
                     .insert(kind.to_string(), value.clone());
             }
-            Pick::RetrySettings => {
-                if let Some((machine, agent)) = choices.pair() {
-                    let (machine, agent) = (machine.id.clone(), agent.id.clone());
-                    self.state
-                        .update(cx, |state, cx| state.ask_agent_settings(machine, agent, cx));
+            Pick::RetrySettings(machine, agent) => {
+                if choices.failure.is_some()
+                    && choices
+                        .pair()
+                        .is_some_and(|(m, a)| &m.id == machine && &a.id == agent)
+                {
+                    self.state.update(cx, |state, cx| {
+                        state.ask_agent_settings(machine.clone(), agent.clone(), cx)
+                    });
                     cx.notify();
                 }
                 return;
@@ -475,9 +480,47 @@ impl NewSessionPage {
             )
     }
 
+    fn sign_in_status(choices: &Choices, cx: &Context<Self>) -> Option<SignIn> {
+        let command = choices.sign_in?;
+        let (machine, agent) = choices.pair()?;
+        let name = &agent.name;
+        let reason = if machine.is_this_mac() {
+            format!("{name} is not signed in on this Mac. Sign in, then try again:")
+        } else {
+            format!(
+                "{name} is not signed in on {}. Sign in there, then try again:",
+                machine.name
+            )
+        };
+        let retry = Pick::RetrySettings(machine.id.clone(), agent.id.clone());
+        Some(SignIn {
+            page: cx.entity_id(),
+            reason,
+            command,
+            retry: Button::new(
+                "new-session-retry-settings",
+                if choices.loading {
+                    "Trying again…"
+                } else {
+                    "Try again"
+                },
+            )
+            .main()
+            .min_width(px(86.))
+            .disabled(choices.loading)
+            .on_click(cx.listener(move |page, _, _, cx| page.pick(&retry, cx))),
+        })
+    }
+
     fn status(&self, choices: &Choices, state: &AppState, cx: &Context<Self>) -> Option<Div> {
         let delivery = state.delivery(&self.key);
         let held = pending(state, &self.key);
+        if held.is_none()
+            && delivery != Some(&Delivery::Sending)
+            && let Some(status) = Self::sign_in_status(choices, cx)
+        {
+            return Some(div().child(status));
+        }
         let machine = held
             .and_then(|(id, _)| state.machine(id))
             .or(choices.machine);
@@ -786,6 +829,55 @@ impl Render for NewSessionPage {
                     }),
             )
             .children(overlays)
+    }
+}
+
+/// A sign-in command and a fresh check for the same agent.
+#[derive(IntoElement)]
+struct SignIn {
+    page: EntityId,
+    reason: String,
+    command: &'static str,
+    retry: Button,
+}
+
+impl RenderOnce for SignIn {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id = ElementId::from(("new-session-login-command", self.page));
+        let command = window.use_keyed_state((id, self.command), cx, |_, _| {
+            CommandBox::new(
+                "new-session-login-command",
+                self.command,
+                "Copy command",
+                "Copied",
+                Kind::Box,
+            )
+        });
+        let c = colours(cx);
+        let reason = VisibleText::new(&self.reason);
+        let label = reason.accessible().clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                reason
+                    .element(TextStyle::Text13Strong, c.text, c)
+                    .id("new-session-sign-in")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(div().min_w_0().flex_1().flex_basis(px(160.)).child(command))
+                    .child(self.retry),
+            )
     }
 }
 

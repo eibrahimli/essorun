@@ -2,6 +2,7 @@
 
 use super::{
     AppState, Change, Context, Draft, DraftKey, Key, MachineId, Setting, catalogue::works,
+    start_problem::sign_in_for,
 };
 use crate::{
     conversation::{Ending, Question, Rest, Turn},
@@ -9,7 +10,9 @@ use crate::{
     memory::Attempt,
 };
 use essorun_core::{
-    api::{DeleteReview, NewSession, Problem, Reply, Request, SessionInfo, SessionState},
+    api::{
+        AgentStatus, DeleteReview, NewSession, Problem, Reply, Request, SessionInfo, SessionState,
+    },
     id::Id,
 };
 use futures::{FutureExt, future::BoxFuture, select_biased};
@@ -164,6 +167,20 @@ impl AppState {
     pub fn agent_settings_loading(&self, machine: &MachineId, agent: &str) -> bool {
         self.loading_settings
             .contains(&(machine.clone(), agent.to_owned()))
+    }
+
+    /// Keeps the sign-in command available until a new settings reply arrives.
+    pub fn agent_settings_sign_in(
+        &self,
+        machine: &MachineId,
+        agent: &AgentStatus,
+    ) -> Option<&'static str> {
+        let Err(Failure::Refused(Problem::Other { text })) =
+            self.agent_settings(machine, &agent.id)?
+        else {
+            return None;
+        };
+        sign_in_for(text, agent)
     }
 
     pub fn ask_agent_settings(

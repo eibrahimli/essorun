@@ -63,11 +63,7 @@ impl AppState {
         let command = if connector {
             Some(INSTALL)
         } else if sign_in {
-            match info.agent.as_str() {
-                "codex" => Some("codex login"),
-                "claude-code" => Some("claude auth login"),
-                _ => None,
-            }
+            sign_in_command(&info.agent)
         } else {
             reason
                 .ends_with("Install the right ones with: essorun connectors install.")
@@ -235,12 +231,10 @@ fn offered(
 
 /// Recognises the daemon's agent errors in a failed turn's reason.
 fn start_reason<'a>(reason: &'a str, name: Option<&str>) -> (&'a str, bool, bool, bool) {
-    let checked = name
-        .and_then(|name| reason.strip_prefix(name))
-        .and_then(|rest| rest.strip_prefix(" cannot work on this machine: "));
+    let checked = checked_reason(reason, name);
     let reason = checked.unwrap_or(reason);
     let lower = reason.to_ascii_lowercase();
-    let sign_in = reason.trim_end_matches('.').eq_ignore_ascii_case(SIGN_IN);
+    let sign_in = is_sign_in(reason);
     let connector = lower.starts_with("the connector is not installed in ");
     let agent = checked.is_some()
         || sign_in
@@ -264,6 +258,32 @@ fn start_reason<'a>(reason: &'a str, name: Option<&str>) -> (&'a str, bool, bool
     (reason, agent, sign_in, connector)
 }
 
+/// Finds the sign-in command for an agent refusal.
+pub(super) fn sign_in_for(reason: &str, agent: &AgentStatus) -> Option<&'static str> {
+    if is_sign_in(checked_reason(reason, Some(&agent.name)).unwrap_or(reason)) {
+        sign_in_command(&agent.id)
+    } else {
+        None
+    }
+}
+
+fn checked_reason<'a>(reason: &'a str, name: Option<&str>) -> Option<&'a str> {
+    name.and_then(|name| reason.strip_prefix(name))
+        .and_then(|rest| rest.strip_prefix(" cannot work on this machine: "))
+}
+
+fn is_sign_in(reason: &str) -> bool {
+    reason.trim_end_matches('.').eq_ignore_ascii_case(SIGN_IN)
+}
+
+fn sign_in_command(agent: &str) -> Option<&'static str> {
+    match agent {
+        "codex" => Some("codex login"),
+        "claude-code" => Some("claude auth login"),
+        _ => None,
+    }
+}
+
 fn failed_to_send(text: &str) -> Option<&str> {
     const ONE: &str = "\" was not sent and still waits. It goes to the agent before your next one. Continue to send it now, or cancel to drop it.";
     const MANY: &str = ". They go to the agent before your next one. Continue to send them now, or cancel to drop them.";
@@ -285,6 +305,23 @@ fn failed_to_send(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_settings_refusal_can_give_the_claude_code_login_command() {
+        let agent = AgentStatus {
+            id: "claude-code".into(),
+            name: "Claude Code".into(),
+            problem: None,
+        };
+        assert_eq!(
+            sign_in_for(
+                "Claude Code cannot work on this machine: You are not signed in to this agent on this machine. Sign in with the agent's own program first.",
+                &agent
+            ),
+            Some("claude auth login")
+        );
+        assert_eq!(sign_in_for("The agent did not answer.", &agent), None);
+    }
 
     #[test]
     fn a_failure_while_working_is_not_a_failed_start() {

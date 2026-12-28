@@ -31,6 +31,7 @@ pub(super) struct Choices<'a> {
     pub chosen: bool,
     pub loading: bool,
     pub failure: Option<&'a Failure>,
+    pub sign_in: Option<&'static str>,
     pub changes: Vec<String>,
 }
 
@@ -107,6 +108,7 @@ impl<'a> Choices<'a> {
         let failure = result
             .and_then(|result| result.as_ref().err())
             .filter(|_| !loading);
+        let sign_in = ready.and_then(|(m, a)| state.agent_settings_sign_in(&m.id, a));
 
         let chosen = agent.is_some_and(|agent| {
             [saved.settings.get(&agent.id), remembered.get(&agent.id)]
@@ -164,6 +166,7 @@ impl<'a> Choices<'a> {
             chosen,
             loading,
             failure,
+            sign_in,
             changes,
         }
     }
@@ -173,11 +176,10 @@ impl<'a> Choices<'a> {
         ready_pair(self.machine, self.agent)
     }
 
-    /// Builds the exact selection the user can send after seeing it. Without a choice of
-    /// the user, the agent takes its own model, so nothing has to be waited for.
+    /// Builds the selection the user can send. An agent default needs no model list.
     pub fn target(&self) -> Option<Target> {
         let (machine, agent) = self.pair()?;
-        if self.chosen && (self.loading || self.failure.is_some()) {
+        if self.sign_in.is_some() || self.chosen && (self.loading || self.failure.is_some()) {
             return None;
         }
         let settings = [&self.model, &self.reasoning]
