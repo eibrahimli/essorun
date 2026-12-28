@@ -1,6 +1,6 @@
 //! The stories and job rows used by the drawings.
 
-use super::{Line, Machine, Options, Progress, Story, id, step_id, still_waits};
+use super::{Line, Machine, Options, Progress, Story, id, step_id};
 use crate::{
     clock::{DAY, MINUTE},
     daemon::Job,
@@ -34,7 +34,7 @@ pub fn at(day: u8, time: &str) -> Moment {
 }
 
 pub fn now() -> Moment {
-    at(26, "16:00")
+    at(26, "13:02")
 }
 
 fn ago(minutes: i64) -> Moment {
@@ -403,7 +403,7 @@ fn shop() -> impl Iterator<Item = Row> {
             archived,
             agent: if claude { "claude-code" } else { "codex" },
             changed: at(day, if day == 25 { "12:00" } else { "10:00" }),
-            state: if day == 22 { Failed } else { Ready },
+            state: Ready,
         },
     )
 }
@@ -472,10 +472,10 @@ pub(super) fn machine(mac: bool, options: Options) -> Machine {
                 &row,
                 "The shop adds tax after it applies a discount.",
             ),
-            22 => failed(
+            22 => finished(
                 &mut story,
-                row.changed,
-                "Update the library that handles payments.",
+                &row,
+                "The payment library is up to date. The tests passed.",
             ),
             _ => finished(
                 &mut story,
@@ -868,18 +868,6 @@ fn formatted(story: &mut Story, at: Moment) {
     }
     text(story, at, "```\n\nThe receipt tests passed.");
     story.state(at, Ready, None);
-}
-
-/// The agent did not get the message, so it still waits.
-fn failed(story: &mut Story, at: Moment, message: &str) {
-    user(story, at, message);
-    story.state(at, Working, None);
-    let reason = format!(
-        "The agent did not answer in time while Essorun tried to open a conversation.{}",
-        still_waits(message)
-    );
-    story.state(at, Failed, Some(&reason));
-    story.waiting = Some(message.into());
 }
 
 fn finished(story: &mut Story, row: &Row, answer: &str) {

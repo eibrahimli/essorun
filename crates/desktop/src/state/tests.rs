@@ -149,6 +149,14 @@ fn the_list_expires_earlier_sessions_and_groups_machines_by_project_name() {
         ),
         row(
             &vps.id,
+            "Old failure",
+            SessionState::Failed,
+            Moment(now.0 - 2 * DAY),
+            false,
+            false,
+        ),
+        row(
+            &vps.id,
             "Yesterday",
             SessionState::Ready,
             Moment(now.0 - DAY + 1),
@@ -177,10 +185,10 @@ fn the_list_expires_earlier_sessions_and_groups_machines_by_project_name() {
             .iter()
             .map(|one| one.session.info.title.as_str())
             .collect::<Vec<_>>(),
-        ["Old but open", "Yesterday"]
+        ["Old failure", "Old but open", "Yesterday"]
     );
     let after = catalogue::projects(&machines, &memory, Moment(now.0 + 1));
-    assert_eq!(after[0].sessions.len(), 1);
+    assert_eq!(after[0].sessions.len(), 2);
     let project = catalogue::project_sessions(&machines, "shop");
     assert_eq!(
         (
@@ -188,11 +196,15 @@ fn the_list_expires_earlier_sessions_and_groups_machines_by_project_name() {
             project.earlier.len(),
             project.archived.len()
         ),
-        (1, 1, 1)
+        (1, 2, 1)
     );
     assert_eq!(
         project.earlier[0].files().as_deref(),
         Some("1 file changed")
+    );
+    assert_eq!(
+        project.earlier[1].files().as_deref(),
+        Some("Stopped with an error")
     );
 }
 
@@ -238,6 +250,41 @@ fn long_times_use_hours_and_days_and_another_day_is_named() {
     }
     assert_eq!(clock.time(Moment(DAY * 2 + MINUTE * 252)), "04:12");
     assert_eq!(clock.time(Moment(DAY + MINUTE * 252)), "2 Jan 04:12");
+}
+
+#[test]
+fn a_failed_session_shows_when_it_failed_until_midnight_adds_the_date() {
+    let failed = Moment(DAY + 781 * MINUTE);
+    let clock = Clock::manual(Moment(DAY + 900 * MINUTE), jiff::tz::TimeZone::UTC);
+    let mut machine = Machine::new(MachineId("mac".into()), "Mac".into());
+    let mut row = row(
+        &machine.id,
+        "Fix it",
+        SessionState::Failed,
+        failed,
+        false,
+        false,
+    );
+    row.session.info.changed = clock.now();
+    machine.sessions.insert(row.key.id.clone(), row);
+    let machines = [machine];
+    let needs = catalogue::needs_you(&machines);
+    let [Need::Session(row)] = needs.as_slice() else {
+        panic!("one failed session");
+    };
+    assert_eq!(row.short_time(&clock), "13:01");
+    assert_eq!(needs[0].time(&clock), "failed 13:01");
+    assert_eq!(
+        catalogue::next_change(&machines, &clock),
+        Some(Moment(2 * DAY))
+    );
+    clock.advance(Duration::from_secs(10 * 60 * 60));
+    assert_eq!(row.short_time(&clock), "2 Jan 13:01");
+    assert_eq!(needs[0].time(&clock), "failed 2 Jan 13:01");
+    assert_eq!(
+        catalogue::next_change(&machines, &clock),
+        Some(Moment(3 * DAY))
+    );
 }
 
 #[test]

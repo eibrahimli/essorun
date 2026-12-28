@@ -112,10 +112,11 @@ impl SessionRow {
 
     pub fn needs_you(&self) -> bool {
         !self.session.info.archived
-            && matches!(
-                self.session.info.state,
-                SessionState::NeedsYou | SessionState::Interrupted
-            )
+            && match self.session.info.state {
+                SessionState::NeedsYou | SessionState::Interrupted => true,
+                SessionState::Failed => self.session.info.run.is_none(),
+                _ => false,
+            }
     }
 
     pub fn age(&self, clock: &Clock) -> String {
@@ -123,6 +124,9 @@ impl SessionRow {
     }
 
     pub fn time(&self, clock: &Clock) -> String {
+        if self.session.info.state == SessionState::Failed {
+            return format!("failed {}", clock.time(self.since));
+        }
         let age = || self.age(clock);
         if self.open() {
             match self.session.info.state {
@@ -140,10 +144,14 @@ impl SessionRow {
 
     /// The time without the word that the mark already says.
     pub fn short_time(&self, clock: &Clock) -> String {
-        if self.needs_you() || self.open() && self.session.info.state == SessionState::Working {
-            self.age(clock)
-        } else {
-            self.time(clock)
+        match self.session.info.state {
+            SessionState::Failed => clock.time(self.since),
+            SessionState::NeedsYou | SessionState::Interrupted | SessionState::Working
+                if self.open() =>
+            {
+                self.age(clock)
+            }
+            _ => self.time(clock),
         }
     }
 
@@ -186,6 +194,7 @@ pub enum Need<'a> {
 impl Need<'_> {
     pub fn time(&self, clock: &Clock) -> String {
         match self {
+            Self::Session(row) if row.session.info.state == SessionState::Failed => row.time(clock),
             Self::Session(row) => row.age(clock),
             Self::Run { run, .. } if waits(run) => age(run_time(run), clock.now()),
             Self::Run { run, .. } => {
@@ -286,14 +295,14 @@ pub fn projects<'a>(machines: &'a [Machine], memory: &Memory, now: Moment) -> Ve
                 machines: with_project,
                 folded: memory.folded.contains(name),
                 sessions: sessions
-                    .open
-                    .into_iter()
-                    .chain(
-                        sessions
-                            .earlier
-                            .into_iter()
-                            .filter(|row| now.0.saturating_sub(row.session.info.changed.0) < DAY),
-                    )
+                    .earlier
+                    .iter()
+                    .copied()
+                    .filter(|row| row.needs_you())
+                    .chain(sessions.open)
+                    .chain(sessions.earlier.iter().copied().filter(|row| {
+                        !row.needs_you() && now.0.saturating_sub(row.session.info.changed.0) < DAY
+                    }))
                     .collect(),
             }
         })
@@ -367,10 +376,11 @@ pub fn next_change(machines: &[Machine], clock: &Clock) -> Option<Moment> {
         .filter_map(|row| {
             let info = &row.session.info;
             let working = info.state == SessionState::Working;
-            if row.needs_you() || working && row.open() && info.run.is_none() {
-                Some(next_minute(row.since, now))
+            if row.open() {
+                (row.needs_you() || working && info.run.is_none())
+                    .then(|| next_minute(row.since, now))
             } else {
-                (info.run.is_none() && !info.archived && !row.open())
+                (info.run.is_none() && !info.archived && !row.needs_you())
                     .then(|| Moment(info.changed.0.saturating_add(DAY)))
             }
         })

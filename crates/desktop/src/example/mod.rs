@@ -1268,7 +1268,7 @@ fn refuse(fault: Option<Fault>) -> Option<Result<Reply>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{clock::MINUTE, memory::Memory, state::Need};
+    use crate::{memory::Memory, state::Need};
 
     #[test]
     fn checked_delete_rename_and_seen_respect_a_cut_or_silent_line() {
@@ -1452,8 +1452,10 @@ mod tests {
         assert_eq!(shop.open[2].files().as_deref(), Some("11 files changed"));
         assert_eq!(shop.earlier[1].time(&clock), "Yesterday");
         assert_eq!(
-            crate::state::drawing_next_job(&machines),
-            Some(Moment(now().0 + 60 * MINUTE))
+            crate::state::drawing_next_job(&machines)
+                .map(|at| clock.time(at))
+                .as_deref(),
+            Some("17:00")
         );
     }
 }

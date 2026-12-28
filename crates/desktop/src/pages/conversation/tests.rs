@@ -54,6 +54,11 @@ fn failed_start_matches_the_drawing_and_retry_sends_the_existing_message() {
             );
         }
         assert!(window.try_find("problem-command").is_some());
+        assert!(
+            window
+                .try_find("need-session-vps-0000000000000090")
+                .is_some()
+        );
         assert_eq!(window.find("retry").role(), Some(Role::Button));
         for _ in 0..32 {
             if window.find("retry").focused() == Some(true) {
@@ -66,6 +71,11 @@ fn failed_start_matches_the_drawing_and_retry_sends_the_existing_message() {
     });
     talk.frame(|window, cx| {
         assert!(window.try_find("agent-start-problem").is_none());
+        assert!(
+            window
+                .try_find("need-session-vps-0000000000000090")
+                .is_none()
+        );
         assert_eq!(
             state.read(cx).session(&key).unwrap().session.info.state,
             SessionState::Working
@@ -916,9 +926,17 @@ const WAITS: &str = "You stopped the agent. The message \"Test it\" was not sent
 #[test]
 fn only_the_newest_rest_offers_to_continue_and_only_until_it_is_sent() {
     let mut talk = Talk::open(session(22));
+    let rest_with_message = |talk: &mut Talk| {
+        talk.app
+            .example
+            .machine(&talk.key.machine)
+            .unwrap()
+            .leave_waiting(&talk.key.id, "Test it");
+        talk.rest(WAITS);
+    };
     talk.add([Item::Notice { text: WAITS.into() }]);
     assert!(!talk.shows("continue"));
-    talk.rest(WAITS);
+    rest_with_message(&mut talk);
     assert!(talk.shows("continue"));
     let state = talk.app.state.clone();
     let key = talk.key.clone();
@@ -931,7 +949,7 @@ fn only_the_newest_rest_offers_to_continue_and_only_until_it_is_sent() {
     talk.app.advance(Duration::from_secs(4));
 
     // The same can happen again later, and another message ends it too.
-    talk.rest(WAITS);
+    rest_with_message(&mut talk);
     assert!(talk.shows("drop"));
     talk.click("drop");
     assert!(!talk.shows("drop"));

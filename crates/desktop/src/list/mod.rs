@@ -365,6 +365,9 @@ impl List {
             symbol.clone(),
         )
         .detail(detail)
+        .when(!nested && info.state == SessionState::Failed, |element| {
+            element.spoken_detail(row.short_time(self.state.read(cx).clock()))
+        })
         .nested(nested)
         .quiet(!row.open() && info.state != SessionState::Failed)
         .selected(nested && self.selected.as_ref() == Some(&row.key))
@@ -506,7 +509,7 @@ impl List {
                 let job = machine.and_then(|machine| machine.job_of(info));
                 let title = job.map_or(&info.title, |job| &job.info.job.name).clone();
                 let detail = match id {
-                    Row::Need(_) => row.age(state.clock()),
+                    Row::Need(_) => Need::Session(row).time(state.clock()),
                     _ => machine.map_or_else(String::new, |machine| machine.name.clone()),
                 };
                 div()

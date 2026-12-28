@@ -19,6 +19,8 @@ const STYLES: &str = "project-session-vps-0000000000000006";
 const LOGIN: &str = "project-session-vps-0000000000000001";
 const PDF: &str = "project-session-vps-0000000000000004";
 const LOGIN_NEED: &str = "need-session-vps-0000000000000001";
+const FAILED_NEED: &str = "need-session-vps-0000000000000090";
+const FAILED_PROJECT: &str = "project-session-vps-0000000000000090";
 
 fn app() -> DesktopTest {
     DesktopTest::open(Theme::Dark, 1440., 900., app::drawn_memory(), false)
@@ -420,6 +422,99 @@ fn a_job_that_waits_is_shown_with_its_name_and_opens_its_conversation() {
                 app.state.read(cx).tabs().active_part().active(),
                 &Tab::Session(vps("0000000000000220"))
             );
+        });
+    }
+}
+
+fn add_failed_session(app: &mut DesktopTest) -> Key {
+    let key = example::key(Scene::SignIn);
+    app.example
+        .machine(&key.machine)
+        .unwrap()
+        .show_sign_in_problem();
+    app.hidden.update(|_, _| {});
+    key
+}
+
+#[test]
+fn a_failed_session_fits_the_drawing_and_stays_until_a_new_message_arrives() {
+    let mut app = app();
+    let key = add_failed_session(&mut app);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("needs-you").label(), Some("Needs you 5"));
+        for (id, y) in [
+            (FAILED_NEED, 106.),
+            (LOGIN_NEED, 134.),
+            ("run-0000000000000120", 190.),
+            ("project-shop", 325.),
+            (FAILED_PROJECT, 353.),
+            (LOGIN, 381.),
+        ] {
+            let bounds = window.find(id).bounds();
+            assert!((bounds.top() - px(y)).abs() <= px(1.), "{id}: {bounds:?}");
+            assert_eq!(bounds.left(), px(6.));
+            assert_eq!(bounds.size, size(px(252.), px(28.)));
+        }
+        assert!(
+            window
+                .try_find("need-session-vps-0000000000000220")
+                .is_none()
+        );
+        let failed = window.find(FAILED_NEED);
+        assert_eq!(failed.label(), Some("Show the right month"));
+        assert_eq!(failed.description(), Some("Failed, 13:01"));
+        window.click(FAILED_NEED, cx);
+    });
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            app.state.read(cx).tabs().active_part().active(),
+            &Tab::Session(key.clone())
+        );
+        assert_eq!(window.find(FAILED_PROJECT).selected(), Some(true));
+        assert_eq!(window.find("needs-you").label(), Some("Needs you 5"));
+        window.click("message-box", cx);
+        window.input("Check the year as well.", cx);
+        assert!(window.try_find(FAILED_NEED).is_some());
+        window.press("enter", cx);
+    });
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            app.state.read(cx).session(&key).unwrap().session.info.state,
+            SessionState::Working
+        );
+        assert!(window.try_find(FAILED_NEED).is_none());
+        assert!(window.try_find(FAILED_PROJECT).is_some());
+    });
+}
+
+#[test]
+fn a_failed_session_leaves_both_lists_when_archived_or_deleted() {
+    for archive in [true, false] {
+        let mut app = app();
+        let key = add_failed_session(&mut app);
+        if archive {
+            app.hidden.update(|window, cx| {
+                window.render_frame(cx);
+                window.right_click(FAILED_NEED, cx);
+                window.click("archive-session", cx);
+            });
+        } else {
+            open_delete(&mut app, FAILED_NEED);
+            confirm_when_ready(&mut app, true);
+        }
+        app.hidden.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(FAILED_NEED).is_none());
+            assert!(window.try_find(FAILED_PROJECT).is_none());
+            let state = app.state.read(cx);
+            if archive {
+                assert!(state.session(&key).unwrap().session.info.archived);
+            } else {
+                assert!(state.session(&key).is_none());
+            }
         });
     }
 }
