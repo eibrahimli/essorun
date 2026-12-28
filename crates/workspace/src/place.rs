@@ -723,6 +723,40 @@ pub async fn commit(
     Ok(Some(new))
 }
 
+pub async fn matches_run_commit(
+    project: &Project,
+    workspace: &Workspace,
+    commit: &str,
+) -> Result<bool> {
+    let folder = real(&workspace.folder)?;
+    if folder != workspace.folder || !folder.symlink_metadata()?.is_dir() {
+        return Err(not_ours(workspace));
+    }
+    let own = find(project, workspace)?;
+    must_be_settled(&own, workspace)?;
+    if is_sparse(&own).await? {
+        return Err(other("the workspace is a sparse checkout".into()));
+    }
+    let git = Git::local(&own);
+    if git.commit_of("HEAD").await?.as_deref() != Some(commit) {
+        return Ok(false);
+    }
+    let args = [
+        "diff-index",
+        "--cached",
+        "--name-only",
+        "--no-ext-diff",
+        "--ignore-submodules=none",
+        "-z",
+        commit,
+        "--",
+    ];
+    if !git.run("read the index", &args).await?.is_empty() {
+        return Ok(false);
+    }
+    stage::matches_commit(project, &folder, &own, commit).await
+}
+
 fn not_on_branch(workspace: &Workspace) -> Error {
     let branch = &workspace.branch;
     Error::Git {

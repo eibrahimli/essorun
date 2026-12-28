@@ -56,7 +56,7 @@ Give one or more options. The command prints the saved settings. The project kee
 
 Each session or job run keeps the settings that were saved when it started. That includes a session still waiting for its workspace or running setup. A ready workspace keeps its files and branch. The next session or run uses the new settings.
 
-A run keeps its check command for every attempt, including `job retry` and after a daemon restart. A run that publishes still uses its saved remote and pull request base. Essorun checks the remote's current Git settings for that run before pushing or opening a pull request. On upgrade, existing sessions and runs take the project settings saved at that time and keep any publishing destination they already saved.
+A run keeps its saved check command across attempts and daemon restarts. [`job retry`](#plan-a-job) saves the project's current check command for that run. A run that publishes uses its saved remote and pull request base. Essorun checks the remote's current Git settings for that run before pushing or opening a pull request. On upgrade, existing sessions and runs take the project settings saved at that time and keep any publishing destination they already saved.
 
 The warning before deletion counts commits that no other local or remote-tracking branch contains. It also counts changed files in the workspace. For a pushed branch, job removal checks the saved destination against the project's current Git settings. If it cannot verify that the branch is safe to remove, it leaves it on the remote.
 
@@ -128,8 +128,8 @@ essorun runs nightly
 | Start a run now | `essorun job run nightly` |
 | Start no new runs for a while | `essorun job pause nightly` |
 | Go on with it | `essorun job resume nightly` |
-| Repeat the last step of the newest run, for example when `gh` was not signed in | `essorun job retry nightly` |
-| Repeat the last step of another run, also when its job is removed | `essorun job retry 4f7a` |
+| Retry the newest run, for example after all checks failed or when `gh` was not signed in | `essorun job retry nightly` |
+| Retry another run, also when its job is removed | `essorun job retry 4f7a` |
 | Stop a run that works | `essorun cancel 4f7a` |
 | Let a stopped or interrupted run go on | `essorun continue 4f7a` |
 | Remove the job and stop its active run | `essorun job remove nightly` |
@@ -148,7 +148,15 @@ A run and its session have the same id. `essorun runs` and `essorun list` show i
 
 Once `cancel` answers, you can change files by hand. Those edits go into the commit when the run goes on. If the work was already committed, the history says so, and later edits stay in the workspace. You can also commit by hand in the workspace of the run. Finish every merge or rebase there before the run goes on. Do not take commits back or change them (`git reset`, `git commit --amend`) until the run is over, because Essorun can then no longer tell for every file what is work.
 
-`job retry` repeats a failed commit, push or pull request. When the commit failed and the job has a check, it begins with the check. When you stopped a run during the push, the branch or the pull request may already be there. `job retry` looks for both and never makes a second one.
+`job retry` saves the project's current check command when the retry starts. If all three checks failed and Essorun saved a commit, retry runs one check on that commit. The agent stays closed. If the check fails, the history shows its output and you can retry again. If it passes, the run finishes as checked. If the command was removed, the run finishes without a check. In either finished case, Essorun publishes the saved commit when the job asks for a pull request.
+
+The workspace for a repeated check must be on the run's branch at its saved commit, with a matching index and files. Ignored files such as `node_modules` can stay. Save any later work elsewhere and restore the workspace before retrying. Leave the workspace alone while the check runs. Files the check writes stay in the workspace. If you stop the repeated check or the daemon restarts during it, run `job retry` again.
+
+Runs saved by an older daemon can use this retry when their record includes the failed checks and the saved commit.
+
+After a failed commit, a job that asks for a check runs the current command before committing. If the command is missing, the work is committed without a check. If the run already failed for another reason, such as the agent running out of time, the retry repeats the commit and keeps that failure. If Essorun finds the commit already saved, it uses the saved check result for that commit.
+
+A retry of a push or pull request uses the saved commit and its check result. When you stopped a run during the push, the branch or the pull request may already be there. `job retry` looks for both and never makes a second one.
 
 Essorun pushes only the commit that it made itself. When you committed something by hand in the workspace of the run, push the branch yourself, and then use `job retry`.
 

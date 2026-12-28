@@ -34,7 +34,7 @@ pub enum Started {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Details {
     pub info: SessionInfo,
-    /// The project settings saved when the session was created.
+    /// Project settings saved at creation. A job retry refreshes the check command.
     pub project: ProjectSettings,
     /// `None` until the workspace is completely ready.
     pub start_commit: Option<String>,

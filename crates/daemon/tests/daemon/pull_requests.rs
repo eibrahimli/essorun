@@ -12,7 +12,7 @@ use crate::{
 };
 
 #[test]
-fn a_project_change_keeps_the_running_jobs_check_and_publish_target() {
+fn a_retry_uses_the_new_check_and_keeps_the_publish_target() {
     let check = "echo old >> checks; test -f fixed || { echo 'write fixed yes'; exit 7; }";
     let mut jobs = Jobs::new(Some(check), json!({}));
     let mut job = pull_request("write new x\nask Ready?");
@@ -46,11 +46,15 @@ fn a_project_change_keeps_the_running_jobs_check_and_publish_target() {
     assert_eq!(std::fs::read_to_string(&checks).unwrap(), "old\nold\n");
     assert!(info.workspace.join("fixed").exists());
     std::fs::remove_file(lock).unwrap();
-    jobs.machine.restart();
-    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    jobs.machine.stop();
+    jobs.machine.start_and_die_at("checking");
+    jobs.machine.wait_until_answers();
+    drop(send(&jobs, &Request::RetryRun { run: failed.id }));
+    jobs.machine.wait_until_dead();
+    jobs.machine.start();
     let finished = jobs.wait_for(&job, RunState::Finished);
     assert_eq!(finished.pull_request.as_deref(), Some(PULL));
-    assert_eq!(std::fs::read_to_string(&checks).unwrap(), "old\nold\nold\n");
+    assert_eq!(std::fs::read_to_string(&checks).unwrap(), "new\n");
     let pull: serde_json::Value = serde_json::from_str(&jobs.read("pull-text")).unwrap();
     assert_eq!(pull["base"], "main");
 
@@ -556,8 +560,9 @@ fn removing_a_job_does_not_delete_a_branch_pushed_by_hand() {
 
 #[test]
 fn a_push_that_fails_is_tried_again_by_the_user() {
-    let jobs = Jobs::new(None, json!({}));
-    let job = pull_request("write new x");
+    let jobs = Jobs::new(Some("true"), json!({}));
+    let mut job = pull_request("write new x");
+    job.check = true;
     jobs.add(&job);
     jobs.git(&["fetch", "--quiet", "origin"]);
     let remote = jobs.machine.home().join("remote.git");
@@ -575,12 +580,24 @@ fn a_push_that_fails_is_tried_again_by_the_user() {
     // The commit stays.
     assert_eq!(jobs.files(&run), ["new"]);
 
+    assert!(matches!(
+        jobs.machine.ask(Request::ChangeProject(ChangeProject {
+            project: job.project.clone(),
+            check: Edit::Set("false".into()),
+            ..Default::default()
+        })),
+        Reply::Project(_)
+    ));
     std::fs::rename(&away, &remote).unwrap();
     assert!(matches!(jobs.retry(&run), Reply::Run(_)));
-    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
-    assert_eq!(run.pull_request.as_deref(), Some(PULL));
+    let finished = jobs.wait_for(&job, RunState::Finished);
+    assert_eq!(finished.commit, run.commit);
+    assert_eq!(finished.pull_request.as_deref(), Some(PULL));
     assert_eq!(jobs.pushed().len(), 1);
-    assert_eq!(jobs.retry(&run), Reply::Problem(Problem::NothingToRetry));
+    assert_eq!(
+        jobs.retry(&finished),
+        Reply::Problem(Problem::NothingToRetry)
+    );
     assert_eq!(jobs.machine.messages().len(), 1);
 }
 
@@ -912,13 +929,22 @@ fn a_commit_by_hand_is_not_published() {
     assert_eq!(run.pull_request.as_deref(), Some(PULL));
 }
 
-/// A push fails, the user talks with the agent about something else, and then the
+/// A pull request fails, the user talks with the agent about something else, and then the
 /// last step is tried again. The talk is private.
 #[test]
 fn a_pull_request_holds_nothing_that_was_said_after_the_run() {
-    let jobs = Jobs::new(None, json!({}));
-    let job = pull_request("write new x\nsay I wrote new");
+    let jobs = Jobs::new(Some("true"), json!({}));
+    let mut job = pull_request("write new x\nsay I wrote new");
+    job.check = true;
     jobs.add(&job);
+    assert!(matches!(
+        jobs.machine.ask(Request::ChangeProject(ChangeProject {
+            project: job.project.clone(),
+            check: Edit::Remove,
+            ..Default::default()
+        })),
+        Reply::Project(_)
+    ));
     let says = jobs.write("gh-says", "To get started, please run:  gh auth login\n");
     jobs.set_clock(15);
     let run = jobs.wait_for(&job, RunState::Failed);
@@ -926,9 +952,26 @@ fn a_pull_request_holds_nothing_that_was_said_after_the_run() {
     jobs.machine.say(&session, "say the password is hunter2");
     jobs.machine.wait_for_word(&session, "hunter2");
     jobs.machine.wait_for(&session, SessionState::Ready);
+    assert!(matches!(
+        jobs.machine.ask(Request::ChangeProject(ChangeProject {
+            project: job.project.clone(),
+            check: Edit::Set("echo ran > late-check; false".into()),
+            ..Default::default()
+        })),
+        Reply::Project(_)
+    ));
     std::fs::remove_file(says).unwrap();
     assert!(matches!(jobs.retry(&run), Reply::Run(_)));
-    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    let finished = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(finished.commit, run.commit);
+    assert!(
+        !jobs
+            .machine
+            .info(&session)
+            .workspace
+            .join("late-check")
+            .exists()
+    );
     let text = jobs.read("pull-text");
     assert!(!text.contains("hunter2"), "{text}");
     assert!(text.contains("I wrote new"), "{text}");

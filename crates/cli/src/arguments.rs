@@ -278,8 +278,7 @@ pub enum JobCommand {
         #[arg(long)]
         anyway: bool,
     },
-    /// Repeat the last step of a failed run: the commit, the push or the pull
-    /// request. After a failed commit, the check of the project comes first
+    /// Retry a failed step. If all checks failed, check the saved commit once
     Retry {
         /// The name of the job, or the first letters of a run
         job: String,

@@ -58,6 +58,15 @@ pub trait Workspaces: Send + Sync {
         after_setup: bool,
     ) -> Later<'a, ()>;
 
+    fn matches_run_commit<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        commit: &'a str,
+    ) -> Later<'a, bool> {
+        Box::pin(project.matches_run_commit(workspace, commit))
+    }
+
     fn resume_work<'a>(&'a self, project: &'a Project, workspace: &'a Workspace)
     -> Later<'a, bool>;
 

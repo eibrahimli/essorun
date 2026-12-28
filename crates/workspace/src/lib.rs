@@ -259,6 +259,11 @@ impl Project {
         place::changed_files(self, workspace, own_checkout).await
     }
 
+    /// Checks the branch, index and non-ignored files against the run's saved commit.
+    pub async fn matches_run_commit(&self, workspace: &Workspace, commit: &str) -> Result<bool> {
+        place::matches_run_commit(self, workspace, commit).await
+    }
+
     /// Commits changes on the workspace branch as the user of this machine.
     /// Uses saved work when there is a picture of the run. Copied files and
     /// nested Git projects are left out. Returns `None` when nothing changed.

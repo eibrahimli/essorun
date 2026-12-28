@@ -20,8 +20,8 @@
 //!   GitHub itself refuses a second one for the same branch.
 //!
 //! "Try again" of the user goes the same way. After a failed commit, a run with a
-//! check begins with the check again: the user can have changed the work since then,
-//! and nothing may be called checked that was not.
+//! check begins with the project's current check command: the user can have
+//! changed the work or the command since then.
 //!
 //! # What a pull request holds
 //!
@@ -69,7 +69,7 @@ const NOT_CHECKED: Outcome = Outcome {
 enum Work {
     Nothing,
     Something,
-    /// The run has its commit already. So its work was checked before.
+    /// The run has its commit already. It keeps its saved outcome.
     Committed,
 }
 
@@ -145,16 +145,24 @@ impl Session {
             .look_up(|store, id| store.run(id))
             .await
             .map_err(|_| "the run could not be read")?;
-        if !run.is_some_and(|run| {
-            run.info.state == waiting
-                && matches!(run.again, Some(RunState::Checking | RunState::Committing))
-        }) {
+        let Some(run) = run.filter(|run| run.info.state == waiting) else {
             return Ok(());
+        };
+        let repeating =
+            waiting == RunState::Failed && run.again.is_none() && run.can_repeat_check();
+        if !repeating && !matches!(run.again, Some(RunState::Checking | RunState::Committing)) {
+            return Ok(());
+        }
+        if repeating {
+            self.close_agent().await;
         }
         let details = self
             .details()
             .await
             .map_err(|_| "the session could not be read")?;
+        if repeating {
+            return self.verify_repeated_check(&run, &details).await;
+        }
         let reused = self.resume_work(&details).await?;
         self.note_last_picture(reused);
         self.flush()
@@ -306,7 +314,12 @@ impl Session {
     /// The run is stopped in the step in which it is. The text is there when the user
     /// cannot continue, but let the step be done again. `None` for a normal session.
     pub(super) fn stopped_step(&self, reason: &str) -> Option<(RunChange, Option<String>)> {
-        let state = self.run.as_ref()?.info.state;
+        let run = self.run.as_ref()?;
+        let state = run.info.state;
+        if state == RunState::Checking && run.can_repeat_check() {
+            let step = RunChange::because(RunState::Failed, reason);
+            return Some((step, Some(words::retry(&self.id))));
+        }
         let (end, how) = match state {
             RunState::Committing => (RunState::Failed, Some(words::retry(&self.id))),
             RunState::Pushing => {
@@ -363,6 +376,65 @@ impl Session {
             .unwrap_or_else(|_| Err("it was not carried out".into())))
     }
 
+    async fn verify_repeated_check(&self, run: &Run, details: &Details) -> Result<(), String> {
+        let how = "First save your changes elsewhere, then restore the workspace to the saved run commit and try again.";
+        let commit = run
+            .info
+            .commit
+            .as_deref()
+            .ok_or("the run has no saved commit")?;
+        let workspace = workspace_of(details);
+        let check = async {
+            let _git = self.git.lock().await;
+            let project = open_saved_project(&self.hub, &details.project, Needs::Nothing)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.hub
+                .workspaces
+                .matches_run_commit(&project, &workspace, commit)
+                .await
+                .map_err(|error| error.to_string())
+        };
+        match self.hub.watched(&self.id, check).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!(
+                "The workspace does not match the saved run commit. {how}"
+            )),
+            Err(error) => Err(format!(
+                "Essorun could not verify the saved run commit. {} {how}",
+                words::sentence(&error)
+            )),
+        }
+    }
+
+    fn repeated_check_failed(&self, reason: String) -> Change {
+        let text = format!("{reason} {}", words::retry(&self.id));
+        Change::because(SessionState::Failed, text)
+            .with_run(RunChange::because(RunState::Failed, reason))
+    }
+
+    fn repeated_check_end(run: &Run, state: RunState, text: &str) -> Change {
+        let outcome = Outcome {
+            state,
+            reason: None,
+        };
+        if run
+            .settings
+            .as_ref()
+            .is_some_and(|job| job.result == JobResult::PullRequest)
+        {
+            let mut next = RunChange::to(RunState::Pushing);
+            next.outcome = Some(outcome);
+            Change::because(SessionState::Working, text).with_run(next)
+        } else {
+            let mut end = Self::end(&outcome, None, text);
+            if let Some(step) = &mut end.run {
+                step.outcome = Some(outcome);
+            }
+            end
+        }
+    }
+
     /// Runs the check command of the project in the fence.
     async fn check(&mut self, run: &Run) -> Result<(), Break> {
         point("checking");
@@ -370,28 +442,43 @@ impl Session {
         self.close_agent().await;
         self.wait_for_place().await?;
         let details = self.details().await?;
-        match self.look_at_work(&details).await? {
-            Ok(Work::Something) => {}
-            Ok(Work::Nothing) => {
-                self.step(Self::nothing_changed()).await?;
-                return self.note_left_out(&details, None).await;
+        let repeating = run.can_repeat_check();
+        if repeating {
+            if let Err(reason) = self.verify_repeated_check(run, &details).await {
+                return self.step(self.repeated_check_failed(reason)).await;
             }
-            Ok(Work::Committed) => {
-                let text = "The work is committed already.";
-                let end = run.outcome.clone().unwrap_or(NOT_CHECKED);
-                let next = Self::commit_and_end(end.state, end.reason, text);
-                return self.step(next).await;
-            }
-            Err(reason) => {
-                log::session(&self.id, "nobody could see what the agent changed");
-                let reason = words::sentence(&reason);
-                let reason = format!("Essorun could not see what the agent changed. {reason}");
-                self.reopen_after_failure(&details).await;
-                return self.step(self.failed_at(RunState::Checking, reason)).await;
+        } else {
+            match self.look_at_work(&details).await? {
+                Ok(Work::Something) => {}
+                Ok(Work::Nothing) => {
+                    self.step(Self::nothing_changed()).await?;
+                    return self.note_left_out(&details, None).await;
+                }
+                Ok(Work::Committed) => {
+                    let text = "The work is committed already.";
+                    let end = run.outcome.clone().unwrap_or(NOT_CHECKED);
+                    let next = Self::commit_and_end(end.state, end.reason, text);
+                    return self.step(next).await;
+                }
+                Err(reason) => {
+                    log::session(&self.id, "nobody could see what the agent changed");
+                    let reason = words::sentence(&reason);
+                    let reason = format!("Essorun could not see what the agent changed. {reason}");
+                    self.reopen_after_failure(&details).await;
+                    return self.step(self.failed_at(RunState::Checking, reason)).await;
+                }
             }
         }
         point("work-closed");
         let Some(command) = &details.project.check else {
+            if repeating {
+                let next = Self::repeated_check_end(
+                    run,
+                    RunState::FinishedNotChecked,
+                    "The project has no check command.",
+                );
+                return self.step(next).await;
+            }
             let next = Self::commit_and_end(
                 RunState::FinishedNotChecked,
                 None,
@@ -399,6 +486,11 @@ impl Session {
             );
             return self.step(next).await;
         };
+        if repeating {
+            self.collector.push(notice(format!(
+                "Essorun repeats the check with \"{command}\"."
+            )));
+        }
         let (hub, longest) = (self.hub.clone(), self.hub.limits.check);
         let (check, info) = (command.clone(), details.info.clone());
         let (stop, stopped) = oneshot::channel();
@@ -444,6 +536,14 @@ impl Session {
         let (how, output) = match outcome {
             Ok(outcome) => match outcome.ended {
                 Ended::Well => {
+                    if repeating {
+                        let next = Self::repeated_check_end(
+                            run,
+                            RunState::Finished,
+                            "The repeated check passed.",
+                        );
+                        return self.step(next).await;
+                    }
                     let text = "The check passed. The work is committed now.";
                     let next = Self::commit_and_end(RunState::Finished, None, text);
                     return self.step(next).await;
@@ -462,18 +562,31 @@ impl Session {
             Err(reason) => {
                 log::session(&self.id, "the check could not run");
                 let reason = format!("The check could not run: {}.", reason.trim_end_matches('.'));
+                if repeating {
+                    return self.step(self.repeated_check_failed(reason)).await;
+                }
                 let text = format!("{reason} The work is committed now.");
                 let next = Self::commit_and_end(RunState::Failed, Some(reason), text);
                 return self.step(next).await;
             }
         };
+        if repeating {
+            self.collector
+                .push(notice(words::check_output(command, &how, &output)));
+            return self
+                .step(self.repeated_check_failed("The repeated check failed.".into()))
+                .await;
+        }
         let is_last = run.failed_checks + 1 >= MOST_CHECKS;
         let mut next = if is_last {
             self.collector
                 .push(notice(words::check_output(command, &how, &output)));
-            let reason = format!("The check failed {MOST_CHECKS} times.");
-            let text = format!("{reason} The work is committed now.");
-            Self::commit_and_end(RunState::Failed, Some(reason), text)
+            let outcome = Outcome::checks_failed(MOST_CHECKS);
+            let text = format!(
+                "{} The work is committed now.",
+                outcome.reason.as_deref().unwrap_or_default()
+            );
+            Self::commit_and_end(outcome.state, outcome.reason, text)
         } else {
             let opens = self.open_work(&details);
             if let Err(reason) = self.patiently(opens).await? {
@@ -524,7 +637,11 @@ impl Session {
             Ok(None) if is_good => Self::nothing_changed(),
             Ok(None) => Self::end(&outcome, None, "Nothing was changed."),
             Ok(Some(commit)) => {
-                let where_it_is = words::committed(&details.info.branch, commit);
+                let mut where_it_is = words::committed(&details.info.branch, commit);
+                if run.failed_checks > 0 && outcome == Outcome::checks_failed(run.failed_checks) {
+                    where_it_is.push(' ');
+                    where_it_is.push_str(&words::retry(&self.id));
+                }
                 let mut next = if is_good && job.result == JobResult::PullRequest {
                     let text = format!("{where_it_is} The branch goes to the remote now.");
                     Change::because(SessionState::Working, text)

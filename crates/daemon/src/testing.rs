@@ -159,6 +159,15 @@ impl Agents for FakeAgents {
 pub struct PlainWorkspaces;
 
 impl Workspaces for PlainWorkspaces {
+    fn matches_run_commit<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        commit: &'a str,
+    ) -> Later<'a, bool> {
+        Box::pin(without_fence(project.matches_run_commit(workspace, commit)))
+    }
+
     fn create<'a>(
         &'a self,
         project: &'a Project,

@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use essorun_core::{
     api::{
-        Item, JobInfo, JobResult, JobSettings, Moment, Problem, ProjectSettings, Reply, Request,
-        RunInfo, RunState, SessionState,
+        ChangeProject, Edit, Item, JobInfo, JobResult, JobSettings, Moment, Problem,
+        ProjectSettings, Reply, Request, RunInfo, RunState, SessionState,
     },
     id::Id,
     schedule::{Repeat, Schedule},
@@ -653,8 +653,150 @@ fn after_the_third_failed_check_the_work_is_kept_but_not_sent() {
     assert_eq!(jobs.files(&run), ["new"]);
     assert_eq!(jobs.machine.messages().len(), 3);
     assert_eq!((jobs.pushed().len(), run.pull_request.as_ref()), (0, None));
-    // There is nothing that could be tried again.
-    assert_eq!(jobs.retry(&run), Reply::Problem(Problem::NothingToRetry));
+    let id = run.session.as_ref().unwrap();
+    let workspace = jobs.machine.info(id).workspace;
+    let change = |check| {
+        assert!(matches!(
+            jobs.machine.ask(Request::ChangeProject(ChangeProject {
+                project: job.project.clone(),
+                check,
+                ..Default::default()
+            })),
+            Reply::Project(_)
+        ));
+    };
+    // The same command gets one more try, with no more help from the agent.
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    assert_eq!(failed.commit, run.commit);
+    let story = jobs.machine.story(id).join("\n");
+    assert!(story.contains("The repeated check failed"), "{story}");
+    assert!(story.contains("Its output:\nno"), "{story}");
+    assert_eq!(jobs.machine.messages().len(), 3);
+
+    let check = "echo changed > new; echo check > check-output";
+    change(Edit::Set(check.into()));
+    std::fs::write(workspace.join("local-work"), "keep this").unwrap();
+    let refused = jobs.retry(&failed);
+    assert!(matches!(refused, Reply::Problem(problem)
+        if problem.to_string().contains("save your changes elsewhere")));
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("local-work")).unwrap(),
+        "keep this"
+    );
+    std::fs::remove_file(workspace.join("local-work")).unwrap();
+
+    let commit = run.commit.as_deref().unwrap();
+    let tracked = workspace.join("new");
+    let original = std::fs::read(&tracked).unwrap();
+    std::fs::write(&tracked, "staged work").unwrap();
+    git(&workspace, &["add", "new"]);
+    std::fs::write(&tracked, original).unwrap();
+    assert!(matches!(jobs.retry(&failed), Reply::Problem(_)));
+    git(&workspace, &["reset", "--hard", commit]);
+    git(
+        &workspace,
+        &["commit", "--allow-empty", "-m", "sample work"],
+    );
+    assert!(matches!(jobs.retry(&failed), Reply::Problem(_)));
+    git(&workspace, &["reset", "--hard", commit]);
+    std::fs::write(workspace.join(".env"), "sample").unwrap();
+    assert_eq!(
+        jobs.machine.ask(Request::Archive {
+            session: id.clone()
+        }),
+        Reply::Done
+    );
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    let finished = jobs.wait_for(&job, RunState::Finished);
+    assert_eq!(finished.commit, run.commit);
+    assert_eq!(finished.pull_request.as_deref(), Some(PULL));
+    assert_eq!(jobs.files(&finished), ["new"]);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("new")).unwrap(),
+        "changed\n"
+    );
+    assert_eq!(jobs.machine.messages().len(), 3);
+    let story = jobs.machine.story(id).join("\n");
+    assert!(
+        story.contains(check) && story.contains("The repeated check passed"),
+        "{story}"
+    );
+}
+
+#[test]
+fn retry_of_an_exhausted_check_can_finish_unchecked_after_job_removal() {
+    let jobs = Jobs::new(Some("false"), json!({}));
+    let mut job = job("write new x");
+    job.check = true;
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    assert!(matches!(
+        jobs.machine.ask(Request::RemoveJob {
+            job: job.id,
+            delete_here: false,
+            delete_pushed: false,
+            anyway: true,
+            agreed: vec![]
+        }),
+        Reply::JobRemoved(_)
+    ));
+    assert!(matches!(
+        jobs.machine.ask(Request::ChangeProject(ChangeProject {
+            project: job.project,
+            check: Edit::Remove,
+            ..Default::default()
+        })),
+        Reply::Project(_)
+    ));
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    jobs.machine.wait_for(&id, SessionState::Ready);
+    let story = jobs.machine.story(&id).join("\n");
+    assert!(story.contains("It was not checked"), "{story}");
+    assert_eq!(jobs.machine.messages().len(), 3);
+}
+
+#[test]
+fn a_stopped_or_interrupted_repeated_check_waits_for_another_retry() {
+    let mut jobs = Jobs::new(Some("false"), json!({}));
+    let mut job = job("write new x");
+    job.check = true;
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    let workspace = jobs.machine.info(&id).workspace;
+    assert!(matches!(
+        jobs.machine.ask(Request::ChangeProject(ChangeProject {
+            project: job.project.clone(),
+            check: Edit::Set("echo started >> .env; sleep 300".into()),
+            ..Default::default()
+        })),
+        Reply::Project(_)
+    ));
+    let started = |count| {
+        eventually("the repeated check is running", || {
+            let text = std::fs::read_to_string(workspace.join(".env")).ok()?;
+            (text.lines().filter(|line| *line == "started").count() == count).then_some(())
+        });
+    };
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    started(1);
+    assert_eq!(jobs.retry(&failed), Reply::Problem(Problem::Busy));
+    jobs.cancel(&id);
+    jobs.wait_for(&job, RunState::Failed);
+
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    started(2);
+    jobs.machine.kill();
+    jobs.machine.start();
+    let recovered = jobs.wait_for(&job, RunState::Failed);
+    assert!(reason(&recovered).contains("restarted during the repeated check"));
+    assert_eq!(recovered.commit, failed.commit);
+    assert_eq!(jobs.machine.messages().len(), 3);
+    std::fs::remove_dir_all(workspace).unwrap();
+    assert!(matches!(jobs.retry(&recovered), Reply::Problem(problem)
+        if problem.to_string().contains("restore the workspace")));
 }
 
 #[test]
@@ -1089,6 +1231,49 @@ fn the_history_of_a_run_explains_every_step() {
 
 /// The check passed, but the commit did not work. Then the agent changes something
 /// else, and the last step is tried again.
+#[test]
+fn retry_can_take_up_a_new_check_or_leave_out_a_removed_one() {
+    let check = "echo checked >> checks";
+    let jobs = Jobs::new(Some(check), json!({}));
+    let mut job = job("write new x\nask Ready?");
+    job.check = true;
+    jobs.add(&job);
+    let change = |check| {
+        let reply = jobs.machine.ask(Request::ChangeProject(ChangeProject {
+            project: job.project.clone(),
+            check,
+            ..Default::default()
+        }));
+        assert!(matches!(reply, Reply::Project(_)), "{reply:?}");
+    };
+    change(Edit::Remove);
+    for (edit, end, output) in [
+        (Edit::Set(check.into()), RunState::Finished, "checked\n"),
+        (Edit::Remove, RunState::FinishedNotChecked, "checked\n"),
+    ] {
+        let id = jobs.run_now(&job);
+        let question = jobs.machine.wait_for_question(&id);
+        let info = jobs.machine.info(&id);
+        let lock = jobs
+            .machine
+            .project()
+            .join(format!(".git/refs/heads/{}.lock", info.branch));
+        std::fs::write(&lock, "").unwrap();
+        assert_eq!(jobs.machine.answer(&id, question, "yes"), Reply::Done);
+        let failed = jobs.wait_for(&job, RunState::Failed);
+        assert!(failed.commit.is_none(), "{failed:?}");
+        change(edit);
+        std::fs::remove_file(lock).unwrap();
+        assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+        let finished = jobs.wait_for(&job, end);
+        assert!(finished.commit.is_some(), "{finished:?}");
+        assert_eq!(
+            std::fs::read_to_string(info.workspace.join("checks")).unwrap(),
+            output
+        );
+    }
+}
+
 #[test]
 fn a_run_that_says_checked_was_checked() {
     let jobs = Jobs::new(Some("! test -e broken"), json!({}));

@@ -14,7 +14,7 @@
 //! with each of them.
 
 use essorun_core::{
-    api::{Item, JobSettings, Moment, RunInfo, RunState, SessionState},
+    api::{Item, JobSettings, Moment, ProjectSettings, RunInfo, RunState, SessionState},
     id::Id,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -31,6 +31,15 @@ use crate::{Error, Result};
 pub struct Outcome {
     pub state: RunState,
     pub reason: Option<String>,
+}
+
+impl Outcome {
+    pub fn checks_failed(times: u32) -> Self {
+        Self {
+            state: RunState::Failed,
+            reason: Some(format!("The check failed {times} times.")),
+        }
+    }
 }
 
 /// Where the branch of a run goes, when it becomes a pull request.
@@ -70,6 +79,16 @@ pub struct Run {
     pub branch_gone: bool,
     /// The session is hidden but its deletion may still need to finish.
     pub deleting: bool,
+}
+
+impl Run {
+    /// Also recognizes runs saved before check-only retries existed.
+    pub fn can_repeat_check(&self) -> bool {
+        self.settings.as_ref().is_some_and(|job| job.check)
+            && self.info.commit.is_some()
+            && self.failed_checks > 0
+            && self.outcome.as_ref() == Some(&Outcome::checks_failed(self.failed_checks))
+    }
 }
 
 /// The next step of a run. What is `None` stays as it was, except for the reason
@@ -424,6 +443,7 @@ fn step_again(run: &Run) -> Option<RunState> {
     let has_check = run.settings.as_ref().is_some_and(|job| job.check);
     let has_failed = |end: &Outcome| end.state == RunState::Failed;
     match run.again {
+        None if run.can_repeat_check() => Some(RunState::Checking),
         Some(RunState::Committing)
             if has_check && !run.outcome.as_ref().is_some_and(has_failed) =>
         {
@@ -497,12 +517,15 @@ impl DaemonStore {
     }
 
     /// Does the failed last step of a run again, or begins with the check when
-    /// that step was the commit. `note` is for the history.
+    /// that step was the commit. Saves the current check command with the retry.
     pub fn retry_run(&mut self, run: &Id, note: &str, at: Moment) -> Result<Retried> {
         self.change(Safety::OnDisk, |db| {
             let Some(found) = find(db, run)? else {
                 return Ok(Retried::NoRun);
             };
+            if found.info.state == RunState::Checking && found.can_repeat_check() {
+                return Ok(Retried::Busy);
+            }
             let (RunState::Failed, Some(step)) = (found.info.state, step_again(&found)) else {
                 return Ok(Retried::Nothing);
             };
@@ -512,7 +535,23 @@ impl DaemonStore {
             if is_active(state(db, session)?) {
                 return Ok(Retried::Busy);
             }
-            db.execute("UPDATE sessions SET archived = 0 WHERE key = ?", [session])?;
+            let sql = "SELECT sessions.project_settings, projects.settings FROM sessions
+                JOIN projects ON projects.name = sessions.project WHERE sessions.key = ?";
+            let (saved, project): (String, String) =
+                db.query_row(sql, [session], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut saved: ProjectSettings = from_json(&saved)?;
+            let project: ProjectSettings = from_json(&project)?;
+            if saved.check != project.check {
+                saved.check = project.check;
+                db.execute(
+                    "UPDATE runs SET check_prompt = NULL WHERE session = ?",
+                    [session],
+                )?;
+            }
+            db.execute(
+                "UPDATE sessions SET archived = 0, project_settings = ?2 WHERE key = ?1",
+                params![session, to_json(&saved)?],
+            )?;
             let next = Change::because(SessionState::Working, note);
             save_state(db, session, &next.with_run(RunChange::to(step)), at)?;
             Ok(Retried::Yes(Box::new(known(db, run)?)))

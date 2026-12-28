@@ -130,6 +130,7 @@ impl<'a> Fenced<'a> {
         folder: &Path,
         own: &'a Path,
         head: &str,
+        reuse_index: bool,
     ) -> Result<Self> {
         let mut git = Self::new(project, folder, own, &project.git_folder.join("objects"))?;
         git.count_only = true;
@@ -146,7 +147,8 @@ impl<'a> Fenced<'a> {
             }
         }
         let index = own.join("index");
-        if index.symlink_metadata().is_ok_and(|data| data.is_file())
+        if reuse_index
+            && index.symlink_metadata().is_ok_and(|data| data.is_file())
             && let Ok(mut index) = File::open(index)
         {
             let modified = index.metadata()?.modified()?;
@@ -480,7 +482,7 @@ pub async fn changed_files(
     start: &str,
     head: &str,
 ) -> Result<u32> {
-    let git = Fenced::for_count(project, folder, own, head).await?;
+    let git = Fenced::for_count(project, folder, own, head, true).await?;
     // The copied index is only a shortcut for the files whose stat data
     // already matches HEAD. A split index, for example, needs a fresh copy.
     let script = r#"{ "$0" read-tree -i --reset "$2" ||
@@ -527,6 +529,21 @@ pub async fn changed_files(
             .map(<[u8]>::to_vec),
     );
     Ok(u32::try_from(names.len()).unwrap_or(u32::MAX))
+}
+
+/// Reads the worktree against a fresh index for the saved commit.
+pub async fn matches_commit(
+    project: &Project,
+    folder: &Path,
+    own: &Path,
+    commit: &str,
+) -> Result<bool> {
+    let git = Fenced::for_count(project, folder, own, commit, false).await?;
+    let script = r#""$0" read-tree -i --reset "$1" &&
+        "$0" update-index -q --refresh --ignore-submodules &&
+        "$0" diff-files --name-only --no-renames --ignore-submodules=none -z &&
+        "$0" ls-files -o --exclude-standard -z"#;
+    Ok(git.read(READ, script, &[commit]).await?.is_empty())
 }
 
 /// What is still in the workspace, but not in the commit of a run.
