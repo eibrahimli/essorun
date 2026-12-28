@@ -93,24 +93,36 @@ impl RenderOnce for Problem {
             State::Failed
         };
         let title = VisibleText::new(&self.title);
-        let command = VisibleText::new(&self.command);
-        let command_label = self
-            .command_label
-            .unwrap_or_else(|| command.accessible().clone());
-        let review = window.use_keyed_state((self.id.clone(), "problem-review"), cx, |_, cx| {
-            CommandReview::new(cx)
-        });
+        let has_command = !self.command.is_empty();
+        let command = if !has_command {
+            div()
+        } else {
+            let command = VisibleText::new(&self.command);
+            let label = self
+                .command_label
+                .unwrap_or_else(|| command.accessible().clone());
+            let review =
+                window.use_keyed_state((self.id.clone(), "problem-review"), cx, |_, cx| {
+                    CommandReview::new(cx)
+                });
+            review
+                .read(cx)
+                .draw("problem-command", vec![command], label, None, c)
+        };
         card(self.id, title.accessible().clone(), state, c)
             .child(heading(title, state, c))
             .child(question(&self.message, c))
             .child(
-                footer(review.read(cx).draw(
-                    "problem-command",
-                    vec![command],
-                    command_label,
-                    None,
-                    c,
-                ))
+                (if has_command {
+                    footer(command)
+                } else {
+                    div()
+                        .flex()
+                        .justify_end()
+                        .items_center()
+                        .min_h(px(28.))
+                        .mt(px(9.))
+                })
                 .when_some(self.not_sent, |row, (label, detail)| {
                     let label = VisibleText::new(&label);
                     let detail = VisibleText::new(&detail);
@@ -152,19 +164,22 @@ impl RenderOnce for Problem {
                     )
                 })
                 .child(
-                    actions().children(self.other).child(
-                        Button::new("retry", self.retry)
-                            .main()
-                            .width(px(86.))
-                            .disabled(self.disabled || self.click.is_none())
-                            .when_some(self.click, |button, click| {
-                                button.on_click(move |event, window, cx| {
-                                    if !event.first_focus() && event.click_count() == 1 {
-                                        click(event, window, cx);
-                                    }
-                                })
-                            }),
-                    ),
+                    actions()
+                        .when(self.other.is_some(), |row| row.flex_wrap())
+                        .children(self.other)
+                        .child(
+                            Button::new("retry", self.retry)
+                                .main()
+                                .width(px(86.))
+                                .disabled(self.disabled || self.click.is_none())
+                                .when_some(self.click, |button, click| {
+                                    button.on_click(move |event, window, cx| {
+                                        if !event.first_focus() && event.click_count() == 1 {
+                                            click(event, window, cx);
+                                        }
+                                    })
+                                }),
+                        ),
                 ),
             )
     }

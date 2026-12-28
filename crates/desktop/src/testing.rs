@@ -632,6 +632,122 @@ fn a_stale_permission_click_cannot_answer_and_unmerged_work_is_refused() {
 }
 
 #[test]
+fn stopping_for_delete_requires_a_new_confirmation_of_the_work() {
+    let mut app = DesktopTest::open(Theme::Dark, WIDTH, HEIGHT, app::drawn_memory(), false);
+    let key = Key {
+        id: "0000000000000006".to_owned().try_into().unwrap(),
+        ..example::key(Scene::Login)
+    };
+    app.hidden.update(|_, cx| {
+        app.state.update(cx, |state, cx| {
+            state.say(key.clone(), "Check the changes.".into(), cx);
+        });
+    });
+    app.hidden.update(|_, cx| {
+        app.state
+            .update(cx, |state, cx| state.ask_delete(key.clone(), cx))
+    });
+    click_delete_button(&mut app, "confirm-delete", false);
+    click_delete_button(&mut app, "stop-for-delete", true);
+    wait_for_delete_view(&mut app, "delete-state");
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(app.state.read(cx).session(&key).is_some());
+        assert!(window.try_find("delete-state").is_some());
+    });
+    click_delete_button(&mut app, "confirm-delete", false);
+    wait_for_delete_view(&mut app, "delete-detail");
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .find("delete-detail")
+                .value()
+                .unwrap()
+                .contains("3 commits and 2 changed files")
+        );
+        assert!(app.state.read(cx).session(&key).is_some());
+    });
+    click_delete_button(&mut app, "confirm-delete", true);
+    app.hidden
+        .update(|_, cx| assert!(app.state.read(cx).session(&key).is_none()));
+}
+
+#[test]
+fn changed_delete_review_shows_the_current_title_before_asking_again() {
+    let mut app = DesktopTest::open(Theme::Light, WIDTH, HEIGHT, app::drawn_memory(), false);
+    let key = Key {
+        id: "0000000000000006".to_owned().try_into().unwrap(),
+        ..example::key(Scene::Login)
+    };
+    app.hidden.update(|_, cx| {
+        app.state
+            .update(cx, |state, cx| state.ask_delete(key.clone(), cx))
+    });
+    click_delete_button(&mut app, "confirm-delete", false);
+    app.hidden.update(|_, cx| {
+        app.state.update(cx, |state, cx| {
+            state.rename(key.clone(), "Changed in the terminal".into(), cx)
+        })
+    });
+    click_delete_button(&mut app, "confirm-delete", false);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("confirm-delete").disabled(), Some(true));
+        assert!(app.state.read(cx).session(&key).is_some());
+    });
+    click_delete_button(&mut app, "review-delete-again", true);
+    wait_for_delete_view(&mut app, "delete-state");
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("delete-subject").value(),
+            Some("Changed in the terminal")
+        );
+        assert!(app.state.read(cx).session(&key).is_some());
+    });
+    click_delete_button(&mut app, "confirm-delete", false);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("confirm-delete").label(), Some("Delete anyway"));
+        assert!(app.state.read(cx).session(&key).is_some());
+    });
+}
+
+fn wait_for_delete_view(app: &mut DesktopTest, id: &'static str) {
+    for _ in 0..100 {
+        if app.hidden.update(|window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).is_some()
+        }) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the delete dialog did not show {id}");
+}
+
+fn click_delete_button(app: &mut DesktopTest, id: &'static str, keyboard: bool) {
+    app.hidden.update(|window, cx| window.render_frame(cx));
+    app.wait(Duration::from_millis(310));
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        if keyboard {
+            for _ in 0..6 {
+                if window.find(id).focused() == Some(true) {
+                    break;
+                }
+                window.press("tab", cx);
+            }
+            assert_eq!(window.find(id).focused(), Some(true));
+            window.press("space", cx);
+        } else {
+            window.click(id, cx);
+        }
+    });
+}
+
+#[test]
 fn starting_a_session_keeps_a_refused_draft_then_prepares_and_finishes() {
     use essorun_core::{api::NewSession, id::Id};
     let mut app = DesktopTest::open(Theme::Dark, WIDTH, HEIGHT, app::drawn_memory(), false);
@@ -1119,5 +1235,27 @@ drawing!(
     })
 );
 drawing!(look, "look", || one_extra(Tab::Look), |_| {});
+
+drawing!(
+    agent_not_signed_in,
+    "agent-not-signed-in",
+    app::drawn_memory,
+    show_sign_in_problem
+);
+
+pub(crate) fn show_sign_in_problem(app: &mut DesktopTest) {
+    let key = example::key(Scene::SignIn);
+    app.example
+        .machine(&key.machine)
+        .unwrap()
+        .show_sign_in_problem();
+    app.hidden.update(|_, _| {});
+    app.hidden.update(|window, cx| {
+        app.state.update(cx, |state, cx| {
+            state.open_tab(Tab::Session(key), Place::At(1, 1), cx)
+        });
+        window.render_frame(cx);
+    });
+}
 
 mod clumsy;

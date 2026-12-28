@@ -2,6 +2,88 @@ use super::*;
 use crate::clock::{DAY, MINUTE};
 use essorun_core::api::{ProjectSettings, SessionInfo, SessionState};
 
+#[test]
+fn a_silent_daemon_times_out_and_only_an_explicit_retry_reuses_the_message_id() {
+    use essorun_core::api::{Reply, Request};
+    use futures::{FutureExt as _, future, stream};
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Silent(Mutex<Vec<Request>>);
+
+    impl Daemon for Silent {
+        fn request(
+            &self,
+            request: Request,
+        ) -> future::BoxFuture<'static, crate::daemon::Result<Reply>> {
+            self.0.lock().unwrap().push(request);
+            future::pending().boxed()
+        }
+
+        fn watch(&self) -> stream::BoxStream<'static, crate::daemon::Result<News>> {
+            stream::pending().boxed()
+        }
+
+        fn follow(
+            &self,
+            _: Id,
+            _: u64,
+        ) -> stream::BoxStream<'static, crate::daemon::Result<Vec<Entry>>> {
+            stream::pending().boxed()
+        }
+
+        fn mark_seen(&self, _: Id) -> future::BoxFuture<'static, crate::daemon::Result<Reply>> {
+            future::pending().boxed()
+        }
+    }
+
+    let daemon = Arc::new(Silent::default());
+    let key = Key {
+        machine: MachineId("local".into()),
+        id: Id::random(),
+    };
+    let draft = DraftKey::Session(key.clone());
+    let text = "Keep my message.";
+    let cx = TestAppContext::single();
+    let state = cx.update(|cx| {
+        cx.new(|cx| {
+            AppState::new(
+                Clock::manual(Moment(0), jiff::tz::TimeZone::UTC),
+                Memory::default(),
+                None,
+                vec![(key.machine.clone(), "Mac".into(), daemon.clone())],
+                cx,
+            )
+        })
+    });
+    let send =
+        || cx.update(|cx| state.update(cx, |state, cx| state.say(key.clone(), text.into(), cx)));
+    send();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(29));
+    cx.update(|cx| assert_eq!(state.read(cx).delivery(&draft), Some(&Delivery::Sending)));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let state = state.read(cx);
+        assert_eq!(
+            state.delivery(&draft),
+            Some(&Delivery::NotSent(Failure::NoAnswer))
+        );
+        assert_eq!(state.draft(&draft), text);
+        assert!(state.unconfirmed(&draft).is_some());
+    });
+    assert_eq!(daemon.0.lock().unwrap().len(), 1);
+    send();
+    cx.run_until_parked();
+    let requests = daemon.0.lock().unwrap();
+    let [Request::Say { id, .. }, Request::Say { id: retried, .. }] = requests.as_slice() else {
+        panic!("one send and one retry");
+    };
+    assert_eq!(id, retried);
+}
+
 fn row(
     machine: &MachineId,
     title: &str,

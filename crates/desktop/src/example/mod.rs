@@ -66,6 +66,7 @@ pub const VISIT: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug)]
 pub enum Scene {
     Login,
+    SignIn,
     Translate,
     Styles,
     Pdf,
@@ -75,6 +76,7 @@ pub enum Scene {
 pub fn key(scene: Scene) -> Key {
     let (machine, number) = match scene {
         Scene::Login => ("vps", 1),
+        Scene::SignIn => ("vps", 90),
         Scene::Translate => ("vps", 2),
         Scene::Styles => ("mac", 3),
         Scene::Pdf => ("vps", 4),
@@ -213,6 +215,7 @@ struct Machine {
     agent_copy_stays: bool,
     next_stop: Option<Fault>,
     line: Line,
+    settings_delay: Duration,
     /// Agents that are asked for their models, and when they answer.
     visits: Vec<(Moment, String, oneshot::Sender<Reply>)>,
 }
@@ -501,6 +504,15 @@ impl ExampleDaemon {
         self.story(session, |story| story.waiting = Some(message.into()));
     }
 
+    /// Adds the failed session from the sign-in drawing to this machine.
+    pub fn show_sign_in_problem(&self) {
+        let mut machine = self.state.lock().expect("example state");
+        let story = fixtures::sign_in_problem();
+        let row = story.session.clone();
+        machine.sessions.insert(row.info.id.clone(), story);
+        machine.news(News::Session(row));
+    }
+
     fn story(&self, session: &Id, change: impl FnOnce(&mut Story)) {
         let mut machine = self.state.lock().expect("example state");
         change(machine.sessions.get_mut(session).expect("a session"));
@@ -532,10 +544,15 @@ impl ExampleDaemon {
     fn visit(&self, agent: String) -> BoxFuture<'static, Result<Reply>> {
         let (send, receive) = oneshot::channel();
         let mut machine = self.state.lock().expect("example state");
-        let due = Moment(self.clock.now().0 + VISIT.as_millis() as i64);
+        let due = Moment(self.clock.now().0 + machine.settings_delay.as_millis() as i64);
         machine.visits.push((due, agent, send));
         machine.wake();
         async move { receive.await.map_err(|_| Failure::NoAnswer) }.boxed()
+    }
+
+    /// Makes settings take as long as they can on a real machine.
+    pub fn delay_settings(&self) {
+        self.state.lock().expect("example state").settings_delay = Duration::from_secs(60);
     }
 
     /// Simulates a failure of the next rename.

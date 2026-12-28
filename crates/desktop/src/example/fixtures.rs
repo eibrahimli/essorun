@@ -436,6 +436,7 @@ pub(super) fn machine(mac: bool, options: Options) -> Machine {
         agent_copy_stays: false,
         next_stop: None,
         line: Line::Up,
+        settings_delay: super::VISIT,
         visits: Vec::new(),
     };
     for row in primary()
@@ -668,6 +669,32 @@ fn question(story: &mut Story, at: Moment, title: &str, command: &str) {
         },
     );
     story.state(at, NeedsYou, None);
+}
+
+pub(super) fn sign_in_problem() -> Story {
+    let at = at(26, "13:01");
+    let mut story = Row {
+        number: 90,
+        project: "shop",
+        title: "Show the right month",
+        branch: "right-month",
+        agent: "codex",
+        state: Failed,
+        changed: at,
+        files: 0,
+        mac: false,
+        archived: false,
+    }
+    .story();
+    user(&mut story, at, DRAWN_DRAFT);
+    story.state(at, Working, None);
+    story.waiting = Some(DRAWN_DRAFT.into());
+    let waiting = super::still_waits(DRAWN_DRAFT);
+    story.state(at, Failed, Some(&format!(
+        "You are not signed in to this agent on this machine. Sign in with the agent's own program first.{waiting}"
+    )));
+    story.session.changed_files = None;
+    story
 }
 
 fn login(story: &mut Story) {

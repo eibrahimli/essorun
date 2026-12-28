@@ -18,6 +18,7 @@ use std::{sync::Arc, time::Duration};
 
 /// How long a message, a start or an answer is tried before it is "Not sent".
 const TRY_FOR: Duration = Duration::from_secs(6);
+const SEND_FOR: Duration = Duration::from_secs(30);
 const PAUSE: Duration = Duration::from_millis(500);
 /// The daemon ends an agent that has not stopped after ten seconds.
 const STOP_FOR: Duration = Duration::from_secs(30);
@@ -89,6 +90,13 @@ impl Call {
 
     fn patience(&self, daemon: &dyn Daemon) -> Option<Duration> {
         match self {
+            Self::Core(
+                request @ (Request::Start(_) | Request::Say { .. } | Request::Answer { .. }),
+            ) => Some(
+                daemon
+                    .request_timeout(request)
+                    .map_or(SEND_FOR, |time| time.min(SEND_FOR)),
+            ),
             Self::Core(request) => daemon.request_timeout(request),
             Self::SeeRun(_) => Some(Duration::from_secs(10)),
         }
@@ -110,6 +118,22 @@ impl AppState {
 
     pub fn operation(&self, operation: &Operation) -> Option<&Delivery> {
         self.operations.get(operation)
+    }
+
+    /// A session action that is still waiting for the machine in the list.
+    pub fn pending_list_action(&self) -> Option<&Operation> {
+        self.operations.iter().find_map(|(operation, delivery)| {
+            (*delivery == Delivery::Sending
+                && match operation {
+                    Operation::Delete(key) => self.deleting() != Some(key),
+                    Operation::Rename(_)
+                    | Operation::Archive(_)
+                    | Operation::Restore(_)
+                    | Operation::SeeRun(_) => true,
+                    _ => false,
+                })
+            .then_some(operation)
+        })
     }
 
     pub fn agent_settings(
@@ -138,7 +162,7 @@ impl AppState {
         {
             return;
         }
-        let task = self.call(&machine, Call::Core(Request::AgentSettings { agent }), cx);
+        let task = self.settings_reply(&machine, agent, cx);
         cx.spawn(async move |entity, cx| {
             let result = task.await.and_then(|reply| match reply {
                 Reply::Settings(settings) => Ok(settings),
@@ -151,6 +175,15 @@ impl AppState {
             });
         })
         .detach();
+    }
+
+    pub(super) fn settings_reply(
+        &self,
+        machine: &MachineId,
+        agent: String,
+        cx: &Context<Self>,
+    ) -> Task<Result<Reply>> {
+        self.call(machine, Call::Core(Request::AgentSettings { agent }), cx)
     }
 
     pub fn say(&mut self, session: Key, text: String, cx: &mut Context<Self>) {
@@ -347,7 +380,12 @@ impl AppState {
         }
     }
 
-    fn set_delivery(&mut self, key: &DraftKey, delivery: Delivery, cx: &mut Context<Self>) {
+    pub(super) fn set_delivery(
+        &mut self,
+        key: &DraftKey,
+        delivery: Delivery,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(delivery, Delivery::NotSent(_))
             && let Some(draft) = self
                 .memory
@@ -452,6 +490,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let operation = Operation::Answer(key.clone(), question);
+        self.answers.insert((key.clone(), question), choice.clone());
         self.set_operation(operation.clone(), Delivery::Sending, cx);
         let request = Request::Answer {
             session: key.id.clone(),
@@ -470,10 +509,30 @@ impl AppState {
                         result
                     };
                     state.set_operation(operation, delivery(&result), cx);
+                    if !matches!(result, Err(Failure::NoAnswer)) {
+                        state.answers.remove(&(key, question));
+                    }
                     result
                 })
                 .unwrap_or(Err(Failure::NoAnswer))
         })
+    }
+
+    pub(super) fn confirm_answer(
+        &mut self,
+        key: &Key,
+        question: u64,
+        choice: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .answers
+            .remove(&(key.clone(), question))
+            .as_deref()
+            .is_some_and(|sent| Some(sent) == choice)
+        {
+            self.set_operation(Operation::Answer(key.clone(), question), Delivery::Sent, cx);
+        }
     }
 
     /// Where the denial of a question and its reason are.
@@ -657,6 +716,16 @@ impl AppState {
             Call::Core(Request::Continue { session: key.id }),
             cx,
         );
+    }
+
+    /// Reads the current title and state for a new delete review.
+    pub fn read_delete_review(&self, key: &Key, cx: &Context<Self>) -> Task<Result<Reply>> {
+        let request = Request::Read {
+            session: key.id.clone(),
+            after: 0,
+            most: 1,
+        };
+        self.call(&key.machine, Call::Core(request), cx)
     }
 
     pub fn set(&mut self, key: Key, setting: &Setting, value: String, cx: &mut Context<Self>) {
@@ -898,6 +967,9 @@ impl AppState {
             let copy_stays = matches!(reply, Ok(Reply::DeletedExceptAgentCopy));
             let result = done(reply);
             let _ = entity.update(cx, |state, cx| {
+                if matches!(operation, Operation::Delete(_)) && result.is_ok() && !copy_stays {
+                    return;
+                }
                 let current = state.operation(&operation);
                 if current != Some(&Delivery::Sending)
                     && !(copy_stays && current == Some(&Delivery::Sent))
@@ -928,7 +1000,7 @@ impl AppState {
             .retain(|operation, delivery| match operation {
                 Operation::Stop(key) => !changed(key) || !over,
                 Operation::Drop(key) => !changed(key),
-                Operation::Continue(key) => !changed(key) || *delivery == Delivery::Sending,
+                Operation::Continue(key) => !changed(key),
                 Operation::Answer(key, _) => {
                     !changed(key) || !matches!(delivery, Delivery::NotSent(_))
                 }

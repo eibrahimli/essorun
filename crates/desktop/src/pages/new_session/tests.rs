@@ -2,7 +2,7 @@ use super::choices::{agent_for, machine_for, select};
 use crate::{app, testing::DesktopTest};
 use essorun_blocks::look::Theme;
 use essorun_core::{
-    api::{AgentStatus, Choice, Setting},
+    api::{AgentStatus, Choice, SessionState, Setting},
     id::Id,
 };
 use essorun_desktop::{
@@ -408,6 +408,87 @@ fn a_chosen_model_is_checked_before_the_task_is_sent() {
     });
 }
 
+#[test]
+fn slow_settings_leave_the_task_editable_and_machine_choices_available() {
+    let (id, mut memory) = memory();
+    memory.agent_settings.insert(
+        "claude-code".into(),
+        [(MODEL.into(), "sonnet-5".into())].into(),
+    );
+    let mut app = DesktopTest::open(Theme::Dark, 1440., 900., memory, false);
+    let machine = example::key(Scene::Login).machine;
+    app.example.machine(&machine).unwrap().delay_settings();
+    choose_claude(&mut app);
+    app.advance(Duration::from_secs(59));
+    send(&mut app, "Write this while the agent is being checked.");
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        let state = app.state.read(cx);
+        let draft = DraftKey::NewSession(id);
+        assert_eq!(
+            state.draft(&draft),
+            "Write this while the agent is being checked."
+        );
+        assert!(state.delivery(&draft).is_none());
+        assert_eq!(
+            window.find("new-session-status").label(),
+            Some("Checking your model…")
+        );
+        window.click("new-session-machine", cx);
+        assert!(window.try_find("new-session-machine-menu").is_some());
+        window.press("escape", cx);
+        window.click("new-session-agent", cx);
+        assert!(window.try_find("new-session-agent-menu").is_some());
+        window.press("escape", cx);
+    });
+    app.advance(Duration::from_secs(1));
+    assert_eq!(model(&mut app), "Sonnet 5, High");
+    send(&mut app, "");
+    let key = started(&mut app);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            app.state.read(cx).session(&key).unwrap().session.info.state,
+            SessionState::Preparing
+        );
+        assert_eq!(
+            window.find("busy-mark").label(),
+            Some("Preparing the workspace…")
+        );
+    });
+}
+
+#[test]
+fn unavailable_agents_give_their_full_reasons_without_disabling_writing() {
+    let (draft, mut app) = open();
+    let machine = example::key(Scene::Login).machine;
+    let mut status = app.snapshot(&machine).status;
+    let reason = "The connector could not open the agent. ".repeat(12);
+    for agent in &mut status.agents {
+        agent.problem = Some(reason.clone());
+    }
+    app.tell(&machine, Ok(essorun_desktop::daemon::News::Status(status)));
+    send(&mut app, "Keep this draft.");
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("new-session-status").label(),
+            Some("No agents available")
+        );
+        assert!(
+            window
+                .find("new-session-status")
+                .description()
+                .unwrap()
+                .contains(reason.trim())
+        );
+        assert_eq!(app.state.read(cx).draft(&draft), "Keep this draft.");
+        window.click("new-session-agent", cx);
+        let codex = window.find("new-agent-codex");
+        assert_eq!(codex.disabled(), Some(true));
+        assert_eq!(codex.description(), Some(reason.as_str()));
+    });
+}
 #[test]
 fn the_models_are_asked_for_again_after_a_new_connection() {
     let (_, mut app) = open();

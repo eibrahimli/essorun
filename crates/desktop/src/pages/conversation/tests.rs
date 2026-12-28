@@ -3,7 +3,7 @@ mod speed;
 use super::{ConversationPage, Page as _, markdown::web_address, questions::choice_cards};
 use crate::{
     app,
-    testing::{DesktopTest, picture_of, wait_for_answers},
+    testing::{DesktopTest, picture_of, show_sign_in_problem, wait_for_answers},
 };
 use essorun_blocks::{look::Theme, testing::Hidden};
 use essorun_core::{
@@ -29,6 +29,168 @@ fn conversation(key: &Key, width: f32, height: f32) -> DesktopTest {
     let mut memory = app::drawn_memory();
     memory.tabs = Tabs::single(vec![Tab::Session(key.clone())], 0);
     DesktopTest::open(Theme::Dark, width, height, memory, false)
+}
+
+#[test]
+fn failed_start_matches_the_drawing_and_retry_sends_the_existing_message() {
+    let mut talk = Talk::open(example::key(Scene::Login));
+    talk.key = example::key(Scene::SignIn);
+    show_sign_in_problem(&mut talk.app);
+    let state = talk.app.state.clone();
+    let key = talk.key.clone();
+    talk.frame(|window, cx| {
+        let card = window.find("agent-start-problem");
+        assert_eq!(card.label(), Some("Codex could not start"));
+        let bounds = card.bounds();
+        for (actual, drawn) in [
+            (bounds.left(), 567.),
+            (bounds.top(), 128.),
+            (bounds.size.width, 640.),
+            (bounds.size.height, 102.),
+        ] {
+            assert!(
+                (actual - px(drawn)).abs() <= px(1.),
+                "{actual} is not {drawn}"
+            );
+        }
+        assert!(window.try_find("problem-command").is_some());
+        assert_eq!(window.find("retry").role(), Some(Role::Button));
+        for _ in 0..32 {
+            if window.find("retry").focused() == Some(true) {
+                break;
+            }
+            window.press("tab", cx);
+        }
+        assert_eq!(window.find("retry").focused(), Some(true));
+        window.press("space", cx);
+    });
+    talk.frame(|window, cx| {
+        assert!(window.try_find("agent-start-problem").is_none());
+        assert_eq!(
+            state.read(cx).session(&key).unwrap().session.info.state,
+            SessionState::Working
+        );
+        let history = &state.read(cx).conversation(&key).unwrap().history;
+        assert_eq!(
+            history
+                .turns
+                .iter()
+                .filter(|turn| matches!(turn, Turn::User { .. }))
+                .count(),
+            1
+        );
+    });
+}
+
+#[test]
+fn starting_with_another_agent_keeps_the_old_message_and_starts_once() {
+    let mut app = DesktopTest::open(Theme::Dark, 544., 720., app::drawn_memory(), false);
+    show_sign_in_problem(&mut app);
+    let key = example::key(Scene::SignIn);
+    let count = app.hidden.update(|_, cx| {
+        app.state
+            .read(cx)
+            .machine(&key.machine)
+            .unwrap()
+            .sessions
+            .len()
+    });
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        let card = window.find("agent-start-problem").bounds();
+        let other = window.find("start-with-agent");
+        assert_eq!(other.label(), Some("Start with Claude Code"));
+        assert!(other.bounds().left() >= card.left());
+        assert!(window.find("retry").bounds().right() <= card.right());
+        window.double_click("start-with-agent", cx);
+    });
+    app.hidden.update(|_, cx| {
+        let state = app.state.read(cx);
+        let Tab::Session(other) = state.tabs().active_part().active() else {
+            panic!("a new session")
+        };
+        assert_ne!(&key, other);
+        assert_eq!(key.machine, other.machine);
+        assert_eq!(
+            state.session(other).unwrap().session.info.agent,
+            "claude-code"
+        );
+        assert_eq!(
+            state.machine(&key.machine).unwrap().sessions.len(),
+            count + 1
+        );
+        assert!(state.start_problem(&key).is_some());
+        assert_eq!(
+            app.example.user_messages().get(other),
+            Some(&vec![example::DRAWN_DRAFT.into()])
+        );
+    });
+}
+
+#[test]
+fn a_refused_alternate_start_keeps_the_message_in_the_new_page() {
+    let mut app = DesktopTest::open(
+        Theme::Dark,
+        app::WIDTH,
+        app::HEIGHT,
+        app::drawn_memory(),
+        false,
+    );
+    show_sign_in_problem(&mut app);
+    let key = example::key(Scene::SignIn);
+    app.example
+        .machine(&key.machine)
+        .unwrap()
+        .fail_next_start(example::Fault::Refuse);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("start-with-agent", cx);
+    });
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        let state = app.state.read(cx);
+        let Tab::NewSession(id) = state.tabs().active_part().active() else {
+            panic!("a draft")
+        };
+        assert_eq!(
+            state.draft(&DraftKey::NewSession(id.clone())),
+            example::DRAWN_DRAFT
+        );
+        assert!(state.start_problem(&key).is_some());
+        assert_eq!(window.find("new-session-status").label(), Some("Not sent"));
+    });
+}
+
+#[test]
+fn news_can_change_the_title_archive_flag_and_unknown_mode_of_an_open_page() {
+    let mut talk = Talk::open(example::key(Scene::Login));
+    let key = talk.key.clone();
+    let mut row = talk
+        .app
+        .snapshot(&key.machine)
+        .sessions
+        .into_iter()
+        .find(|row| row.info.id == key.id)
+        .unwrap();
+    row.info.title = "Renamed in the terminal".into();
+    row.info.archived = true;
+    row.mode = None;
+    talk.app.tell(&key.machine, Ok(News::Session(row)));
+    talk.frame(|window, _| {
+        assert!(window.try_find("permission-mode").is_none());
+        assert_eq!(
+            window.find("conversation-status").label(),
+            Some("This session is archived. Sending a message brings it back.")
+        );
+        assert_eq!(
+            window.find_by_label("Renamed in the terminal").role(),
+            Some(Role::Tab)
+        );
+        assert!(
+            window.find("machine").bounds().right()
+                <= window.find("conversation-model").bounds().left()
+        );
+    });
 }
 
 fn session(number: u32) -> Key {

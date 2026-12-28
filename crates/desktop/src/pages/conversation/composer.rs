@@ -181,13 +181,8 @@ impl ConversationPage {
         let (reasoning, effort) = value(REASONING);
         let mode = state
             .session(&self.key)
-            .and_then(|row| row.session.mode.clone())
-            .unwrap_or_else(|| "Permission mode".into());
-        let mode_icon = if mode == "YOLO" {
-            Icon::Unlock
-        } else {
-            Icon::Lock
-        };
+            .and_then(|row| row.session.mode.clone());
+        let machine_room = if mode.is_some() { 76. } else { 40. };
         let pending = [model, reasoning].into_iter().flatten().any(|setting| {
             state.operation(&Operation::Set(self.key.clone(), setting.id.clone()))
                 == Some(&Delivery::Sending)
@@ -289,18 +284,26 @@ impl ConversationPage {
                             .flex()
                             .min_w_0()
                             .gap(px(18.))
-                            // Leave room for both icons and a few machine letters first.
                             .when(narrow, |left| {
-                                left.flex_grow(1.).flex_shrink_0().flex_basis(px(76.))
+                                left.flex_grow(1.)
+                                    .flex_shrink_0()
+                                    .flex_basis(px(machine_room))
                             })
                             .child(RowButton::new("machine", machine).icon(machine_symbol))
-                            .child(
-                                RowButton::new("permission-mode", mode)
-                                    .icon(mode_icon)
-                                    .icon_only(narrow)
-                                    .open(false)
-                                    .disabled(true),
-                            ),
+                            .when_some(mode, |left, mode| {
+                                let icon = if mode == "YOLO" {
+                                    Icon::Unlock
+                                } else {
+                                    Icon::Lock
+                                };
+                                left.child(
+                                    RowButton::new("permission-mode", mode)
+                                        .icon(icon)
+                                        .icon_only(narrow)
+                                        .open(false)
+                                        .disabled(true),
+                                )
+                            }),
                     )
                     .child(
                         div()

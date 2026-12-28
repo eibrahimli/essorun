@@ -306,6 +306,32 @@ impl List {
 
     pub(super) fn notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let state = self.state.read(cx);
+        if let Some(action) = state.pending_list_action() {
+            let text = match action {
+                Operation::Rename(_) => "Renaming session…",
+                Operation::Archive(_) => "Archiving session…",
+                Operation::Restore(_) => "Bringing back session…",
+                Operation::Delete(_) => "Waiting for deletion news…",
+                Operation::SeeRun(_) => "Marking run as seen…",
+                _ => return None,
+            };
+            let c = colours(cx);
+            return Some(
+                div()
+                    .id("list-waiting")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(text)
+                    .flex_none()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .bg(c.raised)
+                    .border_t_1()
+                    .border_color(c.line)
+                    .child(TextStyle::Text12.line(text, c.text_quiet))
+                    .into_any_element(),
+            );
+        }
         let (title, detail) = match self.notice.as_ref()? {
             Notice::Run { title, detail } => (title.clone(), Some(detail.clone())),
             Notice::Deleted(operation) => {
@@ -380,7 +406,8 @@ impl List {
                 .child(
                     IconButton::new("close-list-notice", "Close message", Icon::Close)
                         .on_click(cx.listener(|list, _, window, cx| list.close_notice(window, cx))),
-                ),
+                )
+                .into_any_element(),
         )
     }
 }

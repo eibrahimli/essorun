@@ -11,6 +11,7 @@ use essorun_blocks::{
     command_box::{CommandBox, Kind},
     look::{Icon, TextStyle, VisibleText, colours, focus_ring},
     output_box::{Line, OutputBox, Tone},
+    problem::Problem,
     status::{State, Status},
 };
 use essorun_core::api::{SessionState, ToolState};
@@ -21,7 +22,7 @@ use essorun_desktop::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, InteractiveElement, IntoElement, ParentElement,
-    Pixels, StatefulInteractiveElement as _, Styled, TestSupportExt as _, Window, base,
+    Pixels, Role, StatefulInteractiveElement as _, Styled, TestSupportExt as _, Window, base,
     base::text::TextViewState, div, prelude::FluentBuilder as _, px,
 };
 use std::collections::hash_map::Entry;
@@ -69,6 +70,7 @@ impl ConversationPage {
             Part::Notice(block) => div().pt(gap).children(self.notice(turn, block, cx)),
             Part::Question(question) => self.question(turn, question, gap, cx),
             Part::Ending => div().pt(gap).child(self.ending(turn, cx)),
+            Part::StartProblem => self.start_problem(turn, cx),
         };
         let c = colours(cx);
         let names = match self.agent_id(cx) {
@@ -77,7 +79,7 @@ impl ConversationPage {
             _ => 70.,
         };
         let stacked = self.bounds.size.width > px(0.) && self.bounds.size.width < px(400.);
-        let name = first.then(|| {
+        let name = (first && row.part != Part::StartProblem).then(|| {
             if user {
                 TextStyle::Text12Medium.line("You", c.text)
             } else {
@@ -407,8 +409,103 @@ impl ConversationPage {
         }))
     }
 
+    fn start_problem(&self, turn: usize, cx: &Context<Self>) -> Div {
+        let state = self.state.read(cx);
+        let Some(problem) = state
+            .start_problem(&self.key)
+            .filter(|problem| problem.turn == turn)
+        else {
+            return self.ending(turn, cx);
+        };
+        let agent = self.agent(cx);
+        let machine = state.machine(&self.key.machine);
+        let name = machine.map_or("this machine", |machine| machine.name.as_str());
+        let command = problem.command.unwrap_or_default();
+        let reason = if problem.sign_in && !command.is_empty() {
+            format!("{agent} is not signed in on {name}. Sign in there, then try again:")
+        } else {
+            let reason = problem.reason.strip_suffix('.').unwrap_or(problem.reason);
+            let reason = if command.is_empty() {
+                problem.reason
+            } else {
+                reason.strip_suffix(command).unwrap_or(reason).trim_end()
+            };
+            let mut letters = reason.chars();
+            letters
+                .next()
+                .into_iter()
+                .flat_map(char::to_uppercase)
+                .chain(letters)
+                .collect()
+        };
+        let delivery = state.operation(&Operation::Continue(self.key.clone()));
+        let sending = matches!(delivery, Some(Delivery::Sending | Delivery::Sent));
+        let entry = problem.entry;
+        let mut card = Problem::new(
+            "agent-start-problem",
+            format!("{agent} could not start"),
+            reason,
+            command,
+            if sending {
+                "Trying again…"
+            } else {
+                "Try again"
+            },
+        )
+        .disabled(sending || machine.is_none_or(|machine| !machine.connected))
+        .on_retry(cx.listener(move |page, _, _, cx| {
+            page.state.update(cx, |state, cx| {
+                state.retry_start(page.key.clone(), entry, cx)
+            });
+        }));
+        if let Some(other) = state.other_agent(&self.key, entry) {
+            let id = other.id.clone();
+            card = card.other(
+                Button::new("start-with-agent", format!("Start with {}", other.name)).on_click(
+                    cx.listener(move |page, _, _, cx| {
+                        page.state.update(cx, |state, cx| {
+                            state.start_with(page.key.clone(), entry, &id, cx)
+                        });
+                    }),
+                ),
+            );
+        }
+        let note = if problem.sign_in {
+            "Your message is kept. Essorun never sees or stores the login."
+        } else {
+            "Your message is kept."
+        };
+        let c = colours(cx);
+        div()
+            .pt(px(6.))
+            .child(card)
+            .child(
+                VisibleText::new(note)
+                    .labelled("agent-start-note", TextStyle::Text12, c.text_faint, c)
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(note)
+                    .mt(px(10.)),
+            )
+            .children(failure(delivery).map(|words| {
+                VisibleText::new(&words)
+                    .element(TextStyle::Text12, c.failed, c)
+                    .mt(px(8.))
+            }))
+    }
+
     fn rests(&self, cx: &App) -> bool {
-        matches!(
+        self.state.read(cx).session(&self.key).is_some_and(|row| {
+            self.state
+                .read(cx)
+                .conversation(&self.key)
+                .is_some_and(|view| {
+                    view.history.last_rest().is_some_and(|rest| {
+                        rest.number >= row.session.info.newest
+                            && rest.number == view.history.newest()
+                    })
+                })
+        }) && matches!(
             self.status(cx),
             Some(SessionState::Ready | SessionState::Interrupted | SessionState::Failed)
         )

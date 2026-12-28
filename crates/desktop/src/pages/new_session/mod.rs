@@ -72,7 +72,7 @@ impl Page for NewSessionPage {
         let remembered = memory.agent_settings.clone();
         let key = DraftKey::NewSession(id);
         let text = state.read(cx).draft(&key).to_owned();
-        let held = pending(state.read(cx), &key).is_some();
+        let held = held(state.read(cx), &key);
         let message = cx.new(|cx| {
             let mut message = MessageBox::new(
                 "new-session-message",
@@ -154,10 +154,16 @@ impl NewSessionPage {
     }
 
     fn ask(&mut self, cx: &mut Context<Self>) {
-        if self.project.is_none() {
-            self.project = recent_project(self.state.read(cx));
+        let state = self.state.read(cx);
+        if state.delivery(&self.key) == Some(&Delivery::Sending)
+            && pending(state, &self.key).is_none()
+        {
+            return;
         }
-        let choices = self.choices(self.state.read(cx));
+        if self.project.is_none() {
+            self.project = recent_project(state);
+        }
+        let choices = self.choices(state);
         if let Some((machine, agent)) = choices.pair()
             && choices.failure.is_none()
         {
@@ -179,7 +185,7 @@ impl NewSessionPage {
             Change::Settings(..) => {}
             Change::Draft(key) if *key == self.key => {
                 let state = self.state.read(cx);
-                let held = pending(state, key).is_some();
+                let held = held(state, key);
                 let sent = state.delivery(key) == Some(&Delivery::Sent);
                 let text = state.draft(key).to_owned();
                 self.message.update(cx, |message, cx| {
@@ -234,7 +240,7 @@ impl NewSessionPage {
 
     fn send(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        if pending(state, &self.key).is_some() {
+        if held(state, &self.key) {
             return;
         }
         if let Some(target) = self.choices(state).target()
@@ -282,7 +288,7 @@ impl NewSessionPage {
 
     fn pick(&mut self, pick: &Pick, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        if pending(state, &self.key).is_some() {
+        if held(state, &self.key) {
             return;
         }
         let choices = self.choices(state);
@@ -339,7 +345,7 @@ impl NewSessionPage {
         attempt: Option<(&MachineId, &NewSession)>,
         cx: &Context<Self>,
     ) -> Div {
-        let held = attempt.is_some();
+        let held = held(self.state.read(cx), &self.key);
         let project = attempt.map_or(choices.project.unwrap_or("Project"), |(_, r)| &r.project);
         let machine = attempt.map_or(choices.machine, |(id, _)| self.state.read(cx).machine(id));
         let machine_name = machine.map_or("Machine", |machine| &machine.name);
@@ -474,6 +480,11 @@ impl NewSessionPage {
         let held = pending(state, &self.key);
         let agent = choices.agent.map_or("The agent", |agent| &agent.name);
         let (title, detail, retry) = match delivery {
+            Some(Delivery::Sending) if held.is_none() => (
+                "Checking model and reasoning…",
+                "The agent is checking what settings it offers.".into(),
+                false,
+            ),
             Some(Delivery::Sending) => ("Starting session…", String::new(), false),
             _ if held.is_some() => {
                 let (machine, request) = held?;
@@ -533,19 +544,23 @@ impl NewSessionPage {
                 format!("{problem} Choose an available machine."),
                 false,
             ),
-            _ if let Some(problem) = choices.agent.and_then(|agent| agent.problem.as_ref()) => (
-                "Agent unavailable",
-                format!("{problem} Choose an available agent."),
-                false,
-            ),
-            _ if choices.agent.is_none() => (
+            _ if choices.pair().is_none() => (
                 "No agents available",
-                "Choose another machine.".into(),
+                if choices.agents.is_empty() {
+                    "This machine has no agents ready to start.".into()
+                } else {
+                    agent_problems(choices)
+                },
                 false,
             ),
             _ if choices.chosen && choices.loading => (
                 "Checking your model…",
                 format!("{agent} is asked whether it still offers it."),
+                false,
+            ),
+            _ if choices.loading => (
+                "Loading models…",
+                format!("You can keep writing while {agent} answers."),
                 false,
             ),
             _ if let Some(failure) = choices.failure => (
@@ -645,7 +660,7 @@ impl Render for NewSessionPage {
         let choices = self.choices(state);
         let attempt = pending(state, &self.key);
         self.reviewed = choices.target();
-        let enabled = self.reviewed.is_some() && attempt.is_none();
+        let enabled = self.reviewed.is_some() && !held(state, &self.key);
 
         let heading = div()
             .flex()
@@ -668,7 +683,21 @@ impl Render for NewSessionPage {
                     Segment::new("Terminal", Icon::Terminal).disabled(true),
                 ],
             ));
-        let status = self.status(&choices, state, cx);
+        let mut status = self.status(&choices, state, cx);
+        if choices.pair().is_some() && self.menus[Picker::Agent as usize].read(cx).is_open() {
+            let problems = agent_problems(&choices);
+            if !problems.is_empty() {
+                let c = colours(cx);
+                status = Some(
+                    div().children(status).child(
+                        VisibleText::lines(&problems)
+                            .labelled("agent-problems", TextStyle::Text12, c.text_quiet, c)
+                            .test_support()
+                            .role(Role::Status),
+                    ),
+                );
+            }
+        }
         let row = self.row(&choices, attempt, cx);
         let overlays = self.overlays(&choices, cx);
         if self.send_enabled != enabled {
@@ -722,6 +751,24 @@ impl Render for NewSessionPage {
             )
             .children(overlays)
     }
+}
+
+fn agent_problems(choices: &Choices) -> String {
+    choices
+        .agents
+        .iter()
+        .filter_map(|agent| {
+            agent
+                .problem
+                .as_ref()
+                .map(|reason| format!("{} · {}", agent.name, reason))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn held(state: &AppState, key: &DraftKey) -> bool {
+    state.delivery(key) == Some(&Delivery::Sending) || pending(state, key).is_some()
 }
 
 /// A start that may already have reached the machine.

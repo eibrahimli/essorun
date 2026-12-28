@@ -13,6 +13,7 @@ use essorun_blocks::{
 use essorun_core::api::{AnswerChoice, SessionState, ToolStep};
 use essorun_desktop::{
     conversation::Question,
+    daemon::Failure,
     memory::DraftKey,
     state::{Delivery, Denial, Operation, ReasonAction},
 };
@@ -144,7 +145,12 @@ impl ConversationPage {
             let permission = match (delivery.as_ref(), attempted_answer) {
                 (Some(Delivery::NotSent(_)), Some(answer)) => PermissionState::NotSent {
                     answer,
-                    title: "Not sent".into(),
+                    title: if delivery == Some(Delivery::NotSent(Failure::NoAnswer)) {
+                        "Not confirmed"
+                    } else {
+                        "Not sent"
+                    }
+                    .into(),
                     detail: failure(delivery.as_ref()).unwrap_or_default().into(),
                 },
                 _ if sending => PermissionState::Sending,

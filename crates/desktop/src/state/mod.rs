@@ -2,9 +2,11 @@
 
 mod catalogue;
 mod requests;
+mod start_problem;
 
 pub use catalogue::{MODEL, Machine, Need, Project, ProjectSessions, REASONING, SessionRow};
 pub use requests::{Delivery, Denial, Operation, ReasonAction};
+pub use start_problem::StartProblem;
 
 use crate::{
     clock::Clock,
@@ -15,7 +17,7 @@ use crate::{
 };
 use essorun_blocks::look;
 use essorun_core::{
-    api::{Entry, Moment, Setting},
+    api::{Entry, Item, Moment, Setting},
     id::Id,
 };
 use futures::{SinkExt, StreamExt, channel::mpsc};
@@ -52,6 +54,7 @@ pub type Connection = (MachineId, String, Arc<dyn Daemon>);
 pub struct Conversation {
     pub history: History,
     pub failure: Option<Failure>,
+    has_files: bool,
 }
 
 struct Saving {
@@ -79,6 +82,8 @@ pub struct AppState {
     setting_changes: BTreeMap<Operation, requests::SettingChange>,
     /// Denials with a reason. A timer is there while the agent stops.
     denials: BTreeMap<(Key, u64), Option<Task<()>>>,
+    answers: BTreeMap<(Key, u64), String>,
+    other_starts: BTreeMap<Key, u64>,
     memory: Memory,
     saving: Option<Saving>,
     unsaved: bool,
@@ -109,6 +114,8 @@ impl AppState {
             operations: BTreeMap::new(),
             setting_changes: BTreeMap::new(),
             denials: BTreeMap::new(),
+            answers: BTreeMap::new(),
+            other_starts: BTreeMap::new(),
             memory,
             saving: writer.map(|writer| keep_saving(writer, cx)),
             unsaved: false,
@@ -223,8 +230,18 @@ impl AppState {
         };
         let mut turns = BTreeSet::new();
         let mut questions = false;
+        let mut answers = Vec::new();
         let result = entries.and_then(|entries| {
             for entry in entries {
+                if entry.number > conversation.history.newest() {
+                    match &entry.item {
+                        Item::User { files, .. } => conversation.has_files |= !files.is_empty(),
+                        Item::Answered { question, choice } => {
+                            answers.push((*question, choice.clone()));
+                        }
+                        _ => {}
+                    }
+                }
                 let changed = conversation
                     .history
                     .push(entry)
@@ -248,6 +265,9 @@ impl AppState {
             ));
         }
         if keep {
+            for (question, choice) in answers {
+                self.confirm_answer(key, question, choice.as_deref(), cx);
+            }
             self.send_reasons_after_work(key, cx);
         }
         keep
@@ -585,6 +605,8 @@ impl AppState {
     /// Closes the tabs of sessions that are gone. Their unsent texts wait in a new session.
     fn forget_sessions(&mut self, gone: impl Fn(&Key) -> bool, cx: &mut Context<Self>) {
         self.confirm_deletions(&gone, cx);
+        self.other_starts.retain(|key, _| !gone(key));
+        self.answers.retain(|(key, _), _| !gone(key));
         self.setting_changes
             .retain(|operation, _| !matches!(operation, Operation::Set(key, _) if gone(key)));
         self.operations
