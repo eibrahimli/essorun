@@ -2,7 +2,7 @@ mod speed;
 
 use super::{
     ConversationPage, Page as _,
-    command::{Input, distinct_output},
+    command::{Input, StepText, distinct_output, unfence},
     markdown::web_address,
     questions::choice_cards,
 };
@@ -1029,10 +1029,10 @@ fn inputs_keep_the_command_and_every_other_field_in_order() {
     assert_eq!(here.command, CODEX_COMMAND);
     assert!(here.fields.is_empty());
     let elsewhere = Input::new(CODEX_INPUT, None);
-    assert_eq!(elsewhere.fields[0].text, format!("in {CODEX_FOLDER}"));
+    assert_eq!(elsewhere.fields[0].text(), format!("in {CODEX_FOLDER}"));
     let claude = Input::new(CLAUDE_INPUT, None);
     assert_eq!(claude.command, CLAUDE_COMMAND);
-    assert_eq!(claude.fields[0].text, CLAUDE_DESCRIPTION);
+    assert_eq!(claude.fields[0].text(), CLAUDE_DESCRIPTION);
     let more = Input::new(
         r#"{"description":" Keep this ","command":" git status\n","run_in_background":false,"timeout":120000,"future_field":{"args":[1,"two"],"extra":null},"cwd":null}"#,
         None,
@@ -1041,7 +1041,7 @@ fn inputs_keep_the_command_and_every_other_field_in_order() {
     assert_eq!(
         more.fields
             .iter()
-            .map(|field| field.text.as_str())
+            .map(super::command::Field::text)
             .collect::<Vec<_>>(),
         [
             "description:  Keep this ",
@@ -1093,6 +1093,50 @@ fn only_json_that_repeats_the_input_is_left_out() {
     ] {
         assert_eq!(distinct_output(Some(input), output), Some(output));
     }
+}
+
+#[test]
+fn only_the_fences_around_one_whole_block_are_removed() {
+    for (output, expected) in [
+        ("```text\nfirst\nsecond\n```", "first\nsecond"),
+        ("```\r\nfirst\r\n```\r\n", "first"),
+        ("```\n```", ""),
+        ("```\na ``` b\n```", "a ``` b"),
+    ] {
+        assert_eq!(unfence(output), expected);
+    }
+    for output in [
+        "Before\n```text\ninside\n```",
+        "```\nfirst\n```\n```\nsecond\n```",
+        "```\ninside\n```\nAfter",
+        "```\nstill arriving",
+    ] {
+        assert_eq!(unfence(output), output);
+    }
+}
+
+#[test]
+fn step_paths_are_relative_only_inside_the_session_folder() {
+    let workspace = std::path::Path::new("/work/session");
+    let tool = ToolStep {
+        title: Some("Read /work/session/src/main.rs".into()),
+        files: ["/work/session/src/main.rs", "/work/session-old/src/main.rs"]
+            .map(Into::into).to_vec(),
+        input: Some(r#"{"path":"src/main.rs","other":"/work/session-old/src/main.rs","two":"/work/session/src/lib.rs","three":"src/lib.rs","outside":"/work/session/../other.rs"}"#.into()),
+        ..step("read")
+    };
+    let shown = StepText::new(&tool, Some(workspace), false);
+    assert_eq!(shown.title, "Read src/main.rs");
+    assert_eq!(shown.files, ["/work/session-old/src/main.rs"]);
+    assert_eq!(
+        shown
+            .input
+            .fields
+            .iter()
+            .map(super::command::Field::text)
+            .collect::<Vec<_>>(),
+        ["two: src/lib.rs", "outside: /work/session/../other.rs"]
+    );
 }
 
 #[test]
@@ -1187,6 +1231,23 @@ fn claude_network_question_names_the_host_and_answers_that_question() {
             window.find("answer-words").value(),
             Some("Allowed once · connect to example.com")
         );
+    });
+    talk.add([Item::Question {
+        step: ToolStep {
+            title: Some("example.com".into()),
+            ..step(id)
+        },
+        choices: yes_or_no(),
+    }]);
+    let question = talk.questions().last().unwrap().0;
+    talk.add([Item::Answered {
+        question,
+        choice: None,
+    }]);
+    talk.frame(|window, _| {
+        assert!(window.elements().iter().any(|row| {
+            row.value() == Some("Question closed without an answer · connect to example.com")
+        }));
     });
 }
 
@@ -1496,9 +1557,9 @@ fn the_keyboard_shows_the_address_of_a_link_before_it_opens() {
 #[test]
 fn an_open_step_shows_its_newest_command_and_output() {
     let mut talk = Talk::open(session(8));
-    let run = |input: &str, output: &str| {
+    let run = |title: &str, input: &str, output: &str| {
         Item::Tool(ToolStep {
-            title: Some("Build".into()),
+            title: Some(title.into()),
             state: Some(ToolState::Running),
             input: Some(input.into()),
             output: Some(output.into()),
@@ -1510,23 +1571,30 @@ fn an_open_step_shows_its_newest_command_and_output() {
             files: Vec::new(),
             text: "Build it.".into(),
         },
-        run("make", "10%"),
+        run("Build", "make", "10%"),
     ]);
     talk.frame(|window, cx| window.click(("steps", 3_usize), cx));
     talk.frame(|window, _| {
         assert_eq!(window.find("tool-command").label(), Some("make"));
         assert_eq!(window.find(("line", 0_usize)).value(), Some("10%"));
     });
-    talk.add([run(CODEX_INPUT, "20%")]);
+    let title = "curl -sI https://example.com";
+    let command = "/bin/zsh -lc 'curl -sI https://example.com'";
+    let input = serde_json::json!({ "command": command, "cwd": CODEX_FOLDER }).to_string();
+    talk.add([run(title, &input, "20%")]);
     talk.frame(|window, _| {
-        assert_eq!(window.find("tool-command").label(), Some(CODEX_COMMAND));
+        assert_eq!(
+            window.find("tool-title").value(),
+            Some("curl -sI https://example.com · Working")
+        );
+        assert_eq!(window.find("tool-command").label(), Some(command));
         assert_eq!(
             window.find("tool-folder").value(),
             Some(format!("in {CODEX_FOLDER}").as_str())
         );
         assert_eq!(window.find(("line", 0_usize)).value(), Some("20%"));
     });
-    talk.add([run(CLAUDE_INPUT, "HTTP/2 200")]);
+    talk.add([run("Build", CLAUDE_INPUT, "```text\nHTTP/2 200\n```")]);
     talk.frame(|window, _| {
         assert_eq!(window.find("tool-command").label(), Some(CLAUDE_COMMAND));
         assert_eq!(
@@ -1535,6 +1603,103 @@ fn an_open_step_shows_its_newest_command_and_output() {
         );
         assert!(window.try_find("tool-folder").is_none());
         assert_eq!(window.find(("line", 0_usize)).value(), Some("HTTP/2 200"));
+    });
+}
+
+#[test]
+fn an_open_read_shows_the_path_once_and_fits_its_wrapped_output() {
+    const FILE: &str = "/Users/x/Library/Application Support/Essorun/temp/…/tasks/bmv3elr11.output";
+    const START: &str = "Command did not complete within its 120s timeout and was moved to the background (ID: bmv3elr11). Output is being written to: ";
+    let key = session(8);
+    let mut memory = app::drawn_memory();
+    memory.tabs = Tabs::single(vec![Tab::Session(key.clone())], 0);
+    memory.show_list = false;
+    let mut talk = Talk {
+        app: DesktopTest::open(Theme::Dark, 780., app::HEIGHT, memory, false),
+        key,
+    };
+    talk.add([
+        Item::User {
+            files: Vec::new(),
+            text: "Read it.".into(),
+        },
+        Item::State {
+            state: SessionState::Working,
+            reason: None,
+        },
+    ]);
+    talk.app.advance(Duration::from_secs(2));
+    talk.add([
+        Item::Tool(ToolStep {
+            title: Some(format!("Read {FILE}")),
+            kind: Some("read".into()),
+            state: Some(ToolState::Done),
+            files: vec![FILE.into()],
+            input: Some(serde_json::json!({ "file_path": FILE }).to_string()),
+            output: Some(format!("```\n{START}{FILE}\n```")),
+            ..step("read")
+        }),
+        Item::State {
+            state: SessionState::Ready,
+            reason: None,
+        },
+    ]);
+    talk.frame(|window, cx| {
+        assert_eq!(
+            window.find(("steps", 3_usize)).label(),
+            Some("Steps. Worked for 2 s, read 1 file")
+        );
+        window.click(("steps", 3_usize), cx);
+    });
+    let height = |window: &Window, width: f32, text: &str| {
+        assert_eq!(
+            window.find("conversation-page").bounds().size.width,
+            px(width)
+        );
+        let path_rows = window
+            .elements()
+            .into_iter()
+            .filter(|row| {
+                row.value()
+                    .is_some_and(|value| value.contains(FILE) && value != text)
+            })
+            .count();
+        assert_eq!(path_rows, 1);
+        let line = window.find(("line", 0_usize));
+        let output = window.find_by_label("Command output");
+        assert_eq!(line.value(), Some(text));
+        assert!(line.bounds().size.height > px(14.));
+        assert_eq!(
+            output.bounds().size.height,
+            line.bounds().size.height + px(18.)
+        );
+        line.bounds().size.height
+    };
+    let text = format!("{START}{FILE}");
+    let wide = talk.frame(|window, _| height(window, 780., &text));
+    talk.frame(|window, cx| {
+        window.resize(size(px(400.), px(app::HEIGHT)));
+        window.bounds_changed(cx);
+        window.render_frame(cx);
+    });
+    let narrow = talk.frame(|window, _| height(window, 400., &text));
+    assert!(narrow > wide);
+    let more = format!(" {text}");
+    talk.add([Item::Tool(ToolStep {
+        output: Some(text.clone()),
+        more_output: Some(more.clone()),
+        ..step("read")
+    })]);
+    assert!(talk.frame(|window, _| height(window, 400., &format!("{text}{more}"))) > narrow);
+    talk.add([Item::Tool(ToolStep {
+        more_output: Some(more.repeat(8)),
+        ..step("read")
+    })]);
+    talk.frame(|window, _| {
+        let line = window.find(("line", 0_usize)).bounds();
+        let output = window.find_by_label("Command output").bounds();
+        assert!(line.size.height > output.size.height);
+        assert_eq!(output.size.height, px(240.));
     });
 }
 

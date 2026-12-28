@@ -11,6 +11,7 @@ use gpui_kit::{
 use std::{
     collections::{BTreeSet, HashMap},
     ops::Range,
+    path::PathBuf,
 };
 
 /// The height of a row that was never drawn.
@@ -57,10 +58,12 @@ pub(super) struct Prepared {
 pub(super) struct StepBoxes {
     pub command: Entity<CommandBox>,
     pub output: Entity<OutputBox>,
+    pub title: String,
+    pub files: Vec<String>,
     pub shown: String,
     pub fields: Vec<Field>,
     pub has_output: bool,
-    pub host: Option<String>,
+    pub workspace: Option<PathBuf>,
     pub changed: u64,
     pub frame: usize,
 }

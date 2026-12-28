@@ -1,5 +1,6 @@
-//! The action and fields a tool asks the user to review.
+//! The actions, fields and output shown for a tool.
 
+use essorun_core::api::{ToolState, ToolStep};
 use serde::{
     Deserialize, Deserializer,
     de::{self, MapAccess, Visitor},
@@ -8,7 +9,7 @@ use serde_json::value::RawValue;
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,
-    path::Path,
+    path::{Component, Path},
 };
 
 pub(super) struct Input {
@@ -18,8 +19,19 @@ pub(super) struct Input {
 }
 
 pub(super) struct Field {
-    pub text: String,
+    name: String,
+    value: String,
     pub folder: bool,
+}
+
+impl Field {
+    pub fn text(&self) -> String {
+        if self.folder {
+            format!("in {}", self.value)
+        } else {
+            format!("{}: {}", self.name.replace('_', " "), self.value)
+        }
+    }
 }
 
 impl Input {
@@ -56,23 +68,95 @@ impl Input {
                 ("cwd", Some(folder)) => {
                     if workspace.is_none_or(|path| path.as_os_str() != folder.as_str()) {
                         shown.fields.push(Field {
-                            text: format!("in {folder}"),
+                            name,
+                            value: folder,
                             folder: true,
                         });
                     }
                 }
                 (_, text) => shown.fields.push(Field {
-                    text: format!(
-                        "{}: {}",
-                        name.replace('_', " "),
-                        text.unwrap_or_else(|| one_line(raw)),
-                    ),
+                    name,
+                    value: text.unwrap_or_else(|| one_line(raw)),
                     folder: false,
                 }),
             }
         }
         shown
     }
+}
+
+/// Shows each value once in the opened steps.
+pub(super) struct StepText {
+    pub title: String,
+    pub files: Vec<String>,
+    pub input: Input,
+}
+
+impl StepText {
+    pub fn new(tool: &ToolStep, workspace: Option<&Path>, network_access: bool) -> Self {
+        let mut input = Input::new(tool.input.as_deref().unwrap_or_default(), workspace);
+        let raw_title = tool
+            .title
+            .as_deref()
+            .or(tool.kind.as_deref())
+            .unwrap_or("Step");
+        let (prefix, value) = match &input.host {
+            Some(host) if network_access => ("Connect to ", host.as_str()),
+            _ if Path::new(raw_title).is_absolute() => ("", raw_title),
+            _ => raw_title
+                .split_once(' ')
+                .map_or(("", raw_title), |(verb, value)| {
+                    (&raw_title[..verb.len() + 1], value)
+                }),
+        };
+        let value = workspace_path(value, workspace);
+        let mut title = format!("{prefix}{value}");
+        let mut seen = HashSet::from([title.clone(), value]);
+        let files = tool
+            .files
+            .iter()
+            .map(|file| workspace_path(&file.to_string_lossy(), workspace))
+            .filter(|file| seen.insert(file.clone()))
+            .collect();
+        if input.command == raw_title
+            || (!input.command.is_empty() && !seen.insert(input.command.clone()))
+        {
+            input.command.clear();
+        }
+        input.fields.retain_mut(|field| {
+            field.value = workspace_path(&field.value, workspace);
+            seen.insert(field.value.clone())
+        });
+        if let Some(state) = tool.state {
+            title.push_str(match state {
+                ToolState::Waiting => " · Waiting",
+                ToolState::Running => " · Working",
+                ToolState::Done => " · Done",
+                ToolState::Failed => " · Failed",
+            });
+        }
+        Self {
+            title,
+            files,
+            input,
+        }
+    }
+}
+
+fn workspace_path(value: &str, workspace: Option<&Path>) -> String {
+    let path = Path::new(value);
+    if let Some(workspace) = workspace.filter(|path| path.is_absolute())
+        && let Ok(relative) = path.strip_prefix(workspace)
+        && !relative
+            .components()
+            .any(|part| part == Component::ParentDir)
+    {
+        if relative.as_os_str().is_empty() {
+            return ".".into();
+        }
+        return relative.to_string_lossy().into_owned();
+    }
+    value.into()
 }
 
 fn one_line(json: &str) -> String {
@@ -84,18 +168,30 @@ fn one_line(json: &str) -> String {
 pub(super) fn distinct_output<'a>(input: Option<&str>, output: &'a str) -> Option<&'a str> {
     let repeated = input.is_some_and(|input| {
         let body = output.trim();
-        let body = body
-            .strip_prefix("```")
-            .and_then(|body| body.split_once('\n'))
-            .filter(|(tag, _)| tag.trim().is_empty() || tag.trim().eq_ignore_ascii_case("json"))
-            .and_then(|(_, body)| {
-                let (json, fence) = body.rsplit_once('\n')?;
-                (fence.trim() == "```").then_some(json)
-            })
-            .unwrap_or(body);
+        let body = fenced_body(body)
+            .filter(|(tag, _)| tag.is_empty() || tag.eq_ignore_ascii_case("json"))
+            .map_or(body, |(_, body)| body);
         Json::parse(input).is_some_and(|value| Json::parse(body) == Some(value))
     });
     (!repeated).then_some(output)
+}
+
+/// Strips the fences around a single block of output.
+pub(super) fn unfence(output: &str) -> &str {
+    fenced_body(output.trim()).map_or(output, |(_, body)| body)
+}
+
+fn fenced_body(output: &str) -> Option<(&str, &str)> {
+    let (tag, body) = output.strip_prefix("```")?.split_once('\n')?;
+    let tag = tag.trim();
+    if tag.contains(|ch: char| ch.is_whitespace() || ch == '`') {
+        return None;
+    }
+    let (body, end) = body.rsplit_once('\n').unwrap_or(("", body));
+    if end.trim() != "```" || body.lines().any(|line| line.trim() == "```") {
+        return None;
+    }
+    Some((tag, body.strip_suffix('\r').unwrap_or(body)))
 }
 
 /// JSON values for comparison, with numbers kept as written.

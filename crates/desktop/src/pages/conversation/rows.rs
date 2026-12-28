@@ -2,7 +2,7 @@
 
 use super::{
     ConversationPage, MARGIN, WIDTH, column,
-    command::{Input, distinct_output},
+    command::{StepText, distinct_output, unfence},
     history::{Part, Prepared, StepBoxes, TextKey},
     markdown,
     questions::answer_words,
@@ -15,7 +15,7 @@ use essorun_blocks::{
     problem::Problem,
     status::{State, Status},
 };
-use essorun_core::api::{SessionState, ToolState};
+use essorun_core::api::SessionState;
 use essorun_desktop::{
     clock::{MINUTE, SECOND},
     conversation::{AgentTurn, Block, Turn, Waits},
@@ -646,70 +646,39 @@ impl ConversationPage {
             return div();
         };
         let tool = &step.tool;
+        let exit = tool.exit;
         let changed = step.changed;
         let key = (turn, index);
+        let workspace = state
+            .read(cx)
+            .session(&self.key)
+            .map(|row| row.session.info.workspace.as_path());
         let known = self.transcript.steps.get(&key);
-        let news = known.is_none_or(|boxes| boxes.changed != changed).then(|| {
-            let output = tool
-                .output
-                .as_deref()
-                .and_then(|output| {
-                    if step.question_output {
-                        distinct_output(tool.input.as_deref(), output)
-                    } else {
-                        Some(output)
-                    }
-                })
-                .map(|output| {
-                    output
-                        .split('\n')
-                        .map(|line| Line::new(line.to_owned(), Tone::Normal))
-                        .collect()
-                });
-            let workspace = state
-                .read(cx)
-                .session(&self.key)
-                .map(|row| row.session.info.workspace.as_path());
-            let input = Input::new(tool.input.as_deref().unwrap_or_default(), workspace);
-            (input, output)
-        });
-        let host = match &news {
-            Some((input, _)) => input.host.as_deref(),
-            None => known.and_then(|boxes| boxes.host.as_deref()),
-        };
-        let mut title = match host {
-            Some(host) if step.network_access => format!("Connect to {host}"),
-            _ => tool
-                .title
-                .as_ref()
-                .or(tool.kind.as_ref())
-                .map_or("Step", String::as_str)
-                .to_owned(),
-        };
-        if let Some(state) = tool.state {
-            title.push_str(match state {
-                ToolState::Waiting => " · Waiting",
-                ToolState::Running => " · Working",
-                ToolState::Done => " · Done",
-                ToolState::Failed => " · Failed",
-            });
-        }
-        let body = div()
-            .pl(px(13.))
-            .pr(px(16.))
-            .pt(px(5.))
-            .child(VisibleText::new(&title).element(TextStyle::Text12, c.text, c))
-            .children(tool.files.iter().map(|file| {
-                VisibleText::new(&file.to_string_lossy()).element(
-                    TextStyle::Code11,
-                    c.text_quiet,
-                    c,
+        let news = known
+            .is_none_or(|boxes| boxes.changed != changed || boxes.workspace.as_deref() != workspace)
+            .then(|| {
+                let output = tool
+                    .output
+                    .as_deref()
+                    .and_then(|output| {
+                        if step.question_output {
+                            distinct_output(tool.input.as_deref(), output)
+                        } else {
+                            Some(output)
+                        }
+                    })
+                    .map(|output| {
+                        unfence(output)
+                            .split('\n')
+                            .map(|line| Line::new(line.to_owned(), Tone::Normal))
+                            .collect()
+                    });
+                (
+                    StepText::new(tool, workspace, step.network_access),
+                    output,
+                    workspace.map(std::path::Path::to_path_buf),
                 )
-            }))
-            .children(
-                tool.exit
-                    .map(|code| TextStyle::Code11.line(format!("Exit code {code}"), c.text_quiet)),
-            );
+            });
         let boxes = self
             .transcript
             .steps
@@ -719,18 +688,31 @@ impl ConversationPage {
                     CommandBox::new("tool-command", "", "Copy command", "Copied", Kind::Box)
                 }),
                 output: cx.new(|_| OutputBox::new("tool-output", "Command output", "", Vec::new())),
+                title: String::new(),
+                files: Vec::new(),
                 shown: String::new(),
                 fields: Vec::new(),
                 has_output: false,
-                host: None,
+                workspace: None,
                 changed,
                 frame: 0,
             });
         boxes.frame = self.transcript.frame;
-        if let Some((input, output)) = news {
+        if let Some((
+            StepText {
+                title,
+                files,
+                input,
+            },
+            output,
+            workspace,
+        )) = news
+        {
             boxes.changed = changed;
+            boxes.workspace = workspace;
+            boxes.title = title;
+            boxes.files = files;
             boxes.fields = input.fields;
-            boxes.host = input.host;
             if boxes.shown != input.command {
                 boxes.shown.clone_from(&input.command);
                 boxes
@@ -745,22 +727,39 @@ impl ConversationPage {
             }
         }
         let boxed = || div().pt(px(5.));
-        body.when(!boxes.shown.is_empty(), |row| {
-            row.child(boxed().child(boxes.command.clone()))
-        })
-        .children(boxes.fields.iter().enumerate().map(|(index, field)| {
-            let id = if field.folder {
-                ElementId::from("tool-folder")
-            } else {
-                ElementId::from(("tool-field", index))
-            };
-            VisibleText::lines(&field.text)
-                .labelled(id, TextStyle::Code11, c.text_quiet, c)
-                .test_support()
-        }))
-        .when(boxes.has_output, |row| {
-            row.child(boxed().child(boxes.output.clone()))
-        })
+        div()
+            .pl(px(13.))
+            .pr(px(16.))
+            .pt(px(5.))
+            .child(
+                VisibleText::new(&boxes.title)
+                    .labelled("tool-title", TextStyle::Text12, c.text, c)
+                    .test_support(),
+            )
+            .children(boxes.files.iter().enumerate().map(|(index, file)| {
+                VisibleText::new(file)
+                    .labelled(("tool-file", index), TextStyle::Code11, c.text_quiet, c)
+                    .test_support()
+            }))
+            .children(
+                exit.map(|code| TextStyle::Code11.line(format!("Exit code {code}"), c.text_quiet)),
+            )
+            .when(!boxes.shown.is_empty(), |row| {
+                row.child(boxed().child(boxes.command.clone()))
+            })
+            .children(boxes.fields.iter().enumerate().map(|(index, field)| {
+                let id = if field.folder {
+                    ElementId::from("tool-folder")
+                } else {
+                    ElementId::from(("tool-field", index))
+                };
+                VisibleText::lines(&field.text())
+                    .labelled(id, TextStyle::Code11, c.text_quiet, c)
+                    .test_support()
+            }))
+            .when(boxes.has_output, |row| {
+                row.child(boxed().child(boxes.output.clone()))
+            })
     }
 
     pub(super) fn failure(&self, delivery: Option<&Delivery>, cx: &App) -> Option<String> {

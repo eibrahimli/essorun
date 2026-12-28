@@ -54,7 +54,7 @@ impl Review {
         let change = input
             .fields
             .iter()
-            .map(|field| field.text.as_str().into())
+            .map(|field| field.text().into())
             .chain(step.files.iter().map(|file| file.to_string_lossy()))
             .chain(output.map(Into::into))
             .collect::<Vec<_>>()
@@ -703,15 +703,20 @@ fn question_title(question: &Question) -> String {
 
 pub(super) fn answer_words(question: &Question) -> String {
     let id = question.answer.as_ref().and_then(Option::as_ref);
-    let choice = (question.choices.iter()).find(|choice| Some(&choice.id) == id);
+    let choice = question
+        .choices
+        .iter()
+        .find(|choice| Some(&choice.id) == id);
     let (deny, allow) = choice_pair(&question.choices);
     let words = match choice {
-        None => "Question closed",
+        None => "Question closed without an answer",
         choice if choice == allow => "Allowed once",
         choice if choice == deny => "Denied",
         Some(choice) => &choice.name,
     };
-    let action = if choice.is_some_and(|choice| choice.allows) {
+    let action = if choice.is_some_and(|choice| choice.allows)
+        || (choice.is_none() && question.network_access)
+    {
         let input = Input::new(question.step.input.as_deref().unwrap_or_default(), None);
         match input.host {
             Some(host) if question.network_access => format!("connect to {host}"),
