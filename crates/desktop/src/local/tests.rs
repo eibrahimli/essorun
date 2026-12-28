@@ -114,6 +114,25 @@ async fn offline_means_there_was_no_socket_to_send_to() {
     ));
 }
 
+#[test]
+fn watch_only_offers_install_when_there_is_no_listener() {
+    let open = |kind| {
+        watch_open_failure(Error::NotSent(essorun_client::Failure::Offline(
+            io::Error::from(kind),
+        )))
+    };
+    assert_eq!(open(io::ErrorKind::NotFound), Failure::Offline);
+    assert_eq!(open(io::ErrorKind::ConnectionRefused), Failure::Offline);
+    assert!(matches!(
+        open(io::ErrorKind::PermissionDenied),
+        Failure::Refused(_)
+    ));
+    let older = watch_failure(essorun_client::Failure::Refused(Problem::other(
+        "Essorun does not understand this request",
+    )));
+    assert!(Local::is_older(&older));
+}
+
 #[tokio::test]
 async fn dropping_a_request_closes_the_socket_while_it_waits() {
     let (_folder, local, listener) = socket();
@@ -163,7 +182,11 @@ async fn an_old_daemon_can_explain_why_it_refused_watch() {
         .unwrap()
         .unwrap()
         .unwrap_err();
-    assert_eq!(failure.to_string(), "Update the daemon.");
+    assert!(Local::is_older(&failure));
+    assert_eq!(
+        failure.to_string(),
+        "The Essorun that runs on this Mac is older than this app."
+    );
 }
 
 #[tokio::test]

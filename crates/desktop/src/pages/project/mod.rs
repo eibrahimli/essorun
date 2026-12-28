@@ -2,6 +2,7 @@
 
 mod items;
 mod rows;
+mod settings;
 mod words;
 
 use self::items::{Groups, Item};
@@ -37,6 +38,7 @@ pub struct ProjectPage {
     pressed: bool,
     show_all: bool,
     show_archive: bool,
+    settings: settings::Settings,
     menu: Entity<MenuState>,
     menu_key: Option<Key>,
     _updates: Subscription,
@@ -71,6 +73,7 @@ impl Page for ProjectPage {
             pressed: false,
             show_all: false,
             show_archive: false,
+            settings: settings::Settings::new(cx),
             menu: cx.new(|cx| MenuState::new(cx)),
             menu_key: None,
             _updates: updates,
@@ -146,7 +149,7 @@ impl ProjectPage {
                 .any(|project| project.name == self.name)
     }
 
-    fn header(&self, width: Pixels, cx: &App) -> Div {
+    fn header(&self, width: Pixels, owner: Entity<Self>, cx: &App) -> Div {
         let c = colours(cx);
         let state = self.state.read(cx);
         let machines: Vec<_> = state
@@ -174,7 +177,14 @@ impl ProjectPage {
             .child(
                 Button::new("project-settings", "Settings")
                     .width(px(92.))
-                    .disabled(true),
+                    .track_focus(&self.settings.open_button)
+                    .on_click(move |_, window, cx| {
+                        owner.update(cx, |page, cx| {
+                            page.settings.open = true;
+                            page.settings.back.focus(window, cx);
+                            cx.notify();
+                        });
+                    }),
             )
             .child(
                 Button::new("project-new-session", "New session")
@@ -272,6 +282,9 @@ impl ProjectPage {
 
 impl Render for ProjectPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.settings.open {
+            return self.settings(cx).into_any_element();
+        }
         if self.dirty && !self.pressed {
             self.refresh(cx);
         }
@@ -341,7 +354,7 @@ impl Render for ProjectPage {
                     let width = width.get();
                     let page = owner.read(cx);
                     match &items[index] {
-                        Item::Header => page.header(width, cx).into_any_element(),
+                        Item::Header => page.header(width, owner.clone(), cx).into_any_element(),
                         Item::Offline(machine) => Notice::new(
                             "project-offline",
                             format!("{machine} is not answering."),
@@ -375,6 +388,7 @@ impl Render for ProjectPage {
             base::ScrollbarAxis::Vertical,
         )
         .children(self.session_menu(cx))
+        .into_any_element()
     }
 }
 

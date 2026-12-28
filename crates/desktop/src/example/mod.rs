@@ -35,6 +35,15 @@ pub struct Options {
     pub writing: bool,
 }
 
+/// What the example Mac has when the window opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Start {
+    #[default]
+    Drawn,
+    NoProjects,
+    NotRunning,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fault {
     Refuse,
@@ -84,15 +93,35 @@ fn id(number: u32) -> Id {
 /// The example machines share the app's clock. Tests drive them explicitly.
 pub struct Example {
     machines: [Arc<ExampleDaemon>; 2],
+    start: Start,
 }
 
 impl Example {
     pub fn new(clock: Clock, options: Options) -> Self {
+        Self::at_start(clock, options, Start::Drawn)
+    }
+
+    /// Starts with the full example or with only the Mac.
+    pub fn at_start(clock: Clock, options: Options, start: Start) -> Self {
+        let mac = ExampleDaemon::new(clock.clone(), true, options);
+        {
+            let mut state = mac.state.lock().expect("example state");
+            match start {
+                Start::Drawn => {}
+                Start::NoProjects => {
+                    state.projects.clear();
+                    state.sessions.clear();
+                    state.jobs.clear();
+                }
+                Start::NotRunning => state.line = Line::Down,
+            }
+        }
         Self {
             machines: [
-                Arc::new(ExampleDaemon::new(clock.clone(), false, options)),
-                Arc::new(ExampleDaemon::new(clock, true, options)),
+                Arc::new(ExampleDaemon::new(clock, false, options)),
+                Arc::new(mac),
             ],
+            start,
         }
     }
 
@@ -130,6 +159,7 @@ impl Example {
         self.machines
             .iter()
             .zip([("vps", "VPS"), ("mac", "Mac")])
+            .skip(usize::from(self.start != Start::Drawn))
             .map(|(daemon, (id, name))| {
                 (
                     MachineId(id.into()),
@@ -142,7 +172,7 @@ impl Example {
 
     pub fn machine(&self, id: &MachineId) -> Option<&Arc<ExampleDaemon>> {
         match id.0.as_str() {
-            "vps" => Some(&self.machines[0]),
+            "vps" if self.start == Start::Drawn => Some(&self.machines[0]),
             "mac" => Some(&self.machines[1]),
             _ => None,
         }
@@ -428,9 +458,24 @@ impl Story {
 
 impl ExampleDaemon {
     fn new(clock: Clock, mac: bool, options: Options) -> Self {
+        let mut machine = fixtures::machine(mac, options);
+        if let Some(shop) = machine.projects.iter_mut().find(|one| one.name == "shop") {
+            shop.folder = if mac {
+                "~/Code/shop"
+            } else {
+                "~/projects/shop"
+            }
+            .into();
+            shop.copy = if mac {
+                vec![".env".into(), ".env.test".into()]
+            } else {
+                vec![".env".into()]
+            };
+            shop.setup = Some("npm install".into());
+        }
         Self {
             clock,
-            state: Arc::new(Mutex::new(fixtures::machine(mac, options))),
+            state: Arc::new(Mutex::new(machine)),
         }
     }
 

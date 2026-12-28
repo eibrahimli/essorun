@@ -18,6 +18,8 @@ use tokio::{
     task::AbortHandle,
 };
 
+const OLDER: &str = "The Essorun that runs on this Mac is older than this app.";
+
 /// The daemon on this Mac, with one worker for all its sockets.
 pub struct Local {
     line: Line,
@@ -29,6 +31,11 @@ impl Local {
 
     pub fn id() -> MachineId {
         MachineId("this-mac".into())
+    }
+
+    /// Recognises the refusal sent by a daemon that predates machine news.
+    pub fn is_older(failure: &Failure) -> bool {
+        matches!(failure, Failure::Refused(Problem::Other { text }) if text == OLDER)
     }
 
     pub fn new(line: Line) -> io::Result<Self> {
@@ -141,7 +148,7 @@ impl Daemon for Local {
         let line = self.line.clone();
         self.pipe(
             stream::once(async move {
-                let watch = line.watch().await.map_err(request_failure)?;
+                let watch = line.watch().await.map_err(watch_open_failure)?;
                 Ok(stream::unfold(watch, |mut watch| async move {
                     watch
                         .next()
@@ -189,9 +196,25 @@ fn watch_failure(reason: essorun_client::Failure) -> Failure {
         essorun_client::Failure::Refused(Problem::Other { text })
             if text == "Essorun does not understand this request" =>
         {
-            Failure::Refused(Problem::other("Update the daemon."))
+            Failure::Refused(Problem::other(OLDER))
         }
         reason => stream_failure(reason),
+    }
+}
+
+fn watch_open_failure(error: Error) -> Failure {
+    match error {
+        Error::NotSent(essorun_client::Failure::Offline(error))
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Failure::Refused(Problem::other(
+                "This app could not connect to Essorun on this Mac.",
+            ))
+        }
+        error => request_failure(error),
     }
 }
 

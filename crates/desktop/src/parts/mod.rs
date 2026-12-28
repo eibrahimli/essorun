@@ -1,6 +1,7 @@
 //! Draws the tab tree and handles its window interactions.
 
 mod dragging;
+pub(crate) mod empty;
 mod resize;
 
 #[cfg(all(test, feature = "example"))]
@@ -37,6 +38,7 @@ const TAB_HEIGHT: f32 = 34.;
 pub struct Parts {
     state: Entity<AppState>,
     pages: BTreeMap<Tab, PageView>,
+    empty: empty::EmptyPages,
     focus: BTreeMap<PartId, (FocusHandle, Subscription)>,
     focused: Option<(PartId, Tab)>,
     shown: BTreeMap<PartId, Tab>,
@@ -55,9 +57,12 @@ pub struct Parts {
 
 impl Parts {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let updates = cx.subscribe(&state, |parts, _, change, cx| {
+        let updates = cx.subscribe(&state, |parts, state, change, cx| {
             if matches!(change, Change::FocusPage) {
                 parts.focus_page = true;
+            }
+            if matches!(change, Change::Catalogue) {
+                parts.empty.update(state.read(cx));
             }
             if matches!(
                 change,
@@ -71,6 +76,7 @@ impl Parts {
         Self {
             state,
             pages: BTreeMap::new(),
+            empty: empty::EmptyPages::new(cx),
             focus: BTreeMap::new(),
             focused: None,
             shown: BTreeMap::new(),
@@ -318,10 +324,15 @@ impl Parts {
 
 impl Render for Parts {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(page) = self.without_tabs(window, cx) {
+            return page.into_any_element();
+        }
         self.listen_for_escape(window, cx);
         if self.focus_lost.is_none() {
             self.focus_lost = Some(cx.on_focus_lost(window, |parts, window, cx| {
-                if DialogState::is_open_in(window, cx) {
+                if DialogState::is_open_in(window, cx)
+                    || empty::page(parts.state.read(cx)).is_some()
+                {
                     return;
                 }
                 let part = parts.state.read(cx).tabs().active_part();
@@ -439,6 +450,7 @@ impl Render for Parts {
                 }
             }))
             .children(self.tab_menu(&layout, cx))
+            .into_any_element()
     }
 }
 

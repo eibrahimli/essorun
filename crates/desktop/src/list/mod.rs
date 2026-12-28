@@ -5,7 +5,7 @@ mod actions;
 pub(crate) mod tests;
 mod unsent;
 
-use crate::{app::titlebar_space, pages};
+use crate::{app::titlebar_space, pages, parts::empty};
 use essorun_blocks::{
     drag::DragLabel,
     icon_button::IconButton,
@@ -24,7 +24,8 @@ use essorun_core::{
 };
 use essorun_desktop::{
     daemon::{Failure, Key},
-    state::{AppState, Change, Need, Operation, SessionRow},
+    local::Local,
+    state::{AppState, Change, Machine, Need, Operation, SessionRow},
     tabs::{DragTab, Place, Tab},
 };
 use gpui_kit::{
@@ -216,7 +217,10 @@ impl List {
         let needs = state.needs_you();
         self.needs = needs.len();
         let connected = state.machines().iter().all(|machine| machine.connected);
-        let asking = state.machines().iter().any(|machine| machine.asking);
+        let asking = state
+            .machines()
+            .iter()
+            .any(|machine| machine.asking && machine.failure.is_none());
         let mut rows = vec![Row::Needs];
         rows.extend(needs.iter().map(|need| match need {
             Need::Session(row) => Row::Need(row.key.clone()),
@@ -337,11 +341,6 @@ impl List {
         cx.stop_propagation();
     }
 
-    fn open_tab(&self, tab: Tab, cx: &mut App) {
-        self.state
-            .update(cx, |state, cx| state.open_tab(tab, Place::Current, cx));
-    }
-
     fn session_row(
         &self,
         id: &Row,
@@ -438,9 +437,16 @@ impl List {
             Row::NothingNeedsYou => SectionRow::new("nothing-needs-you", "Nothing needs you")
                 .quiet(true)
                 .into_any_element(),
-            Row::NotConnected => SectionRow::new("not-connected", "Not every machine answers")
-                .quiet(true)
-                .into_any_element(),
+            Row::NotConnected => SectionRow::new(
+                "not-connected",
+                if matches!(state.machines(), [mac] if mac.is_mac()) {
+                    "This Mac does not answer"
+                } else {
+                    "Not every machine answers"
+                },
+            )
+            .quiet(true)
+            .into_any_element(),
             Row::Jobs => div()
                 .pt(px(7.))
                 .child(
@@ -557,6 +563,9 @@ impl Render for List {
         let weak = cx.weak_entity();
         let hide = self.state.clone();
         let new = self.state.clone();
+        let notice = self.notice(cx);
+        let state = self.state.read(cx);
+        let machines = state.machines();
         div()
             .id("left-list")
             .tab_group()
@@ -584,13 +593,19 @@ impl Render for List {
                         ),
                     ),
             )
-            .child(div().flex_none().px(px(8.)).pt(px(6.)).child(
-                NewSessionRow::new("new", "New session", "⌘N").on_click(move |_, _, cx| {
-                    new.update(cx, |state, cx| {
-                        state.new_tab(Place::Current, cx);
-                    });
-                }),
-            ))
+            .child(
+                div().flex_none().px(px(8.)).pt(px(6.)).child(
+                    NewSessionRow::new("new", "New session", "⌘N")
+                        .disabled(empty::page(state).is_some())
+                        .on_click(move |_, _, cx| {
+                            new.update(cx, |state, cx| {
+                                if empty::page(state).is_none() {
+                                    state.new_tab(Place::Current, cx);
+                                }
+                            });
+                        }),
+                ),
+            )
             .child(
                 div()
                     .id("list-scroll")
@@ -607,27 +622,22 @@ impl Render for List {
                         .size_full(),
                     ),
             )
-            .children(self.notice(cx))
+            .children(notice)
             .child(self.unsent.clone())
             .child(MachineRows::new(
-                self.state.read(cx).machines().iter().map(|machine| {
+                machines.iter().map(|machine| {
                     MachineRow::new(
                         format!("machine-{}", machine.id.0),
                         machine.name.clone(),
                         pages::machine_icon(Some(machine)),
-                        match (&machine.failure, machine.working()) {
-                            (Some(Failure::Offline), _) => "Off".into(),
-                            (Some(Failure::NoAnswer), _) => "No answer".into(),
-                            (Some(Failure::UnexpectedReply), _) => "Unexpected reply".into(),
-                            (Some(failure), _) => failure.to_string(),
-                            (None, _) if machine.asking => "Connecting…".into(),
-                            (None, 0) => "ready".into(),
-                            (None, count) => format!("{count} working"),
-                        },
+                        machine_detail(machine, machines.len() == 1 && machine.is_mac()),
                     )
                 }),
-                IconButton::new("gear", "Open settings", Icon::Gear)
-                    .on_click(cx.listener(|list, _, _, cx| list.open_tab(Tab::Look, cx))),
+                IconButton::new("gear", "Open settings", Icon::Gear).on_click(cx.listener(
+                    |list, _, _, cx| {
+                        list.state.update(cx, empty::open_settings);
+                    },
+                )),
             ))
             .child(
                 div()
@@ -639,5 +649,22 @@ impl Render for List {
                     .bg(c.line),
             )
             .children(self.session_menu(cx))
+    }
+}
+
+fn machine_detail(machine: &Machine, this_mac: bool) -> String {
+    match &machine.failure {
+        Some(Failure::Offline) if this_mac => "not running".into(),
+        Some(Failure::Offline) => "Off".into(),
+        Some(Failure::NoAnswer) if this_mac && machine.status.is_some() => "not running".into(),
+        Some(Failure::NoAnswer) => "No answer".into(),
+        Some(Failure::UnexpectedReply) => "Unexpected reply".into(),
+        Some(failure) if Local::is_older(failure) => "Update needed".into(),
+        Some(Failure::Refused(_)) => "Connection refused".into(),
+        None if machine.asking => "Connecting…".into(),
+        None => match machine.working() {
+            0 => "ready".into(),
+            count => format!("{count} working"),
+        },
     }
 }

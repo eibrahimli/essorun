@@ -1,7 +1,7 @@
 //! Says which texts were not sent after their tab was closed, and when nothing can be saved.
 
 use super::{ROW_HEIGHT, ROW_INSET};
-use crate::pages;
+use crate::{pages, parts::empty};
 use essorun_blocks::{
     list_row::{ListRow, Symbol},
     notice::Notice,
@@ -70,14 +70,16 @@ impl Render for Unsent {
         });
         div()
             .flex_none()
-            .child(
-                div()
-                    .id("unsent")
-                    .max_h(px(MOST_ROWS * ROW_HEIGHT))
-                    .overflow_y_scroll()
-                    .px(px(ROW_INSET))
-                    .children(rows),
-            )
+            .when(empty::page(state).is_none(), |view| {
+                view.child(
+                    div()
+                        .id("unsent")
+                        .max_h(px(MOST_ROWS * ROW_HEIGHT))
+                        .overflow_y_scroll()
+                        .px(px(ROW_INSET))
+                        .children(rows),
+                )
+            })
             .when(state.unsaved(), |view| {
                 view.child(Notice::new(
                     "unsaved",

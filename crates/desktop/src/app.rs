@@ -42,7 +42,7 @@ const REST: Duration = Duration::from_millis(400);
 pub struct Options {
     look: Option<Look>,
     #[cfg(feature = "example")]
-    example: Option<example::Options>,
+    example: Option<(example::Options, example::Start)>,
 }
 
 impl Options {
@@ -57,6 +57,8 @@ impl Options {
         let mut options = Self::default();
         #[cfg(feature = "example")]
         let (mut use_example, mut example) = (false, example::Options::default());
+        #[cfg(feature = "example")]
+        let mut start = example::Start::Drawn;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--help" | "-h" => return Ok(None),
@@ -64,6 +66,18 @@ impl Options {
                 "--dark" => options.look = Some(Look::Dark),
                 #[cfg(feature = "example")]
                 "--example" => use_example = true,
+                #[cfg(feature = "example")]
+                "--no-projects" | "--not-running" => {
+                    let requested = if arg == "--no-projects" {
+                        example::Start::NoProjects
+                    } else {
+                        example::Start::NotRunning
+                    };
+                    if start != example::Start::Drawn && start != requested {
+                        return Err("Choose --no-projects or --not-running.".into());
+                    }
+                    start = requested;
+                }
                 #[cfg(feature = "example")]
                 "--writing" => example.writing = true,
                 #[cfg(feature = "example")]
@@ -79,7 +93,9 @@ impl Options {
         }
         #[cfg(feature = "example")]
         if use_example {
-            options.example = Some(example);
+            options.example = Some((example, start));
+        } else if start != example::Start::Drawn {
+            return Err("--no-projects and --not-running need --example.".into());
         } else if example.entries.is_some() || example.writing {
             return Err("--entries and --writing need --example.".into());
         }
@@ -89,7 +105,7 @@ impl Options {
     pub fn help() -> &'static str {
         #[cfg(feature = "example")]
         {
-            "essorun-desktop [--light | --dark] [--example [--entries N] [--writing]]"
+            "essorun-desktop [--light | --dark] [--example [--entries N] [--writing] [--no-projects | --not-running]]"
         }
         #[cfg(not(feature = "example"))]
         "essorun-desktop [--light | --dark]"
@@ -124,12 +140,23 @@ struct Startup {
 impl Startup {
     fn load(options: Options) -> io::Result<Self> {
         #[cfg(feature = "example")]
-        if let Some(options_for_example) = options.example {
+        if let Some((options_for_example, start)) = options.example {
             let clock = Clock::running(example::now(), jiff::tz::TimeZone::UTC);
-            let example = Example::new(clock.clone(), options_for_example);
-            let disk = std::env::var_os("HOME")
-                .map(|home| Disk::new(Disk::example_path(std::path::Path::new(&home))));
-            let (mut memory, writer) = preferences(disk, drawn_memory);
+            let example = Example::at_start(clock.clone(), options_for_example, start);
+            let disk = std::env::var_os("HOME").map(|home| {
+                let path = Disk::example_path(std::path::Path::new(&home));
+                Disk::new(match start {
+                    example::Start::Drawn => path,
+                    example::Start::NoProjects => path.join("No Projects"),
+                    example::Start::NotRunning => path.join("Not Running"),
+                })
+            });
+            let defaults = if start == example::Start::Drawn {
+                drawn_memory
+            } else {
+                Memory::default
+            };
+            let (mut memory, writer) = preferences(disk, defaults);
             if let Some(look) = options.look {
                 memory.look = look;
             }
@@ -332,6 +359,7 @@ struct Desktop {
     list: Entity<list::List>,
     parts: Entity<parts::Parts>,
     delete: Entity<DeleteSession>,
+    empty: bool,
     resting: Option<Task<()>>,
     _updates: Subscription,
     _bounds: Subscription,
@@ -342,10 +370,17 @@ impl Desktop {
         let list = cx.new(|cx| list::List::new(state.clone(), cx));
         let parts = cx.new(|cx| parts::Parts::new(state.clone(), cx));
         let delete = cx.new(|cx| DeleteSession::new(state.clone(), window, cx));
-        let updates = cx.subscribe_in(&state, window, |desktop, _, change, window, cx| {
+        let empty = parts::empty::page(state.read(cx)).is_some();
+        let updates = cx.subscribe_in(&state, window, |desktop, state, change, window, cx| {
             if matches!(change, Change::Layout) {
                 desktop.make_room(window, cx);
                 cx.notify();
+            } else if matches!(change, Change::Catalogue) {
+                let empty = parts::empty::page(state.read(cx)).is_some();
+                if empty != desktop.empty {
+                    desktop.empty = empty;
+                    cx.notify();
+                }
             }
         });
         let bounds = cx.observe_window_bounds(window, |desktop, window, cx| {
@@ -372,6 +407,7 @@ impl Desktop {
             list,
             parts,
             delete,
+            empty,
             resting: None,
             _updates: updates,
             _bounds: bounds,
@@ -473,6 +509,7 @@ impl Render for Desktop {
         let state = self.state.read(cx);
         let id = state.tabs().active;
         let part = state.tabs().active_part();
+        let empty = self.empty;
         let show = state.memory().show_list;
         let asking = DialogState::is_open_in(window, cx);
         div()
@@ -482,46 +519,60 @@ impl Render for Desktop {
             .flex()
             .overflow_hidden()
             .when(!asking, |view| {
-                view.on_action(cx.listener(|app, _: &NewTab, _, cx| {
-                    app.state.update(cx, |state, cx| {
-                        state.new_tab(Place::Current, cx);
-                    });
-                }))
-                .on_action(cx.listener(|app, _: &CloseTab, _, cx| {
-                    app.state.update(cx, |state, cx| {
-                        let part = state.tabs().active_part();
-                        state.close_tab(part.id, part.selected, cx);
-                    });
-                }))
-                .on_action(cx.listener(|app, action: &ChooseTab, _, cx| {
-                    app.state.update(cx, |state, cx| {
-                        state.select_tab(state.tabs().active, action.0, cx)
-                    })
-                }))
-                .when(part.tabs.len() > 1, |view| {
+                view.when(!empty, |view| {
+                    view.on_action(cx.listener(|app, _: &NewTab, _, cx| {
+                        app.state.update(cx, |state, cx| {
+                            if parts::empty::page(state).is_none() {
+                                state.new_tab(Place::Current, cx);
+                            }
+                        });
+                    }))
+                })
+                .when(!empty || part.active() == &Tab::Look, |view| {
+                    view.on_action(cx.listener(|app, _: &CloseTab, _, cx| {
+                        app.state.update(cx, |state, cx| {
+                            let part = state.tabs().active_part();
+                            if parts::empty::page(state).is_none() || part.active() == &Tab::Look {
+                                state.close_tab(part.id, part.selected, cx);
+                            }
+                        });
+                    }))
+                })
+                .when(!empty, |view| {
+                    view.on_action(cx.listener(|app, action: &ChooseTab, _, cx| {
+                        app.state.update(cx, |state, cx| {
+                            state.select_tab(state.tabs().active, action.0, cx)
+                        })
+                    }))
+                })
+                .when(!empty && part.tabs.len() > 1, |view| {
                     view.on_action(cx.listener(|app, _: &NextTab, _, cx| app.cycle(false, cx)))
                         .on_action(cx.listener(|app, _: &PreviousTab, _, cx| app.cycle(true, cx)))
                 })
                 .on_action(cx.listener(|app, _: &Settings, _, cx| {
-                    app.state.update(cx, |state, cx| {
-                        state.open_tab(Tab::Look, Place::Current, cx)
-                    });
+                    app.state.update(cx, parts::empty::open_settings);
                 }))
                 .on_action(cx.listener(|app, _: &ToggleList, _, cx| {
                     app.state.update(cx, |state, cx| {
                         state.set_list_visible(!state.memory().show_list, cx)
                     });
                 }))
-                .when(parts::can_split(state, id, Axis::Right, window), |view| {
-                    view.on_action(cx.listener(|app, _: &SplitRight, window, cx| {
-                        app.split(Axis::Right, window, cx)
-                    }))
-                })
-                .when(parts::can_split(state, id, Axis::Down, window), |view| {
-                    view.on_action(cx.listener(|app, _: &SplitDown, window, cx| {
-                        app.split(Axis::Down, window, cx)
-                    }))
-                })
+                .when(
+                    !empty && parts::can_split(state, id, Axis::Right, window),
+                    |view| {
+                        view.on_action(cx.listener(|app, _: &SplitRight, window, cx| {
+                            app.split(Axis::Right, window, cx)
+                        }))
+                    },
+                )
+                .when(
+                    !empty && parts::can_split(state, id, Axis::Down, window),
+                    |view| {
+                        view.on_action(cx.listener(|app, _: &SplitDown, window, cx| {
+                            app.split(Axis::Down, window, cx)
+                        }))
+                    },
+                )
             })
             .on_action(|_: &Minimise, window, _| window.minimize_window())
             .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
@@ -577,6 +628,20 @@ mod tests {
     use essorun_blocks::look::Theme;
     use essorun_desktop::example::Scene;
     use gpui_kit::test::TestWindowExt as _;
+
+    #[test]
+    fn empty_example_modes_require_the_example_and_exclude_each_other() {
+        let read = |args: &str| Options::read(args.split_whitespace().map(str::to_owned));
+        for (arg, expected) in [
+            ("--no-projects", example::Start::NoProjects),
+            ("--not-running", example::Start::NotRunning),
+        ] {
+            assert!(read(arg).is_err());
+            let options = read(&format!("--example {arg}")).unwrap().unwrap();
+            assert_eq!(options.example.unwrap().1, expected);
+        }
+        assert!(read("--example --not-running --no-projects").is_err());
+    }
 
     #[test]
     fn opens_where_it_was_only_when_its_title_bar_is_on_that_screen() {

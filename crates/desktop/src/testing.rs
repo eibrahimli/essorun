@@ -19,6 +19,8 @@ use gpui_kit::{
 };
 use std::{path::PathBuf, time::Duration};
 
+mod empty;
+
 pub struct DesktopTest {
     pub hidden: Hidden,
     pub state: Entity<AppState>,
@@ -37,8 +39,26 @@ impl DesktopTest {
         writer: Option<Writer>,
         pictures: bool,
     ) -> Self {
+        Self::at_start(
+            theme,
+            (width, height),
+            memory,
+            writer,
+            pictures,
+            example::Start::Drawn,
+        )
+    }
+
+    fn at_start(
+        theme: Theme,
+        (width, height): (f32, f32),
+        memory: Memory,
+        writer: Option<Writer>,
+        pictures: bool,
+        start: example::Start,
+    ) -> Self {
         let clock = Clock::manual(example::now(), jiff::tz::TimeZone::UTC);
-        let example = Example::new(clock.clone(), Default::default());
+        let example = Example::at_start(clock.clone(), Default::default(), start);
         let connections = example.connections();
         let mut state = None;
         let build = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
@@ -882,11 +902,21 @@ pub(crate) fn picture_of(
     memory: impl Fn() -> Memory,
     steps: impl Fn(&mut DesktopTest),
 ) {
+    picture_at_start(name, (width, height), memory, steps, example::Start::Drawn);
+}
+
+fn picture_at_start(
+    name: &str,
+    (width, height): (f32, f32),
+    memory: impl Fn() -> Memory,
+    steps: impl Fn(&mut DesktopTest),
+    start: example::Start,
+) {
     for (theme, folder) in [(Theme::Dark, "dark"), (Theme::Light, "light")] {
         if let Some(path) = std::env::var_os("ESSORUN_PICTURES") {
             std::fs::create_dir_all(PathBuf::from(path).join(folder)).unwrap();
         }
-        let mut app = DesktopTest::open(theme, width, height, memory(), true);
+        let mut app = DesktopTest::at_start(theme, (width, height), memory(), None, true, start);
         steps(&mut app);
         let _ = app.hidden.picture(&format!("{folder}/{name}"));
     }
@@ -923,6 +953,13 @@ macro_rules! drawing {
             picture($name, $memory, $steps);
         }
     };
+    ($test:ident, $name:literal, $memory:expr, $steps:expr, $start:expr) => {
+        #[test]
+        #[ignore = "Needs graphics to take a picture"]
+        fn $test() {
+            picture_at_start($name, (WIDTH, HEIGHT), $memory, $steps, $start);
+        }
+    };
 }
 
 /// Allow and Deny need half a second before they are active.
@@ -939,6 +976,29 @@ drawing!(
     "main-window",
     app::drawn_memory,
     wait_for_answers
+);
+drawing!(
+    essorun_not_running,
+    "essorun-not-running",
+    Memory::default,
+    |_| {},
+    example::Start::NotRunning
+);
+drawing!(
+    no_projects_yet,
+    "no-projects-yet",
+    Memory::default,
+    |_| {},
+    example::Start::NoProjects
+);
+drawing!(
+    project_settings,
+    "project-settings",
+    || one_extra(Tab::Project("shop".into())),
+    |app| app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("project-settings", cx);
+    })
 );
 drawing!(more_choices, "more-choices", app::drawn_memory, |app| {
     wait_for_answers(app);
