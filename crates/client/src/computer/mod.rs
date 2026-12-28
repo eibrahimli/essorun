@@ -9,8 +9,9 @@ mod membership;
 mod pairing;
 mod remote;
 pub use remote::{
-    CopyProblem, HistoryGap, RemoteEvent, RemoteFollow, RemoteMachine, RequestClass, SavedKind,
-    SavedReview, SavedSummary, SessionCopy, SessionListing, request_class,
+    CommandProgress, CopyProblem, ForgetCopies, ForgottenCopies, HistoryGap, RemoteEvent,
+    RemoteFollow, RemoteMachine, RequestClass, SavedKind, SavedReview, SavedSummary, SessionCopy,
+    SessionListing, request_class,
 };
 mod seen;
 mod start;
@@ -91,9 +92,11 @@ pub enum Error {
     )]
     UnknownComputer,
     #[error(
-        "another device changed the list. Review it and discard the replacement recovery words"
+        "the replacement recovery words are not in use. Another device changed the list. Review it before trying again"
     )]
     WordsDiscarded,
+    #[error("the replacement recovery words are not in use. {0}")]
+    WordsNotApplied(Box<Error>),
     #[error("finish the saved setup or pairing, or run essorun forget-pending")]
     PendingStart,
     #[error("finish the saved list change, or run essorun forget-pending")]
@@ -104,6 +107,8 @@ pub enum Error {
     StaleReview,
     #[error("no device or machine has that name or ID")]
     NoSuchMember,
+    #[error("the machine is out of the signed list")]
+    FormerMachine,
     #[error("more than one device or machine has that name. Use its ID from the list")]
     AmbiguousMember,
     #[error(transparent)]

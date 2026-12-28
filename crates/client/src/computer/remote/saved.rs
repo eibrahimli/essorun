@@ -438,22 +438,48 @@ impl RemoteMachine {
 
     /// Retry an outstanding request explicitly, including its original file pieces.
     pub async fn retry(&self, id: &Id) -> Result<Reply, Error> {
+        self.retry_with_progress(id, |_| {}).await
+    }
+
+    pub async fn retry_with_progress(
+        &self,
+        id: &Id,
+        mut progress: impl FnMut(super::CommandProgress),
+    ) -> Result<Reply, Error> {
         let requests = self.pending(id)?;
         if requests.is_empty() {
             return Err(invalid(
                 "there is no pending request with that ID on this machine. Check its sessions or jobs for an earlier result",
             ));
         }
+        let computer = self.computer()?;
+        let mut earlier = false;
+        for name in self.saved_names(&computer, id)? {
+            earlier |= computer
+                .vault
+                .read_record(&attempt(&name), 128)
+                .map_err(invalid)?
+                .unwrap_or(false);
+        }
+        progress(super::CommandProgress::Prepared {
+            id: Some(id.clone()),
+            may_have_arrived: earlier,
+        });
         let mut reply = Reply::Done;
         for request in &requests {
             for file in files(request) {
                 for piece in self.pending(file)? {
-                    if self.command(&piece, true).await? != Reply::Done {
+                    if self
+                        .command(&piece, true, &mut progress)
+                        .await
+                        .map_err(|error| earlier_outcome(earlier, error))?
+                        != Reply::Done
+                    {
                         return Err(Error::Uncertain(Failure::UnexpectedReply));
                     }
                 }
             }
-            reply = self.command(request, true).await?;
+            reply = self.command(request, true, &mut progress).await?;
         }
         Ok(reply)
     }
@@ -528,22 +554,11 @@ impl RemoteMachine {
 }
 
 impl Saved {
+    pub fn attempted(&self) -> bool {
+        self.0.as_ref().is_some_and(|request| request.attempted)
+    }
     pub fn previous_outcome(&self, error: Error) -> Error {
-        if self.0.as_ref().is_some_and(|request| request.attempted) {
-            return match error {
-                Error::NotSent(Failure::Offline(cause)) => no_answer(format!(
-                    "an earlier attempt may have arrived. Repeating it now could not reach the machine: {cause}"
-                )),
-                error @ (Error::NotSent(_) | Error::InvalidRequest(_)) => no_answer(format!(
-                    "an earlier attempt may have arrived. The new attempt failed: {error}"
-                )),
-                Error::Refused(problem) => no_answer(format!(
-                    "an earlier attempt may have arrived. The machine refused the new attempt: {problem}"
-                )),
-                error => error,
-            };
-        }
-        error
+        earlier_outcome(self.attempted(), error)
     }
 
     pub fn sending(&self, computer: &Computer) -> Result<(), Error> {
@@ -590,6 +605,24 @@ impl Saved {
                 machine.clean_files(computer, &saved.record.request, id);
             }
         }
+    }
+}
+
+fn earlier_outcome(earlier: bool, error: Error) -> Error {
+    if !earlier {
+        return error;
+    }
+    match error {
+        Error::NotSent(Failure::Offline(cause)) => no_answer(format!(
+            "an earlier attempt may have arrived. Repeating it now could not reach the machine: {cause}"
+        )),
+        error @ (Error::NotSent(_) | Error::InvalidRequest(_)) => no_answer(format!(
+            "an earlier attempt may have arrived. The new attempt failed: {error}"
+        )),
+        Error::Refused(problem) => no_answer(format!(
+            "an earlier attempt may have arrived. The machine refused the new attempt: {problem}"
+        )),
+        error => error,
     }
 }
 

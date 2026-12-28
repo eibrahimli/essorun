@@ -59,6 +59,11 @@ pub enum Failure {
     Offline(#[source] io::Error),
     #[error("the daemon did not answer: {0}")]
     NoAnswer(#[from] io::Error),
+    #[error("{text}")]
+    CommandOutcome {
+        outcome: essorun_core::api::CommandOutcome,
+        text: String,
+    },
     #[error("the daemon sent an unexpected reply")]
     UnexpectedReply,
 }

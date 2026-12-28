@@ -68,10 +68,6 @@ impl Computer {
         if self.seen_prefix(machine, session)? != prefix {
             return Err(Error::StaleReview);
         }
-        let active = self.vault.state.active.as_ref().ok_or(Error::NotSetUp)?;
-        if active.list()?.removed_machine(machine).is_some() {
-            return Err(Error::NoSuchMember);
-        }
         let head = format!("{prefix}.head");
         let mut info = self
             .vault
@@ -131,12 +127,11 @@ impl Computer {
         Ok(())
     }
 
-    /// Remove checkpoints outside this pairing or for a signed removal.
+    /// Remove checkpoints outside this pairing. Former copies still use theirs.
     /// Request text and lock files are left untouched.
     pub fn prune_checkpoints(&mut self) -> Result<(), Error> {
         self.vault.reload()?;
         let profile = self.vault.state.active.as_ref().ok_or(Error::NotSetUp)?;
-        let list = profile.list()?;
         for entry in fs::read_dir(&self.vault.folder)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -156,7 +151,7 @@ impl Computer {
                 continue;
             };
             if (record == "head" || record.parse::<u64>().is_ok())
-                && (pairing != profile.id || list.removed_machine(&machine).is_some())
+                && pairing != profile.id
                 && entry.file_type()?.is_file()
             {
                 let _lock = self

@@ -23,6 +23,7 @@ use super::Error;
 
 const HEADER: &[u8] = b"essorun/computer/1\0";
 const MAX_FILE: u64 = 128 * 1024 * 1024;
+const TEMP_PREFIX: &str = ".tmp-essorun-";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct State {
@@ -204,8 +205,51 @@ impl Vault {
             revision: None,
             state: State::default(),
         };
+        {
+            let _lock = vault.lock("computer.lock")?;
+            vault.clean_temporary_files()?;
+        }
         vault.reload()?;
         Ok(vault)
+    }
+
+    fn clean_temporary_files(&self) -> Result<(), Error> {
+        for entry in fs::read_dir(&self.folder)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let fresh_format = name.strip_prefix(TEMP_PREFIX);
+            let Some(suffix) = fresh_format.or_else(|| name.strip_prefix(".tmp")) else {
+                continue;
+            };
+            if suffix.len() != 6 || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+                continue;
+            }
+            let metadata = match fs::symlink_metadata(entry.path()) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if !metadata.is_file() || !private(&metadata) || metadata.nlink() != 1 {
+                continue;
+            }
+            // Older tools could write a record without the common lock.
+            if fresh_format.is_none()
+                && !metadata
+                    .modified()
+                    .ok()
+                    .and_then(|at| at.elapsed().ok())
+                    .is_some_and(|age| age >= Duration::from_secs(3600))
+            {
+                continue;
+            }
+            match fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn lock(&self, file: &str) -> Result<Flock<File>, Error> {
@@ -332,7 +376,8 @@ impl Vault {
                 },
             )
             .map_err(|_| Error::LockedFile)?;
-        let mut file = tempfile::NamedTempFile::new_in(&self.folder)?;
+        let _lock = self.lock("computer.lock")?;
+        let mut file = temporary_file(&self.folder)?;
         file.write_all(&nonce)?;
         file.write_all(&text)?;
         file.as_file().sync_all()?;
@@ -423,7 +468,7 @@ impl Vault {
                 },
             )
             .map_err(|_| Error::LockedFile)?;
-        let mut file = tempfile::NamedTempFile::new_in(&self.folder)?;
+        let mut file = temporary_file(&self.folder)?;
         file.write_all(HEADER)?;
         file.write_all(&nonce)?;
         file.write_all(&text)?;
@@ -439,6 +484,46 @@ impl Vault {
 
 fn random(bytes: &mut [u8]) -> io::Result<()> {
     getrandom::fill(bytes).map_err(io::Error::other)
+}
+
+fn temporary_file(folder: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .tempfile_in(folder)
+}
+
+#[test]
+fn opening_cleans_abandoned_owned_temporary_files_only() {
+    use std::{
+        fs::FileTimes,
+        os::unix::fs::{PermissionsExt, symlink},
+        time::SystemTime,
+    };
+
+    let base = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let vault = Vault::open(base.path()).unwrap();
+    let abandoned = temporary_file(&vault.folder).unwrap().keep().unwrap().1;
+    let (old_file, old_path) = tempfile::NamedTempFile::new_in(&vault.folder)
+        .unwrap()
+        .keep()
+        .unwrap();
+    old_file
+        .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(7200)))
+        .unwrap();
+    let active_legacy = tempfile::NamedTempFile::new_in(&vault.folder).unwrap();
+    let other = vault.folder.join(".tmp-unrelated");
+    File::create(&other).unwrap();
+    let alias = vault.folder.join(".tmp-essorun-123xyz");
+    symlink(&other, &alias).unwrap();
+    Vault::open(base.path()).unwrap();
+    assert!(!abandoned.exists());
+    assert!(!old_path.exists());
+    assert!(active_legacy.path().is_file());
+    assert!(other.is_file());
+    assert!(alias.is_symlink());
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -459,7 +544,7 @@ mod platform {
             Err(Error::Storage(error)) if create && error.kind() == io::ErrorKind::NotFound => {
                 let mut key = Zeroizing::new([0; 32]);
                 random(&mut *key)?;
-                let mut file = tempfile::NamedTempFile::new_in(folder)?;
+                let mut file = temporary_file(folder)?;
                 file.write_all(&*key)?;
                 file.as_file().sync_all()?;
                 file.persist_noclobber(path).map_err(|error| error.error)?;

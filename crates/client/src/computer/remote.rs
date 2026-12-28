@@ -2,13 +2,16 @@
 //! ID, follows the signed list, and sends at most one daemon command.
 
 mod copies;
-pub use copies::{CopyProblem, HistoryGap, RemoteEvent, RemoteFollow, SessionCopy, SessionListing};
+pub use copies::{
+    CopyProblem, ForgetCopies, ForgottenCopies, HistoryGap, RemoteEvent, RemoteFollow, SessionCopy,
+    SessionListing,
+};
 mod saved;
 pub use saved::{RequestClass, SavedKind, SavedReview, SavedSummary, request_class};
 #[cfg(test)]
 mod tests;
 
-use std::{io, path::PathBuf};
+use std::{io, path::PathBuf, time::Duration};
 
 use essorun_connection::{Fields, Frame, Kind, Problem as ServerProblem, limits};
 use essorun_core::{
@@ -17,12 +20,30 @@ use essorun_core::{
     id::Id,
     name::Name,
 };
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use super::{Computer, Error as ComputerError, membership::Current, wire};
 use crate::{Error, Failure};
 
 const LIFETIME: u16 = 60;
+const CONNECT_AGAIN_FOR: Duration = Duration::from_secs(4);
+const CONNECT_AGAIN_AFTER: Duration = Duration::from_millis(250);
+const PROGRESS_AFTER: Duration = Duration::from_secs(5);
+
+/// Progress of one submission. An ID is present for requests kept for retry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CommandProgress {
+    Prepared {
+        id: Option<Id>,
+        may_have_arrived: bool,
+    },
+    Sending {
+        id: Option<Id>,
+    },
+    NoAnswerYet {
+        id: Option<Id>,
+    },
+}
 
 /// A named machine in the computer's verified list. Clones keep the same
 /// selection even when another device gives a different machine the same name.
@@ -32,10 +53,25 @@ pub struct RemoteMachine {
     pairing: Id,
     machine: Id,
     name: Name,
+    former: bool,
+    added_by: Option<Name>,
 }
 
 impl Computer {
     pub async fn machine(&mut self, name: &str) -> Result<RemoteMachine, ComputerError> {
+        self.select_machine(name, false).await
+    }
+
+    /// Select a machine for reading copies, including one that left the list.
+    pub async fn history_machine(&mut self, name: &str) -> Result<RemoteMachine, ComputerError> {
+        self.select_machine(name, true).await
+    }
+
+    async fn select_machine(
+        &mut self,
+        name: &str,
+        include_former: bool,
+    ) -> Result<RemoteMachine, ComputerError> {
         let (list, id) = match self.read_current().await {
             Ok(Current { list, id, .. }) => (list, id),
             Err(error @ (ComputerError::Offline(_) | ComputerError::NoAnswer(_))) => {
@@ -44,24 +80,33 @@ impl Computer {
             }
             Err(error) => return Err(error),
         };
-        let machines = list.members().machines();
-        let machine = if let Some(machine) = machines.iter().find(|one| one.id.as_str() == name) {
+        let current = list.members().machines();
+        let machines = || current.iter().chain(list.former_machines());
+        let machine = if let Some(machine) = machines().find(|one| one.id.as_str() == name) {
             machine
         } else {
-            let mut matching = machines
-                .iter()
-                .filter(|one| list.name_of(one).as_str() == name);
+            let active_name = current.iter().any(|one| list.name_of(one).as_str() == name);
+            let mut matching = machines().filter(|one| {
+                list.name_of(one).as_str() == name
+                    && (!active_name || list.present_signer(&one.id).is_some())
+            });
             let one = matching.next().ok_or(ComputerError::NoSuchMember)?;
             if matching.next().is_some() {
                 return Err(ComputerError::AmbiguousMember);
             }
             one
         };
+        let former = list.removed_machine(&machine.id).is_some();
+        if former && !include_former {
+            return Err(ComputerError::FormerMachine);
+        }
         Ok(RemoteMachine {
             base: self.vault.base()?.into(),
             pairing: id,
             machine: machine.id.clone(),
             name: list.name_of(machine),
+            former,
+            added_by: list.adder_name(machine),
         })
     }
 }
@@ -73,6 +118,14 @@ impl RemoteMachine {
 
     pub fn name(&self) -> &Name {
         &self.name
+    }
+
+    pub fn is_former(&self) -> bool {
+        self.former
+    }
+
+    pub fn added_by(&self) -> Option<&Name> {
+        self.added_by.as_ref()
     }
 
     fn computer(&self) -> Result<Computer, Error> {
@@ -88,11 +141,10 @@ impl RemoteMachine {
         if current.id != self.pairing {
             return Err(before(ComputerError::StaleReview));
         }
-        if current.list.present_signer(&self.machine).is_none() {
-            return Err(Error::NotSent(Failure::Refused(Problem::NotFound {
-                what: "machine in the signed list".into(),
-                name: self.machine.to_string(),
-            })));
+        if current.list.present_signer(&self.machine).is_none()
+            && current.list.removed_machine(&self.machine).is_none()
+        {
+            return Err(before(ComputerError::NoSuchMember));
         }
         Ok(current)
     }
@@ -100,6 +152,15 @@ impl RemoteMachine {
     /// Request the same replies as the local line. History requests read
     /// verified server copies. Mutations never replay from this call.
     pub async fn ask(&self, request: &Request) -> Result<Reply, Error> {
+        self.ask_with_progress(request, |_| {}).await
+    }
+
+    /// Ask once, with progress for commands that wait for an answer.
+    pub async fn ask_with_progress(
+        &self,
+        request: &Request,
+        mut progress: impl FnMut(CommandProgress),
+    ) -> Result<Reply, Error> {
         match request {
             Request::Sessions { archived } => {
                 let listing = self.sessions(*archived).await?;
@@ -133,17 +194,53 @@ impl RemoteMachine {
             Request::AddProject(_) | Request::RemoveProject { .. } => Err(invalid(
                 "manage project folders on the machine that owns them",
             )),
-            _ => self.command(request, false).await,
+            _ => self.command(request, false, &mut progress).await,
         }
     }
 
-    async fn command(&self, request: &Request, saved_only: bool) -> Result<Reply, Error> {
+    async fn connect_before_sending(&self, computer: &mut Computer) -> Result<Current, Error> {
+        let deadline = Instant::now() + CONNECT_AGAIN_FOR;
+        let mut result = self.connect(computer).await;
+        while matches!(
+            &result,
+            Err(Error::NotSent(Failure::Offline(_) | Failure::NoAnswer(_)))
+        ) && Instant::now() + CONNECT_AGAIN_AFTER < deadline
+        {
+            sleep(CONNECT_AGAIN_AFTER).await;
+            match timeout_at(deadline, self.connect(computer)).await {
+                Ok(next) => result = next,
+                Err(_) => break,
+            }
+        }
+        result
+    }
+
+    async fn command(
+        &self,
+        request: &Request,
+        saved_only: bool,
+        progress: &mut impl FnMut(CommandProgress),
+    ) -> Result<Reply, Error> {
+        if self.former {
+            return Err(former_refusal());
+        }
         let mut computer = self.computer()?;
         let saved = self.save_request(&computer, request, saved_only)?;
+        let id = match request_class(request) {
+            RequestClass::Saved { id, .. } => Some(id.clone()),
+            _ => None,
+        };
+        progress(CommandProgress::Prepared {
+            id: id.clone(),
+            may_have_arrived: saved.attempted(),
+        });
         let mut current = self
-            .connect(&mut computer)
+            .connect_before_sending(&mut computer)
             .await
             .map_err(|error| saved.previous_outcome(error))?;
+        if current.list.present_signer(&self.machine).is_none() {
+            return Err(saved.previous_outcome(former_refusal()));
+        }
         let order = Command {
             id: Id::random(),
             from: current.keys.id().signer,
@@ -160,6 +257,38 @@ impl RemoteMachine {
             return Err(saved.previous_outcome(invalid("the command is too large")));
         }
         saved.sending(&computer)?;
+        progress(CommandProgress::Sending { id: id.clone() });
+        let sent = Instant::now();
+        let answer = self.answer(&mut current, &order, body, &saved, sent);
+        tokio::pin!(answer);
+        let result = tokio::select! {
+            biased;
+            result = &mut answer => result,
+            _ = sleep_until(sent + PROGRESS_AFTER) => {
+                progress(CommandProgress::NoAnswerYet { id });
+                answer.await
+            }
+        };
+        match &result {
+            Ok(_) => saved.answered(&computer, self),
+            Err(Error::NotSent(_)) => saved.refused(&computer),
+            Err(Error::Refused(problem)) if saved::definite_refusal(problem) => {
+                saved.refused(&computer)
+            }
+            _ => {}
+        }
+        result.map_err(|error| saved.previous_outcome(error))
+    }
+
+    async fn answer(
+        &self,
+        current: &mut Current,
+        order: &Command,
+        body: Vec<u8>,
+        saved: &saved::Saved,
+        sent: Instant,
+    ) -> Result<Reply, Error> {
+        current.peer.clear_machine_news();
         let frame = current
             .peer
             .ask(Frame::new(Kind::Command, body))
@@ -169,15 +298,26 @@ impl RemoteMachine {
             (Kind::Ok, route) if route.len() == 16 => route,
             (Kind::Error, [problem]) => {
                 let problem = ServerProblem::try_from(*problem).map_err(after_wire)?;
-                saved.refused(&computer);
-                return Err(saved.previous_outcome(server_refusal(problem)));
+                return Err(server_refusal(problem));
             }
             _ => return Err(Error::Uncertain(Failure::UnexpectedReply)),
         };
-        let wait = crate::local::reply_wait(request).min(limits::ROUTE_LIFE);
-        let result = timeout(wait, async {
+        let wait = crate::local::reply_wait(&order.request).min(limits::ROUTE_LIFE);
+        let expiry = sent + Duration::from_secs(u64::from(LIFETIME));
+        timeout(wait, async {
+            let mut connection_changed = false;
             loop {
-                let event = current.peer.receive().await.map_err(after_wire)?;
+                let event = tokio::select! {
+                    biased;
+                    event = current.peer.receive() => event.map_err(after_wire)?,
+                    _ = sleep_until(expiry), if connection_changed => {
+                        return Err(no_answer("the server reported a connection change for this machine"));
+                    }
+                };
+                if event.kind == Kind::MachineChanged {
+                    let mut fields = Fields::new(&event.body);
+                    connection_changed |= fields.id().map_err(after_wire)? == self.machine;
+                }
                 if event.kind != Kind::ForwardAnswer {
                     continue;
                 }
@@ -192,6 +332,9 @@ impl RemoteMachine {
                     .open(&current.keys.lock, &current.list, &self.machine, &order.id)
                     .map_err(|_| Error::Uncertain(Failure::UnexpectedReply))?;
                 return match answer.reply {
+                    Reply::Problem(Problem::Other { text, outcome: Some(outcome) }) => {
+                        Err(Error::Uncertain(Failure::CommandOutcome { outcome, text }))
+                    }
                     Reply::Problem(problem) => Err(Error::Refused(problem)),
                     reply if saved.matches_reply(&reply) => Ok(reply),
                     _ => Err(Error::Uncertain(Failure::UnexpectedReply)),
@@ -199,15 +342,7 @@ impl RemoteMachine {
             }
         })
         .await
-        .map_err(|_| no_answer("the reply timed out"))?;
-        match &result {
-            Ok(_) => saved.answered(&computer, self),
-            Err(Error::Refused(problem)) if saved::definite_refusal(problem) => {
-                saved.refused(&computer)
-            }
-            _ => {}
-        }
-        result.map_err(|error| saved.previous_outcome(error))
+        .map_err(|_| no_answer("the reply timed out"))?
     }
 
     pub async fn online(&self) -> Result<bool, Error> {
@@ -230,6 +365,12 @@ impl RemoteMachine {
         }
         Ok(present)
     }
+}
+
+fn former_refusal() -> Error {
+    Error::NotSent(Failure::Refused(Problem::other(
+        "the machine is out of the signed list",
+    )))
 }
 
 fn invalid(error: impl ToString) -> Error {

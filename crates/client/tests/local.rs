@@ -177,7 +177,7 @@ async fn replies_keep_refusals_and_report_unknown_or_broken_lines() {
                 socket.write_all(b"\n").await.unwrap();
             });
             match expected {
-                0 => assert!(matches!(answer, Err(Error::Refused(Problem::Other { text })) if text == "Essorun does not understand this request")),
+                0 => assert!(matches!(answer, Err(Error::Refused(Problem::Other { text, .. })) if text == "Essorun does not understand this request")),
                 1 => assert!(matches!(answer, Ok(Reply::Status(_)))),
                 _ => assert!(matches!(answer, Err(Error::Uncertain(Failure::UnexpectedReply)))),
             }

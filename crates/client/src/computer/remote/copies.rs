@@ -43,6 +43,25 @@ pub struct CopyProblem {
     pub reason: Error,
 }
 
+/// A snapshot of the exact copies offered for deletion.
+pub struct ForgetCopies {
+    machine: Id,
+    pairing: Id,
+    sessions: Vec<Id>,
+}
+
+impl ForgetCopies {
+    pub fn count(&self) -> usize {
+        self.sessions.len()
+    }
+}
+
+pub struct ForgottenCopies {
+    pub confirmed: usize,
+    pub not_attempted: usize,
+    pub problem: Option<CopyProblem>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HistoryGap {
     pub first: u64,
@@ -90,6 +109,68 @@ struct InventoryRow {
 }
 
 impl RemoteMachine {
+    pub async fn review_forgetting(&self) -> Result<ForgetCopies, Error> {
+        let mut computer = self.computer()?;
+        let mut current = self.connect(&mut computer).await?;
+        let sessions = self.former_inventory(&mut current).await?;
+        Ok(ForgetCopies {
+            machine: self.machine.clone(),
+            pairing: self.pairing.clone(),
+            sessions,
+        })
+    }
+
+    async fn former_inventory(&self, current: &mut Current) -> Result<Vec<Id>, Error> {
+        if current.list.removed_machine(&self.machine).is_none() {
+            return Err(invalid(
+                "only copies of a former machine can be forgotten here",
+            ));
+        }
+        let mut inventory = Inventory::new(false);
+        let mut sessions = Vec::new();
+        while inventory.more {
+            sessions.extend(
+                self.inventory_page(current, &mut inventory)
+                    .await?
+                    .into_iter()
+                    .map(|row| row.session),
+            );
+        }
+        Ok(sessions)
+    }
+
+    pub async fn forget_copies(&self, review: ForgetCopies) -> Result<ForgottenCopies, Error> {
+        let mut computer = self.computer()?;
+        let mut current = self.connect(&mut computer).await?;
+        if review.machine != self.machine
+            || review.pairing != self.pairing
+            || self.former_inventory(&mut current).await? != review.sessions
+        {
+            return Err(invalid("the copies changed. Review them again"));
+        }
+        let mut outcome = ForgottenCopies {
+            confirmed: 0,
+            not_attempted: review.sessions.len(),
+            problem: None,
+        };
+        for session in review.sessions {
+            outcome.not_attempted -= 1;
+            let frame = self.session_frame(Kind::Forget, &session, &[]);
+            if let Err(error) = wire::write(&mut current.peer, frame).await {
+                let reason = match error {
+                    ComputerError::Server(problem) if problem != Problem::Storage => {
+                        super::server_refusal(problem)
+                    }
+                    error => super::no_answer(error),
+                };
+                outcome.problem = Some(CopyProblem { session, reason });
+                break;
+            }
+            outcome.confirmed += 1;
+        }
+        Ok(outcome)
+    }
+
     pub async fn sessions(&self, archived: bool) -> Result<SessionListing, Error> {
         let mut computer = self.computer()?;
         let mut current = self.connect(&mut computer).await?;
@@ -627,7 +708,9 @@ impl Following {
             }
             if change.members {
                 read = self.computer.refresh_current(read).await.map_err(before)?;
-                if read.list.present_signer(&self.machine.machine).is_none() {
+                if read.list.present_signer(&self.machine.machine).is_none()
+                    && read.list.removed_machine(&self.machine.machine).is_none()
+                {
                     return Err(invalid("the machine was removed from the signed list"));
                 }
                 online = self.machine.presence(&mut read).await?;

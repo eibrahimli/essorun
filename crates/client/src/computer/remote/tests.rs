@@ -23,7 +23,7 @@ use tokio::{
 };
 
 use super::{Computer, Id, RemoteMachine, wire};
-use crate::computer::StartMode;
+use crate::{Error, Failure, computer::StartMode};
 
 pub(super) struct Fixture {
     pub(super) remote: RemoteMachine,
@@ -193,6 +193,7 @@ async fn relay(
     address: SocketAddr,
     delay: Duration,
     drop_entry: Option<u64>,
+    mut refusals: usize,
 ) -> (SocketAddr, JoinHandle<()>) {
     let listen = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -204,6 +205,10 @@ async fn relay(
             tokio::select! {
                 accepted = listen.accept() => {
                     let (client, _) = accepted.unwrap();
+                    if refusals > 0 {
+                        refusals -= 1;
+                        continue;
+                    }
                     peers.spawn(async move {
                         let (from_client, to_client) = client.into_split();
                         let (from_server, to_server) = TcpStream::connect(address).await.unwrap().into_split();
@@ -264,7 +269,7 @@ async fn inventory_latency() {
     for _ in 1..200 {
         fixture.session("Other", 0).await;
     }
-    let (relay, task) = relay(fixture.address, Duration::from_millis(60), None).await;
+    let (relay, task) = relay(fixture.address, Duration::from_millis(60), None, 0).await;
     wire::TEST_RELAY
         .scope(relay, async {
             let started = Instant::now();
@@ -301,7 +306,7 @@ async fn one_bad_state_does_not_hide_other_sessions() {
 async fn a_gap_preserves_the_entries_on_both_sides() {
     let mut fixture = Fixture::start().await;
     let session = fixture.session("With a gap", 3).await;
-    let (relay, task) = relay(fixture.address, Duration::ZERO, Some(2)).await;
+    let (relay, task) = relay(fixture.address, Duration::ZERO, Some(2), 0).await;
     let copy = wire::TEST_RELAY
         .scope(relay, fixture.remote.read(&session, 0, 3))
         .await
@@ -316,4 +321,160 @@ async fn a_gap_preserves_the_entries_on_both_sides() {
     );
     assert_eq!(copy.gaps, [super::HistoryGap { first: 2, last: 2 }]);
     task.abort();
+}
+
+#[tokio::test]
+async fn unavailable_server_is_reconnected_before_one_command_is_sent() {
+    use essorun_core::{
+        api::{Reply, Request},
+        command::{Answer, LockedCommand, SeenInMemory},
+    };
+
+    let mut fixture = Fixture::start().await;
+    let (relay, task) = relay(fixture.address, Duration::ZERO, None, 2).await;
+    let session = Id::random();
+    let request = Request::Cancel { session };
+    let mut events = Vec::new();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            wire::TEST_RELAY.scope(
+                relay,
+                fixture
+                    .remote
+                    .ask_with_progress(&request, |event| events.push(event))
+            ),
+            async {
+                let frame = loop {
+                    let frame = fixture.writer.receive().await.unwrap();
+                    if frame.kind == Kind::ForwardCommand {
+                        break frame;
+                    }
+                };
+                let command = LockedCommand::from_bytes(&frame.body[16..])
+                    .unwrap()
+                    .open(
+                        &fixture.keys,
+                        fixture.remote.id(),
+                        &fixture.list,
+                        Moment::now(),
+                        &mut SeenInMemory::default(),
+                    )
+                    .unwrap();
+                assert_eq!(command.request, request);
+                let answer = Answer {
+                    command: command.id,
+                    reply: Reply::Done,
+                }
+                .lock(&fixture.keys.signing, &fixture.list, command.from)
+                .unwrap()
+                .to_bytes();
+                let body = [&frame.body[..16], answer.as_slice()].concat();
+                wire::write(&mut fixture.writer, Frame::new(Kind::Answer, body))
+                    .await
+                    .unwrap();
+            },
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), Reply::Done);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, super::CommandProgress::Sending { .. }))
+            .count(),
+        1
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn recovery_words_are_reported_unused_if_the_server_cannot_be_reached() {
+    use essorun_core::recovery::RecoveryKey;
+    let fixture = Fixture::start().await;
+    let mut computer = fixture.remote.computer().unwrap();
+    let no_relay = SocketAddr::from(([127, 0, 0, 1], 0));
+    let words = crate::computer::CheckedRecovery(RecoveryKey::random());
+    let error = wire::TEST_RELAY
+        .scope(no_relay, computer.new_words(words))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, super::ComputerError::WordsNotApplied(_)));
+}
+
+#[tokio::test]
+async fn the_lifetime_ends_waiting_only_if_the_machine_connection_changed() {
+    use essorun_core::{
+        api::{Reply, Request},
+        command::{Answer, Command},
+    };
+    use tokio::time::{Instant, sleep, timeout};
+
+    for disconnect in [false, true] {
+        let mut fixture = Fixture::start().await;
+        let mut computer = fixture.remote.computer().unwrap();
+        let mut current = fixture.remote.connect(&mut computer).await.unwrap();
+        let order = Command {
+            id: Id::random(),
+            from: current.keys.id().signer,
+            to: fixture.remote.id().clone(),
+            sent: Moment::now(),
+            lifetime_seconds: super::LIFETIME,
+            request: Request::Status,
+        };
+        let saved = fixture
+            .remote
+            .save_request(&computer, &order.request, false)
+            .unwrap();
+        let body = order
+            .lock(&current.keys.signing, &current.list)
+            .unwrap()
+            .to_bytes();
+        let sent = Instant::now() - Duration::from_secs(u64::from(super::LIFETIME));
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                fixture
+                    .remote
+                    .answer(&mut current, &order, body, &saved, sent),
+                async {
+                    let frame = loop {
+                        let frame = fixture.writer.receive().await.unwrap();
+                        if frame.kind == Kind::ForwardCommand {
+                            break frame;
+                        }
+                    };
+                    if disconnect {
+                        let other = DeviceKeys::random();
+                        let unused = Client::connect(fixture.address, &other.signing)
+                            .await
+                            .unwrap();
+                        drop(std::mem::replace(&mut fixture.writer, unused));
+                    } else {
+                        sleep(Duration::from_millis(40)).await;
+                        let answer = Answer {
+                            command: order.id.clone(),
+                            reply: Reply::Done,
+                        }
+                        .lock(&fixture.keys.signing, &fixture.list, order.from)
+                        .unwrap()
+                        .to_bytes();
+                        let body = [&frame.body[..16], answer.as_slice()].concat();
+                        wire::write(&mut fixture.writer, Frame::new(Kind::Answer, body))
+                            .await
+                            .unwrap();
+                    }
+                },
+            )
+        })
+        .await
+        .unwrap();
+        if disconnect {
+            assert!(matches!(
+                result,
+                Err(Error::Uncertain(Failure::NoAnswer(_)))
+            ));
+        } else {
+            assert_eq!(result.unwrap(), Reply::Done);
+        }
+    }
 }

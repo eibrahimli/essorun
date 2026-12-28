@@ -32,6 +32,7 @@ pub struct Member {
 #[derive(Debug)]
 pub struct Membership {
     pub machines: Vec<Member>,
+    pub former_machines: Vec<Member>,
     pub devices: Vec<Member>,
     pub keys_complete: bool,
     pub recovery_uses: Vec<essorun_core::members::LetIn>,
@@ -180,6 +181,14 @@ impl Computer {
     }
 
     pub async fn members(&mut self) -> Result<Membership, Error> {
+        self.read_members(false).await
+    }
+
+    pub async fn members_with_former(&mut self) -> Result<Membership, Error> {
+        self.read_members(true).await
+    }
+
+    async fn read_members(&mut self, include_former: bool) -> Result<Membership, Error> {
         self.vault.reload()?;
         let Current {
             mut peer,
@@ -264,7 +273,28 @@ impl Computer {
                     .then_with(|| a.id.cmp(&b.id))
             });
         }
+        let mut former_machines = Vec::new();
+        if include_former {
+            for entry in list.former_machines() {
+                let frame = Frame::new(Kind::Inventory, entry.id.as_str().as_bytes().to_vec());
+                let data = wire::ask(&mut peer, frame, Kind::Data).await?;
+                if Page::read(&data)?.next_row()?.is_some() {
+                    former_machines.push(Member {
+                        id: entry.id.clone(),
+                        name: list.name_of(entry),
+                        kind: MemberKind::Machine,
+                        online: false,
+                        confirmed: false,
+                        added_by: list.adder_name(entry),
+                        new: false,
+                    });
+                }
+            }
+            former_machines
+                .sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()).then(a.id.cmp(&b.id)));
+        }
         Ok(Membership {
+            former_machines,
             machines: machines.into_iter().map(|(_, row)| row).collect(),
             devices: devices.into_iter().map(|(_, row)| row).collect(),
             keys_complete: list.is_complete(),
@@ -370,37 +400,39 @@ impl Computer {
         removal: Removal,
         words: Option<CheckedRecovery>,
     ) -> Result<EditOutcome, Error> {
-        let _mutation = self.vault.mutation()?;
-        self.check_no_pending()?;
-        let current = self.current().await?;
+        let purpose = Purpose::Remove {
+            name: removal.member.name,
+            new_words: words.is_some(),
+        };
+        let before = |error| purpose.not_applied(error);
+        let _mutation = self.vault.mutation().map_err(before)?;
+        self.check_no_pending().map_err(before)?;
+        let current = self.current().await.map_err(before)?;
         if current.list.members().name() != removal.list {
-            return Err(Error::StaleReview);
+            return Err(before(Error::StaleReview));
         }
-        let change = current.list.change(
-            &current.keys.signing,
-            Edit::Remove {
-                signers: &[removal.target],
-                words: words.as_ref().map(|words| &words.0),
-            },
-        )?;
-        self.submit(
-            current,
-            change,
-            Purpose::Remove {
-                name: removal.member.name,
-                new_words: words.is_some(),
-            },
-        )
-        .await
+        let change = current
+            .list
+            .change(
+                &current.keys.signing,
+                Edit::Remove {
+                    signers: &[removal.target],
+                    words: words.as_ref().map(|words| &words.0),
+                },
+            )
+            .map_err(|error| before(error.into()))?;
+        self.submit(current, change, purpose).await
     }
 
     pub async fn new_words(&mut self, words: CheckedRecovery) -> Result<EditOutcome, Error> {
-        let _mutation = self.vault.mutation()?;
-        self.check_no_pending()?;
-        let current = self.current().await?;
+        let before = |error| Purpose::Words.not_applied(error);
+        let _mutation = self.vault.mutation().map_err(before)?;
+        self.check_no_pending().map_err(before)?;
+        let current = self.current().await.map_err(before)?;
         let change = current
             .list
-            .change(&current.keys.signing, Edit::NewWords(&words.0))?;
+            .change(&current.keys.signing, Edit::NewWords(&words.0))
+            .map_err(|error| before(error.into()))?;
         self.submit(current, change, Purpose::Words).await
     }
 
@@ -443,9 +475,10 @@ impl Computer {
                 self.finish_edit(current, &change, purpose).await.map(Some)
             }
             ChangeStatus::Different => Err(purpose.discarded()),
-            ChangeStatus::Pending if resume => {
-                self.send_edit(current, change, purpose).await.map(Some)
-            }
+            ChangeStatus::Pending if resume => self
+                .send_edit(current, change, purpose, true)
+                .await
+                .map(Some),
             ChangeStatus::Pending => Ok(None),
         }
     }
@@ -461,8 +494,10 @@ impl Computer {
             change: change.to_bytes(),
             purpose: purpose.clone(),
         });
-        self.vault.save(next)?;
-        self.send_edit(current, change, purpose).await
+        self.vault
+            .save(next)
+            .map_err(|error| purpose.not_applied(error))?;
+        self.send_edit(current, change, purpose, false).await
     }
 
     async fn send_edit(
@@ -470,6 +505,7 @@ impl Computer {
         mut current: Current,
         change: Change,
         purpose: Purpose,
+        may_have_arrived: bool,
     ) -> Result<EditOutcome, Error> {
         let sent = wire::write(
             &mut current.peer,
@@ -491,7 +527,12 @@ impl Computer {
                 Err(Error::Server(problem))
                     if !matches!(problem, essorun_connection::Problem::Storage) =>
                 {
-                    Err(Error::Server(problem))
+                    let error = Error::Server(problem);
+                    if may_have_arrived {
+                        Err(Error::Uncertain(Box::new(error)))
+                    } else {
+                        Err(purpose.not_applied(error))
+                    }
                 }
                 Err(error) => Err(error),
                 Ok(()) => Err(Error::Uncertain(Box::new(Error::Protocol))),
@@ -622,6 +663,16 @@ impl Computer {
 }
 
 impl Purpose {
+    fn not_applied(&self, error: Error) -> Error {
+        match self {
+            Self::Words
+            | Self::Remove {
+                new_words: true, ..
+            } => Error::WordsNotApplied(Box::new(error)),
+            _ => error,
+        }
+    }
+
     fn discarded(&self) -> Error {
         match self {
             Self::Words
