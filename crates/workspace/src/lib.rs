@@ -23,6 +23,12 @@ pub use publish::{PushedBranch, PushedBranches, RemovedBranch};
 pub use pull_request::{PullRequest, harmless, quoted};
 pub use stage::LeftOut;
 
+pub enum RunCommitDifference {
+    Checkout,
+    Commit,
+    Files(std::collections::BTreeMap<PathBuf, &'static str>),
+}
+
 #[cfg(debug_assertions)]
 pub mod testing {
     use super::{Path, PathBuf, Project, Remote, Result, Source, Workspace, newest::Start};
@@ -260,8 +266,12 @@ impl Project {
     }
 
     /// Checks the branch, index and non-ignored files against the run's saved commit.
-    pub async fn matches_run_commit(&self, workspace: &Workspace, commit: &str) -> Result<bool> {
-        place::matches_run_commit(self, workspace, commit).await
+    pub async fn run_commit_difference(
+        &self,
+        workspace: &Workspace,
+        commit: &str,
+    ) -> Result<Option<RunCommitDifference>> {
+        place::run_commit_difference(self, workspace, commit).await
     }
 
     /// Commits changes on the workspace branch as the user of this machine.

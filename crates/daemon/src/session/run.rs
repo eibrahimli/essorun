@@ -39,7 +39,7 @@ use std::{pin::pin, sync::Arc, time::Duration};
 use essorun_core::api::{JobResult, ProjectSettings, RunState, SessionState};
 use essorun_store::daemon::{Change, Details, Outcome, Run, RunChange, Target};
 use essorun_workspace::{
-    Error, LeftOut, PullRequest, Remote, Workspace,
+    Error, LeftOut, PullRequest, Remote, RunCommitDifference, Workspace,
     fence::{Cache, Ended, Fence},
 };
 use tokio::sync::{Mutex, oneshot};
@@ -48,7 +48,7 @@ use super::{
     Break, Session,
     open::{Needs, open_saved_project},
     owed::Owed,
-    prepare::{named_paths, workspace_of},
+    prepare::{named_path, named_paths, workspace_of},
 };
 use crate::{
     folders,
@@ -391,15 +391,39 @@ impl Session {
                 .map_err(|error| error.to_string())?;
             self.hub
                 .workspaces
-                .matches_run_commit(&project, &workspace, commit)
+                .run_commit_difference(&project, &workspace, commit)
                 .await
                 .map_err(|error| error.to_string())
         };
         match self.hub.watched(&self.id, check).await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(format!(
-                "The workspace does not match the saved run commit. {how}"
-            )),
+            Ok(None) => Ok(()),
+            Ok(Some(difference)) => {
+                let why = match difference {
+                    RunCommitDifference::Checkout => {
+                        "Another branch is checked out or the workspace is on a detached commit."
+                            .into()
+                    }
+                    RunCommitDifference::Commit => {
+                        "The run's branch has another commit now.".into()
+                    }
+                    RunCommitDifference::Files(files) => {
+                        const MOST: usize = 5;
+                        let mut names = files
+                            .iter()
+                            .take(MOST)
+                            .map(|(path, kind)| format!("{kind} {}", named_path(path)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if files.len() > MOST {
+                            names.push_str(&format!(" and {} more", files.len() - MOST));
+                        }
+                        format!(
+                            "These files differ ({names}). The check command itself can leave files behind. Delete generated files, or ignore them in Git if every check writes them."
+                        )
+                    }
+                };
+                Err(format!("{why} {how}"))
+            }
             Err(error) => Err(format!(
                 "Essorun could not verify the saved run commit. {} {how}",
                 words::sentence(&error)

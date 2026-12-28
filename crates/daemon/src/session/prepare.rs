@@ -196,21 +196,23 @@ fn empty_submodules(paths: &[PathBuf]) -> Option<String> {
 
 pub(super) fn named_paths(paths: &[PathBuf]) -> String {
     const MOST: usize = 3;
-    const LONGEST_NAME: usize = 80;
-    let names = paths.iter().take(MOST).map(|path| {
-        let path = path.to_string_lossy();
-        let mut letters = path.chars().filter(|letter| !letter.is_control());
-        let mut name: String = letters.by_ref().take(LONGEST_NAME).collect();
-        if letters.next().is_some() {
-            name.push('…');
-        }
-        format!("{name:?}")
-    });
+    let names = paths.iter().take(MOST).map(|path| named_path(path));
     let mut list = names.collect::<Vec<_>>().join(", ");
     if paths.len() > MOST {
         list.push_str(&format!(" and {} more", paths.len() - MOST));
     }
     list
+}
+
+pub(super) fn named_path(path: &Path) -> String {
+    const LONGEST_NAME: usize = 80;
+    let path = path.to_string_lossy();
+    let mut letters = path.chars().filter(|letter| !letter.is_control());
+    let mut name: String = letters.by_ref().take(LONGEST_NAME).collect();
+    if letters.next().is_some() {
+        name.push('…');
+    }
+    format!("{name:?}")
 }
 
 async fn run_setup(

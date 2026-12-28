@@ -152,6 +152,8 @@ Once `cancel` answers, you can change files by hand. Those edits go into the com
 
 The workspace for a repeated check must be on the run's branch at its saved commit, with a matching index and files. Ignored files such as `node_modules` can stay. Save any later work elsewhere and restore the workspace before retrying. Leave the workspace alone while the check runs. Files the check writes stay in the workspace. If you stop the repeated check or the daemon restarts during it, run `job retry` again.
 
+If retry refuses the workspace, it names what differs so you can delete files left by the check or ignore them in Git if every check writes them.
+
 Runs saved by an older daemon can use this retry when their record includes the failed checks and the saved commit.
 
 After a failed commit, a job that asks for a check runs the current command before committing. If the command is missing, the work is committed without a check. If the run already failed for another reason, such as the agent running out of time, the retry repeats the commit and keeps that failure. If Essorun finds the commit already saved, it uses the saved check result for that commit.

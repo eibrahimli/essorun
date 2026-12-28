@@ -8,7 +8,7 @@
 //! objects of it, which are checked before they get into the project.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::{self, File, Metadata},
     io::{Read, Seek, Write},
@@ -532,18 +532,38 @@ pub async fn changed_files(
 }
 
 /// Reads the worktree against a fresh index for the saved commit.
-pub async fn matches_commit(
+pub async fn commit_file_differences(
     project: &Project,
     folder: &Path,
     own: &Path,
     commit: &str,
-) -> Result<bool> {
+) -> Result<BTreeMap<PathBuf, &'static str>> {
     let git = Fenced::for_count(project, folder, own, commit, false).await?;
     let script = r#""$0" read-tree -i --reset "$1" &&
         "$0" update-index -q --refresh --ignore-submodules &&
-        "$0" diff-files --name-only --no-renames --ignore-submodules=none -z &&
+        "$0" diff-files --name-status --no-renames --ignore-submodules=none -z &&
+        printf '\0' &&
         "$0" ls-files -o --exclude-standard -z"#;
-    Ok(git.read(READ, script, &[commit]).await?.is_empty())
+    let output = git.read(READ, script, &[commit]).await?;
+    let mut rows = output.split(|byte| *byte == 0);
+    let mut files = BTreeMap::new();
+    let bad_format = || problem(READ, b"Git returned an incomplete list of changed files");
+    loop {
+        let status = rows.next().ok_or_else(bad_format)?;
+        if status.is_empty() {
+            break;
+        }
+        let path = rows
+            .next()
+            .filter(|path| !path.is_empty())
+            .ok_or_else(bad_format)?;
+        let kind = if status == b"D" { "deleted" } else { "changed" };
+        files.insert(PathBuf::from(OsStr::from_bytes(path)), kind);
+    }
+    for path in rows.filter(|path| !path.is_empty()) {
+        files.insert(PathBuf::from(OsStr::from_bytes(path)), "new");
+    }
+    Ok(files)
 }
 
 /// What is still in the workspace, but not in the commit of a run.

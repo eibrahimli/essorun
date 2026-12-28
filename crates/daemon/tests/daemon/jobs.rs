@@ -692,13 +692,15 @@ fn after_the_third_failed_check_the_work_is_kept_but_not_sent() {
     std::fs::write(&tracked, "staged work").unwrap();
     git(&workspace, &["add", "new"]);
     std::fs::write(&tracked, original).unwrap();
-    assert!(matches!(jobs.retry(&failed), Reply::Problem(_)));
+    assert!(matches!(jobs.retry(&failed), Reply::Problem(problem)
+        if problem.to_string().contains("staged \"new\"")));
     git(&workspace, &["reset", "--hard", commit]);
     git(
         &workspace,
         &["commit", "--allow-empty", "-m", "sample work"],
     );
-    assert!(matches!(jobs.retry(&failed), Reply::Problem(_)));
+    assert!(matches!(jobs.retry(&failed), Reply::Problem(problem)
+        if problem.to_string().contains("another commit")));
     git(&workspace, &["reset", "--hard", commit]);
     std::fs::write(workspace.join(".env"), "sample").unwrap();
     assert_eq!(
@@ -722,6 +724,64 @@ fn after_the_third_failed_check_the_work_is_kept_but_not_sent() {
         story.contains(check) && story.contains("The repeated check passed"),
         "{story}"
     );
+}
+
+#[test]
+fn retry_names_files_left_by_the_check_and_lets_the_user_remove_them() {
+    let check = r#"touch "a$(printf '\033')report" b c d e f g; false"#;
+    let jobs = Jobs::new(Some(check), json!({}));
+    let mut job = job("write one x\nwrite two y");
+    job.check = true;
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let run = jobs.wait_for(&job, RunState::Failed);
+    let workspace = jobs.machine.info(&id).workspace;
+    let Reply::Problem(problem) = jobs.retry(&run) else {
+        panic!("retry accepted a dirty workspace");
+    };
+    let text = problem.to_string();
+    for path in ["areport", "b", "c", "d", "e"] {
+        assert!(text.contains(&format!("new \"{path}\"")), "{text:?}");
+    }
+    assert!(text.contains("and 2 more"), "{text:?}");
+    assert!(
+        !text.contains("new \"f\"") && !text.contains('\u{1b}'),
+        "{text:?}"
+    );
+    assert!(
+        text.contains("check command") && text.contains("ignore them in Git"),
+        "{text}"
+    );
+
+    for path in ["a\u{1b}report", "b", "c", "d", "e", "f", "g"] {
+        std::fs::remove_file(workspace.join(path)).unwrap();
+    }
+    std::fs::write(workspace.join("one"), "later").unwrap();
+    std::fs::remove_file(workspace.join("two")).unwrap();
+    let Reply::Problem(problem) = jobs.retry(&run) else {
+        panic!("retry accepted changed and deleted files");
+    };
+    let text = problem.to_string();
+    assert!(
+        text.contains("changed \"one\"") && text.contains("deleted \"two\""),
+        "{text}"
+    );
+
+    git(&workspace, &["restore", "one", "two"]);
+    git(&workspace, &["switch", "-c", "another"]);
+    assert!(matches!(jobs.retry(&run), Reply::Problem(problem)
+        if problem.to_string().contains("Another branch is checked out")));
+    git(&workspace, &["switch", run.branch.as_deref().unwrap()]);
+    assert!(matches!(
+        jobs.machine.ask(Request::ChangeProject(ChangeProject {
+            project: job.project.clone(),
+            check: Edit::Set("true".into()),
+            ..Default::default()
+        })),
+        Reply::Project(_)
+    ));
+    assert!(matches!(jobs.retry(&run), Reply::Run(_)));
+    assert_eq!(jobs.wait_for(&job, RunState::Finished).commit, run.commit);
 }
 
 #[test]

@@ -19,7 +19,7 @@ use std::{
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
-    Error, Project, Result, Source, Unmerged, Workspace, blocking,
+    Error, Project, Result, RunCommitDifference, Source, Unmerged, Workspace, blocking,
     copy::copy,
     git::{self, Git, Input, line, problem},
     newest::{Start, newest},
@@ -723,23 +723,26 @@ pub async fn commit(
     Ok(Some(new))
 }
 
-pub async fn matches_run_commit(
+pub async fn run_commit_difference(
     project: &Project,
     workspace: &Workspace,
     commit: &str,
-) -> Result<bool> {
+) -> Result<Option<RunCommitDifference>> {
     let folder = real(&workspace.folder)?;
     if folder != workspace.folder || !folder.symlink_metadata()?.is_dir() {
         return Err(not_ours(workspace));
     }
     let own = find(project, workspace)?;
+    if !on_branch(&own, workspace)? {
+        return Ok(Some(RunCommitDifference::Checkout));
+    }
     must_be_settled(&own, workspace)?;
     if is_sparse(&own).await? {
         return Err(other("the workspace is a sparse checkout".into()));
     }
     let git = Git::local(&own);
     if git.commit_of("HEAD").await?.as_deref() != Some(commit) {
-        return Ok(false);
+        return Ok(Some(RunCommitDifference::Commit));
     }
     let args = [
         "diff-index",
@@ -751,10 +754,17 @@ pub async fn matches_run_commit(
         commit,
         "--",
     ];
-    if !git.run("read the index", &args).await?.is_empty() {
-        return Ok(false);
+    let staged = git.run("read the index", &args).await?;
+    let mut files = stage::commit_file_differences(project, &folder, &own, commit).await?;
+    for path in git::parts(&staged) {
+        files.insert(PathBuf::from(OsStr::from_bytes(path)), "staged");
     }
-    stage::matches_commit(project, &folder, &own, commit).await
+    Ok((!files.is_empty()).then_some(RunCommitDifference::Files(files)))
+}
+
+fn on_branch(own: &Path, workspace: &Workspace) -> Result<bool> {
+    let head = fs::read(own.join("HEAD"))?;
+    Ok(line(&head) == format!("ref: refs/heads/{}", workspace.branch))
 }
 
 fn not_on_branch(workspace: &Workspace) -> Error {
@@ -783,8 +793,7 @@ pub fn must_be_settled(own: &Path, workspace: &Workspace) -> Result<()> {
                 .into(),
         });
     }
-    let head = fs::read(own.join("HEAD"))?;
-    if line(&head) != format!("ref: refs/heads/{}", workspace.branch) {
+    if !on_branch(own, workspace)? {
         return Err(not_on_branch(workspace));
     }
     Ok(())
