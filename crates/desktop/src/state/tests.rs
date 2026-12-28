@@ -723,6 +723,88 @@ mod reviews {
     }
 
     #[test]
+    fn ordered_history_clears_a_stop_when_news_only_saw_working() {
+        for reply_first in [false, true] {
+            let app = Desktop::new();
+            let mut row = row(
+                &app.machine,
+                "A session",
+                SessionState::Working,
+                Moment(0),
+                false,
+                false,
+            );
+            let key = &row.key;
+            let operation = Operation::Stop(key.clone());
+            let entry = |number, state| Entry {
+                number,
+                at: Moment(0),
+                item: Item::State {
+                    state,
+                    reason: None,
+                },
+            };
+            row.session.info.newest = 3;
+            app.news(News::Session(row.session.clone()));
+            app.update(|state, cx| {
+                state.histories.entry(key.clone()).or_default();
+                state.stop(key.clone(), cx);
+            });
+            let (request, first_reply) = app.request();
+            assert!(matches!(request, Request::Cancel { session } if session == key.id));
+            let late_reply = if reply_first {
+                first_reply.send(Ok(Reply::Done)).unwrap();
+                None
+            } else {
+                Some(first_reply)
+            };
+
+            app.update(|state, cx| {
+                assert!(state.history_batch(
+                    key,
+                    Ok(vec![
+                        entry(1, SessionState::Working),
+                        entry(2, SessionState::Ready),
+                        entry(3, SessionState::Working),
+                    ]),
+                    cx,
+                ));
+            });
+            app.read(|state| {
+                let expected = if reply_first {
+                    Delivery::Sent
+                } else {
+                    Delivery::Sending
+                };
+                assert_eq!(state.operation(&operation), Some(&expected));
+            });
+
+            row.session.info.newest = 5;
+            app.news(News::Session(row.session.clone()));
+            app.update(|state, cx| {
+                assert!(state.history_batch(
+                    key,
+                    Ok(vec![
+                        entry(4, SessionState::Ready),
+                        entry(5, SessionState::Working)
+                    ]),
+                    cx,
+                ));
+                assert_eq!(state.operation(&operation), None);
+                state.stop(key.clone(), cx);
+            });
+            let (request, second_reply) = app.request();
+            assert!(matches!(request, Request::Cancel { session } if session == key.id));
+            if let Some(reply) = late_reply {
+                reply.send(Ok(Reply::Done)).unwrap();
+            }
+            app.read(|state| assert_eq!(state.operation(&operation), Some(&Delivery::Sending)));
+            second_reply.send(Ok(Reply::Done)).unwrap();
+            app.read(|state| assert_eq!(state.operation(&operation), Some(&Delivery::Sent)));
+        }
+    }
+
+    #[test]
     fn a_start_reply_names_the_tab_and_never_overwrites_news() {
         for news_first in [false, true] {
             let app = Desktop::new();

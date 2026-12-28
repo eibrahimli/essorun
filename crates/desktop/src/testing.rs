@@ -1164,15 +1164,72 @@ fn show_login_from(app: &mut DesktopTest, first: usize) {
     wait_for_answers(app);
 }
 
-drawing!(two_agents, "two-agents", pairs, |app| show_login_from(
-    app, 2
-));
+drawing!(two_agents, "two-agents", pairs, |app| {
+    show_login_from(app, 2)
+});
 drawing!(
     four_parts,
     "four-parts",
     crate::parts::tests::four_parts_memory,
     |app| show_login_from(app, 4)
 );
+
+#[test]
+fn split_conversations_place_the_bubbles_and_cards_as_drawn() {
+    for (memory, first, bubbles, cards) in [
+        (
+            pairs(),
+            2,
+            &[(428., 84.), (463., 228.), (1090., 84.), (1173., 208.)][..],
+            &[(280., 352.)][..],
+        ),
+        (
+            crate::parts::tests::four_parts_memory(),
+            4,
+            &[
+                (463., 84.),
+                (556., 534.),
+                (584., 658.),
+                (1090., 84.),
+                (1173., 208.),
+                (1142., 484.),
+            ][..],
+            &[(280., 208.), (869., 588.)][..],
+        ),
+    ] {
+        let mut app = DesktopTest::open(Theme::Dark, WIDTH, HEIGHT, memory, false);
+        show_login_from(&mut app, first);
+        app.hidden.update(|window, cx| {
+            window.render_frame(cx);
+            let elements = window.elements();
+            for (id, places) in [("message-bubble", bubbles), ("permission-card", cards)] {
+                for &(x, y) in places {
+                    let matching: Vec<_> = elements
+                        .iter()
+                        .filter(|element| {
+                            if id == "permission-card" {
+                                element.role() == Some(gpui_kit::Role::Group)
+                                    && element.label().is_some_and(|label| {
+                                        label.ends_with("needs your permission")
+                                    })
+                            } else {
+                                element.path().last() == Some(&id.into())
+                            }
+                        })
+                        .map(|element| element.bounds().origin)
+                        .collect();
+                    assert!(
+                        matching
+                            .iter()
+                            .any(|at| (at.x - px(x)).abs() <= px(1.)
+                                && (at.y - px(y)).abs() <= px(1.)),
+                        "{id} at {x}, {y}. Found {matching:?}",
+                    );
+                }
+            }
+        });
+    }
+}
 drawing!(
     drag_a_session_to_split,
     "drag-a-session-to-split",

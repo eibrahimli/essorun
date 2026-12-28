@@ -147,6 +147,10 @@ Project names, machine names, file names and all text are locked.
 - Somebody who takes over a machine can read and change the sessions of that machine, also after you removed it.
 - Whoever gets a main key can read everything from its time and before.
 
+## Websites in Claude Code
+
+When you say Yes to a website, Claude Code can use that website for every command in the session until its program ends. If a late Yes makes the agent start again, Essorun can answer the same question once during that retry.
+
 ## Setup commands
 
 On a Mac, a project's setup command can ask a system service outside the sandbox to check HTTPS certificates.

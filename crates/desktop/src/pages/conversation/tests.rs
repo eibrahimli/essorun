@@ -12,21 +12,24 @@ use crate::{
 };
 use essorun_blocks::{look::Theme, testing::Hidden};
 use essorun_core::{
-    api::{AnswerChoice, Item, PlanStep, SessionState, ToolState, ToolStep},
+    api::{
+        AnswerChoice, FileInfo, FileKind, Item, PlanStep, Problem, SessionState, ToolState,
+        ToolStep,
+    },
     id::Id,
 };
 use essorun_desktop::{
     clock::Clock,
     conversation::{Question, Turn},
-    daemon::{Key, News},
-    example::{self, Line, Scene},
+    daemon::{Failure, Key, News},
+    example::{self, Fault, Line, Scene},
     memory::DraftKey,
     state::{AppState, Delivery, MODEL, Operation, REASONING},
     tabs::{Axis, Place, Tab, Tabs},
 };
 use gpui_kit::{
-    App, AppContext as _, Role, ScrollDelta, Window, point, px, size,
-    test::{TestQueryExt as _, TestWindowExt as _},
+    App, AppContext as _, MouseButton, Role, ScrollDelta, Window, point, px, size,
+    test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use std::time::Duration;
 
@@ -140,7 +143,7 @@ fn elapsed_seconds_update_in_the_busy_line() {
 }
 
 #[test]
-fn failed_start_matches_the_drawing_and_retry_sends_the_existing_message() {
+fn failed_start_uses_the_conversation_width_and_retry_sends_the_existing_message() {
     let mut talk = Talk::open(example::key(Scene::Login));
     talk.key = example::key(Scene::SignIn);
     show_sign_in_problem(&mut talk.app);
@@ -158,9 +161,9 @@ fn failed_start_matches_the_drawing_and_retry_sends_the_existing_message() {
         );
         let bounds = card.bounds();
         for (actual, drawn) in [
-            (bounds.left(), 567.),
-            (bounds.top(), 128.),
-            (bounds.size.width, 640.),
+            (bounds.left(), 497.),
+            (bounds.top(), 131.),
+            (bounds.size.width, 710.),
             (bounds.size.height, 102.),
         ] {
             assert!(
@@ -478,14 +481,38 @@ fn the_drawing_places_the_turns_and_the_composer_and_disables_future_tools() {
         let row = |index: usize| window.find(("row", index)).bounds();
         near(row(0).left(), 497.);
         near(row(0).right(), 1207.);
-        // The lines above the turns.
-        near(row(1).top(), 112.);
-        near(row(3).top(), 192.);
-        near(row(4).top(), 228.);
-        near(row(6).top(), 328.);
+        let bubble = window.within(("row", 0_usize)).find("message-bubble");
+        near(bubble.bounds().top(), 84.);
+        near(bubble.bounds().right(), 1207.);
+        near(bubble.bounds().size.height, 34.);
+        let summary = window.within(("row", 1_usize)).find("agent-line").bounds();
+        near(summary.top(), 132.);
+        near(summary.left(), 497.);
+        let answer = window.within(("row", 2_usize)).find("answer").bounds();
+        near(answer.top(), 155.);
+        near(answer.left(), 497.);
+        near(answer.size.width, 710.);
+        near(
+            window
+                .within(("row", 3_usize))
+                .find("message-bubble")
+                .bounds()
+                .top()
+                - answer.bottom(),
+            13.,
+        );
         let card = window.find(format!("permission-{number}-0")).bounds();
-        near(card.left(), 567.);
-        near(card.top(), 452.);
+        near(card.left(), 497.);
+        near(card.size.width, 710.);
+        near(
+            card.top()
+                - window
+                    .within(("row", 8_usize))
+                    .find("answer")
+                    .bounds()
+                    .bottom(),
+            13.,
+        );
         let message = window.find_by_label("Message");
         assert_eq!(message.placeholder(), Some("Write to Codex"));
         for label in ["Terminal", "Changed files, 4", "Workspace access"] {
@@ -738,29 +765,192 @@ fn the_header_shortens_the_tools_then_the_branch_to_keep_the_project() {
 }
 
 #[test]
-fn return_retries_a_draft_after_stop_and_shift_return_keeps_editing() {
+fn return_keeps_a_draft_during_work_and_sends_only_when_pressed_again() {
     let mut talk = Talk::open(example::key(Scene::Translate));
-    let words = "Check the wording.\nKeep it polite.";
+    let words = "Check the wording.\nKeep it polite.\nUse short sentences.";
     let draft = DraftKey::Session(talk.key.clone());
     let state = talk.app.state.clone();
+    talk.wait();
     talk.click("message-box");
     talk.frame(|window, cx| window.input("Check the wording.", cx));
     talk.frame(|window, cx| window.press("shift-enter", cx));
     talk.frame(|window, cx| window.input("Keep it polite.", cx));
     talk.frame(|window, cx| {
+        window.press("alt-enter", cx);
+        window.input("Use short sentences.", cx);
+    });
+    talk.frame(|window, cx| {
+        assert_eq!(window.find("send-message").label(), Some("Stop"));
         assert_eq!(state.read(cx).draft(&draft), words);
         assert_eq!(state.read(cx).delivery(&draft), None);
         window.press("enter", cx);
     });
-    talk.frame(|_, cx| {
+    talk.frame(|window, cx| {
         assert_eq!(state.read(cx).draft(&draft), words);
-        let delivery = state.read(cx).delivery(&draft);
-        assert!(matches!(delivery, Some(Delivery::NotSent(_))));
+        assert_eq!(state.read(cx).delivery(&draft), None);
+        assert_eq!(window.find("send-message").label(), Some("Stop"));
     });
-    talk.click("stop");
-    talk.click("retry-message");
+    talk.click("send-message");
+    assert_eq!(talk.said(words), 0);
+    talk.click("message-box");
+    talk.frame(|window, cx| window.press("enter", cx));
     assert_eq!(talk.said(words), 1);
     talk.frame(|_, cx| assert_eq!(state.read(cx).draft(&draft), ""));
+}
+
+#[test]
+fn a_press_cannot_cross_between_send_and_stop() {
+    let mut talk = Talk::open(session(8));
+    talk.rest("The tests passed.");
+    talk.wait();
+    talk.click("message-box");
+    talk.frame(|window, cx| window.input("Check the wording.", cx));
+    let bounds = talk.frame(|window, cx| {
+        let button = window.find("send-message");
+        assert_eq!(button.label(), Some("Send"));
+        let bounds = button.bounds();
+        window.pointer_down(bounds.center(), MouseButton::Left, cx);
+        bounds
+    });
+    talk.add([Item::State {
+        state: SessionState::Working,
+        reason: None,
+    }]);
+    talk.wait();
+    talk.frame(|window, cx| {
+        let button = window.find("send-message");
+        assert_eq!(button.label(), Some("Stop"));
+        assert_eq!(button.bounds(), bounds);
+        window.pointer_up(bounds.center(), MouseButton::Left, cx);
+    });
+    talk.frame(|window, cx| {
+        assert_eq!(window.find("send-message").label(), Some("Stop"));
+        assert_eq!(window.find("send-message").focused(), Some(true));
+        window.key_down("space", false, cx);
+    });
+    talk.rest("The tests passed again.");
+    talk.wait();
+    talk.frame(|window, cx| {
+        assert_eq!(window.find("send-message").focused(), Some(true));
+        window.key_down("space", true, cx);
+        window.key_up("space", cx);
+    });
+    assert_eq!(talk.said("Check the wording."), 0);
+    talk.frame(|window, cx| window.press("space", cx));
+    assert_eq!(talk.said("Check the wording."), 1);
+}
+
+#[test]
+fn the_composer_accepts_a_new_press_after_half_a_second_in_both_directions() {
+    let mut talk = Talk::open(session(8));
+    talk.rest("The tests passed.");
+    talk.wait();
+    talk.click("message-box");
+    talk.frame(|window, cx| window.input("Check the wording.", cx));
+    talk.click("send-message");
+    talk.click("send-message");
+    let operation = Operation::Stop(talk.key.clone());
+    let state = talk.app.state.clone();
+    talk.app.wait(Duration::from_millis(499));
+    talk.click("send-message");
+    talk.frame(|window, cx| {
+        assert_eq!(window.find("send-message").label(), Some("Stop"));
+        assert_eq!(state.read(cx).operation(&operation), None);
+    });
+    talk.app.wait(Duration::from_millis(1));
+    talk.app
+        .example
+        .machine(&talk.key.machine)
+        .unwrap()
+        .stop_slowly(&talk.key.id, Duration::from_secs(2));
+    talk.click("message-box");
+    talk.frame(|window, cx| {
+        window.input("Keep this draft.", cx);
+        window.press("tab", cx);
+    });
+    talk.frame(|window, cx| {
+        assert_eq!(window.find("send-message").focused(), Some(true));
+        window.press("enter", cx);
+    });
+    talk.frame(|window, cx| {
+        let button = window.find("send-message");
+        assert_eq!(button.label(), Some("Stopping"));
+        assert_eq!(button.role(), Some(Role::Button));
+        assert_eq!(button.disabled(), Some(true));
+        assert_eq!(state.read(cx).operation(&operation), Some(&Delivery::Sent));
+        window.press("space", cx);
+    });
+    talk.app.advance(Duration::from_secs(2));
+    talk.frame(|window, cx| {
+        assert_eq!(window.find("send-message").label(), Some("Send"));
+        assert_eq!(window.find("send-message").focused(), Some(true));
+        window.press("enter", cx);
+    });
+    talk.app.wait(Duration::from_millis(499));
+    talk.click("send-message");
+    assert_eq!(talk.said("Keep this draft."), 0);
+    talk.app.wait(Duration::from_millis(1));
+    talk.click("send-message");
+    assert_eq!(talk.said("Keep this draft."), 1);
+}
+
+#[test]
+fn a_failed_stop_and_a_busy_refusal_show_together_above_the_draft() {
+    let mut talk = Talk::open(example::key(Scene::Translate));
+    let machine = talk.key.machine.clone();
+    let mut row = talk
+        .app
+        .snapshot(&machine)
+        .sessions
+        .into_iter()
+        .find(|row| row.info.id == talk.key.id)
+        .unwrap();
+    let working = row.clone();
+    row.info.state = SessionState::Ready;
+    talk.app.tell(&machine, Ok(News::Session(row)));
+    talk.wait();
+    talk.click("message-box");
+    talk.frame(|window, cx| {
+        window.input("Keep this draft.", cx);
+        window.press("enter", cx);
+    });
+    let draft = DraftKey::Session(talk.key.clone());
+    let state = talk.app.state.clone();
+    talk.frame(|window, cx| {
+        assert_eq!(
+            state.read(cx).delivery(&draft),
+            Some(&Delivery::NotSent(Failure::Refused(Problem::Busy)))
+        );
+        assert!(window.try_find("retry-message").is_some());
+    });
+    talk.app.tell(&machine, Ok(News::Session(working)));
+    talk.wait();
+    talk.app
+        .example
+        .machine(&machine)
+        .unwrap()
+        .fail_next_stop(Fault::Refuse);
+    talk.click("send-message");
+    talk.frame(|window, _| {
+        let error = window.find("stop-error");
+        let retry = window.find("retry-message");
+        let composer = window.find("message-box").bounds();
+        assert_eq!(error.role(), Some(Role::Status));
+        assert!(error.bounds().bottom() <= retry.bounds().top());
+        assert!(retry.bounds().bottom() <= composer.top());
+        assert_eq!(window.find("send-message").label(), Some("Stop"));
+    });
+    talk.click("send-message");
+    talk.wait();
+    talk.frame(|window, cx| {
+        assert!(window.try_find("stop-error").is_none());
+        assert!(window.try_find("retry-message").is_none());
+        assert_eq!(state.read(cx).delivery(&draft), None);
+        assert_eq!(state.read(cx).draft(&draft), "Keep this draft.");
+    });
+    assert_eq!(talk.said("Keep this draft."), 0);
+    talk.click("send-message");
+    assert_eq!(talk.said("Keep this draft."), 1);
 }
 
 #[test]
@@ -768,6 +958,7 @@ fn a_message_without_an_answer_cannot_be_changed_before_it_is_clear() {
     let mut talk = Talk::open(example::key(Scene::Login));
     let key = talk.key.clone();
     talk.rest("You stopped the agent.");
+    talk.wait();
     talk.app.line(&key, Line::Silent);
     talk.click("message-box");
     talk.frame(|window, cx| window.input("Delete the old table", cx));
@@ -1446,14 +1637,16 @@ fn dropping_a_waiting_message_leaves_stop_available_for_the_next_work() {
         .leave_waiting(&talk.key.id, "Test it");
     talk.rest(WAITS);
     talk.click("drop");
+    talk.wait();
     talk.click("message-box");
     talk.frame(|window, cx| {
         window.input("Go on.", cx);
         window.press("enter", cx);
     });
+    talk.wait();
     talk.frame(|window, _| {
-        assert_eq!(window.find("stop").label(), Some("Stop"));
-        assert_ne!(window.find("stop").disabled(), Some(true));
+        assert_eq!(window.find("send-message").label(), Some("Stop"));
+        assert_ne!(window.find("send-message").disabled(), Some(true));
     });
 }
 
@@ -1478,13 +1671,97 @@ fn a_session_that_waits_for_a_place_can_be_stopped() {
             reason: None,
         },
     ]);
-    talk.click("stop");
+    talk.wait();
+    talk.click("send-message");
     let state = talk.app.state.clone();
     let key = talk.key.clone();
     talk.frame(|_, cx| {
         let info = &state.read(cx).session(&key).unwrap().session.info;
         assert_eq!(info.state, SessionState::Ready);
     });
+}
+
+#[test]
+fn a_stopped_agent_does_not_seem_to_work_until_the_list_knows_it() {
+    let mut talk = Talk::open(session(23));
+    talk.add([Item::State {
+        state: SessionState::Working,
+        reason: None,
+    }]);
+    talk.wait();
+    let machine = talk.key.machine.clone();
+    let working = (talk.app.snapshot(&machine).sessions.into_iter())
+        .find(|row| row.info.id == talk.key.id)
+        .unwrap();
+    assert_eq!(working.info.state, SessionState::Working);
+    let lines = |talk: &mut Talk| {
+        talk.frame(|window, _| {
+            (window.elements().iter())
+                .filter(|element| element.path().last() == Some(&"agent-line".into()))
+                .count()
+        })
+    };
+    talk.rest("You stopped the agent.");
+    let rested = lines(&mut talk);
+    talk.app.tell(&machine, Ok(News::Session(working)));
+    assert_eq!(lines(&mut talk), rested);
+}
+
+#[test]
+fn stop_stays_ready_while_the_question_is_still_on_its_way() {
+    let mut talk = Talk::open(session(22));
+    talk.add([Item::State {
+        state: SessionState::Working,
+        reason: None,
+    }]);
+    talk.wait();
+    talk.click("message-box");
+    talk.frame(|window, cx| window.input("Keep this draft.", cx));
+    let action = |window: &Window| {
+        let button = window.find("send-message");
+        (
+            button.label().unwrap().to_owned(),
+            button.disabled() == Some(true),
+        )
+    };
+
+    talk.add([Item::State {
+        state: SessionState::NeedsYou,
+        reason: None,
+    }]);
+    assert_eq!(
+        talk.frame(|window, _| action(window)),
+        ("Stop".into(), false)
+    );
+    talk.add([Item::Question {
+        step: step("allow"),
+        choices: vec![yes_or_no().remove(0)],
+    }]);
+    assert_eq!(
+        talk.frame(|window, _| action(window)),
+        ("Stop".into(), false)
+    );
+
+    let number = talk.questions()[0].0;
+    talk.add([
+        Item::Answered {
+            question: number,
+            choice: Some("yes".into()),
+        },
+        Item::Question {
+            step: step("allow-or-refuse"),
+            choices: yes_or_no(),
+        },
+    ]);
+    assert_eq!(
+        talk.frame(|window, _| action(window)),
+        ("Send".into(), true)
+    );
+    talk.wait();
+    assert_eq!(
+        talk.frame(|window, _| action(window)),
+        ("Send".into(), false)
+    );
 }
 
 #[test]
@@ -1501,7 +1778,8 @@ fn a_question_with_only_allow_and_nothing_to_read_can_be_stopped() {
         },
     ]);
     talk.frame(|window, _| assert_eq!(window.find("allow").disabled(), Some(true)));
-    talk.click("stop");
+    talk.wait();
+    talk.click("send-message");
     assert_eq!(talk.questions()[0].1, Some(None));
 }
 
@@ -1514,16 +1792,110 @@ fn a_message_of_the_user_is_copied_as_it_was_written() {
         files: Vec::new(),
     }]);
     talk.frame(|window, cx| {
-        let rows = (0..).map_while(|row| window.try_find(("row", row as usize)));
-        let bounds = rows.last().unwrap().bounds();
-        // Five lines of text, and nothing is left out.
-        assert!(bounds.size.height >= px(5. * 20.));
-        let start = point(bounds.left() + px(70.5), bounds.top() + px(12.));
-        let end = point(bounds.right() - px(20.), bounds.bottom() - px(3.));
+        let row = window.within(("row", 3_usize));
+        let bubble = row.find("message-bubble");
+        assert_eq!(bubble.value(), Some(words));
+        assert_eq!(row.find_by_label("You").role(), Some(Role::Group));
+        let bounds = row.find("message-text").bounds();
+        assert_eq!(bounds.size.height, px(5. * 17.));
+        let start = point(bounds.left() + px(0.5), bounds.top() + px(3.));
+        let end = point(bounds.right() - px(0.2), bounds.bottom() - px(3.));
         window.drag(start, end, cx);
         window.press("cmd-c", cx);
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(copied.as_deref(), Some(words));
+    });
+}
+
+#[test]
+fn an_answer_can_still_be_selected_and_copied() {
+    let mut talk = Talk::open(session(8));
+    let words = "The project tests passed.";
+    talk.add([Item::Text { text: words.into() }]);
+    talk.frame(|window, cx| {
+        let bounds = window.within(("row", 4_usize)).find("answer").bounds();
+        assert_eq!(
+            window.within(("row", 3_usize)).find("agent-name").label(),
+            Some("Codex"),
+        );
+        window.drag(
+            point(bounds.left() + px(0.25), bounds.top() + px(10.)),
+            point(bounds.left() + px(150.), bounds.top() + px(10.)),
+            cx,
+        );
+        window.press("cmd-c", cx);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some(words));
+    });
+}
+
+#[test]
+fn long_messages_wrap_at_eighty_percent_in_small_and_wide_parts() {
+    for (width, height) in [(280., 160.), (400., 300.), (1440., 900.)] {
+        let key = session(8);
+        let mut memory = app::drawn_memory();
+        memory.tabs = Tabs::single(vec![Tab::Session(key.clone())], 0);
+        memory.show_list = false;
+        let app = DesktopTest::open(Theme::Dark, width, height, memory, false);
+        let mut talk = Talk { app, key };
+        talk.add([Item::User {
+            text: format!(
+                "{}{}",
+                "A long message that stays within the column. ".repeat(5),
+                "long".repeat(80),
+            ),
+            files: Vec::new(),
+        }]);
+        talk.frame(|window, _| {
+            let page = window.find("conversation-page").bounds();
+            let row = window.find(("row", 3_usize)).bounds();
+            let message = window.within(("row", 3_usize));
+            let bubble = message.find("message-bubble").bounds();
+            let text = message.find("message-text").bounds();
+            assert_eq!(page.size.width, px(width));
+            assert_eq!(row.size.width, px((width - 32.).min(710.)));
+            assert_eq!(row.center().x, page.center().x);
+            assert_eq!(bubble.right(), row.right());
+            assert!((bubble.size.width - row.size.width * 0.8).abs() <= px(1.));
+            assert_eq!(text.left(), bubble.left() + px(14.));
+            assert_eq!(text.right(), bubble.right() - px(14.));
+            assert!(text.size.height > px(17.));
+        });
+    }
+}
+
+#[test]
+fn a_sent_message_shows_pictures_and_files_above_the_text_on_the_right() {
+    let mut talk = Talk::open(session(8));
+    let file = |name: &str, kind| FileInfo {
+        name: name.into(),
+        size: 240_000,
+        kind,
+    };
+    talk.add([Item::User {
+        text: "Check these attachments.".into(),
+        files: vec![
+            file("before.png", FileKind::Png),
+            file("after.jpg", FileKind::Jpeg),
+            file("form-texts.pdf", FileKind::File),
+        ],
+    }]);
+    talk.frame(|window, _| {
+        let message = window.within(("row", 3_usize));
+        let user = message.find_by_label("You").bounds();
+        let first = message.find_by_label("before.png: Preview unavailable");
+        let second = message.find_by_label("after.jpg: Preview unavailable");
+        let file = message.find_by_label("form-texts.pdf, 240 KB");
+        let bubble = message.find("message-bubble").bounds();
+        assert_eq!(first.role(), Some(Role::Image));
+        assert_eq!(second.role(), Some(Role::Image));
+        assert_eq!(file.role(), Some(Role::Group));
+        assert!(first.bounds().right() < second.bounds().left());
+        assert!(second.bounds().right() < file.bounds().left());
+        assert_eq!(file.bounds().right(), user.right());
+        assert_eq!(bubble.right(), user.right());
+        assert!(first.bounds().bottom() < bubble.top());
+        assert!(window.try_find("remove-attachment").is_none());
     });
 }
 
@@ -1706,6 +2078,10 @@ fn an_open_read_shows_the_path_once_and_fits_its_wrapped_output() {
 #[test]
 fn a_long_turn_draws_only_what_can_be_seen() {
     let mut talk = Talk::open(session(8));
+    talk.add([Item::State {
+        state: SessionState::Working,
+        reason: None,
+    }]);
     talk.add((0..1000).flat_map(|number| {
         [
             Item::Notice {
@@ -1723,6 +2099,13 @@ fn a_long_turn_draws_only_what_can_be_seen() {
         })
     };
     let end = drawn(&mut talk);
+    let stop = talk.frame(|window, _| {
+        let stop = window.find("send-message");
+        assert_eq!(stop.label(), Some("Stop"));
+        assert!(stop.bounds().top() >= window.find("transcript").bounds().bottom());
+        assert!(stop.bounds().bottom() <= window.find("conversation-page").bounds().bottom());
+        stop.bounds()
+    });
     assert!(end.len() < 60, "{end:?}");
     assert!(*end.last().unwrap() > 2000);
     talk.frame(|window, cx| {
@@ -1736,6 +2119,7 @@ fn a_long_turn_draws_only_what_can_be_seen() {
     });
     let above = drawn(&mut talk);
     assert!(above.len() < 60 && above[0] < end[0]);
+    talk.frame(|window, _| assert_eq!(window.find("send-message").bounds(), stop));
     // New text does not move what the user reads.
     talk.add([
         Item::Text {
@@ -1746,6 +2130,61 @@ fn a_long_turn_draws_only_what_can_be_seen() {
         },
     ]);
     assert_eq!(drawn(&mut talk), above);
+}
+
+#[test]
+fn a_long_conversation_only_draws_the_visible_turns() {
+    let mut talk = Talk::open(session(8));
+    talk.add((0..400).flat_map(|number| {
+        [
+            Item::User {
+                text: format!("Please check change {number}."),
+                files: Vec::new(),
+            },
+            Item::Text {
+                text: format!("Change {number} passes its tests."),
+            },
+        ]
+    }));
+    talk.frame(|window, cx| {
+        let bubbles = || {
+            window
+                .elements()
+                .into_iter()
+                .filter(|element| element.path().last() == Some(&"message-bubble".into()))
+                .filter_map(|element| element.value().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let visible = bubbles();
+        assert!(visible.len() < 30, "{}", visible.len());
+        assert!(
+            visible
+                .iter()
+                .any(|words| words == "Please check change 399.")
+        );
+        window.scroll(
+            "transcript",
+            ScrollDelta::Pixels(point(px(0.), px(3000.))),
+            cx,
+        );
+    });
+    talk.frame(|window, _| {
+        let visible: Vec<_> = window
+            .elements()
+            .into_iter()
+            .filter(|element| element.path().last() == Some(&"message-bubble".into()))
+            .collect();
+        assert!(
+            !visible.is_empty() && visible.len() < 30,
+            "{}",
+            visible.len()
+        );
+        assert!(
+            visible
+                .iter()
+                .all(|element| element.value() != Some("Please check change 399."))
+        );
+    });
 }
 
 #[test]
@@ -1769,6 +2208,7 @@ fn unread_model_replies_stop_blocking_send_on_news_or_after_ten_seconds() {
 
     for reconnect in [true, false] {
         let mut talk = Talk::open(example::key(Scene::Login));
+        talk.wait();
         let key = talk.key.clone();
         let state = talk.app.state.clone();
         let old = talk.app.snapshot(&key.machine);

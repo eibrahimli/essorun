@@ -684,6 +684,9 @@ impl FileKind {
 #[serde(rename_all = "kebab-case")]
 pub struct ToolStep {
     pub id: String,
+    /// The programmatic name when the agent supplies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub title: Option<String>,
     /// `read`, `edit`, `execute` and so on.
     pub kind: Option<String>,

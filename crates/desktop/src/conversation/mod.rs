@@ -8,7 +8,7 @@ pub use markdown::Passage;
 
 use crate::clock::{MINUTE, SECOND};
 use essorun_core::api::{
-    AnswerChoice, Entry, Item, Moment, PlanStep, SessionState, ToolState, ToolStep,
+    AnswerChoice, Entry, FileInfo, Item, Moment, PlanStep, SessionState, ToolState, ToolStep,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -21,6 +21,7 @@ pub enum Turn {
         number: u64,
         at: Moment,
         text: String,
+        files: Vec<FileInfo>,
     },
     Agent(Box<AgentTurn>),
 }
@@ -279,14 +280,19 @@ impl History {
         let number = entry.number;
         let at = entry.at;
         Ok(match entry.item {
-            Item::User { text, .. } => {
+            Item::User { text, files } => {
                 let mut changed = Changed::default();
                 if let Some(turn) = self.active.take() {
                     self.agent_at(turn).rest(at);
                     changed.turns.push(turn);
                 }
                 changed.turns.push(self.turns.len());
-                self.turns.push(Turn::User { number, at, text });
+                self.turns.push(Turn::User {
+                    number,
+                    at,
+                    text,
+                    files,
+                });
                 changed
             }
             Item::Text { text } => self.text(false, after_text, &text),

@@ -19,6 +19,7 @@
 mod attachments;
 mod history;
 mod jobs;
+mod late_answers;
 mod messages;
 mod news;
 pub use news::Mark;
@@ -44,6 +45,7 @@ use crate::{
 
 pub use attachments::{Attached, Discarded, Piece, unlink_uploads};
 pub use jobs::{Added, Changed, Decided, Plan, RunNow};
+pub use late_answers::{LateAnswer, LatePermission, LateRetry};
 pub use messages::{Message, MessageEnd, Receipt, Said};
 pub use programs::Program;
 pub use projects::Removed;
@@ -221,6 +223,9 @@ fn is_active(state: SessionState) -> bool {
 /// Saves the state, and what it means for the run of this session. An entry in
 /// the history is made only when it is new.
 fn save_state(db: &Connection, key: i64, change: &Change, at: Moment) -> Result<()> {
+    if change.state != SessionState::NeedsYou && late_answers::pending(db, key)? {
+        history::close_questions(db, key, at)?;
+    }
     match &change.run {
         Some(run) => runs::change(db, key, run, at)?,
         None => runs::follow(db, key, change.state, at)?,

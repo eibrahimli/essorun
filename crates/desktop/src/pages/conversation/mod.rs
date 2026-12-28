@@ -93,6 +93,7 @@ impl Page for ConversationPage {
                 Change::Catalogue => page.meet_agent(window, cx),
                 _ => return,
             }
+            page.sync_composer_action(cx);
             cx.notify();
         });
         let mut page = Self {
@@ -108,6 +109,7 @@ impl Page for ConversationPage {
             _updates: updates,
         };
         page.meet_agent(window, cx);
+        page.sync_composer_action(cx);
         page
     }
 
@@ -331,21 +333,22 @@ impl Render for ConversationPage {
         self.sync_transcript(cx);
         self.sync_questions(cx);
         let working = status == Some(SessionState::Working);
-        let no_working_turn = self
-            .state
-            .read(cx)
-            .conversation(&self.key)
-            .is_none_or(|view| !view.history.is_working());
+        let state = self.state.read(cx);
+        let known = state
+            .session(&self.key)
+            .map_or(0, |row| row.session.info.newest);
+        // After a stop, the history can be ahead of the news that the agent still works.
+        let no_working_turn = state.conversation(&self.key).is_none_or(|view| {
+            let has_ended = (view.history.last_rest()).is_some_and(|rest| rest.number > known);
+            !view.history.is_working() && !has_ended
+        });
         let pinned = (short && question.is_some()) || (working && (short || no_working_turn));
         self.transcript.set_pinned(pinned);
         let page = cx.weak_entity();
         let measured = self.bounds;
         let scroll = self.transcript.list.clone();
         let prompt = if pinned && working && question.is_none() {
-            Some(
-                self.busy_line("Working".into(), State::Working, cx)
-                    .into_any_element(),
-            )
+            Some(self.pinned_work(cx).into_any_element())
         } else {
             question
                 .filter(|_| pinned)
