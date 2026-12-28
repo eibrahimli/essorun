@@ -315,3 +315,10 @@ pub fn in_a_list(session: &SessionInfo) -> String {
         clean::line(&session.title),
     )
 }
+
+pub(crate) fn last_known(at: essorun_core::api::Moment) -> String {
+    match jiff::Timestamp::from_millisecond(at.0) {
+        Ok(time) => format!("last known at {time}"),
+        Err(_) => "last known from the server copy".into(),
+    }
+}

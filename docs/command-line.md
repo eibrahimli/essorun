@@ -61,6 +61,27 @@ First [set up the server and your first computer](server.md#first-setup).
 The computer keeps its keys in Essorun's private folder. On a Mac, it uses
 the Keychain to open that file. macOS may ask you to allow access.
 
+Run `essorun machines` to see the machine names. Choose one with `--machine`.
+If two machines have the same name, use the ID shown in the list.
+
+```text
+essorun --machine "Build machine" list
+essorun --machine "Build machine" open <session>
+essorun --machine "Build machine" start --project <name> --agent codex "Check the tests"
+```
+
+`list` and `open` read the copies on the server. If the machine is offline,
+Essorun shows the last known state and when it changed. Keep `open` running
+to see more entries as they reach the server. Essorun reports gaps and
+changes to history it has already seen.
+
+Use `--file` on a remote `start` or `say` as you would on this machine.
+Essorun keeps the text and files of a saved request in its private folder.
+If it gives you a saved ID, use `essorun --machine <name> retry-saved <id>`
+to send that same request. Check the session or job first if Essorun says
+it is not known whether the request arrived. Essorun never retries a remote
+command on its own. Add and remove project folders on the machine that owns them.
+
 ### Add a machine or computer
 
 1. On the machine that runs the daemon, run

@@ -15,6 +15,9 @@ pub struct Arguments {
     /// Print JSON for other programs
     #[arg(long, global = true)]
     pub json: bool,
+    /// Use a machine from the signed list through the server
+    #[arg(long, global = true)]
+    pub machine: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -26,6 +29,11 @@ pub enum Command {
     Project(ProjectCommand),
     /// Start a session: a new workspace, an agent and your first message
     Start(Start),
+    /// Explicitly send a previously saved request again
+    RetrySaved {
+        #[arg(value_parser = id)]
+        id: Id,
+    },
     /// List the sessions
     List {
         /// List the archived sessions instead

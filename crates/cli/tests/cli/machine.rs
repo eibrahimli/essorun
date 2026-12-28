@@ -122,6 +122,14 @@ impl Machine {
 
     /// `shell` can change what the agent says. `$@` in it starts the agent.
     pub fn start_behind(&mut self, shell: Option<&str>) {
+        self.start_with(shell, None);
+    }
+
+    pub fn start_through(&mut self, proxy: std::net::SocketAddr) {
+        self.start_with(None, Some(proxy));
+    }
+
+    fn start_with(&mut self, shell: Option<&str>, proxy: Option<std::net::SocketAddr>) {
         let mut agent = json!([
             essorun_fake_agent::path(),
             "--state",
@@ -133,7 +141,7 @@ impl Machine {
             all.as_array_mut().unwrap().append(agent);
             *agent = all.as_array().unwrap().clone();
         }
-        let settings = json!({ "agent": agent, "plain_workspaces": true });
+        let settings = json!({ "agent": agent, "plain_workspaces": true, "remote_proxy": proxy });
         let daemon = daemon_program()
             .env_remove("ESSORUN_FOLDER")
             .env("HOME", self.home())

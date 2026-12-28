@@ -5,9 +5,14 @@ use std::{
     os::{fd::AsFd, unix::net::UnixStream},
     path::Path,
     process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 
+use essorun_connection::{Frame, Kind, Reader, State, write};
 use nix::poll::{PollFd, PollFlags, poll};
 
 use crate::machine::{Machine, eventually};
@@ -56,6 +61,86 @@ impl Drop for Process {
     }
 }
 
+struct Relay {
+    address: SocketAddr,
+    loss: Arc<AtomicU8>,
+    wire: Arc<Mutex<Vec<Vec<u8>>>>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Relay {
+    fn start(server: SocketAddr) -> Self {
+        use tokio::{
+            net::{TcpListener, TcpStream},
+            sync::Mutex as AsyncMutex,
+            task::JoinSet,
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listen = runtime
+            .block_on(TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))))
+            .unwrap();
+        let address = listen.local_addr().unwrap();
+        let loss = Arc::new(AtomicU8::new(0));
+        let wire = Arc::new(Mutex::new(Vec::new()));
+        let (fault, capture) = (loss.clone(), wire.clone());
+        runtime.spawn(async move {
+            let mut peers = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listen.accept() => {
+                        let (client, _) = accepted.unwrap();
+                        let (fault, capture) = (fault.clone(), capture.clone());
+                        peers.spawn(async move {
+                            let Ok(server) = TcpStream::connect(server).await else { return };
+                            let (from_machine, to_machine) = client.into_split();
+                            let (from_server, mut to_server) = server.into_split();
+                            let to_machine = AsyncMutex::new(to_machine);
+                            tokio::select! {
+                                _ = async {
+                                    let mut from_machine = Reader::new(from_machine);
+                                    while let Ok(frame) = from_machine.read(State::Member).await {
+                                        capture.lock().unwrap().push(frame.body.clone());
+                                        if frame.kind == Kind::Answer && fault.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                                            // The daemon finished, but its answer never reaches the requester.
+                                            if write(&mut *to_machine.lock().await, &Frame::empty(Kind::Ok)).await.is_err() { break; }
+                                        } else if write(&mut to_server, &frame).await.is_err() { break; }
+                                    }
+                                } => {},
+                                _ = async {
+                                    let mut from_server = Reader::new(from_server);
+                                    while let Ok(frame) = from_server.read(State::Member).await {
+                                        capture.lock().unwrap().push(frame.body.clone());
+                                        if write(&mut *to_machine.lock().await, &frame).await.is_err() { break; }
+                                    }
+                                } => {},
+                            }
+                        });
+                    }
+                    _ = peers.join_next(), if !peers.is_empty() => {}
+                }
+            }
+        });
+        Self {
+            address,
+            loss,
+            wire,
+            _runtime: runtime,
+        }
+    }
+
+    fn contains(&self, text: &str) -> bool {
+        self.wire.lock().unwrap().iter().any(|frame| {
+            frame
+                .windows(text.len())
+                .any(|bytes| bytes == text.as_bytes())
+        })
+    }
+}
+
 fn server(folder: &Path, listen: Option<&str>, restore: bool) -> (Process, String) {
     match std::fs::remove_file(folder.join("address")) {
         Ok(()) => {}
@@ -85,6 +170,20 @@ fn server(folder: &Path, listen: Option<&str>, restore: bool) -> (Process, Strin
             .ok()
     });
     (child, address.to_string())
+}
+
+fn stopped_backup(folder: &Path, backup: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(backup)
+        .unwrap();
+    for file in ["server.db", "server.db-wal"] {
+        let path = folder.join(file);
+        if path.exists() {
+            std::fs::copy(path, backup.join(file)).unwrap();
+        }
+    }
 }
 
 struct Terminal {
@@ -194,9 +293,12 @@ fn approve(tool: &mut Terminal, local: &mut BufReader<UnixStream>) {
 fn first_start_pair_remove_and_get_back_in() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
-    let (_server, address) = server(&folder, None, false);
+    let (running, address) = server(&folder, None, false);
     let computer = Machine::new();
-    let mut runner = Machine::running();
+    let proxy = Relay::start(address.parse().unwrap());
+    let mut runner = Machine::new();
+    runner.start_through(proxy.address);
+    runner.essorun(&["project", "add", "my-app"]).good();
     let other = Machine::new();
     let mut local = admin(&folder, "first-start");
     let mut first = Terminal::run(
@@ -233,8 +335,185 @@ fn first_start_pair_remove_and_get_back_in() {
         .then_some(())
     });
     let text = "Private example sentence from the fake agent test";
-    let session = runner.session(text);
+    let confidential = "Private attachment bytes from the fake agent test";
+    let file = computer.home().join("notes.txt");
+    let mut contents = confidential.as_bytes().to_vec();
+    contents.resize(essorun_core::attachments::PIECE_BYTES + 32, b' ');
+    contents.extend_from_slice(confidential.as_bytes());
+    std::fs::write(&file, contents).unwrap();
+    let file = file.to_str().unwrap();
+    let started = computer
+        .essorun(&[
+            "--json",
+            "--machine",
+            "Build machine",
+            "start",
+            "--project",
+            "my-app",
+            "--agent",
+            "codex",
+            "--file",
+            file,
+            text,
+        ])
+        .good();
+    let reply: essorun_core::api::Reply = serde_json::from_str(&started).unwrap();
+    let essorun_core::api::Reply::Session(info) = reply else {
+        panic!("expected a session")
+    };
+    let session = info.id.to_string();
     assert!(runner.settled(&session).contains(text));
+    eventually("the remote copy appears", || {
+        let listing = computer
+            .essorun(&["--machine", "Build machine", "list"])
+            .good();
+        listing.contains(info.id.short()).then_some(())
+    });
+    drop(running);
+    let backup = root.path().join("older-copies");
+    stopped_backup(&folder, &backup);
+    let (running, _) = server(&folder, Some(&address), false);
+    eventually("the paired machine returns after the backup", || {
+        computer
+            .essorun(&["machines"])
+            .good()
+            .contains("online")
+            .then_some(())
+    });
+    let update = "Private message sent while following the copy";
+    let mut watching = Terminal::run(
+        &computer,
+        &["--machine", "Build machine", "open", &session, "--all"],
+    );
+    watching.through(text);
+    computer
+        .essorun(&["--machine", "Build machine", "say", &session, update])
+        .good();
+    watching.through(update);
+    watching.send("/leave");
+    watching.finished(true);
+
+    assert!(runner.settled(&session).contains(update));
+    let lost = "Private message with a lost answer";
+    let repeat = essorun_core::id::Id::random();
+    proxy.loss.store(1, Ordering::SeqCst);
+    let mut interrupted = Terminal::run(
+        &computer,
+        &[
+            "--machine",
+            "Build machine",
+            "say",
+            &session,
+            "--repeat",
+            repeat.as_str(),
+            lost,
+        ],
+    );
+    eventually("the daemon's answer was lost", || {
+        (proxy.loss.load(Ordering::SeqCst) == 2).then_some(())
+    });
+    interrupted.tool.0.kill().unwrap();
+    interrupted.finished(false);
+    computer
+        .essorun(&["--machine", "Build machine", "retry-saved", repeat.as_str()])
+        .good();
+    assert!(runner.settled(&session).contains(lost));
+    assert_eq!(
+        runner
+            .messages()
+            .iter()
+            .filter(|message| message.contains(lost))
+            .count(),
+        1
+    );
+
+    let renamed = "Private title set before the connection ended";
+    proxy.loss.store(1, Ordering::SeqCst);
+    let change = computer
+        .command(&["--machine", "Build machine", "rename", &session, renamed])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    eventually("the rename answer was lost", || {
+        (proxy.loss.load(Ordering::SeqCst) == 2).then_some(())
+    });
+    drop(running);
+    let answer = change.wait_with_output().unwrap();
+    assert!(!answer.status.success());
+    let error = String::from_utf8_lossy(&answer.stderr);
+    assert!(
+        error.contains("It is not known whether this arrived"),
+        "{error}"
+    );
+    assert!(error.contains(" list"), "{error}");
+    let (running, _) = server(&folder, Some(&address), false);
+    eventually("the copy shows the new title", || {
+        computer
+            .essorun(&["--machine", "Build machine", "list"])
+            .good()
+            .contains(renamed)
+            .then_some(())
+    });
+    runner.stop();
+    let copied = computer
+        .typing(
+            &["--machine", "Build machine", "open", &session, "--all"],
+            "",
+        )
+        .good();
+    assert!(copied.contains(text));
+    assert!(copied.contains("last known"));
+    assert!(copied.contains(lost));
+
+    drop(running);
+    let (older, _) = server(&backup, Some(&address), false);
+    let rollback = computer
+        .essorun(&["--machine", "Build machine", "list"])
+        .bad();
+    assert!(rollback.contains("older"), "{rollback}");
+    drop(older);
+    let (_running, _) = server(&folder, Some(&address), false);
+
+    let saved_id = essorun_core::id::Id::random();
+    let saved_text = "Private text entered while the machine was off";
+    std::fs::write(file, confidential).unwrap();
+    let offline = computer
+        .essorun(&[
+            "--machine",
+            "Build machine",
+            "start",
+            "--project",
+            "my-app",
+            "--agent",
+            "codex",
+            "--repeat",
+            saved_id.as_str(),
+            "--file",
+            file,
+            saved_text,
+        ])
+        .bad();
+    assert!(offline.contains("Not sent"), "{offline}");
+    assert!(offline.contains(saved_id.as_str()), "{offline}");
+    runner.start_through(proxy.address);
+    eventually("the paired machine returns", || {
+        computer
+            .essorun(&["machines"])
+            .good()
+            .contains("online")
+            .then_some(())
+    });
+    computer
+        .essorun(&[
+            "--machine",
+            "Build machine",
+            "retry-saved",
+            saved_id.as_str(),
+        ])
+        .good();
+    assert!(runner.settled(saved_id.as_str()).contains(saved_text));
+
     let mut joining = Terminal::run(
         &other,
         &[
@@ -275,7 +554,6 @@ fn first_start_pair_remove_and_get_back_in() {
             .lines()
             .all(|line| !line.starts_with("New. "))
     );
-    runner.stop();
 
     let mut removal = Terminal::run(&computer, &["remove", "Build machine"]);
     removal.through("Type yes to remove it. ");
@@ -344,6 +622,11 @@ fn first_start_pair_remove_and_get_back_in() {
             let bytes = std::fs::read(file.path()).unwrap();
             for plain in [
                 text,
+                confidential,
+                update,
+                saved_text,
+                lost,
+                renamed,
                 "Build machine",
                 "Second computer",
                 &old,
@@ -355,6 +638,7 @@ fn first_start_pair_remove_and_get_back_in() {
                         .windows(plain.len())
                         .any(|part| part == plain.as_bytes())
                 );
+                assert!(!proxy.contains(plain));
             }
         }
     }
@@ -407,17 +691,7 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
     // Take a stopped SQLite backup, including the WAL from the same server.
     drop(running);
     let backup = root.path().join("backup");
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&backup)
-        .unwrap();
-    for file in ["server.db", "server.db-wal"] {
-        let path = folder.join(file);
-        if path.exists() {
-            std::fs::copy(path, backup.join(file)).unwrap();
-        }
-    }
+    stopped_backup(&folder, &backup);
 
     // Write a change after the backup, so the restored list really is older.
     let (running, _) = server(&folder, Some(&address), false);

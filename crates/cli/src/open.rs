@@ -55,9 +55,16 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
         state: SessionState::Ready,
         leave_after: None,
         json: options.json,
+        offline: line.is_offline().await?,
     };
     if !options.json {
         story::introduce(&info);
+    }
+    if view.offline {
+        view.tell(&format!(
+            "The server reports the machine is offline. {}.",
+            story::last_known(info.changed)
+        ));
     }
     if after > 0 && !options.json {
         screen::line("... (see the beginning with --all)");
@@ -80,11 +87,18 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
                 let Some(reply) = reply? else {
                     view.story.close();
                     return Err(Trouble::text(format!(
-                        "Essorun has stopped. Your session is saved. Open it again with: essorun \
-                         open {}",
+                        "Essorun has stopped. Your session is saved. Open it again with: {} open {}",
+                        line.invocation(),
                         session.short()
                     )));
                 };
+                let offline = follow.is_offline();
+                if offline && !view.offline
+                    && let Reply::History { session, .. } = &reply
+                {
+                    view.tell(&format!("The server reports the machine is offline. {}.", story::last_known(session.changed)));
+                }
+                view.offline = offline;
                 view.show(reply);
             }
             // What is typed can be an answer. So first everything is shown that
@@ -148,6 +162,7 @@ struct View<'a> {
     /// Leave when this entry was shown and the agent is done.
     leave_after: Option<u64>,
     json: bool,
+    offline: bool,
 }
 
 impl View<'_> {
@@ -172,7 +187,8 @@ impl View<'_> {
     }
 
     fn is_over(&self) -> bool {
-        self.leave_after.is_some_and(|last| self.shown >= last) && story::is_at_rest(self.state)
+        self.leave_after.is_some_and(|last| self.shown >= last)
+            && (self.offline || story::is_at_rest(self.state))
     }
 
     fn tell(&mut self, text: &str) {
@@ -229,6 +245,14 @@ impl View<'_> {
             }
             Err(Trouble::Problem(problem)) => {
                 self.tell(&crate::sentence(&problem.to_string()));
+                Ok(true)
+            }
+            Err(
+                trouble @ (Trouble::Remote(_)
+                | Trouble::RemoteOnce { .. }
+                | Trouble::SavedRemote { .. }),
+            ) => {
+                self.tell(&crate::sentence(&trouble.to_string()));
                 Ok(true)
             }
             Err(trouble) => Err(trouble),

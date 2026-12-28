@@ -12,7 +12,35 @@ use nix::libc::O_NONBLOCK;
 
 use crate::line::{Line, Result, Trouble};
 
-pub async fn upload(line: &Line, message: &Id, paths: Vec<PathBuf>) -> Result<Vec<Id>> {
+#[derive(Default)]
+pub struct Upload {
+    pub ids: Vec<Id>,
+    pieces: Vec<Request>,
+}
+
+impl Upload {
+    pub async fn send(self, line: &Line, message: &Request) -> Result<()> {
+        // Keep the text even when the first attachment cannot reach the machine.
+        for piece in &self.pieces {
+            line.prepare(piece)?;
+        }
+        line.prepare(message)?;
+        for piece in &self.pieces {
+            if line
+                .ask(piece)
+                .await
+                .map_err(|error| line.upload_trouble(message, error))?
+                != Reply::Done
+            {
+                let error = Trouble::text("Essorun did not confirm the attached file");
+                return Err(line.upload_trouble(message, error));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn prepare(message: &Id, paths: Vec<PathBuf>) -> Result<Upload> {
     attachments::check_count(paths.len()).map_err(Trouble::text)?;
     let mut files = Vec::with_capacity(paths.len());
     let mut left = MESSAGE_BYTES;
@@ -54,23 +82,20 @@ pub async fn upload(line: &Line, message: &Id, paths: Vec<PathBuf>) -> Result<Ve
     }
     attachments::check_message(files.iter().map(|(info, _)| info)).map_err(Trouble::text)?;
 
-    let mut ids = Vec::with_capacity(files.len());
+    let mut upload = Upload::default();
     for (position, (info, bytes)) in files.into_iter().enumerate() {
         let id = attachments::file_id(message, position);
         let empty = bytes.is_empty().then_some(&[][..]);
         for (number, piece) in bytes.chunks(PIECE_BYTES).chain(empty).enumerate() {
-            let request = Request::AddFile {
+            upload.pieces.push(Request::AddFile {
                 id: id.clone(),
                 name: info.name.clone(),
                 size: info.size,
                 offset: (number * PIECE_BYTES) as u64,
                 bytes: STANDARD.encode(piece),
-            };
-            if line.ask(&request).await? != Reply::Done {
-                return Err(Trouble::text("Essorun did not confirm the attached file"));
-            }
+            });
         }
-        ids.push(id);
+        upload.ids.push(id);
     }
-    Ok(ids)
+    Ok(upload)
 }

@@ -26,13 +26,46 @@ use crate::{
 };
 
 pub async fn run(arguments: Arguments) -> Result<()> {
+    let line = match arguments.machine.as_deref() {
+        Some(_)
+            if matches!(
+                arguments.command,
+                Command::Pair { .. }
+                    | Command::Unpair
+                    | Command::Setup(_)
+                    | Command::Machines
+                    | Command::Devices
+                    | Command::Add(_)
+                    | Command::Remove { .. }
+                    | Command::NewWords
+                    | Command::ForgetPending
+                    | Command::Connectors(_)
+                    | Command::Daemon(_)
+            ) =>
+        {
+            return Err(Trouble::text(
+                "this command needs to run on the computer itself",
+            ));
+        }
+        Some(name) => Line::machine(name).await?,
+        None => Line::find()?,
+    };
     let tool = Tool {
-        line: Line::find()?,
+        line,
         json: arguments.json,
     };
     match arguments.command {
         Command::Project(command) => tool.project(command).await,
         Command::Start(start) => tool.start(start).await,
+        Command::RetrySaved { id } => {
+            let reply = tool.line.retry_saved(&id).await?;
+            if tool.json {
+                screen::json(&reply);
+            } else {
+                screen::line("The machine answered the saved request.");
+            }
+            Ok(())
+        }
         Command::List { archived } => tool.list(archived).await,
         Command::Open { session, all, full } => {
             let session = tool.find(&session).await?.id;
@@ -48,37 +81,46 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             let info = tool.find(&session).await?;
             let repeats = repeat.is_some();
             let id = repeat.unwrap_or_else(Id::random);
-            let files = if !files.is_empty() && story::is_working(info.state) {
+            let local_busy = !tool.line.is_remote() && story::is_working(info.state);
+            let upload = if !files.is_empty() && local_busy {
                 if !repeats {
                     return Err(Problem::Busy.into());
                 }
                 // A repeat may already have reached the daemon. The file ids
                 // are the same, so the daemon can acknowledge it without an upload.
-                (0..files.len())
+                let mut upload = attachments::Upload::default();
+                upload.ids = (0..files.len())
                     .map(|position| essorun_core::attachments::file_id(&id, position))
-                    .collect()
+                    .collect();
+                upload
             } else {
                 if !files.is_empty() && info.run.is_some() {
                     return Err(Problem::other("a job cannot have attached files").into());
                 }
-                attachments::upload(&tool.line, &id, files).await?
+                attachments::prepare(&id, files)?
             };
             let session = info.id;
             let request = Request::Say {
                 id,
                 session: session.clone(),
                 text: message,
-                files,
+                files: upload.ids.clone(),
             };
+            upload.send(&tool.line, &request).await?;
             let done = format!(
-                "Sent. See the answer with: essorun open {}",
+                "Sent. See the answer with: {} open {}",
+                tool.line.invocation(),
                 session.short()
             );
             tool.simply(request, &done).await
         }
         Command::Continue { session } => {
             let session = tool.find(&session).await?.id;
-            let done = format!("It goes on. See it with: essorun open {}", session.short());
+            let done = format!(
+                "It goes on. See it with: {} open {}",
+                tool.line.invocation(),
+                session.short()
+            );
             tool.simply(Request::Continue { session }, &done).await
         }
         Command::Answer {
@@ -101,7 +143,9 @@ pub async fn run(arguments: Arguments) -> Result<()> {
         }
         Command::Cancel { session } => {
             let session = tool.find(&session).await?;
-            let done = if story::is_working(session.state) {
+            let done = if tool.line.is_remote() {
+                "The machine confirmed the cancel request."
+            } else if story::is_working(session.state) {
                 "The agent is told to stop. Messages that were not sent yet still wait."
             } else {
                 "The agent did nothing. If a message still waited, it is dropped."
@@ -207,7 +251,8 @@ impl Tool {
         match found.len() {
             1 => Ok(found.remove(0)),
             0 => Err(Trouble::text(format!(
-                "there is no session that begins with \"{start}\". Look at \"essorun list\""
+                "there is no session that begins with \"{start}\". Look at \"{} list\"",
+                self.line.invocation(),
             ))),
             many => Err(Trouble::text(format!(
                 "there are {many} sessions that begin with \"{start}\". Write more letters"
@@ -216,6 +261,11 @@ impl Tool {
     }
 
     async fn project(&self, command: ProjectCommand) -> Result<()> {
+        if self.line.is_remote() && !matches!(command, ProjectCommand::List) {
+            return Err(Trouble::text(
+                "manage project folders on the machine that owns them",
+            ));
+        }
         match command {
             ProjectCommand::Add(add) => {
                 let settings = project_settings(add)?;
@@ -253,18 +303,25 @@ impl Tool {
 
     async fn start(&self, start: Start) -> Result<()> {
         let id = start.repeat.unwrap_or_else(Id::random);
-        let files = attachments::upload(&self.line, &id, start.files).await?;
+        let upload = attachments::prepare(&id, start.files)?;
         let request = Request::Start(NewSession {
             id: id.clone(),
             project: start.project,
             agent: start.agent,
             message: start.message,
-            files,
+            files: upload.ids.clone(),
             new_worktree: !start.no_new_worktree,
             settings: start.set.into_iter().collect::<BTreeMap<_, _>>(),
         });
+        upload.send(&self.line, &request).await?;
         let reply = self.line.ask(&request).await?;
+        if !matches!(&reply, Reply::Session(info) if info.id == id) {
+            return Err(strange());
+        }
         if start.open {
+            if self.line.is_remote() {
+                self.line.wait_for_copy(&id).await?;
+            }
             return self.open(&id, true, false).await;
         }
         if self.json {
@@ -272,7 +329,8 @@ impl Tool {
         } else {
             let short = id.short();
             screen::line(&format!(
-                "The session {short} has started. See it with: essorun open {short}"
+                "The session {short} has started. See it with: {} open {short}",
+                self.line.invocation(),
             ));
         }
         Ok(())
@@ -290,7 +348,7 @@ impl Tool {
     /// Prints nothing else, so that a shell can use it.
     async fn show_folder(&self, session: &str) -> Result<()> {
         let session = self.find(session).await?;
-        if !session.workspace.is_dir() {
+        if !self.line.is_remote() && !session.workspace.is_dir() {
             return Err(Trouble::text(format!(
                 "the workspace of this session is not there. It should be in {}",
                 session.workspace.display()
@@ -306,12 +364,25 @@ impl Tool {
 
     async fn list(&self, archived: bool) -> Result<()> {
         let sessions = self.sessions(archived).await?;
+        let offline = self.line.is_offline().await?;
+        if offline && self.json {
+            screen::error(
+                "The server reports the machine is offline. These are the last known copies.",
+            );
+        }
         if self.json {
             screen::json(&Reply::Sessions(sessions));
             return Ok(());
         }
         if sessions.is_empty() {
-            screen::line(if archived {
+            if offline {
+                screen::line("The server reports the machine is offline.");
+            }
+            screen::line(if self.line.is_remote() && archived {
+                "There are no archived session copies on the server."
+            } else if self.line.is_remote() {
+                "There are no session copies on the server."
+            } else if archived {
                 "There are no archived sessions."
             } else {
                 "There are no sessions. Start one with: essorun start --project <name> --agent \
@@ -319,7 +390,12 @@ impl Tool {
             });
         }
         for session in &sessions {
-            screen::line(&story::in_a_list(session));
+            let row = story::in_a_list(session);
+            if offline {
+                screen::line(&format!("{row} · {}", story::last_known(session.changed)));
+            } else {
+                screen::line(&row);
+            }
         }
         Ok(())
     }
@@ -355,6 +431,9 @@ impl Tool {
 
     async fn delete(&self, session: &str, anyway: bool) -> Result<()> {
         let found = self.find(session).await?;
+        if self.line.is_remote() {
+            return self.delete_remote(found, anyway).await;
+        }
         let (session, folder) = (found.id, found.workspace);
         let delete = |anyway| Request::Delete {
             session: session.clone(),
@@ -384,6 +463,48 @@ impl Tool {
             }
             _ => "The session is deleted.",
         });
+        Ok(())
+    }
+
+    async fn delete_remote(&self, found: SessionInfo, anyway: bool) -> Result<()> {
+        let mut review = essorun_core::api::DeleteReview {
+            session: found.id,
+            title: found.title,
+            state: found.state,
+            archived: found.archived,
+            unmerged: None,
+        };
+        let reply = match self
+            .line
+            .ask(&Request::DeleteReviewed(review.clone()))
+            .await
+        {
+            Err(Trouble::Problem(Problem::UnmergedWork { what })) => {
+                let warning = format!(
+                    "The workspace has work that is not merged yet: {what}. Delete it anyway? [y/N] "
+                );
+                if !anyway && !confirm(&warning) {
+                    return Err(Trouble::text(
+                        "The machine refused the deletion. Review the work before deleting it.",
+                    ));
+                }
+                review.unmerged = Some(what);
+                self.line.ask(&Request::DeleteReviewed(review)).await?
+            }
+            result => result?,
+        };
+        let message = match reply {
+            Reply::Done => "The machine confirmed the deletion.",
+            Reply::DeletedExceptAgentCopy => {
+                "The session was deleted. The agent's copy stays on the machine."
+            }
+            _ => return Err(strange()),
+        };
+        if self.json {
+            screen::json(&reply);
+        } else {
+            screen::line(message);
+        }
         Ok(())
     }
 

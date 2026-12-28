@@ -57,6 +57,8 @@ contact the running server through a socket in that folder.
    setup again.
 5. Wait for the computer to confirm that it is set up. Then
    [add a machine](command-line.md#add-a-machine-or-computer).
+6. On the computer, run `essorun machines`. Use the machine's name with
+   `essorun --machine <name> list` to see the session copies on the server.
 
 ## The administrator's password
 

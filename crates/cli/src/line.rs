@@ -1,8 +1,11 @@
-//! The line to the daemon on this machine.
+//! The CLI's local and remote connections, with messages for the terminal.
 
 use std::{io::ErrorKind, path::PathBuf, time::Duration};
 
-use essorun_client::{Error, Failure};
+use essorun_client::{
+    Error, Failure,
+    computer::{Computer, RemoteFollow, RemoteMachine, RequestClass, request_class},
+};
 use essorun_core::{
     api::{LocalRequest, Problem, Reply, Request},
     id::Id,
@@ -38,6 +41,31 @@ pub enum Trouble {
     Problem(#[from] Problem),
     #[error(transparent)]
     Computer(#[from] essorun_client::computer::Error),
+    #[error("{}", remote_message(.0))]
+    Remote(Error),
+    #[error("{}. Check with essorun --machine {machine} {check}", remote_message(.error))]
+    RemoteOnce {
+        error: Error,
+        machine: Id,
+        check: &'static str,
+    },
+    #[error(
+        "{}. Check with essorun --machine {machine} {check}. The saved ID is {id}. Use essorun --machine {machine} retry-saved {id} to send the same request", remote_message(.error)
+    )]
+    SavedRemote {
+        error: Box<Error>,
+        id: Id,
+        machine: Id,
+        check: &'static str,
+    },
+    #[error(
+        "Attachment upload: {error}. The message is saved as {id}. Use essorun --machine {machine} retry-saved {id} to send it with its files"
+    )]
+    SavedUpload {
+        error: Box<Trouble>,
+        id: Id,
+        machine: Id,
+    },
     #[error("{0}")]
     Text(String),
 }
@@ -59,18 +87,101 @@ pub fn base_folder() -> Result<PathBuf> {
     essorun_client::base_folder().map_err(Trouble::text)
 }
 
-pub struct Line(essorun_client::Line);
+pub enum Line {
+    Local(essorun_client::Line),
+    Remote(RemoteMachine),
+}
 
 impl Line {
     pub fn find() -> Result<Self> {
         essorun_client::Line::find()
-            .map(Self)
+            .map(Self::Local)
             .map_err(Trouble::text)
+    }
+
+    pub async fn machine(name: &str) -> Result<Self> {
+        Ok(Self::Remote(Computer::find()?.machine(name).await?))
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
+
+    pub fn invocation(&self) -> String {
+        match self {
+            Self::Local(_) => "essorun".into(),
+            Self::Remote(machine) => format!("essorun --machine {}", machine.id()),
+        }
+    }
+
+    pub async fn is_offline(&self) -> Result<bool> {
+        match self {
+            Self::Local(_) => Ok(false),
+            Self::Remote(machine) => machine
+                .online()
+                .await
+                .map(|online| !online)
+                .map_err(Trouble::Remote),
+        }
+    }
+
+    pub async fn wait_for_copy(&self, session: &Id) -> Result<()> {
+        let Self::Remote(machine) = self else {
+            return Ok(());
+        };
+        machine.wait_for_copy(session).await.map_err(|error| Trouble::text(format!(
+            "The machine confirmed the start. The session copy could not be opened yet. {error}. Try {} open {session}",
+            self.invocation(),
+        )))
+    }
+
+    pub fn prepare(&self, request: &Request) -> Result<()> {
+        if let Self::Remote(machine) = self {
+            machine
+                .prepare(request)
+                .map_err(|error| remote_trouble(machine, request, error))?;
+        }
+        Ok(())
+    }
+
+    pub async fn retry_saved(&self, id: &Id) -> Result<Reply> {
+        let Self::Remote(machine) = self else {
+            return Err(Trouble::text(
+                "choose a machine with --machine to retry a saved request",
+            ));
+        };
+        machine.retry(id).await.map_err(Trouble::Remote)
+    }
+
+    pub fn upload_trouble(&self, message: &Request, error: Trouble) -> Trouble {
+        if let (Self::Remote(machine), RequestClass::Saved { id, .. }) =
+            (self, request_class(message))
+        {
+            let error = match error {
+                Trouble::SavedRemote { error, .. } => Trouble::Remote(*error),
+                error => error,
+            };
+            return Trouble::SavedUpload {
+                error: Box::new(error),
+                id: id.clone(),
+                machine: machine.id().clone(),
+            };
+        }
+        error
     }
 
     /// Asks the daemon. A [`Problem`] is an error.
     pub async fn ask(&self, request: &Request) -> Result<Reply> {
-        let mut answer = self.ask_once(request).await;
+        let Self::Local(socket) = self else {
+            let Self::Remote(machine) = self else {
+                unreachable!()
+            };
+            return machine
+                .ask(request)
+                .await
+                .map_err(|error| remote_trouble(machine, request, error));
+        };
+        let mut answer = Self::ask_once(socket, request).await;
         // The CLI keeps its retry policy for requests it knows how to repeat.
         let Some(trouble) = when_cut_off(request) else {
             return answer;
@@ -81,7 +192,7 @@ impl Line {
         {
             tries += 1;
             sleep(BETWEEN).await;
-            answer = self.ask_once(request).await;
+            answer = Self::ask_once(socket, request).await;
         }
         match answer {
             // The first try may have done its work, although nobody answers now.
@@ -91,11 +202,16 @@ impl Line {
     }
 
     pub async fn local(&self, request: &LocalRequest) -> Result<Reply> {
-        self.0.local(request).await.map_err(trouble)
+        match self {
+            Self::Local(socket) => socket.local(request).await.map_err(trouble),
+            Self::Remote(_) => Err(Trouble::text(
+                "this command needs the daemon on this computer",
+            )),
+        }
     }
 
-    async fn ask_once(&self, request: &Request) -> Result<Reply> {
-        match self.0.ask(request).await {
+    async fn ask_once(socket: &essorun_client::Line, request: &Request) -> Result<Reply> {
+        match socket.ask(request).await {
             Err(Error::Uncertain(Failure::NoAnswer(error)))
                 if error.kind() == ErrorKind::TimedOut =>
             {
@@ -107,27 +223,109 @@ impl Line {
 
     /// The history after the entry `after`, and then everything new.
     pub async fn follow(&self, session: &Id, after: u64) -> Result<Follow> {
-        self.0
-            .follow(session, after)
-            .await
-            .map(Follow)
-            .map_err(trouble)
+        let source = match self {
+            Self::Local(socket) => {
+                FollowSource::Local(socket.follow(session, after).await.map_err(trouble)?)
+            }
+            Self::Remote(machine) => FollowSource::Remote(
+                machine
+                    .follow(session, after)
+                    .await
+                    .map_err(Trouble::Remote)?,
+            ),
+        };
+        Ok(Follow {
+            source,
+            offline: false,
+        })
     }
 }
 
-pub struct Follow(essorun_client::Follow);
+enum FollowSource {
+    Local(essorun_client::Follow),
+    Remote(RemoteFollow),
+}
+
+pub struct Follow {
+    source: FollowSource,
+    offline: bool,
+}
 
 impl Follow {
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+
     /// `None` means that the daemon has ended the line.
     pub async fn next(&mut self) -> Result<Option<Reply>> {
-        match self.0.next().await {
-            Some(Ok(batch)) => Ok(Some(Reply::History {
-                session: batch.session,
-                entries: batch.entries,
-            })),
-            Some(Err(Failure::NoAnswer(_))) | None => Ok(None),
-            Some(Err(failure)) => Err(stream_trouble(failure)),
+        let batch = match &mut self.source {
+            FollowSource::Local(follow) => match follow.next().await {
+                Some(Ok(batch)) => batch,
+                Some(Err(Failure::NoAnswer(_))) | None => return Ok(None),
+                Some(Err(failure)) => return Err(stream_trouble(failure)),
+            },
+            FollowSource::Remote(follow) => match follow.next().await {
+                Some(Ok(batch)) => {
+                    self.offline = !batch.online;
+                    batch.history
+                }
+                Some(Err(error)) => return Err(Trouble::Remote(error)),
+                None => return Ok(None),
+            },
+        };
+        Ok(Some(Reply::History {
+            session: batch.session,
+            entries: batch.entries,
+        }))
+    }
+}
+
+fn remote_trouble(machine: &RemoteMachine, request: &Request, error: Error) -> Trouble {
+    let check = match request {
+        Request::AddJob(_)
+        | Request::ChangeJob(_)
+        | Request::PauseJob { .. }
+        | Request::RemoveJob { .. }
+        | Request::RunJob { .. }
+        | Request::RetryRun { .. } => "jobs",
+        Request::Archive { .. } => "list --archived",
+        _ => "list",
+    };
+    if let RequestClass::Saved { id, .. } = request_class(request)
+        && !matches!(error, Error::InvalidRequest(_))
+    {
+        return Trouble::SavedRemote {
+            error: Box::new(error),
+            id: id.clone(),
+            machine: machine.id().clone(),
+            check,
+        };
+    }
+    match error {
+        Error::Refused(problem) => problem.into(),
+        error @ Error::Uncertain(_) if request_class(request) == RequestClass::Once => {
+            Trouble::RemoteOnce {
+                error,
+                machine: machine.id().clone(),
+                check,
+            }
         }
+        error => Trouble::Remote(error),
+    }
+}
+
+fn remote_message(error: &Error) -> String {
+    match error {
+        Error::NotSent(Failure::Offline(cause)) => format!("Not sent. {cause}"),
+        Error::NotSent(Failure::UnexpectedReply) => {
+            "Not sent. The server sent an unexpected reply".into()
+        }
+        Error::Uncertain(Failure::UnexpectedReply) => {
+            "It is not known whether this arrived. The reply could not be verified".into()
+        }
+        Error::NotSent(failure) => format!("Not sent. {failure}"),
+        Error::Uncertain(failure) => format!("It is not known whether this arrived. {failure}"),
+        error => error.to_string(),
     }
 }
 
