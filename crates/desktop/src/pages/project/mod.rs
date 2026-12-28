@@ -424,5 +424,5 @@ fn link(
     focus_border(button, c.text)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "example"))]
 mod tests;

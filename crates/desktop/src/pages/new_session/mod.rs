@@ -2,7 +2,7 @@
 
 mod choices;
 mod menus;
-#[cfg(test)]
+#[cfg(all(test, feature = "example"))]
 mod tests;
 
 use self::{

@@ -2103,13 +2103,16 @@ name = "essorun-desktop"
 version = "0.1.0"
 dependencies = [
  "essorun-blocks",
+ "essorun-client",
  "essorun-core",
  "futures",
  "gpui-kit",
  "jiff 1.1.1",
+ "nix",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

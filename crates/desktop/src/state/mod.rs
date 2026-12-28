@@ -23,6 +23,7 @@ use gpui_kit::{Context, EventEmitter, Task};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    task::Poll,
     time::Duration,
 };
 
@@ -59,13 +60,18 @@ struct Saving {
     _task: Task<()>,
 }
 
+struct Watching {
+    pause: Duration,
+    _task: Task<()>,
+}
+
 pub struct AppState {
     clock: Clock,
     machines: Vec<Machine>,
     daemons: BTreeMap<MachineId, Arc<dyn Daemon>>,
     histories: BTreeMap<Key, Conversation>,
     follows: BTreeMap<Key, Task<()>>,
-    _watch: Vec<Task<()>>,
+    watches: BTreeMap<MachineId, Watching>,
     settings: BTreeMap<(MachineId, String), crate::daemon::Result<Vec<Setting>>>,
     loading_settings: BTreeSet<(MachineId, String)>,
     deliveries: Vec<(DraftKey, Delivery)>,
@@ -96,7 +102,7 @@ impl AppState {
             daemons: BTreeMap::new(),
             histories: BTreeMap::new(),
             follows: BTreeMap::new(),
-            _watch: Vec::new(),
+            watches: BTreeMap::new(),
             settings: BTreeMap::new(),
             loading_settings: BTreeSet::new(),
             deliveries: Vec::new(),
@@ -111,8 +117,8 @@ impl AppState {
         };
         for (id, name, daemon) in connections {
             state.machines.push(Machine::new(id.clone(), name));
-            state.daemons.insert(id.clone(), daemon.clone());
-            state._watch.push(watch(id, daemon, cx));
+            state.daemons.insert(id.clone(), daemon);
+            state.start_watch(&id, cx);
         }
         state
     }
@@ -171,7 +177,7 @@ impl AppState {
         history.failure = None;
         let after = history.history.newest();
         let session = key.id.clone();
-        let (mut send, mut receive) = mpsc::channel(128);
+        let (mut send, mut receive) = mpsc::channel(2);
         let source = cx.background_executor().spawn(async move {
             let mut stream = daemon.follow(session, after);
             while let Some(entry) = stream.next().await {
@@ -186,13 +192,14 @@ impl AppState {
             let _source = source;
             while let Some(entry) = receive.next().await {
                 let Ok(keep) =
-                    entity.update(cx, |state, cx| state.history_entry(&task_key, entry, cx))
+                    entity.update(cx, |state, cx| state.history_batch(&task_key, entry, cx))
                 else {
                     return;
                 };
                 if !keep {
                     break;
                 }
+                next_batch().await;
             }
             let _ = entity.update(cx, |state, cx| {
                 state.follows.remove(&task_key);
@@ -205,33 +212,45 @@ impl AppState {
         self.follows.insert(key, task);
     }
 
-    fn history_entry(
+    fn history_batch(
         &mut self,
         key: &Key,
-        entry: crate::daemon::Result<Entry>,
+        entries: crate::daemon::Result<Vec<Entry>>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(conversation) = self.histories.get_mut(key) else {
             return false;
         };
-        match entry.and_then(|entry| {
-            conversation
-                .history
-                .push(entry)
-                .map_err(|_| Failure::UnexpectedReply)
-        }) {
-            Ok(changed) => {
-                if !changed.turns.is_empty() || changed.questions {
-                    cx.emit(Change::History(key.clone(), changed));
-                }
-                self.send_reasons_after_work(key, cx);
-                true
+        let mut turns = BTreeSet::new();
+        let mut questions = false;
+        let result = entries.and_then(|entries| {
+            for entry in entries {
+                let changed = conversation
+                    .history
+                    .push(entry)
+                    .map_err(|_| Failure::UnexpectedReply)?;
+                turns.extend(changed.turns);
+                questions |= changed.questions;
             }
-            Err(error) => {
-                conversation.failure = Some(error);
-                false
-            }
+            Ok(())
+        });
+        let keep = result.is_ok();
+        if let Err(failure) = result {
+            conversation.failure = Some(failure);
         }
+        if !turns.is_empty() || questions {
+            cx.emit(Change::History(
+                key.clone(),
+                Changed {
+                    turns: turns.into_iter().collect(),
+                    questions,
+                },
+            ));
+        }
+        if keep {
+            self.send_reasons_after_work(key, cx);
+        }
+        keep
     }
 
     pub fn memory(&self) -> &Memory {
@@ -606,10 +625,64 @@ impl AppState {
         cx.emit(Change::Time);
     }
 
-    /// Refreshes the time labels after the Mac has slept.
+    /// Refreshes the time labels and retries paused connections after sleep.
     pub fn wake(&mut self, cx: &mut Context<Self>) {
         cx.emit(Change::Time);
         self.timer(cx);
+        let paused: Vec<_> = self
+            .machines
+            .iter()
+            .filter(|machine| !machine.connected && !machine.asking)
+            .map(|machine| machine.id.clone())
+            .collect();
+        for id in paused {
+            self.try_again(&id, cx);
+        }
+    }
+
+    /// Ends the current pause so the machine can be tried now.
+    pub fn try_again(&mut self, id: &MachineId, cx: &mut Context<Self>) {
+        if self
+            .machine(id)
+            .is_some_and(|machine| !machine.connected && !machine.asking)
+        {
+            self.start_watch(id, cx);
+        }
+    }
+
+    fn start_watch(&mut self, id: &MachineId, cx: &mut Context<Self>) {
+        let Some(daemon) = self.daemons.get(id).cloned() else {
+            return;
+        };
+        let Some(machine) = self.machines.iter_mut().find(|machine| &machine.id == id) else {
+            return;
+        };
+        machine.asking = true;
+        let pause = self
+            .watches
+            .get(id)
+            .map_or(FIRST_PAUSE, |watching| watching.pause);
+        self.watches.insert(
+            id.clone(),
+            Watching {
+                pause,
+                _task: watch(id.clone(), daemon, cx),
+            },
+        );
+        cx.emit(Change::Catalogue);
+    }
+
+    fn pause_watch(&mut self, id: &MachineId, cx: &mut Context<Self>) {
+        let Some(watching) = self.watches.get_mut(id) else {
+            return;
+        };
+        let timer = cx.background_executor().timer(watching.pause);
+        let id = id.clone();
+        watching.pause = longer(watching.pause);
+        watching._task = cx.spawn(async move |entity, cx| {
+            timer.await;
+            let _ = entity.update(cx, |state, cx| state.try_again(&id, cx));
+        });
     }
 
     fn timer(&mut self, cx: &mut Context<Self>) {
@@ -652,13 +725,17 @@ impl AppState {
         let Some(machine) = self.machines.iter_mut().find(|machine| &machine.id == id) else {
             return;
         };
-        machine.asking = false;
         match news {
             Ok(News::Snapshot(snapshot)) => {
                 machine.connected = true;
+                machine.asking = false;
+                machine.failure = None;
+                if let Some(watching) = self.watches.get_mut(id) {
+                    watching.pause = FIRST_PAUSE;
+                }
                 machine.status = Some(snapshot.status);
                 machine.modes = snapshot.modes;
-                machine.projects = snapshot.projects;
+                machine.replace_projects(snapshot.projects);
                 machine.jobs = snapshot
                     .jobs
                     .into_iter()
@@ -697,6 +774,26 @@ impl AppState {
                 for key in stopped {
                     self.read_history(key, cx);
                 }
+                cx.emit(Change::Catalogue);
+            }
+            Ok(News::Status(status)) => {
+                machine.status = Some(status);
+                cx.emit(Change::Catalogue);
+            }
+            Ok(News::Project(project)) => {
+                if let Some(old) = machine
+                    .projects
+                    .iter_mut()
+                    .find(|old| old.name == project.name)
+                {
+                    *old = project;
+                } else {
+                    machine.projects.push(project);
+                }
+                cx.emit(Change::Catalogue);
+            }
+            Ok(News::ProjectDeleted(name)) => {
+                machine.projects.retain(|project| project.name != name);
                 cx.emit(Change::Catalogue);
             }
             Ok(News::Session(session)) => {
@@ -770,8 +867,11 @@ impl AppState {
                 machine.jobs.remove(&job);
                 cx.emit(Change::Catalogue);
             }
-            Err(_) => {
+            Err(failure) => {
                 machine.connected = false;
+                machine.asking = false;
+                machine.failure = Some(failure);
+                self.pause_watch(id, cx);
                 cx.emit(Change::Catalogue);
             }
         }
@@ -819,27 +919,30 @@ fn longer(pause: Duration) -> Duration {
     (pause * 2).min(LONGEST_PAUSE)
 }
 
-/// Asks a machine for its news, and asks again when it stops answering.
+/// Gives the window a chance to handle input between batches.
+async fn next_batch() {
+    let mut rescheduled = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut rescheduled, true) {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
+/// Reads the snapshot and news for one connection.
 fn watch(id: MachineId, daemon: Arc<dyn Daemon>, cx: &mut Context<AppState>) -> Task<()> {
-    let (mut send, mut receive) = mpsc::channel(128);
-    let executor = cx.background_executor().clone();
+    let (mut send, mut receive) = mpsc::channel(8);
     let source = cx.background_executor().spawn(async move {
-        let mut pause = FIRST_PAUSE;
+        let mut stream = daemon.watch();
         loop {
-            let mut stream = daemon.watch();
-            loop {
-                let news = stream.next().await.unwrap_or(Err(Failure::NoAnswer));
-                let failed = news.is_err();
-                if send.send(news).await.is_err() {
-                    return;
-                }
-                if failed {
-                    break;
-                }
-                pause = FIRST_PAUSE;
+            let news = stream.next().await.unwrap_or(Err(Failure::NoAnswer));
+            let failed = news.is_err();
+            if send.send(news).await.is_err() || failed {
+                return;
             }
-            executor.timer(pause).await;
-            pause = longer(pause);
         }
     });
     cx.spawn(async move |entity, cx| {

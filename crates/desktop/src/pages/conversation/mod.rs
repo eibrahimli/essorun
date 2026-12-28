@@ -5,7 +5,7 @@ mod history;
 mod markdown;
 mod questions;
 mod rows;
-#[cfg(test)]
+#[cfg(all(test, feature = "example"))]
 mod tests;
 
 use super::{Caption, Page, mark};

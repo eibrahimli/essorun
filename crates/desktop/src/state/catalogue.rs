@@ -2,7 +2,7 @@
 
 use crate::{
     clock::{Clock, DAY, MINUTE, age, minutes},
-    daemon::{Job, Key, MachineId, Session},
+    daemon::{Failure, Job, Key, MachineId, Session},
     memory::Memory,
 };
 use essorun_core::{
@@ -18,8 +18,9 @@ pub struct Machine {
     pub status: Option<Status>,
     pub modes: BTreeMap<String, String>,
     pub connected: bool,
-    /// It has not given its first answer yet.
+    /// It is waiting for a snapshot.
     pub asking: bool,
+    pub failure: Option<Failure>,
     pub projects: Vec<ProjectSettings>,
     pub sessions: BTreeMap<Id, SessionRow>,
     pub jobs: BTreeMap<Id, Job>,
@@ -34,10 +35,27 @@ impl Machine {
             modes: BTreeMap::new(),
             connected: false,
             asking: true,
+            failure: None,
             projects: Vec::new(),
             sessions: BTreeMap::new(),
             jobs: BTreeMap::new(),
         }
+    }
+
+    pub(super) fn replace_projects(&mut self, mut projects: Vec<ProjectSettings>) {
+        let order: BTreeMap<_, _> = self
+            .projects
+            .iter()
+            .enumerate()
+            .map(|(index, project)| (project.name.as_str(), index))
+            .collect();
+        projects.sort_by_key(|project| {
+            order
+                .get(project.name.as_str())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        self.projects = projects;
     }
 
     pub fn working(&self) -> usize {
@@ -209,7 +227,10 @@ pub fn needs_you(machines: &[Machine]) -> Vec<Need<'_>> {
                         );
                         let session = run.session.as_ref();
                         let row = session.is_some_and(|id| machine.sessions.contains_key(id));
-                        (result || waits(run) && !row) && !job.seen.contains(&run.id)
+                        match &job.seen {
+                            Some(seen) => (result || waits(run) && !row) && !seen.contains(&run.id),
+                            None => waits(run) && !row,
+                        }
                     })
                     .map(move |run| (machine, job, run))
             })

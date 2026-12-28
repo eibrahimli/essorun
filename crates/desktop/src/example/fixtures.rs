@@ -961,7 +961,7 @@ fn jobs(mac: bool) -> Vec<Job> {
             104 => Repeat::Days { days: vec![essorun_core::schedule::Day::Sun], time: time("16:00") },
             _ => Repeat::Daily { time: time("07:00") },
         };
-        Job { seen, info: JobInfo {
+        Job { seen: Some(seen), info: JobInfo {
             job: JobSettings {
                 id: job, name: name.into(), project: project.into(), agent: agent.into(),
                 message: if number == 102 {

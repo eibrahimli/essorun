@@ -1,7 +1,7 @@
 //! The list on the left of the window.
 
 mod actions;
-#[cfg(test)]
+#[cfg(all(test, feature = "example"))]
 pub(crate) mod tests;
 mod unsent;
 
@@ -23,7 +23,7 @@ use essorun_core::{
     id::Id,
 };
 use essorun_desktop::{
-    daemon::Key,
+    daemon::{Failure, Key},
     state::{AppState, Change, Need, Operation, SessionRow},
     tabs::{DragTab, Place, Tab},
 };
@@ -615,11 +615,14 @@ impl Render for List {
                         format!("machine-{}", machine.id.0),
                         machine.name.clone(),
                         pages::machine_icon(Some(machine)),
-                        match machine.working() {
-                            _ if machine.asking => "Connecting…".into(),
-                            _ if !machine.connected => "Off".into(),
-                            0 => "ready".into(),
-                            count => format!("{count} working"),
+                        match (&machine.failure, machine.working()) {
+                            (Some(Failure::Offline), _) => "Off".into(),
+                            (Some(Failure::NoAnswer), _) => "No answer".into(),
+                            (Some(Failure::UnexpectedReply), _) => "Unexpected reply".into(),
+                            (Some(failure), _) => failure.to_string(),
+                            (None, _) if machine.asking => "Connecting…".into(),
+                            (None, 0) => "ready".into(),
+                            (None, count) => format!("{count} working"),
                         },
                     )
                 }),

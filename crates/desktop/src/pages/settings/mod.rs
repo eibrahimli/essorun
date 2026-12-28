@@ -159,5 +159,5 @@ impl Render for SettingsPage {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "example"))]
 mod tests;

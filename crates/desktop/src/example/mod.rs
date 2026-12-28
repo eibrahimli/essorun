@@ -621,7 +621,20 @@ impl Daemon for ExampleDaemon {
         receive.boxed()
     }
 
-    fn follow(&self, session: Id, after: u64) -> BoxStream<'static, Result<Entry>> {
+    fn request_timeout(&self, request: &Request) -> Option<Duration> {
+        Some(Duration::from_secs(match request {
+            Request::Start(_) | Request::Say { .. } | Request::Answer { .. } => 2,
+            Request::AgentSettings { .. }
+            | Request::Cancel { .. }
+            | Request::Continue { .. }
+            | Request::Archive { .. }
+            | Request::Delete { .. }
+            | Request::DeleteReviewed(_) => 180,
+            _ => 10,
+        }))
+    }
+
+    fn follow(&self, session: Id, after: u64) -> BoxStream<'static, Result<Vec<Entry>>> {
         let mut machine = self.state.lock().expect("example state");
         if machine.line != Line::Up {
             return stream::iter([Err(Failure::Offline)]).boxed();
@@ -632,32 +645,15 @@ impl Daemon for ExampleDaemon {
         let start = usize::try_from(after)
             .unwrap_or(usize::MAX)
             .min(story.entries.len());
-        let initial = story.entries[start..].to_vec();
+        let initial: Vec<_> = story.entries[start..]
+            .chunks(128)
+            .map(<[Entry]>::to_vec)
+            .collect();
         let (send, receive) = mpsc::unbounded();
         story.watchers.push(send);
         stream::iter(initial.into_iter().map(Ok))
-            .chain(receive)
+            .chain(receive.map(|entry| entry.map(|entry| vec![entry])))
             .boxed()
-    }
-
-    fn rename(&self, session: Id, title: String) -> BoxFuture<'static, Result<Reply>> {
-        let state = self.state.clone();
-        connected(state, move |machine| {
-            if let Some(reply) = refuse(machine.next_rename.take()) {
-                return reply;
-            }
-            let title = title.trim();
-            if title.is_empty() {
-                return Ok(Reply::Problem(Problem::other("Enter a name.")));
-            }
-            let Some(story) = machine.sessions.get_mut(&session) else {
-                return Ok(Reply::Problem(missing("session", session)));
-            };
-            story.session.info.title = title.into();
-            let row = story.session.clone();
-            machine.news(News::Session(row));
-            Ok(Reply::Done)
-        })
     }
 
     fn mark_seen(&self, run: Id) -> BoxFuture<'static, Result<Reply>> {
@@ -670,47 +666,13 @@ impl Daemon for ExampleDaemon {
             else {
                 return Ok(Reply::Problem(missing("run", run)));
             };
-            if !job.seen.contains(&run) {
-                job.seen.push(run);
+            let seen = job.seen.get_or_insert_with(Vec::new);
+            if !seen.contains(&run) {
+                seen.push(run);
             }
             let job = job.clone();
             machine.news(News::Job(job));
             Ok(Reply::Done)
-        })
-    }
-
-    fn delete_checked(
-        &self,
-        reviewed: SessionInfo,
-        unmerged: Option<String>,
-    ) -> BoxFuture<'static, Result<Reply>> {
-        let state = self.state.clone();
-        let clock = self.clock.clone();
-        connected(state, move |machine| {
-            let story = machine.sessions.get(&reviewed.id);
-            let current = story.filter(|story| {
-                let info = &story.session.info;
-                info.title == reviewed.title
-                    && info.state == reviewed.state
-                    && info.archived == reviewed.archived
-            });
-            let confirmed = current.is_some_and(|story| {
-                unmerged
-                    .as_ref()
-                    .is_none_or(|work| story.unmerged && work == UNMERGED_WORK)
-            });
-            if !confirmed {
-                return Ok(Reply::Problem(Problem::other(
-                    "The session changed. Open Delete again to review it.",
-                )));
-            }
-            machine.request(
-                Request::Delete {
-                    session: reviewed.id,
-                    anyway: unmerged.is_some(),
-                },
-                clock.now(),
-            )
         })
     }
 }
@@ -950,6 +912,69 @@ impl Machine {
                 story.session.info.settings.insert(setting, value);
                 Ok(())
             }),
+            Request::Rename { session, title } => {
+                if let Some(reply) = refuse(self.next_rename.take()) {
+                    return reply;
+                }
+                let title_trimmed = title.trim();
+                let invalid = if title
+                    .chars()
+                    .any(|letter| letter.is_control() || matches!(letter, '\u{2028}' | '\u{2029}'))
+                {
+                    Some("the name must be one line without control characters")
+                } else if title_trimmed.is_empty() {
+                    Some("the name is empty")
+                } else if title_trimmed.chars().count() > 81 {
+                    Some("the name is too long")
+                } else {
+                    None
+                };
+                if let Some(reason) = invalid {
+                    return Ok(Reply::Problem(Problem::other(reason)));
+                }
+                let Some(story) = self.sessions.get_mut(&session) else {
+                    return Ok(Reply::Problem(missing("session", session)));
+                };
+                story.session.info.title = title_trimmed.into();
+                let row = story.session.clone();
+                self.news(News::Session(row.clone()));
+                Reply::Session(row.info)
+            }
+            Request::DeleteReviewed(review) => {
+                let changed =
+                    || Problem::other("The session changed. Open Delete again to review it.");
+                let refusal = match self.sessions.get(&review.session) {
+                    None => Some(missing("session", &review.session)),
+                    Some(story) if !review.matches(&story.session.info) => Some(changed()),
+                    Some(story)
+                        if matches!(
+                            story.session.info.state,
+                            SessionState::Working
+                                | SessionState::Preparing
+                                | SessionState::NeedsYou
+                        ) =>
+                    {
+                        Some(Problem::Busy)
+                    }
+                    Some(story) => match (story.unmerged, review.unmerged.as_deref()) {
+                        (false, None) | (true, Some(UNMERGED_WORK)) => None,
+                        (true, None) => Some(Problem::UnmergedWork {
+                            what: UNMERGED_WORK.into(),
+                        }),
+                        _ => Some(changed()),
+                    },
+                };
+                if let Some(problem) = refusal {
+                    return Ok(Reply::Problem(problem));
+                }
+                return self.request(
+                    Request::Delete {
+                        session: review.session,
+                        anyway: review.unmerged.is_some(),
+                    },
+                    now,
+                );
+            }
             Request::Archive { session } => self.change(session, |story| {
                 if matches!(
                     story.session.info.state,
@@ -1188,7 +1213,7 @@ mod tests {
         let clock = Clock::manual(now(), jiff::tz::TimeZone::UTC);
         let example = Example::new(clock, Options::default());
         let login = key(Scene::Login);
-        let session = login.id;
+        let session = id(8);
         let daemon = example.machine(&login.machine).unwrap();
         let snapshot = || {
             let Some(Some(Ok(News::Snapshot(snapshot)))) = daemon.watch().next().now_or_never()
@@ -1205,7 +1230,7 @@ mod tests {
                 job.info
                     .last_runs
                     .iter()
-                    .find(|run| !job.seen.contains(&run.id))
+                    .find(|run| !job.seen.as_ref().unwrap().contains(&run.id))
             })
             .unwrap()
             .id
@@ -1220,9 +1245,20 @@ mod tests {
             .clone();
         let send = |session: &Id| {
             [
-                daemon.delete_checked(reviewed.clone(), None).now_or_never(),
                 daemon
-                    .rename(session.clone(), "A different name".into())
+                    .request(Request::DeleteReviewed(essorun_core::api::DeleteReview {
+                        session: reviewed.id.clone(),
+                        title: reviewed.title.clone(),
+                        state: reviewed.state,
+                        archived: reviewed.archived,
+                        unmerged: None,
+                    }))
+                    .now_or_never(),
+                daemon
+                    .request(Request::Rename {
+                        session: session.clone(),
+                        title: "A different name".into(),
+                    })
                     .now_or_never(),
                 daemon.mark_seen(run.clone()).now_or_never(),
             ]
@@ -1240,7 +1276,12 @@ mod tests {
                 .iter()
                 .any(|row| row.info.id == renamed && row.info.title != "A different name")
         );
-        assert!(!unchanged.jobs.iter().any(|job| job.seen.contains(&run)));
+        assert!(
+            !unchanged
+                .jobs
+                .iter()
+                .any(|job| job.seen.as_ref().unwrap().contains(&run))
+        );
         daemon.set_line(Line::Silent);
         assert!(send(&renamed).iter().all(Option::is_none));
         daemon.set_line(Line::Up);
@@ -1252,7 +1293,12 @@ mod tests {
                 .iter()
                 .any(|row| row.info.id == renamed && row.info.title == "A different name")
         );
-        assert!(changed.jobs.iter().any(|job| job.seen.contains(&run)));
+        assert!(
+            changed
+                .jobs
+                .iter()
+                .any(|job| job.seen.as_ref().unwrap().contains(&run))
+        );
     }
 
     #[test]

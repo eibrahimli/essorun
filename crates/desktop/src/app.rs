@@ -7,10 +7,15 @@ use essorun_blocks::{
 };
 use essorun_desktop::{
     clock::Clock,
-    example::{self, Example, Scene},
+    local::Local,
     memory::{Disk, Look, Memory, WindowPlace, Writer},
-    state::{AppState, Change},
-    tabs::{Axis, Place, Tab, Tabs},
+    state::{AppState, Change, Connection},
+    tabs::{Axis, Place, Tab},
+};
+#[cfg(feature = "example")]
+use essorun_desktop::{
+    example::{self, Example, Scene},
+    tabs::Tabs,
 };
 use gpui_kit::{
     Action, AnyView, App, AppContext as _, Bounds, Context, Entity, HitboxBehavior,
@@ -22,7 +27,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px, size,
 };
-use std::{ops::Range, path::PathBuf, time::Duration};
+use std::{io, ops::Range, sync::Arc, time::Duration};
 
 pub const WIDTH: f32 = 1440.;
 pub const HEIGHT: f32 = 900.;
@@ -36,32 +41,62 @@ const REST: Duration = Duration::from_millis(400);
 #[derive(Default)]
 pub struct Options {
     look: Option<Look>,
-    example: example::Options,
+    #[cfg(feature = "example")]
+    example: Option<example::Options>,
 }
 
 impl Options {
+    #[cfg_attr(
+        not(feature = "example"),
+        expect(
+            clippy::while_let_on_iterator,
+            reason = "The example reads a value after --entries"
+        )
+    )]
     pub fn read(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
         let mut options = Self::default();
+        #[cfg(feature = "example")]
+        let (mut use_example, mut example) = (false, example::Options::default());
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--help" | "-h" => return Ok(None),
                 "--light" => options.look = Some(Look::Light),
                 "--dark" => options.look = Some(Look::Dark),
-                "--writing" => options.example.writing = true,
+                #[cfg(feature = "example")]
+                "--example" => use_example = true,
+                #[cfg(feature = "example")]
+                "--writing" => example.writing = true,
+                #[cfg(feature = "example")]
                 "--entries" => {
-                    options.example.entries = Some(
+                    example.entries = Some(
                         args.next()
                             .and_then(|value| value.parse().ok())
                             .ok_or("--entries needs a number.")?,
-                    )
+                    );
                 }
                 _ => return Err(format!("Unknown option {arg}.")),
             }
         }
+        #[cfg(feature = "example")]
+        if use_example {
+            options.example = Some(example);
+        } else if example.entries.is_some() || example.writing {
+            return Err("--entries and --writing need --example.".into());
+        }
         Ok(Some(options))
+    }
+
+    pub fn help() -> &'static str {
+        #[cfg(feature = "example")]
+        {
+            "essorun-desktop [--light | --dark] [--example [--entries N] [--writing]]"
+        }
+        #[cfg(not(feature = "example"))]
+        "essorun-desktop [--light | --dark]"
     }
 }
 
+#[cfg(feature = "example")]
 pub fn drawn_memory() -> Memory {
     let mut memory = Memory {
         tabs: Tabs::single(
@@ -77,22 +112,77 @@ pub fn drawn_memory() -> Memory {
     memory
 }
 
-pub fn run(options: Options) {
-    gpui_kit::application().with_assets(Assets).run(move |cx| {
-        let loading = cx.background_executor().spawn(async move {
+struct Startup {
+    memory: Memory,
+    writer: Option<Writer>,
+    clock: Clock,
+    connections: Vec<Connection>,
+    #[cfg(feature = "example")]
+    example: Option<Example>,
+}
+
+impl Startup {
+    fn load(options: Options) -> io::Result<Self> {
+        #[cfg(feature = "example")]
+        if let Some(options_for_example) = options.example {
             let clock = Clock::running(example::now(), jiff::tz::TimeZone::UTC);
-            let example = Example::new(clock.clone(), options.example);
-            let (mut memory, writer) = preferences();
+            let example = Example::new(clock.clone(), options_for_example);
+            let disk = std::env::var_os("HOME")
+                .map(|home| Disk::new(Disk::example_path(std::path::Path::new(&home))));
+            let (mut memory, writer) = preferences(disk, drawn_memory);
             if let Some(look) = options.look {
                 memory.look = look;
             }
-            (memory, writer, clock, example)
-        });
+            return Ok(Self {
+                memory,
+                writer,
+                clock,
+                connections: example.connections(),
+                example: Some(example),
+            });
+        }
+        let base = essorun_client::base_folder()?;
+        let daemon = Local::new(essorun_client::Line::new(base.join("private/daemon.sock")))?;
+        let (mut memory, writer) = preferences(Disk::local(base).ok(), Memory::default);
+        if let Some(look) = options.look {
+            memory.look = look;
+        }
+        Ok(Self {
+            memory,
+            writer,
+            clock: Clock::system(),
+            connections: vec![(Local::id(), Local::NAME.into(), Arc::new(daemon))],
+            #[cfg(feature = "example")]
+            example: None,
+        })
+    }
+}
+
+pub fn run(options: Options) {
+    gpui_kit::application().with_assets(Assets).run(move |cx| {
+        let loading = cx
+            .background_executor()
+            .spawn(async move { Startup::load(options) });
         cx.spawn(async move |cx| {
-            let (memory, writer, clock, example) = loading.await;
-            let connections = example.connections();
+            let startup = loading.await;
             cx.update(|cx| {
-                let driver = example.drive(cx.background_executor());
+                let Startup {
+                    memory,
+                    writer,
+                    clock,
+                    connections,
+                    #[cfg(feature = "example")]
+                    example,
+                } = match startup {
+                    Ok(startup) => startup,
+                    Err(error) => {
+                        eprintln!("Essorun could not start. {error}");
+                        cx.quit();
+                        return;
+                    }
+                };
+                #[cfg(feature = "example")]
+                let driver = example.map(|example| example.drive(cx.background_executor()));
                 look::init(memory.look, cx);
                 menus(cx);
                 let options = window_options(&memory, cx);
@@ -104,6 +194,7 @@ pub fn run(options: Options) {
                     .detach();
                 let save = state.clone();
                 cx.on_app_quit(move |cx| {
+                    #[cfg(feature = "example")]
                     let _driver = &driver;
                     save.read(cx).save_on_quit()
                 })
@@ -126,14 +217,13 @@ pub fn run(options: Options) {
     });
 }
 
-fn preferences() -> (Memory, Option<Writer>) {
-    let Some(home) = std::env::var_os("HOME") else {
-        return (drawn_memory(), None);
+fn preferences(disk: Option<Disk>, defaults: fn() -> Memory) -> (Memory, Option<Writer>) {
+    let Some(disk) = disk else {
+        return (defaults(), None);
     };
-    let disk = Disk::new(Disk::example_path(&PathBuf::from(home)));
     match disk.read() {
-        Ok(saved) => (saved.unwrap_or_else(drawn_memory), Writer::start(disk).ok()),
-        Err(_) => (drawn_memory(), None),
+        Ok(saved) => (saved.unwrap_or_else(defaults), Writer::start(disk).ok()),
+        Err(_) => (defaults(), None),
     }
 }
 
@@ -480,7 +570,7 @@ impl Desktop {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "example"))]
 mod tests {
     use super::*;
     use crate::testing::DesktopTest;

@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, BufReader, BufWriter, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::mpsc,
 };
@@ -189,6 +189,17 @@ impl Disk {
         Self { folder }
     }
 
+    /// Opens the desktop's private folder, even before the daemon has run.
+    pub fn local(mut base: PathBuf) -> io::Result<Self> {
+        private_folder(&base)?;
+        for part in ["private", "app"] {
+            base.push(part);
+            private_folder(&base)?;
+        }
+        Ok(Self::new(base))
+    }
+
+    #[cfg(feature = "example")]
     pub fn example_path(home: &Path) -> PathBuf {
         home.join("Library")
             .join("Application Support")
@@ -261,6 +272,18 @@ impl Disk {
     }
 }
 
+fn private_folder(path: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    let data = fs::symlink_metadata(path)?;
+    if !data.is_dir() || data.uid() != nix::unistd::getuid().as_raw() || data.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "The Essorun folder must be private and belong to you.",
+        ));
+    }
+    Ok(())
+}
+
 type Order = (Memory, oneshot::Sender<io::Result<()>>);
 
 /// Writes one memory after the other, away from the window.
@@ -290,6 +313,29 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creates_private_daemon_folders_and_refuses_an_open_one() {
+        let parent = tempfile::tempdir().unwrap();
+        let base = parent.path().join("Essorun");
+        let private = base.join("private");
+        let disk = Disk::local(base.clone()).unwrap();
+        assert_eq!(disk.folder, private.join("app"));
+        for path in [&base, &private, &disk.folder] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            matches!(Disk::local(base), Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(
+            fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
 
     #[test]
     fn keeps_an_unsent_draft_private_and_puts_a_newer_file_aside() {

@@ -16,12 +16,15 @@ example = []
 
 [target.'cfg(target_os = "macos")'.dependencies]
 essorun-blocks = { path = "../blocks" }
+essorun-client.workspace = true
 essorun-core.workspace = true
 futures.workspace = true
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre"] }
 jiff.workspace = true
+nix = { workspace = true, features = ["user"] }
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 essorun-blocks = { path = "../blocks", features = ["testing"] }
@@ -30,4 +33,3 @@ tempfile.workspace = true
 [[bin]]
 name = "essorun-desktop"
 path = "src/main.rs"
-required-features = ["example"]

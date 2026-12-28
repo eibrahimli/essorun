@@ -3,7 +3,7 @@
 mod dragging;
 mod resize;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "example"))]
 pub(crate) mod tests;
 
 use crate::{

@@ -204,3 +204,253 @@ fn a_session_keeps_the_time_of_its_state_when_its_machine_comes_back() {
     session.info.state = SessionState::NeedsYou;
     assert_eq!(since(Some(&old), &session), Moment(5 * MINUTE));
 }
+
+#[test]
+fn a_paused_watch_can_retry_now_and_on_wake() {
+    use futures::{
+        future::BoxFuture,
+        stream::{self, BoxStream},
+    };
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use std::{collections::VecDeque, sync::Mutex};
+
+    type Watch = mpsc::UnboundedReceiver<crate::daemon::Result<News>>;
+    struct TestDaemon(Mutex<VecDeque<Watch>>);
+
+    impl Daemon for TestDaemon {
+        fn request(
+            &self,
+            _: essorun_core::api::Request,
+        ) -> BoxFuture<'static, crate::daemon::Result<essorun_core::api::Reply>> {
+            panic!("watch uses its own line");
+        }
+
+        fn follow(&self, _: Id, _: u64) -> BoxStream<'static, crate::daemon::Result<Vec<Entry>>> {
+            stream::pending().boxed()
+        }
+
+        fn watch(&self) -> BoxStream<'static, crate::daemon::Result<News>> {
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("one stream per try")
+                .boxed()
+        }
+
+        fn mark_seen(
+            &self,
+            _: Id,
+        ) -> BoxFuture<'static, crate::daemon::Result<essorun_core::api::Reply>> {
+            panic!("watch cannot mark a run seen");
+        }
+    }
+
+    let (first, failed) = mpsc::unbounded();
+    let (second, refused) = mpsc::unbounded();
+    let (online, third) = mpsc::unbounded();
+    let daemon = Arc::new(TestDaemon(Mutex::new(VecDeque::from([
+        failed, refused, third,
+    ]))));
+    let id = MachineId("mac".into());
+    let cx = TestAppContext::single();
+    let state = cx.update(|cx| {
+        cx.new(|cx| {
+            AppState::new(
+                Clock::manual(Moment(0), jiff::tz::TimeZone::UTC),
+                Memory::default(),
+                None,
+                vec![(id.clone(), "Mac".into(), daemon.clone())],
+                cx,
+            )
+        })
+    });
+    first.unbounded_send(Err(Failure::Offline)).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            let machine = state.machine(&id).unwrap();
+            assert_eq!(machine.failure, Some(Failure::Offline));
+            assert!(!machine.asking);
+            state.try_again(&id, cx);
+            state.try_again(&id, cx);
+            state.wake(cx);
+            assert!(state.machine(&id).unwrap().asking);
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(daemon.0.lock().unwrap().len(), 1);
+    let problem = essorun_core::api::Problem::other("please update the daemon");
+    second
+        .unbounded_send(Err(Failure::Refused(problem.clone())))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            assert_eq!(
+                state.machine(&id).unwrap().failure,
+                Some(Failure::Refused(problem))
+            );
+            state.wake(cx);
+        })
+    });
+    online
+        .unbounded_send(Ok(News::Snapshot(snapshot(vec![
+            project("shop"),
+            project("billing"),
+        ]))))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let machine = state.read(cx).machine(&id).unwrap();
+        assert!(machine.connected);
+        assert!(!machine.asking);
+        assert_eq!(machine.failure, None);
+    });
+    cx.executor().advance_clock(LONGEST_PAUSE);
+    cx.run_until_parked();
+
+    let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _observe = cx.update(|cx| {
+        cx.subscribe(&state, {
+            let changes = changes.clone();
+            move |_, change: &Change, _| {
+                if matches!(change, Change::Catalogue) {
+                    changes.set(changes.get() + 1);
+                }
+            }
+        })
+    });
+    let mut shop = project("shop");
+    shop.main_branch = Some("release".into());
+    let mut newer = status();
+    newer.warnings.push("Disk is almost full.".into());
+    online
+        .unbounded_send(Ok(News::Snapshot(snapshot(vec![
+            project("billing"),
+            project("shop"),
+        ]))))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let machine = state.read(cx).machine(&id).unwrap();
+        assert_eq!(machine.projects, [project("shop"), project("billing")]);
+    });
+    for news in [
+        News::Project(shop.clone()),
+        News::Project(project("website")),
+        News::ProjectDeleted("billing".into()),
+        News::Status(newer.clone()),
+    ] {
+        online.unbounded_send(Ok(news)).unwrap();
+    }
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let machine = state.read(cx).machine(&id).unwrap();
+        assert_eq!(machine.projects, [shop, project("website")]);
+        assert_eq!(machine.status.as_ref(), Some(&newer));
+        assert_eq!(changes.get(), 5);
+    });
+}
+
+fn project(name: &str) -> ProjectSettings {
+    ProjectSettings {
+        name: name.into(),
+        folder: Default::default(),
+        main_branch: None,
+        copy: Vec::new(),
+        setup: None,
+        check: None,
+    }
+}
+
+fn status() -> essorun_core::api::Status {
+    essorun_core::api::Status {
+        version: "test".into(),
+        agents: Vec::new(),
+        sessions_working: 0,
+        sessions_open: 0,
+        warnings: Vec::new(),
+    }
+}
+
+fn snapshot(projects: Vec<ProjectSettings>) -> crate::daemon::Snapshot {
+    crate::daemon::Snapshot {
+        status: status(),
+        modes: Default::default(),
+        projects,
+        sessions: Vec::new(),
+        jobs: Vec::new(),
+    }
+}
+
+#[test]
+fn unknown_seen_runs_only_show_when_the_user_is_needed() {
+    use essorun_core::{
+        api::{JobInfo, JobResult, JobSettings, RunInfo, RunState},
+        schedule::{Repeat, Schedule},
+    };
+    let mut machine = Machine::new(MachineId("mac".into()), "Mac".into());
+    let job = Id::random();
+    let waiting = row(
+        &machine.id,
+        "Waiting session",
+        SessionState::NeedsYou,
+        Moment(0),
+        false,
+        true,
+    );
+    let with_session = waiting.key.id.clone();
+    machine.sessions.insert(with_session.clone(), waiting);
+    let runs = [
+        (RunState::Finished, None),
+        (RunState::Failed, None),
+        (RunState::NeedsYou, Some(with_session)),
+        (RunState::Interrupted, None),
+    ]
+    .map(|(state, session)| RunInfo {
+        id: Id::random(),
+        job: job.clone(),
+        planned: None,
+        created: Moment(0),
+        ended: None,
+        state,
+        reason: None,
+        session,
+        branch: None,
+        commit: None,
+        pushed: false,
+        pull_request: None,
+    });
+    machine.jobs.insert(
+        job.clone(),
+        crate::daemon::Job {
+            seen: None,
+            info: JobInfo {
+                job: JobSettings {
+                    id: job,
+                    name: "Checks".into(),
+                    project: "shop".into(),
+                    agent: "codex".into(),
+                    message: "Run the checks".into(),
+                    settings: Default::default(),
+                    schedule: Schedule {
+                        repeat: Repeat::Daily {
+                            time: "03:00".parse().unwrap(),
+                        },
+                        zone: "UTC".into(),
+                    },
+                    result: JobResult::Commit,
+                    check: false,
+                },
+                paused: false,
+                next: None,
+                last_runs: runs.into(),
+                active_run: None,
+            },
+        },
+    );
+    assert!(
+        matches!(catalogue::needs_you(&[machine]).as_slice(), [Need::Session(_), Need::Run { run, .. }] if run.state == RunState::Interrupted)
+    );
+}

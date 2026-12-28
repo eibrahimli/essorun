@@ -472,7 +472,7 @@ fn the_list_says_that_nothing_needs_you_only_when_every_machine_answers() {
         assert!(window.try_find("nothing-needs-you").is_none());
         assert!(window.try_find("no-projects").is_none());
         assert!(window.try_find("not-connected").is_some());
-        assert_eq!(window.find("machine-vps").label(), Some("VPS, Off"));
+        assert_eq!(window.find("machine-vps").label(), Some("VPS, No answer"));
     });
 }
 
@@ -590,10 +590,19 @@ fn the_window_behind_the_delete_question_keeps_its_tabs_and_its_list() {
     });
 }
 
+fn stop_before_delete(app: &mut DesktopTest, key: &essorun_desktop::daemon::Key) {
+    app.hidden.update(|_, cx| {
+        app.state
+            .update(cx, |state, cx| state.stop(key.clone(), cx));
+    });
+    app.advance(Duration::from_secs(2));
+}
+
 #[test]
 fn news_confirms_a_delete_without_a_reply() {
     let mut app = app();
     let key = example::key(Scene::Pdf);
+    stop_before_delete(&mut app, &key);
     open_delete(&mut app, PDF);
     app.line(&key, example::Line::Silent);
     confirm_when_ready(&mut app, true);
@@ -612,6 +621,7 @@ fn news_confirms_a_delete_without_a_reply() {
 fn a_waiting_delete_can_close_and_reports_its_result_in_the_list() {
     let mut app = app();
     let key = example::key(Scene::Pdf);
+    stop_before_delete(&mut app, &key);
     open_delete(&mut app, PDF);
     app.line(&key, example::Line::Silent);
     confirm_when_ready(&mut app, true);
@@ -643,7 +653,7 @@ fn a_waiting_delete_can_close_and_reports_its_result_in_the_list() {
 }
 
 #[test]
-fn a_working_session_can_be_deleted_while_its_agent_goes_on() {
+fn a_reviewed_delete_cannot_remove_a_working_session() {
     let mut app = app();
     let key = vps("0000000000000006");
     app.hidden.update(|_, cx| {
@@ -651,11 +661,15 @@ fn a_working_session_can_be_deleted_while_its_agent_goes_on() {
             .update(cx, |state, cx| state.say(key.clone(), "Go on.".into(), cx))
     });
     open_delete(&mut app, STYLES);
-    app.advance(Duration::from_millis(700));
     confirm_when_ready(&mut app, true);
-    confirm_when_ready(&mut app, true);
-    app.hidden
-        .update(|_, cx| assert!(app.state.read(cx).session(&key).is_none()));
+    app.hidden.update(|_, cx| {
+        let state = app.state.read(cx);
+        assert!(state.session(&key).is_some());
+        assert_eq!(
+            state.operation(&Operation::Delete(key)),
+            Some(&Delivery::NotSent(Failure::Refused(Problem::Busy)))
+        );
+    });
 }
 
 #[test]
@@ -665,6 +679,7 @@ fn the_app_reports_a_copy_that_the_agent_keeps() {
         .machine(&MachineId("vps".into()))
         .unwrap()
         .keep_agent_copies();
+    stop_before_delete(&mut app, &example::key(Scene::Login));
     open_delete(&mut app, LOGIN);
     confirm_when_ready(&mut app, true);
     app.hidden.update(|window, cx| {

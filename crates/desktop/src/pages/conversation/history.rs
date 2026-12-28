@@ -275,7 +275,7 @@ impl Transcript {
 
 impl ConversationPage {
     pub(super) fn sync_transcript(&mut self, cx: &App) {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "example"))]
         if self.key == essorun_desktop::example::key(essorun_desktop::example::Scene::Login)
             && let Some(start) = cx.try_global::<crate::testing::ConversationPictureStart>()
             && start.0 != self.transcript.first

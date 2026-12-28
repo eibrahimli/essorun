@@ -9,7 +9,7 @@ use crate::{
     memory::Attempt,
 };
 use essorun_core::{
-    api::{NewSession, Problem, Reply, Request, SessionInfo, SessionState},
+    api::{DeleteReview, NewSession, Problem, Reply, Request, SessionInfo, SessionState},
     id::Id,
 };
 use futures::{FutureExt, future::BoxFuture, select_biased};
@@ -18,7 +18,6 @@ use std::{sync::Arc, time::Duration};
 
 /// How long a message, a start or an answer is tried before it is "Not sent".
 const TRY_FOR: Duration = Duration::from_secs(6);
-const SET_FOR: Duration = Duration::from_secs(10);
 const PAUSE: Duration = Duration::from_millis(500);
 /// The daemon ends an agent that has not stopped after ten seconds.
 const STOP_FOR: Duration = Duration::from_secs(30);
@@ -72,43 +71,27 @@ pub(super) struct SettingChange {
 
 enum Call {
     Core(Request),
-    Rename(Id, String),
     SeeRun(Id),
-    DeleteChecked(Box<SessionInfo>, Option<String>),
 }
 
 impl Call {
     fn send(&self, daemon: &dyn Daemon) -> BoxFuture<'static, Result<Reply>> {
         match self {
             Self::Core(request) => daemon.request(request.clone()),
-            Self::Rename(id, title) => daemon.rename(id.clone(), title.clone()),
             Self::SeeRun(id) => daemon.mark_seen(id.clone()),
-            Self::DeleteChecked(info, work) => daemon.delete_checked(*info.clone(), work.clone()),
         }
     }
 
-    /// Whether a second try counts only once.
+    /// A stable request id identifies the same start or message on a second try.
     fn can_repeat(&self) -> bool {
-        matches!(
-            self,
-            Self::Core(Request::Start(_) | Request::Say { .. } | Request::Answer { .. })
-        )
+        matches!(self, Self::Core(Request::Start(_) | Request::Say { .. }))
     }
 
-    /// How long one try may take. An agent needs up to a minute to start and to stop.
-    fn patience(&self) -> Duration {
-        Duration::from_secs(match self {
-            Self::Core(
-                Request::AgentSettings { .. }
-                | Request::Cancel { .. }
-                | Request::Continue { .. }
-                | Request::Archive { .. }
-                | Request::Delete { .. },
-            )
-            | Self::DeleteChecked(..) => 180,
-            _ if self.can_repeat() => 2,
-            _ => 10,
-        })
+    fn patience(&self, daemon: &dyn Daemon) -> Option<Duration> {
+        match self {
+            Self::Core(request) => daemon.request_timeout(request),
+            Self::SeeRun(_) => Some(Duration::from_secs(10)),
+        }
     }
 }
 
@@ -704,16 +687,9 @@ impl AppState {
             }),
             cx,
         );
-        let deadline = cx.background_executor().timer(SET_FOR);
         let pending = operation.clone();
         let waiting = cx.spawn(async move |entity, cx| {
-            let answer = async { done(call.await) }.fuse();
-            let timeout = deadline.fuse();
-            futures::pin_mut!(answer, timeout);
-            let result = select_biased! {
-                result = answer => result,
-                () = timeout => Err(Failure::NoAnswer),
-            };
+            let result = done(call.await);
             let _ = entity.update(cx, |state, cx| {
                 state.finish_setting(pending, delivery(&result), cx);
             });
@@ -729,7 +705,10 @@ impl AppState {
     }
 
     fn finish_setting(&mut self, operation: Operation, delivery: Delivery, cx: &mut Context<Self>) {
-        if delivery == Delivery::NotSent(Failure::NoAnswer) {
+        if matches!(
+            delivery,
+            Delivery::NotSent(Failure::NoAnswer | Failure::UnexpectedReply)
+        ) {
             if let Some(change) = self.setting_changes.get_mut(&operation) {
                 change.waiting.take();
             }
@@ -783,7 +762,10 @@ impl AppState {
         self.operate(
             &key.machine,
             Operation::Rename(key.clone()),
-            Call::Rename(key.id, title),
+            Call::Core(Request::Rename {
+                session: key.id,
+                title,
+            }),
             cx,
         );
     }
@@ -807,6 +789,13 @@ impl AppState {
     }
 
     pub fn mark_run_seen(&mut self, key: Key, cx: &mut Context<Self>) {
+        if !self.machine(&key.machine).is_some_and(|machine| {
+            machine.jobs.values().any(|job| {
+                job.seen.is_some() && job.info.last_runs.iter().any(|run| run.id == key.id)
+            })
+        }) {
+            return;
+        }
         self.operate(
             &key.machine,
             Operation::SeeRun(key.clone()),
@@ -855,7 +844,13 @@ impl AppState {
         self.operate(
             &key.machine,
             Operation::Delete(key.clone()),
-            Call::DeleteChecked(Box::new(reviewed), unmerged),
+            Call::Core(Request::DeleteReviewed(DeleteReview {
+                session: reviewed.id,
+                title: reviewed.title,
+                state: reviewed.state,
+                archived: reviewed.archived,
+                unmerged,
+            })),
             cx,
         );
     }
@@ -1023,20 +1018,26 @@ async fn request(
     let end = executor.now() + TRY_FOR;
     let mut failure = Failure::Offline;
     loop {
-        let answer = call.send(daemon.as_ref()).fuse();
-        let timeout = executor.timer(call.patience()).fuse();
-        futures::pin_mut!(answer, timeout);
-        let result = select_biased! {
-            reply = answer => reply,
-            () = timeout => Err(Failure::NoAnswer),
+        let answer = call.send(daemon.as_ref());
+        let result = if let Some(patience) = call.patience(daemon.as_ref()) {
+            let answer = answer.fuse();
+            let timeout = executor.timer(patience).fuse();
+            futures::pin_mut!(answer, timeout);
+            select_biased! {
+                reply = answer => reply,
+                () = timeout => Err(Failure::NoAnswer),
+            }
+        } else {
+            answer.await
         };
         let result = match result {
             Ok(Reply::Problem(problem)) => Err(Failure::Refused(problem)),
             other => other,
         };
         match result {
-            Err(Failure::Offline) => {}
-            Err(Failure::NoAnswer) => failure = Failure::NoAnswer,
+            Err(Failure::Offline)
+                if call.can_repeat() || matches!(call, Call::Core(Request::Answer { .. })) => {}
+            Err(Failure::NoAnswer) if call.can_repeat() => failure = Failure::NoAnswer,
             Err(Failure::Refused(problem))
                 if failure == Failure::NoAnswer
                     && matches!(call, Call::Core(Request::Start(_) | Request::Say { .. }))
@@ -1046,7 +1047,7 @@ async fn request(
             }
             other => return other,
         }
-        if !call.can_repeat() || executor.now() + PAUSE >= end {
+        if executor.now() + PAUSE >= end {
             return Err(failure);
         }
         executor.timer(PAUSE).await;
