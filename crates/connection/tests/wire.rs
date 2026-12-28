@@ -220,3 +220,62 @@ async fn heartbeats_do_not_keep_an_unanswered_request_alive() {
     assert!(start.elapsed() >= Duration::from_secs(60));
     peer.abort();
 }
+
+/// Lets one client log in, and then does what `then` says.
+async fn server<F, W>(role: u8, then: F) -> std::net::SocketAddr
+where
+    F: FnOnce(tokio::net::TcpStream) -> W + Send + 'static,
+    W: Future<Output = ()> + Send,
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let hello = [&login::VERSION.to_be_bytes()[..], &[7; 32]].concat();
+        write(&mut stream, &Frame::new(Kind::Challenge, hello))
+            .await
+            .unwrap();
+        Reader::new(&mut stream).read(State::Small).await.unwrap();
+        write(&mut stream, &Frame::new(Kind::Identity, vec![role]))
+            .await
+            .unwrap();
+        then(stream).await;
+    });
+    address
+}
+
+#[tokio::test]
+async fn what_came_before_the_connection_ended_is_still_handed_out() {
+    use essorun_connection::{Client, Role};
+
+    let commands = [vec![8; 80], vec![9; 80]].map(|body| Frame::new(Kind::ForwardCommand, body));
+    let sent = commands.clone();
+    let address = server(Role::Machine as u8, |mut stream| async move {
+        Reader::new(&mut stream).read(State::Member).await.unwrap();
+        for command in &sent {
+            write(&mut stream, command).await.unwrap();
+        }
+        let mark = Frame::new(Kind::MembersChanged, vec![1; 40]);
+        write(&mut stream, &mark).await.unwrap();
+        stream.shutdown().await.unwrap();
+    })
+    .await;
+    let mut client = Client::connect(address, &SigningKey::random())
+        .await
+        .unwrap();
+    assert!(
+        client
+            .ask(Frame::new(Kind::Links, vec![0; 8]))
+            .await
+            .is_err()
+    );
+    for command in commands {
+        assert_eq!(client.receive().await.unwrap(), command);
+    }
+    assert_eq!(client.receive().await.unwrap().kind, Kind::MembersChanged);
+    for _ in 0..2 {
+        assert!(client.receive().await.is_err());
+    }
+    // Nothing can be asked on a connection that ended.
+    assert!(client.ask(Frame::empty(Kind::Inventory)).await.is_err());
+}

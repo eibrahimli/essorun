@@ -4,11 +4,11 @@
 //! machine, and locked through the server. Text for people is made by the
 //! command-line tool and the apps, not here.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{id::Id, schedule::Schedule};
+use crate::{id::Id, name::Name, schedule::Schedule};
 
 /// A moment, in milliseconds since 1970 (UTC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -84,6 +84,14 @@ pub enum Request {
     },
     /// Answers a question of the agent. `choice` is one of its choices.
     Answer {
+        session: Id,
+        question: u64,
+        choice: String,
+    },
+    /// An answer that the sending computer saves under its own request ID.
+    /// A retry can confirm the same recorded choice for this question.
+    AnswerSaved {
+        id: Id,
         session: Id,
         question: u64,
         choice: String,
@@ -174,10 +182,56 @@ pub enum Request {
     },
 }
 
+/// Requests on the private socket of the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum LocalRequest {
+    PairStart {
+        server: SocketAddr,
+        /// How the devices show this machine. Without it, the daemon takes the
+        /// name that the machine has in its network.
+        #[serde(default)]
+        name: Option<Name>,
+    },
+    PairWait {
+        ticket: Id,
+    },
+    /// When it does not work, it can be asked again until the pairing ends.
+    PairAgree {
+        ticket: Id,
+    },
+    Unpair,
+    PairingReview,
+    PairAgreeReviewed {
+        ticket: Id,
+        deletions: u64,
+    },
+    UnpairReviewed {
+        deletions: u64,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum Reply {
     Done,
+    PairOffer {
+        ticket: Id,
+        code: String,
+        words: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replacing: Option<SocketAddr>,
+    },
+    PairWords {
+        words: String,
+    },
+    PairingReview {
+        deletions: u64,
+    },
     Status(Status),
     Settings(Vec<Setting>),
     Project(ProjectSettings),
@@ -272,9 +326,27 @@ pub enum Problem {
     JobBusy,
     #[error("only the last step of a failed run can be repeated")]
     NothingToRetry,
+    /// The machine refused the command before applying any of its work.
+    #[error("{text}")]
+    NotApplied { text: String },
     /// The disk is almost full, the sandbox does not work, and so on.
     #[error("{text}")]
     Other { text: String },
+    /// The reply cannot establish whether the requested work was applied.
+    #[error("{text}")]
+    UncertainOutcome {
+        text: String,
+        outcome: CommandOutcome,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommandOutcome {
+    Repeated,
+    AnswerTooLarge,
+    #[serde(other)]
+    Unknown,
 }
 
 impl Problem {
@@ -282,6 +354,40 @@ impl Problem {
         Self::Other {
             text: text.to_string(),
         }
+    }
+
+    pub fn with_outcome(outcome: CommandOutcome, text: impl ToString) -> Self {
+        Self::UncertainOutcome {
+            text: text.to_string(),
+            outcome,
+        }
+    }
+}
+
+#[cfg(test)]
+mod problem_tests {
+    use super::*;
+
+    #[test]
+    fn older_readers_reject_the_new_problem_instead_of_reading_it_as_a_refusal() {
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        enum OldProblem {
+            Other { text: String },
+        }
+        for outcome in [CommandOutcome::Repeated, CommandOutcome::AnswerTooLarge] {
+            let problem = Problem::with_outcome(outcome, "check what happened");
+            let bytes = serde_json::to_vec(&problem).unwrap();
+            assert!(
+                serde_json::from_slice::<OldProblem>(&bytes)
+                    .unwrap_err()
+                    .is_data()
+            );
+            assert_eq!(serde_json::from_slice::<Problem>(&bytes).unwrap(), problem);
+        }
+        let OldProblem::Other { text } =
+            serde_json::from_str(r#"{"other":{"text":"a known problem"}}"#).unwrap();
+        assert_eq!(text, "a known problem");
     }
 }
 
@@ -388,6 +494,16 @@ pub struct Status {
     pub sessions_open: u32,
     /// Things that the user should know, such as an almost full disk.
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<ServerStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerStatus {
+    pub address: SocketAddr,
+    pub connected: bool,
+    /// Entries, session states and deletions still to copy. Unknown until compared.
+    pub pending: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

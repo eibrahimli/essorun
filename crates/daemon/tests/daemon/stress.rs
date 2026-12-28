@@ -56,7 +56,7 @@ fn ask(socket: &Path, request: &Request, twice: bool) -> Reply {
         });
         let mine = once(socket, request);
         let other = other.and_then(|other| other.join().unwrap());
-        let is_stopping = |reply: &Reply| matches!(reply, Reply::Problem(Problem::Other { text }) if text.contains("stopping"));
+        let is_stopping = |reply: &Reply| matches!(reply, Reply::Problem(Problem::Other { text, .. }) if text.contains("stopping"));
         let real = |reply: &Option<Reply>| reply.as_ref().is_some_and(|one| !is_stopping(one));
         if real(&mine) {
             return mine.unwrap();

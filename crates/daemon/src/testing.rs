@@ -55,6 +55,8 @@ pub struct TestSettings {
     pub die_at: Option<String>,
     /// The same, but there our own code has a fault.
     pub fault_at: Option<String>,
+    /// Dial through a test relay while authenticating the real server address.
+    pub remote_proxy: Option<std::net::SocketAddr>,
 }
 
 /// `None` when this is not a test.

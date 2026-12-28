@@ -93,7 +93,7 @@ impl Folders {
         Ok(self)
     }
 
-    /// Hidden from every agent: the database, the socket and later the keys.
+    /// Hidden from agents: the database (including the keys) and the socket.
     pub fn private(&self) -> PathBuf {
         self.base.join("private")
     }

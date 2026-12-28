@@ -9,6 +9,7 @@ use std::{
 
 use essorun_connection::{Problem, limits as wire, put_part};
 use essorun_core::{
+    api::Moment,
     entry::{Kind, SealedEntry},
     envelope::SessionEnvelope,
     id::Id,
@@ -62,6 +63,10 @@ const STEPS: &[&str] = &[
         machine TEXT, session TEXT, PRIMARY KEY (machine, session)
     ) STRICT, WITHOUT ROWID;
     ",
+    "
+    CREATE TABLE phone_refreshes (signer BLOB NOT NULL, used_at INTEGER NOT NULL) STRICT;
+    CREATE INDEX phone_refreshes_by_time ON phone_refreshes(used_at);
+    ",
 ];
 
 pub(crate) struct Db {
@@ -82,6 +87,19 @@ fn problem(error: Error) -> Problem {
         Some(ErrorCode::ConstraintViolation) => Problem::Invalid,
         _ => Problem::Storage,
     }
+}
+
+/// Gives a piece of the reserve back to the disk. `false` when nothing is left.
+fn shorten(reserve: &Path) -> bool {
+    let Ok(left) = fs::metadata(reserve).map(|file| file.len()) else {
+        return false;
+    };
+    left > 0
+        && OpenOptions::new()
+            .write(true)
+            .open(reserve)
+            .and_then(|file| file.set_len(left.saturating_sub(limits::RESERVE_PIECE)))
+            .is_ok()
 }
 
 impl Db {
@@ -170,13 +188,17 @@ impl Db {
 
     fn prepare_reserve(&self) {
         let path = self.reserve_path();
-        if path.exists() || self.free().unwrap_or(0) < limits::DISK_FLOOR + limits::DISK_RESERVE {
+        let left = fs::metadata(&path).map_or(0, |file| file.len());
+        if left == limits::DISK_RESERVE
+            || self.free().unwrap_or(0) < limits::DISK_FLOOR + limits::DISK_RESERVE
+        {
             return;
         }
         let result = (|| -> io::Result<()> {
             let mut file = OpenOptions::new()
-                .create_new(true)
+                .create(true)
                 .write(true)
+                .truncate(true)
                 .mode(0o600)
                 .open(&path)?;
             let zeros = [0; limits::RESERVE_CHUNK];
@@ -211,7 +233,14 @@ impl Db {
                 .db
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
             self.db.busy_timeout(limits::DB_WAIT).map_err(problem)?;
-            result.map_err(problem)?;
+            // A full disk can prevent writing the checkpoint back to the
+            // database. Check the actual WAL size below and let a critical
+            // change use the reserve if the WAL still has room.
+            if let Err(error) = result
+                && error.sqlite_error_code() != Some(ErrorCode::DiskFull)
+            {
+                return Err(problem(error));
+            }
         }
         self.wal_bytes()
     }
@@ -256,13 +285,16 @@ impl Db {
             tx.commit()?;
             Ok(result)
         };
-        match apply() {
-            Err(error) if critical && error.sqlite_error_code() == Some(ErrorCode::DiskFull) => {
-                let _ = fs::remove_file(reserve);
-                apply().map_err(problem)
-            }
-            result => result.map_err(problem),
+        let mut result = apply();
+        while critical
+            && result
+                .as_ref()
+                .is_err_and(|error| error.sqlite_error_code() == Some(ErrorCode::DiskFull))
+            && shorten(&reserve)
+        {
+            result = apply();
         }
+        result.map_err(problem)
     }
 
     pub fn close_for_restore(&mut self) -> Result<(), Problem> {
@@ -278,10 +310,56 @@ impl Db {
         open: bool,
         reset: bool,
     ) -> Result<(), Problem> {
+        self.write_members(state, open, reset, false)
+    }
+
+    pub fn save_link(
+        &mut self,
+        state: &ServerState,
+        open: bool,
+        reset: bool,
+    ) -> Result<(), Problem> {
+        self.write_members(state, open, reset, true)
+    }
+
+    fn write_members(
+        &mut self,
+        state: &ServerState,
+        open: bool,
+        reset: bool,
+        new_link: bool,
+    ) -> Result<(), Problem> {
+        if new_link {
+            check_history_size(state)?;
+        }
+        let refresh = new_link
+            .then(|| state.phone_refresh_signer())
+            .flatten()
+            .map(|signer| signer.to_bytes());
+        let now = Moment::now().0;
+        let day_ago = now.saturating_sub(24 * 60 * 60 * 1000);
+        // The service holds its mutex through this check and the write.
+        if let Some(signer) = refresh {
+            let count: i64 = self
+                .db
+                .query_row(
+                    "SELECT count(*) FROM phone_refreshes WHERE signer = ?1 AND used_at > ?2",
+                    params![signer, day_ago],
+                    |row| row.get(0),
+                )
+                .map_err(problem)?;
+            if count >= 3 {
+                return Err(Problem::PhoneRefreshLimit);
+            }
+        }
         let bytes = state.to_bytes();
         #[cfg(test)]
         test_cut("members/before-write");
         self.change(true, |tx| {
+            tx.execute("DELETE FROM phone_refreshes WHERE used_at <= ?1", [day_ago])?;
+            if let Some(signer) = refresh {
+                tx.execute("INSERT INTO phone_refreshes VALUES (?1, ?2)", params![signer, now])?;
+            }
             for machine in state.head().machines() {
                 tx.execute(
                     "INSERT INTO machine_owners VALUES (?1, ?2) ON CONFLICT(machine, signer) DO NOTHING",
@@ -343,9 +421,29 @@ impl Db {
         Ok(page)
     }
 
+    /// A machine confirms after every connect, and takes no command before that.
+    /// So this also works on a full disk, but only once for each list. Otherwise
+    /// one member could use up the reserve.
     pub fn confirm(&mut self, member: &Id, bytes: &[u8]) -> Result<(), Problem> {
+        let saved: Option<Vec<u8>> = self
+            .db
+            .query_row(
+                "SELECT bytes FROM confirmations WHERE member = ?1",
+                [member.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(problem)?;
+        // The service verified the version and signature before calling this.
+        // An identical statement needs no write, regardless of its signature.
+        if saved
+            .as_deref()
+            .is_some_and(|saved| saved.get(65..) == bytes.get(65..))
+        {
+            return Ok(());
+        }
         self.room_in_wal(bytes.len(), limits::COPY_WAL_LIMIT + limits::WAL_ROOM)?;
-        self.change(false, |tx| {
+        self.change(true, |tx| {
             tx.execute(
                 "INSERT OR REPLACE INTO confirmations VALUES (?1, ?2)",
                 params![member.as_str(), bytes],
@@ -490,6 +588,69 @@ impl Db {
         Ok(true)
     }
 
+    /// Appends a bounded page in one transaction. Reconnect and read inventory
+    /// before trying again when the client cannot tell whether it was saved.
+    pub fn append_entries(
+        &mut self,
+        machine: &Id,
+        entries: &[(SealedEntry, &[u8])],
+        bytes: usize,
+    ) -> Result<(), Problem> {
+        let (first, _) = entries.first().ok_or(Problem::Invalid)?;
+        let (session, key) = (&first.session, first.key.to_bytes());
+        for (offset, (entry, _)) in entries.iter().enumerate() {
+            if entry.session != *session
+                || entry.key != first.key
+                || entry.kind != Kind::Entry
+                || Some(entry.number) != first.number.checked_add(offset as u64)
+            {
+                return Err(Problem::Invalid);
+            }
+        }
+        if self.deleted(machine, session)? {
+            return Err(Problem::Deleted);
+        }
+        let latest: Option<Option<[u8; 8]>> = self
+            .db
+            .query_row(
+                "SELECT tip FROM sessions WHERE machine = ?1 AND session = ?2 AND EXISTS (
+                SELECT 1 FROM envelopes WHERE machine = ?1 AND session = ?2 AND key = ?3)",
+                params![machine.as_str(), session.as_str(), key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(problem)?;
+        let latest = latest
+            .ok_or(Problem::Missing)?
+            .map_or(0, u64::from_be_bytes);
+        if Some(first.number) != latest.checked_add(1) {
+            return Err(Problem::Gap);
+        }
+        let (last, _) = entries.last().expect("there is a first entry");
+        self.room_for_copy(bytes)?;
+        self.change(false, |tx| {
+            let mut insert = tx.prepare_cached("INSERT INTO entries VALUES (?1, ?2, ?3, ?4)")?;
+            for (entry, bytes) in entries {
+                insert.execute(params![
+                    machine.as_str(),
+                    session.as_str(),
+                    entry.number.to_be_bytes(),
+                    bytes
+                ])?;
+            }
+            tx.execute(
+                "UPDATE sessions SET tip = ?3, tip_key = ?4 WHERE machine = ?1 AND session = ?2",
+                params![
+                    machine.as_str(),
+                    session.as_str(),
+                    last.number.to_be_bytes(),
+                    key
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn page_fixture(
         &mut self,
@@ -561,13 +722,31 @@ impl Db {
         };
         self.room_in_wal(0, limits::COPY_WAL_LIMIT)?;
         self.change(false, |tx| {
-            let entries = tx.execute(
-                "DELETE FROM entries WHERE machine = ?1 AND session = ?2 AND number IN
-                    (SELECT number FROM entries WHERE machine = ?1 AND session = ?2 ORDER BY number LIMIT ?3)",
-                params![machine, session, limits::DELETE_BATCH as i64],
-            )?;
+            let mut entries = 0;
+            let mut bytes = 0;
+            let mut last: Option<[u8; 8]> = None;
+            {
+                let mut query = tx.prepare_cached(
+                    "SELECT number, length(bytes) FROM entries
+                     WHERE machine = ?1 AND session = ?2 ORDER BY number LIMIT ?3",
+                )?;
+                let mut rows = query.query(params![machine, session, limits::DELETE_BATCH as i64])?;
+                while bytes < limits::DELETE_BYTES
+                    && let Some(row) = rows.next()?
+                {
+                    last = Some(row.get(0)?);
+                    bytes += row.get::<_, i64>(1)?.unsigned_abs();
+                    entries += 1;
+                }
+            }
+            if let Some(last) = last {
+                tx.execute(
+                    "DELETE FROM entries WHERE machine = ?1 AND session = ?2 AND number <= ?3",
+                    params![machine, session, last],
+                )?;
+            }
             let left = limits::DELETE_BATCH - entries;
-            if left > 0 {
+            if left > 0 && bytes < limits::DELETE_BYTES {
                 let envelopes = tx.execute(
                     "DELETE FROM envelopes WHERE machine = ?1 AND session = ?2 AND key IN
                         (SELECT key FROM envelopes WHERE machine = ?1 AND session = ?2 ORDER BY key LIMIT ?3)",
@@ -600,7 +779,7 @@ impl Db {
 
     pub fn state(&self, machine: &Id, session: &Id) -> Result<Vec<u8>, Problem> {
         if self.deleted(machine, session)? {
-            return Err(Problem::Missing);
+            return Err(Problem::Deleted);
         }
         self.db
             .query_row(
@@ -613,18 +792,26 @@ impl Db {
             .ok_or(Problem::Missing)
     }
 
-    pub fn inventory(&self, machine: &Id, after: &str) -> Result<Vec<u8>, Problem> {
+    pub fn inventory(
+        &self,
+        machine: &Id,
+        after: &str,
+        with_state: bool,
+    ) -> Result<Vec<u8>, Problem> {
         let mut query = self
             .db
             .prepare_cached(
-                "SELECT session, tip, tip_key, state_number, state_key FROM sessions
-             WHERE machine = ?1 AND session > ?2 AND NOT EXISTS
-                (SELECT 1 FROM deleted WHERE deleted.machine = sessions.machine AND deleted.session = sessions.session)
-             ORDER BY session",
+                "SELECT s.session, s.tip, s.tip_key, s.state_number, s.state_key, st.bytes, e.bytes
+                 FROM sessions s
+                 LEFT JOIN states st ON ?3 AND st.machine = s.machine AND st.session = s.session
+                 LEFT JOIN envelopes e ON ?3 AND e.machine = s.machine AND e.session = s.session AND e.key = s.state_key
+                 WHERE s.machine = ?1 AND s.session > ?2 AND NOT EXISTS
+                   (SELECT 1 FROM deleted d WHERE d.machine = s.machine AND d.session = s.session)
+                 ORDER BY s.session",
             )
             .map_err(problem)?;
         let mut rows = query
-            .query(params![machine.as_str(), after])
+            .query(params![machine.as_str(), after, with_state])
             .map_err(problem)?;
         let mut out = vec![0];
         let mut count = 0;
@@ -645,6 +832,20 @@ impl Db {
                 let key: Option<[u8; 24]> = row.get(column + 1).map_err(problem)?;
                 item.extend_from_slice(&number.unwrap_or_default());
                 item.extend_from_slice(&key.unwrap_or_default());
+            }
+            if with_state {
+                for (column, limit) in [(5, wire::ENTRY), (6, wire::SMALL)] {
+                    let part = row
+                        .get_ref(column)
+                        .map_err(problem)?
+                        .as_blob()
+                        .unwrap_or_default();
+                    put_part(&mut item, if part.len() <= limit { part } else { &[] });
+                }
+                if count > 0 && out.len() + 4 + item.len() > wire::PAGE {
+                    out[0] = 1;
+                    break;
+                }
             }
             put_part(&mut out, &item);
             count += 1;
@@ -676,6 +877,36 @@ impl Db {
         }
         Ok(out)
     }
+}
+
+pub(crate) fn check_history_size(state: &ServerState) -> Result<(), Problem> {
+    // Charge a page header and a part length to each link. Leave room for
+    // the final page's private data, including recovery-use records.
+    check_history_budget(state.link_bytes(17 + 4), state.head().number())
+}
+
+fn check_history_budget(bytes: usize, links: u64) -> Result<(), Problem> {
+    if bytes.saturating_add(wire::DATA) > wire::MEMBERSHIP_READ_BYTES
+        || links > wire::MEMBERSHIP_READ_LINKS as u64
+    {
+        return Err(Problem::MembershipFull);
+    }
+    Ok(())
+}
+
+#[test]
+fn history_budget_reserves_the_final_page_and_the_reader_link_count() {
+    let bytes = wire::MEMBERSHIP_READ_BYTES - wire::DATA;
+    let links = wire::MEMBERSHIP_READ_LINKS as u64;
+    assert_eq!(check_history_budget(bytes, links), Ok(()));
+    assert_eq!(
+        check_history_budget(bytes + 1, links),
+        Err(Problem::MembershipFull)
+    );
+    assert_eq!(
+        check_history_budget(bytes, links + 1),
+        Err(Problem::MembershipFull)
+    );
 }
 
 #[cfg(test)]

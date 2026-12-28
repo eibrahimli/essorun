@@ -2,8 +2,6 @@
 
 use std::io::{ErrorKind, Write};
 
-use essorun_core::api::Reply;
-
 use crate::clean;
 
 /// Prints text without a line break at the end.
@@ -16,7 +14,7 @@ pub fn line(text: &str) {
 }
 
 /// One line for programs. It is the same JSON that the daemon sends.
-pub fn json(reply: &Reply) {
+pub fn json(reply: &impl serde::Serialize) {
     // The words of the daemon can always be written as JSON.
     let text = serde_json::to_string(reply).unwrap_or_default();
     print(&(clean::json(&text) + "\n"));

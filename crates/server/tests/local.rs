@@ -6,7 +6,7 @@ use std::{
 
 #[test]
 fn the_program_exits_with_an_error_when_a_local_request_is_refused() {
-    let area = tempfile::tempdir().unwrap();
+    let area = tempfile::tempdir_in("/tmp").unwrap();
     let socket = UnixListener::bind(area.path().join("server.sock")).unwrap();
     let responder = std::thread::spawn(move || {
         let (mut client, _) = socket.accept().unwrap();

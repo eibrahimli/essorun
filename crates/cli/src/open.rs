@@ -9,10 +9,11 @@ use essorun_core::{
     api::{Problem, Reply, Request, SessionInfo, SessionState},
     id::Id,
 };
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::{
-    line::{Line, Result, Trouble},
+    line::{FollowBatch, FollowItem, Line, Result, Trouble},
     screen, story,
     story::Story,
     typing::Mode,
@@ -48,13 +49,14 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
     let mut view = View {
         line,
         session,
-        story: Story::new(session, options.full),
+        story: Story::new(session, line.invocation(), options.full),
         is_terminal,
         newest,
         shown: after,
         state: SessionState::Ready,
         leave_after: None,
         json: options.json,
+        offline: false,
     };
     if !options.json {
         story::introduce(&info);
@@ -67,29 +69,56 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
     }
     let mut follow = line.follow(session, after).await?;
     let (sender, mut typed) = mpsc::channel(1);
+    let mut interrupt = if line.is_remote() {
+        Some(signal(SignalKind::interrupt()).map_err(Trouble::text)?)
+    } else {
+        None
+    };
     let _mode = if is_terminal {
-        Some(Mode::begin(sender).map_err(Trouble::text)?)
+        Some(Mode::begin(sender, interrupt.is_some()).map_err(Trouble::text)?)
     } else {
         read_lines(sender);
         None
     };
     let mut input_is_open = true;
+    let mut reconnecting = false;
     loop {
         tokio::select! {
+            _ = async { interrupt.as_mut().expect("remote interrupt handler").recv().await }, if interrupt.is_some() => {
+                view.story.close();
+                return Ok(());
+            }
             reply = follow.next() => {
                 let Some(reply) = reply? else {
                     view.story.close();
                     return Err(Trouble::text(format!(
-                        "Essorun has stopped. Your session is saved. Open it again with: essorun \
-                         open {}",
+                        "Essorun has stopped. Your session is saved. Open it again with: {} open {}",
+                        line.invocation(),
                         session.short()
                     )));
                 };
-                view.show(reply);
+                match reply {
+                    FollowItem::Reconnecting => {
+                        reconnecting = true;
+                        view.tell("The connection was lost. Trying again.");
+                    }
+                    FollowItem::Reconnected => {
+                        view.tell("The connection is back.");
+                    }
+                    FollowItem::History(update) => {
+                        reconnecting = false;
+                        let FollowBatch { batch, gaps, through, offline } = *update;
+                        if offline && !view.offline {
+                            view.tell(&format!("The server reports the machine is offline. {}.", story::last_known(batch.session.changed)));
+                        }
+                        view.offline = offline;
+                        view.show(batch, gaps, through);
+                    }
+                }
             }
             // What is typed can be an answer. So first everything is shown that
             // was there when the user began.
-            text = typed.recv(), if input_is_open && view.shown >= view.newest => match text {
+            text = typed.recv(), if input_is_open && !reconnecting && view.shown >= view.newest => match text {
                 Some(text) => {
                     if !view.typed(&text).await? {
                         return Ok(());
@@ -99,11 +128,11 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
                 None if is_terminal => return Ok(()),
                 None => {
                     input_is_open = false;
-                    view.leave_after = Some(look(line, session).await?.newest);
+                    view.leave_after = Some(if line.is_remote() { view.newest } else { look(line, session).await?.newest });
                 }
             }
         }
-        if view.is_over() {
+        if !reconnecting && view.is_over() {
             view.story.close();
             return Ok(());
         }
@@ -148,31 +177,58 @@ struct View<'a> {
     /// Leave when this entry was shown and the agent is done.
     leave_after: Option<u64>,
     json: bool,
+    offline: bool,
 }
 
 impl View<'_> {
-    fn show(&mut self, reply: Reply) {
-        if self.json {
-            screen::json(&reply);
-        }
-        let Reply::History { session, entries } = reply else {
-            return;
-        };
-        for entry in &entries {
-            if !self.json {
-                self.story.show(entry);
+    fn show(
+        &mut self,
+        batch: essorun_client::History,
+        gaps: Vec<essorun_client::computer::HistoryGap>,
+        through: Option<u64>,
+    ) {
+        let essorun_client::History { session, entries } = batch;
+        let mut gaps = gaps.into_iter().peekable();
+        let mut json_entries = Vec::new();
+        for entry in entries {
+            while gaps.peek().is_some_and(|gap| gap.last < entry.number) {
+                if self.json && !json_entries.is_empty() {
+                    screen::json(&Reply::History {
+                        session: session.clone(),
+                        entries: std::mem::take(&mut json_entries),
+                    });
+                }
+                self.tell(&format!("{}.", gaps.next().expect("peeked gap")));
             }
             self.shown = entry.number;
+            if self.json {
+                json_entries.push(entry);
+            } else {
+                self.story.show(&entry);
+            }
+        }
+        if self.json {
+            screen::json(&Reply::History {
+                session: session.clone(),
+                entries: json_entries,
+            });
+        }
+        for gap in gaps {
+            self.tell(&format!("{gap}."));
+        }
+        if let Some(through) = through {
+            self.shown = through;
+            self.newest = self.newest.max(session.newest);
         }
         self.state = session.state;
-        // Not all entries fit into one part.
         if self.shown < session.newest {
             self.state = SessionState::Working;
         }
     }
 
     fn is_over(&self) -> bool {
-        self.leave_after.is_some_and(|last| self.shown >= last) && story::is_at_rest(self.state)
+        self.leave_after.is_some_and(|last| self.shown >= last)
+            && (self.offline || story::is_at_rest(self.state))
     }
 
     fn tell(&mut self, text: &str) {
@@ -229,6 +285,14 @@ impl View<'_> {
             }
             Err(Trouble::Problem(problem)) => {
                 self.tell(&crate::sentence(&problem.to_string()));
+                Ok(true)
+            }
+            Err(
+                trouble @ (Trouble::Remote(_)
+                | Trouble::RemoteOnce { .. }
+                | Trouble::SavedRemote { .. }),
+            ) => {
+                self.tell(&crate::sentence(&trouble.to_string()));
                 Ok(true)
             }
             Err(trouble) => Err(trouble),
@@ -296,11 +360,11 @@ impl View<'_> {
         // Somebody else was faster, and this was meant as an answer.
         let is_number = text.trim().parse::<u64>().is_ok();
         if is_number && self.story.had_question() {
-            return Typed::Unclear(
+            return Typed::Unclear(format!(
                 "No question is open any more, so nothing was sent. If this is a message, use \
-                 \"essorun say\"."
-                    .into(),
-            );
+                 \"{} say\".",
+                self.line.invocation()
+            ));
         }
         Typed::Message
     }

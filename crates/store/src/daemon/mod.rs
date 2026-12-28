@@ -26,10 +26,11 @@ pub use news::Mark;
 mod programs;
 mod projects;
 mod recovery;
+mod remote;
 mod runs;
 mod sessions;
 
-use std::{path::Path, time::Duration};
+use std::{collections::HashSet, path::Path, time::Duration};
 
 use essorun_core::{
     api::{Moment, SessionState},
@@ -50,16 +51,18 @@ pub use messages::{Message, MessageEnd, Receipt, Said};
 pub use programs::Program;
 pub use projects::Removed;
 pub use recovery::{Reason, Recovery};
+pub use remote::{Blocked, CopyHead, Pairing};
 pub use runs::{Outcome, Retried, Run, RunChange, Target};
 pub use sessions::{Details, Planned, Started};
 
 /// Each step leads to the next version. A step that was once released is never
 /// changed.
-const STEPS: [&str; 4] = [
+const STEPS: [&str; 5] = [
     include_str!("tables-1.sql"),
     include_str!("tables-2.sql"),
     include_str!("tables-3.sql"),
     include_str!("tables-4.sql"),
+    include_str!("tables-5.sql"),
 ];
 
 /// The new state of a session, and why.
@@ -104,6 +107,7 @@ impl Change {
 
 pub struct DaemonStore {
     db: Connection,
+    unsaved_commands: HashSet<Id>,
     /// A deleted text can still be in the write-ahead file.
     text_left: bool,
     observer: Option<news::Observer>,
@@ -117,6 +121,7 @@ impl DaemonStore {
         Ok(Self {
             db,
             text_left,
+            unsaved_commands: HashSet::new(),
             observer: None,
         })
     }
@@ -129,6 +134,7 @@ impl DaemonStore {
         Ok(Self {
             db,
             text_left,
+            unsaved_commands: HashSet::new(),
             observer: None,
         })
     }
@@ -318,6 +324,137 @@ mod tests {
         INSERT INTO deleted_sessions VALUES ('0000000000000005');
         INSERT INTO programs VALUES ('0000000000000001', 'boot', 123, 456);
     "#;
+
+    #[test]
+    fn a_command_is_remembered_on_disk_or_refused_in_memory() {
+        use essorun_core::{
+            command::{NotSaved, SeenCommands},
+            keys::SigningKey,
+        };
+
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let mut store = DaemonStore::open(&file).unwrap();
+        let signer = SigningKey::random().signer();
+        let saved = Id::random();
+        let refused = Id::random();
+        assert_eq!(store.remember(&saved, signer), Ok(true));
+        store.db.pragma_update(None, "query_only", true).unwrap();
+        assert_eq!(store.remember(&refused, signer), Err(NotSaved));
+        store.db.pragma_update(None, "query_only", false).unwrap();
+        assert_eq!(store.remember(&refused, signer), Ok(false));
+        drop(store);
+        let mut store = DaemonStore::open(&file).unwrap();
+        assert_eq!(store.remember(&saved, signer), Ok(false));
+        assert_eq!(store.remember(&refused, signer), Ok(true));
+    }
+
+    #[test]
+    fn a_lost_command_counts_until_it_is_shown_and_a_running_one_after_that() {
+        use essorun_core::{command::SeenCommands, keys::SigningKey};
+
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let signer = SigningKey::random().signer();
+        let mut store = DaemonStore::open(&file).unwrap();
+        let (lost, done, running) = (Id::random(), Id::random(), Id::random());
+        store.remember(&lost, signer).unwrap();
+        store.remember(&done, signer).unwrap();
+        store.command_done(&done).unwrap();
+        for _ in 0..2 {
+            drop(store);
+            store = DaemonStore::open(&file).unwrap();
+            assert_eq!(store.lost_commands().unwrap(), 1);
+        }
+        store.remember(&running, signer).unwrap();
+        store.lost_commands_shown().unwrap();
+        assert_eq!(store.lost_commands().unwrap(), 1);
+        store.lost_commands_shown().unwrap();
+        assert_eq!(store.lost_commands().unwrap(), 0);
+        for id in [lost, done, running] {
+            assert_eq!(store.remember(&id, signer), Ok(false));
+        }
+    }
+
+    #[test]
+    fn remote_tables_upgrade_existing_sessions_and_track_state_changes() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let old = file::open(&file, &STEPS[..1]).unwrap();
+        old.execute_batch(FILLED).unwrap();
+        drop(old);
+        let mut store = DaemonStore::open(&file).unwrap();
+        let id = to_id("0000000000000003".into()).unwrap();
+        let counter = |store: &DaemonStore| {
+            store
+                .db
+                .query_row(
+                    "SELECT copy_number FROM sessions WHERE id = ?",
+                    [id.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let first = counter(&store);
+        assert!(first > 0);
+        store.rename(&id, "new title").unwrap();
+        assert_eq!(counter(&store), first + 1);
+        drop(store);
+        assert_eq!(counter(&DaemonStore::open(&file).unwrap()), first + 1);
+    }
+
+    #[test]
+    fn step_five_adds_copy_records_to_older_sessions() {
+        for version in [3, 4] {
+            let folder = tempfile::tempdir().unwrap();
+            let file = folder.path().join("daemon.db");
+            let old = file::open(&file, &STEPS[..3]).unwrap();
+            old.execute_batch(FILLED).unwrap();
+            drop(old);
+            drop(file::open(&file, &STEPS[..version]).unwrap());
+            let new = file::open(&file, &STEPS).unwrap();
+            let records = new
+            .query_row(
+                "SELECT count(*) FROM sessions WHERE copy_sent_entry = 0 AND copy_sent_state = 0",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+            assert_eq!(records, 4);
+            assert_eq!(
+                new.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                    .unwrap(),
+                5
+            );
+            let settings: String = new
+                .query_row(
+                    "SELECT project_settings FROM sessions WHERE key = 3",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<ProjectSettings>(&settings)
+                    .unwrap()
+                    .check
+                    .as_deref(),
+                Some("npm test")
+            );
+        }
+    }
+
+    #[test]
+    fn a_database_of_step_two_keeps_old_sessions_in_worktrees() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let old = file::open(&file, &STEPS[..2]).unwrap();
+        old.execute_batch(FILLED).unwrap();
+        assert!(old.prepare("SELECT new_worktree FROM sessions").is_err());
+        drop(old);
+        let store = DaemonStore::open(&file).unwrap();
+        let all = store.sessions(false).unwrap();
+        assert!(all.len() == 3 && all.iter().all(|one| one.new_worktree));
+    }
 
     #[test]
     fn a_database_without_jobs_is_brought_to_the_newest_version() {

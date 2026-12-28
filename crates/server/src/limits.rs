@@ -54,7 +54,8 @@ pub const REPLY_FRAMES: usize = 16;
 pub const REPLY_BYTES: usize = essorun_connection::limits::DATA + 4096;
 /// Bound the overhead of many small messages for one reader.
 pub const WAITING_FRAMES: usize = 32;
-/// Limit outstanding commands per device without storing their bodies.
+/// Limit outstanding commands from one device to one machine without storing
+/// their bodies. A machine that is off does not use up the places of others.
 pub const COMMANDS_PER_DEVICE: usize = 8;
 /// A live command must leave the server promptly.
 pub const COMMAND_LIFE: Duration = Duration::from_secs(30);
@@ -66,6 +67,8 @@ pub const WAL_ROOM: u64 = 1024 * 1024;
 pub const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// This allocated file can be freed for membership writes in an emergency.
 pub const DISK_RESERVE: u64 = 8 * 1024 * 1024;
+/// Give back only this much for one change, so that the next ones find some too.
+pub const RESERVE_PIECE: u64 = 1024 * 1024;
 /// Allocate the reserve without making an equally large memory buffer.
 pub const RESERVE_CHUNK: usize = 64 * 1024;
 /// Keep old WAL allocation modest so the free-space check stays meaningful.
@@ -74,6 +77,8 @@ pub const WAL_BYTES: i64 = 4 * 1024 * 1024;
 pub const COPY_WAL_LIMIT: u64 = 16 * 1024 * 1024;
 /// Keep each cleanup transaction short and leave the lock free between batches.
 pub const DELETE_BATCH: usize = 1000;
+/// Large entries end a batch sooner.
+pub const DELETE_BYTES: u64 = 16 * 1024 * 1024;
 pub const CLEANUP_PAUSE: Duration = Duration::from_millis(10);
 /// Retry a pending deletion once space or the checkpoint becomes available.
 pub const CLEANUP_RETRY: Duration = Duration::from_secs(1);

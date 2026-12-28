@@ -16,6 +16,9 @@ pub const PAGE_ROWS: usize = 200;
 pub const ENTRY: usize = 4 * 1024 * 1024;
 /// Room for a large entry with its page header, or a saved legacy membership page.
 pub const DATA: usize = CHANGE + SMALL;
+/// A full signed list must fit the daemon, the reader with the smaller bound.
+pub const MEMBERSHIP_READ_BYTES: usize = 16 * 1024 * 1024;
+pub const MEMBERSHIP_READ_LINKS: usize = 65_536;
 /// A pairing message fits in the same bound as an unknown peer.
 pub const PAIR: usize = SMALL - 1;
 /// Stop an unfinished proof quickly.

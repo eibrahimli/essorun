@@ -1,9 +1,9 @@
 //! The commands and their options. The comments are the help for the user.
 
-use std::path::PathBuf;
+use std::{net::SocketAddr, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand};
-use essorun_core::id::Id;
+use essorun_core::{id::Id, name::Name};
 
 /// Runs coding agents on this machine and lets you talk to them.
 ///
@@ -15,6 +15,9 @@ pub struct Arguments {
     /// Print JSON for other programs
     #[arg(long, global = true)]
     pub json: bool,
+    /// Use a machine from the signed list through the server
+    #[arg(long, global = true)]
+    pub machine: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -26,6 +29,17 @@ pub enum Command {
     Project(ProjectCommand),
     /// Start a session: a new workspace, an agent and your first message
     Start(Start),
+    /// List, retry, or forget saved requests
+    RetrySaved {
+        #[arg(value_parser = id)]
+        id: Option<Id>,
+        /// Ask before forgetting the saved text
+        #[arg(long)]
+        forget: bool,
+        /// Show saved requests for previous pairings or removed machines
+        #[arg(long)]
+        old: bool,
+    },
     /// List the sessions
     List {
         /// List the archived sessions instead
@@ -105,12 +119,69 @@ pub enum Command {
     Agents,
     /// Show whether everything is all right on this machine
     Status,
+    /// Set up a computer for use with a server
+    Setup(Setup),
+    /// List the machines in your signed list
+    Machines,
+    /// List the computers and phones in your signed list
+    Devices,
+    /// Add a machine or computer using its pairing code
+    #[command(subcommand)]
+    Add(AddMember),
+    /// Remove a device or machine from your signed list
+    Remove { name: String },
+    /// Delete the server copies of a machine that left the signed list
+    ForgetCopies {
+        #[arg(value_name = "MACHINE")]
+        name: String,
+    },
+    /// Replace the 24 recovery words
+    NewWords,
+    /// Forget a saved setup, pairing or list change on this computer
+    ForgetPending,
+    /// Pair this machine with a server and compare the six words
+    Pair {
+        #[arg(long, value_name = "ADDRESS:PORT")]
+        server: SocketAddr,
+        /// How your devices show this machine. Without it, its host name counts
+        #[arg(long, value_parser = |text: &str| Name::new(text))]
+        name: Option<Name>,
+    },
+    /// Forget the pairing on this machine. A computer still has to remove the
+    /// machine from the list of your devices
+    Unpair,
     /// Install the connectors, with which Essorun talks to the agents
     #[command(subcommand)]
     Connectors(ConnectorsCommand),
     /// Set up the program that runs in the background
     #[command(subcommand)]
     Daemon(DaemonCommand),
+}
+
+#[derive(Debug, Args)]
+pub struct Setup {
+    #[arg(long, value_name = "ADDRESS:PORT")]
+    pub server: SocketAddr,
+    /// How your devices show this computer. The host name is used by default
+    #[arg(long, value_parser = |text: &str| Name::new(text))]
+    pub name: Option<Name>,
+    /// Type the old recovery words and make a new start
+    #[arg(long, conflicts_with_all = ["join", "new_start"])]
+    pub with_words: bool,
+    /// Show a code for a connected computer to add this one
+    #[arg(long, conflicts_with = "new_start")]
+    pub join: bool,
+    /// Make a new start using the list and keys saved on this computer
+    #[arg(long)]
+    pub new_start: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AddMember {
+    /// Add a daemon that is waiting after essorun pair
+    Machine { code: String },
+    /// Add a computer that is waiting after essorun setup --join
+    Computer { code: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -329,6 +400,14 @@ mod tests {
     #[test]
     fn the_commands_fit_together() {
         Arguments::command().debug_assert();
+    }
+
+    #[test]
+    fn a_former_machine_is_the_subject_of_forget_copies() {
+        let args =
+            Arguments::try_parse_from(["essorun", "forget-copies", "Former machine"]).unwrap();
+        assert!(args.machine.is_none());
+        assert!(matches!(args.command, Command::ForgetCopies { name } if name == "Former machine"));
     }
 
     #[test]

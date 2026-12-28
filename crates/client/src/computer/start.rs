@@ -1,0 +1,449 @@
+use std::net::SocketAddr;
+
+use essorun_connection::{Frame, Kind, Role, login::WordCheck};
+use essorun_core::{
+    devices::{DeviceList, Kind as MemberKind, Known, Parts},
+    id::Id,
+    keys::DeviceKeys,
+    members::Change,
+    name::Name,
+    recovery::RecoveryKey,
+};
+use zeroize::Zeroizing;
+
+use super::{
+    Computer, Error,
+    vault::{Pending, Profile, Review, decode_change},
+    wire::{self, Links},
+};
+
+/// Which list a computer is preparing.
+pub enum StartMode<'a> {
+    First,
+    Again,
+    WithWords(&'a str),
+}
+
+/// The words stay in memory while the user saves and checks them.
+pub struct RecoveryCheck {
+    key: RecoveryKey,
+    check: WordCheck,
+}
+
+impl RecoveryCheck {
+    pub fn new() -> Result<Self, Error> {
+        Ok(Self {
+            key: RecoveryKey::random(),
+            check: WordCheck::new()?,
+        })
+    }
+
+    pub fn words(&self) -> Zeroizing<String> {
+        self.key.to_secret_words()
+    }
+
+    pub fn positions(&self) -> [usize; 3] {
+        self.check.positions()
+    }
+
+    pub fn matches(&self, answers: [&str; 3]) -> bool {
+        self.check.matches(&self.key, answers)
+    }
+
+    pub fn check(self, answers: [&str; 3]) -> Result<CheckedRecovery, Error> {
+        if !self.matches(answers) {
+            return Err(Error::WrongCheck);
+        }
+        Ok(CheckedRecovery(self.key))
+    }
+}
+
+pub struct CheckedRecovery(pub(super) RecoveryKey);
+
+pub struct StartDraft {
+    recovery: RecoveryCheck,
+    old: Option<DeviceList>,
+    address: SocketAddr,
+    known: Known,
+    keys: DeviceKeys,
+    source_complete: bool,
+    review: Review,
+    proposer: essorun_connection::Client,
+}
+
+impl StartDraft {
+    pub fn words(&self) -> Zeroizing<String> {
+        self.recovery.words()
+    }
+
+    pub fn positions(&self) -> [usize; 3] {
+        self.recovery.positions()
+    }
+
+    pub fn matches(&self, answers: [&str; 3]) -> bool {
+        self.recovery.matches(answers)
+    }
+
+    /// Whether all keys and names expected from the previous list were available.
+    pub fn source_complete(&self) -> bool {
+        self.source_complete
+    }
+
+    pub fn check(self, answers: [&str; 3]) -> Result<CheckedStart, Error> {
+        let words = self.recovery.check(answers)?;
+        let change = match &self.old {
+            Some(list) => list.start_again(&self.known, &self.keys.signing, &words.0)?,
+            None => DeviceList::start(&self.known, &self.keys.signing, &words.0)?,
+        };
+        let approval_words = wire::approval_words(&change);
+        let first = self.old.is_none();
+        let locally = change.letter_for(self.keys.id().signer);
+        let view = essorun_core::members::ServerView {
+            links: vec![change.link().to_bytes()],
+            letter: locally,
+            copy: Some(change.copy()),
+            ..Default::default()
+        };
+        // Keep the older main keys even if the server races ahead, or is missing
+        // the copy for the first link by the time the computer reconnects.
+        let list = DeviceList::started(&change, self.old.as_ref(), &self.keys, &view)?.list;
+        let candidate = Profile::new(self.address, self.known.id, &self.keys, &list);
+        Ok(CheckedStart {
+            candidate,
+            first,
+            change,
+            approval_words,
+            review: self.review,
+            proposer: self.proposer,
+        })
+    }
+}
+
+pub struct CheckedStart {
+    candidate: Profile,
+    first: bool,
+    change: Change,
+    approval_words: String,
+    review: Review,
+    proposer: essorun_connection::Client,
+}
+
+impl CheckedStart {
+    pub fn approval_words(&self) -> &str {
+        &self.approval_words
+    }
+}
+
+pub struct WaitingStart {
+    pub address: SocketAddr,
+    pub first: bool,
+    pub approval_words: String,
+}
+
+impl Computer {
+    pub async fn prepare_start(
+        &mut self,
+        address: SocketAddr,
+        name: Name,
+        mode: StartMode<'_>,
+    ) -> Result<StartDraft, Error> {
+        let prior = self.vault.review()?;
+        self.vault.reload()?;
+        if prior != self.vault.review()? {
+            self.switch_to = None;
+        }
+        if self.switch_to != Some(address) || !self.disposable_join() {
+            self.check_no_pending()?;
+        }
+        self.check_address(address)?;
+        let active = self
+            .vault
+            .state
+            .active
+            .as_ref()
+            .filter(|profile| profile.address == address);
+        if matches!(mode, StartMode::First) && active.is_some() {
+            return Err(Error::AlreadySetUp);
+        }
+        if matches!(mode, StartMode::Again) && active.is_none() {
+            return Err(Error::NotSetUp);
+        }
+        let keys = DeviceKeys::random();
+        let mut proposer = wire::connect(address, &keys.signing).await?;
+        wire::begin(&mut proposer, matches!(mode, StartMode::First)).await?;
+        let old = match mode {
+            StartMode::First => None,
+            StartMode::Again => {
+                let profile = active.ok_or(Error::NotSetUp)?;
+                Some(profile.list()?)
+            }
+            StartMode::WithWords(text) => {
+                let words = RecoveryKey::from_words(text)?;
+                let mut peer = wire::connect(address, &words.signing()).await?;
+                if peer.role() != Role::Words {
+                    return Err(if active.is_some() {
+                        Error::WrongSavedRecovery
+                    } else {
+                        Error::WrongRecovery
+                    });
+                }
+                let saved = wire::words_state(&mut peer).await?;
+                if let Some(profile) = active {
+                    let local = profile.list()?;
+                    let head = saved.head();
+                    if head.number() < local.number()
+                        && local.links(head.number() - 1).first() == Some(&head.to_bytes())
+                    {
+                        return Err(Error::OlderRecovery);
+                    }
+                }
+                Some(saved.restore(&words)?)
+            }
+        };
+        let source_complete = old.as_ref().is_none_or(DeviceList::is_complete);
+        let known = Known {
+            id: Id::random(),
+            device: keys.id(),
+            kind: MemberKind::Computer,
+            name,
+        };
+        Ok(StartDraft {
+            recovery: RecoveryCheck::new()?,
+            old,
+            address,
+            known,
+            keys,
+            source_complete,
+            review: self.vault.review()?,
+            proposer,
+        })
+    }
+
+    pub fn waiting_start(&self) -> Result<Option<WaitingStart>, Error> {
+        let Some(Pending::Start {
+            candidate,
+            change,
+            first,
+        }) = &self.vault.state.pending
+        else {
+            return Ok(None);
+        };
+        Ok(Some(WaitingStart {
+            address: candidate.address,
+            first: *first,
+            approval_words: wire::approval_words(&decode_change(change)?),
+        }))
+    }
+
+    pub async fn start(&mut self, start: CheckedStart) -> Result<(), Error> {
+        let _mutation = self.vault.mutation()?;
+        if self.vault.review()? != start.review {
+            return Err(Error::StaleReview);
+        }
+        if self.switch_to != Some(start.candidate.address) || !self.disposable_join() {
+            self.check_no_pending()?;
+        }
+        self.check_address(start.candidate.address)?;
+        let mut peer = start.proposer;
+        if let Err(error) = wire::begin(&mut peer, start.first).await {
+            if !matches!(error, Error::NoAnswer(_)) {
+                return Err(error);
+            }
+            // The approval socket may have idled out while the words were
+            // being written down. No proposal has been sent yet.
+            peer = wire::connect(start.candidate.address, &start.candidate.keys()?.signing).await?;
+            wire::begin(&mut peer, start.first).await?;
+        }
+        let mut next = self.vault.state.clone();
+        next.pending = Some(Pending::Start {
+            candidate: start.candidate,
+            change: start.change.to_bytes(),
+            first: start.first,
+        });
+        self.vault.save(next)?;
+        self.send_start(peer, start.change).await
+    }
+
+    /// Check the exact signed proposal that was saved before it was sent.
+    /// A false reply means the server did not show it on this connection.
+    pub async fn check_start(&mut self) -> Result<bool, Error> {
+        let _mutation = self.vault.mutation()?;
+        self.check_saved_start().await
+    }
+
+    async fn check_saved_start(&mut self) -> Result<bool, Error> {
+        let Some(Pending::Start {
+            candidate, change, ..
+        }) = &self.vault.state.pending
+        else {
+            return Ok(false);
+        };
+        let (candidate, change) = (candidate.clone(), decode_change(change)?);
+        let keys = candidate.keys()?;
+        let mut peer = wire::connect(candidate.address, &keys.signing).await?;
+        if !matches!(peer.role(), Role::Device | Role::Removed) {
+            return Ok(false);
+        }
+        let links = Links::read(&mut peer, 0).await?;
+        // Never replace an active local identity based on an unsigned role.
+        let list = candidate.list()?;
+        if list.members().name() != change.link().name() {
+            return Err(Error::LockedFile);
+        }
+        let followed = list.follow(&keys, &links.view(), Some(&change))?;
+        let removed = followed.removed_by.is_some();
+        if !removed && peer.role() != Role::Device {
+            return Err(Error::Protocol);
+        }
+        let mut candidate = candidate;
+        candidate.set_list(&followed.list);
+        self.activate(candidate)?;
+        if removed {
+            Err(Error::Removed)
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// Explicitly submit the saved, already checked proposal after a lost reply.
+    /// The caller should show the same six words again before calling this.
+    pub async fn resume_start(&mut self) -> Result<(), Error> {
+        let _mutation = self.vault.mutation()?;
+        if self.check_saved_start().await? {
+            return Ok(());
+        }
+        let Some(Pending::Start {
+            candidate,
+            change,
+            first,
+        }) = &self.vault.state.pending
+        else {
+            return Err(Error::NotSetUp);
+        };
+        let change = decode_change(change)?;
+        let mut peer = wire::connect(candidate.address, &candidate.keys()?.signing).await?;
+        wire::begin(&mut peer, *first).await?;
+        self.send_start(peer, change).await
+    }
+
+    async fn send_start(
+        &mut self,
+        peer: essorun_connection::Client,
+        change: Change,
+    ) -> Result<(), Error> {
+        let mut peer = peer;
+        let sent = wire::write(&mut peer, Frame::new(Kind::Start, change.to_bytes())).await;
+        drop(peer);
+        self.vault
+            .reload()
+            .map_err(|error| Error::Uncertain(Box::new(error)))?;
+        match self.check_saved_start().await {
+            Ok(true) => Ok(()),
+            Ok(false) => sent.and(Err(Error::Uncertain(Box::new(Error::Protocol)))),
+            Err(error @ (Error::Removed | Error::SavedRemotely(_))) => Err(error),
+            Err(error) => Err(Error::Uncertain(Box::new(error))),
+        }
+    }
+
+    pub(super) fn check_no_pending(&self) -> Result<(), Error> {
+        match self.vault.state.pending {
+            Some(Pending::Start { .. } | Pending::Join(_)) => Err(Error::PendingStart),
+            Some(Pending::Edit { .. }) => Err(Error::PendingEdit),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The result of checking a proposed server address with this computer's keys.
+pub struct AddressReview {
+    address: SocketAddr,
+    review: Review,
+    same_list: bool,
+    older: bool,
+}
+
+impl AddressReview {
+    pub fn same_list(&self) -> bool {
+        self.same_list
+    }
+
+    pub fn older(&self) -> bool {
+        self.older
+    }
+}
+
+impl Computer {
+    pub async fn review_address(&mut self, address: SocketAddr) -> Result<AddressReview, Error> {
+        self.vault.reload()?;
+        if !self.disposable_join() {
+            self.check_no_pending()?;
+        }
+        let profile = self.vault.state.active.as_ref().ok_or(Error::NotSetUp)?;
+        let keys = profile.keys()?;
+        let list = profile.list()?;
+        let mut peer = wire::connect(address, &keys.signing).await?;
+        let mut older = false;
+        let same_list = if matches!(peer.role(), Role::Device | Role::Removed) {
+            let from = list.number().saturating_sub(1);
+            let links = match Links::read(&mut peer, from).await {
+                Err(Error::Server(essorun_connection::Problem::Closed))
+                    if peer.role() == Role::Device =>
+                {
+                    wire::begin(&mut peer, false).await?;
+                    Links::read(&mut peer, from).await?
+                }
+                result => result?,
+            };
+            let view = links.view();
+            let present = list
+                .members()
+                .devices()
+                .iter()
+                .any(|entry| entry.device == keys.id());
+            if !present {
+                // A removed computer's list stops at its removal link.
+                view.links.last() == Some(&list.members().to_bytes())
+            } else {
+                match list.follow(&keys, &view, None) {
+                    Ok(followed) if followed.removed_by.is_some() => true,
+                    Ok(followed) if followed.parts == Parts::Good && view.letter.is_some() => true,
+                    Ok(_) => return Err(essorun_core::Refused::PartMissing.into()),
+                    Err(essorun_core::Refused::Older) => {
+                        older = true;
+                        true
+                    }
+                    Err(essorun_core::Refused::OtherMembers) => false,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        } else {
+            false
+        };
+        Ok(AddressReview {
+            address,
+            review: self.vault.review()?,
+            same_list,
+            older,
+        })
+    }
+
+    /// The caller has approved moving to this address. For another server,
+    /// preserve the old profile on disk until setup or pairing is complete.
+    pub fn accept_address(&mut self, review: AddressReview) -> Result<(), Error> {
+        let _mutation = self.vault.mutation()?;
+        if self.vault.review()? != review.review {
+            return Err(Error::StaleReview);
+        }
+        if review.same_list {
+            let mut next = self.vault.state.clone();
+            next.active.as_mut().ok_or(Error::NotSetUp)?.address = review.address;
+            if self.disposable_join() {
+                next.pending = None;
+            }
+            self.vault.save(next)?;
+        } else {
+            self.switch_to = Some(review.address);
+        }
+        Ok(())
+    }
+}

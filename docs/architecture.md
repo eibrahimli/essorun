@@ -56,8 +56,8 @@ The daemon groups row changes at most four times a second. Changes to the number
 essorun start --project my-app --agent codex "Fix the login bug"
 ```
 
-1. The tool signs and locks the command. The server passes it on.
-2. The daemon checks the signature. For a new worktree it creates a workspace from the newest version of the main branch ([decision 0021](decisions/0021-newest-main-branch.md)).
+1. On this machine the tool uses the daemon's private socket. A device using the server signs and locks the command and says how long it counts, up to 10 minutes.
+2. The daemon checks a remote command and saves its ID before doing the work. For a new worktree it creates a workspace from the newest version of the main branch ([decision 0021](decisions/0021-newest-main-branch.md)).
 3. In a new worktree it copies the ignored files that the project needs, such as `.env`, and runs the project's setup command, such as `npm install`, [in a sandbox](decisions/0019-commands-in-a-sandbox.md). The user sets both [on the machine](decisions/0018-project-settings-on-the-machine.md), not in the project. When it works in the project's folder, the daemon skips these steps.
 4. It starts the agent, saves every step, and sends locked copies to the server.
 5. When the agent asks something, the session shows "needs you" until you answer.
@@ -85,7 +85,7 @@ The commit holds what the agent changed and what you changed by hand while the a
 | The same happens in a normal session | A message that did not reach the agent yet is sent now. Every other message may have reached it, so it is never sent again by itself. The session is marked "interrupted", and its history and workspace stay |
 | The machine was off at the job's time | The job is skipped until its next time, and you are told. A job that runs only once stays visible, so you can run it now |
 | The check fails | The agent gets the error and tries again. After the last try the job is marked failed, and its work stays on its branch |
-| The connection drops | Every message has a number. Missing messages are sent again, and repeated ones are ignored |
+| The connection drops | The daemon continues the work it accepted. After reconnecting it also looks at commands that had just arrived, if they still count, and sends the answers and the missing history entries in order. If a device got no answer, it may need to check the session or job to see what happened |
 | The agent needs permission | The job waits for you without a time limit. Later runs of the same job are skipped, and you are told |
 | The disk is almost full | You are warned, and no new jobs start |
 

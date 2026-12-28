@@ -13,7 +13,7 @@ use essorun_agent::AgentKind;
 use essorun_core::{
     api::{
         AgentStatus, ChangeProject, Edit, Moment, NewSession, Problem, ProjectSettings, Reply,
-        Request, SessionInfo,
+        Request, SessionInfo, Status,
     },
     id::Id,
 };
@@ -41,6 +41,7 @@ const LONGEST_NAME: usize = 64;
 
 pub struct Daemon {
     pub(crate) hub: Arc<Hub>,
+    pub(crate) remote: crate::remote::Remote,
     /// The tasks of the sessions that had something to do since the start.
     sessions: Mutex<HashMap<Id, mpsc::Sender<Command>>>,
     tasks: Mutex<JoinSet<()>>,
@@ -66,6 +67,7 @@ impl Daemon {
     pub fn new(hub: Arc<Hub>) -> Arc<Self> {
         Arc::new(Self {
             hub,
+            remote: Default::default(),
             sessions: Mutex::default(),
             tasks: Mutex::default(),
             job_locks: Mutex::default(),
@@ -284,6 +286,35 @@ impl Daemon {
                 };
                 self.ask_session(&session, command).await
             }
+            Request::AnswerSaved {
+                session,
+                question,
+                choice,
+                ..
+            } => {
+                let selected = choice.clone();
+                let reply = self
+                    .ask_session(&session, |reply| Command::Answer {
+                        question,
+                        choice,
+                        reply,
+                    })
+                    .await;
+                if matches!(reply, Reply::Problem(Problem::QuestionGone)) {
+                    match self
+                        .hub
+                        .database
+                        .read(move |store| store.has_answer(&session, question, &selected))
+                        .await
+                    {
+                        Ok(true) => Reply::Done,
+                        Ok(false) => reply,
+                        Err(error) => other(error),
+                    }
+                } else {
+                    reply
+                }
+            }
             Request::Cancel { session } => {
                 let requested = Instant::now();
                 self.ask_session(&session, |reply| Command::Cancel {
@@ -375,7 +406,15 @@ impl Daemon {
     }
 
     async fn status(&self) -> Reply {
-        Reply::Status(self.hub.status(self.environment().await))
+        Reply::Status(self.status_with(self.environment().await))
+    }
+
+    pub(crate) fn status_with(&self, environment: Environment) -> Status {
+        let mut status = self.hub.status(environment);
+        let (server, warning) = self.remote.status();
+        status.server = server;
+        status.warnings.extend(warning);
+        status
     }
 
     pub(crate) async fn environment(&self) -> Environment {
@@ -595,6 +634,7 @@ impl Daemon {
             Ok(Started::New(session)) => {
                 point("session-saved");
                 log::session(&id, "started");
+                self.hub.news.tell(&id);
                 let _ = self.session(&id).send(Command::Go).await;
                 Reply::Session(session)
             }

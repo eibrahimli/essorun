@@ -1807,17 +1807,19 @@ fn retry_can_take_up_a_new_check_or_leave_out_a_removed_one() {
 #[test]
 fn a_run_that_says_checked_was_checked() {
     let jobs = Jobs::new(Some("! test -e broken"), json!({}));
-    let mut job = job("write new x\nwait 300");
+    let mut job = job("write new x\nask Ready to check?");
     job.check = true;
     jobs.add(&job);
     jobs.set_clock(15);
-    let run = jobs.wait_for(&job, RunState::Working);
+    let run = jobs.wait_for(&job, RunState::NeedsYou);
     let session = run.session.clone().unwrap();
+    let question = jobs.machine.wait_for_question(&session);
     // Another program of Git holds the branch for too long.
     let branch = run.branch.clone().unwrap();
     let lock = jobs.machine.project().join(".git/refs/heads");
     let lock = lock.join(format!("{branch}.lock"));
     std::fs::write(&lock, "").unwrap();
+    assert_eq!(jobs.machine.answer(&session, question, "yes"), Reply::Done);
     let run = jobs.wait_for(&job, RunState::Failed);
     assert_eq!(run.commit, None);
     jobs.machine.say(&session, "write broken x");

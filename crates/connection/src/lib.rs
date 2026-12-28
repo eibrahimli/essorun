@@ -7,7 +7,9 @@
 //! Login is Challenge (version, 32 random bytes), Proof (version, signer,
 //! signature), and Identity (role). Ping, Pong, and Begin have empty bodies.
 //! After Begin, use Start with a first change, or CatchUp with parts containing
-//! links and RestoreChange with a final change. The local terminal decides.
+//! links and RestoreChange with a final change. BeginStart takes one byte
+//! (0 for first-start and 1 for new-start) and requires that approval mode.
+//! The local terminal decides.
 //!
 //! A request gets Ok, Error (one problem byte), or Data. Wait for its reply
 //! before sending another. News may arrive between a request and its reply.
@@ -24,6 +26,7 @@
 //! restore applicant gets only the head number and hash from Links. WordsState
 //! takes an offset; Data contains a more flag and raw ServerState bytes.
 //! Change, LetIn, Confirm, Envelope and Entry take their core encodings.
+//! EntryBatch takes consecutive entries of one session and key, as parts.
 //! Confirmations gives a Page of signed confirmations.
 //!
 //! Offer and PairWelcome put the pairing slot ID before the sealed message.
@@ -33,13 +36,17 @@
 //! machine ID before that cursor. Each inventory row is a session ID, the last
 //! entry number and key name, then the state number and key name. Missing
 //! numbers and keys are zero. The machine also gets a first InventoryPage.
+//! A device can append byte 1 to Inventory to append two parts to each row:
+//! the locked state and its envelope. Either may be empty. SessionState
+//! distinguishes a recorded deletion from a missing state.
 //! Envelopes, Entries and SessionState name the machine and session. Envelopes
 //! then takes an optional 24-byte key cursor, and Entries takes an entry number.
 //! Both return Pages. SessionState returns the latest sealed state.
 //! Delete takes one session ID; Forget takes a former machine and session ID.
 //!
 //! MembersChanged gives the head number and hash. CopyChanged gives the machine
-//! and session to refresh. OnlineMachines gives the initial online machine IDs;
+//! and session to refresh. Presence gives the current list hash and the IDs of
+//! connected devices and confirmed, connected machines. OnlineMachines gives the initial online machine IDs;
 //! MachineChanged gives one machine ID and a byte for its new online status.
 
 mod client;
@@ -105,6 +112,7 @@ numbers!(Kind {
     Envelope = 27, Entry = 28, Delete = 29, Forget = 30,
     Inventory = 31, Envelopes = 32, Entries = 33, SessionState = 34,
     MembersChanged = 35, CopyChanged = 36, MachineChanged = 37, InventoryPage = 38, OnlineMachines = 39,
+    EntryBatch = 40, Presence = 41, BeginStart = 42,
 });
 
 numbers!(Role {
@@ -115,6 +123,7 @@ numbers!(Problem {
     Forbidden = 1, Invalid = 2, Busy = 3, MachineOff = 4, ListChanged = 5,
     DiskFull = 6, Gap = 7, Missing = 8, Deleted = 9, Closed = 10,
     OlderServer = 11, OlderClient = 12, Storage = 13, OlderState = 14,
+    MembershipFull = 15, PhoneRefreshLimit = 16,
 });
 
 impl Problem {
@@ -134,6 +143,12 @@ impl Problem {
             Self::OlderClient => "The client program is older than this server.",
             Self::Storage => "The server could not save the change.",
             Self::OlderState => "The server already has a newer state.",
+            Self::MembershipFull => {
+                "The membership history is full. Make a new start from a computer."
+            }
+            Self::PhoneRefreshLimit => {
+                "This phone has reached its daily limit for refreshing the list. Use a computer or try again later."
+            }
         }
     }
 }
@@ -144,8 +159,8 @@ impl Kind {
         match self {
             Challenge => 34,
             Proof => 98,
-            Identity | Error => 1,
-            Ping | Pong | Begin | Confirmations => 0,
+            Identity | Error | BeginStart => 1,
+            Ping | Pong | Begin | Confirmations | Presence => 0,
             Ok | TakeOffer | TakeWelcome | Delete => 16,
             Links | WordsState => 8,
             LetIn | Confirm | Envelope => limits::SMALL - 1,
@@ -154,12 +169,13 @@ impl Kind {
             Data => limits::DATA - 1,
             Command | Answer | ForwardCommand | ForwardAnswer => limits::COMMAND - 1,
             Entry => limits::ENTRY,
-            Forget | SessionState | CopyChanged | Inventory => 32,
+            Forget | SessionState | CopyChanged => 32,
+            Inventory => 33,
             Entries => 40,
             Envelopes => 56,
             MembersChanged => 40,
             MachineChanged => 17,
-            InventoryPage => limits::PAGE,
+            InventoryPage | EntryBatch => limits::PAGE,
             OnlineMachines => limits::SMALL,
         }
     }

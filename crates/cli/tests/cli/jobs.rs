@@ -391,6 +391,7 @@ fn removing_a_job_asks_only_people_and_defaults_to_keeping_the_work() {
         let server = std::thread::spawn(move || {
             let talk = |request: Value, reply: Value| {
                 let mut stream = eventually("the CLI connects", || listener.accept().ok()).0;
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();

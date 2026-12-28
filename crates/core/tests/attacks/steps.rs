@@ -93,6 +93,7 @@ pub fn order(from: &Person, to: &Id, sent: Moment) -> LockedCommand {
         from: from.signer(),
         to: to.clone(),
         sent,
+        lifetime_seconds: 600,
         request: Request::Status,
     };
     command.lock(&from.keys.signing, &from.list).unwrap()
@@ -117,6 +118,7 @@ pub fn obeys(machine: &Person, by: &essorun_core::keys::SigningKey) -> Result<()
         Id::random().as_str().as_bytes(),
         id,
         &NOW.0.to_be_bytes(),
+        &600_u16.to_be_bytes(),
         &machine.list.members().name().to_bytes(),
         br#""status""#,
     ]

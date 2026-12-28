@@ -54,7 +54,7 @@ use tokio::{
 
 fn private_folder() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
-    let folder = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
     fs::set_permissions(folder.path(), fs::Permissions::from_mode(0o700)).unwrap();
     folder
 }
@@ -309,6 +309,7 @@ async fn two_devices_two_machines_pair_relay_and_cut_off_a_removed_phone() {
             from: device.keys.id().signer,
             to: machine.known.id.clone(),
             sent: Moment::now(),
+            lifetime_seconds: 600,
             request: Request::Status,
         };
         let locked = request
@@ -813,6 +814,7 @@ async fn a_slow_machine_does_not_hold_up_other_clients() {
             from: members.owner.keys.id().signer,
             to: machine.known.id.clone(),
             sent: Moment::now(),
+            lifetime_seconds: 600,
             request: Request::Say {
                 files: Vec::new(),
                 id: Id::random(),
@@ -876,6 +878,15 @@ async fn wait_for_file(path: &Path) -> Vec<u8> {
 
 impl ChildServer {
     async fn start(folder: &Path, cut: &str) -> Self {
+        Self::start_with_restore(folder, cut, false).await
+    }
+
+    async fn start_with_restore(folder: &Path, cut: &str, restore: bool) -> Self {
+        match fs::remove_file(folder.join("address")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("could not clear the test address: {error}"),
+        }
         let log = fs::File::create(folder.join("fixture.log")).unwrap();
         let child = Process::new(std::env::current_exe().unwrap())
             .args([
@@ -886,6 +897,10 @@ impl ChildServer {
             ])
             .env("ESSORUN_FIXTURE_FOLDER", folder)
             .env("ESSORUN_FIXTURE_CUT", cut)
+            .env(
+                "ESSORUN_FIXTURE_RESTORE",
+                if restore { "yes" } else { "no" },
+            )
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
@@ -902,7 +917,13 @@ impl ChildServer {
 async fn server_in_child() {
     let folder = std::env::var_os("ESSORUN_FIXTURE_FOLDER").unwrap();
     let folder = Path::new(&folder);
-    let server = Server::bind(Config::for_tests(folder)).await.unwrap();
+    let config = Config::for_tests(folder);
+    let config = if std::env::var("ESSORUN_FIXTURE_RESTORE").as_deref() == Ok("yes") {
+        config.restoring()
+    } else {
+        config
+    };
+    let server = Server::bind(config).await.unwrap();
     let address = server.address().unwrap().to_string();
     fs::write(folder.join("address.tmp"), address).unwrap();
     fs::rename(folder.join("address.tmp"), folder.join("address")).unwrap();
@@ -1247,6 +1268,7 @@ async fn readable_content_is_absent_from_wire_database_side_files_and_log() {
         from: list.owner.keys.id().signer,
         to: machine.known.id.clone(),
         sent: Moment::now(),
+        lifetime_seconds: 600,
         request: Request::Say {
             files: Vec::new(),
             id: Id::random(),
@@ -1291,6 +1313,17 @@ async fn readable_content_is_absent_from_wire_database_side_files_and_log() {
             )
             .unwrap()
             .to_bytes();
+        if !repeated {
+            // The device is still listening when the machine reconnects.
+            drop(machine_peer);
+            machine_peer = connect(&machine.keys.signing).await;
+            ok(
+                &mut machine_peer,
+                Kind::Confirm,
+                list.list.confirm(&machine.known.id, &machine.keys.signing),
+            )
+            .await;
+        }
         ok(
             &mut machine_peer,
             Kind::Answer,
@@ -1467,6 +1500,228 @@ async fn a_new_start_keeps_old_copies_and_their_machine_identity() {
     );
 }
 
+#[tokio::test]
+async fn only_the_words_can_recover_a_backup_during_new_start() {
+    recover_during_new_start(true).await;
+}
+
+#[tokio::test]
+async fn only_the_words_can_reopen_a_server_closed_by_mistake() {
+    recover_during_new_start(false).await;
+}
+
+async fn words_state(peer: &mut Client) -> ServerState {
+    let mut bytes = Vec::new();
+    loop {
+        let frame = ask(peer, Kind::WordsState, (bytes.len() as u64).to_be_bytes()).await;
+        assert_eq!(frame.kind, Kind::Data, "{frame:?}");
+        let (more, page) = frame.body.split_first().unwrap();
+        bytes.extend(page);
+        if *more == 0 {
+            return ServerState::from_bytes(&bytes).unwrap();
+        }
+    }
+}
+
+async fn recover_during_new_start(from_backup: bool) {
+    use essorun_connection::Role;
+    use essorun_core::envelope::{SessionEnvelope, SessionKeys};
+
+    let live = private_folder();
+    let backup = private_folder();
+    let mut running = Running::start(live.path()).await;
+    let mut members = Members::start(live.path(), &running).await;
+    let mut owner = members.owner.connect(running.address).await;
+    let machine = Person::new(MemberKind::Machine);
+    members.add(&mut owner, &machine).await;
+    let mut writer = members.ready(&machine, running.address).await;
+    let session = Id::random();
+    let key = SessionKey::new(&members.list, &session, &machine.keys.signing).unwrap();
+    ok(&mut writer, Kind::Envelope, key.envelope().to_bytes()).await;
+    for (number, text) in [(1, TEXT), (2, "written after the backup")] {
+        let entry = SealedEntry::lock(
+            &key,
+            EntryKind::Entry,
+            number,
+            text.as_bytes(),
+            &members.list,
+            &machine.keys.signing,
+        )
+        .unwrap();
+        ok(&mut writer, Kind::Entry, entry.to_bytes()).await;
+        if number == 1 && from_backup {
+            snapshot(live.path(), backup.path());
+        }
+    }
+    // The recovery device gets only the 24 words.
+    let words = RecoveryKey::from_words(&members.words.to_secret_words()).unwrap();
+    let old_owner = members.owner.keys.id().signer;
+    let former_machine = machine.known.id.clone();
+    let old_head = members.list.members().name();
+    drop((owner, writer, members, machine, key));
+    running.task.abort();
+    let _ = (&mut running.task).await;
+    drop(running);
+
+    let folder = if from_backup {
+        backup.path()
+    } else {
+        live.path()
+    };
+    let server = ChildServer::start_with_restore(folder, "", from_backup).await;
+    if from_backup {
+        let mut recovery = Client::connect(server.1, &words.signing()).await.unwrap();
+        problem(
+            &mut recovery,
+            Kind::WordsState,
+            0u64.to_be_bytes(),
+            Problem::Closed,
+        )
+        .await;
+        tokio::time::sleep(crate::limits::WORDS_WINDOW - crate::limits::WORDS_PAUSE).await;
+    }
+    let mut restore = admin(folder, "restore").await;
+    assert!(line(&mut restore).await.contains("Waiting"));
+    let mut recovery = Client::connect(server.1, &words.signing()).await.unwrap();
+    assert_eq!(recovery.role(), Role::Words);
+    problem(
+        &mut recovery,
+        Kind::WordsState,
+        0u64.to_be_bytes(),
+        Problem::Closed,
+    )
+    .await;
+    drop(restore);
+
+    let new_owner = Person::new(MemberKind::Computer);
+    let new_words = RecoveryKey::random();
+    let mut accepted = None;
+    for consent in [b"no\n".as_slice(), b"yes\n"] {
+        // The abandoned restore may still be closing its local socket.
+        let mut local = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let mut local = admin(folder, "new-start").await;
+                let message = line(&mut local).await;
+                if message.contains("Waiting for a device") {
+                    break local;
+                }
+                assert!(message.contains("already waiting"), "{message}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved = words_state(&mut recovery).await;
+        assert_eq!(saved.head().name(), old_head);
+        for kind in [Kind::LetIn, Kind::Links, Kind::Inventory] {
+            let body = if kind == Kind::Links {
+                vec![0; 8]
+            } else {
+                Vec::new()
+            };
+            problem(&mut recovery, kind, body, Problem::Closed).await;
+        }
+        let mut stranger = Person::new(MemberKind::Computer).connect(server.1).await;
+        assert_eq!(stranger.role(), Role::Unknown);
+        problem(
+            &mut stranger,
+            Kind::WordsState,
+            0u64.to_be_bytes(),
+            Problem::Closed,
+        )
+        .await;
+        let old = saved.restore(&words).unwrap();
+        let change = old
+            .start_again(&new_owner.known, &new_owner.keys.signing, &new_words)
+            .unwrap();
+        let fingerprint = login::approval_words(change.link().to_bytes());
+        let mut proposer = new_owner.connect(server.1).await;
+        ok(&mut proposer, Kind::Begin, []).await;
+        let body = change.to_bytes();
+        let proposed =
+            tokio::spawn(async move { proposer.ask(Frame::new(Kind::Start, body)).await });
+        assert!(line(&mut local).await.contains(&fingerprint));
+        assert!(line(&mut local).await.starts_with("Type yes"));
+        local.get_mut().write_all(consent).await.unwrap();
+        if consent == b"no\n" {
+            assert!(line(&mut local).await.starts_with("Declined."));
+            // Even before the local terminal disconnects, the next page is closed.
+            problem(
+                &mut recovery,
+                Kind::WordsState,
+                1u64.to_be_bytes(),
+                Problem::Closed,
+            )
+            .await;
+            assert_eq!(
+                proposed.await.unwrap().unwrap(),
+                Frame::problem(Problem::Forbidden)
+            );
+            let mut status = admin(folder, "status").await;
+            assert_eq!(line(&mut status).await, "Closed for restore.\n");
+        } else {
+            assert!(line(&mut local).await.starts_with("Saved."));
+            assert!(proposed.await.unwrap().is_err());
+            accepted = Some(change);
+        }
+    }
+    drop(server); // SIGKILL, followed by a normal run.
+    let reopened = ChildServer::start(folder, "").await;
+    let mut status = admin(folder, "status").await;
+    assert_eq!(
+        line(&mut status).await,
+        "Ready. Link 1. 1 devices, 0 machines.\n"
+    );
+    let mut new_recovery = Client::connect(reopened.1, &new_words.signing())
+        .await
+        .unwrap();
+    let saved = words_state(&mut new_recovery).await;
+    assert_eq!(
+        saved.role(old_owner),
+        Some(essorun_core::members::Role::Removed)
+    );
+    let recovered = DeviceList::started(
+        &accepted.unwrap(),
+        None,
+        &new_owner.keys,
+        &saved.view(new_owner.keys.id().signer, 0),
+    )
+    .unwrap()
+    .list;
+    let mut owner = new_owner.connect(reopened.1).await;
+    assert_eq!(owner.role(), Role::Device);
+    let place = [
+        former_machine.as_str().as_bytes(),
+        session.as_str().as_bytes(),
+    ]
+    .concat();
+    let envelopes = ask(&mut owner, Kind::Envelopes, place.clone()).await;
+    let mut envelopes = Page::read(&envelopes.body).unwrap();
+    let envelope = SessionEnvelope::from_bytes(envelopes.next_row().unwrap().unwrap()).unwrap();
+    let keys = SessionKeys::new(&recovered, &former_machine, &session, &[envelope]).unwrap();
+    let entries = ask(
+        &mut owner,
+        Kind::Entries,
+        [place.as_slice(), &[0; 8]].concat(),
+    )
+    .await;
+    let mut entries = Page::read(&entries.body).unwrap();
+    let mut read = |number| {
+        entries.next_row().unwrap().map(|bytes| {
+            let sealed = SealedEntry::from_bytes(bytes).unwrap();
+            keys.open_entry(&sealed, number, &mut None).unwrap()
+        })
+    };
+    assert_eq!(read(1).unwrap(), TEXT.as_bytes());
+    assert_eq!(
+        read(2).as_deref(),
+        (!from_backup).then_some(b"written after the backup".as_slice())
+    );
+    assert!(read(3).is_none());
+}
+
 mod repairs;
 
 mod second_review;
+
+mod third_review;

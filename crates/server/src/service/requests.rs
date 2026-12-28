@@ -46,9 +46,10 @@ impl Service {
         frame: Frame,
     ) -> Result<Option<Frame>, Problem> {
         use Kind::{
-            Answer, Begin, CatchUp, Change, Command, Confirm, Confirmations, Delete, Entries,
-            Entry, Envelope, Envelopes, Forget, Inventory, LetIn, Links, Offer, PairWelcome, Ping,
-            Pong, RestoreChange, SessionState, Start, TakeOffer, TakeWelcome, WordsState,
+            Answer, Begin, BeginStart, CatchUp, Change, Command, Confirm, Confirmations, Delete,
+            Entries, Entry, EntryBatch, Envelope, Envelopes, Forget, Inventory, LetIn, Links,
+            Offer, PairWelcome, Ping, Pong, Presence, RestoreChange, SessionState, Start,
+            TakeOffer, TakeWelcome, WordsState,
         };
         let result = if frame.kind == Ping {
             self.peers
@@ -59,22 +60,40 @@ impl Service {
             None
         } else if frame.kind == Pong {
             None
-        } else if frame.kind == Begin {
+        } else if matches!(frame.kind, Begin | BeginStart) {
             if matches!(access, Access::Machine(_) | Access::Words) {
                 return Err(Problem::Forbidden);
             }
-            empty(&frame.body)?;
+            let mode = match (frame.kind, frame.body.as_slice()) {
+                (Begin, []) => None,
+                (BeginStart, [0]) => Some(StartMode::First),
+                (BeginStart, [1]) => Some(StartMode::New),
+                _ => return Err(Problem::Invalid),
+            };
             let approval = self
                 .approval
                 .as_ref()
-                .filter(|a| Instant::now() < a.until && !a.declined.contains(&signer))
+                .filter(|a| {
+                    Instant::now() < a.until
+                        && !a.declined.contains(&signer)
+                        && mode.is_none_or(|mode| a.mode == mode)
+                })
                 .ok_or(Problem::Forbidden)?;
             self.peers.get_mut(&peer).unwrap().setup = Some(approval.ticket);
             Some(done())
         } else if setup && matches!(frame.kind, Start | CatchUp | RestoreChange) {
             return self.setup_request(peer, signer, frame);
         } else if self.restoring {
-            if setup && frame.kind == Links {
+            if matches!(access, Access::Words)
+                && frame.kind == WordsState
+                && self.approval.as_ref().is_some_and(|approval| {
+                    approval.mode == StartMode::New
+                        && Instant::now() < approval.until
+                        && !approval.show.is_closed()
+                })
+            {
+                Some(data(self.db.words_page(number(&frame.body)?)?))
+            } else if setup && frame.kind == Links {
                 if matches!(access, Access::Device(_)) {
                     Some(data(self.links(signer, &frame.body, true)?))
                 } else {
@@ -131,8 +150,22 @@ impl Service {
                     empty(&frame.body)?;
                     Some(data(self.db.confirmations()?))
                 }
+                (Access::Device(_), Presence) => {
+                    empty(&frame.body)?;
+                    let mut online = self.saved()?.head().name().to_bytes().to_vec();
+                    for peer in self.peers.values() {
+                        match &peer.access {
+                            Access::Device(id) => online.extend_from_slice(id.as_str().as_bytes()),
+                            Access::Machine(id) if peer.confirmed.is_some() => {
+                                online.extend_from_slice(id.as_str().as_bytes());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(data(online))
+                }
                 (Access::Unknown, Offer) => {
-                    self.offer(signer, self.sockets[&peer].address, frame.body)?;
+                    self.offer(signer, self.sockets[&peer].group(), frame.body)?;
                     Some(done())
                 }
                 (Access::Device(_), TakeOffer | PairWelcome) => Some(self.welcome(signer, frame)?),
@@ -164,6 +197,25 @@ impl Service {
                     }
                     Some(done())
                 }
+                (Access::Machine(id), EntryBatch) => {
+                    let mut fields = Fields::new(&frame.body);
+                    let mut entries = Vec::new();
+                    while !fields.rest().is_empty() {
+                        if entries.len() == wire::PAGE_ROWS {
+                            return Err(Problem::Invalid);
+                        }
+                        let bytes = fields.part()?;
+                        let entry = SealedEntry::from_bytes(bytes).map_err(refused)?;
+                        entry
+                            .own_number(&signer, &entry.session, essorun_core::entry::Kind::Entry)
+                            .map_err(refused)?;
+                        entries.push((entry, bytes));
+                    }
+                    let (first, _) = entries.first().ok_or(Problem::Invalid)?;
+                    self.db.append_entries(id, &entries, frame.body.len())?;
+                    self.copy_news(id, &first.session);
+                    Some(done())
+                }
                 (Access::Machine(machine), Delete) => {
                     let session = only_id(&frame.body)?;
                     self.delete(machine, &session)?;
@@ -193,12 +245,17 @@ impl Service {
                     Some(done())
                 }
                 (Access::Machine(machine), Inventory) => {
-                    Some(data(self.inventory(machine, &frame.body)?))
+                    Some(data(self.inventory(machine, &frame.body, false)?))
                 }
                 (Access::Device(_) | Access::LetIn, Inventory) => {
                     let mut fields = Fields::new(&frame.body);
                     let machine = fields.id()?;
-                    Some(data(self.inventory(&machine, fields.rest())?))
+                    let mut cursor = fields.rest();
+                    let with_state = matches!(cursor.len(), 1 | 17) && cursor.last() == Some(&1);
+                    if with_state {
+                        cursor = &cursor[..cursor.len() - 1];
+                    }
+                    Some(data(self.inventory(&machine, cursor, with_state)?))
                 }
                 (
                     Access::Device(_) | Access::LetIn | Access::Machine(_),
@@ -275,6 +332,7 @@ impl Service {
                     current.map_or_else(|| original.clone(), |stage| stage.state.clone());
                 let head = stage.head().name();
                 stage.catch_up(&links).map_err(refused)?;
+                crate::db::check_history_size(&stage)?;
                 if stage.head().name() != head {
                     let used = current.map_or(0, |stage| stage.used) + frame.body.len();
                     if used > limits::STAGED_BYTES {
@@ -326,6 +384,7 @@ impl Service {
                 device_kind(&state, signer)?;
                 check_final_page(&draft)?;
                 state.apply(&frame.body).map_err(refused)?;
+                crate::db::check_history_size(&state)?;
                 let kind = device_kind(&state, signer)?;
                 self.show_proposal(peer, state, kind)?;
                 Ok(None)
@@ -365,7 +424,7 @@ impl Service {
         }
         check_final_page(&change)?;
         state.apply(bytes).map_err(refused)?;
-        self.db.save_members(&state, false, false)?;
+        self.db.save_link(&state, false, false)?;
         self.changes.push_back((now, signer));
         self.members = Some(state);
         self.fence(false);
@@ -393,7 +452,12 @@ impl Service {
         Ok(())
     }
 
-    fn offer(&mut self, signer: Signer, address: IpAddr, body: Vec<u8>) -> Result<(), Problem> {
+    pub(super) fn offer(
+        &mut self,
+        signer: Signer,
+        address: IpAddr,
+        body: Vec<u8>,
+    ) -> Result<(), Problem> {
         let mut fields = Fields::new(&body);
         let slot = fields.id()?;
         let offer = fields.rest();
@@ -515,7 +579,7 @@ impl Service {
         if self
             .routes
             .values()
-            .filter(|route| route.signer == signer)
+            .filter(|route| route.signer == signer && route.machine == machine)
             .count()
             >= limits::COMMANDS_PER_DEVICE
         {
@@ -583,14 +647,14 @@ impl Service {
         Ok(())
     }
 
-    fn inventory(&self, machine: &Id, cursor: &[u8]) -> Result<Vec<u8>, Problem> {
+    fn inventory(&self, machine: &Id, cursor: &[u8], with_state: bool) -> Result<Vec<u8>, Problem> {
         let after = if cursor.is_empty() {
             None
         } else {
             Some(only_id(cursor)?)
         };
         self.db
-            .inventory(machine, after.as_ref().map_or("", Id::as_str))
+            .inventory(machine, after.as_ref().map_or("", Id::as_str), with_state)
     }
 
     fn copy(&self, access: &Access, frame: Frame) -> Result<Vec<u8>, Problem> {

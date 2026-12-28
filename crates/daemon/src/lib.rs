@@ -43,6 +43,7 @@ mod news;
 mod own_group;
 mod own_memory;
 mod places;
+mod remote;
 mod session;
 mod short_visit;
 #[cfg(debug_assertions)]
@@ -217,9 +218,11 @@ async fn run() -> Result<(), Error> {
     daemon::clean_temp(&hub).await;
     let listener = line::open(&hub.folders.socket()).map_err(Error::Line)?;
     let daemon = Daemon::new(hub.clone());
+    daemon.remote.tell_lost_commands(&hub).await;
     daemon.resume(recovery).await;
     let devices = tokio::spawn(line::serve(daemon.clone(), listener));
     let jobs = tokio::spawn(jobs::keep_time(daemon.clone()));
+    let remote = tokio::spawn(remote::run(daemon.clone()));
     let environment = {
         let daemon = daemon.clone();
         tokio::spawn(async move { daemon.watch_environment().await })
@@ -244,6 +247,7 @@ async fn run() -> Result<(), Error> {
     let _ = environment.await;
     let _ = counts.await;
     daemon.finish().await;
+    remote.abort();
     devices.abort();
     let _ = std::fs::remove_file(hub.folders.socket());
     log::line("stopped");

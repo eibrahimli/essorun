@@ -1,0 +1,431 @@
+use std::{fs::Permissions, os::unix::fs::PermissionsExt, path::Path};
+
+use essorun_client::computer::{Computer, Error, SeenItem, SeenSession, StartMode};
+use essorun_core::{id::Id, name::Name};
+use essorun_server::{Config, Server};
+use tempfile::{Builder, TempDir};
+
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+};
+
+fn tempdir() -> std::io::Result<TempDir> {
+    Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+}
+#[cfg(target_os = "macos")]
+fn isolated_keychain() -> (
+    essorun_client::computer::TestKeychain,
+    essorun_client::computer::TestKeychainGuard,
+) {
+    use essorun_client::computer::{TestKeychain, use_test_keychain};
+    let keychain = TestKeychain::new(Path::new("/tmp")).unwrap();
+    let scope = use_test_keychain(keychain.path());
+    (keychain, scope)
+}
+
+async fn admin(folder: &Path, command: &str) -> BufReader<UnixStream> {
+    let mut socket = BufReader::new(
+        UnixStream::connect(folder.join("server.sock"))
+            .await
+            .unwrap(),
+    );
+    socket
+        .get_mut()
+        .write_all(command.as_bytes())
+        .await
+        .unwrap();
+    assert!(line(&mut socket).await.starts_with("Waiting for a device"));
+    socket
+}
+
+async fn line(socket: &mut BufReader<UnixStream>) -> String {
+    let mut text = String::new();
+    assert_ne!(socket.read_line(&mut text).await.unwrap(), 0);
+    text
+}
+
+#[tokio::test]
+async fn setup_checks_words_and_confirms_the_saved_list_after_the_server_disconnects() {
+    #[cfg(target_os = "macos")]
+    let (_keychain, _scope) = isolated_keychain();
+    let server_folder = tempdir().unwrap();
+    let computer_folder = tempdir().unwrap();
+    let server = Server::bind(Config::for_tests(server_folder.path()))
+        .await
+        .unwrap();
+    let address = server.address().unwrap();
+    let running = tokio::spawn(server.run());
+    let mut terminal = admin(server_folder.path(), "first-start\n").await;
+    let mut computer = Computer::open(computer_folder.path()).unwrap();
+    let draft = computer
+        .prepare_start(address, Name::new("Office").unwrap(), StartMode::First)
+        .await
+        .unwrap();
+    assert!(matches!(draft.check(["wrong"; 3]), Err(Error::WrongCheck)));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), line(&mut terminal))
+            .await
+            .is_err()
+    );
+
+    let draft = computer
+        .prepare_start(address, Name::new("Office").unwrap(), StartMode::First)
+        .await
+        .unwrap();
+    let words = draft.words();
+    let answers = draft
+        .positions()
+        .map(|pos| words.split_whitespace().nth(pos - 1).unwrap());
+    let start = draft.check(answers).unwrap();
+    let six = start.approval_words().to_owned();
+    let (result, ()) = tokio::join!(computer.start(start), async {
+        assert!(line(&mut terminal).await.contains(&six));
+        assert!(line(&mut terminal).await.starts_with("Type yes"));
+        terminal.get_mut().write_all(b"yes\n").await.unwrap();
+        assert!(line(&mut terminal).await.starts_with("Saved."));
+    });
+    result.unwrap();
+    let (machine, session) = (Id::random(), Id::random());
+    let first = SeenItem {
+        number: 1,
+        text: [17; 32],
+    };
+    let second = SeenItem {
+        number: 2,
+        text: [25; 32],
+    };
+    computer
+        .remember(
+            &machine,
+            &session,
+            SeenSession {
+                entries: [(first.number, first.text)].into(),
+                state: Some(first),
+            },
+        )
+        .unwrap();
+    computer
+        .remember(
+            &machine,
+            &session,
+            SeenSession {
+                entries: [(second.number, second.text)].into(),
+                state: Some(second),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        computer.remember(
+            &machine,
+            &session,
+            SeenSession {
+                entries: [(first.number, second.text)].into(),
+                state: None,
+            }
+        ),
+        Err(Error::Refused(essorun_core::Refused::Conflict(1)))
+    ));
+    drop(computer);
+    let mut computer = Computer::open(computer_folder.path()).unwrap();
+    let (seen, newest) = computer.recall(&machine, &session, 1..=2).unwrap();
+    assert_eq!(newest, 2);
+    assert_eq!(
+        seen.entries,
+        [(first.number, first.text), (second.number, second.text)].into()
+    );
+    assert_eq!(seen.state, Some(second));
+    let members = computer.members().await.unwrap();
+    let office = members.devices.first().unwrap();
+    assert_eq!(office.name.as_str(), "Office");
+    assert!(office.online && office.confirmed);
+
+    for file in std::fs::read_dir(computer_folder.path().join("private")).unwrap() {
+        let path = file.unwrap().path();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let bytes = std::fs::read(path).unwrap();
+        assert!(
+            !bytes
+                .windows(words.len())
+                .any(|part| part == words.as_bytes())
+        );
+        assert!(!bytes.windows(6).any(|part| part == b"Office"));
+    }
+    record_recovery_access(address, &words).await;
+    let snapshot = computer.members().await.unwrap();
+    assert_eq!(snapshot.recovery_uses.len(), 1);
+    assert_eq!(snapshot.recovery_uses[0].number, 1);
+    computer.mark_shown(&snapshot, false).unwrap();
+    let mut computer = Computer::open(computer_folder.path()).unwrap();
+    assert!(computer.members().await.unwrap().recovery_uses.is_empty());
+
+    use essorun_client::computer::EditOutcome;
+    use essorun_core::devices::Kind;
+    let guest_folder = tempdir().unwrap();
+    let mut guest = Computer::open(guest_folder.path()).unwrap();
+    let offer = guest
+        .offer_computer(address, Name::new("Guest").unwrap())
+        .await
+        .unwrap();
+    let offered = computer
+        .read_offer(&offer.code, Kind::Computer)
+        .await
+        .unwrap();
+    let EditOutcome::Added { words } = computer.add(offered).await.unwrap() else {
+        panic!("expected a welcome receipt");
+    };
+    drop(computer);
+    let mut computer = Computer::open(computer_folder.path()).unwrap();
+    let saved = computer.check_edit(false).await.unwrap().unwrap();
+    assert!(matches!(&saved, EditOutcome::Added { words: before } if before == &words));
+    let welcome =
+        tokio::time::timeout(std::time::Duration::from_secs(8), guest.wait_for_computer())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(welcome.words(), words);
+    guest.join_computer(welcome).await.unwrap();
+    computer.acknowledge_edit(&saved).unwrap();
+    let members = computer.members().await.unwrap();
+    assert_eq!(members.devices.len(), 2);
+    assert!(members.devices.iter().all(|member| member.confirmed));
+    running.abort();
+}
+
+async fn record_recovery_access(address: std::net::SocketAddr, words: &str) {
+    use essorun_connection::{Client, Frame, Kind};
+    use essorun_core::{keys::DeviceKeys, members::ServerState, recovery::RecoveryKey};
+    let words = RecoveryKey::from_words(words).unwrap();
+    let mut peer = Client::connect(address, &words.signing()).await.unwrap();
+    let frame = peer
+        .ask(Frame::new(Kind::WordsState, 0u64.to_be_bytes().into()))
+        .await
+        .unwrap();
+    assert_eq!(frame.kind, Kind::Data);
+    assert_eq!(frame.body[0], 0);
+    let state = ServerState::from_bytes(&frame.body[1..]).unwrap();
+    let let_in = state
+        .ask_to_be_let_in(&words, &Id::random(), DeviceKeys::random().id().signer)
+        .unwrap();
+    assert_eq!(
+        peer.ask(Frame::new(Kind::LetIn, let_in))
+            .await
+            .unwrap()
+            .kind,
+        Kind::Ok
+    );
+}
+
+#[test]
+fn the_private_folder_cannot_be_a_link() {
+    let folder = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    std::os::unix::fs::symlink(other.path(), folder.path().join("private")).unwrap();
+    assert!(Computer::open(folder.path()).is_err());
+    assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn an_open_handle_does_not_lock_out_another_reader() {
+    let folder = tempdir().unwrap();
+    let _first = Computer::open(folder.path()).unwrap();
+    Computer::open(folder.path()).unwrap();
+}
+
+#[tokio::test]
+async fn a_wrong_address_does_not_keep_an_unsent_offer() {
+    #[cfg(target_os = "macos")]
+    let (_keychain, _scope) = isolated_keychain();
+    use tokio::net::TcpListener;
+
+    let folder = tempdir().unwrap();
+    let server_folder = tempdir().unwrap();
+    let server = Server::bind(Config::for_tests(server_folder.path()))
+        .await
+        .unwrap();
+    let address = server.address().unwrap();
+    let running = tokio::spawn(server.run());
+    let unused = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let wrong = unused.local_addr().unwrap();
+    drop(unused);
+    let name = Name::new("Office").unwrap();
+    let mut computer = Computer::open(folder.path()).unwrap();
+    assert!(matches!(
+        computer.offer_computer(wrong, name.clone()).await,
+        Err(Error::Offline(_))
+    ));
+    assert!(computer.offer_computer(address, name.clone()).await.is_ok());
+    assert_eq!(computer.joining(), Some((address, &name)));
+    running.abort();
+}
+
+#[tokio::test]
+async fn setup_only_generates_words_when_the_server_is_ready_for_the_proposal() {
+    let folder = tempdir().unwrap();
+    let server_folder = tempdir().unwrap();
+    let server = Server::bind(Config::for_tests(server_folder.path()))
+        .await
+        .unwrap();
+    let address = server.address().unwrap();
+    let running = tokio::spawn(server.run());
+    let mut computer = Computer::open(folder.path()).unwrap();
+    assert!(matches!(
+        computer
+            .prepare_start(address, Name::new("Office").unwrap(), StartMode::First)
+            .await,
+        Err(Error::ApprovalNeeded { first: true })
+    ));
+    running.abort();
+}
+
+#[tokio::test]
+async fn a_cut_after_start_keeps_the_proposal_without_sending_it_again() {
+    #[cfg(target_os = "macos")]
+    let (_keychain, _scope) = isolated_keychain();
+    use essorun_connection::{Frame, Kind, Reader, Role, State, login, write};
+    use tokio::net::TcpListener;
+
+    let folder = tempdir().unwrap();
+    let socket = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = socket.local_addr().unwrap();
+    let fake = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        for attempt in 0..2 {
+            let (stream, _) = socket.accept().await.unwrap();
+            let (read, mut send) = stream.into_split();
+            let mut read = Reader::new(read);
+            let mut challenge = login::VERSION.to_be_bytes().to_vec();
+            challenge.extend(login::challenge().unwrap());
+            write(&mut send, &Frame::new(Kind::Challenge, challenge))
+                .await
+                .unwrap();
+            let proof = read.read(State::Small).await.unwrap();
+            assert_eq!(proof.kind, Kind::Proof);
+            captured.extend(proof.body);
+            write(
+                &mut send,
+                &Frame::new(Kind::Identity, vec![Role::Unknown as u8]),
+            )
+            .await
+            .unwrap();
+            if attempt == 0 {
+                for state in [State::Small, State::Setup] {
+                    let begin = read.read(state).await.unwrap();
+                    assert_eq!(begin, Frame::new(Kind::BeginStart, vec![0]));
+                    write(&mut send, &Frame::empty(Kind::Ok)).await.unwrap();
+                }
+                let proposal = read.read(State::Setup).await.unwrap();
+                assert_eq!(proposal.kind, Kind::Start);
+                captured.extend(proposal.body);
+            } else {
+                assert!(
+                    read.read(State::Setup).await.is_err(),
+                    "a second request was sent"
+                );
+            }
+        }
+        captured
+    });
+    let mut computer = Computer::open(folder.path()).unwrap();
+    let name = "Private example name on the first computer";
+    let draft = computer
+        .prepare_start(address, Name::new(name).unwrap(), StartMode::First)
+        .await
+        .unwrap();
+    let words = draft.words();
+    let answers = draft
+        .positions()
+        .map(|pos| words.split_whitespace().nth(pos - 1).unwrap());
+    let start = draft.check(answers).unwrap();
+    let six = start.approval_words().to_owned();
+
+    let (result, wire) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        tokio::join!(computer.start(start), fake)
+    })
+    .await
+    .unwrap();
+    let wire = wire.unwrap();
+    assert!(matches!(result, Err(Error::Uncertain(_))), "{result:?}");
+    drop(computer);
+    let computer = Computer::open(folder.path()).unwrap();
+    assert_eq!(
+        computer.waiting_start().unwrap().unwrap().approval_words,
+        six
+    );
+    for plain in [name, words.as_str(), six.as_str()] {
+        assert!(
+            !wire
+                .windows(plain.len())
+                .any(|part| part == plain.as_bytes())
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_offer_with_a_lost_reply_keeps_its_identity_until_forgotten() {
+    #[cfg(target_os = "macos")]
+    let (_keychain, _scope) = isolated_keychain();
+    use essorun_connection::{Frame, Kind, Reader, Role, State, login, write};
+    use tokio::net::TcpListener;
+
+    let folder = tempdir().unwrap();
+    let socket = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = socket.local_addr().unwrap();
+    let fake = tokio::spawn(async move {
+        let mut offers = Vec::new();
+        for attempt in 0..2 {
+            let (stream, _) = socket.accept().await.unwrap();
+            let (read, mut send) = stream.into_split();
+            let mut reader = Reader::new(read);
+            let mut challenge = login::VERSION.to_be_bytes().to_vec();
+            challenge.extend(login::challenge().unwrap());
+            write(&mut send, &Frame::new(Kind::Challenge, challenge))
+                .await
+                .unwrap();
+            let proof = reader.read(State::Small).await.unwrap();
+            write(
+                &mut send,
+                &Frame::new(Kind::Identity, vec![Role::Unknown as u8]),
+            )
+            .await
+            .unwrap();
+            let frame = reader.read(State::Small).await.unwrap();
+            assert_eq!(frame.kind, Kind::Offer);
+            let signer = login::signer(&proof.body[2..]).unwrap();
+            offers.push((signer, frame));
+            if attempt == 1 {
+                write(&mut send, &Frame::empty(Kind::Ok)).await.unwrap();
+            }
+        }
+        assert_eq!(offers[0], offers[1]);
+    });
+    let name = Name::new("Office").unwrap();
+    let mut computer = Computer::open(folder.path()).unwrap();
+    assert!(matches!(
+        computer.offer_computer(address, name.clone()).await,
+        Err(Error::Uncertain(_))
+    ));
+    drop(computer);
+    let mut computer = Computer::open(folder.path()).unwrap();
+    assert!(matches!(
+        computer
+            .offer_computer(address, Name::new("Another name").unwrap())
+            .await,
+        Err(Error::OtherPairing)
+    ));
+    computer.offer_computer(address, name).await.unwrap();
+    fake.await.unwrap();
+    computer.forget_pending().unwrap();
+    assert!(Computer::open(folder.path()).unwrap().joining().is_none());
+}

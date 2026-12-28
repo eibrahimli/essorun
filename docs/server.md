@@ -8,7 +8,29 @@ The server keeps the signed list of devices, their confirmations, and locked
 keys. It can see which machine wrote a copy and how large it is. It cannot
 read the text or the names inside. See [Security](security.md).
 
-No daemon or command-line tool uses the server yet.
+Pair a daemon with [`essorun pair`](command-line.md#connect-this-machine-to-a-server).
+The daemon keeps running if the server goes away. On reconnect it checks the
+signed device list before accepting commands. It compares copies and sends the
+missing entries and session states. A machine that sees a different list stops
+accepting commands until you pair it again. Its status tells you what happened.
+
+A session's full history stays on its machine. If an entry or state is too
+large for the server, the locked copy says it was shortened. After a new
+pairing, the machine sends its sessions from the beginning with new keys.
+Copies from the former pairing stay on the server. After removing the old
+machine from the device list, a connected computer can read those copies or
+delete them with `essorun forget-copies <machine-id>`.
+
+A phone can refresh the list to repair shared recovery data. Each phone can
+make three such changes in 24 hours. If the server reports that the membership
+history is full, make a new start from a computer with the latest list.
+
+If one session cannot be copied, the others still are, and `essorun status`
+names the session and the reason. Before sending a batch of entries or a session
+state, the daemon saves how far that part goes. If the server has more than this
+record, the daemon pauses that copy to keep different histories from mixing.
+This can happen after restoring a machine backup. Pair the machine again to copy
+all of it.
 
 A deleted locked copy can stay in unused parts of the database file until
 those parts are written over.
@@ -27,6 +49,34 @@ contact the running server through a socket in that folder.
 | `essorun-server restore` | Closes access after you bring back a database backup. Connect the computer with the latest list first. Check the list before you agree to open the server. |
 | `essorun-server status` | Shows whether the server is ready, empty or closed for restore. |
 
+## First setup
+
+1. Put the server and computer on your private network. Run the server as
+   [a system user of its own](#the-administrators-password) with
+   `essorun-server --folder <path> run --listen <address:port>`.
+2. In a second terminal on the server, run
+   `sudo essorun-server --folder <path> first-start`. Use the same folder.
+3. On the computer, run `essorun setup --server <address:port>`. Save the
+   24 recovery words, then type the three words it asks for.
+4. Compare the six words on the computer and the server. If all six match,
+   type `yes` in the server terminal. If they differ, type `no` and start
+   setup again.
+5. Wait for the computer to confirm that it is set up. Then
+   [add a machine](command-line.md#add-a-machine-or-computer).
+6. On the computer, run `essorun machines`. Use the machine's name with
+   `essorun --machine <name> list` to see the session copies on the server.
+
+## The administrator's password
+
+A new start always [needs the password of the administrator](decisions/0075-a-new-start-needs-the-password.md).
+So run the server as a system user of its own, whose folder nobody else can
+open. Then `first-start`, `new-start` and `restore` work only with `sudo`.
+
+Look whether your user can use `sudo` without a password. Run
+`sudo -k`, and then `sudo -n true`. It has to say that a password is needed.
+When it says nothing, every program of your user can become the administrator,
+also an agent in [YOLO](security.md#yolo).
+
 ## Backups
 
 Use SQLite's `.backup` command while the server is running. For example, open
@@ -37,6 +87,31 @@ If you copy files by hand, stop the server first. Keep `server.db` and any
 `server.db-wal` file from the same stopped server together. The WAL holds recent
 writes that may still be missing from the database file.
 
-For an older database, start with `run --restore` to keep access closed. Then
-use `restore` to review the list and open the server. During first start and new start,
-compare the six words at the device and at the server before you agree.
+For an older database, start with `run --restore` to keep access closed.
+The server's `restore` command waits for a device to supply a signed list.
+The command-line tool can reopen the server with a new start. If you have
+the computer with the latest list, run `sudo essorun-server --folder <path> new-start`
+on the server and `essorun setup --server <address:port> --new-start` on that
+computer. Compare the six words before you agree, then pair your other
+devices and machines again.
+
+### When you have only the 24 words
+
+1. After bringing back a backup, run
+   `essorun-server --folder <path> run --restore --listen <address:port>`.
+   If you ran `restore` by mistake on a working server, leave the server
+   running. End any waiting `restore` command before the next step.
+2. In another terminal on the server machine, run
+   `sudo essorun-server --folder <path> new-start`. While it waits, a device can
+   read the saved list with the 24 words that match it.
+3. Run `essorun setup --server <address:port> --with-words` on the computer.
+   Enter the 24 words from the time of the backup. Save and check the new 24
+   words the tool gives you. If this computer has a newer signed list than
+   the backup, use `--new-start` on this computer so it keeps the newer keys.
+4. Compare the six words shown on the device and in the server terminal.
+   If they match, type `yes` in the server terminal. The server opens when it
+   saves the new list. If you type `no` or the ten minutes pass, it stays closed.
+5. Pair the other devices and machines again. They are out of the new list.
+   The device can read the copies the server has. If you brought back a
+   backup, any sessions and entries written after it return when their
+   machine copies them again.

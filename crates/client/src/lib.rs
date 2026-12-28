@@ -4,6 +4,8 @@
 //! shared protocol types so a later transport can expose the same operations.
 //! Each call sends at most one request. Keep its original id if you need to
 //! check the outcome of an [Error::Uncertain] or a cancelled request.
+//! Use [computer::Computer] to set up or pair a computer, recover its keys,
+//! and read or change the signed device list through the server.
 //!
 //! An older daemon can refuse a request it does not know. A known refusal
 //! returns its [Problem]. The shared reply types ignore extra fields where
@@ -36,6 +38,7 @@
 //! changed-file counts but has no default permission mode names or seen-run
 //! lists. Map later status and project rows as well as session and job news.
 
+pub mod computer;
 mod local;
 
 pub use local::{Follow, Line, Watch, base_folder};

@@ -5,7 +5,7 @@ use std::{
 };
 
 use essorun_core::{
-    api::{News, Reply, Request},
+    api::{LocalRequest, News, Problem, Reply, Request},
     id::Id,
 };
 use tokio::{
@@ -22,8 +22,8 @@ const OPEN_WAIT: Duration = Duration::from_secs(15);
 const REPLY_WAIT: Duration = Duration::from_secs(60);
 const SLOW_REPLY_WAIT: Duration = Duration::from_secs(30 * 60);
 
-fn reply_deadline(request: &Request) -> Instant {
-    let wait = match request {
+pub(crate) fn reply_wait(request: &Request) -> Duration {
+    match request {
         // These paths can wait for programs, workspace cleanup or locks held
         // across slow operations. Session commands also wait in a shared inbox.
         Request::Status
@@ -36,6 +36,7 @@ fn reply_deadline(request: &Request) -> Instant {
         | Request::AddFile { .. }
         | Request::Say { .. }
         | Request::Answer { .. }
+        | Request::AnswerSaved { .. }
         | Request::Cancel { .. }
         | Request::Continue { .. }
         | Request::Set { .. }
@@ -56,8 +57,11 @@ fn reply_deadline(request: &Request) -> Instant {
         | Request::Rename { .. }
         | Request::Jobs
         | Request::Runs { .. } => REPLY_WAIT,
-    };
-    Instant::now() + wait
+    }
+}
+
+fn reply_deadline(request: &Request) -> Instant {
+    Instant::now() + reply_wait(request)
 }
 
 /// Where Essorun keeps its files on this machine.
@@ -93,9 +97,8 @@ impl Line {
         Ok(Self::new(base_folder()?.join("private/daemon.sock")))
     }
 
-    async fn send(&self, request: &Request) -> Result<Wire, Error> {
-        let mut line = serde_json::to_vec(request)
-            .map_err(|error| Error::InvalidRequest(io::Error::other(error)))?;
+    async fn send(&self, encoded: serde_json::Result<Vec<u8>>) -> Result<Wire, Error> {
+        let mut line = encoded.map_err(|error| Error::InvalidRequest(io::Error::other(error)))?;
         if line.len() >= LINE_LIMIT {
             return Err(Error::InvalidRequest(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -124,13 +127,31 @@ impl Line {
     /// Send a request and read one reply. For ongoing updates, use
     /// [Line::follow] or [Line::watch].
     pub async fn ask(&self, request: &Request) -> Result<Reply, Error> {
-        let mut wire = self.send(request).await?;
-        wire.read(Some(reply_deadline(request)))
-            .await
-            .map_err(|failure| match failure {
-                Failure::Refused(problem) => Error::Refused(problem),
-                failure => Error::Uncertain(failure),
-            })
+        let wire = self.send(serde_json::to_vec(request)).await?;
+        Self::answer(wire, reply_deadline(request)).await
+    }
+
+    /// Send a pairing or unpairing request once over a private local socket.
+    /// Dropping the future closes the socket, including while waiting for a welcome.
+    pub async fn local(&self, request: &LocalRequest) -> Result<Reply, Error> {
+        let wait = match request {
+            LocalRequest::PairStart { .. }
+            | LocalRequest::PairWait { .. }
+            | LocalRequest::PairAgree { .. }
+            | LocalRequest::PairAgreeReviewed { .. } => SLOW_REPLY_WAIT,
+            LocalRequest::Unpair
+            | LocalRequest::UnpairReviewed { .. }
+            | LocalRequest::PairingReview => REPLY_WAIT,
+        };
+        let wire = self.send(serde_json::to_vec(request)).await?;
+        Self::answer(wire, Instant::now() + wait).await
+    }
+
+    async fn answer(mut wire: Wire, by: Instant) -> Result<Reply, Error> {
+        wire.read(Some(by)).await.map_err(|failure| match failure {
+            Failure::Refused(problem) => Error::Refused(problem),
+            failure => Error::Uncertain(failure),
+        })
     }
 
     /// Open a stream for the history after entry `after`, then live history.
@@ -140,7 +161,7 @@ impl Line {
             session: session.clone(),
             after,
         };
-        let wire = self.send(&request).await?;
+        let wire = self.send(serde_json::to_vec(&request)).await?;
         Ok(Follow {
             session: session.clone(),
             wire: Some(wire),
@@ -152,7 +173,7 @@ impl Line {
     /// Drop the returned value to close its socket.
     pub async fn watch(&self) -> Result<Watch, Error> {
         let request = Request::Watch;
-        let wire = self.send(&request).await?;
+        let wire = self.send(serde_json::to_vec(&request)).await?;
         Ok(Watch {
             wire: Some(wire),
             snapshot: None,
@@ -282,6 +303,9 @@ impl Wire {
             });
         }
         match serde_json::from_slice(&line) {
+            // Existing local callers also use Failure for streams and may
+            // interpret Refused as proof that no work was done.
+            Ok(Reply::Problem(Problem::UncertainOutcome { .. })) => Err(Failure::UnexpectedReply),
             Ok(Reply::Problem(problem)) => Err(Failure::Refused(problem)),
             Ok(reply) => Ok(reply),
             Err(_) => Err(Failure::UnexpectedReply),

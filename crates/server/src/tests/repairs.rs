@@ -65,20 +65,20 @@ async fn raw(stream: TcpStream, address: SocketAddr, key: &SigningKey) -> Raw {
 }
 
 #[cfg(target_os = "linux")]
-async fn from_address(last: u8, address: SocketAddr) -> std::io::Result<TcpStream> {
+pub(super) async fn from_address(last: u8, address: SocketAddr) -> std::io::Result<TcpStream> {
     let socket = TcpSocket::new_v4()?;
     socket.bind(SocketAddr::from(([127, 0, 0, last], 0)))?;
     socket.connect(address).await
 }
 
-struct Setup {
-    folder: tempfile::TempDir,
-    running: Running,
-    members: Members,
-    owner: Client,
+pub(super) struct Setup {
+    pub(super) folder: tempfile::TempDir,
+    pub(super) running: Running,
+    pub(super) members: Members,
+    pub(super) owner: Client,
 }
 
-async fn setup() -> Setup {
+pub(super) async fn setup() -> Setup {
     let folder = private_folder();
     let running = Running::start(folder.path()).await;
     let members = Members::start(folder.path(), &running).await;
@@ -91,7 +91,7 @@ async fn setup() -> Setup {
     }
 }
 
-fn sealed(
+pub(super) fn sealed(
     members: &Members,
     machine: &Person,
     key: &SessionKey,
@@ -104,7 +104,7 @@ fn sealed(
         .to_bytes()
 }
 
-async fn with_machine(s: &mut Setup) -> (Person, Client, Id, SessionKey) {
+pub(super) async fn with_machine(s: &mut Setup) -> (Person, Client, Id, SessionKey) {
     let machine = Person::new(MemberKind::Machine);
     s.members.add(&mut s.owner, &machine).await;
     let mut writer = s.members.ready(&machine, s.running.address).await;
@@ -112,6 +112,40 @@ async fn with_machine(s: &mut Setup) -> (Person, Client, Id, SessionKey) {
     let key = SessionKey::new(&s.members.list, &session, &machine.keys.signing).unwrap();
     ok(&mut writer, Kind::Envelope, key.envelope().to_bytes()).await;
     (machine, writer, session, key)
+}
+
+#[tokio::test]
+async fn phone_can_repair_recovery_data_but_not_fill_the_chain() {
+    let mut s = setup().await;
+    let phone = Person::new(MemberKind::Phone);
+    s.members.add(&mut s.owner, &phone).await;
+    let mut list = joined(&s.members, &phone);
+    let mut peer = phone.connect(s.running.address).await;
+    for _ in 0..3 {
+        let change = list.change(&phone.keys.signing, Edit::Refresh).unwrap();
+        ok(&mut peer, Kind::Change, change.to_bytes()).await;
+        s.members.follow(&change);
+        list = list
+            .follow(
+                &phone.keys,
+                &s.members.saved.view(phone.keys.id().signer, list.number()),
+                Some(&change),
+            )
+            .unwrap()
+            .list;
+    }
+    let extra = list.change(&phone.keys.signing, Edit::Refresh).unwrap();
+    s.running.task.abort();
+    assert!(matches!((&mut s.running.task).await, Err(error) if error.is_cancelled()));
+    let running = Running::start(s.folder.path()).await;
+    let mut peer = phone.connect(running.address).await;
+    problem(
+        &mut peer,
+        Kind::Change,
+        extra.to_bytes(),
+        Problem::PhoneRefreshLimit,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -270,6 +304,78 @@ async fn an_invalid_proof_does_not_spend_the_words_window() {
     );
 }
 
+#[test]
+fn a_pairing_slot_has_one_device_and_addresses_have_a_share() {
+    use crate::{Db, peers::Outbox, service::Service};
+
+    let folder = private_folder();
+    let owner = Person::new(MemberKind::Computer);
+    let other = Person::new(MemberKind::Computer);
+    let words = RecoveryKey::random();
+    let first = DeviceList::start(&owner.known, &owner.keys.signing, &words).unwrap();
+    let mut saved = ServerState::start(&first.to_bytes()).unwrap();
+    let list = DeviceList::started(
+        &first,
+        None,
+        &owner.keys,
+        &saved.view(owner.keys.id().signer, 0),
+    )
+    .unwrap()
+    .list;
+    let added = list
+        .change(&owner.keys.signing, Edit::Add(&other.known))
+        .unwrap();
+    saved.apply(&added.to_bytes()).unwrap();
+    let mut db = Db::open(folder.path()).unwrap();
+    db.save_members(&saved, true, true).unwrap();
+    let mut service = Service::load(db).unwrap();
+    // Use real address groups at the service boundary. All TCP loopback
+    // addresses are deliberately treated as a single machine.
+    let mut ask = |person: &Person, host: u8, kind, body| {
+        let (peer, _socket) = service.accept([10, 0, 0, host].into()).unwrap();
+        let (out, mut reply) = Outbox::recorded();
+        service.attach(peer, person.keys.id().signer, out).unwrap();
+        assert!(service.handle(peer, Frame::new(kind, body)));
+        let answer = reply().unwrap();
+        service.disconnect(peer);
+        answer
+    };
+
+    let mut offer = |host, expected| {
+        let person = Person::new(MemberKind::Phone);
+        let code = PairingCode::random();
+        let slot = code.slot().as_str().as_bytes().to_vec();
+        let offer = person.known.offer(&code).unwrap();
+        assert_eq!(
+            ask(&person, host, Kind::Offer, [&slot, &offer[..]].concat()),
+            expected,
+        );
+        (slot, offer)
+    };
+    let ok = Frame::empty(Kind::Ok);
+    let busy = Frame::problem(Problem::Busy);
+    let (slot, bytes) = offer(1, ok.clone());
+    for _ in 1..crate::limits::PAIRS_PER_ADDRESS {
+        offer(1, ok.clone());
+    }
+    offer(1, busy.clone());
+    for number in crate::limits::PAIRS_PER_ADDRESS..crate::limits::PAIRS {
+        offer(
+            1 + (number / crate::limits::PAIRS_PER_ADDRESS) as u8,
+            ok.clone(),
+        );
+    }
+    offer(100, busy);
+    assert_eq!(
+        ask(&owner, 101, Kind::TakeOffer, slot.clone()),
+        Frame::new(Kind::Data, bytes)
+    );
+    assert_eq!(
+        ask(&other, 102, Kind::TakeOffer, slot),
+        Frame::problem(Problem::Missing)
+    );
+}
+
 // A Mac has only one address of its own at first, and this needs several.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -313,12 +419,13 @@ async fn many_news_leave_the_request_and_connection_alive() {
     );
 }
 
-fn say(members: &Members, machine: &Person, text: String) -> Vec<u8> {
+pub(super) fn say(members: &Members, machine: &Person, text: String) -> Vec<u8> {
     Command {
         id: Id::random(),
         from: members.owner.keys.id().signer,
         to: machine.known.id.clone(),
         sent: Moment::now(),
+        lifetime_seconds: 600,
         request: Request::Say {
             files: Vec::new(),
             id: Id::random(),
@@ -505,19 +612,18 @@ async fn admission_and_a_replaced_machine_cut_old_connections() {
 // A Mac has only one address of its own at first, and this needs several.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_pairing_slot_has_one_device_and_addresses_have_a_share() {
+async fn a_pairing_slot_has_one_device_and_the_own_machine_has_a_share() {
     let mut s = setup().await;
     let other = Person::new(MemberKind::Computer);
     s.members.add(&mut s.owner, &other).await;
     let mut other = other.connect(s.running.address).await;
-    for number in 0..=crate::limits::PAIRS {
+    for number in 0..=crate::limits::PAIRS_PER_ADDRESS {
         let person = Person::new(MemberKind::Phone);
         let code = PairingCode::random();
         let slot = code.slot().as_str().as_bytes().to_vec();
         let key = &person.keys.signing;
-        // The extra offer from the first address must leave room for the rest.
-        let address = 2 + number.saturating_sub(1) / crate::limits::PAIRS_PER_ADDRESS;
-        let stream = from_address(address as u8, s.running.address)
+        // One machine has many loopback addresses, and they count as one.
+        let stream = from_address(2 + number as u8, s.running.address)
             .await
             .unwrap();
         let mut peer = Client::authenticate(stream, s.running.address, key)
@@ -550,23 +656,6 @@ async fn a_pairing_slot_has_one_device_and_addresses_have_a_share() {
             .await;
         }
     }
-    let person = Person::new(MemberKind::Phone);
-    let code = PairingCode::random();
-    let stream = from_address(42, s.running.address).await.unwrap();
-    let mut peer = Client::authenticate(stream, s.running.address, &person.keys.signing)
-        .await
-        .unwrap();
-    problem(
-        &mut peer,
-        Kind::Offer,
-        [
-            code.slot().as_str().as_bytes(),
-            &person.known.offer(&code).unwrap(),
-        ]
-        .concat(),
-        Problem::Busy,
-    )
-    .await;
 }
 
 #[tokio::test]

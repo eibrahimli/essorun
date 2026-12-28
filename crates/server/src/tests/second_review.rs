@@ -17,6 +17,7 @@ async fn routes_survive_reconnect_and_end_when_the_machine_is_removed() {
         from: members.owner.keys.id().signer,
         to: machine.known.id.clone(),
         sent: Moment::now(),
+        lifetime_seconds: 600,
         request: Request::Status,
     }
     .lock(&members.owner.keys.signing, &members.list)
@@ -73,6 +74,7 @@ async fn replacing_the_list_ends_routes_on_the_old_device() {
         from: members.owner.keys.id().signer,
         to: machine.known.id.clone(),
         sent: Moment::now(),
+        lifetime_seconds: 600,
         request: Request::Status,
     }
     .lock(&members.owner.keys.signing, &members.list)
@@ -239,7 +241,7 @@ fn a_pinned_wal_leaves_room_to_remove_a_phone() {
 }
 
 #[cfg(target_os = "linux")]
-fn in_small_disk(bytes: &str, name: &str) {
+pub(super) fn in_small_disk(bytes: &str, name: &str) {
     let output = Process::new("bwrap")
         .env("ESSORUN_FULL_DISK_FIXTURE", "1")
         .args(["--dev-bind", "/", "/", "--size", bytes, "--tmpfs", "/tmp"])
@@ -256,7 +258,7 @@ fn in_small_disk(bytes: &str, name: &str) {
 }
 
 #[cfg(target_os = "linux")]
-fn check_disk(bytes: u64) {
+pub(super) fn check_disk(bytes: u64) {
     assert_eq!(
         std::env::var("ESSORUN_FULL_DISK_FIXTURE").as_deref(),
         Ok("1")

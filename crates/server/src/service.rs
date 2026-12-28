@@ -184,19 +184,19 @@ impl Service {
             .and_then(|approval| approval.proposal.as_ref())
             .map(|proposal| proposal.peer);
         let tentative = |id, socket: &Socket| !socket.known && comparing != Some(id);
-        let mut totals = HashMap::<_, usize>::new();
-        let mut same_unknown = 0;
+        let mut same = 0;
         let mut unknown = 0;
+        // A known device never makes its own address look busy.
+        let mut strangers = HashMap::<_, usize>::new();
         for (&id, socket) in &self.sockets {
-            let from = socket.group();
-            *totals.entry(from).or_default() += 1;
+            same += usize::from(socket.group() == group);
             if tentative(id, socket) {
                 unknown += 1;
-                same_unknown += usize::from(from == group);
+                *strangers.entry(socket.group()).or_default() += 1;
             }
         }
-        let address_full = totals.get(&group).copied().unwrap_or(0) >= limits::PER_ADDRESS
-            || same_unknown >= limits::UNKNOWN_PER_ADDRESS;
+        let address_full = same >= limits::PER_ADDRESS
+            || strangers.get(&group).copied().unwrap_or(0) >= limits::UNKNOWN_PER_ADDRESS;
         if address_full || self.sockets.len() >= limits::CONNECTIONS || unknown >= limits::UNKNOWN {
             let old = self
                 .sockets
@@ -206,7 +206,7 @@ impl Service {
                 })
                 .min_by_key(|(id, socket)| {
                     (
-                        std::cmp::Reverse(totals[&socket.group()]),
+                        std::cmp::Reverse(strangers[&socket.group()]),
                         self.peers.contains_key(id),
                         **id,
                     )
@@ -229,7 +229,7 @@ impl Service {
 
     pub fn proof_delay(&mut self, peer: u64, signer: Option<Signer>) -> Option<Duration> {
         let socket = self.sockets.get_mut(&peer)?;
-        let address = socket.address;
+        let address = socket.group();
         let access = signer.map_or(Access::Unknown, |signer| {
             Access::from(self.members.as_ref(), signer)
         });
@@ -277,7 +277,7 @@ impl Service {
         if let Access::Machine(machine) = &access
             && !self.restoring
         {
-            let first = self.db.inventory(machine, "")?;
+            let first = self.db.inventory(machine, "", false)?;
             out.send(Frame::new(Kind::InventoryPage, first), true)?;
             let old = self
                 .peers
@@ -578,6 +578,11 @@ impl Service {
             b"yes"
         };
         if consent != positive {
+            if self.restoring && approval.mode == StartMode::New {
+                self.approval = None;
+                self.send(proposal.peer, Frame::problem(Problem::Forbidden));
+                return ("Declined. The server is still closed for restore.\n", false);
+            }
             approval.declined.insert(proposal.signer);
             approval.staged.remove(&proposal.signer);
             self.send(proposal.peer, Frame::problem(Problem::Forbidden));
@@ -586,7 +591,7 @@ impl Service {
         if !self.peers.contains_key(&proposal.peer) {
             return ("The device disconnected.\n", false);
         }
-        if let Err(problem) = self.db.save_members(&proposal.state, true, true) {
+        if let Err(problem) = self.db.save_link(&proposal.state, true, true) {
             self.send(proposal.peer, Frame::problem(problem));
             return ("The server could not save the list.\n", false);
         }
@@ -723,6 +728,62 @@ mod tests {
     }
 
     #[test]
+    fn known_connections_do_not_make_their_own_address_the_busiest() {
+        let area = tempfile::tempdir().unwrap();
+        let mut service = Service::load(Db::open(area.path()).unwrap()).unwrap();
+        let home = [10, 0, 0, 1].into();
+        for _ in 0..limits::UNKNOWN_PER_ADDRESS + 1 {
+            let (peer, _) = service.accept(home).unwrap();
+            service.sockets.get_mut(&peer).unwrap().known = true;
+        }
+        let real = service.accept(home).unwrap().1;
+        let mut silent = Vec::new();
+        for number in 0..limits::UNKNOWN {
+            let last = 2 + (number / limits::UNKNOWN_PER_ADDRESS) as u8;
+            silent.push(service.accept([10, 0, 0, last].into()).unwrap().1);
+        }
+        assert!(real.has_changed().is_ok());
+        assert!(silent.iter().any(|socket| socket.has_changed().is_err()));
+    }
+
+    #[test]
+    fn loopback_addresses_take_one_place_among_the_strangers() {
+        let area = tempfile::tempdir().unwrap();
+        let mut service = Service::load(Db::open(area.path()).unwrap()).unwrap();
+        for number in 0..limits::ADDRESSES as u32 {
+            let [_, _, high, low] = number.to_be_bytes();
+            let (peer, _socket) = service.accept([127, 1, high, low].into()).unwrap();
+            service.proof_delay(peer, None);
+            service.disconnect(peer);
+        }
+        let (peer, _socket) = service.accept([10, 0, 0, 9].into()).unwrap();
+        let signer = essorun_core::keys::SigningKey::random().signer();
+        assert_eq!(
+            service.proof_delay(peer, Some(signer)),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn each_address_has_a_share_of_the_places_for_pairing() {
+        let area = tempfile::tempdir().unwrap();
+        let mut service = Service::load(Db::open(area.path()).unwrap()).unwrap();
+        let mut offer = |last: usize| {
+            let signer = essorun_core::keys::SigningKey::random().signer();
+            let body = [Id::random().as_str().as_bytes(), &[1; 42]].concat();
+            service.offer(signer, [10, 0, 0, last as u8].into(), body)
+        };
+        for _ in 0..limits::PAIRS_PER_ADDRESS {
+            assert_eq!(offer(1), Ok(()));
+        }
+        assert_eq!(offer(1), Err(Problem::Busy));
+        for number in limits::PAIRS_PER_ADDRESS..limits::PAIRS {
+            assert_eq!(offer(1 + number / limits::PAIRS_PER_ADDRESS), Ok(()));
+        }
+        assert_eq!(offer(100), Err(Problem::Busy));
+    }
+
+    #[test]
     fn only_a_route_whose_ten_minutes_are_up_is_reported_as_ended() {
         let area = tempfile::tempdir().unwrap();
         let mut service = Service::load(Db::open(area.path()).unwrap()).unwrap();
@@ -747,6 +808,53 @@ mod tests {
         assert_eq!(reply(), Some(Frame::new(Kind::ForwardAnswer, vec![1; 16])));
         assert!(reply().is_none());
         assert!(service.routes.contains_key(&[2; 16]));
+    }
+
+    #[test]
+    fn a_recovery_page_requires_a_new_start_that_is_still_waiting() {
+        let area = tempfile::tempdir().unwrap();
+        let mut db = Db::open(area.path()).unwrap();
+        let keys = DeviceKeys::random();
+        let words = RecoveryKey::random();
+        let owner = Known {
+            id: Id::random(),
+            device: keys.id(),
+            kind: MemberKind::Computer,
+            name: Name::new("Owner").unwrap(),
+        };
+        let change = DeviceList::start(&owner, &keys.signing, &words).unwrap();
+        let state = ServerState::start(&change.to_bytes()).unwrap();
+        db.save_members(&state, false, false).unwrap();
+        db.close_for_restore().unwrap();
+        let mut service = Service::load(db).unwrap();
+        let (peer, _socket) = service.accept([127, 0, 0, 1].into()).unwrap();
+        let (out, mut reply) = Outbox::recorded();
+        assert_eq!(
+            service.attach(peer, words.public().signer, out).unwrap(),
+            Access::Words
+        );
+        assert!(service.open_approval(StartMode::First).is_err());
+        let (ticket, _prompts, _notices) = service.open_approval(StartMode::New).unwrap();
+        let signer = words.public().signer;
+        assert_eq!(
+            service.proof_delay(peer, Some(signer)),
+            Some(limits::WORDS_PAUSE)
+        );
+        let (another, _socket) = service.accept([127, 0, 0, 1].into()).unwrap();
+        assert_eq!(service.proof_delay(another, Some(signer)), None);
+        let page = |offset: u64| Frame::new(Kind::WordsState, offset.to_be_bytes().into());
+        assert!(service.handle(peer, page(0)));
+        assert_eq!(reply().unwrap().kind, Kind::Data);
+        service.cancel_approval(ticket);
+        assert!(service.handle(peer, page(1)));
+        assert_eq!(reply(), Some(Frame::problem(Problem::Closed)));
+
+        let (_ticket, _prompts, _notices) = service.open_approval(StartMode::New).unwrap();
+        assert!(service.handle(peer, page(0)));
+        assert_eq!(reply().unwrap().kind, Kind::Data);
+        service.approval.as_mut().unwrap().until = Instant::now();
+        assert!(service.handle(peer, page(1)));
+        assert_eq!(reply(), Some(Frame::problem(Problem::Closed)));
     }
 
     #[test]

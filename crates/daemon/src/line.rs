@@ -3,7 +3,7 @@
 
 use std::{io::ErrorKind, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 
-use essorun_core::api::{Problem, Reply, Request};
+use essorun_core::api::{LocalRequest, News, Problem, Reply, Request};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{
@@ -89,6 +89,9 @@ async fn talk(daemon: &Arc<Daemon>, stream: UnixStream) -> std::io::Result<()> {
             return write(&mut writer, &refused("this request is too long")).await;
         }
         let request = serde_json::from_slice(&line);
+        let local = request
+            .is_err()
+            .then(|| serde_json::from_slice::<LocalRequest>(&line));
         drop(line);
         let reply = match request {
             Ok(Request::Follow { session, after }) => {
@@ -116,6 +119,9 @@ async fn talk(daemon: &Arc<Daemon>, stream: UnixStream) -> std::io::Result<()> {
                         }
                         line.push(b'\n');
                         timeout(Duration::from_secs(15), writer.write_all(&line)).await??;
+                        if matches!(reply, Reply::News(News::SnapshotDone | News::Status(_))) {
+                            daemon.remote.lost_commands_shown(&daemon.hub).await;
+                        }
                         if matches!(reply, Reply::Problem(_)) {
                             break;
                         }
@@ -127,9 +133,30 @@ async fn talk(daemon: &Arc<Daemon>, stream: UnixStream) -> std::io::Result<()> {
             // It is carried out also when the device hangs up now.
             Ok(request) => daemon.handle(request).await,
             // The text is not repeated, because it could be private.
-            Err(_) => refused("Essorun does not understand this request"),
+            Err(_) => match local {
+                Some(Ok(request @ LocalRequest::PairWait { .. })) => {
+                    let waiting = daemon.remote.local(&daemon.hub.database, request);
+                    tokio::pin!(waiting);
+                    tokio::select! {
+                        biased;
+                        reply = &mut waiting => reply,
+                        next = reader.fill_buf() => {
+                            if next?.is_empty() {
+                                return Ok(());
+                            }
+                            // Leave any pipelined request for the next iteration.
+                            waiting.await
+                        }
+                    }
+                }
+                Some(Ok(request)) => daemon.remote.local(&daemon.hub.database, request).await,
+                _ => refused("Essorun does not understand this request"),
+            },
         };
         write(&mut writer, &reply).await?;
+        if matches!(reply, Reply::Status(_)) {
+            daemon.remote.lost_commands_shown(&daemon.hub).await;
+        }
     }
 }
 

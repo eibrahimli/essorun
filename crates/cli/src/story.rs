@@ -44,6 +44,7 @@ pub struct Shown {
 
 pub struct Story {
     session: Id,
+    invocation: String,
     full: bool,
     last: Last,
     /// The last sign was not a line break.
@@ -56,9 +57,10 @@ pub struct Story {
 }
 
 impl Story {
-    pub fn new(session: &Id, full: bool) -> Self {
+    pub fn new(session: &Id, invocation: String, full: bool) -> Self {
         Self {
             session: session.clone(),
+            invocation,
             full,
             last: Last::Line,
             is_open: false,
@@ -230,7 +232,8 @@ impl Story {
         }
         let session = self.session.short();
         screen::line(&format!(
-            "  Type the number here, or run: essorun answer {session} {number} 1"
+            "  Type the number here, or run: {} answer {session} {number} 1",
+            self.invocation
         ));
         self.had_question = true;
         let since = Instant::now();
@@ -314,4 +317,11 @@ pub fn in_a_list(session: &SessionInfo) -> String {
         clean::line(&session.agent),
         clean::line(&session.title),
     )
+}
+
+pub(crate) fn last_known(at: essorun_core::api::Moment) -> String {
+    match jiff::Timestamp::from_millisecond(at.0) {
+        Ok(time) => format!("last known at {time}"),
+        Err(_) => "last known from the server copy".into(),
+    }
 }

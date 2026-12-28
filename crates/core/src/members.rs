@@ -961,6 +961,29 @@ impl ServerState {
         self.chain.head()
     }
 
+    /// Full-history link bytes, including the per-link overhead of the reader.
+    pub fn link_bytes(&self, overhead: usize) -> usize {
+        self.chain
+            .links()
+            .iter()
+            .map(|link| link.to_bytes().len() + overhead)
+            .sum()
+    }
+
+    /// A phone can repair shared recovery data without adding anyone.
+    pub fn phone_refresh_signer(&self) -> Option<Signer> {
+        let [.., previous, head] = self.chain.links() else {
+            return None;
+        };
+        let signer = head.signer();
+        let phone = previous
+            .device(signer)
+            .is_some_and(|member| member.kind == Kind::Phone);
+        let refresh = previous.devices().len() == head.devices().len()
+            && previous.machines().len() == head.machines().len();
+        (phone && refresh).then_some(signer)
+    }
+
     /// For a member that has the links up to `number`. 0 gives all of them, for
     /// a new device or machine.
     pub fn view(&self, member: Signer, number: u64) -> ServerView<'_> {

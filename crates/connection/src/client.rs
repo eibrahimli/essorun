@@ -146,16 +146,23 @@ impl Client {
         }
     }
 
+    /// Discard presence updates already received before an operation starts.
+    pub fn clear_machine_news(&mut self) {
+        self.news.clear_machines();
+    }
+
+    /// What came before the connection ended is still handed out, and then the
+    /// error. So nobody loses a command or an answer that was already here.
     pub async fn receive(&mut self) -> Result<Frame, Error> {
-        if self.waiting {
-            return Err(Error::Invalid);
-        }
         if let Some(frame) = self.reliable.pop_front() {
             self.reliable_bytes -= frame.wire_len();
             return Ok(frame);
         }
         if let Some(frame) = self.news.take() {
             return Ok(frame);
+        }
+        if self.waiting {
+            return Err(Error::Invalid);
         }
         match self.incoming(None).await {
             Ok(frame) if frame.kind.is_news() => Ok(frame),
@@ -197,7 +204,9 @@ impl Client {
             }
         };
         self.waiting = false;
-        if frame.kind == Kind::Begin && reply.kind == Kind::Ok && matches!(self.state, State::Small)
+        if matches!(frame.kind, Kind::Begin | Kind::BeginStart)
+            && reply.kind == Kind::Ok
+            && matches!(self.state, State::Small)
         {
             self.state = State::Setup;
         }
@@ -207,9 +216,6 @@ impl Client {
     fn close(&mut self) {
         self.read = None;
         self.write = None;
-        self.news = News::default();
-        self.reliable.clear();
-        self.reliable_bytes = 0;
     }
 
     async fn request(&mut self, frame: &Frame) -> Result<Frame, Error> {
@@ -275,13 +281,12 @@ fn remember(
         return Err(Error::Invalid);
     }
     if let Some(frame) = news.mark(frame)? {
-        if reliable.len() == limits::CLIENT_NEWS
-            || *bytes + frame.wire_len() > limits::CLIENT_WAITING
-        {
-            return Err(Error::Invalid);
-        }
         *bytes += frame.wire_len();
         reliable.push_back(frame);
+        // The one too many ends the connection, but it is here already.
+        if reliable.len() > limits::CLIENT_NEWS || *bytes > limits::CLIENT_WAITING {
+            return Err(Error::Invalid);
+        }
     }
     Ok(())
 }

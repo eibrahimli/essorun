@@ -500,6 +500,7 @@ fn status() -> essorun_core::api::Status {
         sessions_working: 0,
         sessions_open: 0,
         warnings: Vec::new(),
+        server: None,
     }
 }
 

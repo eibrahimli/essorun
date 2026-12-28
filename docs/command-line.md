@@ -28,6 +28,125 @@ To update, build again, copy both programs again, and run `essorun daemon instal
 
 **Ubuntu 24.04:** the system blocks sandboxes until bubblewrap gets a profile. Then `essorun status` says "this system does not let it work". The fix is on the [Claude Code page](https://code.claude.com/docs/en/sandbox-troubleshooting) and works for both agents.
 
+## Connect this machine to a server
+
+Run `essorun pair --server <address:port>` on the machine that runs the daemon.
+Enter its one-time code on an already connected device, and choose to add a
+machine. Compare the six words before the device adds it. Compare the six
+words shown after it is added, then type `yes` on this machine if they match.
+Only then does this machine accept commands from the devices on the list. If the
+connection breaks after your `yes`, you can say it again. The code counts for 10
+minutes.
+
+Your devices show the machine with its host name. To choose another name, add
+`--name "Office Mac"`. The name is locked, so the server cannot read it.
+
+`essorun status` shows the server, whether the daemon is connected, and how
+many entries, session states and deletions still need to reach it. It also tells
+you when the daemon ended in the middle of a remote command. Then look at the
+session or the job before you send the command again. After you have seen this
+once, the next start of the daemon forgets it.
+
+`essorun unpair` forgets the pairing on this machine only. The machine stays in
+the list of your devices until a computer removes it there.
+
+If you run `essorun pair` again, it shows the current server and asks whether
+to replace the pairing. The old pairing stays in its device list until a
+computer removes it.
+Before either command drops deletions that are still waiting to reach the
+server, Essorun shows their count and asks you to agree. Those session copies
+may stay on the old server. To delete them after removing the machine, run
+`essorun forget-copies <machine>` on a connected computer. Essorun shows the
+number of copies and asks you to agree before deleting them.
+
+## Use another machine
+
+First [set up the server and your first computer](server.md#first-setup).
+The computer keeps its keys in Essorun's private folder. On a Mac, it uses
+the Keychain to open that file. macOS may ask you to allow access.
+
+Run `essorun machines` to see the machine names. Choose one with `--machine`.
+If two machines have the same name, use the ID shown in the list.
+
+```text
+essorun --machine "Build machine" list
+essorun --machine "Build machine" open <session>
+essorun --machine "Build machine" start --project <name> --agent codex "Check the tests"
+```
+
+`list` and `open` read the copies on the server. If the machine is offline,
+Essorun shows the last known state and when it changed. Keep `open` running
+to see more entries as they reach the server. Essorun reports gaps and
+changes to history it has already seen.
+After a machine leaves the device list, its remaining copies appear under
+“Former machines with copies” in `essorun machines`. Use the old ID or name
+with `list` and `open` to read them, including after getting back in with
+recovery words. If a new pairing uses the same name, use the old ID.
+
+Use `--file` on a remote `start` or `say` as you would on this machine.
+Essorun keeps the text and files of a saved request in its private folder.
+If it gives you a saved ID, use `essorun --machine <name> retry-saved <id>`
+to send that same request. Check the session or job first if Essorun says
+it is not known whether the request arrived. Essorun never retries a remote
+command on its own. After a few seconds without an answer, the command shows
+the saved ID if it has one. Press Ctrl+C to stop waiting and see whether the
+command may have arrived. Add and remove project folders on the machine that owns them.
+
+Run `essorun --machine <name> retry-saved` to list saved requests, or add
+`<id> --forget` to review and forget one. Forgetting removes the saved text
+from this computer. The machine may already have acted on the request.
+Use `essorun retry-saved --old` for previous pairings and removed machines.
+Add `--forget` to review and remove that old text.
+
+### Add a machine or computer
+
+1. On the machine that runs the daemon, run
+   `essorun pair --server <address:port>`. To add a computer instead, run
+   `essorun setup --server <address:port> --join` on that computer.
+2. On a connected computer, run `essorun add machine <code>` or
+   `essorun add computer <code>` with the code shown on the other screen.
+3. Check the name and compare the six words on both screens. If they match,
+   type `yes` on the computer that is adding it.
+4. Compare the next six words on both screens. If they match, type `yes`
+   on the machine or computer you just added. If they differ, remove that
+   entry from the list and start again with a new code.
+
+`essorun machines` and `essorun devices` show who is there and who added
+them. New entries come first. Online means the server reported a connection
+when you asked. The list also shows which members have confirmed its latest
+version.
+
+`essorun remove <name>` shows the devices and machines the member helped add.
+Review those entries too. Use the ID from the list if two names match. After
+removal, the tool shows the machines that still need to confirm the new list.
+
+### Replace the words or get back in
+
+Run `essorun new-words` to replace the recovery words. Save the new words and
+answer three checks. Wait for the tool to say the new words are in use.
+
+To get back in with your words, open `new-start` on the server and run
+`essorun setup --server <address:port> --with-words` on your computer.
+Enter the old words, save and check the new words, and compare the six words
+before approving at the server. If you have the computer with the latest
+saved list, you can use `--new-start` in place of `--with-words`.
+After a new start, pair your other devices and machines again.
+
+If setup ends while the server is deciding, run the same command again.
+It checks the saved proposal. If the server does not show it, the tool
+can send the same proposal after you agree.
+
+Run `essorun forget-pending` when a saved setup, pairing or list change
+cannot finish. Check the signed list on a connected computer before
+repeating the change. If you were changing the recovery words, keep both
+sets until you know which ones count. If the server saved a first setup,
+keep the words from that setup even if you forget the local proposal.
+
+Use `essorun setup --server <new-address:port>` to change the server
+address. If the server shows your signed list, confirm the new address.
+For a different server, the computer keeps its old keys until you finish
+setup there or pair with `--join`.
+
 ## Add a project
 
 ```
@@ -48,7 +167,7 @@ Git submodule folders stay empty in a new workspace. The setup command cannot fi
 essorun project change my-app --setup "pnpm install"
 ```
 
-Give one or more options. The command prints the saved settings. The project keeps its name, folder, sessions and jobs.
+Run this on the machine that owns the project. Give one or more options. The command prints the saved settings. The project keeps its name, folder, sessions and jobs.
 
 - Use `--copy FILE` once for each file in the new list. It replaces the whole list. Use `--no-copy` to clear it.
 - Use `--setup COMMAND` or `--check COMMAND` to set a command. Use `--no-setup` or `--no-check` to remove it. New runs of a job that asks for a check finish without a check if the command is gone.
@@ -97,6 +216,7 @@ essorun open 4f7a
 
 If the agent finishes its turn with a question open, the session still shows **Needs you**. You can answer hours later, even after Essorun restarts. The agent's program closes while you wait.
 
+- You can answer on another computer with `--machine`. If the result is uncertain, use the saved ID with `retry-saved`. The session history shows the recorded choice.
 - If you allow it, Essorun asks the agent to try the work again if it still needs to. If the agent asks for the same permission during that reply, Essorun gives your answer once. The history shows the message and the automatic answer. If Essorun restarts after saving the retry message, any questions in that reply go to you.
 - If you refuse it, Essorun saves the answer without starting the agent. When several questions wait, you can answer them in any order. Essorun sends one message after the last answer if you allowed anything.
 - A new message closes the questions as unanswered and goes to the agent. `cancel` also closes them. `continue` leaves them open and asks you to answer. Archiving hides the session and keeps its questions. Deleting the session removes them with the history.

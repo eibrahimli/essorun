@@ -39,6 +39,15 @@ A daemon also signs everything that it writes. So the server cannot make up an a
 
 Here, a *computer* is a device with the Mac app or the command-line tool.
 
+On a Mac, Essorun keeps the key that opens its private settings in the
+Keychain. This protects the settings if someone copies the disk or a backup
+without access to the unlocked Keychain. Essorun trusts macOS's
+`/usr/bin/security` to read the item, so it can read it without asking each
+time. An unsandboxed program running as you can use the same tool and read
+the private settings. Essorun's agent sandbox keeps the private folder out
+of reach. If the Keychain is locked over SSH, run `security unlock-keychain`
+before trying again.
+
 A QR code works once and expires after a few minutes. Every pairing screen also shows a one-time code to type or paste, which follows the same rules ([decision 0046](decisions/0046-qr-code-and-one-time-code.md)). Both screens then show the same 6 words, once before the new one is added and once at the end. When somebody else may have seen the code, compare them both times. If they differ, stop and start again with a new code.
 
 With a computer, you can create a new recovery key at any time. It always comes with a new main key, so the old words open nothing that is written later. Until the apps exist, the command-line tool creates the main key and uses a one-time code instead of a QR code.
@@ -134,7 +143,7 @@ Project names, machine names, file names and all text are locked.
 
 - Every agent on a machine can read files you attached in other sessions on that machine.
 - Somebody with your unlocked phone can read everything, give orders to your machines, and add phones and machines, until you remove it.
-- An order from your unlocked phone can go around its limit. An agent in [YOLO](#yolo) can reach the keys of the machine where it runs, and maybe also a command that somebody allows. When this machine is one of your computers, they can remove your devices with its keys. On the machine of the server, they can allow a new start when your user there needs no password for that. How to prevent this is an [open question](open-questions.md#safety).
+- An order from your unlocked phone may still go around its limit. YOLO on one of your computers [starts only from a computer](decisions/0074-yolo-on-a-computer.md). But a command that somebody allows from the phone may reach the keys of that computer, and they can remove your devices. Whether it can is an [open question](open-questions.md#safety). On the machine of the server, a new start [needs the administrator's password](decisions/0075-a-new-start-needs-the-password.md). When your user there can use `sudo` without a password, this does not help.
 - Somebody with your unlocked phone can fill your list, so that you cannot add anything. A computer removes all of it in one step.
 - Somebody who controls the server **and** has a phone that you removed can still use a machine that has not heard of the removal. Essorun notices this only when the confirmation of that machine arrives.
 - The server can hold messages back. A new device cannot tell whether the newest ones are missing.
@@ -186,6 +195,8 @@ YOLO is a [permission mode](ui.md#permission-modes) that the user can choose for
 Someone who gets the keys of the daemon can read the sessions of that machine, but not those of other machines. The main key is not on a VPS. On a computer with the desktop app, YOLO can also put the main key at risk.
 
 An agent can be tricked by a text that it reads, for example on a website. In YOLO, no question stops it then. So YOLO is safest on a machine that holds nothing important.
+
+On one of your computers, YOLO [starts only from a computer](decisions/0074-yolo-on-a-computer.md), never from a phone. Essorun has no permission modes yet, so this is not built.
 
 ## Terminals
 

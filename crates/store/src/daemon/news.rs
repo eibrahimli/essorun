@@ -39,8 +39,16 @@ impl DaemonStore {
                 ("UPDATE", &["old", "new"][..]),
                 ("DELETE", &["old"][..]),
             ] {
+                let event = if *table == "sessions" && event == "UPDATE" {
+                    // Copy counters and durability marks leave the watch row unchanged.
+                    "UPDATE OF id, project, agent, title, state, archived, deleting, created,
+                               changed, newest, branch, workspace, settings, new_worktree"
+                } else {
+                    event
+                };
+                let operation = event.split_whitespace().next().unwrap();
                 let mut sql = format!(
-                    "CREATE TEMP TRIGGER mark_{table}_{event} AFTER {event} ON main.{table} BEGIN "
+                    "CREATE TEMP TRIGGER mark_{table}_{operation} AFTER {event} ON main.{table} BEGIN "
                 );
                 for row in rows {
                     for (kind, column) in *marks {
@@ -101,6 +109,62 @@ mod tests {
         daemon::{DaemonStore, to_json},
         file::Safety,
     };
+
+    #[test]
+    fn copy_bookkeeping_does_not_make_session_news() {
+        use essorun_core::api::{Moment, ProjectSettings};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = DaemonStore::open(&dir.path().join("store")).unwrap();
+        let id = Id::random();
+        store
+            .change(Safety::Soon, |db| {
+                let settings = ProjectSettings {
+                    name: "p".into(),
+                    folder: "/sample".into(),
+                    main_branch: Some("main".into()),
+                    copy: Vec::new(),
+                    setup: None,
+                    check: None,
+                };
+                let settings = to_json(&settings)?;
+                db.execute("INSERT INTO projects VALUES ('p', ?)", [&settings])?;
+                db.execute(
+                    "INSERT INTO sessions (id, project, agent, title, state, created, changed,
+                    branch, workspace, settings, newest, project_settings)
+                 VALUES (?, 'p', 'codex', 'test', 'ready', 0, 0, 'main', '/sample', '{}', 1, ?)",
+                    [id.as_str(), &settings],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let received = seen.clone();
+        store
+            .observe(move |marks| received.lock().unwrap().extend(marks))
+            .unwrap();
+        store.copy_state(&id).unwrap().unwrap();
+        store.change(Safety::OnDisk, |db| {
+            db.execute("UPDATE sessions SET copy_sent_entry = 1, copy_sent_state = 1, copy_split = 1 WHERE id = ?", [id.as_str()])?;
+            Ok(())
+        }).unwrap();
+        assert!(store.set_pairing_reviewed(None, 0).unwrap());
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+
+        store.rename(&id, "visible").unwrap();
+        assert_eq!(*seen.lock().unwrap(), [Mark::Session(id.clone())]);
+        let checked = store.session(&id).unwrap().unwrap();
+        assert!(
+            store
+                .start_reviewed_delete(&checked, false, Moment(1))
+                .unwrap()
+        );
+        assert!(seen.lock().unwrap().contains(&Mark::SessionGone(id)));
+    }
 
     #[test]
     fn a_rename_after_the_review_read_prevents_marking_a_delete() {

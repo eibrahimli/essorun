@@ -3,15 +3,17 @@
 use std::{
     collections::BTreeMap,
     io::{BufRead, IsTerminal},
+    net::SocketAddr,
     path::Path,
 };
 
 use essorun_core::{
     api::{
-        ChangeProject, Edit, NewSession, Problem, ProjectSettings, Reply, Request, SessionInfo,
-        Setting, Status,
+        ChangeProject, Edit, LocalRequest, NewSession, Problem, ProjectSettings, Reply, Request,
+        SessionInfo, Setting, Status,
     },
     id::Id,
+    name::Name,
 };
 
 use crate::{
@@ -24,15 +26,56 @@ use crate::{
 };
 
 pub async fn run(arguments: Arguments) -> Result<()> {
+    let line = match arguments.machine.as_deref() {
+        Some(_)
+            if matches!(
+                arguments.command,
+                Command::Pair { .. }
+                    | Command::Unpair
+                    | Command::Setup(_)
+                    | Command::Machines
+                    | Command::Devices
+                    | Command::Add(_)
+                    | Command::Remove { .. }
+                    | Command::ForgetCopies { .. }
+                    | Command::NewWords
+                    | Command::ForgetPending
+                    | Command::Connectors(_)
+                    | Command::Daemon(_)
+            ) =>
+        {
+            return Err(Trouble::text(
+                "this command needs to run on the computer itself",
+            ));
+        }
+        Some(name)
+            if matches!(
+                arguments.command,
+                Command::List { .. } | Command::Open { .. }
+            ) =>
+        {
+            Line::Remote(
+                essorun_client::computer::Computer::find()?
+                    .history_machine(name)
+                    .await?,
+            )
+        }
+        Some(name) => Line::machine(name).await?,
+        None => Line::find()?,
+    };
     let tool = Tool {
-        line: Line::find()?,
+        line,
         json: arguments.json,
     };
     match arguments.command {
         Command::Project(command) => tool.project(command).await,
         Command::Start(start) => tool.start(start).await,
+        Command::RetrySaved { id, forget, old } => {
+            tool.saved_requests(id.as_ref(), forget, old).await
+        }
         Command::List { archived } => tool.list(archived).await,
         Command::Open { session, all, full } => {
+            tool.show_former_machine();
             let session = tool.find(&session).await?.id;
             tool.open(&session, all, full).await
         }
@@ -46,37 +89,46 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             let info = tool.find(&session).await?;
             let repeats = repeat.is_some();
             let id = repeat.unwrap_or_else(Id::random);
-            let files = if !files.is_empty() && story::is_working(info.state) {
+            let local_busy = !tool.line.is_remote() && story::is_working(info.state);
+            let upload = if !files.is_empty() && local_busy {
                 if !repeats {
                     return Err(Problem::Busy.into());
                 }
                 // A repeat may already have reached the daemon. The file ids
                 // are the same, so the daemon can acknowledge it without an upload.
-                (0..files.len())
+                let mut upload = attachments::Upload::default();
+                upload.ids = (0..files.len())
                     .map(|position| essorun_core::attachments::file_id(&id, position))
-                    .collect()
+                    .collect();
+                upload
             } else {
                 if !files.is_empty() && info.run.is_some() {
                     return Err(Problem::other("a job cannot have attached files").into());
                 }
-                attachments::upload(&tool.line, &id, files).await?
+                attachments::prepare(&id, files)?
             };
             let session = info.id;
             let request = Request::Say {
                 id,
                 session: session.clone(),
                 text: message,
-                files,
+                files: upload.ids.clone(),
             };
+            upload.send(&tool.line, &request).await?;
             let done = format!(
-                "Sent. See the answer with: essorun open {}",
+                "Sent. See the answer with: {} open {}",
+                tool.line.invocation(),
                 session.short()
             );
             tool.simply(request, &done).await
         }
         Command::Continue { session } => {
             let session = tool.find(&session).await?.id;
-            let done = format!("It goes on. See it with: essorun open {}", session.short());
+            let done = format!(
+                "It goes on. See it with: {} open {}",
+                tool.line.invocation(),
+                session.short()
+            );
             tool.simply(Request::Continue { session }, &done).await
         }
         Command::Answer {
@@ -99,7 +151,9 @@ pub async fn run(arguments: Arguments) -> Result<()> {
         }
         Command::Cancel { session } => {
             let session = tool.find(&session).await?;
-            let done = if story::is_working(session.state) {
+            let done = if tool.line.is_remote() {
+                "The machine confirmed the cancel request."
+            } else if story::is_working(session.state) {
                 "The agent is told to stop. Messages that were not sent yet still wait."
             } else {
                 "The agent did nothing. If a message still waited, it is dropped."
@@ -146,6 +200,16 @@ pub async fn run(arguments: Arguments) -> Result<()> {
         Command::Job(command) => tool.job(command).await,
         Command::Agents => tool.agents().await,
         Command::Status => tool.status().await,
+        Command::Setup(setup) => crate::computer::setup(setup).await,
+        Command::Machines => crate::computer::members(true).await,
+        Command::Devices => crate::computer::members(false).await,
+        Command::Add(add) => crate::computer::add(add).await,
+        Command::Remove { name } => crate::computer::remove(&name).await,
+        Command::ForgetCopies { name } => crate::computer::forget_copies(&name).await,
+        Command::NewWords => crate::computer::new_words().await,
+        Command::ForgetPending => crate::computer::forget_pending(),
+        Command::Pair { server, name } => tool.pair(server, name).await,
+        Command::Unpair => tool.unpair().await,
         Command::Connectors(ConnectorsCommand::Install) => connectors::install(&tool.line).await,
         Command::Daemon(command) => service::run(command, &tool.line).await,
     }
@@ -161,6 +225,110 @@ pub struct Tool {
 }
 
 impl Tool {
+    fn show_former_machine(&self) {
+        if let Line::Remote(machine) = &self.line
+            && machine.is_former()
+        {
+            let adder = machine.added_by().map_or_else(
+                || "Who added it is unknown.".into(),
+                |name| format!("Added by {name}."),
+            );
+            let text = format!("{} is out of the signed list. {adder}", machine.name());
+            if self.json {
+                screen::error(&text);
+            } else {
+                screen::line(&text);
+            }
+        }
+    }
+    async fn saved_requests(&self, id: Option<&Id>, forget: bool, old: bool) -> Result<()> {
+        use essorun_client::computer::{Computer, SavedSummary};
+        if old && self.line.is_remote() {
+            return Err(Trouble::text("use --old without --machine"));
+        }
+        let mut computer = if old { Some(Computer::find()?) } else { None };
+        let mut reviews = if let Some(computer) = &mut computer {
+            computer.retired_requests().map_err(Trouble::Reading)?
+        } else if let Line::Remote(machine) = &self.line {
+            if let Some(id) = id
+                && !forget
+            {
+                let reply = self.line.retry_saved(id).await?;
+                if self.json {
+                    screen::json(&reply);
+                } else {
+                    screen::line("The machine answered the saved request.");
+                }
+                return Ok(());
+            }
+            if forget && id.is_none() {
+                return Err(Trouble::text("give the saved ID to forget"));
+            }
+            machine.saved_requests().map_err(Trouble::Reading)?
+        } else {
+            return Err(Trouble::text(
+                "choose a machine with --machine, or use --old",
+            ));
+        };
+        reviews.retain(|review| id.is_none_or(|id| review.summary.id == *id));
+        if forget && id.is_some() && reviews.len() != 1 {
+            return Err(Trouble::text(
+                "the ID does not select exactly one saved request",
+            ));
+        }
+        if reviews.is_empty() {
+            if self.json {
+                screen::json(&Vec::<SavedSummary>::new());
+            } else {
+                screen::line("There are no saved requests here.");
+            }
+            return Ok(());
+        }
+        if self.json && !forget {
+            screen::json(&reviews.iter().map(|one| &one.summary).collect::<Vec<_>>());
+        } else {
+            for review in &reviews {
+                let row = &review.summary;
+                let since = jiff::Timestamp::from_millisecond(row.since.0)
+                    .map_or_else(|_| "time unknown".into(), |one| one.to_string());
+                let delivery = if row.may_have_arrived {
+                    "may have arrived"
+                } else {
+                    "no uncertain attempt"
+                };
+                screen::line(&format!(
+                    "{} · machine {} · {} · {since} · {delivery} · {}",
+                    row.id, row.machine, row.kind, row.preview
+                ));
+            }
+        }
+        if !forget {
+            return Ok(());
+        }
+        if !can_confirm() {
+            return Err(Trouble::text("forgetting saved requests needs a terminal"));
+        }
+        screen::line(
+            "Forgetting removes the saved text from this computer. A request that arrived may still run or already have run on the machine.",
+        );
+        if !confirm("Forget the saved requests shown here? Type yes to continue. ") {
+            return Err(Trouble::text("cancelled"));
+        }
+        for review in reviews {
+            if let Some(computer) = &mut computer {
+                computer
+                    .forget_retired_request(review)
+                    .map_err(Trouble::Reading)?;
+            } else if let Line::Remote(machine) = &self.line {
+                machine
+                    .forget_saved_request(review)
+                    .map_err(Trouble::Reading)?;
+            }
+        }
+        screen::line("Forgot the saved requests on this computer.");
+        Ok(())
+    }
+
     /// Asks something that needs no more than "done".
     pub async fn simply(&self, request: Request, done: &str) -> Result<()> {
         let reply = self.line.ask(&request).await?;
@@ -182,6 +350,12 @@ impl Tool {
 
     /// All sessions whose id begins with these letters.
     pub async fn beginning_with(&self, start: &str) -> Result<Vec<SessionInfo>> {
+        if let Line::Remote(machine) = &self.line {
+            return machine
+                .sessions_beginning_with(start)
+                .await
+                .map_err(Trouble::Reading);
+        }
         let mut found = Vec::new();
         for archived in [false, true] {
             let sessions = self.sessions(archived).await?.into_iter();
@@ -196,7 +370,8 @@ impl Tool {
         match found.len() {
             1 => Ok(found.remove(0)),
             0 => Err(Trouble::text(format!(
-                "there is no session that begins with \"{start}\". Look at \"essorun list\""
+                "there is no session that begins with \"{start}\". Look at \"{} list\"",
+                self.line.invocation(),
             ))),
             many => Err(Trouble::text(format!(
                 "there are {many} sessions that begin with \"{start}\". Write more letters"
@@ -205,6 +380,11 @@ impl Tool {
     }
 
     async fn project(&self, command: ProjectCommand) -> Result<()> {
+        if self.line.is_remote() && !matches!(command, ProjectCommand::List) {
+            return Err(Trouble::text(
+                "manage project folders on the machine that owns them",
+            ));
+        }
         match command {
             ProjectCommand::Add(add) => {
                 let settings = project_settings(add)?;
@@ -267,18 +447,25 @@ impl Tool {
 
     async fn start(&self, start: Start) -> Result<()> {
         let id = start.repeat.unwrap_or_else(Id::random);
-        let files = attachments::upload(&self.line, &id, start.files).await?;
+        let upload = attachments::prepare(&id, start.files)?;
         let request = Request::Start(NewSession {
             id: id.clone(),
             project: start.project,
             agent: start.agent,
             message: start.message,
-            files,
+            files: upload.ids.clone(),
             new_worktree: !start.no_new_worktree,
             settings: start.set.into_iter().collect::<BTreeMap<_, _>>(),
         });
+        upload.send(&self.line, &request).await?;
         let reply = self.line.ask(&request).await?;
+        if !matches!(&reply, Reply::Session(info) if info.id == id) {
+            return Err(strange());
+        }
         if start.open {
+            if self.line.is_remote() {
+                self.line.wait_for_copy(&id).await?;
+            }
             return self.open(&id, true, false).await;
         }
         if self.json {
@@ -286,7 +473,8 @@ impl Tool {
         } else {
             let short = id.short();
             screen::line(&format!(
-                "The session {short} has started. See it with: essorun open {short}"
+                "The session {short} has started. See it with: {} open {short}",
+                self.line.invocation(),
             ));
         }
         Ok(())
@@ -304,7 +492,7 @@ impl Tool {
     /// Prints nothing else, so that a shell can use it.
     async fn show_folder(&self, session: &str) -> Result<()> {
         let session = self.find(session).await?;
-        if !session.workspace.is_dir() {
+        if !self.line.is_remote() && !session.workspace.is_dir() {
             return Err(Trouble::text(format!(
                 "the workspace of this session is not there. It should be in {}",
                 session.workspace.display()
@@ -319,21 +507,72 @@ impl Tool {
     }
 
     async fn list(&self, archived: bool) -> Result<()> {
-        let sessions = self.sessions(archived).await?;
+        self.show_former_machine();
+        let (sessions, offline, problems) = match &self.line {
+            Line::Remote(machine) => {
+                let listing = machine.sessions(archived).await.map_err(Trouble::Reading)?;
+                (
+                    listing
+                        .sessions
+                        .into_iter()
+                        .map(|copy| copy.history.session)
+                        .collect(),
+                    !listing.online,
+                    listing.problems,
+                )
+            }
+            Line::Local(_) => (self.sessions(archived).await?, false, Vec::new()),
+        };
+        if offline && self.json {
+            screen::error(
+                "The server reports the machine is offline. These are the last known copies.",
+            );
+        }
         if self.json {
             screen::json(&Reply::Sessions(sessions));
-            return Ok(());
+        } else if sessions.is_empty() && problems.is_empty() {
+            if offline {
+                screen::line("The server reports the machine is offline.");
+            }
+            match (&self.line, archived) {
+                (Line::Remote(_), true) => {
+                    screen::line("There are no archived session copies on the server.");
+                }
+                (Line::Remote(machine), false) if offline || machine.is_former() => {
+                    screen::line("There are no session copies on the server.");
+                }
+                (Line::Local(_), true) => screen::line("There are no archived sessions."),
+                (_, false) => {
+                    let empty = if self.line.is_remote() {
+                        "There are no session copies on the server."
+                    } else {
+                        "There are no sessions."
+                    };
+                    screen::line(&format!(
+                        "{empty} Start one with: {} start --project <name> --agent codex \"...\"",
+                        self.line.invocation()
+                    ));
+                }
+            }
+        } else {
+            for session in &sessions {
+                let row = story::in_a_list(session);
+                if offline {
+                    screen::line(&format!("{row} · {}", story::last_known(session.changed)));
+                } else {
+                    screen::line(&row);
+                }
+            }
         }
-        if sessions.is_empty() {
-            screen::line(if archived {
-                "There are no archived sessions."
-            } else {
-                "There are no sessions. Start one with: essorun start --project <name> --agent \
-                 codex \"...\""
-            });
-        }
-        for session in &sessions {
-            screen::line(&story::in_a_list(session));
+        if !problems.is_empty() {
+            for problem in problems {
+                screen::error(&format!(
+                    "Could not read session {}. {}",
+                    problem.session,
+                    crate::sentence(&crate::line::read_message(&problem.reason))
+                ));
+            }
+            return Err(Trouble::text("some session copies could not be read"));
         }
         Ok(())
     }
@@ -369,6 +608,9 @@ impl Tool {
 
     async fn delete(&self, session: &str, anyway: bool) -> Result<()> {
         let found = self.find(session).await?;
+        if self.line.is_remote() {
+            return self.delete_remote(found, anyway).await;
+        }
         let (session, folder) = (found.id, found.workspace);
         let delete = |anyway| Request::Delete {
             session: session.clone(),
@@ -401,6 +643,48 @@ impl Tool {
         Ok(())
     }
 
+    async fn delete_remote(&self, found: SessionInfo, anyway: bool) -> Result<()> {
+        let mut review = essorun_core::api::DeleteReview {
+            session: found.id,
+            title: found.title,
+            state: found.state,
+            archived: found.archived,
+            unmerged: None,
+        };
+        let reply = match self
+            .line
+            .ask(&Request::DeleteReviewed(review.clone()))
+            .await
+        {
+            Err(Trouble::Problem(Problem::UnmergedWork { what })) => {
+                let warning = format!(
+                    "The workspace has work that is not merged yet: {what}. Delete it anyway? [y/N] "
+                );
+                if !anyway && !confirm(&warning) {
+                    return Err(Trouble::text(
+                        "The machine refused the deletion. Review the work before deleting it.",
+                    ));
+                }
+                review.unmerged = Some(what);
+                self.line.ask(&Request::DeleteReviewed(review)).await?
+            }
+            result => result?,
+        };
+        let message = match reply {
+            Reply::Done => "The machine confirmed the deletion.",
+            Reply::DeletedExceptAgentCopy => {
+                "The session was deleted. The agent's copy stays on the machine."
+            }
+            _ => return Err(strange()),
+        };
+        if self.json {
+            screen::json(&reply);
+        } else {
+            screen::line(message);
+        }
+        Ok(())
+    }
+
     async fn agents(&self) -> Result<()> {
         let status = self.ask_status().await?;
         for agent in status.agents {
@@ -422,7 +706,7 @@ impl Tool {
             };
             if self.json {
                 let text = settings.err().unwrap_or_default();
-                screen::json(&Reply::Problem(Problem::Other { text }));
+                screen::json(&Reply::Problem(Problem::other(text)));
                 continue;
             }
             screen::line(&format!("{} (--agent {})", agent.name, agent.id));
@@ -449,6 +733,122 @@ impl Tool {
             show_status(&status);
         }
         Ok(())
+    }
+
+    async fn pair(&self, server: SocketAddr, name: Option<Name>) -> Result<()> {
+        if !can_confirm() {
+            return Err(Trouble::text(
+                "pairing needs a terminal so you can compare and confirm the words",
+            ));
+        }
+        let Reply::PairOffer {
+            ticket,
+            code,
+            words,
+            replacing,
+        } = self
+            .line
+            .local(&LocalRequest::PairStart { server, name })
+            .await?
+        else {
+            return Err(strange());
+        };
+        if let Some(address) = replacing {
+            screen::line(&format!("This machine is already paired with {address}."));
+            screen::line("It stays in the old list until a computer removes it.");
+            if !confirm("Replace this pairing? Type yes to continue. ") {
+                return Err(Trouble::text("the pairing was cancelled"));
+            }
+        }
+        screen::line("Enter this code on your connected device.");
+        screen::line(&code);
+        screen::line("Compare these words before adding the machine.");
+        screen::line(&words);
+        let Reply::PairWords { words } = self
+            .line
+            .local(&LocalRequest::PairWait {
+                ticket: ticket.clone(),
+            })
+            .await?
+        else {
+            return Err(strange());
+        };
+        screen::line("Compare these words after adding the machine.");
+        screen::line(&words);
+        let mut question = "Do the six words match? Type yes to connect this machine. ";
+        while confirm(question) {
+            let ticket = ticket.clone();
+            let Some(deletions) = self.review_copy_deletions().await? else {
+                break;
+            };
+            match self
+                .line
+                .local(&LocalRequest::PairAgreeReviewed { ticket, deletions })
+                .await
+            {
+                Ok(Reply::Done) => {
+                    screen::line("This machine is paired.");
+                    return Ok(());
+                }
+                Ok(_) => return Err(strange()),
+                // Nothing is lost: the words stay the same.
+                Err(Trouble::Problem(problem)) => {
+                    let why = crate::sentence(&problem.to_string());
+                    screen::line(&format!("It did not work. {why}"));
+                    question = "Type yes to try it again. ";
+                }
+                Err(trouble) => return Err(trouble),
+            }
+        }
+        Err(Trouble::text(
+            "the new pairing was not saved on this machine. Your other device has added it \
+             already, so remove it there with a computer",
+        ))
+    }
+
+    async fn unpair(&self) -> Result<()> {
+        let Some(deletions) = self.review_copy_deletions().await? else {
+            return Err(Trouble::text("the pairing was left in place"));
+        };
+        let reply = self
+            .line
+            .local(&LocalRequest::UnpairReviewed { deletions })
+            .await?;
+        if reply != Reply::Done {
+            return Err(strange());
+        }
+        if self.json {
+            screen::json(&reply);
+        } else {
+            screen::line("This machine forgot its pairing and takes no more commands.");
+            screen::line(
+                "It is still in the list of your devices. Remove it there with a computer.",
+            );
+        }
+        Ok(())
+    }
+
+    async fn review_copy_deletions(&self) -> Result<Option<u64>> {
+        let Reply::PairingReview { deletions } =
+            self.line.local(&LocalRequest::PairingReview).await?
+        else {
+            return Err(strange());
+        };
+        if deletions > 0 {
+            let count = if deletions == 1 {
+                "1 session copy deletion has".to_owned()
+            } else {
+                format!("{deletions} session copy deletions have")
+            };
+            screen::error(&format!(
+                "{count} not reached the server. These copies may stay on the server."
+            ));
+            if !can_confirm() || !confirm("Forget these waiting deletions? Type yes to continue. ")
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(deletions))
     }
 }
 
@@ -518,6 +918,19 @@ pub fn show_status(status: &Status) {
         match &agent.problem {
             Some(problem) => screen::line(&format!("{} cannot work: {problem}.", agent.name)),
             None => screen::line(&format!("{} is ready.", agent.name)),
+        }
+    }
+    if let Some(server) = &status.server {
+        let connection = if server.connected {
+            "connected"
+        } else {
+            "disconnected"
+        };
+        screen::line(&format!("Server {} is {connection}.", server.address));
+        if let Some(pending) = server.pending {
+            screen::line(&format!("Changes still to copy: {pending}."));
+        } else {
+            screen::line("Waiting to compare session copies with the server.");
         }
     }
     for warning in &status.warnings {

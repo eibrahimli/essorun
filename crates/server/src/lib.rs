@@ -29,6 +29,7 @@ pub struct Config {
     listen: SocketAddr,
     loopback: bool,
     restore: bool,
+    test_relay: Option<SocketAddr>,
 }
 
 impl Config {
@@ -38,6 +39,7 @@ impl Config {
             listen,
             loopback: false,
             restore: false,
+            test_relay: None,
         }
     }
 
@@ -50,12 +52,27 @@ impl Config {
     /// Enables an ephemeral IPv4 loopback listener for tests in this process.
     #[doc(hidden)]
     pub fn for_tests(folder: &Path) -> Self {
+        Self::for_tests_on(folder, SocketAddr::from(([127, 0, 0, 1], 0)))
+    }
+
+    /// Reuses a test listener's address after restarting the server.
+    #[doc(hidden)]
+    pub fn for_tests_on(folder: &Path, listen: SocketAddr) -> Self {
         Self {
             folder: folder.into(),
-            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            listen,
             loopback: true,
             restore: false,
+            test_relay: None,
         }
+    }
+
+    /// A loopback-only process fixture may advertise its relay's address.
+    #[doc(hidden)]
+    pub fn through_test_relay(mut self, address: SocketAddr) -> Self {
+        assert!(self.loopback && self.listen.ip().is_loopback() && address.ip().is_loopback());
+        self.test_relay = Some(address);
+        self
     }
 }
 
@@ -63,6 +80,7 @@ pub struct Server {
     tcp: TcpListener,
     local: UnixListener,
     service: Shared,
+    test_relay: Option<SocketAddr>,
     _socket: SocketFile,
     _lock: Flock<File>,
 }
@@ -125,6 +143,7 @@ impl Server {
             tcp,
             local,
             service,
+            test_relay: config.test_relay,
             _socket: socket,
             _lock: lock,
         })
@@ -169,7 +188,7 @@ impl Server {
                     let service = self.service.clone();
                     let permit = service.lock().map_err(|_| stopped())?.accept(address.ip());
                     if let Some((permit, close)) = permit {
-                        tcp.spawn(peers::serve(service, stream, permit, close));
+                        tcp.spawn(peers::serve(service, stream, permit, close, self.test_relay));
                     }
                 }
                 accepted = async { sleep_until(next_local).await; self.local.accept().await } => {

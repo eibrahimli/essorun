@@ -199,6 +199,7 @@ impl Daemon {
     }
 
     async fn wake(&self, run: &Id) {
+        self.hub.news.tell(run);
         // An error means that the daemon ends. The next one goes on.
         let _ = self.session(run).send(Command::Go).await;
     }

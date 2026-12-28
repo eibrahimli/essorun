@@ -29,6 +29,7 @@ fn order_at(from: &Person, to: &Person, sent: Moment) -> (Id, LockedCommand) {
         from: from.signer(),
         to: to.id().clone(),
         sent,
+        lifetime_seconds: 600,
         request: Request::Status,
     };
     let locked = command.lock(&from.keys.signing, &from.list).unwrap();
@@ -45,6 +46,7 @@ pub fn obeys(machine: &Person, by: &DeviceKeys) -> Result<Command, Refused> {
         order.as_str().as_bytes(),
         id,
         &NOW.0.to_be_bytes(),
+        &600_u16.to_be_bytes(),
         &machine.list.members().name().to_bytes(),
         br#""status""#,
     ];

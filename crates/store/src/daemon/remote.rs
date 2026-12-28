@@ -1,0 +1,376 @@
+//! Saved identity, command receipts and what still needs a copy.
+
+use std::{collections::BTreeSet, net::SocketAddr};
+
+use essorun_core::{
+    Refused,
+    api::SessionInfo,
+    command::{NotSaved, SeenCommands},
+    devices::DeviceList,
+    envelope::SessionKey,
+    id::Id,
+    keys::{DeviceKeys, KeyName, Signer},
+};
+use rusqlite::{OptionalExtension, params};
+
+use super::{DaemonStore, Safety, from_number, key, known_key, sessions, to_id, to_number};
+use crate::{Error, Result};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Blocked {
+    Different,
+    Removed,
+}
+
+impl Blocked {
+    pub fn reason(self) -> Refused {
+        match self {
+            Self::Different => Refused::OtherMembers,
+            Self::Removed => Refused::Removed,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Different => "different",
+            Self::Removed => "removed",
+        }
+    }
+}
+
+pub struct Pairing {
+    pub server: SocketAddr,
+    pub machine: Id,
+    pub keys: DeviceKeys,
+    pub list: DeviceList,
+    pub blocked: Option<Blocked>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct CopyHead {
+    pub entry: u64,
+    pub state: u64,
+    /// What might already be on the server under this pairing.
+    pub sent_entry: u64,
+    pub sent_state: u64,
+    /// See [`DaemonStore::split_copy`].
+    pub split: bool,
+}
+
+fn copy_head(row: &rusqlite::Row<'_>) -> rusqlite::Result<CopyHead> {
+    Ok(CopyHead {
+        entry: to_number(row.get(0)?),
+        state: to_number(row.get(1)?),
+        sent_entry: to_number(row.get(2)?),
+        sent_state: to_number(row.get(3)?),
+        split: row.get(4)?,
+    })
+}
+
+impl DaemonStore {
+    pub fn paired_server(&self) -> Result<Option<SocketAddr>> {
+        let server: Option<String> = self
+            .db
+            .query_row("SELECT server FROM remote_pairing", [], |row| row.get(0))
+            .optional()?;
+        server
+            .map(|address| address.parse().map_err(|_| Error::Unreadable))
+            .transpose()
+    }
+
+    pub fn pairing(&self) -> Result<Option<Pairing>> {
+        let row = self.db.query_row(
+            "SELECT server, machine, keys, members, blocked FROM remote_pairing",
+            [],
+            |row| {
+                let built = || {
+                    let keys = DeviceKeys::from_secret_bytes(
+                        row.get_ref(2)?.as_blob().map_err(rusqlite::Error::from)?,
+                    )
+                    .map_err(|_| Error::Unreadable)?;
+                    let list = DeviceList::from_own_database(
+                        row.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?,
+                    )
+                    .map_err(|_| Error::Unreadable)?;
+                    let blocked = match row.get_ref(4)? {
+                        rusqlite::types::ValueRef::Null => None,
+                        rusqlite::types::ValueRef::Text(b"different") => Some(Blocked::Different),
+                        rusqlite::types::ValueRef::Text(b"removed") => Some(Blocked::Removed),
+                        _ => return Err(Error::Unreadable),
+                    };
+                    Ok(Pairing {
+                        server: row
+                            .get::<_, String>(0)?
+                            .parse()
+                            .map_err(|_| Error::Unreadable)?,
+                        machine: to_id(row.get(1)?)?,
+                        keys,
+                        list,
+                        blocked,
+                    })
+                };
+                Ok(built())
+            },
+        );
+        row.optional()?.transpose()
+    }
+
+    pub fn pending_copy_deletions(&self) -> Result<u64> {
+        count_copy_deletions(&self.db)
+    }
+
+    pub fn set_pairing_reviewed(
+        &mut self,
+        pairing: Option<&Pairing>,
+        deletions: u64,
+    ) -> Result<bool> {
+        let changed = self.change(Safety::OnDisk, |db| {
+            if count_copy_deletions(db)? > deletions {
+                return Ok(false);
+            }
+            db.execute("DELETE FROM remote_pairing", [])?;
+            db.execute("DELETE FROM session_keys", [])?;
+            db.execute(
+                "UPDATE sessions SET copy_split = 0, copy_sent_entry = 0, copy_sent_state = 0
+                 WHERE copy_split OR copy_sent_entry OR copy_sent_state",
+                [],
+            )?;
+            if let Some(pairing) = pairing {
+                db.execute(
+                    "INSERT INTO remote_pairing VALUES (1, ?, ?, ?, ?, NULL)",
+                    params![
+                        pairing.server.to_string(),
+                        pairing.machine.as_str(),
+                        pairing.keys.to_secret_bytes().as_slice(),
+                        pairing.list.to_secret_bytes().as_slice(),
+                    ],
+                )?;
+            }
+            Ok(true)
+        })?;
+        // The WAL might still hold the old secret keys.
+        self.text_left |= changed;
+        Ok(changed)
+    }
+
+    pub fn follow_pairing(
+        &mut self,
+        machine: &Id,
+        list: &DeviceList,
+        blocked: Option<Blocked>,
+    ) -> Result<bool> {
+        self.change(Safety::OnDisk, |db| {
+            let count = db.execute(
+                "UPDATE remote_pairing SET members = ?, blocked = ?
+                 WHERE machine = ? AND blocked IS NULL",
+                params![
+                    list.to_secret_bytes().as_slice(),
+                    blocked.map(Blocked::word),
+                    machine.as_str()
+                ],
+            )?;
+            Ok(count == 1)
+        })
+    }
+
+    pub fn pairing_current(&self, machine: &Id) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM remote_pairing WHERE machine = ? AND blocked IS NULL)",
+            [machine.as_str()],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn command_done(&mut self, id: &Id) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            db.execute(
+                "UPDATE seen_commands SET unfinished = 0 WHERE id = ?",
+                [id.as_str()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// How many commands an earlier daemon began and never finished. Call this
+    /// before the first command. They count until [`Self::lost_commands_shown`].
+    pub fn lost_commands(&mut self) -> Result<u64> {
+        self.change(Safety::OnDisk, |db| {
+            db.execute(
+                "UPDATE seen_commands SET unfinished = 2 WHERE unfinished",
+                [],
+            )?;
+            let sql = "SELECT count(*) FROM seen_commands WHERE unfinished";
+            Ok(to_number(db.query_row(sql, [], |row| row.get(0))?))
+        })
+    }
+
+    /// The user knows it now. What runs at the moment still counts.
+    pub fn lost_commands_shown(&mut self) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            let sql = "UPDATE seen_commands SET unfinished = 0 WHERE unfinished AND unfinished = 2";
+            db.execute(sql, [])?;
+            Ok(())
+        })
+    }
+
+    /// All sessions. The one that changed last comes first.
+    pub fn copy_heads(&self) -> Result<Vec<(Id, CopyHead)>> {
+        let mut read = self.db.prepare_cached(
+            "SELECT newest, copy_number, copy_sent_entry, copy_sent_state, copy_split, id
+             FROM sessions WHERE NOT deleting
+             ORDER BY changed DESC, key DESC",
+        )?;
+        let rows = read.query_map([], |row| Ok((row.get(5)?, copy_head(row)?)))?;
+        rows.map(|row| {
+            let (id, head) = row?;
+            Ok((to_id(id)?, head))
+        })
+        .collect()
+    }
+
+    pub fn copy_head(&self, session: &Id) -> Result<Option<CopyHead>> {
+        let mut read = self.db.prepare_cached(
+            "SELECT newest, copy_number, copy_sent_entry, copy_sent_state, copy_split
+             FROM sessions WHERE id = ? AND NOT deleting",
+        )?;
+        Ok(read.query_row([session.as_str()], copy_head).optional()?)
+    }
+
+    /// Make the upper bound durable before the corresponding frame can leave.
+    /// A retry of an already noted part needs no disk write.
+    pub fn note_copy(&mut self, machine: &Id, session: &Id, entry: u64, state: u64) -> Result<()> {
+        let head = self.copy_head(session)?.ok_or(Error::WrongStep)?;
+        if head.split || !self.pairing_current(machine)? || entry > head.entry || state > head.state
+        {
+            return Err(Error::WrongStep);
+        }
+        if entry <= head.sent_entry && state <= head.sent_state {
+            return Ok(());
+        }
+        // Copy metadata has no machine news to collect.
+        crate::file::change(&mut self.db, Safety::OnDisk, |db| {
+            db.prepare_cached(
+                "UPDATE sessions SET copy_sent_entry = max(copy_sent_entry, ?2),
+                     copy_sent_state = max(copy_sent_state, ?3) WHERE id = ?1",
+            )?
+            .execute(params![
+                session.as_str(),
+                from_number(entry),
+                from_number(state)
+            ])?;
+            Ok(())
+        })
+    }
+
+    /// The server has more of this session than this machine. New entries here
+    /// get numbers that the server knows with another text, so nothing of the
+    /// session may be sent any more with this pairing.
+    pub fn split_copy(&mut self, machine: &Id, session: &Id) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            db.execute(
+                "UPDATE sessions SET copy_split = 1 WHERE id = ?1 AND EXISTS
+                 (SELECT 1 FROM remote_pairing WHERE machine = ?2 AND blocked IS NULL)",
+                params![session.as_str(), machine.as_str()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn copy_state(&mut self, session: &Id) -> Result<Option<(SessionInfo, u64)>> {
+        let Some(key) = key(&self.db, session)? else {
+            return Ok(None);
+        };
+        self.make_durable(session)?;
+        let number = self.db.query_row(
+            "SELECT copy_number FROM sessions WHERE key = ?",
+            [key],
+            |row| row.get(0),
+        )?;
+        Ok(Some((sessions::info(&self.db, key)?, to_number(number))))
+    }
+
+    pub fn session_key(&self, session: &Id, main: KeyName) -> Result<Option<SessionKey>> {
+        let Some(key) = key(&self.db, session)? else {
+            return Ok(None);
+        };
+        let row = self.db.query_row(
+            "SELECT secret FROM session_keys WHERE session = ? AND main = ?",
+            params![key, main.to_bytes()],
+            |row| {
+                Ok(SessionKey::from_secret_bytes(
+                    row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?,
+                )
+                .map_err(|_| Error::Unreadable))
+            },
+        );
+        row.optional()?.transpose()
+    }
+
+    pub fn save_session_key(&mut self, secret: &SessionKey) -> Result<()> {
+        let envelope = secret.envelope();
+        self.change(Safety::OnDisk, |db| {
+            let key = known_key(db, &envelope.session)?;
+            db.execute(
+                "INSERT INTO session_keys VALUES (?, ?, ?)",
+                params![
+                    key,
+                    envelope.main.to_bytes(),
+                    secret.to_secret_bytes().as_slice()
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn copy_deletions(&self, machine: &Id) -> Result<BTreeSet<Id>> {
+        let mut read = self.db.prepare_cached(
+            "SELECT session FROM remote_deletions WHERE machine = ? ORDER BY session",
+        )?;
+        let rows = read.query_map([machine.as_str()], |row| row.get(0))?;
+        rows.map(|row| to_id(row?)).collect()
+    }
+
+    pub fn was_deleted(&self, session: &Id) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deleted_sessions WHERE id = ?)",
+            [session.as_str()],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn copy_deleted(&mut self, machine: &Id, session: &Id) -> Result<()> {
+        self.change(Safety::OnDisk, |db| {
+            db.execute(
+                "DELETE FROM remote_deletions WHERE machine = ? AND session = ?",
+                params![machine.as_str(), session.as_str()],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+fn count_copy_deletions(db: &rusqlite::Connection) -> Result<u64> {
+    let count: i64 = db.query_row("SELECT count(*) FROM remote_deletions", [], |row| {
+        row.get(0)
+    })?;
+    Ok(count as u64)
+}
+
+impl SeenCommands for DaemonStore {
+    fn remember(&mut self, command: &Id, from: Signer) -> std::result::Result<bool, NotSaved> {
+        if self.unsaved_commands.contains(command) {
+            return Ok(false);
+        }
+        let result = self.change(Safety::OnDisk, |db| {
+            let count = db.execute(
+                "INSERT INTO seen_commands(id, signer) VALUES (?, ?) ON CONFLICT(id) DO NOTHING",
+                params![command.as_str(), from.to_bytes()],
+            )?;
+            Ok(count == 1)
+        });
+        result.map_err(|_| {
+            self.unsaved_commands.insert(command.clone());
+            NotSaved
+        })
+    }
+}

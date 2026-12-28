@@ -51,6 +51,7 @@ fn status(version: &str) -> Status {
         sessions_working: 0,
         sessions_open: 0,
         warnings: Vec::new(),
+        server: None,
     }
 }
 

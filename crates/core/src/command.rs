@@ -26,8 +26,8 @@
 //! | the rest, locked | the content |
 //!
 //! The content is the id of the command (16), the machine (16), the moment
-//! (8, milliseconds since 1970), the name of the newest link that the device
-//! has (32), and the request as JSON.
+//! (8, milliseconds since 1970), the lifetime in seconds (2), the name of the
+//! newest link that the device has (32), and the request as JSON.
 //!
 //! [`LockedAnswer`] is a letter for the device that asked, with the label
 //! `essorun/answer/1`. Its content is the id of the command (16) and the reply
@@ -53,12 +53,9 @@ use crate::{
 const COMMAND: Label = Label::new("essorun/command/1");
 const ANSWER: Label = Label::new("essorun/answer/1");
 
-const MINUTE: i64 = 60 * 1000;
 /// Nothing runs later by surprise. A command for a machine that is off is not
 /// kept, and the device says "Not sent".
-const OLDEST: i64 = 10 * MINUTE;
-/// Two clocks are never exactly the same.
-const MOST_AHEAD: i64 = 10 * MINUTE;
+pub const MAX_LIFETIME_SECONDS: u16 = 600;
 /// What a device asks of a machine.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Command {
@@ -71,6 +68,8 @@ pub struct Command {
     /// The machine.
     pub to: Id,
     pub sent: Moment,
+    /// Valid for this many seconds. The same span allows for clock skew ahead.
+    pub lifetime_seconds: u16,
     pub request: Request,
 }
 
@@ -82,6 +81,7 @@ impl fmt::Debug for Command {
             .field("from", &self.from)
             .field("to", &self.to)
             .field("sent", &self.sent)
+            .field("lifetime_seconds", &self.lifetime_seconds)
             .finish_non_exhaustive()
     }
 }
@@ -100,11 +100,15 @@ impl Command {
         if signing.signer() != self.from {
             return Err(CannotLock::OtherSigner);
         }
+        if !valid_lifetime(self.lifetime_seconds) {
+            return Err(CannotLock::CommandLifetime);
+        }
         let request = to_json(&self.request)?;
-        let content = Writer::with_space(2 * ID + 40 + request.len())
+        let content = Writer::with_space(2 * ID + 42 + request.len())
             .id(&self.id)
             .id(&self.to)
             .add(&self.sent.0.to_be_bytes())
+            .add(&self.lifetime_seconds.to_be_bytes())
             .add(&head.name().to_bytes())
             .add(&request)
             .finish();
@@ -189,10 +193,15 @@ impl LockedCommand {
         if to.as_slice() != machine.as_str().as_bytes() {
             return Err(Refused::OtherMachine);
         }
-        if age > OLDEST {
+        let lifetime_seconds = u16::from_be_bytes(reader.array()?);
+        if !valid_lifetime(lifetime_seconds) {
+            return Err(Refused::CommandLifetime(sender()));
+        }
+        let lifetime = i64::from(lifetime_seconds) * 1000;
+        if age > lifetime {
             return Err(Refused::TooOld(sender()));
         }
-        if age < -MOST_AHEAD {
+        if age < -lifetime {
             return Err(Refused::FromTheFuture(sender()));
         }
         if !list.knows(MembersName::read(&mut reader)?) {
@@ -205,9 +214,14 @@ impl LockedCommand {
             from,
             to: machine.clone(),
             sent,
+            lifetime_seconds,
             request,
         })
     }
+}
+
+fn valid_lifetime(seconds: u16) -> bool {
+    (1..=MAX_LIFETIME_SECONDS).contains(&seconds)
 }
 
 /// The commands that a daemon already received. The server could send an old
@@ -335,6 +349,8 @@ mod tests {
         testing::{Mac, with_a_changed_bit},
     };
 
+    const MINUTE: i64 = 60 * 1000;
+
     /// A phone, a machine and a clock.
     struct Try {
         phone: Mac,
@@ -363,6 +379,7 @@ mod tests {
                 from: self.phone.keys.signing.signer(),
                 to: self.machine.clone(),
                 sent: self.now,
+                lifetime_seconds: MAX_LIFETIME_SECONDS,
                 request: Request::Say {
                     files: Vec::new(),
                     id: Id::random(),
@@ -399,6 +416,7 @@ mod tests {
                 .id(&command.id)
                 .id(&command.to)
                 .add(&command.sent.0.to_be_bytes())
+                .add(&command.lifetime_seconds.to_be_bytes())
                 .add(&self.phone.list.members().name().to_bytes())
         }
 
@@ -502,6 +520,32 @@ mod tests {
         // It ran before.
         t.phone.list = list;
         assert_eq!(t.open(&locked), Ok(command));
+    }
+
+    #[test]
+    fn signed_short_lifetime_distinguishes_expiry_and_clock_skew() {
+        let mut t = Try::new();
+        let command = t.command();
+        let content = Writer::with_space(0)
+            .id(&command.id)
+            .id(&command.to)
+            .add(&command.sent.0.to_be_bytes())
+            .add(&30_u16.to_be_bytes())
+            .add(&t.phone.list.members().name().to_bytes())
+            .add(&to_json(&command.request).unwrap())
+            .finish();
+        let locked = t.forge(&t.phone.keys.signing, &content);
+        for (now, why) in [
+            (command.sent.0 + 30_001, Refused::TooOld(t.sender(&command))),
+            (
+                command.sent.0 - 30_001,
+                Refused::FromTheFuture(t.sender(&command)),
+            ),
+        ] {
+            t.now = Moment(now);
+            t.seen = SeenInMemory::default();
+            assert_eq!(t.open(&locked), Err(why));
+        }
     }
 
     #[test]
@@ -649,6 +693,56 @@ mod tests {
         assert_eq!(refused, Err(CannotLock::OtherSigner));
         let refused = answer.lock(&pi.signing, list, known.device.signer);
         assert_eq!(refused, Err(CannotLock::NotInList));
+    }
+
+    #[test]
+    fn older_answer_decoder_cannot_mistake_an_unknown_outcome_for_a_refusal() {
+        use crate::api::{CommandOutcome, Problem};
+        use serde::Deserialize;
+
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        enum OldReply {
+            Problem(OldProblem),
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        enum OldProblem {
+            Other { text: String },
+        }
+
+        let t = Try::new();
+        let phone = &t.phone.keys;
+        for outcome in [CommandOutcome::Repeated, CommandOutcome::AnswerTooLarge] {
+            let reply = Reply::Problem(Problem::with_outcome(outcome, "check the machine"));
+            let command = Id::random();
+            let locked = Answer {
+                command: command.clone(),
+                reply: reply.clone(),
+            }
+            .lock(&t.daemon.signing, &t.phone.list, phone.id().signer)
+            .unwrap();
+            let (_, content) =
+                letter::open(ANSWER, &phone.lock, &[t.daemon.id().signer], &locked.0).unwrap();
+            let mut reader = Reader::new(&content);
+            assert_eq!(reader.id().unwrap(), command);
+            // This is the previous LockedAnswer decoder's fallback. The
+            // remote client treats NotReadable after dispatch as uncertain.
+            let old =
+                serde_json::from_slice::<OldReply>(reader.rest()).map_err(|_| Refused::NotReadable);
+            assert!(matches!(old, Err(Refused::NotReadable)));
+            assert_eq!(
+                locked
+                    .open(&phone.lock, &t.phone.list, &t.machine, &command)
+                    .unwrap()
+                    .reply,
+                reply
+            );
+        }
+        let OldReply::Problem(OldProblem::Other { text }) =
+            serde_json::from_str(r#"{"problem":{"other":{"text":"a known problem"}}}"#).unwrap();
+        assert_eq!(text, "a known problem");
     }
 
     #[test]

@@ -91,7 +91,8 @@ impl DaemonStore {
             Some((newest, durable)) if newest > durable => {}
             nothing_to_do => return Ok(nothing_to_do.map(|(newest, _)| newest)),
         }
-        self.change(Safety::OnDisk, |db| {
+        // Advancing durability leaves the session's watch row unchanged.
+        crate::file::change(&mut self.db, Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
             let sql = "UPDATE sessions SET durable = newest WHERE key = ? RETURNING newest";
             let newest = db.query_row(sql, [key], |row| row.get(0))?;
@@ -169,6 +170,20 @@ impl DaemonStore {
             }
             Ok(true)
         })
+    }
+
+    /// Whether this choice is already recorded for the exact question.
+    pub fn has_answer(&self, session: &Id, question: u64, choice: &str) -> Result<bool> {
+        let Some(key) = super::key(&self.db, session)? else {
+            return Ok(false);
+        };
+        let sql = "SELECT EXISTS(SELECT 1 FROM entries WHERE session = ?1 AND number > ?2
+            AND json_extract(item, '$.answered.question') = ?3
+            AND json_extract(item, '$.answered.choice') = ?4)";
+        let number = from_number(question);
+        Ok(self
+            .db
+            .query_row(sql, params![key, number, number, choice], |row| row.get(0))?)
     }
 
     /// The last text that the agent wrote without a break while it worked on this

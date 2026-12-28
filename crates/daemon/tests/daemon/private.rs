@@ -227,7 +227,7 @@ fn a_request_counts_also_when_the_device_hangs_up_at_once() {
 fn a_very_long_message_is_refused_with_a_reason() {
     let machine = Machine::running();
     let new = machine.new_session(&"x".repeat(2 * 1024 * 1024));
-    let Reply::Problem(Problem::Other { text }) = machine.ask(Request::Start(new)) else {
+    let Reply::Problem(Problem::Other { text, .. }) = machine.ask(Request::Start(new)) else {
         panic!("it was accepted")
     };
     assert!(text.contains("too long"), "{text}");

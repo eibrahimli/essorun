@@ -281,7 +281,7 @@ impl Watch<'_> {
             );
             self.rows.extend(jobs.into_iter().map(News::Job));
             self.rows.push_back(News::SnapshotDone);
-            let status = hub.status(environment);
+            let status = self.daemon.status_with(environment);
             self.last_status = Some(status.clone());
             self.snapshot = true;
             return Ok(Some(News::Snapshot(status)));
@@ -303,7 +303,7 @@ impl Watch<'_> {
             if status || seats {
                 let _ = self.seats.borrow_and_update();
                 if let Some(environment) = machine.environment.borrow().clone() {
-                    let status = hub.status(environment);
+                    let status = self.daemon.status_with(environment);
                     if self.last_status.as_ref() != Some(&status) {
                         self.last_status = Some(status.clone());
                         return Ok(Some(News::Status(status)));
@@ -367,6 +367,7 @@ impl Hub {
             sessions_working: small(working),
             sessions_open: small(open),
             warnings,
+            server: None,
         }
     }
 }

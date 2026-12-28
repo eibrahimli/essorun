@@ -59,6 +59,7 @@ debug = "line-tables-only"
 # tests of the core use them thousands of times.
 chacha20.opt-level = 3
 curve25519-dalek.opt-level = 3
+ed25519-dalek.opt-level = 3
 poly1305.opt-level = 3
 salsa20.opt-level = 3
 sha2.opt-level = 3
