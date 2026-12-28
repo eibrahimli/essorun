@@ -277,7 +277,7 @@ impl Service {
         if let Access::Machine(machine) = &access
             && !self.restoring
         {
-            let first = self.db.inventory(machine, "")?;
+            let first = self.db.inventory(machine, "", false)?;
             out.send(Frame::new(Kind::InventoryPage, first), true)?;
             let old = self
                 .peers

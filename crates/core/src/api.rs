@@ -305,6 +305,9 @@ pub enum Problem {
     JobBusy,
     #[error("only the last step of a failed run can be repeated")]
     NothingToRetry,
+    /// The machine refused the command before applying any of its work.
+    #[error("{text}")]
+    NotApplied { text: String },
     /// The disk is almost full, the sandbox does not work, and so on.
     #[error("{text}")]
     Other { text: String },

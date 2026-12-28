@@ -599,7 +599,7 @@ async fn wait_until_deleted(device: &mut Device, machine: &Id, id: &Id) {
     timeout(WAIT, async {
         loop {
             let reply = frame(&mut device.client, Kind::SessionState, place.clone()).await;
-            if reply == Frame::problem(Problem::Missing) {
+            if reply == Frame::problem(Problem::Deleted) {
                 break;
             }
             assert_eq!(reply.kind, Kind::Data);

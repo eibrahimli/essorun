@@ -245,12 +245,17 @@ impl Service {
                     Some(done())
                 }
                 (Access::Machine(machine), Inventory) => {
-                    Some(data(self.inventory(machine, &frame.body)?))
+                    Some(data(self.inventory(machine, &frame.body, false)?))
                 }
                 (Access::Device(_) | Access::LetIn, Inventory) => {
                     let mut fields = Fields::new(&frame.body);
                     let machine = fields.id()?;
-                    Some(data(self.inventory(&machine, fields.rest())?))
+                    let mut cursor = fields.rest();
+                    let with_state = matches!(cursor.len(), 1 | 17) && cursor.last() == Some(&1);
+                    if with_state {
+                        cursor = &cursor[..cursor.len() - 1];
+                    }
+                    Some(data(self.inventory(&machine, cursor, with_state)?))
                 }
                 (
                     Access::Device(_) | Access::LetIn | Access::Machine(_),
@@ -640,14 +645,14 @@ impl Service {
         Ok(())
     }
 
-    fn inventory(&self, machine: &Id, cursor: &[u8]) -> Result<Vec<u8>, Problem> {
+    fn inventory(&self, machine: &Id, cursor: &[u8], with_state: bool) -> Result<Vec<u8>, Problem> {
         let after = if cursor.is_empty() {
             None
         } else {
             Some(only_id(cursor)?)
         };
         self.db
-            .inventory(machine, after.as_ref().map_or("", Id::as_str))
+            .inventory(machine, after.as_ref().map_or("", Id::as_str), with_state)
     }
 
     fn copy(&self, access: &Access, frame: Frame) -> Result<Vec<u8>, Problem> {

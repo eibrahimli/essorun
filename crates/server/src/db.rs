@@ -728,7 +728,7 @@ impl Db {
 
     pub fn state(&self, machine: &Id, session: &Id) -> Result<Vec<u8>, Problem> {
         if self.deleted(machine, session)? {
-            return Err(Problem::Missing);
+            return Err(Problem::Deleted);
         }
         self.db
             .query_row(
@@ -741,18 +741,26 @@ impl Db {
             .ok_or(Problem::Missing)
     }
 
-    pub fn inventory(&self, machine: &Id, after: &str) -> Result<Vec<u8>, Problem> {
+    pub fn inventory(
+        &self,
+        machine: &Id,
+        after: &str,
+        with_state: bool,
+    ) -> Result<Vec<u8>, Problem> {
         let mut query = self
             .db
             .prepare_cached(
-                "SELECT session, tip, tip_key, state_number, state_key FROM sessions
-             WHERE machine = ?1 AND session > ?2 AND NOT EXISTS
-                (SELECT 1 FROM deleted WHERE deleted.machine = sessions.machine AND deleted.session = sessions.session)
-             ORDER BY session",
+                "SELECT s.session, s.tip, s.tip_key, s.state_number, s.state_key, st.bytes, e.bytes
+                 FROM sessions s
+                 LEFT JOIN states st ON ?3 AND st.machine = s.machine AND st.session = s.session
+                 LEFT JOIN envelopes e ON ?3 AND e.machine = s.machine AND e.session = s.session AND e.key = s.state_key
+                 WHERE s.machine = ?1 AND s.session > ?2 AND NOT EXISTS
+                   (SELECT 1 FROM deleted d WHERE d.machine = s.machine AND d.session = s.session)
+                 ORDER BY s.session",
             )
             .map_err(problem)?;
         let mut rows = query
-            .query(params![machine.as_str(), after])
+            .query(params![machine.as_str(), after, with_state])
             .map_err(problem)?;
         let mut out = vec![0];
         let mut count = 0;
@@ -773,6 +781,20 @@ impl Db {
                 let key: Option<[u8; 24]> = row.get(column + 1).map_err(problem)?;
                 item.extend_from_slice(&number.unwrap_or_default());
                 item.extend_from_slice(&key.unwrap_or_default());
+            }
+            if with_state {
+                for (column, limit) in [(5, wire::ENTRY), (6, wire::SMALL)] {
+                    let part = row
+                        .get_ref(column)
+                        .map_err(problem)?
+                        .as_blob()
+                        .unwrap_or_default();
+                    put_part(&mut item, if part.len() <= limit { part } else { &[] });
+                }
+                if count > 0 && out.len() + 4 + item.len() > wire::PAGE {
+                    out[0] = 1;
+                    break;
+                }
             }
             put_part(&mut out, &item);
             count += 1;

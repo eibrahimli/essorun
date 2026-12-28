@@ -13,7 +13,7 @@ use std::{
 use essorun_connection::{Backoff, Client, Fields, Frame, Kind, Problem, Role, limits};
 use essorun_core::{
     Refused,
-    api::{Moment, Request, ServerStatus},
+    api::{Moment, Reply, Request, ServerStatus},
     command::{Answer, LockedCommand},
     id::Id,
     keys::{DeviceKeys, Signer},
@@ -434,7 +434,13 @@ impl Work {
                 if !matches!(refused, Refused::Repeated(_) | Refused::NotSaved(_)) {
                     done(daemon, sender.command.clone()).await;
                 }
-                let reply = other(&refused);
+                let reply = if matches!(refused, Refused::Repeated(_)) {
+                    other(&refused)
+                } else {
+                    Reply::Problem(essorun_core::api::Problem::NotApplied {
+                        text: refused.to_string(),
+                    })
+                };
                 self.ready.push_back(Ready {
                     machine,
                     route,
@@ -459,7 +465,9 @@ impl Work {
                 from,
                 answer: Answer {
                     command: id,
-                    reply: other("the machine is busy. This command did not run"),
+                    reply: Reply::Problem(essorun_core::api::Problem::NotApplied {
+                        text: "the machine is busy. This command did not run".into(),
+                    }),
                 },
                 _place: None,
             });

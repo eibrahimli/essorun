@@ -1,5 +1,6 @@
 use std::{
     io,
+    net::SocketAddr,
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -143,12 +144,13 @@ pub(crate) async fn serve(
     stream: TcpStream,
     peer: u64,
     mut tentative: watch::Receiver<()>,
+    test_relay: Option<SocketAddr>,
 ) {
     let guard = PeerGuard { service, peer };
     tokio::select! {
         biased;
         _ = tentative.changed() => {}
-        _ = talk(&guard, stream) => {}
+        _ = talk(&guard, stream, test_relay) => {}
     }
 }
 
@@ -165,9 +167,13 @@ impl Drop for PeerGuard {
     }
 }
 
-async fn talk(guard: &PeerGuard, stream: TcpStream) -> Result<(), Error> {
+async fn talk(
+    guard: &PeerGuard,
+    stream: TcpStream,
+    test_relay: Option<SocketAddr>,
+) -> Result<(), Error> {
     stream.set_nodelay(true)?;
-    let called = stream.local_addr()?;
+    let called = test_relay.unwrap_or(stream.local_addr()?);
     let (read, mut send) = stream.into_split();
     let mut read = Reader::new(read);
     let access = timeout(wire::LOGIN, async {

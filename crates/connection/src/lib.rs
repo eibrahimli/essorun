@@ -36,6 +36,9 @@
 //! machine ID before that cursor. Each inventory row is a session ID, the last
 //! entry number and key name, then the state number and key name. Missing
 //! numbers and keys are zero. The machine also gets a first InventoryPage.
+//! A device can append byte 1 to Inventory to append two parts to each row:
+//! the locked state and its envelope. Either may be empty. SessionState
+//! distinguishes a recorded deletion from a missing state.
 //! Envelopes, Entries and SessionState name the machine and session. Envelopes
 //! then takes an optional 24-byte key cursor, and Entries takes an entry number.
 //! Both return Pages. SessionState returns the latest sealed state.
@@ -159,7 +162,8 @@ impl Kind {
             Data => limits::DATA - 1,
             Command | Answer | ForwardCommand | ForwardAnswer => limits::COMMAND - 1,
             Entry => limits::ENTRY,
-            Forget | SessionState | CopyChanged | Inventory => 32,
+            Forget | SessionState | CopyChanged => 32,
+            Inventory => 33,
             Entries => 40,
             Envelopes => 56,
             MembersChanged => 40,

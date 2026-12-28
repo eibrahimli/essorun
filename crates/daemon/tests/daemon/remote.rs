@@ -353,7 +353,7 @@ impl Device {
     async fn session_info(&mut self, machine: &Id, session: &Id) -> Option<SessionInfo> {
         let place = [machine.as_str().as_bytes(), session.as_str().as_bytes()].concat();
         let state = frame(&mut self.client, Kind::SessionState, place.clone()).await;
-        if state == Frame::problem(Problem::Missing) {
+        if state == Frame::problem(Problem::Missing) || state == Frame::problem(Problem::Deleted) {
             return None;
         }
         assert_eq!(state.kind, Kind::Data);

@@ -665,7 +665,7 @@ async fn a_deletion_stays_noted_until_the_server_did_it() {
     // Deletion can land between reading the state and reading its envelope.
     until("the copy is deleted", async || {
         frame(&mut s.device.client, Kind::SessionState, place.clone()).await
-            == Frame::problem(Problem::Missing)
+            == Frame::problem(Problem::Deleted)
     })
     .await;
     until("nothing is left to do or to tell", async || {
