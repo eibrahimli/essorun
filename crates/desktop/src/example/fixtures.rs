@@ -1,6 +1,6 @@
 //! The stories and job rows used by the drawings.
 
-use super::{Line, Machine, Options, Progress, Story, id, step_id, still_waits};
+use super::{Line, Machine, Options, Progress, Story, id, step_id};
 use crate::{
     clock::{DAY, MINUTE},
     daemon::Job,
@@ -34,7 +34,7 @@ pub fn at(day: u8, time: &str) -> Moment {
 }
 
 pub fn now() -> Moment {
-    at(26, "16:00")
+    at(26, "13:02")
 }
 
 fn ago(minutes: i64) -> Moment {
@@ -403,7 +403,7 @@ fn shop() -> impl Iterator<Item = Row> {
             archived,
             agent: if claude { "claude-code" } else { "codex" },
             changed: at(day, if day == 25 { "12:00" } else { "10:00" }),
-            state: if day == 22 { Failed } else { Ready },
+            state: Ready,
         },
     )
 }
@@ -436,6 +436,8 @@ pub(super) fn machine(mac: bool, options: Options) -> Machine {
         agent_copy_stays: false,
         next_stop: None,
         line: Line::Up,
+        settings_delay: super::VISIT,
+        settings_problems: BTreeMap::new(),
         visits: Vec::new(),
     };
     for row in primary()
@@ -471,10 +473,10 @@ pub(super) fn machine(mac: bool, options: Options) -> Machine {
                 &row,
                 "The shop adds tax after it applies a discount.",
             ),
-            22 => failed(
+            22 => finished(
                 &mut story,
-                row.changed,
-                "Update the library that handles payments.",
+                &row,
+                "The payment library is up to date. The tests passed.",
             ),
             _ => finished(
                 &mut story,
@@ -670,6 +672,32 @@ fn question(story: &mut Story, at: Moment, title: &str, command: &str) {
     story.state(at, NeedsYou, None);
 }
 
+pub(super) fn sign_in_problem() -> Story {
+    let at = at(26, "13:01");
+    let mut story = Row {
+        number: 90,
+        project: "shop",
+        title: "Show the right month",
+        branch: "right-month",
+        agent: "codex",
+        state: Failed,
+        changed: at,
+        files: 0,
+        mac: false,
+        archived: false,
+    }
+    .story();
+    user(&mut story, at, DRAWN_DRAFT);
+    story.state(at, Working, None);
+    story.waiting = Some(DRAWN_DRAFT.into());
+    let waiting = super::still_waits(DRAWN_DRAFT);
+    story.state(at, Failed, Some(&format!(
+        "You are not signed in to this agent on this machine. Sign in with the agent's own program first.{waiting}"
+    )));
+    story.session.changed_files = None;
+    story
+}
+
 fn login(story: &mut Story) {
     user(story, ago(11), "How does the login work in this project?");
     story.state(ago(11), Working, None);
@@ -843,18 +871,6 @@ fn formatted(story: &mut Story, at: Moment) {
     story.state(at, Ready, None);
 }
 
-/// The agent did not get the message, so it still waits.
-fn failed(story: &mut Story, at: Moment, message: &str) {
-    user(story, at, message);
-    story.state(at, Working, None);
-    let reason = format!(
-        "The agent did not answer in time while Essorun tried to open a conversation.{}",
-        still_waits(message)
-    );
-    story.state(at, Failed, Some(&reason));
-    story.waiting = Some(message.into());
-}
-
 fn finished(story: &mut Story, row: &Row, answer: &str) {
     user(story, row.changed, row.title);
     story.state(row.changed, Working, None);
@@ -961,7 +977,7 @@ fn jobs(mac: bool) -> Vec<Job> {
             104 => Repeat::Days { days: vec![essorun_core::schedule::Day::Sun], time: time("16:00") },
             _ => Repeat::Daily { time: time("07:00") },
         };
-        Job { seen, info: JobInfo {
+        Job { seen: Some(seen), info: JobInfo {
             job: JobSettings {
                 id: job, name: name.into(), project: project.into(), agent: agent.into(),
                 message: if number == 102 {

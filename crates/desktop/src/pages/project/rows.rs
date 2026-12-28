@@ -191,7 +191,10 @@ fn operation_problem(row: &SessionRow, state: &AppState) -> Option<String> {
         (Operation::Archive(key), "Could not archive")
     };
     match state.operation(&operation) {
-        Some(Delivery::NotSent(failure)) => Some(format!("{label}. {failure}")),
+        Some(Delivery::NotSent(failure)) => Some(format!(
+            "{label}. {}",
+            state.failure_words(&row.key.machine, failure)
+        )),
         _ => None,
     }
 }

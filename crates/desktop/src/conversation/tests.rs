@@ -288,5 +288,25 @@ fn a_question_knows_the_earlier_step_and_keeps_its_place() {
     put(&mut history, Item::Tool(tool(None, Some("c.rs"), None)), 0);
     let turn = agent(&history, 0);
     assert_eq!(turn.questions[0].step.input.as_deref(), Some("b.rs"));
-    assert_eq!(turn.summary(Moment(0)), "Worked for 0 min");
+    assert_eq!(turn.summary(Moment(0)), "Worked for 0 s");
+}
+
+#[test]
+fn work_under_a_minute_is_shown_in_whole_seconds() {
+    let mut history = History::default();
+    put(&mut history, state(SessionState::Working, None), 0);
+    let turn = agent(&history, 0);
+    assert_eq!(turn.summary(Moment(12_999)), "Working for 12 s");
+    assert_eq!(turn.summary(Moment(60_000)), "Working for 1 min");
+    history
+        .push(Entry {
+            number: 2,
+            at: Moment(12_999),
+            item: state(SessionState::Ready, None),
+        })
+        .unwrap();
+    assert_eq!(
+        agent(&history, 0).summary(Moment(60_000)),
+        "Worked for 12 s"
+    );
 }

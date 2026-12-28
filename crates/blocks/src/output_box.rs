@@ -2,16 +2,19 @@
 
 use crate::{
     card::scrollbar,
-    look::{TextStyle, VisibleText, colours, focus_ring},
+    look::{Colours, TextStyle, VisibleText, colours, focus_ring},
 };
 use gpui::{
-    Context, ElementId, FocusHandle, InteractiveElement, IntoElement, ListAlignment, ListOffset,
-    ListSizingBehavior, ListState, ParentElement, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div, list,
-    prelude::FluentBuilder as _, px,
+    Context, Div, ElementId, FocusHandle, InteractiveElement, IntoElement, ListAlignment,
+    ListOffset, ListState, ParentElement, Render, Role, SharedString, StatefulInteractiveElement,
+    Styled, TestSupportExt as _, Window, div, list, prelude::FluentBuilder as _, px,
 };
 
 use std::rc::Rc;
+
+const MAX_HEIGHT: f32 = 240.;
+const INSET: f32 = 14.;
+const LINE_GAP: f32 = 1.5;
 
 /// The tones used in check output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,8 +56,8 @@ impl OutputBox {
         command: impl Into<SharedString>,
         lines: Vec<Line>,
     ) -> Self {
-        let scroll = ListState::new(lines.len() + 1, ListAlignment::Top, px(240.))
-            .with_uniform_item_height(TextStyle::Code11.line_height(Default::default()) + px(1.5));
+        let scroll = ListState::new(lines.len() + 1, ListAlignment::Top, px(MAX_HEIGHT))
+            .with_uniform_item_height(line_height() + px(LINE_GAP));
         Self {
             id: id.into(),
             label: label.into(),
@@ -67,10 +70,8 @@ impl OutputBox {
 
     pub fn set_lines(&mut self, lines: Vec<Line>, cx: &mut Context<Self>) {
         let position = self.scroll.logical_scroll_top();
-        self.scroll.reset_with_uniform_height(
-            lines.len() + 1,
-            TextStyle::Code11.line_height(Default::default()) + px(1.5),
-        );
+        self.scroll
+            .reset_with_uniform_height(lines.len() + 1, line_height() + px(LINE_GAP));
         self.scroll.scroll_to(position);
         self.lines = visible_lines(lines);
         cx.notify();
@@ -84,6 +85,62 @@ fn visible_lines(lines: Vec<Line>) -> Rc<[(VisibleText, Tone)]> {
         .collect()
 }
 
+fn line_height() -> gpui::Pixels {
+    TextStyle::Code11.line_height(Default::default())
+}
+
+fn row(
+    index: usize,
+    command: &VisibleText,
+    lines: &[(VisibleText, Tone)],
+    c: Colours,
+    label: bool,
+) -> Div {
+    let (text, id, style, colour, top, bottom) = if index == 0 {
+        if command.accessible().is_empty() {
+            return div().h(px(9.));
+        }
+        let bottom = if lines.is_empty() { 12. } else { 3. };
+        (
+            command,
+            ElementId::from("output-command"),
+            TextStyle::Code12,
+            c.text_quiet,
+            10.,
+            bottom,
+        )
+    } else {
+        let (line, tone) = &lines[index - 1];
+        let colour = match tone {
+            Tone::Normal => c.text,
+            Tone::Quiet => c.text_quiet,
+            Tone::Failed => c.failed,
+        };
+        let bottom = if index < lines.len() { LINE_GAP } else { 9. };
+        (
+            line,
+            ElementId::from(("line", index - 1)),
+            TextStyle::Code11,
+            colour,
+            0.,
+            bottom,
+        )
+    };
+    let text = text.clone();
+    div()
+        .pt(px(top))
+        .pb(px(bottom))
+        .min_h(if index == 0 {
+            px(0.)
+        } else {
+            line_height() + px(bottom)
+        })
+        .when(label, |row| {
+            row.child(text.clone().labelled(id, style, colour, c).test_support())
+        })
+        .when(!label, |row| row.child(text.element(style, colour, c)))
+}
+
 impl Render for OutputBox {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = colours(cx);
@@ -94,14 +151,28 @@ impl Render for OutputBox {
         let keys = scroll.clone();
         let command = self.command.clone();
         let lines = self.lines.clone();
+        // The list infers its height before it knows the width. Let the same rows
+        // size the box at its actual width. Long lists already fill the box.
+        let height = if line_height() * lines.len() as f32 >= px(MAX_HEIGHT) {
+            div().h(px(MAX_HEIGHT))
+        } else {
+            div()
+                .invisible()
+                .px(px(INSET))
+                .children((0..=lines.len()).map(|index| row(index, &command, &lines, c, false)))
+        };
         div()
             .id(self.id.clone())
             .relative()
             .w_full()
+            .max_h(px(MAX_HEIGHT))
             .rounded(px(10.))
             .bg(c.raised)
+            .child(height)
             .child(
                 div()
+                    .absolute()
+                    .inset_0()
                     .on_children_prepainted(move |_, window, cx| {
                         if scrolls != (measure.max_offset_for_scrollbar().y > px(0.)) {
                             window.defer(cx, |window, _| window.refresh());
@@ -131,46 +202,10 @@ impl Render for OutputBox {
                     })
                     .child(
                         list(scroll.clone(), move |index, _, _| {
-                            if index == 0 && command.accessible().is_empty() {
-                                return div().h(px(9.)).into_any_element();
-                            }
-                            if index == 0 {
-                                return div()
-                                    .pt(px(10.))
-                                    .pb(px(if lines.is_empty() { 12. } else { 3. }))
-                                    .child(
-                                        command
-                                            .clone()
-                                            .labelled(
-                                                "output-command",
-                                                TextStyle::Code12,
-                                                c.text_quiet,
-                                                c,
-                                            )
-                                            .test_support(),
-                                    )
-                                    .into_any_element();
-                            }
-                            let (line, tone) = &lines[index - 1];
-                            let colour = match tone {
-                                Tone::Normal => c.text,
-                                Tone::Quiet => c.text_quiet,
-                                Tone::Failed => c.failed,
-                            };
-                            div()
-                                .pb(px(if index < lines.len() { 1.5 } else { 9. }))
-                                .child(
-                                    line.clone()
-                                        .labelled(("line", index - 1), TextStyle::Code11, colour, c)
-                                        .test_support()
-                                        .min_h(TextStyle::Code11.line_height(Default::default())),
-                                )
-                                .into_any_element()
+                            row(index, &command, &lines, c, true).into_any_element()
                         })
-                        .with_sizing_behavior(ListSizingBehavior::Infer)
-                        .w_full()
-                        .max_h(px(240.))
-                        .px(px(14.)),
+                        .size_full()
+                        .px(px(INSET)),
                     ),
             )
             .when(scrolls, |area| {

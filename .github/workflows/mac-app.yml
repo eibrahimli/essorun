@@ -4,10 +4,10 @@ name: Mac app
 
 on:
   pull_request:
-    paths: ["crates/blocks/**", "crates/desktop/**", "crates/core/**", "Cargo.toml", ".github/workflows/mac-app.yml"]
+    paths: ["crates/blocks/**", "crates/desktop/**", "crates/core/**", "crates/client/**", "Cargo.toml", ".github/workflows/mac-app.yml"]
   push:
     branches: [main]
-    paths: ["crates/blocks/**", "crates/desktop/**", "crates/core/**", "Cargo.toml", ".github/workflows/mac-app.yml"]
+    paths: ["crates/blocks/**", "crates/desktop/**", "crates/core/**", "crates/client/**", "Cargo.toml", ".github/workflows/mac-app.yml"]
 
 permissions:
   contents: read
@@ -39,6 +39,8 @@ jobs:
         run: cargo fmt -p essorun-blocks -p essorun-desktop --check
       - name: Lint
         run: cargo clippy -p essorun-blocks -p essorun-desktop --all-features --all-targets --locked -- -D warnings
+      - name: Lint the app without the example
+        run: cargo clippy -p essorun-desktop --no-default-features --all-targets --locked -- -D warnings
       - name: Test
         # Also when the lint finds something, so that one run shows everything.
         if: ${{ !cancelled() }}

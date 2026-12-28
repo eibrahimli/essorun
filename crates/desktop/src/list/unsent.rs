@@ -1,7 +1,7 @@
 //! Says which texts were not sent after their tab was closed, and when nothing can be saved.
 
 use super::{ROW_HEIGHT, ROW_INSET};
-use crate::pages;
+use crate::{pages, parts::empty};
 use essorun_blocks::{
     list_row::{ListRow, Symbol},
     notice::Notice,
@@ -15,6 +15,10 @@ use gpui_kit::{
     Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
+
+pub(crate) fn saving_notice(reason: &str) -> Notice {
+    Notice::new("unsaved", "Your texts are not saved.", reason.to_owned())
+}
 
 const MOST_ROWS: f32 = 4.;
 
@@ -70,20 +74,16 @@ impl Render for Unsent {
         });
         div()
             .flex_none()
-            .child(
-                div()
-                    .id("unsent")
-                    .max_h(px(MOST_ROWS * ROW_HEIGHT))
-                    .overflow_y_scroll()
-                    .px(px(ROW_INSET))
-                    .children(rows),
-            )
-            .when(state.unsaved(), |view| {
-                view.child(Notice::new(
-                    "unsaved",
-                    "Your texts are not saved.",
-                    "Essorun cannot use its file on this Mac.",
-                ))
+            .when(empty::page(state).is_none(), |view| {
+                view.child(
+                    div()
+                        .id("unsent")
+                        .max_h(px(MOST_ROWS * ROW_HEIGHT))
+                        .overflow_y_scroll()
+                        .px(px(ROW_INSET))
+                        .children(rows),
+                )
             })
+            .children(state.unsaved().map(saving_notice))
     }
 }
