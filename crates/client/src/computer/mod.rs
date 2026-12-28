@@ -103,7 +103,9 @@ pub enum Error {
         "the server has an older list. Use essorun setup --server <address> --new-start on the computer with the latest list"
     )]
     OlderList,
-    #[error("the signed lists differ. Make a new start with the computer that has the latest list")]
+    #[error(
+        "the signed lists differ. If the server was restored from a backup, make a new start with the computer that has the latest list. If you made a new start on another computer, pair this one again with essorun setup --server <address> --join."
+    )]
     DifferentList,
     #[error(
         "the server did not recognize this computer. Look at the signed list on another computer"
