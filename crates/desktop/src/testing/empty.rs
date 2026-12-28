@@ -270,7 +270,7 @@ fn an_initial_refusal_shows_the_reason_without_offering_install() {
         assert_eq!(window.find("empty-intro").label(), Some(reason.trim()));
         assert_eq!(
             window.find("machine-mac").label(),
-            Some("Mac, Connection refused")
+            Some("Mac, connection refused")
         );
         assert!(window.try_find("install-daemon").is_none());
         assert!(window.try_find("try-again").is_some());
@@ -309,4 +309,88 @@ impl Daemon for PausedWatch {
     fn mark_seen(&self, _: Id) -> BoxFuture<'static, daemon::Result<Reply>> {
         Box::pin(future::pending())
     }
+}
+
+#[test]
+fn saved_settings_and_tabs_show_while_connecting_but_the_first_failure_takes_over() {
+    let (send, watch) = mpsc::unbounded();
+    let daemon = Arc::new(PausedWatch {
+        first: Mutex::new(None),
+        next: Mutex::new(Some(watch)),
+    });
+    let mut hidden = Hidden::layout(Theme::Dark, WIDTH, HEIGHT, |window, cx| {
+        app::menus(cx);
+        let mut memory = app::drawn_memory();
+        memory.tabs = Tabs::single(vec![Tab::Project("shop".into()), Tab::Look], 1);
+        let state = cx.new(|cx| {
+            AppState::new(
+                Clock::manual(example::now(), jiff::tz::TimeZone::UTC),
+                memory,
+                None,
+                vec![(MachineId("mac".into()), "Mac".into(), daemon)],
+                cx,
+            )
+        });
+        app::content(state, window, cx)
+    });
+    hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Tabs").is_some());
+        assert!(window.try_find("look-content").is_some());
+        assert!(window.try_find("empty-page").is_none());
+        assert_eq!(window.find("machine-mac").label(), Some("Mac, Connecting…"));
+    });
+    send.unbounded_send(Err(Failure::Offline)).unwrap();
+    hidden.cx.run_until_parked();
+    hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("look-content").is_none());
+        assert_eq!(
+            window.find("empty-title").label(),
+            Some("Essorun is not running on this Mac")
+        );
+        window.click("gear", cx);
+        assert!(window.try_find("look-content").is_some());
+        window.press("cmd-w", cx);
+        assert!(window.try_find("install-daemon").is_some());
+    });
+}
+
+#[test]
+fn an_older_daemon_offers_the_update_command() {
+    let daemon = Arc::new(PausedWatch {
+        first: Mutex::new(Some(Failure::Refused(Problem::other(
+            "The Essorun that runs on this Mac is older than this app.",
+        )))),
+        next: Mutex::new(None),
+    });
+    let mut hidden = Hidden::layout(Theme::Dark, WIDTH, HEIGHT, |window, cx| {
+        app::menus(cx);
+        let state = cx.new(|cx| {
+            AppState::new(
+                Clock::manual(example::now(), jiff::tz::TimeZone::UTC),
+                Memory::default(),
+                None,
+                vec![(MachineId("mac".into()), "Mac".into(), daemon)],
+                cx,
+            )
+        });
+        app::content(state, window, cx)
+    });
+    hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("machine-mac").label(),
+            Some("Mac, update needed")
+        );
+        assert_eq!(
+            window.find("empty-title").label(),
+            Some("Essorun needs an update")
+        );
+        window.within("install-daemon").click("copy", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("essorun daemon install")
+        );
+    });
 }

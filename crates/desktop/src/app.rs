@@ -10,12 +10,12 @@ use essorun_desktop::{
     local::Local,
     memory::{Disk, Look, Memory, WindowPlace, Writer},
     state::{AppState, Change, Connection},
-    tabs::{Axis, Place, Tab},
+    tabs::{Axis, Place},
 };
 #[cfg(feature = "example")]
 use essorun_desktop::{
     example::{self, Example, Scene},
-    tabs::Tabs,
+    tabs::{Tab, Tabs},
 };
 use gpui_kit::{
     Action, AnyView, App, AppContext as _, Bounds, Context, Entity, HitboxBehavior,
@@ -131,6 +131,7 @@ pub fn drawn_memory() -> Memory {
 struct Startup {
     memory: Memory,
     writer: Option<Writer>,
+    memory_problem: Option<String>,
     clock: Clock,
     connections: Vec<Connection>,
     #[cfg(feature = "example")]
@@ -143,26 +144,29 @@ impl Startup {
         if let Some((options_for_example, start)) = options.example {
             let clock = Clock::running(example::now(), jiff::tz::TimeZone::UTC);
             let example = Example::at_start(clock.clone(), options_for_example, start);
-            let disk = std::env::var_os("HOME").map(|home| {
-                let path = Disk::example_path(std::path::Path::new(&home));
-                Disk::new(match start {
-                    example::Start::Drawn => path,
-                    example::Start::NoProjects => path.join("No Projects"),
-                    example::Start::NotRunning => path.join("Not Running"),
+            let disk = std::env::var_os("HOME")
+                .map(|home| {
+                    let path = Disk::example_path(std::path::Path::new(&home));
+                    Disk::new(match start {
+                        example::Start::Drawn => path,
+                        example::Start::NoProjects => path.join("No Projects"),
+                        example::Start::NotRunning => path.join("Not Running"),
+                    })
                 })
-            });
+                .ok_or_else(|| io::Error::other("Essorun could not find your home folder."));
             let defaults = if start == example::Start::Drawn {
                 drawn_memory
             } else {
                 Memory::default
             };
-            let (mut memory, writer) = preferences(disk, defaults);
+            let (mut memory, writer, memory_problem) = preferences(disk, defaults);
             if let Some(look) = options.look {
                 memory.look = look;
             }
             return Ok(Self {
                 memory,
                 writer,
+                memory_problem,
                 clock,
                 connections: example.connections(),
                 example: Some(example),
@@ -170,13 +174,14 @@ impl Startup {
         }
         let base = essorun_client::base_folder()?;
         let daemon = Local::new(essorun_client::Line::new(base.join("private/daemon.sock")))?;
-        let (mut memory, writer) = preferences(Disk::local(base).ok(), Memory::default);
+        let (mut memory, writer, memory_problem) = preferences(Disk::local(base), Memory::default);
         if let Some(look) = options.look {
             memory.look = look;
         }
         Ok(Self {
             memory,
             writer,
+            memory_problem,
             clock: Clock::system(),
             connections: vec![(Local::id(), Local::NAME.into(), Arc::new(daemon))],
             #[cfg(feature = "example")]
@@ -196,6 +201,7 @@ pub fn run(options: Options) {
                 let Startup {
                     memory,
                     writer,
+                    memory_problem,
                     clock,
                     connections,
                     #[cfg(feature = "example")]
@@ -213,9 +219,8 @@ pub fn run(options: Options) {
                 look::init(memory.look, cx);
                 menus(cx);
                 let options = window_options(&memory, cx);
-                let unsaved = writer.is_none();
                 let state = cx.new(|cx| AppState::new(clock, memory, writer, connections, cx));
-                state.update(cx, |state, cx| state.set_unsaved(unsaved, cx));
+                state.update(cx, |state, cx| state.set_unsaved(memory_problem, cx));
                 let awake = state.clone();
                 cx.on_system_wake(move |cx| awake.update(cx, |state, cx| state.wake(cx)))
                     .detach();
@@ -244,13 +249,17 @@ pub fn run(options: Options) {
     });
 }
 
-fn preferences(disk: Option<Disk>, defaults: fn() -> Memory) -> (Memory, Option<Writer>) {
-    let Some(disk) = disk else {
-        return (defaults(), None);
+fn preferences(
+    disk: io::Result<Disk>,
+    defaults: fn() -> Memory,
+) -> (Memory, Option<Writer>, Option<String>) {
+    let (disk, memory) = match disk.and_then(|disk| disk.read().map(|saved| (disk, saved))) {
+        Ok((disk, saved)) => (disk, saved.unwrap_or_else(defaults)),
+        Err(error) => return (defaults(), None, Some(error.to_string())),
     };
-    match disk.read() {
-        Ok(saved) => (saved.unwrap_or_else(defaults), Writer::start(disk).ok()),
-        Err(_) => (defaults(), None),
+    match Writer::start(disk) {
+        Ok(writer) => (memory, Some(writer), None),
+        Err(error) => (memory, None, Some(error.to_string())),
     }
 }
 
@@ -374,6 +383,8 @@ impl Desktop {
         let updates = cx.subscribe_in(&state, window, |desktop, state, change, window, cx| {
             if matches!(change, Change::Layout) {
                 desktop.make_room(window, cx);
+                cx.notify();
+            } else if matches!(change, Change::Saving) {
                 cx.notify();
             } else if matches!(change, Change::Catalogue) {
                 let empty = parts::empty::page(state.read(cx)).is_some();
@@ -511,6 +522,10 @@ impl Render for Desktop {
         let part = state.tabs().active_part();
         let empty = self.empty;
         let show = state.memory().show_list;
+        let unsaved = state
+            .unsaved()
+            .filter(|_| !show)
+            .map(list::unsent::saving_notice);
         let asking = DialogState::is_open_in(window, cx);
         div()
             .id("desktop")
@@ -528,11 +543,13 @@ impl Render for Desktop {
                         });
                     }))
                 })
-                .when(!empty || part.active() == &Tab::Look, |view| {
+                .when(!empty || parts::empty::settings_visible(state), |view| {
                     view.on_action(cx.listener(|app, _: &CloseTab, _, cx| {
                         app.state.update(cx, |state, cx| {
                             let part = state.tabs().active_part();
-                            if parts::empty::page(state).is_none() || part.active() == &Tab::Look {
+                            if parts::empty::page(state).is_none()
+                                || parts::empty::settings_visible(state)
+                            {
                                 state.close_tab(part.id, part.selected, cx);
                             }
                         });
@@ -583,7 +600,10 @@ impl Render for Desktop {
                     .size_full()
                     .min_w_0()
                     .flex_1()
-                    .child(self.parts.clone()),
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().min_h_0().child(self.parts.clone()))
+                    .children(unsaved),
             )
             .child(self.delete.clone())
     }

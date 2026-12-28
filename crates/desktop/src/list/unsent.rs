@@ -16,6 +16,10 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 
+pub(crate) fn saving_notice(reason: &str) -> Notice {
+    Notice::new("unsaved", "Your texts are not saved.", reason.to_owned())
+}
+
 const MOST_ROWS: f32 = 4.;
 
 pub struct Unsent {
@@ -80,12 +84,6 @@ impl Render for Unsent {
                         .children(rows),
                 )
             })
-            .when(state.unsaved(), |view| {
-                view.child(Notice::new(
-                    "unsaved",
-                    "Your texts are not saved.",
-                    "Essorun cannot use its file on this Mac.",
-                ))
-            })
+            .children(state.unsaved().map(saving_notice))
     }
 }

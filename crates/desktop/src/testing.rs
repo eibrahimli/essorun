@@ -647,8 +647,21 @@ fn stopping_for_delete_requires_a_new_confirmation_of_the_work() {
         app.state
             .update(cx, |state, cx| state.ask_delete(key.clone(), cx))
     });
+    app.example
+        .machine(&key.machine)
+        .unwrap()
+        .stop_slowly(&key.id, Duration::from_secs(10));
     click_delete_button(&mut app, "confirm-delete", false);
     click_delete_button(&mut app, "stop-for-delete", true);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("delete-detail").value(),
+            Some("Waiting for the agent to stop…")
+        );
+        assert!(window.try_find("delete-state").is_none());
+    });
+    app.advance(Duration::from_secs(10));
     wait_for_delete_view(&mut app, "delete-state");
     app.hidden.update(|window, cx| {
         window.render_frame(cx);
@@ -861,8 +874,8 @@ fn an_unanswered_start_stays_held_when_an_automatic_try_is_refused() {
 #[test]
 fn failed_and_unconfirmed_drafts_are_in_the_list_after_reopening() {
     let folder = tempfile::tempdir().unwrap();
-    let disk = Disk::new(folder.path().into());
-    let writer = Writer::start(Disk::new(folder.path().into())).unwrap();
+    let disk = Disk::new(folder.path().join("preferences"));
+    let writer = Writer::start(Disk::new(folder.path().join("preferences"))).unwrap();
     let mut app = DesktopTest::build(
         Theme::Dark,
         (WIDTH, HEIGHT),
@@ -953,7 +966,7 @@ fn an_attempt_is_on_disk_before_delivery_even_without_the_save_timer() {
             assert!(saved.draft(&draft).unwrap().attempt.is_some());
         } else {
             app.hidden
-                .update(|_, cx| assert!(app.state.read(cx).unsaved()));
+                .update(|_, cx| assert!(app.state.read(cx).unsaved().is_some()));
         }
     }
 }
@@ -962,7 +975,9 @@ fn an_attempt_is_on_disk_before_delivery_even_without_the_save_timer() {
 fn a_failed_write_is_shown_and_tried_again_and_quitting_saves_at_once() {
     let parent = tempfile::tempdir().unwrap();
     let folder = parent.path().join("preferences");
-    std::fs::write(&folder, "in the way").unwrap();
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+    fs::create_dir(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
     let writer = Writer::start(Disk::new(folder.clone())).unwrap();
     let mut app = DesktopTest::build(
         Theme::Dark,
@@ -985,18 +1000,27 @@ fn a_failed_write_is_shown_and_tried_again_and_quitting_saves_at_once() {
     };
     write(&mut app, "One");
     app.hidden.cx.advance_clock(Duration::from_secs(1));
-    app.wait_until(|state| state.unsaved());
+    app.wait_until(|state| state.unsaved().is_some());
     app.hidden.update(|window, cx| {
         window.render_frame(cx);
         assert_eq!(
             window.find("unsaved").label(),
             Some("Your texts are not saved.")
         );
+        assert!(
+            window
+                .find("unsaved")
+                .description()
+                .unwrap()
+                .contains("Other people can open this folder. Close it with: chmod 700")
+        );
+        window.click("hide-list", cx);
+        assert!(window.try_find("unsaved").is_some());
     });
 
-    std::fs::remove_file(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
     app.hidden.cx.advance_clock(Duration::from_secs(2));
-    app.wait_until(|state| !state.unsaved());
+    app.wait_until(|state| state.unsaved().is_none());
     assert_eq!(saved().as_deref(), Some("One"));
 
     write(&mut app, "One two");
@@ -1259,3 +1283,28 @@ pub(crate) fn show_sign_in_problem(app: &mut DesktopTest) {
 }
 
 mod clumsy;
+
+#[test]
+fn the_delete_review_only_offers_to_stop_an_agent_that_can_be_stopped() {
+    let mut app = DesktopTest::open(Theme::Dark, WIDTH, HEIGHT, app::drawn_memory(), false);
+    let key = example::key(Scene::Pdf);
+    app.hidden.update(|_, cx| {
+        app.state
+            .update(cx, |state, cx| state.ask_delete(key.clone(), cx));
+    });
+    click_delete_button(&mut app, "confirm-delete", false);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stop-for-delete").is_some());
+    });
+    app.line(&key, Line::Down);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stop-for-delete").is_none());
+        let detail = window.find("delete-detail");
+        let words = detail.value().unwrap();
+        assert!(words.starts_with("Not deleted."), "{words}");
+        assert!(!words.contains("The agent is still working."), "{words}");
+        assert!(window.try_find("review-delete-again").is_some());
+    });
+}

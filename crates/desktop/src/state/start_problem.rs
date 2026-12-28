@@ -13,7 +13,7 @@ use essorun_core::{
 };
 use std::collections::BTreeMap;
 
-const SIGN_IN: &str = "You are not signed in to this agent on this machine. Sign in with the agent's own program first.";
+const SIGN_IN: &str = "You are not signed in to this agent on this machine. Sign in with the agent's own program first";
 const INSTALL: &str = "essorun connectors install";
 
 /// What happened before the user message reached the agent.
@@ -22,6 +22,8 @@ pub struct StartProblem<'a> {
     pub entry: u64,
     pub reason: &'a str,
     pub sign_in: bool,
+    pub agent: bool,
+    pub connector_missing: bool,
     pub command: Option<&'static str>,
 }
 
@@ -52,20 +54,15 @@ impl AppState {
             return None;
         }
         let reason = failed_to_send(rest.reason.as_deref()?)?;
-        let prefix = self
-            .machine(&key.machine)?
-            .status
-            .as_ref()?
-            .agents
-            .iter()
-            .find(|agent| agent.id == info.agent)
-            .map(|agent| format!("{} cannot work on this machine: ", agent.name));
-        let reason = prefix
-            .as_deref()
-            .and_then(|prefix| reason.strip_prefix(prefix))
-            .unwrap_or(reason);
-        let sign_in = reason.eq_ignore_ascii_case(SIGN_IN);
-        let command = if sign_in {
+        let name = self
+            .machine(&key.machine)
+            .and_then(|machine| machine.status.as_ref())
+            .and_then(|status| status.agents.iter().find(|agent| agent.id == info.agent))
+            .map(|agent| agent.name.as_str());
+        let (reason, agent, sign_in, connector) = start_reason(reason, name);
+        let command = if connector {
+            Some(INSTALL)
+        } else if sign_in {
             match info.agent.as_str() {
                 "codex" => Some("codex login"),
                 "claude-code" => Some("claude auth login"),
@@ -81,6 +78,8 @@ impl AppState {
             entry: rest.number,
             reason,
             sign_in,
+            agent,
+            connector_missing: connector,
             command,
         })
     }
@@ -88,8 +87,10 @@ impl AppState {
     /// Offers one other agent when it can receive the whole conversation.
     pub fn other_agent(&self, key: &Key, entry: u64) -> Option<&AgentStatus> {
         let problem = self.start_problem(key)?;
-        let operation = self.operation(&Operation::Continue(key.clone()));
+        let operation = self.operation(&Operation::RetryStart(key.clone(), entry));
         if problem.entry != entry
+            || !problem.agent
+            || !self.session(key)?.session.info.new_worktree
             || matches!(operation, Some(Delivery::Sending | Delivery::Sent))
             || self.other_starts.get(key) == Some(&entry)
         {
@@ -128,9 +129,9 @@ impl AppState {
             && self
                 .machine(&key.machine)
                 .is_some_and(|machine| machine.connected)
-            && self.operation(&Operation::Continue(key.clone())) != Some(&Delivery::Sent)
+            && self.operation(&Operation::RetryStart(key.clone(), entry)) != Some(&Delivery::Sent)
         {
-            self.continue_session(key, cx);
+            self.retry_failed_start(key, entry, cx);
         }
     }
 
@@ -232,6 +233,37 @@ fn offered(
     remembered
 }
 
+/// Recognises the daemon's agent errors in a failed turn's reason.
+fn start_reason<'a>(reason: &'a str, name: Option<&str>) -> (&'a str, bool, bool, bool) {
+    let checked = name
+        .and_then(|name| reason.strip_prefix(name))
+        .and_then(|rest| rest.strip_prefix(" cannot work on this machine: "));
+    let reason = checked.unwrap_or(reason);
+    let lower = reason.to_ascii_lowercase();
+    let sign_in = reason.trim_end_matches('.').eq_ignore_ascii_case(SIGN_IN);
+    let connector = lower.starts_with("the connector is not installed in ");
+    let agent = checked.is_some()
+        || sign_in
+        || connector
+        || lower == "essorun does not know this agent."
+        || lower.ends_with(" was not found. install it, or check that it is on your path.")
+        || [
+            "the agent could not be started: ",
+            "the agent stopped unexpectedly",
+            "the agent did not answer in time while essorun tried to ",
+            "the agent cannot continue an earlier conversation",
+            "the agent does not know this conversation any more",
+            "the agent does not offer the ",
+            "the agent is still working on the last message",
+            "the mode of an agent belongs to its limits and cannot be changed",
+            "the limits of the agent cannot be set: ",
+            "the agent answered with an error: ",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix));
+    (reason, agent, sign_in, connector)
+}
+
 fn failed_to_send(text: &str) -> Option<&str> {
     const ONE: &str = "\" was not sent and still waits. It goes to the agent before your next one. Continue to send it now, or cancel to drop it.";
     const MANY: &str = ". They go to the agent before your next one. Continue to send them now, or cancel to drop them.";
@@ -266,5 +298,41 @@ mod tests {
             Some("The connector is missing.")
         );
         assert_eq!(failed_to_send(SIGN_IN), None);
+    }
+    #[test]
+    fn only_agent_failures_offer_a_change_of_agent() {
+        for reason in [
+            "The setup command failed with the code 1.",
+            "The project does not exist any more.",
+            "The project cannot be opened: HEAD has no branch.",
+            "The project's folder has moved.",
+            "The project's Git data overlaps Essorun's own folder.",
+            "This project contains Essorun's own folder or is inside it.",
+            "Git failed: fatal: not a git repository.",
+            "No such file or directory (os error 2).",
+        ] {
+            assert!(!start_reason(reason, Some("Codex")).1, "{reason}");
+        }
+        for reason in [
+            "Codex cannot work on this machine: the sandbox does not work.",
+            "Essorun does not know this agent.",
+            "Codex was not found. Install it, or check that it is on your PATH.",
+            "The agent could not be started: permission denied.",
+            "The agent stopped unexpectedly.",
+            "The agent did not answer in time while Essorun tried to start it.",
+            "The agent cannot continue an earlier conversation.",
+            "The agent does not know this conversation any more.",
+            "The agent does not offer the choice \"high\". This choice is taken back.",
+            "The agent is still working on the last message.",
+            "The mode of an agent belongs to its limits and cannot be changed.",
+            "The limits of the agent cannot be set: no workspace.",
+            "The agent answered with an error: login required.",
+        ] {
+            assert!(start_reason(reason, Some("Codex")).1, "{reason}");
+        }
+        assert!(start_reason(
+            "You are not signed in to this agent on this machine. Sign in with the agent's own program first.",
+            Some("Codex")
+        ).2);
     }
 }

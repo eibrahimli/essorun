@@ -1,6 +1,6 @@
 //! Drafts and the controls below the message box.
 
-use super::{ConversationPage, MARGIN, column, draft_key, rows::failure};
+use super::{ConversationPage, MARGIN, column, draft_key};
 use crate::pages::machine_icon;
 use essorun_blocks::{
     attachments,
@@ -148,7 +148,7 @@ impl ConversationPage {
         } else if state.unconfirmed(&draft).is_some() {
             Some("The machine did not confirm the message. Try again: it arrives only once.".into())
         } else {
-            failure(delivery.as_ref())
+            self.failure(delivery.as_ref(), cx)
                 .map(|reason| format!("Not sent. {reason}"))
                 .or_else(|| state.draft_not_sent(&draft).then(|| "Not sent.".into()))
         }
@@ -196,7 +196,9 @@ impl ConversationPage {
                     Some(Delivery::NotSent(Failure::NoAnswer)) => {
                         Some("The change was not confirmed.".into())
                     }
-                    _ => failure(result).map(|reason| format!("Setting kept. {reason}")),
+                    _ => self
+                        .failure(result, cx)
+                        .map(|reason| format!("Setting kept. {reason}")),
                 }
             });
         let enabled = !pending && delivery != Some(Delivery::Sending) && info.is_some();

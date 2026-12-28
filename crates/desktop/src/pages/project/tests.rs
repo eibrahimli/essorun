@@ -99,6 +99,10 @@ fn project_settings_matches_the_drawing_and_copies_the_command() {
             assert!((bounds.top() - px(y)).abs() <= px(1.), "{bounds:?}");
         }
         assert_eq!(
+            window.find("project-settings-command-intro").value(),
+            Some("You choose these when you add the project, in its folder, with this command:")
+        );
+        assert_eq!(
             window.within("files").find("mac").label(),
             Some(".env, .env.test")
         );
@@ -416,5 +420,27 @@ fn a_cancelled_delete_leaves_no_failure_in_the_row() {
         assert!(window.try_find("list-notice").is_none());
         let label = window.within(FIRST).find("row").label().unwrap().to_owned();
         assert!(!label.contains("Could not"), "{label}");
+    });
+}
+
+#[test]
+fn a_long_project_name_keeps_the_back_button_inside_the_page() {
+    let name = "A project with a long name ".repeat(20);
+    let mut memory = app::drawn_memory();
+    memory.tabs = Tabs::single(vec![Tab::Project(name.clone())], 0);
+    let mut app = DesktopTest::open(Theme::Dark, 825., 500., memory, false);
+    let machine = example::key(Scene::Styles).machine;
+    let mut settings = app.snapshot(&machine).projects.remove(0);
+    settings.name = name.clone();
+    app.tell(&machine, Ok(News::Project(settings)));
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("project-settings", cx);
+        let back = window.find("back-to-project");
+        assert_eq!(back.label(), Some(format!("Back to {name}").as_str()));
+        assert!(back.bounds().size.width > px(112.));
+        assert!(back.bounds().right() <= px(801.));
+        window.press("enter", cx);
+        assert!(window.try_find("project-settings-page").is_none());
     });
 }

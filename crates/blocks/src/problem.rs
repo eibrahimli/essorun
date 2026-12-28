@@ -170,7 +170,7 @@ impl RenderOnce for Problem {
                         .child(
                             Button::new("retry", self.retry)
                                 .main()
-                                .width(px(86.))
+                                .min_width(px(86.))
                                 .disabled(self.disabled || self.click.is_none())
                                 .when_some(self.click, |button, click| {
                                     button.on_click(move |event, window, cx| {
@@ -236,6 +236,32 @@ mod tests {
             assert_eq!(tries.get(), 2);
         });
     }
+    #[test]
+    fn the_busy_retry_label_fits_its_button() {
+        struct Busy;
+
+        impl Render for Busy {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                Problem::new(
+                    "problem",
+                    "Codex could not start",
+                    "Sign in first.",
+                    "codex login",
+                    "Trying again…",
+                )
+            }
+        }
+
+        let mut hidden = Hidden::layout(Theme::Dark, 320., 160., |_, cx| cx.new(|_| Busy).into());
+        hidden.update(|window, cx| {
+            window.render_frame(cx);
+            let retry = window.find("retry");
+            let label = TextStyle::Text12Strong.line_width("Trying again…", window);
+            assert!(retry.bounds().size.width >= label + px(28.));
+            assert!(retry.bounds().right() <= window.find("problem").bounds().right());
+        });
+    }
+
     #[test]
     fn a_long_unsent_command_scrolls_without_pushing_retry_away() {
         struct LongCommand;

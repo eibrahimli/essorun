@@ -472,7 +472,7 @@ fn the_list_says_that_nothing_needs_you_only_when_every_machine_answers() {
         assert!(window.try_find("nothing-needs-you").is_none());
         assert!(window.try_find("no-projects").is_none());
         assert!(window.try_find("not-connected").is_some());
-        assert_eq!(window.find("machine-vps").label(), Some("VPS, No answer"));
+        assert_eq!(window.find("machine-vps").label(), Some("VPS, no answer"));
     });
 }
 
@@ -759,7 +759,7 @@ fn unmerged_work_requires_a_second_click_and_a_changed_session_survives_it() {
             assert_eq!(
                 window.find("delete-detail").value(),
                 Some(
-                    "This work is not merged yet and will be lost: \
+                    "Not deleted. This work is not merged yet and will be lost: \
                      3 commits and 2 changed files."
                 )
             );
@@ -837,5 +837,59 @@ fn a_long_list_draws_visible_rows_and_keeps_its_footer_still() {
         assert!(row.visible());
         assert_eq!(row.selected(), Some(true));
         assert_eq!(window.find("gear").bounds(), gear);
+    });
+}
+
+#[test]
+fn clicking_away_from_an_untouched_name_keeps_a_rename_from_another_window() {
+    let mut app = app();
+    let key = vps("0000000000000006");
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        window.right_click(STYLES, cx);
+        window.click("rename-session", cx);
+    });
+    app.hidden.update(|_, cx| {
+        app.state.update(cx, |state, cx| {
+            state.rename(key.clone(), "Renamed elsewhere".into(), cx)
+        });
+    });
+    app.hidden.update(|window, cx| {
+        window.click(PDF, cx);
+        assert!(window.try_find("session-name").is_none());
+    });
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(STYLES).label(), Some("Renamed elsewhere"));
+    });
+}
+
+#[test]
+fn a_delete_that_could_not_be_sent_says_the_session_is_still_there() {
+    let mut app = app();
+    let key = example::key(Scene::Styles);
+    app.line(&key, example::Line::Down);
+    app.hidden.update(|_, cx| {
+        let session = app
+            .state
+            .read(cx)
+            .session(&key)
+            .unwrap()
+            .session
+            .info
+            .clone();
+        app.state.update(cx, |state, cx| {
+            state.delete_checked(key.clone(), session, None, cx)
+        });
+    });
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        let notice = window.find("list-notice");
+        assert_eq!(notice.label(), Some("Not deleted."));
+        assert_eq!(
+            notice.description(),
+            Some("Essorun is not running on this Mac.")
+        );
+        assert!(app.state.read(cx).session(&key).is_some());
     });
 }

@@ -19,6 +19,7 @@ use std::{sync::Arc, time::Duration};
 /// How long a message, a start or an answer is tried before it is "Not sent".
 const TRY_FOR: Duration = Duration::from_secs(6);
 const SEND_FOR: Duration = Duration::from_secs(30);
+const LIST_WAIT: Duration = Duration::from_secs(1);
 const PAUSE: Duration = Duration::from_millis(500);
 /// The daemon ends an agent that has not stopped after ten seconds.
 const STOP_FOR: Duration = Duration::from_secs(30);
@@ -30,6 +31,8 @@ pub enum Delivery {
     Sent,
     /// The session is deleted, but the agent's own copy stays on the machine.
     DeletedExceptAgentCopy,
+    /// The session is gone, with a warning about what could not be removed.
+    DeletedWithWarning(Failure),
     NotSent(Failure),
 }
 
@@ -57,12 +60,32 @@ pub enum Operation {
     Stop(Key),
     Drop(Key),
     Continue(Key),
+    RetryStart(Key, u64),
     Set(Key, String),
     Rename(Key),
     Archive(Key),
     Restore(Key),
     Delete(Key),
     SeeRun(Key),
+}
+
+impl Operation {
+    /// The session or run that received the command.
+    pub fn key(&self) -> &Key {
+        match self {
+            Self::Answer(key, _)
+            | Self::Stop(key)
+            | Self::Drop(key)
+            | Self::Continue(key)
+            | Self::RetryStart(key, _)
+            | Self::Set(key, _)
+            | Self::Rename(key)
+            | Self::Archive(key)
+            | Self::Restore(key)
+            | Self::Delete(key)
+            | Self::SeeRun(key) => key,
+        }
+    }
 }
 
 pub(super) struct SettingChange {
@@ -122,16 +145,9 @@ impl AppState {
 
     /// A session action that is still waiting for the machine in the list.
     pub fn pending_list_action(&self) -> Option<&Operation> {
-        self.operations.iter().find_map(|(operation, delivery)| {
-            (*delivery == Delivery::Sending
-                && match operation {
-                    Operation::Delete(key) => self.deleting() != Some(key),
-                    Operation::Rename(_)
-                    | Operation::Archive(_)
-                    | Operation::Restore(_)
-                    | Operation::SeeRun(_) => true,
-                    _ => false,
-                })
+        self.list_waits.iter().find_map(|(operation, timer)| {
+            (timer.is_none()
+                && !matches!(operation, Operation::Delete(key) if self.deleting() == Some(key)))
             .then_some(operation)
         })
     }
@@ -269,12 +285,12 @@ impl AppState {
         self.set_delivery(&key, Delivery::Sending, cx);
         cx.spawn(async move |entity, cx| {
             if let Some(write) = write {
-                let failed = write.await.is_err();
+                let problem = write.await.err().map(|error| error.to_string());
                 let _ = entity.update(cx, |state, cx| {
-                    state.set_unsaved(failed, cx);
-                    if failed {
+                    if problem.is_some() {
                         state.save();
                     }
+                    state.set_unsaved(problem, cx);
                 });
             }
             let Ok(Some(task)) = entity.update(cx, |state, cx| {
@@ -285,13 +301,13 @@ impl AppState {
             };
             let result = task.await.and_then(|reply| match (&attempt, reply) {
                 (Attempt::Start { request, .. }, Reply::Session(info)) if request.id == info.id => {
-                    Ok(())
+                    Ok(Some(info))
                 }
-                (Attempt::Message { .. }, Reply::Done) => Ok(()),
+                (Attempt::Message { .. }, Reply::Done) => Ok(None),
                 _ => Err(Failure::UnexpectedReply),
             });
             let _ = entity.update(cx, |state, cx| match result {
-                Ok(()) => state.delivered(&key, &attempt, cx),
+                Ok(info) => state.delivered(&key, &attempt, info, cx),
                 Err(error) => state.not_delivered(&key, &attempt, again, error, cx),
             });
         })
@@ -299,7 +315,13 @@ impl AppState {
     }
 
     /// The machine has the draft. A new session takes the place of its draft.
-    fn delivered(&mut self, key: &DraftKey, attempt: &Attempt, cx: &mut Context<Self>) {
+    fn delivered(
+        &mut self,
+        key: &DraftKey,
+        attempt: &Attempt,
+        info: Option<SessionInfo>,
+        cx: &mut Context<Self>,
+    ) {
         if self.unconfirmed(key) != Some(attempt) {
             return;
         }
@@ -317,6 +339,23 @@ impl AppState {
                 machine: machine.clone(),
                 id: request.id.clone(),
             };
+            if let Some(info) = info
+                && let Some(machine) = self.machines.iter_mut().find(|one| one.id == *machine)
+            {
+                machine
+                    .sessions
+                    .entry(session.id.clone())
+                    .or_insert_with(|| super::SessionRow {
+                        key: session.clone(),
+                        since: info.changed,
+                        session: crate::daemon::Session {
+                            info,
+                            changed_files: None,
+                            mode: None,
+                        },
+                    });
+                cx.emit(Change::Catalogue);
+            }
             self.update_tabs(|tabs| tabs.started(draft, session), cx);
         }
         self.save();
@@ -376,7 +415,7 @@ impl AppState {
             })
             .collect();
         for (key, attempt) in arrived {
-            self.delivered(&key, &attempt, cx);
+            self.delivered(&key, &attempt, None, cx);
         }
     }
 
@@ -542,7 +581,9 @@ impl AppState {
             Some(Some(_)) => Denial::Stopping,
             None => match self.delivery(&DraftKey::Denial(key.clone(), question))? {
                 Delivery::Sending => Denial::Sending,
-                Delivery::Sent | Delivery::DeletedExceptAgentCopy => Denial::Sent,
+                Delivery::Sent
+                | Delivery::DeletedExceptAgentCopy
+                | Delivery::DeletedWithWarning(_) => Denial::Sent,
                 Delivery::NotSent(error) => Denial::NotSent(error.clone()),
             },
         })
@@ -713,6 +754,15 @@ impl AppState {
         self.operate(
             &key.machine,
             Operation::Continue(key.clone()),
+            Call::Core(Request::Continue { session: key.id }),
+            cx,
+        );
+    }
+
+    pub(super) fn retry_failed_start(&mut self, key: Key, entry: u64, cx: &mut Context<Self>) {
+        self.operate(
+            &key.machine,
+            Operation::RetryStart(key.clone(), entry),
             Call::Core(Request::Continue { session: key.id }),
             cx,
         );
@@ -940,7 +990,8 @@ impl AppState {
                 (gone(key)
                     && matches!(
                         result,
-                        Delivery::Sending | Delivery::NotSent(Failure::NoAnswer)
+                        Delivery::Sending
+                            | Delivery::NotSent(Failure::NoAnswer | Failure::UnexpectedReply)
                     ))
                 .then(|| operation.clone())
             })
@@ -967,17 +1018,27 @@ impl AppState {
             let copy_stays = matches!(reply, Ok(Reply::DeletedExceptAgentCopy));
             let result = done(reply);
             let _ = entity.update(cx, |state, cx| {
-                if matches!(operation, Operation::Delete(_)) && result.is_ok() && !copy_stays {
-                    return;
-                }
                 let current = state.operation(&operation);
+                let deleting = matches!(operation, Operation::Delete(_));
+                let deleted = deleting && current == Some(&Delivery::Sent);
+                let warning = match &result {
+                    Err(failure @ Failure::Refused(problem))
+                        if deleting && (deleted || problem.to_string().starts_with(
+                            "the session is gone, but its files could not be removed completely:"
+                        )) => Some(failure.clone()),
+                    _ => None,
+                };
                 if current != Some(&Delivery::Sending)
-                    && !(copy_stays && current == Some(&Delivery::Sent))
+                    && !(deleted && (copy_stays || warning.is_some()))
                 {
                     return;
                 }
-                let shown = if copy_stays {
+                let shown = if let Some(warning) = warning {
+                    Delivery::DeletedWithWarning(warning)
+                } else if copy_stays {
                     Delivery::DeletedExceptAgentCopy
+                } else if deleting && result.is_ok() {
+                    return;
                 } else {
                     delivery(&result)
                 };
@@ -1009,6 +1070,31 @@ impl AppState {
     }
 
     fn set_operation(&mut self, operation: Operation, delivery: Delivery, cx: &mut Context<Self>) {
+        if delivery == Delivery::Sending
+            && matches!(
+                operation,
+                Operation::Rename(_)
+                    | Operation::Archive(_)
+                    | Operation::Restore(_)
+                    | Operation::Delete(_)
+                    | Operation::SeeRun(_)
+            )
+        {
+            let timer = cx.background_executor().timer(LIST_WAIT);
+            let pending = operation.clone();
+            let task = cx.spawn(async move |entity, cx| {
+                timer.await;
+                let _ = entity.update(cx, |state, cx| {
+                    if let Some(wait) = state.list_waits.get_mut(&pending) {
+                        wait.take();
+                        cx.emit(Change::Operation(pending));
+                    }
+                });
+            });
+            self.list_waits.insert(operation.clone(), Some(task));
+        } else {
+            self.list_waits.remove(&operation);
+        }
         self.operations.insert(operation.clone(), delivery);
         cx.emit(Change::Operation(operation));
     }

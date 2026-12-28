@@ -3,7 +3,7 @@
 mod actions;
 #[cfg(all(test, feature = "example"))]
 pub(crate) mod tests;
-mod unsent;
+pub(crate) mod unsent;
 
 use crate::{app::titlebar_space, pages, parts::empty};
 use essorun_blocks::{
@@ -630,7 +630,7 @@ impl Render for List {
                         format!("machine-{}", machine.id.0),
                         machine.name.clone(),
                         pages::machine_icon(Some(machine)),
-                        machine_detail(machine, machines.len() == 1 && machine.is_mac()),
+                        machine_detail(machine),
                     )
                 }),
                 IconButton::new("gear", "Open settings", Icon::Gear).on_click(cx.listener(
@@ -652,15 +652,16 @@ impl Render for List {
     }
 }
 
-fn machine_detail(machine: &Machine, this_mac: bool) -> String {
+fn machine_detail(machine: &Machine) -> String {
+    if machine.not_running() {
+        return "not running".into();
+    }
     match &machine.failure {
-        Some(Failure::Offline) if this_mac => "not running".into(),
-        Some(Failure::Offline) => "Off".into(),
-        Some(Failure::NoAnswer) if this_mac && machine.status.is_some() => "not running".into(),
-        Some(Failure::NoAnswer) => "No answer".into(),
-        Some(Failure::UnexpectedReply) => "Unexpected reply".into(),
-        Some(failure) if Local::is_older(failure) => "Update needed".into(),
-        Some(Failure::Refused(_)) => "Connection refused".into(),
+        Some(Failure::Offline) => "off".into(),
+        Some(Failure::NoAnswer) => "no answer".into(),
+        Some(Failure::UnexpectedReply) => "unexpected reply".into(),
+        Some(failure) if Local::is_older(failure) => "update needed".into(),
+        Some(Failure::Refused(_)) => "connection refused".into(),
         None if machine.asking => "Connecting…".into(),
         None => match machine.working() {
             0 => "ready".into(),

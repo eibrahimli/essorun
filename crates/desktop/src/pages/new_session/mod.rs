@@ -478,6 +478,10 @@ impl NewSessionPage {
     fn status(&self, choices: &Choices, state: &AppState, cx: &Context<Self>) -> Option<Div> {
         let delivery = state.delivery(&self.key);
         let held = pending(state, &self.key);
+        let machine = held
+            .and_then(|(id, _)| state.machine(id))
+            .or(choices.machine);
+        let reconnect = machine.filter(|machine| machine.not_running());
         let agent = choices.agent.map_or("The agent", |agent| &agent.name);
         let (title, detail, retry) = match delivery {
             Some(Delivery::Sending) if held.is_none() => (
@@ -493,11 +497,13 @@ impl NewSessionPage {
                     .map_or("the machine", |machine| &machine.name);
                 let follow_up = if state.machine(machine).is_some_and(|m| m.connected) {
                     format!("Try again on {name} to check the same request.")
+                } else if reconnect.is_some() {
+                    "Reconnect to check the same request.".into()
                 } else {
                     format!("Reconnect {name} to check the same request.")
                 };
                 let reason = match delivery {
-                    Some(Delivery::NotSent(failure)) => failure.to_string(),
+                    Some(Delivery::NotSent(failure)) => state.failure_words(machine, failure),
                     _ => format!(
                         "The earlier request to start a session in {} may have arrived.",
                         request.project
@@ -511,10 +517,19 @@ impl NewSessionPage {
             }
             Some(Delivery::NotSent(failure)) => {
                 let changes = choices.changes.iter().map(|change| format!(" {change}"));
+                let reason = reconnect
+                    .or_else(|| match state.machines() {
+                        [machine] => Some(machine),
+                        _ => None,
+                    })
+                    .map_or_else(
+                        || failure.to_string(),
+                        |machine| state.failure_words(&machine.id, failure),
+                    );
                 (
                     "Not sent",
                     format!(
-                        "{failure}{} Check the choices or try again.",
+                        "{reason}{} Check the choices or try again.",
                         changes.collect::<String>()
                     ),
                     choices.target().is_some() && !state.draft(&self.key).trim().is_empty(),
@@ -541,7 +556,11 @@ impl NewSessionPage {
             ),
             _ if let Some(problem) = choices.machine.and_then(machine_problem) => (
                 "Machine unavailable",
-                format!("{problem} Choose an available machine."),
+                if choices.machine.is_some_and(|machine| machine.is_this_mac()) {
+                    problem
+                } else {
+                    format!("{problem} Choose an available machine.")
+                },
                 false,
             ),
             _ if choices.pair().is_none() => (
@@ -585,6 +604,12 @@ impl NewSessionPage {
             _ => return None,
         };
         let c = colours(cx);
+        let detail =
+            if reconnect.is_some() && !detail.contains(essorun_desktop::daemon::MAC_NOT_RUNNING) {
+                format!("{} {detail}", essorun_desktop::daemon::MAC_NOT_RUNNING)
+            } else {
+                detail
+            };
         let detail = VisibleText::new(&detail).accessible().clone();
         Some(
             div()
@@ -608,7 +633,18 @@ impl NewSessionPage {
                             Default::default(),
                         )),
                 )
-                .when(retry, |row| {
+                .when_some(
+                    reconnect.filter(|_| delivery != Some(&Delivery::Sending)),
+                    |row, machine| {
+                        let id = machine.id.clone();
+                        row.child(Button::new("new-session-reconnect", "Try again").on_click(
+                            cx.listener(move |page, _, _, cx| {
+                                page.state.update(cx, |state, cx| state.try_again(&id, cx));
+                            }),
+                        ))
+                    },
+                )
+                .when(retry && reconnect.is_none(), |row| {
                     row.child(
                         Button::new("new-session-retry", "Try again")
                             .on_click(cx.listener(|page, _, window, cx| page.retry(window, cx))),

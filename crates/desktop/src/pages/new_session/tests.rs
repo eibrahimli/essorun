@@ -528,7 +528,7 @@ fn closing_a_draft_keeps_it_and_each_new_tab_has_its_own_text() {
     });
     drop(app);
     let folder = tempfile::tempdir().unwrap();
-    let disk = Disk::new(folder.path().to_path_buf());
+    let disk = Disk::new(folder.path().join("preferences"));
     disk.write(&saved).unwrap();
     let saved = disk.read().unwrap().unwrap();
     let mut app = DesktopTest::open(Theme::Light, 1440., 900., saved, false);
@@ -646,4 +646,46 @@ fn unavailable_choices_fall_back_to_the_first_usable_offer() {
     };
     assert_eq!(select(&models, Some("missing")).name, "First model");
     assert_eq!(select(&models, None).name, "Another model");
+}
+
+#[test]
+fn a_stopped_local_daemon_offers_reconnection_without_sending_the_draft() {
+    let (id, mut memory) = memory();
+    memory.new_projects.insert(id.clone(), "shop".into());
+    let mut app = DesktopTest::open(Theme::Dark, 1440., 900., memory, false);
+    let vps = MachineId("vps".into());
+    let mac = example::key(Scene::Styles);
+    app.tell(
+        &vps,
+        Ok(essorun_desktop::daemon::News::ProjectDeleted("shop".into())),
+    );
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("new-session-message", cx);
+        window.input("Keep this draft.", cx);
+    });
+    app.line(&mac, Line::Down);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        let status = window.find("new-session-status");
+        assert_eq!(
+            status.description(),
+            Some("Essorun is not running on this Mac.")
+        );
+        assert_eq!(
+            window.find("new-session-reconnect").label(),
+            Some("Try again")
+        );
+        window.click("new-session-reconnect", cx);
+        assert_eq!(
+            app.state.read(cx).draft(&DraftKey::NewSession(id)),
+            "Keep this draft."
+        );
+    });
+    assert!(
+        app.example
+            .user_messages()
+            .values()
+            .all(|messages| !messages.iter().any(|text| text == "Keep this draft."))
+    );
 }

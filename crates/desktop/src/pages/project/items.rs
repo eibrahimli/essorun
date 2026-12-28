@@ -1,7 +1,7 @@
 //! The visible order of a project's sections and session keys.
 
 use essorun_desktop::{
-    daemon::Key,
+    daemon::{Key, MachineId},
     state::{ProjectSessions, SessionRow},
 };
 
@@ -10,7 +10,7 @@ const FIRST_EARLIER: usize = 7;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Item {
     Header,
-    Offline(String),
+    Offline(MachineId),
     Open,
     Earlier,
     Archive,
@@ -35,7 +35,7 @@ impl Groups {
         }
     }
 
-    pub fn items(&self, show_all: bool, archive: bool, offline: Vec<String>) -> Vec<Item> {
+    pub fn items(&self, show_all: bool, archive: bool, offline: Vec<MachineId>) -> Vec<Item> {
         let mut items = vec![Item::Header];
         items.extend(offline.into_iter().map(Item::Offline));
         if archive {

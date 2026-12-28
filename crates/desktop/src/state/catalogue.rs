@@ -3,6 +3,7 @@
 use crate::{
     clock::{Clock, DAY, MINUTE, age, minutes},
     daemon::{Failure, Job, Key, MachineId, Session},
+    local::Local,
     memory::Memory,
 };
 use essorun_core::{
@@ -69,6 +70,18 @@ impl Machine {
         self.name
             .split_whitespace()
             .any(|word| matches!(word, "Mac" | "MacBook"))
+    }
+
+    /// The local daemon, including the Mac in the example.
+    pub fn is_this_mac(&self) -> bool {
+        self.id == Local::id() || cfg!(feature = "example") && self.id.0 == "mac"
+    }
+
+    /// The local daemon has gone away or there was no socket to connect to.
+    pub fn not_running(&self) -> bool {
+        self.is_this_mac()
+            && (self.failure == Some(Failure::Offline)
+                || self.failure == Some(Failure::NoAnswer) && self.status.is_some())
     }
 
     pub fn run(&self, job: &Id, run: &Id) -> Option<(&Job, &RunInfo)> {

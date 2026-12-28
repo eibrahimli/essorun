@@ -15,7 +15,7 @@ use essorun_blocks::{
     notice::Notice,
 };
 use essorun_desktop::{
-    daemon::Key,
+    daemon::{Key, MAC_NOT_RUNNING},
     state::{AppState, Change},
     tabs::Place,
 };
@@ -106,7 +106,7 @@ impl ProjectPage {
                         .iter()
                         .any(|project| project.name == self.name)
             })
-            .map(|machine| machine.name.clone())
+            .map(|machine| machine.id.clone())
             .collect();
         let items = if self.unknown(state) {
             vec![Item::Header]
@@ -355,12 +355,38 @@ impl Render for ProjectPage {
                     let page = owner.read(cx);
                     match &items[index] {
                         Item::Header => page.header(width, owner.clone(), cx).into_any_element(),
-                        Item::Offline(machine) => Notice::new(
-                            "project-offline",
-                            format!("{machine} is not answering."),
-                            "You can still read its sessions.",
-                        )
-                        .into_any_element(),
+                        Item::Offline(id) => {
+                            let state = page.state.read(cx);
+                            let Some(machine) = state.machine(id) else {
+                                return div().into_any_element();
+                            };
+                            let local = machine.not_running();
+                            let title = if local {
+                                MAC_NOT_RUNNING.into()
+                            } else {
+                                format!("{} is not answering.", machine.name)
+                            };
+                            let state = page.state.clone();
+                            let id = id.clone();
+                            div()
+                                .child(Notice::new(
+                                    "project-offline",
+                                    title,
+                                    "You can still read its sessions.",
+                                ))
+                                .when(local, |row| {
+                                    row.child(
+                                        Button::new("project-reconnect", "Try again").on_click(
+                                            move |_, _, cx| {
+                                                state.update(cx, |state, cx| {
+                                                    state.try_again(&id, cx)
+                                                });
+                                            },
+                                        ),
+                                    )
+                                })
+                                .into_any_element()
+                        }
                         Item::Open => section("Open", width, 0., cx).into_any_element(),
                         Item::Earlier => section("Earlier", width, 23., cx).into_any_element(),
                         Item::Archive => section("Archive", width, 0., cx).into_any_element(),

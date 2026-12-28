@@ -66,7 +66,11 @@ impl Parts {
             }
             if matches!(
                 change,
-                Change::Layout | Change::FocusPage | Change::Session(_) | Change::Catalogue
+                Change::Layout
+                    | Change::FocusPage
+                    | Change::Session(_)
+                    | Change::Catalogue
+                    | Change::Saving
             ) {
                 cx.notify();
             }

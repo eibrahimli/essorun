@@ -29,6 +29,18 @@ pub enum Failure {
     UnexpectedReply,
 }
 
+pub const MAC_NOT_RUNNING: &str = "Essorun is not running on this Mac.";
+
+impl Failure {
+    /// Says whether the daemon could have deleted a session without replying.
+    pub fn delete_title(&self) -> &'static str {
+        match self {
+            Self::NoAnswer | Self::UnexpectedReply => "Deletion could not be confirmed.",
+            Self::Offline | Self::Refused(_) => "Not deleted.",
+        }
+    }
+}
+
 impl std::fmt::Display for Failure {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -41,7 +53,7 @@ impl std::fmt::Display for Failure {
 }
 
 /// The problems of a daemon begin small and have no full stop. Here they stand alone.
-fn sentence(text: &str) -> String {
+pub(crate) fn sentence(text: &str) -> String {
     let mut letters = text.trim().chars();
     let first = letters.next().into_iter().flat_map(char::to_uppercase);
     let text: String = first.chain(letters).collect();

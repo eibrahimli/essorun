@@ -1,6 +1,6 @@
 //! Permission review and a reason that follows a denial.
 
-use super::{ConversationPage, rows::failure};
+use super::ConversationPage;
 use essorun_blocks::{
     button::Button,
     dialog::{Dialog, DialogButton, DialogState, DialogWidth},
@@ -151,7 +151,10 @@ impl ConversationPage {
                         "Not sent"
                     }
                     .into(),
-                    detail: failure(delivery.as_ref()).unwrap_or_default().into(),
+                    detail: self
+                        .failure(delivery.as_ref(), cx)
+                        .unwrap_or_default()
+                        .into(),
                 },
                 _ if sending => PermissionState::Sending,
                 _ => PermissionState::Waiting,
@@ -469,9 +472,10 @@ impl ConversationPage {
                 } else if put_away {
                     "This question is closed. Your reason is still here.".into()
                 } else {
-                    reason_words(state.denial(key, number), draft.not_sent)
+                    reason_words(state, key, state.denial(key, number), draft.not_sent)
                 };
-                let retry = unconfirmed || failure(delivery).is_some() || draft.not_sent;
+                let retry =
+                    unconfirmed || matches!(delivery, Some(Delivery::NotSent(_))) || draft.not_sent;
                 let can_review =
                     matches!(state.reason_action(key, number), ReasonAction::Send { .. });
                 Some(
@@ -556,12 +560,20 @@ impl ConversationPage {
 }
 
 /// Where the reason for a denial is on its way to the agent.
-fn reason_words(denial: Option<Denial>, not_sent: bool) -> String {
+fn reason_words(
+    state: &essorun_desktop::state::AppState,
+    key: &essorun_desktop::daemon::Key,
+    denial: Option<Denial>,
+    not_sent: bool,
+) -> String {
     match denial {
         Some(Denial::Denying) => "Denying…".into(),
         Some(Denial::Stopping) => "Denied. The agent stops, then it gets your reason…".into(),
         Some(Denial::Sending | Denial::Sent) => "Your reason is on its way…".into(),
-        Some(Denial::NotSent(problem)) => format!("Your reason was not sent. {problem}"),
+        Some(Denial::NotSent(problem)) => format!(
+            "Your reason was not sent. {}",
+            state.failure_words(&key.machine, &problem)
+        ),
         None if not_sent => "Your reason was not sent.".into(),
         None => "Your reason is a draft.".into(),
     }

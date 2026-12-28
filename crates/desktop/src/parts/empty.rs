@@ -11,6 +11,7 @@ use essorun_blocks::{
 };
 use essorun_desktop::{
     daemon::Failure,
+    local::Local,
     state::{AppState, Machine},
     tabs::{Place, Tab},
 };
@@ -24,14 +25,16 @@ pub(crate) const ADD_PROJECT: &str = "essorun project add .";
 const INSTALL: &str = "essorun daemon install";
 
 pub(crate) enum Empty<'a> {
-    Mac(&'a Machine),
+    Mac(&'a Machine, &'a Failure),
     Projects,
 }
 
 /// Finds the page that can temporarily take the place of the tabs.
 pub(crate) fn page(state: &AppState) -> Option<Empty<'_>> {
     match state.machines() {
-        [mac] if mac.is_mac() && mac.status.is_none() => Some(Empty::Mac(mac)),
+        [mac] if mac.is_this_mac() && mac.status.is_none() => {
+            mac.failure.as_ref().map(|failure| Empty::Mac(mac, failure))
+        }
         machines
             if !machines.is_empty()
                 && machines
@@ -44,6 +47,12 @@ pub(crate) fn page(state: &AppState) -> Option<Empty<'_>> {
     }
 }
 
+/// Whether settings are visible in place of a startup page.
+pub(crate) fn settings_visible(state: &AppState) -> bool {
+    state.tabs().active_part().active() == &Tab::Look
+        && (state.settings_opened() || matches!(page(state), Some(Empty::Projects)))
+}
+
 /// Opens Look beside the selected tab so closing it returns to that tab.
 pub(crate) fn open_settings(state: &mut AppState, cx: &mut Context<AppState>) {
     let active = state.tabs().active_part();
@@ -52,7 +61,7 @@ pub(crate) fn open_settings(state: &mut AppState, cx: &mut Context<AppState>) {
     } else {
         Place::Current
     };
-    state.open_tab(Tab::Look, place, cx);
+    state.open_settings(place, cx);
 }
 
 struct Words {
@@ -63,35 +72,38 @@ struct Words {
 }
 
 impl Words {
-    fn for_page(page: &Empty<'_>, machines: &[Machine]) -> Self {
+    fn for_page(page: &Empty<'_>, state: &AppState) -> Self {
         match page {
             Empty::Projects => Self {
                 title: "Add your first project",
                 intro: format!(
                     "Open the project’s folder on {}, and run this command there:",
-                    destinations(machines)
+                    destinations(state.machines())
                 ),
                 detail: Some("The project then appears on the left, and you can start a session."),
                 note: Some("It must be a Git project with at least one commit."),
             },
-            Empty::Mac(mac) => match &mac.failure {
-                Some(Failure::Offline) => Self {
+            Empty::Mac(_, failure) => match failure {
+                Failure::Offline => Self {
                     title: "Essorun is not running on this Mac",
                     intro: "Open a terminal and run this command:".into(),
                     detail: Some(
                         "It starts Essorun in the background, now and each time this Mac starts.",
                     ),
-                    note: Some("Your sessions and texts are kept."),
+                    note: state
+                        .unsaved()
+                        .is_none()
+                        .then_some("Your sessions and texts are kept."),
                 },
-                Some(failure) => Self {
-                    title: "Could not connect to Essorun",
+                failure if Local::is_older(failure) => Self {
+                    title: "Essorun needs an update",
                     intro: failure.to_string(),
-                    detail: None,
+                    detail: Some("Run the command again with the new version of Essorun."),
                     note: None,
                 },
-                None => Self {
-                    title: "Connecting to Essorun",
-                    intro: "Waiting for Essorun on this Mac.".into(),
+                failure => Self {
+                    title: "Could not connect to Essorun",
+                    intro: failure.to_string(),
                     detail: None,
                     note: None,
                 },
@@ -128,7 +140,7 @@ impl EmptyPages {
     }
 
     pub(super) fn update(&mut self, state: &AppState) {
-        if !matches!(page(state), Some(Empty::Mac(mac)) if mac.asking) {
+        if !matches!(page(state), Some(Empty::Mac(mac, _)) if mac.asking) {
             self.manual_try = false;
         }
     }
@@ -142,20 +154,20 @@ impl Parts {
     ) -> Option<impl IntoElement + use<>> {
         let state = self.state.read(cx);
         let empty = page(state)?;
-        let words = Words::for_page(&empty, state.machines());
+        let words = Words::for_page(&empty, state);
         let part = state.tabs().active_part();
-        let settings = (part.active() == &Tab::Look).then_some((part.id, part.selected));
+        let settings = settings_visible(state).then_some((part.id, part.selected));
         let show_list = state.memory().show_list;
         let c = colours(cx);
         let command = match empty {
-            Empty::Mac(mac) if mac.failure == Some(Failure::Offline) => {
+            Empty::Mac(_, failure) if *failure == Failure::Offline || Local::is_older(failure) => {
                 Some(self.empty.install.clone())
             }
             Empty::Projects => Some(self.empty.add.clone()),
             _ => None,
         };
         let retry = match empty {
-            Empty::Mac(mac) if mac.failure.is_some() => Some(mac.id.clone()),
+            Empty::Mac(mac, _) => Some(mac.id.clone()),
             _ => None,
         };
         let try_label = if self.empty.manual_try {
@@ -207,10 +219,10 @@ impl Parts {
                     .mt(px(6.))
             }))
             .children(retry.map(|id| {
-                div().mt(px(20.)).child(
+                div().mt(px(20.)).flex().child(
                     Button::new("try-again", try_label)
                         .main()
-                        .width(px(if self.empty.manual_try { 112. } else { 86. }))
+                        .min_width(px(86.))
                         .disabled(self.empty.manual_try)
                         .on_click(cx.listener(move |parts, _, _, cx| {
                             parts.empty.manual_try = true;

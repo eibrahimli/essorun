@@ -1329,3 +1329,57 @@ fn states_that_are_not_drawn() {
         add(app, vec![state(SessionState::Waiting, None)]);
     });
 }
+
+#[test]
+fn the_retry_card_explains_connector_and_project_failures_and_respects_the_worktree() {
+    let mut talk = Talk::open(example::key(Scene::Login));
+    talk.key = example::key(Scene::SignIn);
+    show_sign_in_problem(&mut talk.app);
+    let state = talk.app.state.clone();
+    let key = talk.key.clone();
+    let waiting = " The message \"Check it\" was not sent and still waits. It goes to the agent before your next one. Continue to send it now, or cancel to drop it.";
+    let fail = |talk: &mut Talk, reason| {
+        talk.add([Item::State {
+            state: SessionState::Failed,
+            reason: Some(format!("{reason}{waiting}")),
+        }]);
+        talk.wait();
+    };
+    fail(
+        &mut talk,
+        "Codex cannot work on this machine: the connector is not installed in connectors/codex-acp.",
+    );
+    talk.frame(|window, _| {
+        assert_eq!(
+            window.find("agent-start-problem").label(),
+            Some("Codex could not start")
+        );
+        assert!(
+            window
+                .try_find_by_label("essorun connectors install")
+                .is_some()
+        );
+        assert!(window.try_find("start-with-agent").is_some());
+    });
+
+    let mut session = talk.frame(|_, cx| state.read(cx).session(&key).unwrap().session.clone());
+    session.info.new_worktree = false;
+    talk.app.tell(&key.machine, Ok(News::Session(session)));
+    talk.frame(|window, _| {
+        assert!(window.try_find("start-with-agent").is_none());
+        assert_ne!(window.find("retry").disabled(), Some(true));
+    });
+    let mut session = talk.frame(|_, cx| state.read(cx).session(&key).unwrap().session.clone());
+    session.info.new_worktree = true;
+    talk.app.tell(&key.machine, Ok(News::Session(session)));
+    fail(&mut talk, "The setup command failed with the code 1.");
+    talk.frame(|window, _| {
+        assert_eq!(
+            window.find("agent-start-problem").label(),
+            Some("The session could not start")
+        );
+        assert!(window.try_find("problem-command").is_none());
+        assert!(window.try_find("start-with-agent").is_none());
+        assert_ne!(window.find("retry").disabled(), Some(true));
+    });
+}

@@ -1,6 +1,6 @@
 //! Text buttons for the main action and its alternatives.
 
-use crate::look::{TextStyle, colours, focus_border, focus_ring};
+use crate::look::{TextStyle, TextTooltip, colours, focus_border, focus_ring};
 use gpui::{
     App, ClickEvent, ElementId, FocusHandle, InteractiveElement, IntoElement, ParentElement,
     Pixels, RenderOnce, SharedString, StatefulInteractiveElement as _, Styled, Window, base,
@@ -18,6 +18,8 @@ pub struct Button {
     disabled: bool,
     small: bool,
     width: Option<Pixels>,
+    min_width: Option<Pixels>,
+    label_tooltip: bool,
     click: Option<Click>,
     focus: Option<FocusHandle>,
     focusable: bool,
@@ -33,6 +35,8 @@ impl Button {
             disabled: false,
             small: false,
             width: None,
+            min_width: None,
+            label_tooltip: false,
             click: None,
             focus: None,
             focusable: true,
@@ -54,6 +58,18 @@ impl Button {
 
     pub fn width(mut self, width: Pixels) -> Self {
         self.width = Some(width);
+        self
+    }
+
+    /// Reserves a minimum width and grows to fit the label.
+    pub fn min_width(mut self, width: Pixels) -> Self {
+        self.min_width = Some(width);
+        self
+    }
+
+    /// Shows the full name on hover when space limits the label.
+    pub fn label_tooltip(mut self) -> Self {
+        self.label_tooltip = true;
         self
     }
 
@@ -114,6 +130,7 @@ impl RenderOnce for Button {
         });
 
         // The plain button's padding includes the border.
+        let label = self.label.clone();
         let control = base::Button::new(self.id)
             .accessibility_label(self.label.clone())
             .focusable(self.focusable)
@@ -124,7 +141,7 @@ impl RenderOnce for Button {
             .h(px(height))
             .rounded(px(radius))
             .max_w_full()
-            .min_w(px(minimum))
+            .min_w(self.min_width.unwrap_or(px(minimum)))
             .px(px(if self.main { padding } else { padding - 1. }))
             .when(!self.main, |button| {
                 button.border_1().border_color(c.text_faint.opacity(0.))
@@ -146,7 +163,10 @@ impl RenderOnce for Button {
             .when(self.focusable && !self.disabled && !self.main, |button| {
                 focus_border(button, c.text)
             })
-            .child(style.line(self.label, colour))
+            .when(self.label_tooltip, |button| {
+                button.tooltip(move |_, cx| TextTooltip::view(label.clone(), cx))
+            })
+            .child(style.line(self.label, colour).min_w_0())
             .when_some(
                 focus.filter(|_| self.main && !self.disabled),
                 |button, focus| button.child(focus_ring(px(radius), px(2.), c.text, &focus)),

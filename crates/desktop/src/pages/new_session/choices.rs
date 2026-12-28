@@ -2,7 +2,7 @@
 
 use essorun_core::api::{AgentStatus, Choice, Setting};
 use essorun_desktop::{
-    daemon::{Failure, MachineId},
+    daemon::{Failure, MAC_NOT_RUNNING, MachineId},
     memory::NewSessionChoices,
     state::{AppState, MODEL, Machine, Project, REASONING},
 };
@@ -196,7 +196,18 @@ impl<'a> Choices<'a> {
 }
 
 pub(super) fn machine_problem(machine: &Machine) -> Option<String> {
-    (!machine.connected).then(|| format!("{} is offline or asleep.", machine.name))
+    (!machine.connected).then(|| {
+        if machine.not_running() {
+            MAC_NOT_RUNNING.into()
+        } else if machine.is_this_mac() {
+            machine
+                .failure
+                .as_ref()
+                .map_or_else(|| "Connecting…".into(), ToString::to_string)
+        } else {
+            format!("{} is offline or asleep.", machine.name)
+        }
+    })
 }
 
 pub(super) fn machine_for<'a>(

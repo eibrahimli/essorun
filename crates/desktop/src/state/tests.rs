@@ -536,3 +536,262 @@ fn unknown_seen_runs_only_show_when_the_user_is_needed() {
         matches!(catalogue::needs_you(&[machine]).as_slice(), [Need::Session(_), Need::Run { run, .. }] if run.state == RunState::Interrupted)
     );
 }
+
+mod reviews {
+    use super::*;
+    use essorun_core::api::{NewSession, Problem, Reply, Request};
+    use futures::{FutureExt as _, channel::oneshot, future::BoxFuture, stream::BoxStream};
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use std::{collections::VecDeque, sync::Mutex};
+
+    type Answer = oneshot::Sender<crate::daemon::Result<Reply>>;
+
+    #[derive(Default)]
+    struct DaemonReplies(Mutex<VecDeque<(Request, Answer)>>);
+
+    impl Daemon for DaemonReplies {
+        fn request(&self, request: Request) -> BoxFuture<'static, crate::daemon::Result<Reply>> {
+            let (send, receive) = oneshot::channel();
+            self.0.lock().unwrap().push_back((request, send));
+            async move { receive.await.unwrap() }.boxed()
+        }
+
+        fn follow(&self, _: Id, _: u64) -> BoxStream<'static, crate::daemon::Result<Vec<Entry>>> {
+            futures::stream::pending().boxed()
+        }
+
+        fn watch(&self) -> BoxStream<'static, crate::daemon::Result<News>> {
+            futures::stream::pending().boxed()
+        }
+
+        fn mark_seen(&self, _: Id) -> BoxFuture<'static, crate::daemon::Result<Reply>> {
+            panic!("no runs in this test")
+        }
+    }
+
+    struct Desktop {
+        cx: TestAppContext,
+        state: gpui_kit::Entity<AppState>,
+        daemon: Arc<DaemonReplies>,
+        machine: MachineId,
+    }
+
+    impl Desktop {
+        fn new() -> Self {
+            let cx = TestAppContext::single();
+            let daemon = Arc::new(DaemonReplies::default());
+            let machine = crate::local::Local::id();
+            let state = cx.update(|cx| {
+                cx.new(|cx| {
+                    AppState::new(
+                        Clock::manual(Moment(0), jiff::tz::TimeZone::UTC),
+                        Memory::default(),
+                        None,
+                        vec![(machine.clone(), "Mac".into(), daemon.clone())],
+                        cx,
+                    )
+                })
+            });
+            let app = Self {
+                cx,
+                state,
+                daemon,
+                machine,
+            };
+            app.news(News::Snapshot(snapshot(vec![project("shop")])));
+            app
+        }
+
+        fn update<R>(&self, action: impl FnOnce(&mut AppState, &mut Context<AppState>) -> R) -> R {
+            self.cx.update(|cx| self.state.update(cx, action))
+        }
+
+        fn read<R>(&self, read: impl FnOnce(&AppState) -> R) -> R {
+            self.cx.run_until_parked();
+            self.cx.read(|cx| read(self.state.read(cx)))
+        }
+
+        fn news(&self, news: News) {
+            self.update(|state, cx| state.news(&self.machine, Ok(news), cx));
+        }
+
+        fn request(&self) -> (Request, Answer) {
+            self.cx.run_until_parked();
+            self.daemon
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("a daemon request")
+        }
+    }
+
+    #[test]
+    fn a_new_failure_can_retry_even_when_the_watch_only_saw_failed() {
+        let app = Desktop::new();
+        let mut row = row(
+            &app.machine,
+            "A session",
+            SessionState::Failed,
+            Moment(0),
+            false,
+            false,
+        );
+        let key = &row.key;
+        let entry = |number, state, reason| Entry {
+            number,
+            at: Moment(0),
+            item: Item::State { state, reason },
+        };
+        let reason = "The connector is not installed in connectors/codex-acp. The message \"Check it\" was not sent and still waits. It goes to the agent before your next one. Continue to send it now, or cancel to drop it.";
+        for number in [1, 3, 5] {
+            row.session.info.newest = number;
+            app.news(News::Session(row.session.clone()));
+            app.update(|state, cx| {
+                state.histories.entry(key.clone()).or_default();
+                let mut batch = Vec::new();
+                if number > 1 {
+                    batch.push(entry(number - 1, SessionState::Working, None));
+                }
+                batch.push(entry(number, SessionState::Failed, Some(reason.into())));
+                assert!(state.history_batch(key, Ok(batch), cx));
+                let problem = state.start_problem(key).unwrap();
+                assert_eq!(problem.entry, number);
+                assert!(problem.agent && problem.connector_missing);
+                assert_eq!(problem.command, Some("essorun connectors install"));
+                state.retry_start(key.clone(), 1, cx);
+                state.retry_start(key.clone(), number, cx);
+            });
+            let (request, answer) = app.request();
+            assert!(matches!(request, Request::Continue { session } if session == key.id));
+            answer.send(Ok(Reply::Done)).unwrap();
+            app.read(|state| {
+                assert_eq!(
+                    state.operation(&Operation::RetryStart(key.clone(), number)),
+                    Some(&Delivery::Sent)
+                )
+            });
+            assert!(app.daemon.0.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_start_reply_names_the_tab_and_never_overwrites_news() {
+        for news_first in [false, true] {
+            let app = Desktop::new();
+            app.update(|state, cx| {
+                let draft = state.new_tab(Place::Current, cx);
+                state.start(
+                    draft,
+                    app.machine.clone(),
+                    NewSession {
+                        id: Id::random(),
+                        project: "shop".into(),
+                        agent: "codex".into(),
+                        message: "Check it".into(),
+                        files: Vec::new(),
+                        new_worktree: true,
+                        settings: Default::default(),
+                    },
+                    cx,
+                );
+            });
+            let (Request::Start(request), answer) = app.request() else {
+                panic!("start request")
+            };
+            let mut session = row(
+                &app.machine,
+                "Check it",
+                SessionState::Preparing,
+                Moment(0),
+                false,
+                false,
+            )
+            .session;
+            session.info.id = request.id.clone();
+            let mut newer = session.clone();
+            newer.info.title = "Renamed from the terminal".into();
+            newer.info.state = SessionState::Working;
+            if news_first {
+                app.news(News::Session(newer.clone()));
+            }
+            answer.send(Ok(Reply::Session(session.info))).unwrap();
+            app.read(|state| {
+                let Tab::Session(key) = state.tabs().active_part().active() else {
+                    panic!("session tab")
+                };
+                assert_eq!(key.id, request.id);
+                assert_eq!(
+                    state.session_title(key),
+                    if news_first {
+                        &newer.info.title
+                    } else {
+                        "Check it"
+                    }
+                );
+            });
+            if !news_first {
+                app.news(News::Session(newer.clone()));
+            }
+            app.read(|state| {
+                let Tab::Session(key) = state.tabs().active_part().active() else {
+                    panic!("session tab")
+                };
+                assert_eq!(state.session_title(key), newer.info.title);
+                assert_eq!(
+                    state.session(key).unwrap().session.info.state,
+                    SessionState::Working
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn a_delete_warns_about_leftover_files_with_the_reply_on_either_side_of_news() {
+        for news_first in [false, true] {
+            let app = Desktop::new();
+            let row = row(
+                &app.machine,
+                "A session",
+                SessionState::Ready,
+                Moment(0),
+                false,
+                false,
+            );
+            let operation = Operation::Delete(row.key.clone());
+            app.news(News::Session(row.session.clone()));
+            app.update(|state, cx| {
+                state.delete_checked(row.key.clone(), row.session.info, None, cx)
+            });
+            let (request, answer) = app.request();
+            assert!(matches!(request, Request::DeleteReviewed(_)));
+            app.read(|state| assert_eq!(state.pending_list_action(), None));
+            app.cx.executor().advance_clock(Duration::from_secs(1));
+            app.read(|state| assert_eq!(state.pending_list_action(), Some(&operation)));
+            if news_first {
+                app.news(News::SessionDeleted(row.key.id.clone()));
+                app.read(|state| assert_eq!(state.operation(&operation), Some(&Delivery::Sent)));
+            }
+            let failure = Failure::Refused(Problem::other(
+                "the session is gone, but its files could not be removed completely: permission denied. Essorun tries it again when it starts the next time",
+            ));
+            answer.send(Err(failure.clone())).unwrap();
+            app.read(|state| {
+                assert_eq!(state.pending_list_action(), None);
+                assert_eq!(
+                    state.operation(&operation),
+                    Some(&Delivery::DeletedWithWarning(failure))
+                );
+            });
+            if !news_first {
+                app.news(News::SessionDeleted(row.key.id));
+                app.read(|state| {
+                    assert!(matches!(
+                        state.operation(&operation),
+                        Some(Delivery::DeletedWithWarning(_))
+                    ))
+                });
+            }
+        }
+    }
+}

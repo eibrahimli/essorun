@@ -79,6 +79,7 @@ pub struct AppState {
     loading_settings: BTreeSet<(MachineId, String)>,
     deliveries: Vec<(DraftKey, Delivery)>,
     operations: BTreeMap<Operation, Delivery>,
+    list_waits: BTreeMap<Operation, Option<Task<()>>>,
     setting_changes: BTreeMap<Operation, requests::SettingChange>,
     /// Denials with a reason. A timer is there while the agent stops.
     denials: BTreeMap<(Key, u64), Option<Task<()>>>,
@@ -86,7 +87,8 @@ pub struct AppState {
     other_starts: BTreeMap<Key, u64>,
     memory: Memory,
     saving: Option<Saving>,
-    unsaved: bool,
+    unsaved: Option<String>,
+    settings_opened: bool,
     timer: Option<(Moment, Task<()>)>,
     deleting: Option<Key>,
 }
@@ -112,13 +114,15 @@ impl AppState {
             loading_settings: BTreeSet::new(),
             deliveries: Vec::new(),
             operations: BTreeMap::new(),
+            list_waits: BTreeMap::new(),
             setting_changes: BTreeMap::new(),
             denials: BTreeMap::new(),
             answers: BTreeMap::new(),
             other_starts: BTreeMap::new(),
             memory,
             saving: writer.map(|writer| keep_saving(writer, cx)),
-            unsaved: false,
+            unsaved: None,
+            settings_opened: false,
             timer: None,
             deleting: None,
         };
@@ -140,6 +144,19 @@ impl AppState {
 
     pub fn machine(&self, id: &MachineId) -> Option<&Machine> {
         self.machines.iter().find(|machine| &machine.id == id)
+    }
+
+    /// Describes a failure in terms of the machine that received the request.
+    pub fn failure_words(&self, id: &MachineId, failure: &Failure) -> String {
+        if self.machine(id).is_some_and(|machine| {
+            machine.is_this_mac()
+                && (*failure == Failure::Offline
+                    || *failure == Failure::NoAnswer && machine.not_running())
+        }) {
+            crate::daemon::MAC_NOT_RUNNING.into()
+        } else {
+            failure.to_string()
+        }
     }
 
     pub fn default_machine(&self) -> Option<&Machine> {
@@ -265,6 +282,10 @@ impl AppState {
             ));
         }
         if keep {
+            let newest = conversation.history.newest();
+            self.operations.retain(|operation, _| {
+                !matches!(operation, Operation::RetryStart(one, entry) if one == key && *entry < newest)
+            });
             for (question, choice) in answers {
                 self.confirm_answer(key, question, choice.as_deref(), cx);
             }
@@ -286,6 +307,7 @@ impl AppState {
         let before = self.memory.tabs.clone();
         change(&mut self.memory.tabs);
         if before != self.memory.tabs {
+            self.settings_opened &= self.tabs().active_part().active() == &Tab::Look;
             let open: BTreeSet<_> = self
                 .memory
                 .tabs
@@ -318,6 +340,16 @@ impl AppState {
         if already_open {
             cx.emit(Change::FocusPage);
         }
+    }
+
+    /// Opens settings in response to the user, including over a startup problem.
+    pub fn open_settings(&mut self, place: Place, cx: &mut Context<Self>) {
+        self.settings_opened = true;
+        self.open_tab(Tab::Look, place, cx);
+    }
+
+    pub fn settings_opened(&self) -> bool {
+        self.settings_opened
     }
 
     pub fn new_tab(&mut self, place: Place, cx: &mut Context<Self>) -> Id {
@@ -507,11 +539,11 @@ impl AppState {
     }
 
     /// Whether texts and tabs would be lost now if the app closed.
-    pub fn unsaved(&self) -> bool {
-        self.unsaved
+    pub fn unsaved(&self) -> Option<&str> {
+        self.unsaved.as_deref()
     }
 
-    pub fn set_unsaved(&mut self, unsaved: bool, cx: &mut Context<Self>) {
+    pub fn set_unsaved(&mut self, unsaved: Option<String>, cx: &mut Context<Self>) {
         if self.unsaved != unsaved {
             self.unsaved = unsaved;
             cx.emit(Change::Saving);
@@ -610,7 +642,7 @@ impl AppState {
         self.setting_changes
             .retain(|operation, _| !matches!(operation, Operation::Set(key, _) if gone(key)));
         self.operations
-            .retain(|operation, _| !matches!(operation, Operation::Set(key, _) if gone(key)));
+            .retain(|operation, _| !matches!(operation, Operation::Set(key, _) | Operation::RetryStart(key, _) if gone(key)));
         let lost: Vec<_> = self
             .memory
             .drafts
@@ -850,6 +882,7 @@ impl AppState {
                         || old.session.mode != session.mode
                         || a.branch != b.branch
                         || a.agent != b.agent
+                        || a.new_worktree != b.new_worktree
                 });
                 machine.sessions.insert(
                     key.id.clone(),
@@ -921,8 +954,9 @@ fn keep_saving(writer: Writer, cx: &mut Context<AppState>) -> Saving {
                 else {
                     return;
                 };
-                let failed = write.await.is_err();
-                let _ = entity.update(cx, |state, cx| state.set_unsaved(failed, cx));
+                let problem = write.await.err().map(|error| error.to_string());
+                let failed = problem.is_some();
+                let _ = entity.update(cx, |state, cx| state.set_unsaved(problem, cx));
                 if !failed {
                     break;
                 }

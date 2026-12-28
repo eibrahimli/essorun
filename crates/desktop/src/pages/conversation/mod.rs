@@ -73,6 +73,7 @@ impl Page for ConversationPage {
                     Operation::Stop(key)
                     | Operation::Drop(key)
                     | Operation::Continue(key)
+                    | Operation::RetryStart(key, _)
                     | Operation::Answer(key, _)
                     | Operation::Set(key, _),
                 ) if *key == page.key => {}
@@ -270,17 +271,30 @@ impl ConversationPage {
                     .test_support(),
             )
         };
-        if let Some(failure) = failure {
-            return Some(content(failure.to_string()).child(
-                Button::new("retry-history", "Try again").on_click(cx.listener(
-                    |page, _, _, cx| {
+        let stopped = state
+            .machine(&self.key.machine)
+            .is_some_and(|machine| machine.not_running());
+        if stopped || failure.is_some() {
+            let words = if stopped {
+                essorun_desktop::daemon::MAC_NOT_RUNNING.into()
+            } else {
+                state.failure_words(&self.key.machine, failure?)
+            };
+            return Some(
+                content(words).child(Button::new("retry-history", "Try again").on_click(
+                    cx.listener(move |page, _, _, cx| {
                         let key = page.key.clone();
-                        page.state
-                            .update(cx, |state, cx| state.read_history(key, cx));
+                        page.state.update(cx, |state, cx| {
+                            if stopped {
+                                state.try_again(&key.machine, cx);
+                            } else {
+                                state.read_history(key, cx);
+                            }
+                        });
                         cx.notify();
-                    },
+                    }),
                 )),
-            ));
+            );
         }
         let status = self.status(cx);
         let busy = |words: &str| Some(line().child(self.busy_line(words.into(), State::Quiet, cx)));

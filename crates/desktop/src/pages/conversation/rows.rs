@@ -292,7 +292,7 @@ impl ConversationPage {
                             })),
                     ),
             )
-            .children(failure(delivery).map(|words| {
+            .children(self.failure(delivery, cx).map(|words| {
                 TextStyle::Text12
                     .paragraph(words, c.failed, Default::default())
                     .mt(px(8.))
@@ -402,7 +402,7 @@ impl ConversationPage {
                 .child(button("continue", "Continue", Operation::Continue))
                 .child(button("drop", "Drop", Operation::Drop)),
         )
-        .children(failure(asked).map(|words| {
+        .children(self.failure(asked, cx).map(|words| {
             TextStyle::Text12
                 .paragraph(words, c.failed, Default::default())
                 .mt(px(8.))
@@ -423,6 +423,8 @@ impl ConversationPage {
         let command = problem.command.unwrap_or_default();
         let reason = if problem.sign_in && !command.is_empty() {
             format!("{agent} is not signed in on {name}. Sign in there, then try again:")
+        } else if problem.connector_missing {
+            format!("The connector for {agent} is not installed.")
         } else {
             let reason = problem.reason.strip_suffix('.').unwrap_or(problem.reason);
             let reason = if command.is_empty() {
@@ -438,12 +440,16 @@ impl ConversationPage {
                 .chain(letters)
                 .collect()
         };
-        let delivery = state.operation(&Operation::Continue(self.key.clone()));
+        let delivery = state.operation(&Operation::RetryStart(self.key.clone(), problem.entry));
         let sending = matches!(delivery, Some(Delivery::Sending | Delivery::Sent));
         let entry = problem.entry;
         let mut card = Problem::new(
             "agent-start-problem",
-            format!("{agent} could not start"),
+            if problem.agent {
+                format!("{agent} could not start")
+            } else {
+                "The session could not start".into()
+            },
             reason,
             command,
             if sending {
@@ -487,7 +493,7 @@ impl ConversationPage {
                     .aria_label(note)
                     .mt(px(10.)),
             )
-            .children(failure(delivery).map(|words| {
+            .children(self.failure(delivery, cx).map(|words| {
                 VisibleText::new(&words)
                     .element(TextStyle::Text12, c.failed, c)
                     .mt(px(8.))
@@ -620,11 +626,13 @@ impl ConversationPage {
             row.child(boxed().child(boxes.output.clone()))
         })
     }
-}
 
-pub(super) fn failure(delivery: Option<&Delivery>) -> Option<String> {
-    match delivery {
-        Some(Delivery::NotSent(error)) => Some(error.to_string()),
-        _ => None,
+    pub(super) fn failure(&self, delivery: Option<&Delivery>, cx: &App) -> Option<String> {
+        match delivery {
+            Some(Delivery::NotSent(error)) => {
+                Some(self.state.read(cx).failure_words(&self.key.machine, error))
+            }
+            _ => None,
+        }
     }
 }

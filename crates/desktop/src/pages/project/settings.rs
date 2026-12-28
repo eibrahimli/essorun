@@ -183,7 +183,8 @@ impl ProjectPage {
                                 .mt(px(3.))))
                             .child(div().pt(px(4.)).max_w(relative(0.5)).child(
                                 Button::new("back-to-project", format!("Back to {}", self.name))
-                                    .width(px(112.))
+                                    .min_width(px(112.))
+                                    .label_tooltip()
                                     .track_focus(&self.settings.back)
                                     .on_click(cx.listener(|page, _, window, cx| {
                                         page.settings.open = false;
@@ -196,15 +197,13 @@ impl ProjectPage {
                     .child(
                         div()
                             .mt(px(27.))
-                            .child(TextStyle::Text13.paragraph(
-                                "Open a new project’s folder on that machine to run this command.",
-                                c.text_quiet,
-                                Spacing::Normal,
-                            ))
+                            .child(VisibleText::new("You choose these when you add the project, in its folder, with this command:")
+                                .labelled("project-settings-command-intro", TextStyle::Text13, c.text, c)
+                                .test_support())
                             .child(div().mt(px(10.)).w_full().max_w(px(412.)).child(self.settings.command.clone()))
                             .child(TextStyle::Text12.paragraph(
                                 "They are never read from a file in the project, so an agent can’t change them.",
-                                c.text_faint,
+                                c.text_quiet,
                                 Spacing::Normal,
                             ).mt(px(14.))),
                     ),
