@@ -175,8 +175,8 @@ mod tests {
         struct Cached(AnyView);
 
         impl Render for Cached {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                self.0.clone().cached(Default::default())
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                gpui_kit::base::cached_unless_a11y(self.0.clone(), Default::default(), window)
             }
         }
 

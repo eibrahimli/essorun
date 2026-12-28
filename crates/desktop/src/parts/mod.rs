@@ -29,7 +29,7 @@ use essorun_desktop::{
 use gpui_kit::{
     AppContext as _, Bounds, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Pixels, Point, Render, Role, StatefulInteractiveElement, Styled,
-    Subscription, TestSupportExt as _, Window, div, point, px, size,
+    Subscription, TestSupportExt as _, Window, base::cached_unless_a11y, div, point, px, size,
 };
 use std::collections::BTreeMap;
 
@@ -104,6 +104,7 @@ impl Parts {
         rect: Rect,
         area: Rect,
         layout: &Layout,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let id = part.id;
@@ -253,11 +254,13 @@ impl Parts {
                             activate.update(cx, |state, cx| activate_part(state, id, cx));
                         }
                     })
-                    .children(
-                        self.pages.get(active).map(|page| {
-                            page.view.clone().cached(div().size_full().style().clone())
-                        }),
-                    ),
+                    .children(self.pages.get(active).map(|page| {
+                        cached_unless_a11y(
+                            page.view.clone(),
+                            div().size_full().style().clone(),
+                            window,
+                        )
+                    })),
             )
     }
 
@@ -411,7 +414,9 @@ impl Render for Parts {
         let parts = layout
             .parts
             .iter()
-            .filter_map(|&(id, rect)| Some(self.part(tabs.part(id)?, rect, area, &layout, cx)))
+            .filter_map(|&(id, rect)| {
+                Some(self.part(tabs.part(id)?, rect, area, &layout, window, cx))
+            })
             .collect::<Vec<_>>();
         let dividers = layout
             .dividers

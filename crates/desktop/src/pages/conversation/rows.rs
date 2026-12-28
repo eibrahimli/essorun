@@ -25,8 +25,11 @@ use essorun_desktop::{
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, InteractiveElement,
     IntoElement, ParentElement, Pixels, Render, Role, StatefulInteractiveElement as _, Styled,
-    Subscription, Task, TestSupportExt as _, Window, base, base::text::TextViewState, div,
-    prelude::FluentBuilder as _, px,
+    Subscription, Task, TestSupportExt as _, Window,
+    base::{self, cached_unless_a11y, text::TextViewState},
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use std::{collections::hash_map::Entry, time::Duration};
 
@@ -321,7 +324,7 @@ impl ConversationPage {
                     }
                 });
                 let style = div().flex_1().min_w_0().h(px(20.)).style().clone();
-                self.busy_controls(words.cached(style).into_any_element(), cx)
+                self.busy_controls(cached_unless_a11y(words.into(), style, window), cx)
             };
         }
         let words = agent_turn.summary(now);
