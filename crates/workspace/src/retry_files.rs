@@ -27,9 +27,11 @@ const MAX_FILES: usize = 1024;
 const MAX_NAMES: usize = 256 * 1024;
 const HASH_BUDGET: u64 = 128 * 1024 * 1024;
 const FLAGS: OFlag = OFlag::O_NOFOLLOW.union(OFlag::O_CLOEXEC);
+const OWNER_EXEC: u32 = 0o100;
 
 type Files = BTreeMap<PathBuf, &'static str>;
-// Kind, executable bits, fingerprint. An absent path has an empty fingerprint.
+// Kind, owner execute bit (all execute bits in older records), fingerprint.
+// An absent path has an empty fingerprint.
 type Fingerprint = (String, u32, Vec<u8>);
 type Entry = (Vec<u8>, String, Fingerprint);
 type Record = ([u8; 32], Vec<Entry>);
@@ -125,11 +127,10 @@ fn fingerprint(
     };
     let mut hash = Sha256::new();
     hash.update(salt);
-    let mode = u32::from(data.st_mode) & 0o111;
-    let kind = match data.st_mode & SFlag::S_IFMT.bits() {
+    let (kind, mode) = match data.st_mode & SFlag::S_IFMT.bits() {
         kind if kind == SFlag::S_IFLNK.bits() => {
             hash.update(readlinkat(&parent, name)?.as_os_str().as_bytes());
-            "link"
+            ("link", 0)
         }
         kind if kind == SFlag::S_IFREG.bits() => {
             #[cfg(target_os = "linux")]
@@ -150,16 +151,17 @@ fn fingerprint(
                 Mode::empty(),
             )?);
             let before = file.metadata()?;
+            let mode = u32::from(data.st_mode) & OWNER_EXEC;
             if !before.is_file()
                 || before.ino() != data.st_ino
                 || i128::from(before.dev()) != i128::from(data.st_dev)
-                || before.mode() & 0o111 != mode
+                || before.mode() & OWNER_EXEC != mode
             {
                 return Err(unreadable());
             }
             if let Some(stamp) = large_stamp(&before) {
                 hash.update(stamp);
-                "large file"
+                ("large file", mode)
             } else {
                 *budget = budget.checked_sub(before.len()).ok_or_else(unreadable)?;
                 let mut input = (&file).take(before.len() + 1);
@@ -176,7 +178,7 @@ fn fingerprint(
                 if read != before.len() || !same_file(&before, &file.metadata()?) {
                     return Err(unreadable());
                 }
-                "file"
+                ("file", mode)
             }
         }
         _ => return Err(unreadable()),
@@ -232,12 +234,13 @@ pub fn compare(folder: &Path, own: &Path, files: &mut Files, saved: &str) -> Res
     let (salt, entries): Record = serde_json::from_str(saved).map_err(|_| unreadable())?;
     let key = key(own, false)?;
     let mut budget = HASH_BUDGET;
-    for (name, status, stamp) in entries {
+    for (name, status, mut stamp) in entries {
         let path = PathBuf::from(std::ffi::OsStr::from_bytes(&name));
         let current = files.get(&path).copied();
         if matches!(current, Some("staged" | "Git project")) {
             continue;
         }
+        stamp.1 &= if stamp.0 == "link" { 0 } else { OWNER_EXEC };
         let now = fingerprint(folder, &path, &key, &salt, &mut budget).ok();
         // A new file may now be ignored by Git. The actual file still has to match.
         if (current == Some(status.as_str()) || current.is_none() && status == "new")
@@ -245,13 +248,75 @@ pub fn compare(folder: &Path, own: &Path, files: &mut Files, saved: &str) -> Res
         {
             files.remove(&path);
         } else {
-            let kind = if now.is_some_and(|now| now.0 == "absent") {
-                "deleted"
-            } else {
-                "changed"
+            let kind = match now {
+                Some((kind, _, _)) if kind == "absent" => "deleted",
+                Some((kind, mode, hash))
+                    if kind == stamp.0 && hash == stamp.2 && mode != stamp.1 =>
+                {
+                    "executable bit changed"
+                }
+                _ => "changed",
             };
             files.insert(path, kind);
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    #[test]
+    fn retry_accepts_a_program_restored_under_another_umask() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path();
+        let tool = folder.join("tool");
+        fs::write(&tool, "sample").unwrap();
+        for (original, restored) in [(0o700, 0o755), (0o755, 0o700)] {
+            fs::set_permissions(&tool, fs::Permissions::from_mode(original)).unwrap();
+            let mut files = Files::from([("tool".into(), "new")]);
+            let mut saved = record(folder, folder, &files).unwrap();
+            // Older records saved all three executable bits.
+            saved.1[0].2.1 = original & 0o111;
+            fs::remove_file(&tool).unwrap();
+            fs::write(&tool, "sample").unwrap();
+            fs::set_permissions(&tool, fs::Permissions::from_mode(restored)).unwrap();
+            compare(folder, folder, &mut files, &encode(&saved).unwrap()).unwrap();
+            assert!(files.is_empty(), "{files:?}");
+        }
+    }
+
+    #[test]
+    fn retry_ignores_the_mode_saved_for_a_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path();
+        let link = folder.join("link");
+        let make_link = |script| {
+            assert!(
+                Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .current_dir(folder)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            link.symlink_metadata().unwrap().mode() & 0o111
+        };
+        let original_mode = make_link("umask 077; ln -s target link");
+        let mut files = Files::from([("link".into(), "new")]);
+        let mut saved = record(folder, folder, &files).unwrap();
+        fs::remove_file(&link).unwrap();
+        let restored_mode = make_link("umask 022; ln -s target link");
+        // Linux reports the same mode for both links. Still test an old record
+        // with a differing mode.
+        saved.1[0].2.1 = if original_mode == restored_mode {
+            restored_mode ^ 0o100
+        } else {
+            original_mode
+        };
+        compare(folder, folder, &mut files, &encode(&saved).unwrap()).unwrap();
+        assert!(files.is_empty(), "{files:?}");
+    }
 }

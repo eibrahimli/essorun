@@ -885,6 +885,42 @@ fn retry_accepts_a_racy_tracked_setup_change() {
 }
 
 #[test]
+fn retry_reports_an_owner_executable_bit_change() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let machine = Machine::new();
+    let mut settings = machine.project_settings();
+    settings.setup = Some("echo sample > tool && chmod 700 tool".into());
+    settings.check = Some("false".into());
+    let jobs = Jobs::with_project(machine, settings, json!({}));
+    let mut job = job("write work x");
+    job.check = true;
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let failed = jobs.wait_for(&job, RunState::Failed);
+    let tool = jobs.machine.info(&id).workspace.join("tool");
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o600)).unwrap();
+    let Reply::Problem(problem) = jobs.retry(&failed) else {
+        panic!("retry accepted a change to the owner's executable bit");
+    };
+    let text = problem.to_string();
+    assert!(text.contains("executable bit changed \"tool\""), "{text}");
+
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        jobs.machine.ask(Request::ChangeProject(ChangeProject {
+            project: job.project.clone(),
+            check: Edit::Set("test -x tool".into()),
+            ..Default::default()
+        })),
+        Reply::Project(_)
+    ));
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    let finished = jobs.wait_for(&job, RunState::Finished);
+    assert_eq!(finished.commit, failed.commit);
+}
+
+#[test]
 fn retry_preserves_setup_and_copied_files_but_refuses_later_edits() {
     use std::{
         fs,
