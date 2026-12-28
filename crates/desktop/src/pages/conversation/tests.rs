@@ -12,21 +12,21 @@ use crate::{
 };
 use essorun_blocks::{look::Theme, testing::Hidden};
 use essorun_core::{
-    api::{AnswerChoice, Item, PlanStep, SessionState, ToolState, ToolStep},
+    api::{AnswerChoice, Item, PlanStep, Problem, SessionState, ToolState, ToolStep},
     id::Id,
 };
 use essorun_desktop::{
     clock::Clock,
     conversation::{Question, Turn},
-    daemon::{Key, News},
-    example::{self, Line, Scene},
+    daemon::{Failure, Key, News},
+    example::{self, Fault, Line, Scene},
     memory::DraftKey,
     state::{AppState, Delivery, MODEL, Operation, REASONING},
     tabs::{Axis, Place, Tab, Tabs},
 };
 use gpui_kit::{
-    App, AppContext as _, Role, ScrollDelta, Window, point, px, size,
-    test::{TestQueryExt as _, TestWindowExt as _},
+    App, AppContext as _, MouseButton, Role, ScrollDelta, Window, point, px, size,
+    test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use std::time::Duration;
 
@@ -738,29 +738,192 @@ fn the_header_shortens_the_tools_then_the_branch_to_keep_the_project() {
 }
 
 #[test]
-fn return_retries_a_draft_after_stop_and_shift_return_keeps_editing() {
+fn return_keeps_a_draft_during_work_and_sends_only_when_pressed_again() {
     let mut talk = Talk::open(example::key(Scene::Translate));
-    let words = "Check the wording.\nKeep it polite.";
+    let words = "Check the wording.\nKeep it polite.\nUse short sentences.";
     let draft = DraftKey::Session(talk.key.clone());
     let state = talk.app.state.clone();
+    talk.wait();
     talk.click("message-box");
     talk.frame(|window, cx| window.input("Check the wording.", cx));
     talk.frame(|window, cx| window.press("shift-enter", cx));
     talk.frame(|window, cx| window.input("Keep it polite.", cx));
     talk.frame(|window, cx| {
+        window.press("alt-enter", cx);
+        window.input("Use short sentences.", cx);
+    });
+    talk.frame(|window, cx| {
+        assert_eq!(window.find("send-message").label(), Some("Stop"));
         assert_eq!(state.read(cx).draft(&draft), words);
         assert_eq!(state.read(cx).delivery(&draft), None);
         window.press("enter", cx);
     });
-    talk.frame(|_, cx| {
+    talk.frame(|window, cx| {
         assert_eq!(state.read(cx).draft(&draft), words);
-        let delivery = state.read(cx).delivery(&draft);
-        assert!(matches!(delivery, Some(Delivery::NotSent(_))));
+        assert_eq!(state.read(cx).delivery(&draft), None);
+        assert_eq!(window.find("send-message").label(), Some("Stop"));
     });
-    talk.click("stop");
-    talk.click("retry-message");
+    talk.click("send-message");
+    assert_eq!(talk.said(words), 0);
+    talk.click("message-box");
+    talk.frame(|window, cx| window.press("enter", cx));
     assert_eq!(talk.said(words), 1);
     talk.frame(|_, cx| assert_eq!(state.read(cx).draft(&draft), ""));
+}
+
+#[test]
+fn a_press_cannot_cross_between_send_and_stop() {
+    let mut talk = Talk::open(session(8));
+    talk.rest("The tests passed.");
+    talk.wait();
+    talk.click("message-box");
+    talk.frame(|window, cx| window.input("Check the wording.", cx));
+    let bounds = talk.frame(|window, cx| {
+        let button = window.find("send-message");
+        assert_eq!(button.label(), Some("Send"));
+        let bounds = button.bounds();
+        window.pointer_down(bounds.center(), MouseButton::Left, cx);
+        bounds
+    });
+    talk.add([Item::State {
+        state: SessionState::Working,
+        reason: None,
+    }]);
+    talk.wait();
+    talk.frame(|window, cx| {
+        let button = window.find("send-message");
+        assert_eq!(button.label(), Some("Stop"));
+        assert_eq!(button.bounds(), bounds);
+        window.pointer_up(bounds.center(), MouseButton::Left, cx);
+    });
+    talk.frame(|window, cx| {
+        assert_eq!(window.find("send-message").label(), Some("Stop"));
+        assert_eq!(window.find("send-message").focused(), Some(true));
+        window.key_down("space", false, cx);
+    });
+    talk.rest("The tests passed again.");
+    talk.wait();
+    talk.frame(|window, cx| {
+        assert_eq!(window.find("send-message").focused(), Some(true));
+        window.key_down("space", true, cx);
+        window.key_up("space", cx);
+    });
+    assert_eq!(talk.said("Check the wording."), 0);
+    talk.frame(|window, cx| window.press("space", cx));
+    assert_eq!(talk.said("Check the wording."), 1);
+}
+
+#[test]
+fn the_composer_accepts_a_new_press_after_half_a_second_in_both_directions() {
+    let mut talk = Talk::open(session(8));
+    talk.rest("The tests passed.");
+    talk.wait();
+    talk.click("message-box");
+    talk.frame(|window, cx| window.input("Check the wording.", cx));
+    talk.click("send-message");
+    talk.click("send-message");
+    let operation = Operation::Stop(talk.key.clone());
+    let state = talk.app.state.clone();
+    talk.app.wait(Duration::from_millis(499));
+    talk.click("send-message");
+    talk.frame(|window, cx| {
+        assert_eq!(window.find("send-message").label(), Some("Stop"));
+        assert_eq!(state.read(cx).operation(&operation), None);
+    });
+    talk.app.wait(Duration::from_millis(1));
+    talk.app
+        .example
+        .machine(&talk.key.machine)
+        .unwrap()
+        .stop_slowly(&talk.key.id, Duration::from_secs(2));
+    talk.click("message-box");
+    talk.frame(|window, cx| {
+        window.input("Keep this draft.", cx);
+        window.press("tab", cx);
+    });
+    talk.frame(|window, cx| {
+        assert_eq!(window.find("send-message").focused(), Some(true));
+        window.press("enter", cx);
+    });
+    talk.frame(|window, cx| {
+        let button = window.find("send-message");
+        assert_eq!(button.label(), Some("Stopping"));
+        assert_eq!(button.role(), Some(Role::Button));
+        assert_eq!(button.disabled(), Some(true));
+        assert_eq!(state.read(cx).operation(&operation), Some(&Delivery::Sent));
+        window.press("space", cx);
+    });
+    talk.app.advance(Duration::from_secs(2));
+    talk.frame(|window, cx| {
+        assert_eq!(window.find("send-message").label(), Some("Send"));
+        assert_eq!(window.find("send-message").focused(), Some(true));
+        window.press("enter", cx);
+    });
+    talk.app.wait(Duration::from_millis(499));
+    talk.click("send-message");
+    assert_eq!(talk.said("Keep this draft."), 0);
+    talk.app.wait(Duration::from_millis(1));
+    talk.click("send-message");
+    assert_eq!(talk.said("Keep this draft."), 1);
+}
+
+#[test]
+fn a_failed_stop_and_a_busy_refusal_show_together_above_the_draft() {
+    let mut talk = Talk::open(example::key(Scene::Translate));
+    let machine = talk.key.machine.clone();
+    let mut row = talk
+        .app
+        .snapshot(&machine)
+        .sessions
+        .into_iter()
+        .find(|row| row.info.id == talk.key.id)
+        .unwrap();
+    let working = row.clone();
+    row.info.state = SessionState::Ready;
+    talk.app.tell(&machine, Ok(News::Session(row)));
+    talk.wait();
+    talk.click("message-box");
+    talk.frame(|window, cx| {
+        window.input("Keep this draft.", cx);
+        window.press("enter", cx);
+    });
+    let draft = DraftKey::Session(talk.key.clone());
+    let state = talk.app.state.clone();
+    talk.frame(|window, cx| {
+        assert_eq!(
+            state.read(cx).delivery(&draft),
+            Some(&Delivery::NotSent(Failure::Refused(Problem::Busy)))
+        );
+        assert!(window.try_find("retry-message").is_some());
+    });
+    talk.app.tell(&machine, Ok(News::Session(working)));
+    talk.wait();
+    talk.app
+        .example
+        .machine(&machine)
+        .unwrap()
+        .fail_next_stop(Fault::Refuse);
+    talk.click("send-message");
+    talk.frame(|window, _| {
+        let error = window.find("stop-error");
+        let retry = window.find("retry-message");
+        let composer = window.find("message-box").bounds();
+        assert_eq!(error.role(), Some(Role::Status));
+        assert!(error.bounds().bottom() <= retry.bounds().top());
+        assert!(retry.bounds().bottom() <= composer.top());
+        assert_eq!(window.find("send-message").label(), Some("Stop"));
+    });
+    talk.click("send-message");
+    talk.wait();
+    talk.frame(|window, cx| {
+        assert!(window.try_find("stop-error").is_none());
+        assert!(window.try_find("retry-message").is_none());
+        assert_eq!(state.read(cx).delivery(&draft), None);
+        assert_eq!(state.read(cx).draft(&draft), "Keep this draft.");
+    });
+    assert_eq!(talk.said("Keep this draft."), 0);
+    talk.click("send-message");
+    assert_eq!(talk.said("Keep this draft."), 1);
 }
 
 #[test]
@@ -768,6 +931,7 @@ fn a_message_without_an_answer_cannot_be_changed_before_it_is_clear() {
     let mut talk = Talk::open(example::key(Scene::Login));
     let key = talk.key.clone();
     talk.rest("You stopped the agent.");
+    talk.wait();
     talk.app.line(&key, Line::Silent);
     talk.click("message-box");
     talk.frame(|window, cx| window.input("Delete the old table", cx));
@@ -1446,14 +1610,16 @@ fn dropping_a_waiting_message_leaves_stop_available_for_the_next_work() {
         .leave_waiting(&talk.key.id, "Test it");
     talk.rest(WAITS);
     talk.click("drop");
+    talk.wait();
     talk.click("message-box");
     talk.frame(|window, cx| {
         window.input("Go on.", cx);
         window.press("enter", cx);
     });
+    talk.wait();
     talk.frame(|window, _| {
-        assert_eq!(window.find("stop").label(), Some("Stop"));
-        assert_ne!(window.find("stop").disabled(), Some(true));
+        assert_eq!(window.find("send-message").label(), Some("Stop"));
+        assert_ne!(window.find("send-message").disabled(), Some(true));
     });
 }
 
@@ -1478,13 +1644,71 @@ fn a_session_that_waits_for_a_place_can_be_stopped() {
             reason: None,
         },
     ]);
-    talk.click("stop");
+    talk.wait();
+    talk.click("send-message");
     let state = talk.app.state.clone();
     let key = talk.key.clone();
     talk.frame(|_, cx| {
         let info = &state.read(cx).session(&key).unwrap().session.info;
         assert_eq!(info.state, SessionState::Ready);
     });
+}
+
+#[test]
+fn stop_stays_ready_while_the_question_is_still_on_its_way() {
+    let mut talk = Talk::open(session(22));
+    talk.add([Item::State {
+        state: SessionState::Working,
+        reason: None,
+    }]);
+    talk.wait();
+    talk.click("message-box");
+    talk.frame(|window, cx| window.input("Keep this draft.", cx));
+    let action = |window: &Window| {
+        let button = window.find("send-message");
+        (
+            button.label().unwrap().to_owned(),
+            button.disabled() == Some(true),
+        )
+    };
+
+    talk.add([Item::State {
+        state: SessionState::NeedsYou,
+        reason: None,
+    }]);
+    assert_eq!(
+        talk.frame(|window, _| action(window)),
+        ("Stop".into(), false)
+    );
+    talk.add([Item::Question {
+        step: step("allow"),
+        choices: vec![yes_or_no().remove(0)],
+    }]);
+    assert_eq!(
+        talk.frame(|window, _| action(window)),
+        ("Stop".into(), false)
+    );
+
+    let number = talk.questions()[0].0;
+    talk.add([
+        Item::Answered {
+            question: number,
+            choice: Some("yes".into()),
+        },
+        Item::Question {
+            step: step("allow-or-refuse"),
+            choices: yes_or_no(),
+        },
+    ]);
+    assert_eq!(
+        talk.frame(|window, _| action(window)),
+        ("Send".into(), true)
+    );
+    talk.wait();
+    assert_eq!(
+        talk.frame(|window, _| action(window)),
+        ("Send".into(), false)
+    );
 }
 
 #[test]
@@ -1501,7 +1725,8 @@ fn a_question_with_only_allow_and_nothing_to_read_can_be_stopped() {
         },
     ]);
     talk.frame(|window, _| assert_eq!(window.find("allow").disabled(), Some(true)));
-    talk.click("stop");
+    talk.wait();
+    talk.click("send-message");
     assert_eq!(talk.questions()[0].1, Some(None));
 }
 
@@ -1706,6 +1931,10 @@ fn an_open_read_shows_the_path_once_and_fits_its_wrapped_output() {
 #[test]
 fn a_long_turn_draws_only_what_can_be_seen() {
     let mut talk = Talk::open(session(8));
+    talk.add([Item::State {
+        state: SessionState::Working,
+        reason: None,
+    }]);
     talk.add((0..1000).flat_map(|number| {
         [
             Item::Notice {
@@ -1723,6 +1952,13 @@ fn a_long_turn_draws_only_what_can_be_seen() {
         })
     };
     let end = drawn(&mut talk);
+    let stop = talk.frame(|window, _| {
+        let stop = window.find("send-message");
+        assert_eq!(stop.label(), Some("Stop"));
+        assert!(stop.bounds().top() >= window.find("transcript").bounds().bottom());
+        assert!(stop.bounds().bottom() <= window.find("conversation-page").bounds().bottom());
+        stop.bounds()
+    });
     assert!(end.len() < 60, "{end:?}");
     assert!(*end.last().unwrap() > 2000);
     talk.frame(|window, cx| {
@@ -1736,6 +1972,7 @@ fn a_long_turn_draws_only_what_can_be_seen() {
     });
     let above = drawn(&mut talk);
     assert!(above.len() < 60 && above[0] < end[0]);
+    talk.frame(|window, _| assert_eq!(window.find("send-message").bounds(), stop));
     // New text does not move what the user reads.
     talk.add([
         Item::Text {
@@ -1769,6 +2006,7 @@ fn unread_model_replies_stop_blocking_send_on_news_or_after_ten_seconds() {
 
     for reconnect in [true, false] {
         let mut talk = Talk::open(example::key(Scene::Login));
+        talk.wait();
         let key = talk.key.clone();
         let state = talk.app.state.clone();
         let old = talk.app.snapshot(&key.machine);

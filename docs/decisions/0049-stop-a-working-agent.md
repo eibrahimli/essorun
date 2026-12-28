@@ -4,7 +4,9 @@
 
 ## Decision
 
-The user can stop an agent while it works, on the Mac and on the phone. The button is in the conversation, next to what the agent is doing.
+The user can stop an agent while it works, on the Mac and on the phone. While the agent works, Stop takes the place of Send in the message box.
+
+Changed on 28 December 2026: on the Mac, the button next to the agent's work scrolled out of view in a long answer. The phone does the same as the Mac.
 
 ## Why
 

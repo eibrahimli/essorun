@@ -324,7 +324,9 @@ impl ConversationPage {
                     }
                 });
                 let style = div().flex_1().min_w_0().h(px(20.)).style().clone();
-                self.busy_controls(cached_unless_a11y(words.into(), style, window), cx)
+                div()
+                    .flex()
+                    .child(cached_unless_a11y(words.into(), style, window))
             };
         }
         let words = agent_turn.summary(now);
@@ -359,41 +361,9 @@ impl ConversationPage {
         )
     }
 
-    /// What the session does now, and the button that stops it.
+    /// What the session does now.
     pub(super) fn busy_line(&self, words: String, state: State, cx: &Context<Self>) -> Div {
-        self.busy_controls(busy_words(words, state, cx).flex_1().into_any_element(), cx)
-    }
-
-    fn busy_controls(&self, words: AnyElement, cx: &Context<Self>) -> Div {
-        let c = colours(cx);
-        let delivery = self
-            .state
-            .read(cx)
-            .operation(&Operation::Stop(self.key.clone()));
-        let stopping = matches!(delivery, Some(Delivery::Sending | Delivery::Sent));
-        div()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(20.))
-                    .gap(px(8.))
-                    .child(words)
-                    .child(
-                        Button::new("stop", if stopping { "Stopping…" } else { "Stop" })
-                            .when(!stopping, |button| button.width(px(60.)))
-                            .disabled(stopping)
-                            .on_click(cx.listener(|page, _, _, cx| {
-                                let key = page.key.clone();
-                                page.state.update(cx, |state, cx| state.stop(key, cx));
-                            })),
-                    ),
-            )
-            .children(self.failure(delivery, cx).map(|words| {
-                TextStyle::Text12
-                    .paragraph(words, c.failed, Default::default())
-                    .mt(px(8.))
-            }))
+        busy_words(words, state, cx)
     }
 
     fn notice(&self, turn: usize, block: usize, cx: &App) -> Option<impl IntoElement> {
