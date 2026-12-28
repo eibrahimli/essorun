@@ -20,6 +20,16 @@ use crate::{
 pub async fn setup(args: Setup) -> Result<()> {
     require_terminal()?;
     let mut computer = Computer::find()?;
+    if args.join && computer.confirming_join(args.server) {
+        if let Err(error) = computer.resume_join_confirmation(args.server).await {
+            return Err(Trouble::text(format!(
+                "{error}. To forget the saved confirmation, run essorun forget-pending"
+            )));
+        }
+        screen::line("This computer is paired.");
+        checkpoint_cleanup(&mut computer);
+        return Ok(());
+    }
     if let Some(waiting) = computer.waiting_start()? {
         if waiting.address != args.server
             || args.join
@@ -30,6 +40,7 @@ pub async fn setup(args: Setup) -> Result<()> {
         match computer.check_start().await {
             Ok(true) => {
                 setup_done(waiting.first);
+                checkpoint_cleanup(&mut computer);
                 return Ok(());
             }
             Ok(false) => {
@@ -38,6 +49,7 @@ pub async fn setup(args: Setup) -> Result<()> {
                     match computer.resume_start().await {
                         Ok(()) => {
                             setup_done(waiting.first);
+                            checkpoint_cleanup(&mut computer);
                             return Ok(());
                         }
                         Err(error) => screen::line(&crate::sentence(&error.to_string())),
@@ -114,6 +126,7 @@ pub async fn setup(args: Setup) -> Result<()> {
         }
         computer.join_computer(welcome).await?;
         screen::line("This computer is paired.");
+        checkpoint_cleanup(&mut computer);
         return Ok(());
     }
 
@@ -144,6 +157,7 @@ pub async fn setup(args: Setup) -> Result<()> {
     show_approval(first, checked.approval_words());
     computer.start(checked).await?;
     setup_done(first);
+    checkpoint_cleanup(&mut computer);
     Ok(())
 }
 
@@ -161,6 +175,15 @@ fn setup_done(first: bool) {
     screen::line("This computer is set up.");
     if !first {
         screen::line("Pair your other devices and machines again.");
+    }
+}
+
+fn checkpoint_cleanup(computer: &mut Computer) {
+    if let Err(error) = computer.prune_checkpoints() {
+        screen::error(&format!(
+            "Could not clean up old checkpoints. {}",
+            crate::sentence(&error.to_string())
+        ));
     }
 }
 
@@ -192,6 +215,9 @@ pub async fn members(machines: bool) -> Result<()> {
         ));
     }
     computer.mark_shown(&snapshot, machines)?;
+    if machines {
+        checkpoint_cleanup(&mut computer);
+    }
     Ok(())
 }
 
@@ -285,6 +311,7 @@ async fn waiting_machines(computer: &mut Computer) -> Result<()> {
             show_member(machine);
         }
     }
+    checkpoint_cleanup(computer);
     Ok(())
 }
 
@@ -391,6 +418,19 @@ fn show_saved_welcome(computer: &Computer) {
 pub fn forget_pending() -> Result<()> {
     require_terminal()?;
     let mut computer = Computer::find()?;
+    if let Some(address) = computer.address()
+        && computer.confirming_join(address)
+    {
+        screen::line(
+            "This computer saved the pairing. Forgetting the confirmation does not change the signed list.",
+        );
+        if !confirm("Forget the saved confirmation? Type yes to continue. ") {
+            return Err(cancelled());
+        }
+        computer.forget_join_confirmation(address)?;
+        screen::line("Forgot the saved confirmation on this computer.");
+        return Ok(());
+    }
     if computer.pending_operation().is_none() {
         screen::line("There is no saved operation.");
         return Ok(());

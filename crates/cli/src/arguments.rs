@@ -29,10 +29,16 @@ pub enum Command {
     Project(ProjectCommand),
     /// Start a session: a new workspace, an agent and your first message
     Start(Start),
-    /// Explicitly send a previously saved request again
+    /// List, retry, or forget saved requests
     RetrySaved {
         #[arg(value_parser = id)]
-        id: Id,
+        id: Option<Id>,
+        /// Ask before forgetting the saved text
+        #[arg(long)]
+        forget: bool,
+        /// Show saved requests for previous pairings or removed machines
+        #[arg(long)]
+        old: bool,
     },
     /// List the sessions
     List {

@@ -12,7 +12,7 @@ use essorun_core::{
 use tokio::sync::mpsc;
 
 use crate::{
-    line::{Line, Result, Trouble},
+    line::{FollowBatch, FollowItem, Line, Result, Trouble},
     screen, story,
     story::Story,
     typing::Mode,
@@ -55,16 +55,10 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
         state: SessionState::Ready,
         leave_after: None,
         json: options.json,
-        offline: line.is_offline().await?,
+        offline: false,
     };
     if !options.json {
         story::introduce(&info);
-    }
-    if view.offline {
-        view.tell(&format!(
-            "The server reports the machine is offline. {}.",
-            story::last_known(info.changed)
-        ));
     }
     if after > 0 && !options.json {
         screen::line("... (see the beginning with --all)");
@@ -81,6 +75,7 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
         None
     };
     let mut input_is_open = true;
+    let mut reconnecting = false;
     loop {
         tokio::select! {
             reply = follow.next() => {
@@ -92,18 +87,28 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
                         session.short()
                     )));
                 };
-                let offline = follow.is_offline();
-                if offline && !view.offline
-                    && let Reply::History { session, .. } = &reply
-                {
-                    view.tell(&format!("The server reports the machine is offline. {}.", story::last_known(session.changed)));
+                match reply {
+                    FollowItem::Reconnecting => {
+                        reconnecting = true;
+                        view.tell("The connection was lost. Trying again.");
+                    }
+                    FollowItem::Reconnected => {
+                        view.tell("The connection is back.");
+                    }
+                    FollowItem::History(update) => {
+                        reconnecting = false;
+                        let FollowBatch { batch, gaps, through, offline } = *update;
+                        if offline && !view.offline {
+                            view.tell(&format!("The server reports the machine is offline. {}.", story::last_known(batch.session.changed)));
+                        }
+                        view.offline = offline;
+                        view.show(batch, gaps, through);
+                    }
                 }
-                view.offline = offline;
-                view.show(reply);
             }
             // What is typed can be an answer. So first everything is shown that
             // was there when the user began.
-            text = typed.recv(), if input_is_open && view.shown >= view.newest => match text {
+            text = typed.recv(), if input_is_open && !reconnecting && view.shown >= view.newest => match text {
                 Some(text) => {
                     if !view.typed(&text).await? {
                         return Ok(());
@@ -113,11 +118,11 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
                 None if is_terminal => return Ok(()),
                 None => {
                     input_is_open = false;
-                    view.leave_after = Some(look(line, session).await?.newest);
+                    view.leave_after = Some(if line.is_remote() { view.newest } else { look(line, session).await?.newest });
                 }
             }
         }
-        if view.is_over() {
+        if !reconnecting && view.is_over() {
             view.story.close();
             return Ok(());
         }
@@ -166,21 +171,46 @@ struct View<'a> {
 }
 
 impl View<'_> {
-    fn show(&mut self, reply: Reply) {
-        if self.json {
-            screen::json(&reply);
-        }
-        let Reply::History { session, entries } = reply else {
-            return;
-        };
-        for entry in &entries {
-            if !self.json {
-                self.story.show(entry);
+    fn show(
+        &mut self,
+        batch: essorun_client::History,
+        gaps: Vec<essorun_client::computer::HistoryGap>,
+        through: Option<u64>,
+    ) {
+        let essorun_client::History { session, entries } = batch;
+        let mut gaps = gaps.into_iter().peekable();
+        let mut json_entries = Vec::new();
+        for entry in entries {
+            while gaps.peek().is_some_and(|gap| gap.last < entry.number) {
+                if self.json && !json_entries.is_empty() {
+                    screen::json(&Reply::History {
+                        session: session.clone(),
+                        entries: std::mem::take(&mut json_entries),
+                    });
+                }
+                self.tell(&format!("{}.", gaps.next().expect("peeked gap")));
             }
             self.shown = entry.number;
+            if self.json {
+                json_entries.push(entry);
+            } else {
+                self.story.show(&entry);
+            }
+        }
+        if self.json {
+            screen::json(&Reply::History {
+                session: session.clone(),
+                entries: json_entries,
+            });
+        }
+        for gap in gaps {
+            self.tell(&format!("{gap}."));
+        }
+        if let Some(through) = through {
+            self.shown = through;
+            self.newest = self.newest.max(session.newest);
         }
         self.state = session.state;
-        // Not all entries fit into one part.
         if self.shown < session.newest {
             self.state = SessionState::Working;
         }

@@ -57,14 +57,8 @@ pub async fn run(arguments: Arguments) -> Result<()> {
     match arguments.command {
         Command::Project(command) => tool.project(command).await,
         Command::Start(start) => tool.start(start).await,
-        Command::RetrySaved { id } => {
-            let reply = tool.line.retry_saved(&id).await?;
-            if tool.json {
-                screen::json(&reply);
-            } else {
-                screen::line("The machine answered the saved request.");
-            }
-            Ok(())
+        Command::RetrySaved { id, forget, old } => {
+            tool.saved_requests(id.as_ref(), forget, old).await
         }
         Command::List { archived } => tool.list(archived).await,
         Command::Open { session, all, full } => {
@@ -216,6 +210,94 @@ pub struct Tool {
 }
 
 impl Tool {
+    async fn saved_requests(&self, id: Option<&Id>, forget: bool, old: bool) -> Result<()> {
+        use essorun_client::computer::{Computer, SavedSummary};
+        if old && self.line.is_remote() {
+            return Err(Trouble::text("use --old without --machine"));
+        }
+        let mut computer = if old { Some(Computer::find()?) } else { None };
+        let mut reviews = if let Some(computer) = &mut computer {
+            computer.retired_requests().map_err(Trouble::Reading)?
+        } else if let Line::Remote(machine) = &self.line {
+            if let Some(id) = id
+                && !forget
+            {
+                let reply = self.line.retry_saved(id).await?;
+                if self.json {
+                    screen::json(&reply);
+                } else {
+                    screen::line("The machine answered the saved request.");
+                }
+                return Ok(());
+            }
+            if forget && id.is_none() {
+                return Err(Trouble::text("give the saved ID to forget"));
+            }
+            machine.saved_requests().map_err(Trouble::Reading)?
+        } else {
+            return Err(Trouble::text(
+                "choose a machine with --machine, or use --old",
+            ));
+        };
+        reviews.retain(|review| id.is_none_or(|id| review.summary.id == *id));
+        if forget && id.is_some() && reviews.len() != 1 {
+            return Err(Trouble::text(
+                "the ID does not select exactly one saved request",
+            ));
+        }
+        if reviews.is_empty() {
+            if self.json {
+                screen::json(&Vec::<SavedSummary>::new());
+            } else {
+                screen::line("There are no saved requests here.");
+            }
+            return Ok(());
+        }
+        if self.json && !forget {
+            screen::json(&reviews.iter().map(|one| &one.summary).collect::<Vec<_>>());
+        } else {
+            for review in &reviews {
+                let row = &review.summary;
+                let since = jiff::Timestamp::from_millisecond(row.since.0)
+                    .map_or_else(|_| "time unknown".into(), |one| one.to_string());
+                let delivery = if row.may_have_arrived {
+                    "may have arrived"
+                } else {
+                    "no uncertain attempt"
+                };
+                screen::line(&format!(
+                    "{} · machine {} · {} · {since} · {delivery} · {}",
+                    row.id, row.machine, row.kind, row.preview
+                ));
+            }
+        }
+        if !forget {
+            return Ok(());
+        }
+        if !can_confirm() {
+            return Err(Trouble::text("forgetting saved requests needs a terminal"));
+        }
+        screen::line(
+            "Forgetting removes the saved text from this computer. A request that arrived may still run or already have run on the machine.",
+        );
+        if !confirm("Forget the saved requests shown here? Type yes to continue. ") {
+            return Err(Trouble::text("cancelled"));
+        }
+        for review in reviews {
+            if let Some(computer) = &mut computer {
+                computer
+                    .forget_retired_request(review)
+                    .map_err(Trouble::Reading)?;
+            } else if let Line::Remote(machine) = &self.line {
+                machine
+                    .forget_saved_request(review)
+                    .map_err(Trouble::Reading)?;
+            }
+        }
+        screen::line("Forgot the saved requests on this computer.");
+        Ok(())
+    }
+
     /// Asks something that needs no more than "done".
     pub async fn simply(&self, request: Request, done: &str) -> Result<()> {
         let reply = self.line.ask(&request).await?;
@@ -237,6 +319,12 @@ impl Tool {
 
     /// All sessions whose id begins with these letters.
     pub async fn beginning_with(&self, start: &str) -> Result<Vec<SessionInfo>> {
+        if let Line::Remote(machine) = &self.line {
+            return machine
+                .sessions_beginning_with(start)
+                .await
+                .map_err(Trouble::Reading);
+        }
         let mut found = Vec::new();
         for archived in [false, true] {
             let sessions = self.sessions(archived).await?.into_iter();
@@ -363,8 +451,21 @@ impl Tool {
     }
 
     async fn list(&self, archived: bool) -> Result<()> {
-        let sessions = self.sessions(archived).await?;
-        let offline = self.line.is_offline().await?;
+        let (sessions, offline, problems) = match &self.line {
+            Line::Remote(machine) => {
+                let listing = machine.sessions(archived).await.map_err(Trouble::Reading)?;
+                (
+                    listing
+                        .sessions
+                        .into_iter()
+                        .map(|copy| copy.history.session)
+                        .collect(),
+                    !listing.online,
+                    listing.problems,
+                )
+            }
+            Line::Local(_) => (self.sessions(archived).await?, false, Vec::new()),
+        };
         if offline && self.json {
             screen::error(
                 "The server reports the machine is offline. These are the last known copies.",
@@ -372,9 +473,7 @@ impl Tool {
         }
         if self.json {
             screen::json(&Reply::Sessions(sessions));
-            return Ok(());
-        }
-        if sessions.is_empty() {
+        } else if sessions.is_empty() && problems.is_empty() {
             if offline {
                 screen::line("The server reports the machine is offline.");
             }
@@ -388,14 +487,25 @@ impl Tool {
                 "There are no sessions. Start one with: essorun start --project <name> --agent \
                  codex \"...\""
             });
-        }
-        for session in &sessions {
-            let row = story::in_a_list(session);
-            if offline {
-                screen::line(&format!("{row} · {}", story::last_known(session.changed)));
-            } else {
-                screen::line(&row);
+        } else {
+            for session in &sessions {
+                let row = story::in_a_list(session);
+                if offline {
+                    screen::line(&format!("{row} · {}", story::last_known(session.changed)));
+                } else {
+                    screen::line(&row);
+                }
             }
+        }
+        if !problems.is_empty() {
+            for problem in problems {
+                screen::error(&format!(
+                    "Could not read session {}. {}",
+                    problem.session,
+                    crate::sentence(&crate::line::read_message(&problem.reason))
+                ));
+            }
+            return Err(Trouble::text("some session copies could not be read"));
         }
         Ok(())
     }

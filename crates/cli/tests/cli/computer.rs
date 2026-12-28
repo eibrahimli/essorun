@@ -6,8 +6,8 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -42,6 +42,11 @@ fn server_process() {
             } else {
                 config
             };
+            let config = if let Ok(relay) = std::env::var("ESSORUN_COMPUTER_TEST_RELAY") {
+                config.through_test_relay(relay.parse().unwrap())
+            } else {
+                config
+            };
             let server = essorun_server::Server::bind(config).await.unwrap();
             std::fs::write(
                 folder.join("address"),
@@ -64,12 +69,21 @@ impl Drop for Process {
 struct Relay {
     address: SocketAddr,
     loss: Arc<AtomicU8>,
+    gate: Arc<AtomicU8>,
+    upstream: Arc<OnceLock<SocketAddr>>,
+    offers: Arc<Mutex<Vec<Vec<u8>>>>,
     wire: Arc<Mutex<Vec<Vec<u8>>>>,
     _runtime: tokio::runtime::Runtime,
 }
 
 impl Relay {
     fn start(server: SocketAddr) -> Self {
+        let relay = Self::waiting();
+        relay.upstream.set(server).unwrap();
+        relay
+    }
+
+    fn waiting() -> Self {
         use tokio::{
             net::{TcpListener, TcpStream},
             sync::Mutex as AsyncMutex,
@@ -85,35 +99,54 @@ impl Relay {
             .unwrap();
         let address = listen.local_addr().unwrap();
         let loss = Arc::new(AtomicU8::new(0));
+        let gate = Arc::new(AtomicU8::new(0));
+        let upstream = Arc::new(OnceLock::new());
+        let offers = Arc::new(Mutex::new(Vec::new()));
         let wire = Arc::new(Mutex::new(Vec::new()));
         let (fault, capture) = (loss.clone(), wire.clone());
+        let (target, selected) = (upstream.clone(), gate.clone());
+        let seen_offers = offers.clone();
         runtime.spawn(async move {
             let mut peers = JoinSet::new();
             loop {
                 tokio::select! {
                     accepted = listen.accept() => {
                         let (client, _) = accepted.unwrap();
+                        let server = *target.get().unwrap();
                         let (fault, capture) = (fault.clone(), capture.clone());
+                        let selected = selected.clone();
+                        let seen_offers = seen_offers.clone();
                         peers.spawn(async move {
                             let Ok(server) = TcpStream::connect(server).await else { return };
                             let (from_machine, to_machine) = client.into_split();
                             let (from_server, mut to_server) = server.into_split();
                             let to_machine = AsyncMutex::new(to_machine);
+                            let gated = AtomicBool::new(false);
                             tokio::select! {
                                 _ = async {
                                     let mut from_machine = Reader::new(from_machine);
                                     while let Ok(frame) = from_machine.read(State::Member).await {
                                         capture.lock().unwrap().push(frame.body.clone());
+                                        if frame.kind == Kind::Offer { seen_offers.lock().unwrap().push(frame.body.clone()); }
+                                        if selected.compare_exchange(frame.kind as u8, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() { gated.store(true, Ordering::SeqCst); }
                                         if frame.kind == Kind::Answer && fault.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
                                             // The daemon finished, but its answer never reaches the requester.
                                             if write(&mut *to_machine.lock().await, &Frame::empty(Kind::Ok)).await.is_err() { break; }
-                                        } else if write(&mut to_server, &frame).await.is_err() { break; }
+                                        } else {
+                                            if frame.kind == Kind::Answer { let _ = fault.compare_exchange(3, 1, Ordering::SeqCst, Ordering::SeqCst); }
+                                            if write(&mut to_server, &frame).await.is_err() { break; }
+                                        }
                                     }
                                 } => {},
                                 _ = async {
                                     let mut from_server = Reader::new(from_server);
                                     while let Ok(frame) = from_server.read(State::Member).await {
                                         capture.lock().unwrap().push(frame.body.clone());
+                                        if frame.kind.is_reply() && gated.swap(false, Ordering::SeqCst) {
+                                            assert_eq!(frame.kind, Kind::Ok);
+                                            selected.store(u8::MAX, Ordering::SeqCst);
+                                            continue;
+                                        }
                                         if write(&mut *to_machine.lock().await, &frame).await.is_err() { break; }
                                     }
                                 } => {},
@@ -127,9 +160,24 @@ impl Relay {
         Self {
             address,
             loss,
+            gate,
+            upstream,
+            offers,
             wire,
             _runtime: runtime,
         }
+    }
+
+    fn withhold(&self, kind: Kind) {
+        self.gate.store(kind as u8, Ordering::SeqCst);
+    }
+
+    fn kill_after_reply(&self, tool: &mut Terminal) {
+        eventually("the server answered the selected request", || {
+            (self.gate.load(Ordering::SeqCst) == u8::MAX).then_some(())
+        });
+        tool.tool.0.kill().unwrap();
+        tool.finished(false);
     }
 
     fn contains(&self, text: &str) -> bool {
@@ -142,6 +190,15 @@ impl Relay {
 }
 
 fn server(folder: &Path, listen: Option<&str>, restore: bool) -> (Process, String) {
+    server_with_relay(folder, listen, restore, None)
+}
+
+fn server_with_relay(
+    folder: &Path,
+    listen: Option<&str>,
+    restore: bool,
+    relay: Option<SocketAddr>,
+) -> (Process, String) {
     match std::fs::remove_file(folder.join("address")) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -153,6 +210,7 @@ fn server(folder: &Path, listen: Option<&str>, restore: bool) -> (Process, Strin
         .env("ESSORUN_COMPUTER_TEST_SERVER", folder)
         .env_remove("ESSORUN_COMPUTER_TEST_ADDRESS")
         .env_remove("ESSORUN_COMPUTER_TEST_BACKUP")
+        .env_remove("ESSORUN_COMPUTER_TEST_RELAY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -161,6 +219,9 @@ fn server(folder: &Path, listen: Option<&str>, restore: bool) -> (Process, Strin
     }
     if restore {
         command.env("ESSORUN_COMPUTER_TEST_BACKUP", "1");
+    }
+    if let Some(relay) = relay {
+        command.env("ESSORUN_COMPUTER_TEST_RELAY", relay.to_string());
     }
     let child = Process(command.spawn().unwrap());
     let address: SocketAddr = eventually("the server address", || {
@@ -342,9 +403,11 @@ fn first_start_pair_remove_and_get_back_in() {
     contents.extend_from_slice(confidential.as_bytes());
     std::fs::write(&file, contents).unwrap();
     let file = file.to_str().unwrap();
-    let started = computer
-        .essorun(&[
-            "--json",
+    let start_id = essorun_core::id::Id::random();
+    proxy.loss.store(1, Ordering::SeqCst);
+    let mut upload = Terminal::run(
+        &computer,
+        &[
             "--machine",
             "Build machine",
             "start",
@@ -352,9 +415,34 @@ fn first_start_pair_remove_and_get_back_in() {
             "my-app",
             "--agent",
             "codex",
+            "--repeat",
+            start_id.as_str(),
             "--file",
             file,
             text,
+        ],
+    );
+    eventually("the daemon wrote the first file piece", || {
+        (proxy.loss.load(Ordering::SeqCst) == 2).then_some(())
+    });
+    upload.tool.0.kill().unwrap();
+    upload.finished(false);
+    runner.stop();
+    runner.start_through(proxy.address);
+    eventually("the daemon is back between file pieces", || {
+        computer
+            .essorun(&["machines"])
+            .good()
+            .contains("online")
+            .then_some(())
+    });
+    let started = computer
+        .essorun(&[
+            "--json",
+            "--machine",
+            "Build machine",
+            "retry-saved",
+            start_id.as_str(),
         ])
         .good();
     let reply: essorun_core::api::Reply = serde_json::from_str(&started).unwrap();
@@ -363,22 +451,39 @@ fn first_start_pair_remove_and_get_back_in() {
     };
     let session = info.id.to_string();
     assert!(runner.settled(&session).contains(text));
+    assert_eq!(
+        runner
+            .messages()
+            .iter()
+            .filter(|message| message.contains(text))
+            .count(),
+        1
+    );
+    let attachment = essorun_core::attachments::file_id(&info.id, 0);
+    assert_eq!(
+        std::fs::read(
+            runner
+                .folder()
+                .join("attachments")
+                .join(format!("{attachment}-notes.txt"))
+        )
+        .unwrap(),
+        std::fs::read(file).unwrap()
+    );
+    let unchanged = runner.session("An unchanged session in the backup");
+    assert!(runner.settled(&unchanged).contains("An unchanged session"));
     eventually("the remote copy appears", || {
-        let listing = computer
-            .essorun(&["--machine", "Build machine", "list"])
-            .good();
-        listing.contains(info.id.short()).then_some(())
-    });
-    drop(running);
-    let backup = root.path().join("older-copies");
-    stopped_backup(&folder, &backup);
-    let (running, _) = server(&folder, Some(&address), false);
-    eventually("the paired machine returns after the backup", || {
-        computer
-            .essorun(&["machines"])
-            .good()
-            .contains("online")
-            .then_some(())
+        use essorun_core::api::{Reply, SessionState};
+        let listing = computer.essorun(&["--json", "--machine", "Build machine", "list"]);
+        let Reply::Sessions(rows) = serde_json::from_str(&listing.out).ok()? else {
+            return None;
+        };
+        (listing.worked
+            && [&session, &unchanged].into_iter().all(|id| {
+                rows.iter()
+                    .any(|row| row.id.as_str() == id && row.state == SessionState::Ready)
+            }))
+        .then_some(())
     });
     let update = "Private message sent while following the copy";
     let mut watching = Terminal::run(
@@ -386,10 +491,26 @@ fn first_start_pair_remove_and_get_back_in() {
         &["--machine", "Build machine", "open", &session, "--all"],
     );
     watching.through(text);
-    computer
-        .essorun(&["--machine", "Build machine", "say", &session, update])
-        .good();
-    watching.through(update);
+    drop(running);
+    watching.through("The connection was lost. Trying again.");
+    let (typed_while_offline, typed_after) = update.split_at("Private message ".len());
+    watching
+        .pty
+        .write_all(typed_while_offline.as_bytes())
+        .unwrap();
+    let backup = root.path().join("older-copies");
+    stopped_backup(&folder, &backup);
+    let (running, _) = server(&folder, Some(&address), false);
+    watching.through("The connection is back.");
+    eventually("the paired machine returns while the view is open", || {
+        computer
+            .essorun(&["machines"])
+            .good()
+            .contains("online")
+            .then_some(())
+    });
+    watching.send(typed_after);
+    watching.through(&format!("> {update}"));
     watching.send("/leave");
     watching.finished(true);
 
@@ -438,16 +559,6 @@ fn first_start_pair_remove_and_get_back_in() {
     eventually("the rename answer was lost", || {
         (proxy.loss.load(Ordering::SeqCst) == 2).then_some(())
     });
-    drop(running);
-    let answer = change.wait_with_output().unwrap();
-    assert!(!answer.status.success());
-    let error = String::from_utf8_lossy(&answer.stderr);
-    assert!(
-        error.contains("It is not known whether this arrived"),
-        "{error}"
-    );
-    assert!(error.contains(" list"), "{error}");
-    let (running, _) = server(&folder, Some(&address), false);
     eventually("the copy shows the new title", || {
         computer
             .essorun(&["--machine", "Build machine", "list"])
@@ -467,11 +578,28 @@ fn first_start_pair_remove_and_get_back_in() {
     assert!(copied.contains(lost));
 
     drop(running);
+    let answer = change.wait_with_output().unwrap();
+    assert!(!answer.status.success());
+    let error = String::from_utf8_lossy(&answer.stderr);
+    assert!(
+        error.contains("It is not known whether this arrived"),
+        "{error}"
+    );
+    assert!(error.contains(" list"), "{error}");
     let (older, _) = server(&backup, Some(&address), false);
-    let rollback = computer
-        .essorun(&["--machine", "Build machine", "list"])
-        .bad();
-    assert!(rollback.contains("older"), "{rollback}");
+    let rollback = computer.essorun(&["--json", "--machine", "Build machine", "list"]);
+    assert!(!rollback.worked);
+    assert!(
+        rollback.error.contains("older") && rollback.error.contains(&session),
+        "{}",
+        rollback.error
+    );
+    let copies: essorun_core::api::Reply = serde_json::from_str(&rollback.out).unwrap();
+    let essorun_core::api::Reply::Sessions(copies) = copies else {
+        panic!("expected the good copies");
+    };
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].id.as_str(), unchanged);
     drop(older);
     let (_running, _) = server(&folder, Some(&address), false);
 
@@ -496,6 +624,14 @@ fn first_start_pair_remove_and_get_back_in() {
         .bad();
     assert!(offline.contains("Not sent"), "{offline}");
     assert!(offline.contains(saved_id.as_str()), "{offline}");
+    let saved = computer
+        .essorun(&["--machine", "Build machine", "retry-saved"])
+        .good();
+    assert!(
+        saved.contains(saved_id.as_str()) && saved.contains(saved_text),
+        "{saved}"
+    );
+    assert!(saved.contains("no uncertain attempt"), "{saved}");
     runner.start_through(proxy.address);
     eventually("the paired machine returns", || {
         computer
@@ -513,6 +649,131 @@ fn first_start_pair_remove_and_get_back_in() {
         ])
         .good();
     assert!(runner.settled(saved_id.as_str()).contains(saved_text));
+
+    let task = "Private work run once after a lost reply";
+    computer
+        .essorun(&[
+            "--machine",
+            "Build machine",
+            "schedule",
+            "--project",
+            "my-app",
+            "--agent",
+            "codex",
+            "--name",
+            "review-job",
+            "--every",
+            "24h",
+            task,
+        ])
+        .good();
+    proxy.loss.store(3, Ordering::SeqCst);
+    let mut job = Terminal::run(
+        &computer,
+        &["--machine", "Build machine", "job", "run", "review-job"],
+    );
+    eventually("the run reply was lost", || {
+        (proxy.loss.load(Ordering::SeqCst) == 2).then_some(())
+    });
+    job.tool.0.kill().unwrap();
+    job.finished(false);
+    let saved: serde_json::Value = serde_json::from_str(
+        &computer
+            .essorun(&["--json", "--machine", "Build machine", "retry-saved"])
+            .good(),
+    )
+    .unwrap();
+    let job_id = saved
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "run-job")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    computer
+        .essorun(&["--machine", "Build machine", "retry-saved", job_id])
+        .good();
+    let runs = runner.json(&["runs", "review-job"]);
+    let runs = runs["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["id"], job_id);
+    eventually("the saved run has a session", || {
+        runner
+            .essorun(&["list"])
+            .good()
+            .contains(&job_id[..6])
+            .then_some(())
+    });
+    assert!(runner.settled(job_id).contains(task));
+    assert_eq!(
+        runner
+            .messages()
+            .iter()
+            .filter(|message| message.contains(task))
+            .count(),
+        1
+    );
+
+    let refused_id = essorun_core::id::Id::random();
+    let refused = computer
+        .essorun(&[
+            "--machine",
+            "Build machine",
+            "start",
+            "--project",
+            "missing",
+            "--agent",
+            "codex",
+            "--repeat",
+            refused_id.as_str(),
+            "A definitively refused request",
+        ])
+        .bad();
+    assert!(refused.contains("no project"), "{refused}");
+    let saved = computer
+        .essorun(&["--machine", "Build machine", "retry-saved"])
+        .good();
+    assert!(
+        saved
+            .lines()
+            .any(|row| row.contains(refused_id.as_str()) && row.contains("no uncertain attempt")),
+        "{saved}"
+    );
+    let mut forgetting = Terminal::run(
+        &computer,
+        &[
+            "--machine",
+            "Build machine",
+            "retry-saved",
+            refused_id.as_str(),
+            "--forget",
+        ],
+    );
+    forgetting.through("Type yes to continue. ");
+    forgetting.send("yes");
+    forgetting.through("Forgot the saved requests on this computer.");
+    forgetting.finished(true);
+    assert!(
+        !computer
+            .essorun(&["--machine", "Build machine", "retry-saved"])
+            .good()
+            .contains(refused_id.as_str())
+    );
+    computer
+        .essorun(&[
+            "--machine",
+            "Build machine",
+            "start",
+            "--project",
+            "missing",
+            "--agent",
+            "codex",
+            "--repeat",
+            refused_id.as_str(),
+            "Retired request text",
+        ])
+        .bad();
 
     let mut joining = Terminal::run(
         &other,
@@ -565,6 +826,19 @@ fn first_start_pair_remove_and_get_back_in() {
             .essorun(&["machines"])
             .good()
             .contains("Build machine")
+    );
+    let retired = computer.essorun(&["retry-saved", "--old"]).good();
+    assert!(retired.contains(refused_id.as_str()) && retired.contains("Retired request text"));
+    let mut forgetting = Terminal::run(&computer, &["retry-saved", "--old", "--forget"]);
+    forgetting.through("Type yes to continue. ");
+    forgetting.send("yes");
+    forgetting.through("Forgot the saved requests on this computer.");
+    forgetting.finished(true);
+    assert!(
+        !computer
+            .essorun(&["retry-saved", "--old"])
+            .good()
+            .contains(refused_id.as_str())
     );
 
     let mut removal = Terminal::run(&computer, &["remove", "Second computer"]);
@@ -826,4 +1100,114 @@ fn a_saved_first_start_can_be_forgotten_after_another_computer_wins() {
     let devices = other.essorun(&["devices"]).good();
     assert!(devices.contains("Second computer"));
     assert!(!devices.contains("First computer"));
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
+fn killed_membership_tool_keeps_the_same_offer_and_changes() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let relay = Relay::waiting();
+    let (_server, backend) = server_with_relay(&folder, None, false, Some(relay.address));
+    relay.upstream.set(backend.parse().unwrap()).unwrap();
+    let address = relay.address.to_string();
+    let owner = Machine::new();
+    let guest = Machine::new();
+    let mut local = admin(&folder, "first-start");
+    let mut setup = Terminal::run(&owner, &["setup", "--server", &address, "--name", "Owner"]);
+    save_words(&mut setup);
+    approve(&mut setup, &mut local);
+
+    let join = ["setup", "--server", &address, "--join", "--name", "Guest"];
+    relay.withhold(Kind::Offer);
+    let mut interrupted = Terminal::run(&guest, &join);
+    relay.kill_after_reply(&mut interrupted);
+    let mut joining = Terminal::run(&guest, &join);
+    joining.through("Enter this code on your connected computer.\r\n");
+    let code = joining.line();
+    {
+        let offers = relay.offers.lock().unwrap();
+        assert_eq!(offers.len(), 2);
+        assert_eq!(offers[0], offers[1]);
+    }
+    joining.through("Compare these words before adding this computer.\r\n");
+    let before = joining.line();
+
+    let add = ["add", "computer", &code];
+    relay.withhold(Kind::Change);
+    let mut adding = Terminal::run(&owner, &add);
+    assert!(adding.through("Type yes to add it. ").contains(&before));
+    adding.send("yes");
+    relay.kill_after_reply(&mut adding);
+    assert_eq!(
+        owner
+            .essorun(&["devices"])
+            .good()
+            .lines()
+            .filter(|row| row.contains("Guest ("))
+            .count(),
+        1
+    );
+
+    relay.withhold(Kind::PairWelcome);
+    let mut adding = Terminal::run(&owner, &add);
+    adding.through("Finish that change? Type yes to continue. ");
+    adding.send("yes");
+    relay.kill_after_reply(&mut adding);
+    joining.through("Compare these words after adding this computer.\r\n");
+    let after = joining.line();
+    joining.through("Type yes to connect this computer. ");
+    let mut adding = Terminal::run(&owner, &add);
+    adding.through("Finish that change? Type yes to continue. ");
+    adding.send("yes");
+    adding.through("Compare these words after adding the device.\r\n");
+    assert_eq!(adding.line(), after);
+    adding.finished(true);
+
+    relay.withhold(Kind::Confirm);
+    joining.send("yes");
+    relay.kill_after_reply(&mut joining);
+    let mut joining = Terminal::run(&guest, &join);
+    joining.through("This computer is paired.");
+    joining.finished(true);
+    let devices = owner.essorun(&["devices"]).good();
+    assert_eq!(
+        devices
+            .lines()
+            .filter(|row| row.contains("Guest ("))
+            .count(),
+        1
+    );
+    assert!(!devices.contains("not confirmed"), "{devices}");
+
+    relay.withhold(Kind::Change);
+    let mut words = Terminal::run(&owner, &["new-words"]);
+    save_words(&mut words);
+    relay.kill_after_reply(&mut words);
+    let mut words = Terminal::run(&owner, &["new-words"]);
+    let receipt = words.through("The new recovery words are in use.");
+    assert!(!receipt.contains("Save these 24 recovery words."));
+    words.finished(true);
+
+    relay.withhold(Kind::Change);
+    let mut removal = Terminal::run(&owner, &["remove", "Guest"]);
+    removal.through("Type yes to remove it. ");
+    removal.send("yes");
+    relay.kill_after_reply(&mut removal);
+    let mut removal = Terminal::run(&owner, &["remove", "Guest"]);
+    removal.through("Removed Guest.");
+    removal.finished(true);
+    let remaining = owner.essorun(&["devices"]).good();
+    assert_eq!(remaining.lines().count(), 1, "{remaining}");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut owner = essorun_client::computer::Computer::open(owner.folder()).unwrap();
+    let list = runtime.block_on(owner.members()).unwrap();
+    assert_eq!(
+        list.version(),
+        4,
+        "one start, one add, one rotation and one removal"
+    );
 }

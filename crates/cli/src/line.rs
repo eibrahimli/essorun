@@ -3,8 +3,10 @@
 use std::{io::ErrorKind, path::PathBuf, time::Duration};
 
 use essorun_client::{
-    Error, Failure,
-    computer::{Computer, RemoteFollow, RemoteMachine, RequestClass, request_class},
+    Error, Failure, History,
+    computer::{
+        Computer, HistoryGap, RemoteEvent, RemoteFollow, RemoteMachine, RequestClass, request_class,
+    },
 };
 use essorun_core::{
     api::{LocalRequest, Problem, Reply, Request},
@@ -43,6 +45,8 @@ pub enum Trouble {
     Computer(#[from] essorun_client::computer::Error),
     #[error("{}", remote_message(.0))]
     Remote(Error),
+    #[error("{}", read_message(.0))]
+    Reading(Error),
     #[error("{}. Check with essorun --machine {machine} {check}", remote_message(.error))]
     RemoteOnce {
         error: Error,
@@ -114,23 +118,13 @@ impl Line {
         }
     }
 
-    pub async fn is_offline(&self) -> Result<bool> {
-        match self {
-            Self::Local(_) => Ok(false),
-            Self::Remote(machine) => machine
-                .online()
-                .await
-                .map(|online| !online)
-                .map_err(Trouble::Remote),
-        }
-    }
-
     pub async fn wait_for_copy(&self, session: &Id) -> Result<()> {
         let Self::Remote(machine) = self else {
             return Ok(());
         };
         machine.wait_for_copy(session).await.map_err(|error| Trouble::text(format!(
-            "The machine confirmed the start. The session copy could not be opened yet. {error}. Try {} open {session}",
+            "The machine confirmed the start. The session copy could not be opened yet. {}. Try {} open {session}",
+            read_message(&error),
             self.invocation(),
         )))
     }
@@ -231,13 +225,10 @@ impl Line {
                 machine
                     .follow(session, after)
                     .await
-                    .map_err(Trouble::Remote)?,
+                    .map_err(Trouble::Reading)?,
             ),
         };
-        Ok(Follow {
-            source,
-            offline: false,
-        })
+        Ok(Follow { source })
     }
 }
 
@@ -248,39 +239,56 @@ enum FollowSource {
 
 pub struct Follow {
     source: FollowSource,
-    offline: bool,
+}
+
+pub enum FollowItem {
+    History(Box<FollowBatch>),
+    Reconnecting,
+    Reconnected,
+}
+
+pub struct FollowBatch {
+    pub batch: History,
+    pub gaps: Vec<HistoryGap>,
+    pub through: Option<u64>,
+    pub offline: bool,
 }
 
 impl Follow {
-    pub fn is_offline(&self) -> bool {
-        self.offline
-    }
-
     /// `None` means that the daemon has ended the line.
-    pub async fn next(&mut self) -> Result<Option<Reply>> {
-        let batch = match &mut self.source {
+    pub async fn next(&mut self) -> Result<Option<FollowItem>> {
+        let event = match &mut self.source {
             FollowSource::Local(follow) => match follow.next().await {
-                Some(Ok(batch)) => batch,
+                Some(Ok(batch)) => FollowItem::History(Box::new(FollowBatch {
+                    batch,
+                    gaps: Vec::new(),
+                    through: None,
+                    offline: false,
+                })),
                 Some(Err(Failure::NoAnswer(_))) | None => return Ok(None),
                 Some(Err(failure)) => return Err(stream_trouble(failure)),
             },
-            FollowSource::Remote(follow) => match follow.next().await {
-                Some(Ok(batch)) => {
-                    self.offline = !batch.online;
-                    batch.history
-                }
-                Some(Err(error)) => return Err(Trouble::Remote(error)),
+            FollowSource::Remote(follow) => match follow.next_event().await {
+                Some(Ok(RemoteEvent::Copy(copy))) => FollowItem::History(Box::new(FollowBatch {
+                    batch: copy.history,
+                    gaps: copy.gaps,
+                    through: Some(copy.through),
+                    offline: !copy.online,
+                })),
+                Some(Ok(RemoteEvent::Reconnecting)) => FollowItem::Reconnecting,
+                Some(Ok(RemoteEvent::Reconnected)) => FollowItem::Reconnected,
+                Some(Err(error)) => return Err(Trouble::Reading(error)),
                 None => return Ok(None),
             },
         };
-        Ok(Some(Reply::History {
-            session: batch.session,
-            entries: batch.entries,
-        }))
+        Ok(Some(event))
     }
 }
 
 fn remote_trouble(machine: &RemoteMachine, request: &Request, error: Error) -> Trouble {
+    if request_class(request) == RequestClass::ReadOnly {
+        return Trouble::Reading(error);
+    }
     let check = match request {
         Request::AddJob(_)
         | Request::ChangeJob(_)
@@ -311,6 +319,16 @@ fn remote_trouble(machine: &RemoteMachine, request: &Request, error: Error) -> T
             }
         }
         error => Trouble::Remote(error),
+    }
+}
+
+pub fn read_message(error: &Error) -> String {
+    match error {
+        Error::NotSent(Failure::Offline(cause) | Failure::NoAnswer(cause)) => cause.to_string(),
+        Error::NotSent(Failure::UnexpectedReply) => "the server sent an unexpected reply".into(),
+        Error::NotSent(Failure::Refused(problem)) | Error::Refused(problem) => problem.to_string(),
+        Error::InvalidRequest(reason) => reason.to_string(),
+        Error::Uncertain(reason) => reason.to_string(),
     }
 }
 

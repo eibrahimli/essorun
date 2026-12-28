@@ -82,6 +82,12 @@ to send that same request. Check the session or job first if Essorun says
 it is not known whether the request arrived. Essorun never retries a remote
 command on its own. Add and remove project folders on the machine that owns them.
 
+Run `essorun --machine <name> retry-saved` to list saved requests, or add
+`<id> --forget` to review and forget one. Forgetting removes the saved text
+from this computer. The machine may already have acted on the request.
+Use `essorun retry-saved --old` for previous pairings and removed machines.
+Add `--forget` to review and remove that old text.
+
 ### Add a machine or computer
 
 1. On the machine that runs the daemon, run
