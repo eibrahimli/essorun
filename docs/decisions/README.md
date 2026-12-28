@@ -56,7 +56,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0037](0037-tabs-on-the-mac.md) | Tabs on the Mac | Replaced by [0055](0055-split-the-window-freely.md) |
 | [0038](0038-bands-show-the-status.md) | The logo's three bands show the status | One small mark for every session and run |
 | [0039](0039-compact-look.md) | A compact, slightly rounded look | IBM Plex, and `#101216` as the dark background |
-| [0040](0040-green-and-red-lines.md) | New lines are green, removed lines are red | The only colour that is not a status |
+| [0040](0040-green-and-red-lines.md) | New lines are green, removed lines are red | Colour that is not a status |
 | [0041](0041-allow-means-once.md) | Allow means only this once | More choices are in the conversation |
 | [0042](0042-one-message-box.md) | A new session starts with one message box | Default machine, and the agent and model from last time |
 | [0043](0043-no-work-for-a-sleeping-machine.md) | No new work for a machine that is asleep | The app offers the VPS instead |
@@ -86,6 +86,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0076](0076-the-app-brings-the-daemon.md) | The Mac app brings the daemon and starts it | The user installs nothing separately |
 | [0077](0077-a-failed-session-needs-you.md) | A failed session is under "Needs you" | It leaves the list when the user does something with it |
 | [0079](0079-user-messages-on-the-right.md) | User messages stand on the right | Agent answers and cards use the whole column |
+| [0080](0080-same-names-for-permission-modes.md) | The permission modes have the same names for every agent | Four names, and **Full access** is yellow |
 
 ## Adding a decision
 

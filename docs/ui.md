@@ -9,7 +9,7 @@ This page describes how the apps look and work. The reasons are in the [decision
 | Topic | Choice |
 | --- | --- |
 | Look | [Compact and slightly rounded](decisions/0039-compact-look.md), with a dark and a light version of every screen |
-| Colours | Black, white and grey. Colour only shows a status, except in [changed lines of code](decisions/0040-green-and-red-lines.md) |
+| Colours | Black, white and grey. Colour only shows a status, except in [changed lines of code](decisions/0040-green-and-red-lines.md) and for the mode [**Full access**](decisions/0080-same-names-for-permission-modes.md) |
 | Own character | [The three bands of the logo](decisions/0038-bands-show-the-status.md) show the status |
 | Sessions | An agent is shown as a chat. On the Mac, a session can also be [a terminal](decisions/0056-chat-or-terminal.md) |
 | Phone | Made for [quick answers](decisions/0035-phone-for-quick-answers.md). It opens with the "Needs you" list, then the sessions that are still running |
@@ -151,7 +151,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 | Menu of a session | [Rename, archive or delete it](decisions/0054-rename-a-session.md). It opens with a right click on the Mac, and by holding a finger on the session on the phone |
 | New session | [One message box](decisions/0042-one-message-box.md), with buttons for the project, machine, agent, model, reasoning and [permission mode](#permission-modes). They are already filled in. On the Mac, they are [below the box](decisions/0058-buttons-below-the-message-box.md), a switch above it changes from Chat to [Terminal](decisions/0056-chat-or-terminal.md), and a checkbox decides about a [new worktree](decisions/0057-new-worktree-checkbox.md) |
 | A machine that is asleep | [Nothing is sent to it](decisions/0043-no-work-for-a-sleeping-machine.md), and the VPS is offered |
-| Jobs | [One row for each job](decisions/0044-one-row-for-each-job.md). Its page shows all runs, and there you can [pause or delete the job](decisions/0050-pause-or-delete-a-job.md). An open lock marks a job [with YOLO](decisions/0052-permission-modes-for-jobs.md) |
+| Jobs | [One row for each job](decisions/0044-one-row-for-each-job.md). Its page shows all runs, and there you can [pause or delete the job](decisions/0050-pause-or-delete-a-job.md). An open lock marks a job [with **Full access**](decisions/0052-permission-modes-for-jobs.md) |
 | Changed files | You can [comment on a line](decisions/0045-comment-on-a-line.md). There is no code editor |
 | Pairing | [A QR code and a one-time code](decisions/0046-qr-code-and-one-time-code.md) |
 | Recovery key | Setup [asks for three of the 24 words](decisions/0047-type-three-words.md) |
@@ -160,28 +160,37 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 
 ## Permission modes
 
-A permission mode says what the agent may do without asking. The user [chooses it before a session starts](decisions/0051-choose-the-permission-mode.md), and [also for each job](decisions/0052-permission-modes-for-jobs.md). The lists go from careful to free:
+A permission mode says what the agent may do without asking. The user [chooses it before a session starts](decisions/0051-choose-the-permission-mode.md), and [also for each job](decisions/0052-permission-modes-for-jobs.md). [The names are the same for every agent](decisions/0080-same-names-for-permission-modes.md), from careful to free:
 
-| Agent | Modes |
+| Name | What the agent does |
 | --- | --- |
-| Codex | Read-only, Workspace access, Auto review, YOLO |
-| Claude Code | Plan, Manual, Accept edits, Auto, YOLO |
-| OpenCode | Plan, Ask, Build, YOLO |
-| Antigravity CLI | Plan, Default, Accept edits, Auto, YOLO |
-| Gemini CLI | Plan, Default, Auto Edit, YOLO |
+| **Ask for approval** | It asks before risky steps |
+| **Accept edits** | It changes files in its workspace without asking, and asks before other risky steps |
+| **Approve for me** | A check of the agent answers its questions in the user's place |
+| **Full access** | It never asks, and nothing keeps it inside its workspace |
 
-- The names are the agent's own, so they mean the same as in its terminal. Only two are different: "YOLO" is one word for the freest mode of every agent, which Codex calls "Full access" and Claude Code "Bypass permissions". "Ask" for OpenCode is a name from Essorun.
-- One short sentence below each name says what it means.
-- The mode is always visible in the conversation. A closed lock stands next to it, and an open lock next to YOLO.
-- It can be changed during a conversation when the agent allows that. Antigravity CLI can use YOLO only from the start of a session.
-- The app shows only what the agent offers on that machine. For example, Auto of Claude Code depends on the model and the account, and Claude Code refuses YOLO when it runs as the administrator.
+These are the agent's own modes behind each name. Which one belongs to which name is a [suggestion](open-questions.md#apps) until it is tested with each agent:
+
+| Agent | Ask for approval | Accept edits | Approve for me | Full access |
+| --- | --- | --- | --- | --- |
+| Codex | Workspace access | – | Auto review | Full access |
+| Claude Code | Manual | Accept edits | Auto | Bypass permissions |
+| OpenCode | Set by Essorun | – | – | Set by Essorun |
+| Antigravity CLI | Default | Accept edits | Auto | Only an option at the start |
+| Gemini CLI | Default | Auto Edit | – | YOLO |
+
+- **Full access** is yellow. On the Mac, a short explanation appears when the mouse is over a name.
+- The mode is always visible in the conversation. A closed lock stands next to it, and an open lock next to **Full access**.
+- It can be changed during a conversation when the agent allows that. Antigravity CLI can use **Full access** only from the start of a session.
+- The app shows only what the agent offers on that machine. For example, **Approve for me** of Claude Code depends on the model and the account, and Claude Code refuses **Full access** when it runs as the administrator.
+- Plan mode, which most of these agents have, is not in the menu for now.
 - The button for reasoning is there only when the model has levels to choose from.
 
-This list was checked on 25 December 2026. OpenCode and Antigravity CLI were asked directly. The modes of Codex and Claude Code come from the source code of their connectors. The modes of Gemini CLI come from its help and its source code, because it did not accept a personal account. No mode was tried in a real conversation yet. What YOLO means for your machine is on the [security page](security.md#yolo).
+This list was checked on 25 December 2026. OpenCode and Antigravity CLI were asked directly. The modes of Codex and Claude Code come from the source code of their connectors. The modes of Gemini CLI come from its help and its source code, because it did not accept a personal account. No mode was tried in a real conversation yet. What **Full access** means for your machine is on the [security page](security.md#yolo), where it still has its older name YOLO.
 
 ## Which screens are drawn
 
-There are 59 screens for the phone and 44 for the Mac. In Figma they are in the same groups as in this table, each with a heading.
+There are 59 screens for the phone and 44 for the Mac. They still show the older names of the permission modes. In Figma they are in the same groups as in this table, each with a heading.
 
 | Group | Phone | Mac |
 | --- | --- | --- |
