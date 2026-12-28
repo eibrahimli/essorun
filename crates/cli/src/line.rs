@@ -2,15 +2,12 @@
 
 use std::{io::ErrorKind, path::PathBuf, time::Duration};
 
+use essorun_client::{Error, Failure};
 use essorun_core::{
     api::{Problem, Reply, Request},
     id::Id,
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
-    time::sleep,
-};
+use tokio::time::sleep;
 
 /// What went wrong, in words for the user.
 #[derive(Debug, thiserror::Error)]
@@ -57,48 +54,22 @@ const BETWEEN: Duration = Duration::from_millis(250);
 
 /// Where the daemon keeps its files. It looks in the same place.
 pub fn base_folder() -> Result<PathBuf> {
-    if let Some(folder) = std::env::var_os("ESSORUN_FOLDER") {
-        return Ok(folder.into());
-    }
-    let home = std::env::home_dir().ok_or_else(|| Trouble::text("there is no home folder"))?;
-    Ok(home.join(if cfg!(target_os = "macos") {
-        "Library/Application Support/Essorun"
-    } else {
-        ".local/share/essorun"
-    }))
+    essorun_client::base_folder().map_err(Trouble::text)
 }
 
-pub struct Line {
-    socket: PathBuf,
-}
+pub struct Line(essorun_client::Line);
 
 impl Line {
     pub fn find() -> Result<Self> {
-        let socket = base_folder()?.join("private/daemon.sock");
-        Ok(Self { socket })
-    }
-
-    async fn connect(&self) -> Result<BufReader<UnixStream>> {
-        match UnixStream::connect(&self.socket).await {
-            Ok(stream) => Ok(BufReader::new(stream)),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
-                ) =>
-            {
-                Err(Trouble::NotRunning)
-            }
-            Err(error) => Err(Trouble::text(format!(
-                "Essorun cannot be reached on this machine: {error}"
-            ))),
-        }
+        essorun_client::Line::find()
+            .map(Self)
+            .map_err(Trouble::text)
     }
 
     /// Asks the daemon. A [`Problem`] is an error.
     pub async fn ask(&self, request: &Request) -> Result<Reply> {
         let mut answer = self.ask_once(request).await;
-        // Without an id, asking again could do something twice.
+        // The CLI keeps its retry policy for requests it knows how to repeat.
         let Some(trouble) = when_cut_off(request) else {
             return answer;
         };
@@ -118,39 +89,39 @@ impl Line {
     }
 
     async fn ask_once(&self, request: &Request) -> Result<Reply> {
-        let mut stream = self.connect().await?;
-        send(&mut stream, request).await?;
-        match receive(&mut stream).await? {
-            Some(reply) => Ok(reply),
-            None => Err(Trouble::Ended),
+        match self.0.ask(request).await {
+            Err(Error::Uncertain(Failure::NoAnswer(error)))
+                if error.kind() == ErrorKind::TimedOut =>
+            {
+                Err(when_cut_off(request).unwrap_or(Trouble::Ended))
+            }
+            answer => answer.map_err(trouble),
         }
     }
 
     /// The history after the entry `after`, and then everything new.
     pub async fn follow(&self, session: &Id, after: u64) -> Result<Follow> {
-        let mut stream = self.connect().await?;
-        let session = session.clone();
-        send(&mut stream, &Request::Follow { session, after }).await?;
-        Ok(Follow {
-            stream,
-            started: Vec::new(),
-        })
+        self.0
+            .follow(session, after)
+            .await
+            .map(Follow)
+            .map_err(trouble)
     }
 }
 
-pub struct Follow {
-    stream: BufReader<UnixStream>,
-    /// The part of a line that is already here. It is kept when somebody stops
-    /// waiting for the rest.
-    started: Vec<u8>,
-}
+pub struct Follow(essorun_client::Follow);
 
 impl Follow {
     /// `None` means that the daemon has ended the line.
     pub async fn next(&mut self) -> Result<Option<Reply>> {
-        let read = self.stream.read_until(b'\n', &mut self.started).await;
-        let line = std::mem::take(&mut self.started);
-        understand(read, &line)
+        match self.0.next().await {
+            Some(Ok(batch)) => Ok(Some(Reply::History {
+                session: batch.session,
+                entries: batch.entries,
+            })),
+            Some(Err(Failure::NoAnswer(_))) | None => Ok(None),
+            Some(Err(failure)) => Err(stream_trouble(failure)),
+        }
     }
 }
 
@@ -196,29 +167,32 @@ fn attachment_hint(files: &[Id]) -> &'static str {
     }
 }
 
-async fn send(stream: &mut BufReader<UnixStream>, request: &Request) -> Result<()> {
-    let mut line = serde_json::to_vec(request).map_err(Trouble::text)?;
-    line.push(b'\n');
-    let sent = stream.get_mut().write_all(&line).await;
-    sent.map_err(|_| Trouble::Ended)
-}
-
-async fn receive(stream: &mut BufReader<UnixStream>) -> Result<Option<Reply>> {
-    let mut line = Vec::new();
-    let read = stream.read_until(b'\n', &mut line).await;
-    understand(read, &line)
-}
-
-fn understand(read: std::io::Result<usize>, line: &[u8]) -> Result<Option<Reply>> {
-    if read.is_err() || line.last() != Some(&b'\n') {
-        return Ok(None);
+fn trouble(error: Error) -> Trouble {
+    match error {
+        Error::Refused(problem) => problem.into(),
+        Error::InvalidRequest(error) => Trouble::text(error),
+        Error::NotSent(failure) | Error::Uncertain(failure) => stream_trouble(failure),
     }
-    match serde_json::from_slice(line) {
-        Ok(Reply::Problem(problem)) => Err(problem.into()),
-        Ok(reply) => Ok(Some(reply)),
-        Err(_) => Err(Trouble::text(
+}
+
+fn stream_trouble(failure: Failure) -> Trouble {
+    match failure {
+        Failure::Refused(problem) => problem.into(),
+        Failure::Offline(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Trouble::NotRunning
+        }
+        Failure::Offline(error) => Trouble::text(format!(
+            "Essorun cannot be reached on this machine: {error}"
+        )),
+        Failure::NoAnswer(_) => Trouble::Ended,
+        Failure::UnexpectedReply => Trouble::text(
             "this version of \"essorun\" does not understand the daemon. Both must have the same \
              version",
-        )),
+        ),
     }
 }

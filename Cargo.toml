@@ -20,6 +20,7 @@ all = { level = "deny", priority = -1 }
 [workspace.dependencies]
 base64 = "0.23"
 essorun-agent = { path = "crates/agent" }
+essorun-client = { path = "crates/client" }
 essorun-core = { path = "crates/core" }
 essorun-store = { path = "crates/store" }
 essorun-workspace = { path = "crates/workspace" }
