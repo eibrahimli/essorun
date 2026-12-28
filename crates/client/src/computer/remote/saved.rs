@@ -196,7 +196,9 @@ pub(super) fn definite_refusal(problem: &Problem) -> bool {
         | Problem::ProjectInUse
         | Problem::JobBusy
         | Problem::NothingToRetry => true,
-        Problem::JobRemovalIncomplete { .. } | Problem::Other { .. } => false,
+        Problem::JobRemovalIncomplete { .. }
+        | Problem::Other { .. }
+        | Problem::UncertainOutcome { .. } => false,
     }
 }
 

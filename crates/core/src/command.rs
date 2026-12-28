@@ -696,6 +696,56 @@ mod tests {
     }
 
     #[test]
+    fn older_answer_decoder_cannot_mistake_an_unknown_outcome_for_a_refusal() {
+        use crate::api::{CommandOutcome, Problem};
+        use serde::Deserialize;
+
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        enum OldReply {
+            Problem(OldProblem),
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        enum OldProblem {
+            Other { text: String },
+        }
+
+        let t = Try::new();
+        let phone = &t.phone.keys;
+        for outcome in [CommandOutcome::Repeated, CommandOutcome::AnswerTooLarge] {
+            let reply = Reply::Problem(Problem::with_outcome(outcome, "check the machine"));
+            let command = Id::random();
+            let locked = Answer {
+                command: command.clone(),
+                reply: reply.clone(),
+            }
+            .lock(&t.daemon.signing, &t.phone.list, phone.id().signer)
+            .unwrap();
+            let (_, content) =
+                letter::open(ANSWER, &phone.lock, &[t.daemon.id().signer], &locked.0).unwrap();
+            let mut reader = Reader::new(&content);
+            assert_eq!(reader.id().unwrap(), command);
+            // This is the previous LockedAnswer decoder's fallback. The
+            // remote client treats NotReadable after dispatch as uncertain.
+            let old =
+                serde_json::from_slice::<OldReply>(reader.rest()).map_err(|_| Refused::NotReadable);
+            assert!(matches!(old, Err(Refused::NotReadable)));
+            assert_eq!(
+                locked
+                    .open(&phone.lock, &t.phone.list, &t.machine, &command)
+                    .unwrap()
+                    .reply,
+                reply
+            );
+        }
+        let OldReply::Problem(OldProblem::Other { text }) =
+            serde_json::from_str(r#"{"problem":{"other":{"text":"a known problem"}}}"#).unwrap();
+        assert_eq!(text, "a known problem");
+    }
+
+    #[test]
     fn a_log_never_shows_the_text() {
         let t = Try::new();
         let command = t.command();

@@ -405,12 +405,21 @@ async fn recovery_words_are_reported_unused_if_the_server_cannot_be_reached() {
 #[tokio::test]
 async fn the_lifetime_ends_waiting_only_if_the_machine_connection_changed() {
     use essorun_core::{
-        api::{Reply, Request},
+        api::{CommandOutcome, Problem, Reply, Request},
         command::{Answer, Command},
     };
     use tokio::time::{Instant, sleep, timeout};
 
-    for disconnect in [false, true] {
+    let outcomes = [CommandOutcome::Repeated, CommandOutcome::AnswerTooLarge];
+    for reply in [None, Some(Reply::Done)]
+        .into_iter()
+        .chain(outcomes.map(|outcome| {
+            Some(Reply::Problem(Problem::with_outcome(
+                outcome,
+                "check the machine",
+            )))
+        }))
+    {
         let mut fixture = Fixture::start().await;
         let mut computer = fixture.remote.computer().unwrap();
         let mut current = fixture.remote.connect(&mut computer).await.unwrap();
@@ -443,17 +452,11 @@ async fn the_lifetime_ends_waiting_only_if_the_machine_connection_changed() {
                             break frame;
                         }
                     };
-                    if disconnect {
-                        let other = DeviceKeys::random();
-                        let unused = Client::connect(fixture.address, &other.signing)
-                            .await
-                            .unwrap();
-                        drop(std::mem::replace(&mut fixture.writer, unused));
-                    } else {
+                    if let Some(reply) = reply.clone() {
                         sleep(Duration::from_millis(40)).await;
                         let answer = Answer {
                             command: order.id.clone(),
-                            reply: Reply::Done,
+                            reply,
                         }
                         .lock(&fixture.keys.signing, &fixture.list, order.from)
                         .unwrap()
@@ -462,19 +465,27 @@ async fn the_lifetime_ends_waiting_only_if_the_machine_connection_changed() {
                         wire::write(&mut fixture.writer, Frame::new(Kind::Answer, body))
                             .await
                             .unwrap();
+                    } else {
+                        let other = DeviceKeys::random();
+                        let unused = Client::connect(fixture.address, &other.signing)
+                            .await
+                            .unwrap();
+                        drop(std::mem::replace(&mut fixture.writer, unused));
                     }
                 },
             )
         })
         .await
         .unwrap();
-        if disconnect {
-            assert!(matches!(
+        match reply {
+            None => assert!(matches!(
                 result,
                 Err(Error::Uncertain(Failure::NoAnswer(_)))
-            ));
-        } else {
-            assert_eq!(result.unwrap(), Reply::Done);
+            )),
+            Some(Reply::Problem(expected)) => assert!(matches!(
+                result, Err(Error::Uncertain(Failure::Refused(problem))) if problem == expected
+            )),
+            Some(reply) => assert_eq!(result.unwrap(), reply),
         }
     }
 }

@@ -332,8 +332,8 @@ impl RemoteMachine {
                     .open(&current.keys.lock, &current.list, &self.machine, &order.id)
                     .map_err(|_| Error::Uncertain(Failure::UnexpectedReply))?;
                 return match answer.reply {
-                    Reply::Problem(Problem::Other { text, outcome: Some(outcome) }) => {
-                        Err(Error::Uncertain(Failure::CommandOutcome { outcome, text }))
+                    Reply::Problem(problem @ Problem::UncertainOutcome { .. }) => {
+                        Err(Error::Uncertain(Failure::Refused(problem)))
                     }
                     Reply::Problem(problem) => Err(Error::Refused(problem)),
                     reply if saved.matches_reply(&reply) => Ok(reply),

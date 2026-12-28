@@ -406,7 +406,7 @@ pub fn read_message(error: &Error) -> String {
         Error::NotSent(Failure::UnexpectedReply) => "the server sent an unexpected reply".into(),
         Error::NotSent(Failure::Refused(problem)) | Error::Refused(problem) => problem.to_string(),
         Error::InvalidRequest(reason) => reason.to_string(),
-        Error::NotSent(reason) | Error::Uncertain(reason) => reason.to_string(),
+        Error::Uncertain(reason) => reason.to_string(),
     }
 }
 
@@ -490,7 +490,6 @@ fn stream_trouble(failure: Failure) -> Trouble {
             "Essorun cannot be reached on this machine: {error}"
         )),
         Failure::NoAnswer(_) => Trouble::Ended,
-        Failure::CommandOutcome { text, .. } => Trouble::text(text),
         Failure::UnexpectedReply => Trouble::text(
             "this version of \"essorun\" does not understand the daemon. Both must have the same \
              version",

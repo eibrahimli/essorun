@@ -2,7 +2,7 @@ use std::{future::Future, io::ErrorKind, time::Duration};
 
 use essorun_client::{Error, Failure, Line, Update};
 use essorun_core::{
-    api::{LocalRequest, Problem, Reply, Request},
+    api::{CommandOutcome, LocalRequest, Problem, Reply, Request},
     id::Id,
 };
 use tokio::{
@@ -55,6 +55,59 @@ async fn closed(mut socket: UnixStream) {
         Ok(0) => {}
         Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
         other => panic!("the client did not close its socket: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn uncertain_problems_on_the_local_socket_are_not_refusals() {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    enum OldReply {
+        Problem(OldProblem),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    enum OldProblem {
+        Other { text: String },
+    }
+
+    // The old Line::ask classified a decoded problem as a refusal and a
+    // decoding error after writing the request as an uncertain reply.
+    let old_answer = |bytes: &[u8]| match serde_json::from_slice::<OldReply>(bytes) {
+        Ok(OldReply::Problem(OldProblem::Other { text })) => Error::Refused(Problem::other(text)),
+        Err(_) => Error::Uncertain(Failure::UnexpectedReply),
+    };
+    assert!(matches!(
+        old_answer(br#"{"problem":{"other":{"text":"known"}}}"#),
+        Error::Refused(_)
+    ));
+    let server = Socket::new();
+    for outcome in [CommandOutcome::Repeated, CommandOutcome::AnswerTooLarge] {
+        let problem = Problem::with_outcome(outcome, "check the machine");
+        let mut bytes = serde_json::to_vec(&Reply::Problem(problem)).unwrap();
+        bytes.push(b'\n');
+        assert!(matches!(
+            old_answer(&bytes),
+            Error::Uncertain(Failure::UnexpectedReply)
+        ));
+        let (answer, ()) = checked(async {
+            tokio::join!(server.line.ask(&Request::Status), async {
+                server
+                    .accept(&Request::Status)
+                    .await
+                    .write_all(&bytes)
+                    .await
+                    .unwrap();
+            })
+        })
+        .await;
+        assert!(matches!(
+            answer,
+            Err(Error::Uncertain(Failure::UnexpectedReply))
+        ));
     }
 }
 

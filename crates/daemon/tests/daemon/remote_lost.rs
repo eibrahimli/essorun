@@ -203,6 +203,8 @@ async fn a_machine_without_a_chosen_name_shows_its_host_name() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_command_that_came_just_before_a_break_is_still_answered() {
+    use essorun_core::api::{CommandOutcome, Problem};
+
     let mut s = setup().await;
     let daemon = s.device.pair(&s.socket, s.address).await;
     // The daemon has the command, and the connection ends before it looks at it.
@@ -218,7 +220,13 @@ async fn a_command_that_came_just_before_a_break_is_still_answered() {
         panic!("the device never heard of its command: {answer:?}")
     };
     s.machine.wait_for(&session.id, SessionState::Ready);
-    assert!(matches!(s.device.send(&order).await, Reply::Problem(_)));
+    assert!(matches!(
+        s.device.send(&order).await,
+        Reply::Problem(Problem::UncertainOutcome {
+            outcome: CommandOutcome::Repeated,
+            ..
+        })
+    ));
     assert_eq!(s.machine.messages(), [PRIVATE_TEXT]);
 }
 

@@ -5,7 +5,7 @@ use std::{
 };
 
 use essorun_core::{
-    api::{LocalRequest, News, Reply, Request},
+    api::{LocalRequest, News, Problem, Reply, Request},
     id::Id,
 };
 use tokio::{
@@ -301,6 +301,9 @@ impl Wire {
             });
         }
         match serde_json::from_slice(&line) {
+            // Existing local callers also use Failure for streams and may
+            // interpret Refused as proof that no work was done.
+            Ok(Reply::Problem(Problem::UncertainOutcome { .. })) => Err(Failure::UnexpectedReply),
             Ok(Reply::Problem(problem)) => Err(Failure::Refused(problem)),
             Ok(reply) => Ok(reply),
             Err(_) => Err(Failure::UnexpectedReply),
