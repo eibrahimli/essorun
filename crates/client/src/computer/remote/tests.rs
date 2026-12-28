@@ -26,6 +26,10 @@ use super::{Computer, Id, RemoteMachine, wire};
 use crate::{Error, Failure, computer::StartMode};
 
 pub(super) struct Fixture {
+    #[cfg(target_os = "macos")]
+    _scope: crate::computer::TestKeychainGuard,
+    #[cfg(target_os = "macos")]
+    _keychain: crate::computer::TestKeychain,
     pub(super) remote: RemoteMachine,
     list: DeviceList,
     pub(super) writer: Client,
@@ -39,8 +43,12 @@ impl Fixture {
     pub(super) async fn start() -> Self {
         let folders = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
+            .tempdir_in("/tmp")
             .unwrap();
+        #[cfg(target_os = "macos")]
+        let keychain = crate::computer::TestKeychain::new(folders.path()).unwrap();
+        #[cfg(target_os = "macos")]
+        let scope = crate::computer::use_test_keychain(keychain.path());
         let server_folder = folders.path().join("server");
         let server =
             essorun_server::Server::bind(essorun_server::Config::for_tests(&server_folder))
@@ -102,6 +110,10 @@ impl Fixture {
         .await
         .unwrap();
         Self {
+            #[cfg(target_os = "macos")]
+            _scope: scope,
+            #[cfg(target_os = "macos")]
+            _keychain: keychain,
             remote,
             list,
             writer,

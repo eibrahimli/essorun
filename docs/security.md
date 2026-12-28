@@ -39,6 +39,15 @@ A daemon also signs everything that it writes. So the server cannot make up an a
 
 Here, a *computer* is a device with the Mac app or the command-line tool.
 
+On a Mac, Essorun keeps the key that opens its private settings in the
+Keychain. This protects the settings if someone copies the disk or a backup
+without access to the unlocked Keychain. Essorun trusts macOS's
+`/usr/bin/security` to read the item, so it can read it without asking each
+time. An unsandboxed program running as you can use the same tool and read
+the private settings. Essorun's agent sandbox keeps the private folder out
+of reach. If the Keychain is locked over SSH, run `security unlock-keychain`
+before trying again.
+
 A QR code works once and expires after a few minutes. Every pairing screen also shows a one-time code to type or paste, which follows the same rules ([decision 0046](decisions/0046-qr-code-and-one-time-code.md)). Both screens then show the same 6 words, once before the new one is added and once at the end. When somebody else may have seen the code, compare them both times. If they differ, stop and start again with a new code.
 
 With a computer, you can create a new recovery key at any time. It always comes with a new main key, so the old words open nothing that is written later. Until the apps exist, the command-line tool creates the main key and uses a one-time code instead of a QR code.

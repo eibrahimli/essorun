@@ -410,7 +410,7 @@ async fn approved_pairing_commands_and_copies_survive_a_daemon_restart() {
     machine.start();
     machine.add_project();
     let socket = machine.folder().join("private/daemon.sock");
-    let folder = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (_server, address) = address(folder.path()).await;
     let mut device = Device::start(address, folder.path()).await;
     let daemon = device.pair(&socket, address).await;
@@ -511,7 +511,7 @@ async fn approved_pairing_commands_and_copies_survive_a_daemon_restart() {
 async fn a_device_can_start_a_job_answer_its_question_and_cancel() {
     let machine = Machine::running();
     let socket = machine.folder().join("private/daemon.sock");
-    let folder = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (_server, address) = address(folder.path()).await;
     let mut device = Device::start(address, folder.path()).await;
     let daemon = device.pair(&socket, address).await;

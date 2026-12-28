@@ -25,6 +25,9 @@ const HEADER: &[u8] = b"essorun/computer/1\0";
 const MAX_FILE: u64 = 128 * 1024 * 1024;
 const TEMP_PREFIX: &str = ".tmp-essorun-";
 
+#[cfg(any(test, target_os = "macos"))]
+pub(super) mod security;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct State {
     pub active: Option<Profile>,
@@ -493,6 +496,57 @@ fn temporary_file(folder: &Path) -> io::Result<tempfile::NamedTempFile> {
 }
 
 #[test]
+fn a_waiting_security_process_is_killed_and_reaped() {
+    use std::{os::unix::process::ExitStatusExt, process::Command};
+
+    let folder = tempfile::tempdir().unwrap();
+    let pid_file = folder.path().join("pid");
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            "echo $$ > \"$1\"; echo waiting >&2; exec sleep 120",
+            "fixture",
+        ])
+        .arg(&pid_file);
+    let started = Instant::now();
+    let result = security::run(command, None, Duration::from_secs(1));
+    assert!(
+        matches!(result, Err(Error::KeychainTimeout { status, stderr })
+        if status.signal() == Some(nix::libc::SIGKILL) && stderr == "waiting")
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let pid = fs::read_to_string(pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let pid = nix::unistd::Pid::from_raw(pid);
+    assert_eq!(
+        nix::sys::wait::waitpid(pid, None),
+        Err(nix::errno::Errno::ECHILD)
+    );
+    assert_eq!(
+        nix::sys::signal::kill(pid, None),
+        Err(nix::errno::Errno::ESRCH)
+    );
+}
+
+#[test]
+fn security_pipes_keep_the_answer_separate_from_diagnostics() {
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "read line; printf '%s' \"$line\"; printf 'error %064d\n' 0 >&2; exit 9",
+    ]);
+    let output = security::run(command, Some(b"answer\n"), Duration::from_secs(5)).unwrap();
+    assert_eq!(output.status.code(), Some(9));
+    assert_eq!(&*output.stdout, b"answer");
+    assert!(matches!(output.failure("read the key"),
+        Error::KeychainCommand { stderr, .. } if stderr == "error [hidden]"));
+}
+
+#[test]
 fn opening_cleans_abandoned_owned_temporary_files_only() {
     use std::{
         fs::FileTimes,
@@ -559,20 +613,23 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
-    use std::process::{Command, Stdio};
+    use std::{fmt::Write as _, os::unix::ffi::OsStrExt, process::Command};
 
     const SERVICE: &str = "Essorun computer state";
+    const TOOL: &str = "/usr/bin/security";
 
     pub(super) fn key(folder: &Path, create: bool) -> Result<Zeroizing<[u8; 32]>, Error> {
-        use std::{fmt::Write as _, os::unix::ffi::OsStrExt};
-
-        // Use a separate Keychain entry for each private folder, with only
-        // hexadecimal characters in the account sent to the interactive tool.
+        // Keep the service and account unchanged so existing items can be read.
         let mut account = String::new();
         for byte in folder.as_os_str().as_bytes() {
             write!(account, "{byte:02x}").expect("writing to a string");
         }
-        if let Some(key) = find(&account)? {
+        #[cfg(any(test, feature = "test-keychain"))]
+        let keychain = security::test_keychain();
+        #[cfg(not(any(test, feature = "test-keychain")))]
+        let keychain: Option<PathBuf> = None;
+        let keychain = keychain.as_deref();
+        if let Some(key) = find(&account, keychain)? {
             return Ok(key);
         }
         if !create {
@@ -580,59 +637,62 @@ mod platform {
         }
         let mut key = Zeroizing::new([0; 32]);
         random(&mut *key)?;
-        let mut secret = Zeroizing::new(String::new());
+        // Trust security, as Always Allow would. This protects a disk or backup
+        // copied without the unlocked Keychain. A program running as the same
+        // user outside the agent sandbox can read both the key and private file.
+        let mut input = Zeroizing::new(format!(
+            "add-generic-password -s \"{SERVICE}\" -a {account} -T {TOOL} -w "
+        ));
         for byte in key.iter() {
-            write!(secret, "{byte:02x}").expect("writing to a string");
+            write!(input, "{byte:02x}").expect("writing to a string");
         }
-        let mut child = Command::new("/usr/bin/security")
-            .arg("-i")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let sent = writeln!(
-            child.stdin.take().ok_or(Error::Keychain)?,
-            "add-generic-password -s \"{SERVICE}\" -a {account} -T \"\" -w {}",
-            secret.as_str()
-        );
-        let status = child.wait()?;
-        sent?;
-        if !status.success() {
-            return Err(Error::Keychain);
+        if let Some(path) = keychain {
+            write!(input, " \"{}\"", path.display()).expect("writing to a string");
         }
+        input.push('\n');
+        let mut command = command(keychain);
+        command.arg("-i");
+        let output = security::run(command, Some(input.as_bytes()), security::WAIT)?
+            .success("save the computer key")?;
         // The interactive program's exit status alone does not confirm the write.
-        let saved = find(&account)?.ok_or(Error::Keychain)?;
+        let saved =
+            find(&account, keychain)?.ok_or_else(|| output.failure("save the computer key"))?;
         if *key != *saved {
             return Err(Error::Keychain);
         }
         Ok(saved)
     }
 
-    fn find(account: &str) -> Result<Option<Zeroizing<[u8; 32]>>, Error> {
-        let output = Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-s", SERVICE, "-a", account, "-w"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()?;
-        let bytes = Zeroizing::new(output.stdout);
-        if !output.status.success() {
-            // errSecItemNotFound (-25300) as an eight-bit process exit status.
-            return if output.status.code() == Some(44) {
-                Ok(None)
-            } else {
-                Err(Error::Keychain)
-            };
+    fn command(keychain: Option<&Path>) -> Command {
+        let mut command = Command::new(TOOL);
+        if let Some(path) = keychain {
+            let home = path.parent().expect("Keychain has a parent folder");
+            command.env("HOME", home).env("CFFIXED_USER_HOME", home);
         }
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| Error::Keychain)?
+        command
+    }
+
+    fn find(account: &str, keychain: Option<&Path>) -> Result<Option<Zeroizing<[u8; 32]>>, Error> {
+        let mut command = command(keychain);
+        command.args(["find-generic-password", "-s", SERVICE, "-a", account, "-w"]);
+        command.args(keychain);
+        let output = security::run(command, None, security::WAIT)?;
+        // errSecItemNotFound (-25300) as an eight-bit process exit status.
+        if output.status.code() == Some(44) {
+            return Ok(None);
+        }
+        let output = output.success("read the computer key")?;
+        let unreadable = || output.failure("read the computer key");
+        let text = std::str::from_utf8(&output.stdout)
+            .map_err(|_| unreadable())?
             .trim();
         if text.len() != 64 || !text.is_ascii() {
-            return Err(Error::Keychain);
+            return Err(unreadable());
         }
         let mut key = Zeroizing::new([0; 32]);
         for (index, byte) in key.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
-                .map_err(|_| Error::Keychain)?;
+                .map_err(|_| unreadable())?;
         }
         Ok(Some(key))
     }

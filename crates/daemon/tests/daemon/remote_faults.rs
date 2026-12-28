@@ -267,7 +267,7 @@ async fn from_server_to(
 
 #[tokio::test]
 async fn breaks_before_dispatch_and_before_reply_preserve_at_most_once() {
-    let folder = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (_server, address) = address(folder.path()).await;
     let relay = Relay::new(address).await;
     let mut machine = Machine::with_real_workspaces(false);
@@ -320,7 +320,7 @@ async fn breaks_before_dispatch_and_before_reply_preserve_at_most_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kills_at_command_receipt_and_dispatch_do_not_replay() {
-    let folder = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (mut server, address) = address(folder.path()).await;
     let relay = Relay::new(address).await;
     let mut machine = Machine::with_real_workspaces(false);
@@ -397,7 +397,7 @@ async fn kills_at_command_receipt_and_dispatch_do_not_replay() {
 
 #[tokio::test]
 async fn a_removed_device_gets_no_answer_and_cannot_relay_an_old_command() {
-    let folder = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (_server, address) = address(folder.path()).await;
     let relay = Relay::new(address).await;
     let mut machine = Machine::with_real_workspaces(false);
@@ -528,8 +528,8 @@ async fn assert_no_answer(device: &mut Device, route: &[u8]) {
 #[tokio::test]
 async fn an_older_backup_replays_deletions_and_a_fork_stays_blocked() {
     let machine = Machine::running();
-    let folder = tempfile::tempdir().unwrap();
-    let backup = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
+    let backup = tempfile::tempdir_in("/tmp").unwrap();
     let (server, address) = address(folder.path()).await;
     let socket = machine.folder().join("private/daemon.sock");
     let mut device = Device::start(address, folder.path()).await;
@@ -625,7 +625,7 @@ async fn warning(socket: &Path, words: &str) {
 
 #[tokio::test]
 async fn breaks_between_envelope_history_state_and_deletion_reconcile() {
-    let folder = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (server, address) = address(folder.path()).await;
     let relay = Relay::new(address).await;
     let mut machine = Machine::with_real_workspaces(false);

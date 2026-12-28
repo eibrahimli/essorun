@@ -9,7 +9,7 @@ async fn re_pair_copies_two_hundred_sessions_and_ten_thousand_entries() {
     machine.add_project();
     let socket = machine.folder().join("private/daemon.sock");
     let (first, baseline) = turns(&machine, "unpaired").await;
-    let folder = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (_server, address) = address(folder.path()).await;
     let mut device = Device::start(address, folder.path()).await;
     let former = device.pair(&socket, address).await;

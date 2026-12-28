@@ -57,6 +57,8 @@ impl Said {
 }
 
 pub struct Machine {
+    #[cfg(target_os = "macos")]
+    keychain: Option<essorun_client::computer::TestKeychain>,
     /// Removed at the end.
     _folder: tempfile::TempDir,
     /// Its name has a space, as the usual folder of Essorun on a Mac.
@@ -90,10 +92,25 @@ impl Machine {
         git(&["add", "."]);
         git(&["commit", "--quiet", "--message", "first"]);
         Self {
+            #[cfg(target_os = "macos")]
+            keychain: None,
             _folder: folder,
             home,
             daemon: None,
         }
+    }
+
+    pub fn computer() -> Self {
+        let machine = Self::new();
+        #[cfg(target_os = "macos")]
+        {
+            let mut machine = machine;
+            machine.keychain =
+                Some(essorun_client::computer::TestKeychain::new(machine.home()).unwrap());
+            machine
+        }
+        #[cfg(not(target_os = "macos"))]
+        machine
     }
 
     pub fn running() -> Self {
@@ -169,13 +186,23 @@ impl Machine {
     }
 
     pub fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_essorun"));
+        let mut command = self.tool();
         command
             .args(args)
             .current_dir(self.home())
             .env_remove("ESSORUN_FOLDER")
             .env("HOME", self.home());
         command
+    }
+
+    fn tool(&self) -> Command {
+        #[cfg(target_os = "macos")]
+        if let Some(keychain) = &self.keychain {
+            let mut command = Command::new(computer_test_tool());
+            command.arg(keychain.path());
+            return command;
+        }
+        Command::new(env!("CARGO_BIN_EXE_essorun"))
     }
 
     /// Runs the tool in the home folder, without anything to type.
@@ -222,6 +249,33 @@ impl Machine {
     pub fn messages(&self) -> Vec<String> {
         essorun_fake_agent::messages(&self.home().join("fake"))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn computer_test_tool() -> &'static Path {
+    static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let output = Command::new(cargo)
+            .args([
+                "build",
+                "--locked",
+                "--example",
+                "computer-test-tool",
+                "--message-format",
+                "json",
+            ])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("cargo can be started");
+        assert!(output.status.success(), "the test CLI could not be built");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|value| Some(PathBuf::from(value["executable"].as_str()?)))
+            .expect("cargo names the test CLI")
+    })
 }
 
 impl Drop for Machine {

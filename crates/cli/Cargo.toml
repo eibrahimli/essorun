@@ -36,3 +36,6 @@ essorun-daemon = { path = "../daemon" }
 essorun-server = { path = "../server" }
 essorun-fake-agent.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+essorun-client = { workspace = true, features = ["test-keychain"] }

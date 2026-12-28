@@ -18,7 +18,7 @@ fn setup() -> Setup {
     Setup {
         socket: machine.folder().join("private/daemon.sock"),
         machine,
-        folder: tempfile::tempdir().unwrap(),
+        folder: tempfile::tempdir_in("/tmp").unwrap(),
     }
 }
 

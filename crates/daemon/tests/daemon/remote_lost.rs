@@ -14,7 +14,7 @@ struct Setup {
 
 /// A daemon behind a relay, and a device. They are not paired yet.
 async fn setup() -> Setup {
-    let folder = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (server, address) = address(folder.path()).await;
     let relay = Relay::new(address).await;
     let mut machine = Machine::with_real_workspaces(false);

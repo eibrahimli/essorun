@@ -16,6 +16,11 @@ pub use remote::{
 mod seen;
 mod start;
 mod vault;
+#[cfg(all(target_os = "macos", any(test, feature = "test-keychain")))]
+#[doc(hidden)]
+pub use vault::security::fixture::{
+    Guard as TestKeychainGuard, Keychain as TestKeychain, use_keychain as use_test_keychain,
+};
 mod wire;
 
 use std::{collections::BTreeMap, io, path::Path};
@@ -43,6 +48,19 @@ pub enum Error {
     LockedFile,
     #[error("could not open or save the computer key in the Keychain")]
     Keychain,
+    #[error(
+        "the Keychain did not answer. Unlock it or answer the macOS prompt, then try again. Over SSH, run security unlock-keychain first. The security process ended with {status}. {stderr}"
+    )]
+    KeychainTimeout {
+        status: std::process::ExitStatus,
+        stderr: String,
+    },
+    #[error("the Keychain could not {action} ({status}): {stderr}")]
+    KeychainCommand {
+        action: &'static str,
+        status: std::process::ExitStatus,
+        stderr: String,
+    },
     #[error("set up this computer first with essorun setup --server <address>")]
     NotSetUp,
     #[error("this computer is already set up. Use --new-start to replace the list")]

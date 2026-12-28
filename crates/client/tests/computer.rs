@@ -15,6 +15,17 @@ fn tempdir() -> std::io::Result<TempDir> {
         .permissions(Permissions::from_mode(0o700))
         .tempdir_in("/tmp")
 }
+#[cfg(target_os = "macos")]
+fn isolated_keychain() -> (
+    essorun_client::computer::TestKeychain,
+    essorun_client::computer::TestKeychainGuard,
+) {
+    use essorun_client::computer::{TestKeychain, use_test_keychain};
+    let keychain = TestKeychain::new(Path::new("/tmp")).unwrap();
+    let scope = use_test_keychain(keychain.path());
+    (keychain, scope)
+}
+
 async fn admin(folder: &Path, command: &str) -> BufReader<UnixStream> {
     let mut socket = BufReader::new(
         UnixStream::connect(folder.join("server.sock"))
@@ -37,8 +48,9 @@ async fn line(socket: &mut BufReader<UnixStream>) -> String {
 }
 
 #[tokio::test]
-#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
 async fn setup_checks_words_and_confirms_the_saved_list_after_the_server_disconnects() {
+    #[cfg(target_os = "macos")]
+    let (_keychain, _scope) = isolated_keychain();
     let server_folder = tempdir().unwrap();
     let computer_folder = tempdir().unwrap();
     let server = Server::bind(Config::for_tests(server_folder.path()))
@@ -226,8 +238,9 @@ fn an_open_handle_does_not_lock_out_another_reader() {
 }
 
 #[tokio::test]
-#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
 async fn a_wrong_address_does_not_keep_an_unsent_offer() {
+    #[cfg(target_os = "macos")]
+    let (_keychain, _scope) = isolated_keychain();
     use tokio::net::TcpListener;
 
     let folder = tempdir().unwrap();
@@ -273,8 +286,9 @@ async fn setup_only_generates_words_when_the_server_is_ready_for_the_proposal() 
 }
 
 #[tokio::test]
-#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
 async fn a_cut_after_start_keeps_the_proposal_without_sending_it_again() {
+    #[cfg(target_os = "macos")]
+    let (_keychain, _scope) = isolated_keychain();
     use essorun_connection::{Frame, Kind, Reader, Role, State, login, write};
     use tokio::net::TcpListener;
 
@@ -357,8 +371,9 @@ async fn a_cut_after_start_keeps_the_proposal_without_sending_it_again() {
 }
 
 #[tokio::test]
-#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
 async fn an_offer_with_a_lost_reply_keeps_its_identity_until_forgotten() {
+    #[cfg(target_os = "macos")]
+    let (_keychain, _scope) = isolated_keychain();
     use essorun_connection::{Frame, Kind, Reader, Role, State, login, write};
     use tokio::net::TcpListener;
 

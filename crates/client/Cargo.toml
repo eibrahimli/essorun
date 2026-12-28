@@ -11,6 +11,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-keychain = []
+
 [dependencies]
 essorun-core.workspace = true
 essorun-connection = { path = "../connection" }
@@ -30,6 +33,9 @@ essorun-fake-agent.workspace = true
 essorun-server = { path = "../server" }
 nix.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+essorun-client = { path = ".", features = ["test-keychain"] }
 
 [[test]]
 name = "real_daemon"

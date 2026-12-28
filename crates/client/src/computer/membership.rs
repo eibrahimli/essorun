@@ -703,7 +703,7 @@ fn notice(record: &essorun_core::members::LetIn) -> (Id, [u8; 32], u64) {
     (record.id.clone(), record.signer.to_bytes(), record.number)
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use essorun_connection::{Reader, State, write};
@@ -761,7 +761,7 @@ mod tests {
 
     #[tokio::test]
     async fn interrupted_membership_writes_keep_the_words_and_do_not_repeat_the_change() {
-        tokio::time::timeout(std::time::Duration::from_secs(15), check_interruptions())
+        tokio::time::timeout(std::time::Duration::from_secs(90), check_interruptions())
             .await
             .unwrap();
     }
@@ -773,6 +773,10 @@ mod tests {
             return;
         };
         let folder = std::path::PathBuf::from(folder);
+        #[cfg(target_os = "macos")]
+        let _scope = super::super::use_test_keychain(std::path::Path::new(
+            &std::env::var_os("ESSORUN_TEST_CHECKPOINT_KEYCHAIN").expect("test keychain path"),
+        ));
         let mut reader = Computer::open(&folder).unwrap();
         let (machine, session) = (Id::random(), Id::random());
         for number in 1_u64.. {
@@ -800,6 +804,10 @@ mod tests {
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
             .unwrap();
+        #[cfg(target_os = "macos")]
+        let keychain = super::super::TestKeychain::new(root.path()).unwrap();
+        #[cfg(target_os = "macos")]
+        let _scope = super::super::use_test_keychain(keychain.path());
         let folder = root.path().join("server");
         let server = Server::bind(Config::for_tests(&folder)).await.unwrap();
         let address = server.address().unwrap();
@@ -836,7 +844,10 @@ mod tests {
         });
         started.unwrap();
 
-        let mut checkpoints = tokio::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        #[cfg(target_os = "macos")]
+        command.env("ESSORUN_TEST_CHECKPOINT_KEYCHAIN", keychain.path());
+        let mut checkpoints = command
             .args([
                 "--exact",
                 "computer::membership::tests::checkpoint_writer",

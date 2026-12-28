@@ -391,12 +391,11 @@ fn pair_machine(computer: &Machine, runner: &Machine, address: &str) {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
 fn unpair_asks_before_dropping_an_offline_deletion() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
     let (running, address) = server(&folder, None, false);
-    let computer = Machine::new();
+    let computer = Machine::computer();
     let mut runner = Machine::new();
     runner.start();
     runner.essorun(&["project", "add", "my-app"]).good();
@@ -452,13 +451,11 @@ fn unpair_asks_before_dropping_an_offline_deletion() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
 fn lost_answers_leave_one_result_per_saved_id() {
     check_lost_answers(0..2);
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
 fn more_lost_answers_leave_one_result_per_saved_id() {
     check_lost_answers(2..3);
 }
@@ -473,7 +470,7 @@ fn check_lost_answers(rounds: std::ops::Range<u8>) {
     let folder = root.path().join("server");
     let (_server, address) = server(&folder, None, false);
     let relay = Relay::start(address.parse().unwrap());
-    let computer = Machine::new();
+    let computer = Machine::computer();
     let mut runner = Machine::new();
     runner.start_through(relay.address);
     runner.essorun(&["project", "add", "my-app"]).good();
@@ -656,17 +653,16 @@ fn check_lost_answers(rounds: std::ops::Range<u8>) {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
 fn first_start_pair_remove_and_get_back_in() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
     let (running, address) = server(&folder, None, false);
-    let computer = Machine::new();
+    let computer = Machine::computer();
     let proxy = Relay::start(address.parse().unwrap());
     let mut runner = Machine::new();
     runner.start_through(proxy.address);
     runner.essorun(&["project", "add", "my-app"]).good();
-    let other = Machine::new();
+    let other = Machine::computer();
     let mut local = admin(&folder, "first-start");
     let mut first = Terminal::run(
         &computer,
@@ -1151,7 +1147,7 @@ fn first_start_pair_remove_and_get_back_in() {
     rotate.through("The new recovery words are in use.");
     rotate.finished(true);
 
-    let recovered = Machine::new();
+    let recovered = Machine::computer();
     let mut local = admin(&folder, "new-start");
     let mut wrong = Terminal::run(&recovered, &["setup", "--server", &address, "--with-words"]);
     wrong.through("Enter your 24 recovery words. ");
@@ -1246,12 +1242,11 @@ fn first_start_pair_remove_and_get_back_in() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
 fn recovery_reads_a_lost_machine_from_its_previous_list() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
     let (_server, address) = server(&folder, None, false);
-    let computer = Machine::new();
+    let computer = Machine::computer();
     let runner = Machine::running();
     let mut local = admin(&folder, "first-start");
     let mut setup = Terminal::run(
@@ -1270,7 +1265,7 @@ fn recovery_reads_a_lost_machine_from_its_previous_list() {
             .then_some(())
     });
     drop((runner, computer));
-    let recovered = Machine::new();
+    let recovered = Machine::computer();
     let mut local = admin(&folder, "new-start");
     let mut setup = Terminal::run(&recovered, &["setup", "--server", &address, "--with-words"]);
     setup.through("Enter your 24 recovery words. ");
@@ -1306,12 +1301,11 @@ fn recovery_reads_a_lost_machine_from_its_previous_list() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
 fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
     let (running, address) = server(&folder, None, false);
-    let computer = Machine::new();
+    let computer = Machine::computer();
     let args = ["setup", "--server", &address, "--name", "Office"];
     let mut local = admin(&folder, "first-start");
     let mut first = Terminal::run(&computer, &args);
@@ -1378,7 +1372,7 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
     drop((local, running));
     let (_running, _) = server(&backup, Some(&address), true);
     let mut local = admin(&backup, "new-start");
-    let recovered = Machine::new();
+    let recovered = Machine::computer();
     let mut recovery = Terminal::run(
         &recovered,
         &[
@@ -1399,12 +1393,11 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
 fn moving_address_requires_agreement_and_keeps_the_old_profile_until_success() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
     let (running, address) = server(&folder, None, false);
-    let computer = Machine::new();
+    let computer = Machine::computer();
     let mut local = admin(&folder, "first-start");
     let mut initial = Terminal::run(
         &computer,
@@ -1444,12 +1437,11 @@ fn moving_address_requires_agreement_and_keeps_the_old_profile_until_success() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
 fn a_saved_first_start_can_be_forgotten_after_another_computer_wins() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
     let (running, address) = server(&folder, None, false);
-    let first = Machine::new();
+    let first = Machine::computer();
     let mut local = admin(&folder, "first-start");
     let args = ["setup", "--server", &address, "--name", "First computer"];
     let mut interrupted = Terminal::run(&first, &args);
@@ -1462,7 +1454,7 @@ fn a_saved_first_start_can_be_forgotten_after_another_computer_wins() {
 
     let (_running, _) = server(&folder, Some(&address), false);
     let mut local = admin(&folder, "first-start");
-    let other = Machine::new();
+    let other = Machine::computer();
     let mut setup = Terminal::run(
         &other,
         &["setup", "--server", &address, "--name", "Second computer"],
@@ -1490,7 +1482,6 @@ fn a_saved_first_start_can_be_forgotten_after_another_computer_wins() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "uses the real Keychain")]
 fn killed_membership_tool_keeps_the_same_offer_and_changes() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
@@ -1498,8 +1489,8 @@ fn killed_membership_tool_keeps_the_same_offer_and_changes() {
     let (_server, backend) = server_with_relay(&folder, None, false, Some(relay.address));
     relay.upstream.set(backend.parse().unwrap()).unwrap();
     let address = relay.address.to_string();
-    let owner = Machine::new();
-    let guest = Machine::new();
+    let owner = Machine::computer();
+    let guest = Machine::computer();
     let mut local = admin(&folder, "first-start");
     let mut setup = Terminal::run(&owner, &["setup", "--server", &address, "--name", "Owner"]);
     save_words(&mut setup);
