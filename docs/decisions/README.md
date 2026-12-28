@@ -44,7 +44,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0064](0064-the-vps-alone-cannot-remove-a-phone.md) | The VPS alone cannot remove a phone | Use another device to remove a lost phone completely |
 | [0066](0066-removing-a-job-stops-its-run.md) | Removing a job stops its run | Stop the active run when the user removes its job |
 | [0072](0072-a-phone-cannot-remove-devices.md) | A phone cannot remove other devices | Somebody with an unlocked phone cannot lock the user out |
-| [0077](0077-a-question-waits-after-the-turn.md) | A question waits for the user, also after the agent has finished | A Yes that comes hours later still counts, and a hanging command still ends |
+| [0078](0078-a-question-waits-after-the-turn.md) | A question waits for the user, also after the agent has finished | A Yes that comes hours later still counts, and a hanging command still ends |
 
 ## The apps
 

@@ -1,4 +1,4 @@
-# 0077: A question waits for the user, also after the agent has finished
+# 0078: A question waits for the user, also after the agent has finished
 
 **Status:** accepted, 28 December 2026
 
