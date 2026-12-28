@@ -1,4 +1,4 @@
-# 0075: A failed session is under "Needs you"
+# 0077: A failed session is under "Needs you"
 
 **Status:** accepted, 28 December 2026
 

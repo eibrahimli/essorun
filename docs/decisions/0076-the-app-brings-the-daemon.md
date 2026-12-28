@@ -1,4 +1,4 @@
-# 0074: The Mac app brings the daemon and starts it
+# 0076: The Mac app brings the daemon and starts it
 
 **Status:** accepted, 27 December 2026
 

@@ -98,7 +98,7 @@ These questions came up in the [plan for the Mac app](plans/mac-app.md), which s
 
 - When does a finished or failed job leave "Needs you"? The suggestion is when the user has opened the run, on any device. The daemon has to remember this.
 - How long does a terminal stay open? The suggestion is until the user closes it, its program ends, or the daemon stops. Closing the app does not end it.
-- The Mac app [brings the daemon with it](decisions/0074-the-app-brings-the-daemon.md). Does it bring the command-line tool too? The suggestion is yes, because all three must have the same version.
+- The Mac app [brings the daemon with it](decisions/0076-the-app-brings-the-daemon.md). Does it bring the command-line tool too? The suggestion is yes, because all three must have the same version.
 - Which Macs can use the app? The suggestion is macOS 15 or newer, because that is the oldest one that GitHub offers for tests, and only Apple chips at first.
 
 ## Logo and name
