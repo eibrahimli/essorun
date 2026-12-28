@@ -1,4 +1,4 @@
-# 0078: User messages stand on the right
+# 0079: User messages stand on the right
 
 **Status:** accepted, 28 December 2026
 
