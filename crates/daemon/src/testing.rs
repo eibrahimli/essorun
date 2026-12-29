@@ -55,6 +55,8 @@ pub struct TestSettings {
     pub die_at: Option<String>,
     /// The same, but there our own code has a fault.
     pub fault_at: Option<String>,
+    /// Fail this many queued sends before any text can leave the daemon.
+    pub stop_before_queued_send: u32,
     /// Dial through a test relay while authenticating the real server address.
     pub remote_proxy: Option<std::net::SocketAddr>,
 }
@@ -89,6 +91,13 @@ pub fn point(name: &str) {
         // The signal may need a moment. Nothing may happen in the meantime.
         std::thread::sleep(Duration::from_secs(60));
     }
+}
+
+pub fn stop_before_queued_send() -> bool {
+    static TRIES: AtomicU32 = AtomicU32::new(0);
+    settings().is_some_and(|settings| {
+        TRIES.fetch_add(1, Ordering::Relaxed) < settings.stop_before_queued_send
+    })
 }
 
 impl TestSettings {

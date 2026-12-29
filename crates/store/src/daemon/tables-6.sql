@@ -3,6 +3,9 @@ ALTER TABLE sessions ADD COLUMN queue_version INTEGER NOT NULL DEFAULT 0;
 
 -- A NULL time denotes a normal waiting message, including all older rows.
 ALTER TABLE messages ADD COLUMN queued_at INTEGER;
+-- A queued message can go back to waiting if it certainly never left.
+-- Its first take already wrote a User entry.
+ALTER TABLE messages ADD COLUMN queued_in_history INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE messages ADD COLUMN take_id TEXT;
 ALTER TABLE messages ADD COLUMN taken_at INTEGER;
 -- The receipt keeps the original file list even after its files are reclaimed.

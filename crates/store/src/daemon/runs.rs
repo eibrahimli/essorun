@@ -581,6 +581,7 @@ impl DaemonStore {
             )?;
             let next = Change::because(SessionState::Working, note);
             save_state(db, session, &next.with_run(RunChange::to(step)), at)?;
+            super::queue::clear_empty_pause(db, session)?;
             Ok(Retried::Yes(Box::new(known(db, run)?)))
         })
     }

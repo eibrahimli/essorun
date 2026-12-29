@@ -173,7 +173,7 @@ impl Session {
         };
         self.give_up(message, why, beginning).await?;
         if was_cancelled {
-            self.cancel_finished = Some(Instant::now());
+            self.note_stop_finished();
         }
         Ok(false)
     }
@@ -256,7 +256,7 @@ impl Session {
         };
         self.finish(message, MessageEnd::Done, next).await?;
         if was_cancelled {
-            self.cancel_finished = Some(Instant::now());
+            self.note_stop_finished();
         }
         if !self.debts.is_empty() {
             // `rest` goes on when the disk has space again.

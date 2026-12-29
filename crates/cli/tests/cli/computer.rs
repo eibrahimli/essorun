@@ -1951,7 +1951,7 @@ fn a_lost_take_back_reply_is_recovered_after_the_machine_restarts() {
             return None;
         }
         let queue: serde_json::Value = serde_json::from_str(&listing.out).unwrap();
-        assert_eq!(queue["queue"]["paused"], true);
+        assert_eq!(queue["queue"]["paused"], false);
         Some(())
     });
 

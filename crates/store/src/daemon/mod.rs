@@ -492,13 +492,16 @@ mod tests {
         let copy = copy_number(&store);
         assert!(matches!(
             store.enqueue(&session, &queued, "later", &[], None, Moment(11)),
-            Ok(Said::Queued { paused: true })
+            Ok(Said::Queued { paused: false })
         ));
         let after = store.session(&session).unwrap().unwrap().queue;
         assert_eq!(after.waiting, 1);
-        assert!(after.paused && after.version > before.version);
+        assert!(!after.paused && after.version > before.version);
+        let recovery = store.recover(Moment(12), &|_, _, _| "why".into()).unwrap();
+        assert!(recovery.resume.contains(&session));
+        assert!(store.session(&session).unwrap().unwrap().queue.paused);
         assert!(copy_number(&store) > copy);
-        let ordinary = store.take_message(&session, Moment(12)).unwrap().unwrap();
+        let ordinary = store.take_message(&session, Moment(13)).unwrap().unwrap();
         assert!(!ordinary.receipt.queued);
         assert_eq!(ordinary.text, "two");
         assert_eq!(

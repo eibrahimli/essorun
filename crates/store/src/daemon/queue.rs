@@ -242,6 +242,28 @@ pub(super) fn paused(db: &Connection, key: i64) -> Result<bool> {
     )?)
 }
 
+const HAS_WAITING: &str = "EXISTS (SELECT 1 FROM messages WHERE session = sessions.key
+    AND queued_at IS NOT NULL AND state = 'waiting')";
+
+/// A pause protects work that was already queued when the user began again.
+pub(super) fn clear_empty_pause(db: &Connection, key: i64) -> Result<()> {
+    let sql = format!(
+        "UPDATE sessions SET queue_paused = 0
+        WHERE key = ? AND queue_paused AND NOT {HAS_WAITING}"
+    );
+    db.execute(&sql, [key])?;
+    Ok(())
+}
+
+pub(super) fn recover_pauses(db: &Connection) -> Result<()> {
+    let sql = format!(
+        "UPDATE sessions SET queue_paused = {HAS_WAITING}
+        WHERE queue_paused <> {HAS_WAITING}"
+    );
+    db.execute(&sql, [])?;
+    Ok(())
+}
+
 fn message_files(db: &Connection, message: &Id) -> Result<Vec<QueuedFile>> {
     Ok(attachments::for_message(db, message)?
         .into_iter()

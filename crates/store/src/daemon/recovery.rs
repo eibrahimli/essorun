@@ -33,8 +33,8 @@ use super::{
     Change, DaemonStore, RunChange, Safety, from_word,
     history::{append, close_questions},
     is_active,
-    messages::{beginnings, from_user_waits, ready},
-    runs, save_state, to_id,
+    messages::{beginnings, from_user_waits, ready_ordinary},
+    queue, runs, save_state, to_id,
 };
 use crate::Result;
 
@@ -132,10 +132,6 @@ impl DaemonStore {
     pub fn recover(&mut self, at: Moment, reason: Reason<'_>) -> Result<Recovery> {
         self.change(Safety::OnDisk, |db| {
             let mut recovery = Recovery::default();
-            db.execute(
-                "UPDATE sessions SET queue_paused = 1 WHERE NOT queue_paused",
-                [],
-            )?;
             let sql = "SELECT key, id, state, deleting FROM sessions ORDER BY key";
             let mut all = db.prepare(sql)?;
             let mut rows = all.query([])?;
@@ -160,11 +156,11 @@ impl DaemonStore {
                     }
                 } else if let Some(unknown) = forget_sending(db, key)? {
                     let run = runs::waits_for_user(db, key)?.then_some(&id);
-                    let text = reason(&unknown, &ready(db, key)?, run);
+                    let text = reason(&unknown, &ready_ordinary(db, key)?, run);
                     let next = Change::because(SessionState::Interrupted, text);
                     save_state(db, key, &next, at)?;
                 } else if is_active(state) {
-                    if ready(db, key)?.is_empty() {
+                    if ready_ordinary(db, key)?.is_empty() {
                         save_state(db, key, &Change::to(SessionState::Ready), at)?;
                     } else {
                         let text = RESUMED.into();
@@ -181,6 +177,7 @@ impl DaemonStore {
             while let Some(row) = paused.next()? {
                 recovery.reopen_work.push(to_id(row.get(0)?)?);
             }
+            queue::recover_pauses(db)?;
             Ok(recovery)
         })
     }

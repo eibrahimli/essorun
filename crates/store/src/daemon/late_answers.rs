@@ -101,6 +101,7 @@ impl DaemonStore {
             } else {
                 let message = tell_agent(db, key, &retry_text(&permissions), true, at)?;
                 save_state(db, key, &Change::to(SessionState::Waiting), at)?;
+                super::queue::clear_empty_pause(db, key)?;
                 Some(LateRetry {
                     message,
                     permissions,

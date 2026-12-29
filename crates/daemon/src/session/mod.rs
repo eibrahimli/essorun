@@ -102,7 +102,7 @@ use essorun_store::{
 };
 use tokio::{
     sync::{mpsc, oneshot},
-    time::{Instant, sleep, sleep_until},
+    time::{Duration, Instant, sleep, sleep_until},
 };
 
 use self::{
@@ -215,6 +215,7 @@ pub struct Session {
     hub: Arc<Hub>,
     inbox: mpsc::Receiver<Command>,
     cancel_finished: Option<Instant>,
+    queue_cancel_until: Option<Instant>,
     stop_answers: Vec<Answer>,
     git: Git,
     /// What the agent said and what is not in `debts` yet.
@@ -240,6 +241,12 @@ pub struct Session {
 fn tell(reply: Answer, what: Reply) {
     // The device may be gone. The work is done anyway.
     let _ = reply.send(what);
+}
+
+const QUEUE_CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+fn cancel_keeps_queue(until: Option<Instant>, requested: Instant) -> bool {
+    until.is_some_and(|until| requested <= until)
 }
 
 async fn next_command(
@@ -270,6 +277,7 @@ impl Session {
             hub,
             inbox,
             cancel_finished: None,
+            queue_cancel_until: None,
             stop_answers: Vec::new(),
             git: Git::default(),
             collector: Collector::default(),
@@ -596,7 +604,11 @@ impl Session {
             } => {
                 return self.answer_at_rest_question(question, choice, reply).await;
             }
-            Command::Cancel { wait, reply, .. } => match self.cancel_at_rest(wait).await {
+            Command::Cancel {
+                wait,
+                reply,
+                requested,
+            } => match self.cancel_at_rest(wait, requested).await {
                 Ok(answer) => tell(reply, answer),
                 Err(_) => return Some(Next::End),
             },
@@ -627,12 +639,20 @@ impl Session {
 
     /// Nothing is done now, so this drops the messages that wait. When only the task
     /// of a run waits, the run is over with it.
-    async fn cancel_at_rest(&mut self, wait: bool) -> Result<Reply, Break> {
+    async fn cancel_at_rest(&mut self, wait: bool, requested: Instant) -> Result<Reply, Break> {
+        let keep_queue = !wait && cancel_keeps_queue(self.queue_cancel_until, requested);
+        let waiting = move |store: &mut DaemonStore, id: &Id| {
+            if keep_queue {
+                store.ordinary_waiting(id)
+            } else {
+                store.waiting(id)
+            }
+        };
         if self
             .look_up(|store, id| store.has_late_questions(id))
             .await?
         {
-            let waiting = self.look_up(|store, id| store.waiting(id)).await?;
+            let waiting = self.look_up(waiting).await?;
             let mut text = "You closed the unanswered questions.".to_string();
             if !waiting.is_empty() {
                 text.push(' ');
@@ -652,7 +672,9 @@ impl Session {
             let id = self.id.clone();
             return Ok(self
                 .short_change(move |store| {
-                    store.drop_waiting(&id, &next, Moment::now()).map(|_| ())
+                    store
+                        .drop_waiting(&id, &next, Moment::now(), keep_queue)
+                        .map(|_| ())
                 })
                 .await);
         }
@@ -676,7 +698,7 @@ impl Session {
             let _git_is_done = self.git.lock().await;
             return Ok(stop_reply(stopped));
         }
-        let waiting = self.look_up(|store, id| store.waiting(id)).await?;
+        let waiting = self.look_up(waiting).await?;
         if waiting.is_empty() {
             return Ok(Reply::Done);
         }
@@ -693,9 +715,12 @@ impl Session {
             return stopped.map(stop_reply);
         }
         let run_waits = run.is_some_and(|run| run.info.state == RunState::Interrupted);
-        let from_user = self
-            .look_up(|store, id| store.droppable_from_user(id))
-            .await?;
+        let from_user = if keep_queue {
+            self.waiting_from_user().await?
+        } else {
+            self.look_up(|store, id| store.droppable_from_user(id))
+                .await?
+        };
         let next = if run_waits && self.waiting_from_user().await?.is_empty() {
             let text = "You stopped it before the agent got its task.";
             Change::because(SessionState::Ready, words::dropped(&waiting))
@@ -705,7 +730,11 @@ impl Session {
         };
         let id = self.id.clone();
         Ok(self
-            .short_change(move |store| store.drop_waiting(&id, &next, Moment::now()).map(|_| ()))
+            .short_change(move |store| {
+                store
+                    .drop_waiting(&id, &next, Moment::now(), keep_queue)
+                    .map(|_| ())
+            })
             .await)
     }
 
@@ -780,7 +809,13 @@ impl Session {
             self.reopen_stopped_work().await;
             let _ = self.flush().await;
         }
-        self.cancel_finished = Some(Instant::now());
+        self.note_stop_finished();
+    }
+
+    fn note_stop_finished(&mut self) {
+        let now = Instant::now();
+        self.cancel_finished = Some(now);
+        self.queue_cancel_until = Some(now + QUEUE_CANCEL_GRACE);
     }
 
     async fn pause_queue(&mut self) -> Result<(), Break> {
@@ -1161,20 +1196,29 @@ impl Session {
                 };
                 files = prompt;
             }
-            let prompt = match live.agent.send_turn(&message.text, files).await {
+            #[cfg(debug_assertions)]
+            let agent_stopped = message.receipt.queued && crate::testing::stop_before_queued_send();
+            #[cfg(not(debug_assertions))]
+            let agent_stopped = false;
+            let sent = if agent_stopped {
+                Err(essorun_agent::Error::Stopped {
+                    stderr: String::new(),
+                })
+            } else {
+                live.agent.send_turn(&message.text, files).await
+            };
+            let prompt = match sent {
                 Ok(prompt) => prompt,
                 Err(error) => {
                     // An error means that the text never left us.
                     let message = message.receipt;
-                    let queued = message.queued;
                     self.debts.add(Owed::GiveBack { message }, 0);
                     self.close_agent().await;
+                    point("before-give-back");
                     self.settle_patiently().await?;
+                    point("give-back-saved");
                     // The agent may have ended while it was idle.
-                    if queued
-                        || is_second_try
-                        || !matches!(error, essorun_agent::Error::Stopped { .. })
-                    {
+                    if is_second_try || !matches!(error, essorun_agent::Error::Stopped { .. }) {
                         return Err(Break::Failed(error.to_string()));
                     }
                     is_second_try = true;
@@ -1567,7 +1611,6 @@ async fn at(moment: Option<Instant>) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1609,6 +1652,28 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn cancel_queue_grace_period_uses_the_request_time() {
+        let finished = Instant::now();
+        let deadline = Some(finished + QUEUE_CANCEL_GRACE);
+        assert!(cancel_keeps_queue(
+            deadline,
+            finished - Duration::from_millis(1)
+        ));
+        assert!(cancel_keeps_queue(
+            deadline,
+            finished + Duration::from_millis(300)
+        ));
+        assert!(cancel_keeps_queue(
+            deadline,
+            finished + Duration::from_secs(2)
+        ));
+        assert!(!cancel_keeps_queue(
+            deadline,
+            finished + Duration::from_millis(2001)
+        ));
+    }
 
     #[tokio::test]
     async fn another_cancel_during_reopening_stops_nothing_else() {

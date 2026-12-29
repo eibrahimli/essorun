@@ -8,9 +8,8 @@
 //!
 //! [`DaemonStore::take_message`] is the only way to get a message for the agent.
 //! It writes `sending` first and only takes messages that are `waiting`.
-//! [`DaemonStore::give_back`] can put an ordinary message back when it never
-//! left the daemon. A queued message already has its history entry at that
-//! point and is never taken again.
+//! [`DaemonStore::give_back`] puts a message back only when it certainly never
+//! left the daemon. A queued message keeps its history entry if it is taken again.
 
 use essorun_core::{
     api::{Item, Moment, QueuedFile, RunState, SessionState},
@@ -121,6 +120,7 @@ impl DaemonStore {
                 at,
             )?;
             save_state(db, key, &next, at)?;
+            queue::clear_empty_pause(db, key)?;
             Ok(Said::New)
         })
     }
@@ -169,22 +169,24 @@ impl DaemonStore {
                     (SELECT number FROM messages
                         WHERE session = ?1 AND state = 'waiting' AND ({which}) AND {QUEUE_CAN_SEND}
                         ORDER BY {SEND_ORDER} LIMIT 1)
-                 RETURNING id, text, queued_at IS NOT NULL"
+                 RETURNING id, text, queued_at IS NOT NULL,
+                    queued_at IS NOT NULL AND NOT queued_in_history"
             );
             let taken = db.query_row(&sql, [key], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, bool>(2)?,
+                    row.get::<_, bool>(3)?,
                 ))
             });
             let taken = taken.optional()?;
-            let Some((id, text, queued)) = taken else {
+            let Some((id, text, queued, needs_history)) = taken else {
                 return Ok(None);
             };
             let id = to_id(id)?;
             let files = attachments::for_message(db, &id)?;
-            if queued {
+            if needs_history {
                 history::append(
                     db,
                     key,
@@ -193,6 +195,10 @@ impl DaemonStore {
                         files: files.iter().map(|one| one.info.clone()).collect(),
                     }],
                     at,
+                )?;
+                db.execute(
+                    "UPDATE messages SET queued_in_history = 1 WHERE id = ?",
+                    [id.as_str()],
                 )?;
             }
             save_state(db, key, &Change::to(SessionState::Working), at)?;
@@ -214,15 +220,7 @@ impl DaemonStore {
 
     /// Only for a message that certainly never left the daemon.
     pub fn give_back(&mut self, message: &Receipt) -> Result<()> {
-        self.change(Safety::OnDisk, |db| {
-            if message.queued {
-                // Its User entry is already durable. Never take this row again.
-                queue::set_paused(db, known_key(db, &message.session)?, true)?;
-                leave_sending(db, message, "unknown")
-            } else {
-                leave_sending(db, message, "waiting")
-            }
-        })
+        self.change(Safety::OnDisk, |db| leave_sending(db, message, "waiting"))
     }
 
     /// The turn is over. The last entries, the end of the message and the new
@@ -260,20 +258,31 @@ impl DaemonStore {
         })
     }
 
-    /// The user does not want the waiting messages any more: those that could be
-    /// sent now, or else all. Says how many there were.
-    pub fn drop_waiting(&mut self, session: &Id, next: &Change, at: Moment) -> Result<usize> {
+    /// Drops waiting messages and saves the notice. A repeated Stop can leave
+    /// the queue alone and still drop ordinary waiting messages.
+    pub fn drop_waiting(
+        &mut self,
+        session: &Id,
+        next: &Change,
+        at: Moment,
+        keep_queue: bool,
+    ) -> Result<usize> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
             let ready = which_are_ready(db, key)?;
-            let which = if normal_ready(db, key, ready)?.is_empty() {
+            let which = if ready_ordinary(db, key)?.is_empty() {
                 ALL
             } else {
                 ready
             };
+            let which = if keep_queue {
+                format!("queued_at IS NULL AND ({which})")
+            } else {
+                format!("queued_at IS NOT NULL OR ({which})")
+            };
             let sql = format!(
                 "UPDATE messages SET state = 'dropped'
-                 WHERE session = ?1 AND state = 'waiting' AND (({which}) OR queued_at IS NOT NULL)"
+                 WHERE session = ?1 AND state = 'waiting' AND ({which})"
             );
             let dropped = db.execute(&sql, [key])?;
             save_state(db, key, next, at)?;
@@ -312,6 +321,12 @@ impl DaemonStore {
         key.map_or(Ok(Vec::new()), |key| waiting(&self.db, key, ALL))
     }
 
+    pub fn ordinary_waiting(&self, session: &Id) -> Result<Vec<String>> {
+        key(&self.db, session)?.map_or(Ok(Vec::new()), |key| {
+            waiting(&self.db, key, "queued_at IS NULL")
+        })
+    }
+
     /// The ordinary messages written by the user, for the existing recovery notices.
     pub fn waiting_from_user(&self, session: &Id) -> Result<Vec<String>> {
         let key = key(&self.db, session)?;
@@ -327,15 +342,7 @@ impl DaemonStore {
         let Some(key) = key(&self.db, session)? else {
             return Ok(Vec::new());
         };
-        descriptions(
-            &self.db,
-            key,
-            "waiting",
-            &format!(
-                "queued_at IS NULL AND ({})",
-                which_are_ready(&self.db, key)?
-            ),
-        )
+        ready_ordinary(&self.db, key)
     }
 
     /// The same, but only what goes to the agent now.
@@ -398,12 +405,12 @@ pub(super) fn ready(db: &Connection, key: i64) -> Result<Vec<String>> {
     )
 }
 
-fn normal_ready(db: &Connection, key: i64, which: &str) -> Result<Vec<String>> {
+pub(super) fn ready_ordinary(db: &Connection, key: i64) -> Result<Vec<String>> {
     descriptions(
         db,
         key,
         "waiting",
-        &format!("queued_at IS NULL AND ({which})"),
+        &format!("queued_at IS NULL AND ({})", which_are_ready(db, key)?),
     )
 }
 
