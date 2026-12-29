@@ -617,3 +617,24 @@ fn the_feed_sees_a_run_by_hand_and_continue() {
             .any(|news| matches!(news, News::Job(j) if *j == after))
     );
 }
+
+#[test]
+fn review_returns_the_diff_of_the_requested_session() {
+    let jobs = Jobs::new(None, json!({}));
+    let machine = &jobs.machine;
+    let session = machine.start_session("write new.txt hello");
+    machine.wait_for(&session, SessionState::Ready);
+    let reply = machine.ask(Request::ChangedFiles { session });
+    let Reply::ChangedFiles(files) = reply else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "new.txt");
+    assert!(files[0].patch.as_ref().unwrap().contains("+hello"));
+    assert!(matches!(
+        machine.ask(Request::ChangedFiles {
+            session: Id::random()
+        }),
+        Reply::Problem(Problem::NotFound { .. })
+    ));
+}

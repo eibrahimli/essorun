@@ -3780,3 +3780,48 @@ async fn changed_files_honor_ignore_case() {
         count_matches_status(&project, &linked, false, expected).await;
     }
 }
+
+#[tokio::test]
+async fn review_reads_changes_without_touching_the_index() {
+    needs_fence!();
+    let sample = Sample::alone();
+    let (project, workspace) = sample.workspace(&[]).await;
+    let read = || project.review(&workspace, false);
+    assert!(read().await.unwrap().is_empty());
+    let folder = &workspace.folder;
+    sh(
+        folder,
+        "echo staged > file; git add file; echo later > file; rm sub/file; echo ignored > .env; printf 'a\\0b' > binary; echo new > 'fresh [1]'; git init -q nested; echo hidden > nested/private",
+    );
+    let files = read().await.unwrap();
+    let names: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(names, ["binary", "file", "fresh [1]", "sub/file"]);
+    assert_eq!(files[0].patch, None);
+    assert_eq!((files[1].added, files[1].removed), (1, 1));
+    assert!(files[1].patch.as_ref().unwrap().contains("+later"));
+    assert!(files[2].patch.as_ref().unwrap().contains("+new"));
+    assert!(files[3].patch.as_ref().unwrap().contains("-two"));
+    sh(folder, "test \"$(git show :file)\" = staged");
+    sh(folder, "rm file; ln -s sub/file file; touch empty");
+    let files = read().await.unwrap();
+    let changed = files
+        .iter()
+        .find(|f| f.path == "file")
+        .unwrap()
+        .patch
+        .as_ref()
+        .unwrap();
+    assert!(changed.contains("-one") && changed.contains("+sub/file"));
+    assert_eq!(
+        files
+            .iter()
+            .find(|f| f.path == "empty")
+            .unwrap()
+            .patch
+            .as_deref(),
+        Some("")
+    );
+    sh(folder, "git add 'fresh [1]'; git commit -q -m saved");
+    let files = read().await.unwrap();
+    assert!(files.iter().any(|f| f.path == "fresh [1]"));
+}
