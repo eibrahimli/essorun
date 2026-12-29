@@ -895,6 +895,16 @@ impl Machine {
                         .collect(),
                 )
             }
+            Request::ChangedFiles { session } => {
+                if !self.sessions.contains_key(&session) {
+                    return Ok(Reply::Problem(missing("session", session)));
+                }
+                Reply::ChangedFiles(if session == key(Scene::Login).id {
+                    fixtures::changed_files()
+                } else {
+                    Vec::new()
+                })
+            }
             Request::Read {
                 session,
                 after,

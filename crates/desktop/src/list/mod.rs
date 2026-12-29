@@ -269,7 +269,9 @@ impl List {
     }
 
     fn select_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Tab::Session(key) = self.state.read(cx).tabs().active_part().active() else {
+        let (Tab::Session(key) | Tab::ChangedFiles(key)) =
+            self.state.read(cx).tabs().active_part().active()
+        else {
             self.selected = None;
             return;
         };

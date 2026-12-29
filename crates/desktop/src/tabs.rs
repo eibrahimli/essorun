@@ -15,6 +15,7 @@ pub type PartId = u64;
 #[serde(rename_all = "kebab-case")]
 pub enum Tab {
     Session(Key),
+    ChangedFiles(Key),
     NewSession(Id),
     Project(String),
     Look,
@@ -25,6 +26,7 @@ impl Tab {
     pub fn element_name(&self) -> String {
         match self {
             Self::Session(key) => format!("session-{}-{}", key.machine.0, key.id),
+            Self::ChangedFiles(key) => format!("changes-{}-{}", key.machine.0, key.id),
             Self::NewSession(id) => format!("draft-{id}"),
             Self::Project(name) => format!("project-tab-{name}"),
             Self::Look => "settings-tab".into(),
@@ -571,7 +573,7 @@ impl Tabs {
             .parts()
             .flat_map(|part| &part.tabs)
             .filter_map(|tab| match tab {
-                Tab::Session(key) => Some(key),
+                Tab::Session(key) | Tab::ChangedFiles(key) => Some(key),
                 _ => None,
             })
     }

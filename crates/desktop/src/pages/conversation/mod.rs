@@ -170,7 +170,7 @@ impl ConversationPage {
         }
     }
 
-    fn header(&self, window: &Window, cx: &App) -> impl IntoElement + use<> {
+    fn header(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
         const RIGHT_EDGE: f32 = 10.;
         const TOOL_GAP: f32 = 3.;
         const NAME_GAP: f32 = 4.5;
@@ -191,8 +191,26 @@ impl ConversationPage {
         let terminal = ToolButton::new("terminal", "Terminal", Icon::Terminal)
             .disabled(true)
             .icon_only(compact);
+        use essorun_desktop::tabs::{Axis, Place, Tab};
+        let tab = Tab::ChangedFiles(self.key.clone());
+        let open = self
+            .state
+            .read(cx)
+            .tabs()
+            .tree
+            .parts()
+            .any(|part| part.active() == &tab);
         let changed = ToolButton::new("changed-files", "Changed files", Icon::Files)
-            .disabled(true)
+            .open(open)
+            .on_click(cx.listener(move |page, _, _, cx| {
+                page.state.update(cx, |state, cx| {
+                    let part = state
+                        .tabs()
+                        .location(&Tab::Session(page.key.clone()))
+                        .map_or(state.tabs().active, |(part, _)| part);
+                    state.open_tab(tab.clone(), Place::Split(part, Axis::Right), cx);
+                });
+            }))
             .icon_only(compact);
         let changed = match row.and_then(|row| row.session.changed_files) {
             Some(count) => changed.count(count as usize),

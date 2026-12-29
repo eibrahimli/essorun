@@ -226,6 +226,26 @@ impl AppState {
         self.call(machine, Call::Core(Request::AgentSettings { agent }), cx)
     }
 
+    pub fn changed_files(&self, key: &Key, cx: &Context<Self>) -> Task<Result<Reply>> {
+        self.call(
+            &key.machine,
+            Call::Core(Request::ChangedFiles {
+                session: key.id.clone(),
+            }),
+            cx,
+        )
+    }
+
+    pub fn comment(
+        &mut self,
+        session: Key,
+        line: crate::memory::CommentLine,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_message(DraftKey::Comment(session.clone(), line), session, text, cx);
+    }
+
     pub fn say(&mut self, session: Key, text: String, cx: &mut Context<Self>) {
         self.send_message(DraftKey::Session(session.clone()), session, text, cx);
     }
@@ -246,7 +266,14 @@ impl AppState {
             files: Vec::new(),
             id: id.clone(),
             session: session.id,
-            text: text.clone(),
+            text: match &draft {
+                DraftKey::Comment(_, line) => {
+                    let side = if line.removed { " (removed line)" } else { "" };
+                    let path = line.path.escape_debug();
+                    format!("{path}:{}{side}\n{text}", line.number)
+                }
+                _ => text.clone(),
+            },
         };
         let attempt = Attempt::Message {
             id,
