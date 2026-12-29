@@ -2,7 +2,10 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Write},
     net::SocketAddr,
-    os::{fd::AsFd, unix::net::UnixStream},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
@@ -388,6 +391,114 @@ fn pair_machine(computer: &Machine, runner: &Machine, address: &str) {
             })
             .then_some(())
     });
+}
+
+fn pair_computer(owner: &Machine, joining: &mut Terminal) {
+    joining.through("Enter this code on your connected computer.\r\n");
+    let code = joining.line();
+    joining.through("Compare these words before adding this computer.\r\n");
+    let before = joining.line();
+    let mut adding = Terminal::run(owner, &["add", "computer", &code]);
+    assert!(adding.through("Type yes to add it. ").contains(&before));
+    adding.send("yes");
+    adding.through("Compare these words after adding the device.\r\n");
+    let after = adding.line();
+    adding.finished(true);
+    joining.through("Compare these words after adding this computer.\r\n");
+    assert_eq!(joining.line(), after);
+    joining.through("Type yes to connect this computer. ");
+    joining.send("yes");
+    joining.finished(true);
+}
+
+#[test]
+fn remote_open_drops_piped_answers_during_a_break_and_shows_history_before_eof() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (running, address) = server(&folder, None, false);
+    let computer = Machine::computer();
+    let runner = Machine::running();
+    let mut local = admin(&folder, "first-start");
+    let mut setup = Terminal::run(&computer, &["setup", "--server", &address]);
+    save_words(&mut setup);
+    approve(&mut setup, &mut local);
+    pair_machine(&computer, &runner, &address);
+
+    let session = runner.session("ask-late example.com");
+    eventually("the late question reaches the server", || {
+        let listing = computer.essorun(&["--machine", "Build machine", "list"]);
+        (listing.worked && listing.out.contains(&session[..6])).then_some(())
+    });
+
+    let output_pipe = || {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(22)))
+            .unwrap();
+        (BufReader::new(reader), Stdio::from(OwnedFd::from(writer)))
+    };
+    let (mut output, stdout) = output_pipe();
+    let (mut notices, stderr) = output_pipe();
+    let mut tool = Process(
+        computer
+            .command(&[
+                "--json",
+                "--machine",
+                "Build machine",
+                "open",
+                &session,
+                "--all",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
+            .unwrap(),
+    );
+    loop {
+        let mut line = String::new();
+        assert_ne!(output.read_line(&mut line).unwrap(), 0);
+        assert!(
+            serde_json::from_str::<essorun_core::api::Reply>(&line).is_ok(),
+            "{line}"
+        );
+        if line.contains("You can still answer") {
+            break;
+        }
+    }
+
+    drop(running);
+    assert_eq!(
+        server_line(&mut notices).trim(),
+        "The connection was lost. Trying again."
+    );
+    let mut input = tool.0.stdin.take().unwrap();
+    writeln!(input, "1\n2").unwrap();
+    drop(input);
+    for _ in 0..2 {
+        assert_eq!(
+            server_line(&mut notices).trim(),
+            "Not sent. The connection is lost."
+        );
+    }
+    assert!(tool.0.try_wait().unwrap().is_none());
+    let (_running, _) = server(&folder, Some(&address), false);
+    assert_eq!(server_line(&mut notices).trim(), "The connection is back.");
+    let history: Vec<essorun_core::api::Reply> = output
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    assert!(
+        !history.is_empty(),
+        "the view left before showing history again"
+    );
+    assert!(eventually("the tool exits after EOF", || tool.0.try_wait().unwrap()).success());
+    assert!(
+        !runner
+            .typing(&["--json", "open", &session, "--all"], "")
+            .good()
+            .contains("\"answered\"")
+    );
 }
 
 #[test]
@@ -928,13 +1039,30 @@ fn first_start_pair_remove_and_get_back_in() {
         &["--machine", "Build machine", "open", &session, "--all"],
     );
     watching.through(text);
+    let args = ["--machine", "Build machine", "open", &session, "--all"];
+    let mut leaving = Terminal::run(&computer, &args);
+    leaving.through(text);
+    let mut ctrl_d = Terminal::run(&computer, &args);
+    ctrl_d.through(text);
     drop(running);
     watching.through("The connection was lost. Trying again.");
+    let dropped = "Private message entered during the break";
+    watching.send(dropped);
+    watching.through("Not sent. The connection is lost.");
+    watching.send("/help");
+    watching.through("Type a message and press Enter.");
+    leaving.through("The connection was lost. Trying again.");
+    leaving.send("/leave");
+    leaving.finished(true);
+    ctrl_d.through("The connection was lost. Trying again.");
+    ctrl_d.pty.write_all(b"\x04").unwrap();
+    ctrl_d.finished(true);
     let (typed_while_offline, typed_after) = update.split_at("Private message ".len());
     watching
         .pty
         .write_all(typed_while_offline.as_bytes())
         .unwrap();
+    watching.through(typed_while_offline);
     let backup = root.path().join("older-copies");
     stopped_backup(&folder, &backup);
     let (running, _) = server(&folder, Some(&address), false);
@@ -955,7 +1083,8 @@ fn first_start_pair_remove_and_get_back_in() {
     .unwrap();
     watching.finished(true);
 
-    assert!(runner.settled(&session).contains(update));
+    let history = runner.settled(&session);
+    assert!(history.contains(update) && !history.contains(dropped));
     let lost = "Private message with a lost answer";
     let repeat = essorun_core::id::Id::random();
     proxy.loss.store(1, Ordering::SeqCst);
@@ -1227,21 +1356,7 @@ fn first_start_pair_remove_and_get_back_in() {
             "Second computer",
         ],
     );
-    joining.through("Enter this code on your connected computer.\r\n");
-    let code = joining.line();
-    joining.through("Compare these words before adding this computer.\r\n");
-    let before = joining.line();
-    let mut adding = Terminal::run(&computer, &["add", "computer", &code]);
-    assert!(adding.through("Type yes to add it. ").contains(&before));
-    adding.send("yes");
-    adding.through("Compare these words after adding the device.\r\n");
-    let after = adding.line();
-    adding.finished(true);
-    joining.through("Compare these words after adding this computer.\r\n");
-    assert_eq!(joining.line(), after);
-    joining.through("Type yes to connect this computer. ");
-    joining.send("yes");
-    joining.finished(true);
+    pair_computer(&computer, &mut joining);
     assert!(
         computer
             .essorun(&["devices"])
@@ -1326,12 +1441,8 @@ fn first_start_pair_remove_and_get_back_in() {
     assert!(new != old && new != rotated);
     approve(&mut recovery, &mut local);
     let reason = computer.essorun(&["devices"]).bad();
-    assert!(
-        reason.contains("out of the signed list")
-            || reason.contains("signed lists differ")
-            || reason.contains("did not recognize this computer"),
-        "{reason}"
-    );
+    let join_advice = "If you made a new start on another computer, pair this one again with essorun setup --server <address> --join.";
+    assert!(reason.contains(join_advice), "{reason}");
     assert!(recovered.essorun(&["devices"]).good().contains("Recovered"));
     let former = recovered.essorun(&["machines"]).good();
     let machine_id = former
@@ -1373,6 +1484,15 @@ fn first_start_pair_remove_and_get_back_in() {
             .good()
             .contains("Build machine")
     );
+    let mut joining = Terminal::run(
+        &computer,
+        &["setup", "--server", &address, "--join", "--name", "Office"],
+    );
+    joining.through("Create a new pairing? Type yes to continue. ");
+    joining.send("yes");
+    pair_computer(&recovered, &mut joining);
+    assert!(computer.essorun(&["devices"]).good().contains("Recovered"));
+    assert!(recovered.essorun(&["devices"]).good().contains("Office"));
     let plain = [
         text,
         confidential,

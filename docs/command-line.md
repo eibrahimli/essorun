@@ -78,6 +78,7 @@ essorun --machine "Build machine" start --project <name> --agent codex "Check th
 Essorun shows the last known state and when it changed. Keep `open` running
 to see more entries as they reach the server. Essorun reports gaps and
 changes to history it has already seen.
+If the connection to the server is lost, `open` drops any message or answer you send and tells you it was not sent.
 After a machine leaves the device list, its remaining copies appear under
 “Former machines with copies” in `essorun machines`. Use the old ID or name
 with `list` and `open` to read them, including after getting back in with
@@ -130,7 +131,7 @@ To get back in with your words, open `new-start` on the server and run
 Enter the old words, save and check the new words, and compare the six words
 before approving at the server. If you have the computer with the latest
 saved list, you can use `--new-start` in place of `--with-words`.
-After a new start, pair your other devices and machines again.
+After a new start, [pair your other devices and machines again](#add-a-machine-or-computer).
 
 If setup ends while the server is deciding, run the same command again.
 It checks the saved proposal. If the server does not show it, the tool
