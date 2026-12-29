@@ -156,6 +156,7 @@ fn the_machine_feed_catches_up_and_a_device_can_come_back() {
     );
     assert_eq!(
         machine.ask(Request::Say {
+            queue: false,
             id: Id::random(),
             session: second.clone(),
             text: "say received".into(),

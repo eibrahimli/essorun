@@ -6,7 +6,7 @@ use std::{
 };
 
 use essorun_core::{
-    api::{Problem, Reply, Request, SessionInfo, SessionState},
+    api::{Reply, Request, SessionInfo, SessionState},
     id::Id,
 };
 use tokio::signal::unix::{SignalKind, signal};
@@ -54,6 +54,7 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
         newest,
         shown: after,
         state: SessionState::Ready,
+        queue: Default::default(),
         leave_after: None,
         json: options.json,
         offline: false,
@@ -174,6 +175,7 @@ struct View<'a> {
     /// The number of the last entry on the screen.
     shown: u64,
     state: SessionState,
+    queue: essorun_core::api::QueueSummary,
     /// Leave when this entry was shown and the agent is done.
     leave_after: Option<u64>,
     json: bool,
@@ -220,6 +222,21 @@ impl View<'_> {
             self.shown = through;
             self.newest = self.newest.max(session.newest);
         }
+        if !self.json
+            && self.queue != session.queue
+            && (self.queue.waiting > 0 || session.queue.waiting > 0)
+        {
+            let paused = if session.queue.paused {
+                " (paused)"
+            } else {
+                ""
+            };
+            self.tell(&format!(
+                "Queue{paused}: {} waiting.",
+                session.queue.waiting
+            ));
+        }
+        self.queue = session.queue;
         self.state = session.state;
         if self.shown < session.newest {
             self.state = SessionState::Working;
@@ -262,6 +279,7 @@ impl View<'_> {
                     return Ok(true);
                 }
                 Typed::Message => Request::Say {
+                    queue: false,
                     files: Vec::new(),
                     id: Id::random(),
                     session,
@@ -276,11 +294,8 @@ impl View<'_> {
                 }
                 Ok(true)
             }
-            Err(Trouble::Problem(Problem::Busy)) => {
-                self.tell(
-                    "The agent still works, so your text was not sent. Wait, or stop the agent \
-                     with /cancel.",
-                );
+            Err(error) if error.is_busy() => {
+                self.tell(&self.line.busy_hint(self.session));
                 Ok(true)
             }
             Err(Trouble::Problem(problem)) => {

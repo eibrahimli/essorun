@@ -92,9 +92,11 @@ impl DaemonStore {
             }
 
             let permissions = allowed(db, key)?;
+            let mut go_on = after_no.is_some();
             let retry = if permissions.is_empty() {
                 let ready = Change::to(SessionState::Ready);
                 save_state(db, key, after_no.unwrap_or(&ready), at)?;
+                go_on |= super::queue::ready(db, key)?;
                 None
             } else {
                 let message = tell_agent(db, key, &retry_text(&permissions), true, at)?;
@@ -105,7 +107,7 @@ impl DaemonStore {
                 })
             };
             Ok(LateAnswer::Saved {
-                go_on: retry.is_some() || after_no.is_some(),
+                go_on: retry.is_some() || go_on,
                 retry,
             })
         })

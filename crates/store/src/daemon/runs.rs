@@ -374,6 +374,16 @@ pub(super) fn change(db: &Connection, session: i64, next: &RunChange, at: Moment
         next.message,
         next.retry_files,
     ])?;
+    if matches!(
+        next.state,
+        RunState::Failed | RunState::Interrupted | RunState::Skipped
+    ) || next
+        .outcome
+        .as_ref()
+        .is_some_and(|outcome| outcome.state == RunState::Failed)
+    {
+        super::queue::set_paused(db, session, true)?;
+    }
     if next.state.is_over() {
         // What Essorun itself wanted to tell the agent has no meaning any more.
         // It must not stand before the next message of the user.

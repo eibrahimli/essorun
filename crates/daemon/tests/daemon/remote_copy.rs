@@ -177,6 +177,7 @@ async fn turns(machine: &Machine, phase: &str) -> (Id, Duration) {
         let answer = format!("{phase} {index}");
         assert!(matches!(
             machine.ask(Request::Say {
+                queue: false,
                 session: id.clone(),
                 id: Id::random(),
                 text: format!("say {answer}"),

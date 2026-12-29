@@ -99,6 +99,7 @@ fn row(
     SessionRow {
         session: Session {
             info: SessionInfo {
+                queue: Default::default(),
                 new_worktree: true,
                 id: key.id.clone(),
                 project: "shop".into(),

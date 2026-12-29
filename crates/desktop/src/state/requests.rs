@@ -243,6 +243,7 @@ impl AppState {
             None => Id::random(),
         };
         let request = Request::Say {
+            queue: false,
             files: Vec::new(),
             id: id.clone(),
             session: session.id,

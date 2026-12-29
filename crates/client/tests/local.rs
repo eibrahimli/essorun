@@ -146,6 +146,7 @@ async fn a_request_is_never_repeated_even_with_an_id() {
     checked(async {
         let server = Socket::new();
         let request = Request::Say {
+            queue: false,
             id: Id::random(),
             session: Id::random(),
             text: "once".into(),

@@ -11,6 +11,7 @@ mod limits;
 mod long;
 mod machine;
 mod machine_news;
+mod message_queue;
 mod never_twice;
 mod private;
 mod pull_requests;

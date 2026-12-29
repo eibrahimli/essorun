@@ -172,6 +172,9 @@ impl Session {
             Over::Broken => return Err(Break::Broken),
         };
         self.give_up(message, why, beginning).await?;
+        if was_cancelled {
+            self.cancel_finished = Some(Instant::now());
+        }
         Ok(false)
     }
 
@@ -206,10 +209,13 @@ impl Session {
         end: TurnEnd,
         was_cancelled: bool,
     ) -> Result<bool, Break> {
-        let waiting = self.ready_messages().await?;
+        let waiting = self
+            .look_up(|store, id| store.ready_normal_messages(id))
+            .await?;
         // Only after a good end is the next message still what the user wants.
         let is_good = end == TurnEnd::Done && !was_cancelled;
-        let goes_on = is_good && !waiting.is_empty();
+        let goes_on = is_good
+            && (!waiting.is_empty() || self.look_up(|store, id| store.queue_is_ready(id)).await?);
         let what = match end {
             TurnEnd::Done => "The agent was done before you stopped it.",
             TurnEnd::Cancelled if was_cancelled => "You stopped the agent.",
@@ -225,7 +231,10 @@ impl Session {
         let how = self.what_now().await?;
         let next = match &self.run {
             // Without this line, the two answers would run together.
-            _ if goes_on => Change::because(SessionState::Working, words::is_next(&waiting[0])),
+            _ if goes_on && !waiting.is_empty() => {
+                Change::because(SessionState::Working, words::is_next(&waiting[0]))
+            }
+            _ if goes_on => Change::to(SessionState::Working),
             Some(run) if is_good => Self::after_work(run),
             Some(_) => {
                 let why = match end {
@@ -240,7 +249,15 @@ impl Session {
             None if end == TurnEnd::Done && how.is_empty() => Change::to(state),
             None => Change::because(state, format!("{what}{how}")),
         };
+        let next = if is_good {
+            next
+        } else {
+            next.with_paused_queue()
+        };
         self.finish(message, MessageEnd::Done, next).await?;
+        if was_cancelled {
+            self.cancel_finished = Some(Instant::now());
+        }
         if !self.debts.is_empty() {
             // `rest` goes on when the disk has space again.
             self.goes_on = goes_on;
@@ -334,7 +351,7 @@ impl Session {
                         }
                     }
                 },
-                command = next_command(&mut self.inbox, &mut self.cancel_finished) => match command {
+                command = next_command(&mut self.inbox, self.cancel_finished) => match command {
                     Some(command) => self.answer_during_turn(turn, command).await,
                     None => return Over::Stopping,
                 },
@@ -522,6 +539,8 @@ impl Session {
                     self.save_stop().await;
                 }
                 self.cancel(turn);
+                // The end of the turn saves the pause, even if the disk is
+                // full when the user asks the agent to stop.
                 if wait {
                     self.stop_answers.push(reply);
                 } else {

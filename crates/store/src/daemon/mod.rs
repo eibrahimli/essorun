@@ -25,6 +25,7 @@ mod news;
 pub use news::Mark;
 mod programs;
 mod projects;
+mod queue;
 mod recovery;
 mod remote;
 mod runs;
@@ -50,6 +51,7 @@ pub use late_answers::{LateAnswer, LatePermission, LateRetry};
 pub use messages::{Message, MessageEnd, Receipt, Said};
 pub use programs::Program;
 pub use projects::Removed;
+pub use queue::TakeBack;
 pub use recovery::{Reason, Recovery};
 pub use remote::{Blocked, CopyHead, Pairing};
 pub use runs::{Outcome, Retried, Run, RunChange, Target};
@@ -57,12 +59,13 @@ pub use sessions::{Details, Planned, Started};
 
 /// Each step leads to the next version. A step that was once released is never
 /// changed.
-const STEPS: [&str; 5] = [
+const STEPS: [&str; 6] = [
     include_str!("tables-1.sql"),
     include_str!("tables-2.sql"),
     include_str!("tables-3.sql"),
     include_str!("tables-4.sql"),
     include_str!("tables-5.sql"),
+    include_str!("tables-6.sql"),
 ];
 
 /// The new state of a session, and why.
@@ -74,6 +77,7 @@ pub struct Change {
     /// The step that the run of this session takes at the same moment. Without
     /// it, the run follows the session.
     pub run: Option<Box<RunChange>>,
+    pause_queue: bool,
 }
 
 impl Change {
@@ -89,6 +93,7 @@ impl Change {
             state,
             reason: None,
             run: None,
+            pause_queue: false,
         }
     }
 
@@ -97,6 +102,11 @@ impl Change {
             reason: Some(reason.into()),
             ..Self::to(state)
         }
+    }
+
+    pub fn with_paused_queue(mut self) -> Self {
+        self.pause_queue = true;
+        self
     }
 
     pub fn with_run(mut self, run: RunChange) -> Self {
@@ -229,6 +239,14 @@ fn is_active(state: SessionState) -> bool {
 /// Saves the state, and what it means for the run of this session. An entry in
 /// the history is made only when it is new.
 fn save_state(db: &Connection, key: i64, change: &Change, at: Moment) -> Result<()> {
+    if change.pause_queue
+        || matches!(
+            change.state,
+            SessionState::Failed | SessionState::Interrupted
+        )
+    {
+        queue::set_paused(db, key, true)?;
+    }
     if change.state != SessionState::NeedsYou && late_answers::pending(db, key)? {
         history::close_questions(db, key, at)?;
     }
@@ -412,7 +430,7 @@ mod tests {
             old.execute_batch(FILLED).unwrap();
             drop(old);
             drop(file::open(&file, &STEPS[..version]).unwrap());
-            let new = file::open(&file, &STEPS).unwrap();
+            let new = file::open(&file, &STEPS[..5]).unwrap();
             let records = new
             .query_row(
                 "SELECT count(*) FROM sessions WHERE copy_sent_entry = 0 AND copy_sent_state = 0",
@@ -441,6 +459,127 @@ mod tests {
                 Some("npm test")
             );
         }
+    }
+
+    #[test]
+    fn step_six_preserves_ordinary_waiting_messages_and_counts_queue_changes() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let old = file::open(&file, &STEPS[..3]).unwrap();
+        old.execute_batch(FILLED).unwrap();
+        drop(old);
+        drop(file::open(&file, &STEPS[..5]).unwrap());
+        let mut store = DaemonStore::open(&file).unwrap();
+        let session = to_id("0000000000000002".into()).unwrap();
+        assert_eq!(
+            store.session(&session).unwrap().unwrap().queue,
+            Default::default()
+        );
+        let recovery = store.recover(Moment(10), &|_, _, _| "why".into()).unwrap();
+        assert!(recovery.resume.contains(&session));
+        let queued = Id::random();
+        let before = store.session(&session).unwrap().unwrap().queue;
+        let copy_number = |store: &DaemonStore| -> i64 {
+            store
+                .db
+                .query_row(
+                    "SELECT copy_number FROM sessions WHERE id = ?",
+                    [session.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let copy = copy_number(&store);
+        assert!(matches!(
+            store.enqueue(&session, &queued, "later", &[], None, Moment(11)),
+            Ok(Said::Queued { paused: true })
+        ));
+        let after = store.session(&session).unwrap().unwrap().queue;
+        assert_eq!(after.waiting, 1);
+        assert!(after.paused && after.version > before.version);
+        assert!(copy_number(&store) > copy);
+        let ordinary = store.take_message(&session, Moment(12)).unwrap().unwrap();
+        assert!(!ordinary.receipt.queued);
+        assert_eq!(ordinary.text, "two");
+        assert_eq!(
+            store.queue(&session, None).unwrap().unwrap().messages[0].id,
+            queued
+        );
+    }
+
+    #[test]
+    fn taken_text_and_unused_files_expire_but_the_message_id_still_counts() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let old = file::open(&file, &STEPS[..1]).unwrap();
+        old.execute_batch(FILLED).unwrap();
+        drop(old);
+        let mut store = DaemonStore::open(&file).unwrap();
+        let session = to_id("0000000000000001".into()).unwrap();
+        let (message, request, upload) = (Id::random(), Id::random(), Id::random());
+        store
+            .db
+            .execute(
+                "INSERT INTO attachments(id, name, size, received, created, kind)
+             VALUES (?1, 'notes.txt', 0, 0, 0, ?2)",
+                params![
+                    upload.as_str(),
+                    to_json(&essorun_core::api::FileKind::File).unwrap()
+                ],
+            )
+            .unwrap();
+        let files = [upload.clone()];
+        assert!(matches!(
+            store.enqueue(&session, &message, "editable", &files, None, Moment(5)),
+            Ok(Said::Queued { .. })
+        ));
+        let taken = store
+            .take_back(&session, &request, &message, Moment(10))
+            .unwrap();
+        assert!(matches!(&taken, TakeBack::Taken(reply) if reply.files[0].id == upload));
+        let next = Change::to(SessionState::Working);
+        assert!(matches!(
+            store.say(&session, &message, "editable", &files, &next, Moment(11)),
+            Ok(Said::Again)
+        ));
+        assert!(matches!(
+            store.enqueue(&session, &message, "different", &files, None, Moment(11)),
+            Ok(Said::IdInUse)
+        ));
+        store.expire_taken_messages(Moment(86_400_009)).unwrap();
+        assert_eq!(
+            store
+                .take_back(&session, &request, &message, Moment(86_400_009))
+                .unwrap(),
+            taken
+        );
+        store.expire_taken_messages(Moment(86_400_010)).unwrap();
+        assert_eq!(store.discarded_uploads().unwrap().len(), 1);
+        assert_eq!(
+            store
+                .take_back(&session, &request, &message, Moment(86_400_011))
+                .unwrap(),
+            TakeBack::Gone
+        );
+        assert!(matches!(
+            store.enqueue(
+                &session,
+                &message,
+                "different",
+                &[],
+                None,
+                Moment(86_400_012)
+            ),
+            Ok(Said::Again)
+        ));
+        assert!(
+            store
+                .queue(&session, None)
+                .unwrap()
+                .unwrap()
+                .messages
+                .is_empty()
+        );
     }
 
     #[test]

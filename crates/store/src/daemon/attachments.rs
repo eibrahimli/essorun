@@ -436,12 +436,17 @@ pub(super) fn claim(db: &Connection, message: &Id, ids: &[Id]) -> Result<Vec<Fil
     if ids.iter().collect::<HashSet<_>>().len() != ids.len() {
         return Err(refused("a file can only appear once in a message"));
     }
-    let sql = "SELECT name, size, kind, message IS NOT NULL FROM attachments WHERE id = ?";
+    let sql = "SELECT a.name, a.size, a.kind,
+                      a.message IS NULL OR (old.taken_files IS NOT NULL AND old.session = new.session)
+               FROM attachments a
+               LEFT JOIN messages old ON old.id = a.message
+               JOIN messages new ON new.id = ?2
+               WHERE a.id = ?1 AND NOT a.discarded";
     let mut find = db.prepare_cached(sql)?;
     let mut files = Vec::with_capacity(ids.len());
     for id in ids {
         let row = find
-            .query_row([id.as_str()], |row| {
+            .query_row(params![id.as_str(), message.as_str()], |row| {
                 Ok((
                     row.get(0)?,
                     to_number(row.get(1)?),
@@ -450,10 +455,10 @@ pub(super) fn claim(db: &Connection, message: &Id, ids: &[Id]) -> Result<Vec<Fil
                 ))
             })
             .optional()?;
-        let Some((name, size, Some(kind), used)) = row else {
+        let Some((name, size, Some(kind), available)) = row else {
             return Err(refused("an attached file is missing or is not complete"));
         };
-        if used {
+        if !available {
             return Err(refused("an attached file already belongs to a message"));
         }
         files.push(FileInfo {

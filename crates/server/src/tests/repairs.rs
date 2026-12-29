@@ -427,6 +427,7 @@ pub(super) fn say(members: &Members, machine: &Person, text: String) -> Vec<u8> 
         sent: Moment::now(),
         lifetime_seconds: 600,
         request: Request::Say {
+            queue: false,
             files: Vec::new(),
             id: Id::random(),
             session: Id::random(),

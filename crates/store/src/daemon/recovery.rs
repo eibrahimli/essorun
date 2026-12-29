@@ -132,6 +132,10 @@ impl DaemonStore {
     pub fn recover(&mut self, at: Moment, reason: Reason<'_>) -> Result<Recovery> {
         self.change(Safety::OnDisk, |db| {
             let mut recovery = Recovery::default();
+            db.execute(
+                "UPDATE sessions SET queue_paused = 1 WHERE NOT queue_paused",
+                [],
+            )?;
             let sql = "SELECT key, id, state, deleting FROM sessions ORDER BY key";
             let mut all = db.prepare(sql)?;
             let mut rows = all.query([])?;
@@ -160,9 +164,13 @@ impl DaemonStore {
                     let next = Change::because(SessionState::Interrupted, text);
                     save_state(db, key, &next, at)?;
                 } else if is_active(state) {
-                    let text = RESUMED.into();
-                    append(db, key, &[Item::Notice { text }], at)?;
-                    recovery.resume.push(id);
+                    if ready(db, key)?.is_empty() {
+                        save_state(db, key, &Change::to(SessionState::Ready), at)?;
+                    } else {
+                        let text = RESUMED.into();
+                        append(db, key, &[Item::Notice { text }], at)?;
+                        recovery.resume.push(id);
+                    }
                 }
             }
             let sql = "SELECT sessions.id FROM runs JOIN sessions ON sessions.key = runs.session

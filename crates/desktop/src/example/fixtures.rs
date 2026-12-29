@@ -137,6 +137,7 @@ impl Row {
             .collect();
         Story::new(
             SessionInfo {
+                queue: Default::default(),
                 new_worktree: true,
                 id: id(self.number),
                 project: self.project.into(),

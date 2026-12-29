@@ -32,10 +32,13 @@ pub fn request_class(request: &Request) -> RequestClass<'_> {
         | Runs { .. }
         | Sessions { .. }
         | Read { .. }
+        | Queue { .. }
         | Watch
         | Follow { .. } => return RequestClass::ReadOnly,
         Start(new) => (&new.id, 0),
-        Say { id, .. } | AnswerSaved { id, .. } | RunJob { id, .. } => (id, 0),
+        Say { id, .. } | TakeBack { id, .. } | AnswerSaved { id, .. } | RunJob { id, .. } => {
+            (id, 0)
+        }
         AddJob(job) => (&job.id, 0),
         AddFile { id, offset, .. } => (id, *offset),
         AddProject(_)
@@ -90,6 +93,7 @@ pub struct SavedSummary {
 pub enum SavedKind {
     Start,
     Message,
+    TakeBack,
     Answer,
     AddJob,
     RunJob,
@@ -101,6 +105,7 @@ impl std::fmt::Display for SavedKind {
         out.write_str(match self {
             Self::Start => "start",
             Self::Message => "message",
+            Self::TakeBack => "take back",
             Self::Answer => "answer",
             Self::AddJob => "add job",
             Self::RunJob => "run job",
@@ -194,6 +199,9 @@ pub(super) fn definite_refusal(problem: &Problem) -> bool {
         | Problem::NotAGitProject
         | Problem::Busy
         | Problem::QuestionGone
+        | Problem::QueueFull
+        | Problem::MessageGone
+        | Problem::MessageSending
         | Problem::UnmergedWork { .. }
         | Problem::JobRemovalWarning { .. }
         | Problem::ProjectInUse
@@ -366,6 +374,7 @@ fn preview(request: &Request) -> (SavedKind, &str) {
     match request {
         Request::Start(start) => (SavedKind::Start, &start.message),
         Request::Say { text, .. } => (SavedKind::Message, text),
+        Request::TakeBack { message, .. } => (SavedKind::TakeBack, message.as_str()),
         Request::AnswerSaved { choice, .. } => (SavedKind::Answer, choice),
         Request::AddJob(job) => (SavedKind::AddJob, &job.name),
         Request::RunJob { job, .. } => (SavedKind::RunJob, job.as_str()),
@@ -593,6 +602,20 @@ impl Saved {
             return true;
         };
         match (&saved.record.request, reply) {
+            (
+                Request::Say {
+                    id, queue: true, ..
+                },
+                Reply::Queued { id: saved, .. },
+            ) => id == saved,
+            (
+                Request::TakeBack {
+                    id,
+                    session,
+                    message,
+                },
+                Reply::TakenBack(taken),
+            ) => *id == taken.id && *session == taken.session && *message == taken.message,
             (Request::Start(start), Reply::Session(info)) => info.id == start.id,
             (Request::AddJob(job), Reply::Job(info)) => info.job.id == job.id,
             (Request::RunJob { id, job }, Reply::Run(info)) => info.id == *id && info.job == *job,

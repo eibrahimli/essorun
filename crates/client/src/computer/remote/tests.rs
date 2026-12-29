@@ -150,6 +150,7 @@ impl Fixture {
             self.send(&key, EntryKind::Entry, number, &entry).await;
         }
         let info = SessionInfo {
+            queue: Default::default(),
             id: if wrong_place {
                 Id::random()
             } else {

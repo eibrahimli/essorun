@@ -1,0 +1,618 @@
+use essorun_core::{
+    api::{Item, Problem, Reply, Request, SessionState},
+    id::Id,
+};
+use serde_json::{Value, json};
+
+use crate::machine::{Machine, eventually};
+
+fn ask(machine: &Machine, request: Value) -> Value {
+    let mut device = machine.device();
+    device.send(format!("{request}\n").as_bytes());
+    serde_json::to_value(device.next().expect("a reply")).unwrap()
+}
+
+fn say(session: &Id, id: &Id, text: &str) -> Value {
+    json!({"say": {"session": session, "id": id, "text": text, "queue": true}})
+}
+
+fn enqueue(machine: &Machine, session: &Id, text: &str) -> Id {
+    let id = Id::random();
+    let reply = ask(machine, say(session, &id, text));
+    assert_eq!(reply["queued"]["id"], json!(id), "{reply}");
+    id
+}
+
+fn queue(machine: &Machine, session: &Id) -> Value {
+    ask(machine, json!({"queue": {"session": session}}))["queue"].clone()
+}
+
+fn continue_session(machine: &Machine, session: &Id) {
+    assert_eq!(
+        machine.ask(Request::Continue {
+            session: session.clone()
+        }),
+        Reply::Done,
+    );
+}
+
+#[test]
+fn the_queue_is_separate_from_the_history_and_goes_in_order() {
+    let machine = Machine::running();
+    let session = machine.start_session("ask first");
+    let question = machine.wait_for_question(&session);
+    assert_eq!(
+        machine.try_to_say(&session, "say ordinary"),
+        Reply::Problem(Problem::Busy)
+    );
+    let before = machine.info(&session);
+    let first = enqueue(&machine, &session, "say queued one");
+    let second = enqueue(&machine, &session, "say queued two");
+    assert_eq!(
+        ask(&machine, say(&session, &first, "say queued one"))["queued"]["id"],
+        json!(first),
+    );
+    let mut plain = say(&session, &first, "say queued one");
+    plain["say"].as_object_mut().unwrap().remove("queue");
+    assert_eq!(ask(&machine, plain), json!("done"));
+    let saved = queue(&machine, &session);
+    assert_eq!(saved["messages"][0]["id"], json!(first));
+    assert_eq!(saved["messages"][1]["id"], json!(second));
+    assert_eq!(saved["paused"], false);
+    let after = machine.info(&session);
+    assert_eq!(after.newest, before.newest);
+    let summary = serde_json::to_value(after).unwrap();
+    assert_eq!(summary["queue"]["waiting"], 2);
+    assert_eq!(machine.answer(&session, question, "yes"), Reply::Done);
+    machine.wait_for_word(&session, "text: queued two");
+    assert_eq!(
+        machine.messages(),
+        ["ask first", "say queued one", "say queued two"]
+    );
+    let history = machine.history(&session);
+    let answer = history
+        .iter()
+        .position(|e| matches!(e.item, Item::Answered { .. }))
+        .unwrap();
+    let first = history
+        .iter()
+        .position(|e| matches!(&e.item, Item::User { text, .. } if text == "say queued one"))
+        .unwrap();
+    assert!(answer < first);
+    assert_eq!(queue(&machine, &session)["messages"], json!([]));
+}
+
+#[test]
+fn restart_pauses_at_every_boundary_and_never_resends() {
+    for point in [
+        "done-saved",
+        "before-sending:2",
+        "sending-saved:2",
+        "sent:2",
+        "turn-ended:2",
+        "done-saved:2",
+    ] {
+        let mut machine = Machine::running();
+        machine.stop();
+        machine.start_and_die_at(point);
+        machine.wait_until_answers();
+        let session = machine.start_session("ask first");
+        let question = machine.wait_for_question(&session);
+        enqueue(&machine, &session, "say boundary");
+        enqueue(&machine, &session, "say after boundary");
+        let _ = machine.answer(&session, question, "yes");
+        machine.wait_until_dead();
+        machine.start();
+        let saved = queue(&machine, &session);
+        assert_eq!(saved["paused"], true, "{point}");
+        assert_eq!(
+            saved["messages"].as_array().unwrap().last().unwrap()["text"],
+            "say after boundary",
+            "{point}"
+        );
+        assert!(
+            !machine
+                .messages()
+                .iter()
+                .any(|text| text == "say after boundary"),
+            "{point}"
+        );
+        assert!(
+            !matches!(
+                machine.info(&session).state,
+                SessionState::Preparing | SessionState::Waiting | SessionState::Working
+            ),
+            "{point}"
+        );
+
+        let saved_user = machine
+            .history(&session)
+            .iter()
+            .filter(
+                |entry| matches!(&entry.item, Item::User { text, .. } if text == "say boundary"),
+            )
+            .count();
+        let still_waits = saved["messages"].as_array().unwrap().len() == 2;
+        assert_eq!(saved_user, usize::from(!still_waits), "{point}");
+
+        machine.say(&session, "say only this");
+        machine.wait_for_word(&session, "text: only this");
+        assert_eq!(queue(&machine, &session)["paused"], true, "{point}");
+        let before = machine
+            .messages()
+            .iter()
+            .filter(|text| *text == "say boundary")
+            .count();
+        machine.wait_for(&session, SessionState::Ready);
+        continue_session(&machine, &session);
+        machine.wait_for_word(&session, "text: after boundary");
+        let messages = machine.messages();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|text| *text == "say boundary")
+                .count(),
+            if saved["messages"].as_array().unwrap().len() == 2 {
+                1
+            } else {
+                before
+            },
+            "{point}"
+        );
+        assert!(before <= 1, "{point}");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|text| *text == "say after boundary")
+                .count(),
+            1,
+            "{point}"
+        );
+    }
+}
+
+#[test]
+fn take_back_is_repeatable_and_keeps_the_upload_after_restart() {
+    let mut machine = Machine::running();
+    let session = machine.start_session("ask first");
+    machine.wait_for_question(&session);
+    let file = Id::random();
+    assert_eq!(
+        machine.ask(Request::AddFile {
+            id: file.clone(),
+            name: "notes.txt".into(),
+            size: 1,
+            offset: 0,
+            bytes: "eA==".into(),
+        }),
+        Reply::Done
+    );
+    let message = Id::random();
+    let original = json!({"say": {"session": session, "id": message, "text": "say edit me", "queue": true, "files": [file]}});
+    assert_eq!(
+        ask(&machine, original.clone())["queued"]["id"],
+        json!(message)
+    );
+    let take = json!({"take-back": {"session": session, "message": message, "id": Id::random()}});
+    let reply = ask(&machine, take.clone());
+    assert_eq!(reply["taken-back"]["text"], "say edit me", "{reply}");
+    assert_eq!(reply["taken-back"]["files"][0]["id"], json!(file));
+    machine.restart();
+    assert_eq!(ask(&machine, take), reply);
+    assert_eq!(
+        ask(
+            &machine,
+            json!({"take-back": {"session": session, "message": message, "id": Id::random()}})
+        ),
+        json!({"problem": "message-gone"})
+    );
+    assert_eq!(ask(&machine, original), json!("done"));
+    assert_eq!(queue(&machine, &session)["messages"], json!([]));
+    let new = Id::random();
+    let resent = json!({"say": {"session": session, "id": new, "text": "say edited", "queue": true, "files": [file]}});
+    assert_eq!(ask(&machine, resent)["queued"]["id"], json!(new));
+    let twice = json!({"say": {"session": session, "id": Id::random(), "text": "say again", "queue": true, "files": [file]}});
+    assert!(ask(&machine, twice).get("problem").is_some());
+}
+
+#[test]
+fn a_paused_queue_has_a_limit_and_can_be_dropped_at_rest() {
+    let machine = Machine::running();
+    let session = machine.start_session("ask first");
+    machine.wait_for_question(&session);
+    let first = enqueue(&machine, &session, "say first queued");
+    for i in 1..50 {
+        enqueue(&machine, &session, &format!("say queued {i}"));
+    }
+    let refused = ask(&machine, say(&session, &Id::random(), "say overflow"));
+    assert_eq!(refused, json!({"problem": "queue-full"}));
+    assert_eq!(
+        machine.ask(Request::Cancel {
+            session: session.clone()
+        }),
+        Reply::Done
+    );
+    eventually("the queue is paused", || {
+        (queue(&machine, &session)["paused"] == true).then_some(())
+    });
+    assert_eq!(
+        queue(&machine, &session)["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        50
+    );
+    assert_eq!(
+        machine.ask(Request::Cancel {
+            session: session.clone()
+        }),
+        Reply::Done
+    );
+    assert_eq!(queue(&machine, &session)["messages"], json!([]));
+    assert!(
+        machine
+            .story(&session)
+            .join("\n")
+            .contains("say first queued")
+    );
+    assert_eq!(
+        ask(&machine, say(&session, &first, "say first queued")),
+        json!("done")
+    );
+    assert!(
+        ask(&machine, say(&session, &first, "say another text"))
+            .get("problem")
+            .is_some()
+    );
+}
+
+#[test]
+fn the_last_late_answer_releases_the_queue_with_essoruns_retry_first() {
+    for choice in ["yes", "no"] {
+        let machine = Machine::running();
+        let session = machine.start_session("ask-late example.com");
+        let question = machine.wait_for_question(&session);
+        machine.wait_for_word(&session, "You can still answer");
+        enqueue(&machine, &session, "say after late answer");
+        assert_eq!(machine.answer(&session, question, choice), Reply::Done);
+        machine.wait_for_word(&session, "text: after late answer");
+        let sent = machine.messages();
+        assert_eq!(sent.len(), if choice == "yes" { 3 } else { 2 }, "{sent:?}");
+        if choice == "yes" {
+            assert!(sent[1].starts_with("The user answered after your turn ended."));
+        }
+        assert_eq!(sent.last().unwrap(), "say after late answer");
+    }
+}
+
+#[test]
+fn a_job_publishes_before_the_queue_and_the_queue_is_just_a_talk() {
+    use crate::jobs::{Jobs, pull_request};
+
+    let jobs = Jobs::new(Some("test -f work.txt"), json!({}));
+    let mut job = pull_request("ask work\nwrite work.txt from-work\nsay published answer");
+    job.check = true;
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let machine = &jobs.machine;
+    let question = machine.wait_for_question(&id);
+    enqueue(machine, &id, "write talk.txt from-talk\nsay talk answer");
+    let refused = ask(
+        machine,
+        json!({"say": {
+            "session": id, "id": Id::random(), "text": "with file", "queue": true,
+            "files": [Id::random()],
+        }}),
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("job cannot have attached files"),
+        "{refused}"
+    );
+    assert_eq!(machine.answer(&id, question, "yes"), Reply::Done);
+    let run = jobs.over(&job);
+    assert!(run.pull_request.is_some(), "{run:?}");
+    machine.wait_for_word(&id, "text: talk answer");
+    assert!(machine.info(&id).workspace.join("talk.txt").is_file());
+    assert!(jobs.files(&run).iter().all(|file| file != "talk.txt"));
+    assert!(!jobs.read("pull-text").contains("talk answer"));
+}
+
+#[test]
+fn a_crashed_agent_pauses_the_queue_and_a_normal_say_leaves_it_paused() {
+    let machine = Machine::running();
+    let session = machine.start_session("ask first\ncrash");
+    let question = machine.wait_for_question(&session);
+    enqueue(&machine, &session, "say after crash");
+    assert_eq!(machine.answer(&session, question, "yes"), Reply::Done);
+    machine.wait_for(&session, SessionState::Interrupted);
+    let new = Id::random();
+    assert_eq!(
+        ask(&machine, say(&session, &new, "say after first in queue"))["queued"]["paused"],
+        true
+    );
+    machine.say(&session, "say by itself");
+    machine.wait_for(&session, SessionState::Ready);
+    assert_eq!(machine.messages(), ["ask first | crash", "say by itself"]);
+    assert_eq!(
+        machine.ask(Request::Archive {
+            session: session.clone()
+        }),
+        Reply::Done
+    );
+    assert!(machine.info(&session).archived);
+    assert_eq!(queue(&machine, &session)["paused"], true);
+    continue_session(&machine, &session);
+    machine.wait_for_word(&session, "text: after first in queue");
+    assert_eq!(
+        &machine.messages()[2..],
+        ["say after crash", "say after first in queue"]
+    );
+    machine.wait_for(&session, SessionState::Ready);
+    let immediate = Id::random();
+    assert_eq!(
+        ask(&machine, say(&session, &immediate, "say at rest")),
+        json!("done")
+    );
+    machine.wait_for_word(&session, "text: at rest");
+    let take = ask(
+        &machine,
+        json!({"take-back": {
+            "id": Id::random(), "session": session, "message": immediate
+        }}),
+    );
+    assert_eq!(take, json!({"problem": "message-sending"}));
+    assert_eq!(
+        ask(&machine, say(&session, &immediate, "say at rest")),
+        json!("done")
+    );
+    machine.wait_for(&session, SessionState::Ready);
+    machine.say(&session, "ask before delete");
+    machine.wait_for_question(&session);
+    enqueue(&machine, &session, "say delete this queued text");
+    assert_eq!(
+        machine.ask(Request::Delete {
+            session: session.clone(),
+            anyway: true
+        }),
+        Reply::Done
+    );
+    assert!(
+        ask(&machine, json!({"queue": {"session": session}}))
+            .get("problem")
+            .is_some()
+    );
+}
+
+#[test]
+fn follow_and_watch_report_queue_changes_without_new_history() {
+    use essorun_core::api::News;
+
+    let machine = Machine::running();
+    let session = machine.start_session("ask first");
+    machine.wait_for_question(&session);
+    let initial = machine.info(&session);
+    let mut follow = machine.device().follow(&session, initial.newest);
+    assert!(matches!(follow.next(), Some(Reply::History { .. })));
+    let mut watch = machine.device();
+    watch.send(b"\"watch\"\n");
+    while watch.next().expect("the Watch snapshot stays open") != Reply::News(News::SnapshotDone) {}
+
+    let id = enqueue(&machine, &session, "say waiting");
+    let Some(Reply::History {
+        session: updated,
+        entries,
+    }) = follow.next()
+    else {
+        panic!("no Follow update");
+    };
+    assert!(entries.is_empty());
+    assert_eq!(updated.queue.waiting, 1);
+    assert!(updated.queue.version > initial.queue.version);
+    loop {
+        if let Reply::News(News::Session(row)) = watch.next().expect("the Watch stream stays open")
+            && row.info.id == session
+            && row.info.queue.waiting == 1
+        {
+            assert_eq!(row.info.queue, updated.queue);
+            break;
+        }
+    }
+
+    assert_eq!(
+        ask(
+            &machine,
+            json!({"take-back": {
+                "id": Id::random(), "session": session, "message": id,
+            }})
+        )["taken-back"]["message"],
+        json!(id)
+    );
+    let Some(Reply::History {
+        session: taken,
+        entries,
+    }) = follow.next()
+    else {
+        panic!("no Follow update after take-back");
+    };
+    assert!(entries.is_empty());
+    assert_eq!(taken.queue.waiting, 0);
+    assert!(taken.queue.version > updated.queue.version);
+}
+
+#[test]
+fn a_large_queue_can_be_read_one_page_at_a_time() {
+    let machine = Machine::running();
+    let session = machine.start_session("ask first");
+    machine.wait_for_question(&session);
+    let text = "\u{1}".repeat(1024 * 1024);
+    let ids: Vec<_> = (0..3).map(|_| enqueue(&machine, &session, &text)).collect();
+    let page = queue(&machine, &session);
+    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(page["next"], json!(ids[1]));
+    let last = ask(
+        &machine,
+        json!({"queue": {"session": session, "after": ids[1]}}),
+    );
+    let last = &last["queue"];
+    assert_eq!(last["version"], page["version"]);
+    assert_eq!(last["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(last["messages"][0]["id"], json!(ids[2]));
+    assert_eq!(last["messages"][0]["text"].as_str(), Some(text.as_str()));
+}
+
+#[test]
+fn a_cancelled_turn_after_a_refused_permission_pauses_the_queue() {
+    let mut machine = Machine::new();
+    machine.set_agent_behind(
+        r#""$@" | sed -u 's/"stopReason":"end_turn"/"stopReason":"cancelled"/g'"#,
+    );
+    machine.start();
+    machine.add_project();
+    let session = machine.start_session("ask first");
+    let question = machine.wait_for_question(&session);
+    enqueue(&machine, &session, "say after refusal");
+    assert_eq!(machine.answer(&session, question, "no"), Reply::Done);
+    machine.wait_for(&session, SessionState::Ready);
+    let saved = queue(&machine, &session);
+    assert_eq!(saved["paused"], true);
+    assert_eq!(saved["messages"][0]["text"], "say after refusal");
+    assert_eq!(machine.messages(), ["ask first"]);
+}
+
+#[test]
+fn a_failed_job_can_be_retried_without_releasing_its_queue() {
+    use crate::jobs::{Jobs, pull_request};
+
+    let jobs = Jobs::new(None, json!({}));
+    jobs.write("gh-says", "temporarily unavailable");
+    let job = pull_request("ask work\nwrite work.txt from-work");
+    jobs.add(&job);
+    let session = jobs.run_now(&job);
+    let machine = &jobs.machine;
+    let question = machine.wait_for_question(&session);
+    enqueue(machine, &session, "say after retry");
+    assert_eq!(machine.answer(&session, question, "yes"), Reply::Done);
+    let failed = jobs.over(&job);
+    assert_eq!(failed.state, essorun_core::api::RunState::Failed);
+    assert_eq!(queue(machine, &session)["paused"], true);
+    std::fs::remove_file(machine.home().join("gh-says")).unwrap();
+    assert!(matches!(jobs.retry(&failed), Reply::Run(_)));
+    jobs.wait_for(&job, essorun_core::api::RunState::FinishedNotChecked);
+    assert_eq!(
+        queue(machine, &session)["messages"][0]["text"],
+        "say after retry"
+    );
+    assert_eq!(queue(machine, &session)["paused"], true);
+    assert_eq!(machine.messages().len(), 1);
+    continue_session(machine, &session);
+    machine.wait_for_word(&session, "text: after retry");
+    assert_eq!(machine.messages().len(), 2);
+}
+
+#[test]
+fn setup_and_waiting_for_a_place_keep_queued_messages_off_the_agent() {
+    let machine = Machine::with_limits(json!({"working": 1}));
+    let busy = machine.start_session("say working\nwait 60000");
+    machine.wait_for_word(&busy, "text: working");
+    let gate = machine.home().join("release-setup");
+    let mut project = machine.project_settings();
+    project.name = "slow".into();
+    project.setup = Some(format!(
+        "touch setup-started; while [ ! -e '{}' ]; do sleep 0.1; done",
+        gate.display(),
+    ));
+    assert_eq!(machine.ask(Request::AddProject(project)), Reply::Done);
+    let mut start = machine.new_session("ask first");
+    start.project = "slow".into();
+    let session = start.id.clone();
+    assert!(matches!(
+        machine.ask(Request::Start(start)),
+        Reply::Session(_)
+    ));
+    let work = machine.info(&session).workspace;
+    eventually("setup is still running", || {
+        work.join("setup-started").exists().then_some(())
+    });
+    assert_eq!(machine.info(&session).state, SessionState::Preparing);
+    enqueue(&machine, &session, "say from setup");
+    std::fs::write(gate, "").unwrap();
+    machine.wait_for(&session, SessionState::Waiting);
+    enqueue(&machine, &session, "say from waiting");
+    assert_eq!(
+        machine.ask(Request::Set {
+            session: session.clone(),
+            setting: "model".into(),
+            value: "large".into(),
+        }),
+        Reply::Done
+    );
+    assert_eq!(machine.messages().len(), 1);
+    assert_eq!(machine.ask(Request::Cancel { session: busy }), Reply::Done);
+    let question = machine.wait_for_question(&session);
+    assert_eq!(machine.answer(&session, question, "yes"), Reply::Done);
+    machine.wait_for_word(&session, "text: from waiting");
+    assert_eq!(
+        &machine.messages()[2..],
+        ["say from setup", "say from waiting"]
+    );
+
+    let db = essorun_store::daemon::DaemonStore::open_to_read(
+        &machine.folder().join("private/daemon.db"),
+    )
+    .unwrap();
+    let conversation = db.details(&session).unwrap().unwrap().conversation.unwrap();
+    let state: Value = serde_json::from_slice(
+        &std::fs::read(machine.fake().join(format!("{conversation}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["model"], "large");
+}
+
+#[test]
+fn two_cancels_while_the_agent_is_stopping_leave_a_paused_queue() {
+    let machine = Machine::with_limits(json!({"cancel": 10000}));
+    let release = machine.home().join("release-turn");
+    let session = machine.start_session(&format!(
+        "run while [ ! -e '{}' ]; do sleep 0.1; done",
+        release.display(),
+    ));
+    machine.wait_for_word(&session, "release-turn");
+    enqueue(&machine, &session, "say still waiting");
+    let cancel = Request::Cancel {
+        session: session.clone(),
+    };
+    assert_eq!(machine.ask(cancel.clone()), Reply::Done);
+    assert_eq!(machine.ask(cancel.clone()), Reply::Done);
+    std::fs::write(release, "").unwrap();
+    machine.wait_for(&session, SessionState::Ready);
+    let waiting = queue(&machine, &session);
+    assert_eq!(waiting["paused"], true);
+    assert_eq!(waiting["messages"][0]["text"], "say still waiting");
+    assert_eq!(machine.ask(cancel), Reply::Done);
+    assert_eq!(queue(&machine, &session)["messages"], json!([]));
+}
+
+#[test]
+fn an_agent_that_cannot_start_leaves_the_queue_paused() {
+    let mut machine = Machine::new();
+    let release = machine.home().join("release-agent");
+    machine.set_agent_behind(&format!(
+        r#"while [ ! -e '{}' ]; do sleep 0.1; done; exec "$@" --signed-out"#,
+        release.display(),
+    ));
+    machine.start();
+    machine.add_project();
+    let session = machine.start_session("say first");
+    machine.wait_for(&session, SessionState::Working);
+    enqueue(&machine, &session, "say after first");
+    std::fs::write(release, "").unwrap();
+    machine.wait_for(&session, SessionState::Failed);
+    assert_eq!(queue(&machine, &session)["paused"], true);
+    assert_eq!(
+        queue(&machine, &session)["messages"][0]["text"],
+        "say after first"
+    );
+    assert!(machine.messages().is_empty());
+}

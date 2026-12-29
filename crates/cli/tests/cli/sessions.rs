@@ -556,3 +556,46 @@ fn a_busy_session_is_checked_before_files_are_uploaded() {
         0
     );
 }
+
+#[test]
+fn the_queue_can_be_seen_and_edited_from_the_command_line() {
+    let machine = Machine::running();
+    let session = machine.session("ask keep working");
+    machine.settled(&session);
+    let busy = machine.essorun(&["say", &session, "say hello"]).bad();
+    assert!(
+        busy.contains("essorun say") && busy.contains("--queue"),
+        "{busy}"
+    );
+    let file = machine.home().join("notes.txt");
+    std::fs::write(&file, "notes").unwrap();
+    let saved = machine
+        .essorun(&[
+            "say",
+            &session,
+            "--queue",
+            "say edit me",
+            "--file",
+            file.to_str().unwrap(),
+        ])
+        .good();
+    assert!(
+        saved.contains("Saved. It goes to the agent when the work is done."),
+        "{saved}"
+    );
+    let listed = machine.json(&["queue", &session]);
+    let row = &listed["queue"]["messages"][0];
+    let id = row["id"].as_str().unwrap();
+    assert_eq!(row["text"], "say edit me");
+    assert_eq!(row["files"][0]["info"]["name"], "notes.txt");
+    let taken = machine
+        .essorun(&["queue", &session, "--take-back", &id[..6]])
+        .good();
+    for word in ["say edit me", "notes.txt", "out of the queue", "--file"] {
+        assert!(taken.contains(word), "{taken}");
+    }
+    assert_eq!(
+        machine.json(&["queue", &session])["queue"]["messages"],
+        serde_json::json!([])
+    );
+}
