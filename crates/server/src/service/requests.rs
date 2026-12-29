@@ -165,7 +165,7 @@ impl Service {
                     Some(data(online))
                 }
                 (Access::Unknown, Offer) => {
-                    self.offer(signer, self.sockets[&peer].group(), frame.body)?;
+                    self.offer(signer, self.sockets[&peer].group, frame.body)?;
                     Some(done())
                 }
                 (Access::Device(_), TakeOffer | PairWelcome) => Some(self.welcome(signer, frame)?),
@@ -461,7 +461,7 @@ impl Service {
         let mut fields = Fields::new(&body);
         let slot = fields.id()?;
         let offer = fields.rest();
-        if !self.pair_bytes(offer) {
+        if body.len() > wire::PAIR || !self.pair_bytes(offer) {
             return Err(Problem::Invalid);
         }
         let now = Instant::now();
@@ -478,20 +478,18 @@ impl Service {
             .values()
             .filter(|pair| pair.owner == signer)
             .count();
-        if self.pairs.len() >= limits::PAIRS
-            || own >= limits::PAIRS_PER_SIGNER
-            || self
-                .pairs
-                .values()
-                .filter(|pair| pair.address == address)
-                .count()
-                >= limits::PAIRS_PER_ADDRESS
-        {
+        if own >= limits::PAIRS_PER_SIGNER {
             return Err(Problem::Busy);
         }
+        if self.pairs.len() >= limits::PAIRS {
+            let old = pairing_victim(&self.pairs).ok_or(Problem::Busy)?;
+            self.pairs.remove(&old);
+        }
+        let placed = self.next();
         self.pairs.insert(
             slot,
             Pair {
+                placed,
                 owner: signer,
                 until: now + limits::PAIR_LIFE,
                 offer: offer.to_vec(),
@@ -514,7 +512,7 @@ impl Service {
         let read = frame.kind == Kind::TakeOffer;
         if read {
             fields.end()?;
-        } else if !self.pair_bytes(welcome) {
+        } else if frame.body.len() > wire::PAIR || !self.pair_bytes(welcome) {
             return Err(Problem::Invalid);
         }
         let pair = self
@@ -744,7 +742,7 @@ fn computer(state: &ServerState, signer: Signer) -> bool {
     device_kind(state, signer) == Ok(MemberKind::Computer)
 }
 
-fn device_kind(state: &ServerState, signer: Signer) -> Result<MemberKind, Problem> {
+pub(super) fn device_kind(state: &ServerState, signer: Signer) -> Result<MemberKind, Problem> {
     state
         .head()
         .devices()
@@ -792,4 +790,16 @@ fn refused(error: Refused) -> Problem {
 fn letter(bytes: &[u8]) -> bool {
     // Core sealed box version, ephemeral public key, and authentication tag.
     bytes.first() == Some(&1) && bytes.len() > 1 + 32 + 16
+}
+
+fn pairing_victim(pairs: &HashMap<Id, Pair>) -> Option<Id> {
+    let mut groups = HashMap::<_, usize>::new();
+    for pair in pairs.values() {
+        *groups.entry(pair.address).or_default() += 1;
+    }
+    pairs
+        .iter()
+        .filter(|(_, pair)| pair.device.is_none())
+        .min_by_key(|(_, pair)| (std::cmp::Reverse(groups[&pair.address]), pair.placed))
+        .map(|(slot, _)| slot.clone())
 }

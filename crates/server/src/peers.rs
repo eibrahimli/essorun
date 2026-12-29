@@ -175,8 +175,8 @@ async fn talk(
     stream.set_nodelay(true)?;
     let called = test_relay.unwrap_or(stream.local_addr()?);
     let (read, mut send) = stream.into_split();
-    let mut read = Reader::new(read);
-    let access = timeout(wire::LOGIN, async {
+    let mut read = Reader::with_frame_timeout(read);
+    let accepted = timeout(wire::LOGIN, async {
         let challenge = login::challenge()?;
         let mut greeting = login::VERSION.to_be_bytes().to_vec();
         greeting.extend_from_slice(&challenge);
@@ -196,19 +196,26 @@ async fn talk(
             return Err(Error::Invalid);
         }
         let proof = &proof.body[2..];
-        let verified = login::check(proof, &challenge, version, called);
+        let claimed = login::signer(proof).ok();
         let pause = guard
             .service
             .lock()
             .unwrap()
-            .proof_delay(guard.peer, verified.as_ref().ok().copied());
-        let Some(pause) = pause else {
-            return Err(Error::Invalid);
-        };
+            .proof_delay(guard.peer, claimed)
+            .ok_or(Error::Invalid)?;
         if !pause.is_zero() {
             sleep(pause).await;
         }
-        let signer = verified?;
+        let signer = login::check(proof, &challenge, version, called)?;
+        let pause = guard
+            .service
+            .lock()
+            .unwrap()
+            .verified_delay(guard.peer, signer)
+            .ok_or(Error::Invalid)?;
+        if !pause.is_zero() {
+            sleep(pause).await;
+        }
         let (out, inbox) = Outbox::new();
         let access = guard
             .service
@@ -219,15 +226,22 @@ async fn talk(
         Ok::<_, Error>((access, inbox))
     })
     .await
-    .map_err(|_| Error::Timeout)??;
-    let (access, inbox) = access;
+    .map_err(|_| Error::Timeout)
+    .and_then(|result| result);
+    let (access, inbox) = match accepted {
+        Ok(accepted) => accepted,
+        Err(error) => {
+            guard.service.lock().unwrap().refused_login(guard.peer);
+            return Err(error);
+        }
+    };
     let Inbox {
         control,
         replies,
         news,
         mut close,
     } = inbox;
-    let receive = read_messages(guard, read);
+    let receive = read_messages(guard, read, access.known());
     let partial = AtomicBool::new(false);
     let mut output = FencedWriter {
         peer: guard,
@@ -262,7 +276,14 @@ async fn talk(
 async fn read_messages(
     guard: &PeerGuard,
     mut reader: Reader<impl AsyncRead + Unpin>,
+    known: bool,
 ) -> Result<(), Error> {
+    let rate = if known {
+        limits::MEMBER_MESSAGES
+    } else {
+        limits::STRANGER_MESSAGES
+    };
+    let mut budget = limits::Bucket::new();
     loop {
         let state = guard
             .service
@@ -271,6 +292,9 @@ async fn read_messages(
             .read_state(guard.peer)
             .ok_or(Error::Invalid)?;
         let frame = reader.read(state).await?;
+        while let Err(wait) = budget.take(Instant::now(), rate) {
+            sleep(wait).await;
+        }
         if !guard.service.lock().unwrap().handle(guard.peer, frame) {
             return Ok(());
         }
@@ -435,5 +459,75 @@ impl Outbox {
 impl Inbox {
     fn take_reply(&mut self) -> Option<Frame> {
         self.replies.try_recv().ok().map(|pending| pending.frame)
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+    use essorun_core::{
+        devices::{DeviceList, Kind as MemberKind, Known},
+        id::Id,
+        keys::DeviceKeys,
+        members::ServerState,
+        name::Name,
+        recovery::RecoveryKey,
+    };
+    use tokio::{io::AsyncWriteExt, time::advance};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_is_read_then_a_known_device_waits_with_the_service_unlocked() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut db = crate::Db::open(folder.path()).unwrap();
+        let keys = DeviceKeys::random();
+        let owner = Known {
+            id: Id::random(),
+            device: keys.id(),
+            kind: MemberKind::Computer,
+            name: Name::new("Owner").unwrap(),
+        };
+        let first = DeviceList::start(&owner, &keys.signing, &RecoveryKey::random()).unwrap();
+        let state = ServerState::start(&first.to_bytes()).unwrap();
+        db.save_members(&state, true, true).unwrap();
+        let service = Arc::new(Mutex::new(crate::Service::load(db).unwrap()));
+        let (peer, _close) = service
+            .lock()
+            .unwrap()
+            .accept([10, 0, 0, 1].into())
+            .unwrap();
+        let (out, mut reply) = Outbox::recorded();
+        let access = service
+            .lock()
+            .unwrap()
+            .attach(peer, keys.id().signer, out)
+            .unwrap();
+        assert_eq!(access.role(), essorun_connection::Role::Device);
+        let (mut send, read) = tokio::io::duplex(4096);
+        let guard = PeerGuard {
+            service: service.clone(),
+            peer,
+        };
+        let task =
+            tokio::spawn(async move { read_messages(&guard, Reader::new(read), true).await });
+        let pong = [0, 0, 0, 1, Kind::Pong as u8];
+        let presence = Frame::empty(Kind::Presence);
+        for _ in 0..255 {
+            send.write_all(&pong).await.unwrap();
+        }
+        write(&mut send, &presence).await.unwrap();
+        sleep(std::time::Duration::from_millis(1)).await;
+        assert_eq!(reply().unwrap().kind, Kind::Data);
+        for _ in 0..16 {
+            send.write_all(&pong).await.unwrap();
+        }
+        write(&mut send, &presence).await.unwrap();
+        sleep(std::time::Duration::from_millis(1)).await;
+        assert!(reply().is_none());
+        assert!(service.try_lock().unwrap().read_state(peer).is_some());
+        advance(std::time::Duration::from_secs(1)).await;
+        sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(reply().unwrap().kind, Kind::Data);
+        task.abort();
+        let _ = task.await;
     }
 }

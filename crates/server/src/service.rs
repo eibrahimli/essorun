@@ -1,12 +1,13 @@
 //! Owns the live roles and transitions. No socket operation waits in this lock.
 
+mod admission;
 mod requests;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     net::IpAddr,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use essorun_connection::{Frame, Kind, Problem, Role, State, limits as wire, login};
@@ -16,7 +17,12 @@ use essorun_core::{
     keys::Signer,
     members::{Role as CoreRole, ServerState},
 };
-use tokio::sync::{mpsc, watch};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
+
+use self::admission::{Admission, Pool, Socket, address_group, canonical_address, place};
 
 use crate::{db::Db, limits, peers::Outbox};
 
@@ -42,6 +48,10 @@ impl Access {
         }
     }
 
+    pub fn known(&self) -> bool {
+        matches!(self, Self::Device(_) | Self::Machine(_))
+    }
+
     fn from(state: Option<&ServerState>, signer: Signer) -> Self {
         match state.and_then(|state| state.role(signer)) {
             None => Self::Unknown,
@@ -54,39 +64,35 @@ impl Access {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Phone,
+    Machine,
+    Computer,
+}
+
+impl Rank {
+    fn share(self) -> usize {
+        match self {
+            Self::Phone => limits::PHONE_CONNECTIONS,
+            Self::Machine => 1,
+            Self::Computer => limits::COMPUTER_CONNECTIONS,
+        }
+    }
+}
+
 struct Peer {
     signer: Signer,
     access: Access,
+    rank: Option<Rank>,
     out: Outbox,
     setup: Option<u64>,
+    since: Instant,
     confirmed: Option<[u8; 32]>,
 }
 
-struct Socket {
-    address: IpAddr,
-    known: bool,
-    _close: watch::Sender<()>,
-}
-
-impl Socket {
-    fn group(&self) -> IpAddr {
-        address_group(self.address)
-    }
-}
-
-fn address_group(address: IpAddr) -> IpAddr {
-    match address {
-        IpAddr::V4(ip) if ip.is_loopback() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        _ => address,
-    }
-}
-
-struct Attempts {
-    at: Instant,
-    count: u8,
-}
-
 struct Pair {
+    placed: u64,
     owner: Signer,
     device: Option<Signer>,
     until: Instant,
@@ -142,7 +148,7 @@ pub(crate) struct Service {
     serial: u64,
     sockets: HashMap<u64, Socket>,
     peers: HashMap<u64, Peer>,
-    strangers: HashMap<IpAddr, Attempts>,
+    admission: Admission,
     word_try: Option<Instant>,
     let_in_try: Option<Instant>,
     pairs: HashMap<Id, Pair>,
@@ -161,7 +167,7 @@ impl Service {
             serial: 0,
             sockets: HashMap::new(),
             peers: HashMap::new(),
-            strangers: HashMap::new(),
+            admission: Admission::new(),
             word_try: None,
             let_in_try: None,
             pairs: HashMap::new(),
@@ -177,42 +183,35 @@ impl Service {
     }
 
     pub fn accept(&mut self, address: IpAddr) -> Option<(u64, watch::Receiver<()>)> {
-        let group = address_group(address);
-        let comparing = self
-            .approval
-            .as_ref()
-            .and_then(|approval| approval.proposal.as_ref())
-            .map(|proposal| proposal.peer);
-        let tentative = |id, socket: &Socket| !socket.known && comparing != Some(id);
-        let mut same = 0;
-        let mut unknown = 0;
-        // A known device never makes its own address look busy.
-        let mut strangers = HashMap::<_, usize>::new();
-        for (&id, socket) in &self.sockets {
-            same += usize::from(socket.group() == group);
-            if tentative(id, socket) {
-                unknown += 1;
-                *strangers.entry(socket.group()).or_default() += 1;
-            }
+        let admitted = self.admit(canonical_address(address), Instant::now());
+        if admitted.is_none() {
+            self.admission.counts.refused += 1;
         }
-        let address_full = same >= limits::PER_ADDRESS
-            || strangers.get(&group).copied().unwrap_or(0) >= limits::UNKNOWN_PER_ADDRESS;
-        if address_full || self.sockets.len() >= limits::CONNECTIONS || unknown >= limits::UNKNOWN {
-            let old = self
-                .sockets
-                .iter()
-                .filter(|(id, socket)| {
-                    tentative(**id, socket) && (!address_full || socket.group() == group)
-                })
-                .min_by_key(|(id, socket)| {
-                    (
-                        std::cmp::Reverse(strangers[&socket.group()]),
-                        self.peers.contains_key(id),
-                        **id,
-                    )
-                })
-                .map(|(&id, _)| id)?;
-            self.disconnect(old);
+        admitted
+    }
+
+    fn admit(&mut self, address: IpAddr, now: Instant) -> Option<(u64, watch::Receiver<()>)> {
+        let group = address_group(address);
+        let reserved = self
+            .admission
+            .recent_signers(address, now)
+            .find_map(|signer| {
+                self.place(address, Pool::Recent(signer), None, now)
+                    .map(|victim| (signer, victim))
+            });
+        let (pool, victim) = if let Some((signer, victim)) = reserved {
+            self.admission.open_reserved(signer, now)?;
+            (Pool::Recent(signer), victim)
+        } else {
+            if !self.admission.shared_available(group, now) {
+                return None;
+            }
+            let victim = self.place(group, Pool::Stranger, None, now)?;
+            self.admission.open_shared(group, now)?;
+            (Pool::Stranger, victim)
+        };
+        if let Some(old) = victim {
+            self.displace(old);
         }
         let peer = self.next();
         let (close, receiver) = watch::channel(());
@@ -220,81 +219,153 @@ impl Service {
             peer,
             Socket {
                 address,
-                known: false,
+                group,
+                pool,
+                since: now,
                 _close: close,
             },
         );
         Some((peer, receiver))
     }
 
-    pub fn proof_delay(&mut self, peer: u64, signer: Option<Signer>) -> Option<Duration> {
-        let socket = self.sockets.get_mut(&peer)?;
-        let address = socket.group();
-        let access = signer.map_or(Access::Unknown, |signer| {
-            Access::from(self.members.as_ref(), signer)
-        });
-        socket.known = access != Access::Unknown;
-        match access {
-            Access::Words => {
-                let now = Instant::now();
-                if self
-                    .word_try
-                    .is_some_and(|last| now.duration_since(last) < limits::WORDS_WINDOW)
-                {
-                    return None;
-                }
-                self.word_try = Some(now);
-                Some(limits::WORDS_PAUSE)
-            }
-            Access::Unknown => {
-                let now = Instant::now();
-                self.strangers
-                    .retain(|_, hit| now.duration_since(hit.at) < limits::STRANGER_WINDOW);
-                if self.strangers.len() >= limits::ADDRESSES
-                    && !self.strangers.contains_key(&address)
-                {
-                    return None;
-                }
-                let hit = self
-                    .strangers
-                    .entry(address)
-                    .or_insert(Attempts { at: now, count: 0 });
-                if hit.count >= limits::STRANGER_TRIES {
-                    return None;
-                }
-                let pause = limits::STRANGER_PAUSE * u32::from(hit.count);
-                hit.count += 1;
-                Some(pause)
-            }
-            _ => Some(Duration::ZERO),
+    fn place(
+        &self,
+        group: IpAddr,
+        pool: Pool,
+        replacing: Option<u64>,
+        now: Instant,
+    ) -> Option<Option<u64>> {
+        place(
+            &self.sockets,
+            group,
+            pool,
+            |id| self.approval_holds(id, now).is_some(),
+            replacing,
+            now,
+            |id| self.peers.contains_key(&id),
+        )
+    }
+
+    fn approval_holds(&self, id: u64, now: Instant) -> Option<Instant> {
+        let approval = self
+            .approval
+            .as_ref()
+            .filter(|approval| now < approval.until)?;
+        (approval.proposal.as_ref().is_some_and(|p| p.peer == id)
+            || approval.staged.values().any(|stage| stage.peer == id))
+        .then_some(approval.until)
+    }
+
+    /// The claimed key decides the delay only. A proof must verify before the
+    /// caller can take a signed-in place or refresh a remembered address.
+    pub fn proof_delay(&mut self, peer: u64, claimed: Option<Signer>) -> Option<Duration> {
+        let group = self.sockets.get(&peer)?.group;
+        if claimed.is_some_and(|signer| Access::from(self.members.as_ref(), signer).known()) {
+            return Some(Duration::ZERO);
+        }
+        self.admission.stranger_delay(group, Instant::now())
+    }
+
+    pub fn verified_delay(&mut self, id: u64, signer: Signer) -> Option<Duration> {
+        self.sockets.get(&id)?;
+        if Access::from(self.members.as_ref(), signer) != Access::Words {
+            return Some(Duration::ZERO);
+        }
+        let now = Instant::now();
+        if self
+            .word_try
+            .is_some_and(|last| now.duration_since(last) < limits::WORDS_WINDOW)
+        {
+            return None;
+        }
+        self.word_try = Some(now);
+        Some(limits::WORDS_PAUSE)
+    }
+
+    pub fn refused_login(&mut self, id: u64) {
+        if self.sockets.contains_key(&id) {
+            self.admission.counts.refused += 1;
         }
     }
 
     pub fn attach(&mut self, id: u64, signer: Signer, out: Outbox) -> Result<Access, Problem> {
-        let socket = self.sockets.get_mut(&id).ok_or(Problem::Closed)?;
+        let socket = self.sockets.get(&id).ok_or(Problem::Closed)?;
+        let address = socket.address;
+        let group = socket.group;
+        let pool = socket.pool;
+        let now = Instant::now();
         let access = Access::from(self.members.as_ref(), signer);
-        socket.known = access != Access::Unknown;
+        let rank = match access {
+            Access::Device(_) => {
+                let kind =
+                    requests::device_kind(self.members.as_ref().ok_or(Problem::Closed)?, signer)?;
+                Some(if kind == MemberKind::Computer {
+                    Rank::Computer
+                } else {
+                    Rank::Phone
+                })
+            }
+            Access::Machine(_) => Some(Rank::Machine),
+            _ => None,
+        };
+        let share = rank.map_or(1, Rank::share);
+        let mut count = 0;
+        let mut oldest = None;
+        for (&other, _) in self.peers.iter().filter(|(_, peer)| peer.signer == signer) {
+            count += 1;
+            if self.approval_holds(other, now).is_none() {
+                oldest = Some(oldest.map_or(other, |id: u64| id.min(other)));
+            }
+        }
+        let displaced = if count >= share {
+            Some(oldest.ok_or(Problem::Closed)?)
+        } else if let Some(rank) = rank
+            && self
+                .peers
+                .values()
+                .filter(|peer| peer.rank.is_some())
+                .count()
+                >= limits::KNOWN_CONNECTIONS
+        {
+            Some(
+                self.known_victim(signer, count + 1, rank, now)
+                    .ok_or(Problem::Closed)?,
+            )
+        } else {
+            None
+        };
+        let shared_victim = if rank.is_none() && matches!(pool, Pool::Recent(_)) {
+            self.place(group, Pool::Stranger, displaced, now)
+                .ok_or(Problem::Busy)?
+        } else {
+            None
+        };
         if let Access::Machine(machine) = &access
             && !self.restoring
         {
             let first = self.db.inventory(machine, "", false)?;
             out.send(Frame::new(Kind::InventoryPage, first), true)?;
-            let old = self
-                .peers
-                .iter()
-                .find(|(_, peer)| peer.access == access)
-                .map(|(&id, _)| id);
-            if let Some(old) = old {
-                self.cut(old);
-            }
         }
+        // A signer at its own limit replaces its oldest socket, leaving
+        // new actions and a machine's reconnect free to proceed.
+        for old in displaced.into_iter().chain(shared_victim) {
+            self.displace(old);
+        }
+        self.sockets.get_mut(&id).unwrap().pool = if rank.is_some() {
+            self.admission.remember(signer, address);
+            Pool::Known
+        } else {
+            Pool::Stranger
+        };
         self.peers.insert(
             id,
             Peer {
                 signer,
                 access: access.clone(),
+                rank,
                 out,
                 setup: None,
+                since: now,
                 confirmed: None,
             },
         );
@@ -320,8 +391,31 @@ impl Service {
             }
             self.send(id, Frame::new(Kind::OnlineMachines, online));
         }
-        crate::log(format_args!("Peer connected as {:?}.", access.role()));
+        if access.known() {
+            crate::log(format_args!("Peer connected as {:?}.", access.role()));
+        }
         Ok(access)
+    }
+
+    fn known_victim(&self, incoming: Signer, size: usize, rank: Rank, now: Instant) -> Option<u64> {
+        let mut shares = HashMap::<Signer, (usize, Rank, Option<u64>)>::new();
+        for (&id, peer) in &self.peers {
+            if let Some(rank) = peer.rank.filter(|_| peer.signer != incoming) {
+                let share = shares.entry(peer.signer).or_insert((0, rank, None));
+                share.0 += 1;
+                if self.approval_holds(id, now).is_none() {
+                    share.2 = Some(share.2.map_or(id, |oldest| oldest.min(id)));
+                }
+            }
+        }
+        // Compare with the newcomer's share including the incoming socket.
+        // On equal shares, only a higher rank may take a place.
+        shares
+            .into_values()
+            .filter_map(|(used, held_rank, oldest)| Some((used, held_rank, oldest?)))
+            .filter(|&(used, held_rank, _)| used > size || (used == size && rank > held_rank))
+            .min_by_key(|&(used, held_rank, oldest)| (std::cmp::Reverse(used), held_rank, oldest))
+            .map(|(_, _, oldest)| oldest)
     }
 
     pub fn disconnect(&mut self, id: u64) {
@@ -329,10 +423,25 @@ impl Service {
         self.cut(id);
     }
 
+    fn displace(&mut self, id: u64) {
+        self.admission.counts.pushed_out += 1;
+        self.disconnect(id);
+    }
+
     fn cut(&mut self, id: u64) {
         let Some(peer) = self.peers.remove(&id) else {
             return;
         };
+        if peer.access.known() {
+            let still_open = self
+                .peers
+                .iter()
+                .filter(|(_, other)| other.signer == peer.signer && other.access.known())
+                .max_by_key(|&(&id, other)| (other.since, id))
+                .map(|(&id, _)| self.sockets[&id].address);
+            self.admission
+                .ended(peer.signer, still_open, Instant::now());
+        }
         self.routes.retain(|_, route| route.device != id);
         if let Some(approval) = self.approval.as_mut()
             && approval
@@ -342,16 +451,20 @@ impl Service {
         {
             approval.staged.remove(&peer.signer);
         }
-        if let Access::Machine(machine) = peer.access
+        if let Access::Machine(machine) = &peer.access
             && peer.confirmed.is_some()
             && !self.restoring
         {
-            self.machine_news(&machine, false);
+            self.machine_news(machine, false);
         }
-        crate::log(format_args!("Peer disconnected."));
+        if peer.access.known() {
+            crate::log(format_args!("Peer disconnected."));
+        }
     }
 
     fn fence(&mut self, all: bool) {
+        self.admission
+            .retain_known(|signer| Access::from(self.members.as_ref(), signer).known());
         // Remove every changed peer before enqueuing even a presence notice.
         let revoked: Vec<_> = self
             .peers
@@ -423,8 +536,12 @@ impl Service {
         if peer.out.send(frame, bulk).is_ok() {
             return true;
         }
-        crate::log(format_args!("Peer could not receive messages in time."));
-        self.cut(id);
+        if peer.access.known() {
+            crate::log(format_args!("Peer could not receive messages in time."));
+            self.cut(id);
+        } else {
+            self.displace(id);
+        }
         false
     }
 
@@ -441,8 +558,32 @@ impl Service {
     }
 
     pub fn maintain(&mut self) -> Result<bool, Problem> {
+        let now = Instant::now();
+        let expired: Vec<_> = self
+            .peers
+            .iter()
+            .filter(|&(&id, peer)| !peer.access.known() && now >= self.stranger_until(id, peer))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in expired {
+            self.displace(id);
+        }
+        if let Some(counts) = self.admission.report(now) {
+            crate::log(format_args!("{counts}"));
+        }
         self.expire_routes();
         self.db.clean_up()
+    }
+
+    fn stranger_until(&self, id: u64, peer: &Peer) -> Instant {
+        let short = peer.since + limits::STRANGER_LIFE;
+        let pair = self
+            .pairs
+            .values()
+            .find(|pair| pair.owner == peer.signer)
+            .map(|pair| pair.until.min(short + limits::PAIR_LIFE));
+        let approval = self.approval_holds(id, Instant::now());
+        pair.into_iter().chain(approval).fold(short, Instant::max)
     }
 
     fn head(&self) -> Option<[u8; 32]> {
@@ -497,18 +638,21 @@ impl Service {
     }
 
     pub fn status(&self) -> String {
-        if self.restoring {
-            return "Closed for restore.\n".into();
-        }
-        let Some(state) = &self.members else {
-            return "Empty. Waiting for the first start.\n".into();
+        let mut status = if self.restoring {
+            "Closed for restore.\n".into()
+        } else if let Some(state) = &self.members {
+            format!(
+                "Ready. Link {}. {} devices, {} machines.\n",
+                state.head().number(),
+                state.head().devices().len(),
+                state.head().machines().len()
+            )
+        } else {
+            "Empty. Waiting for the first start.\n".into()
         };
-        format!(
-            "Ready. Link {}. {} devices, {} machines.\n",
-            state.head().number(),
-            state.head().devices().len(),
-            state.head().machines().len()
-        )
+        use std::fmt::Write as _;
+        let _ = writeln!(status, "{}", self.admission.counts);
+        status
     }
 
     pub fn open_approval(&mut self, mode: StartMode) -> Result<ApprovalMessages, &'static str> {
@@ -675,8 +819,8 @@ mod tests {
         recovery::RecoveryKey,
     };
 
-    #[test]
-    fn loopback_shares_a_tentative_limit_and_a_verified_word_key_keeps_its_place() {
+    #[tokio::test(start_paused = true)]
+    async fn a_word_key_is_a_stranger_even_after_verification() {
         let area = tempfile::tempdir().unwrap();
         let mut service = Service::load(Db::open(area.path()).unwrap()).unwrap();
         let keys = DeviceKeys::random();
@@ -690,27 +834,27 @@ mod tests {
         let change = DeviceList::start(&owner, &keys.signing, &words).unwrap();
         service.members = Some(ServerState::start(&change.to_bytes()).unwrap());
         let (proof, kept) = service.accept([127, 0, 0, 2].into()).unwrap();
+        let signer = words.public().signer;
         assert_eq!(
-            service.proof_delay(proof, Some(words.public().signer)),
+            service.verified_delay(proof, signer),
             Some(limits::WORDS_PAUSE)
         );
+        let (out, _reply) = Outbox::recorded();
+        assert_eq!(service.attach(proof, signer, out).unwrap(), Access::Words);
 
-        let mut pending = Vec::new();
-        for host in 3..=12 {
-            pending.push(service.accept([127, 0, 0, host].into()).unwrap().1);
+        for host in 3..=5 {
+            assert!(service.accept([127, 0, 0, host].into()).is_some());
         }
-        assert!(kept.has_changed().is_ok());
-        assert_eq!(
-            pending
-                .iter()
-                .filter(|socket| socket.has_changed().is_ok())
-                .count(),
-            limits::UNKNOWN_PER_ADDRESS
-        );
+        assert!(service.accept([127, 0, 0, 6].into()).is_none());
+        tokio::time::advance(limits::LOGIN_GRACE).await;
+        for host in 7..=10 {
+            assert!(service.accept([127, 0, 0, host].into()).is_some());
+        }
+        assert!(kept.has_changed().is_err());
     }
 
-    #[test]
-    fn a_full_tentative_pool_replaces_a_peer_from_the_busiest_address() {
+    #[tokio::test(start_paused = true)]
+    async fn a_full_tentative_pool_replaces_a_peer_from_the_busiest_address() {
         let area = tempfile::tempdir().unwrap();
         let mut service = Service::load(Db::open(area.path()).unwrap()).unwrap();
         let sparse = service.accept([10, 0, 0, 1].into()).unwrap().1;
@@ -722,24 +866,26 @@ mod tests {
             assert!(service.accept([10, 0, 0, last].into()).is_some());
         }
         assert_eq!(service.sockets.len(), limits::UNKNOWN);
+        tokio::time::advance(limits::LOGIN_GRACE).await;
         service.accept([10, 0, 0, 20].into()).unwrap();
         assert!(sparse.has_changed().is_ok());
         assert!(crowded[0].has_changed().is_err());
     }
 
-    #[test]
-    fn known_connections_do_not_make_their_own_address_the_busiest() {
+    #[tokio::test(start_paused = true)]
+    async fn known_connections_do_not_make_their_own_address_the_busiest() {
         let area = tempfile::tempdir().unwrap();
         let mut service = Service::load(Db::open(area.path()).unwrap()).unwrap();
         let home = [10, 0, 0, 1].into();
         for _ in 0..limits::UNKNOWN_PER_ADDRESS + 1 {
             let (peer, _) = service.accept(home).unwrap();
-            service.sockets.get_mut(&peer).unwrap().known = true;
+            service.sockets.get_mut(&peer).unwrap().pool = Pool::Known;
         }
         let real = service.accept(home).unwrap().1;
         let mut silent = Vec::new();
         for number in 0..limits::UNKNOWN {
             let last = 2 + (number / limits::UNKNOWN_PER_ADDRESS) as u8;
+            tokio::time::advance(limits::LOGIN_GRACE).await;
             silent.push(service.accept([10, 0, 0, last].into()).unwrap().1);
         }
         assert!(real.has_changed().is_ok());
@@ -750,37 +896,18 @@ mod tests {
     fn loopback_addresses_take_one_place_among_the_strangers() {
         let area = tempfile::tempdir().unwrap();
         let mut service = Service::load(Db::open(area.path()).unwrap()).unwrap();
-        for number in 0..limits::ADDRESSES as u32 {
-            let [_, _, high, low] = number.to_be_bytes();
-            let (peer, _socket) = service.accept([127, 1, high, low].into()).unwrap();
+        for host in 1..=16 {
+            let (peer, _socket) = service.accept([127, 1, 0, host].into()).unwrap();
             service.proof_delay(peer, None);
             service.disconnect(peer);
         }
+        assert_eq!(service.admission.address_count(), 1);
         let (peer, _socket) = service.accept([10, 0, 0, 9].into()).unwrap();
         let signer = essorun_core::keys::SigningKey::random().signer();
         assert_eq!(
             service.proof_delay(peer, Some(signer)),
             Some(Duration::ZERO)
         );
-    }
-
-    #[test]
-    fn each_address_has_a_share_of_the_places_for_pairing() {
-        let area = tempfile::tempdir().unwrap();
-        let mut service = Service::load(Db::open(area.path()).unwrap()).unwrap();
-        let mut offer = |last: usize| {
-            let signer = essorun_core::keys::SigningKey::random().signer();
-            let body = [Id::random().as_str().as_bytes(), &[1; 42]].concat();
-            service.offer(signer, [10, 0, 0, last as u8].into(), body)
-        };
-        for _ in 0..limits::PAIRS_PER_ADDRESS {
-            assert_eq!(offer(1), Ok(()));
-        }
-        assert_eq!(offer(1), Err(Problem::Busy));
-        for number in limits::PAIRS_PER_ADDRESS..limits::PAIRS {
-            assert_eq!(offer(1 + number / limits::PAIRS_PER_ADDRESS), Ok(()));
-        }
-        assert_eq!(offer(100), Err(Problem::Busy));
     }
 
     #[test]
@@ -837,11 +964,11 @@ mod tests {
         let (ticket, _prompts, _notices) = service.open_approval(StartMode::New).unwrap();
         let signer = words.public().signer;
         assert_eq!(
-            service.proof_delay(peer, Some(signer)),
+            service.verified_delay(peer, signer),
             Some(limits::WORDS_PAUSE)
         );
         let (another, _socket) = service.accept([127, 0, 0, 1].into()).unwrap();
-        assert_eq!(service.proof_delay(another, Some(signer)), None);
+        assert_eq!(service.verified_delay(another, signer), None);
         let page = |offset: u64| Frame::new(Kind::WordsState, offset.to_be_bytes().into());
         assert!(service.handle(peer, page(0)));
         assert_eq!(reply().unwrap().kind, Kind::Data);
@@ -884,3 +1011,6 @@ mod tests {
         assert!(service.members.is_none());
     }
 }
+
+#[cfg(test)]
+mod limit_tests;
