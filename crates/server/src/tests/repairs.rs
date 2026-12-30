@@ -304,8 +304,50 @@ async fn an_invalid_proof_does_not_spend_the_words_window() {
     );
 }
 
-#[test]
-fn a_pairing_slot_has_one_device_and_addresses_have_a_share() {
+#[tokio::test]
+async fn failed_proofs_slow_the_claimed_owner_without_locking_out_the_owner() {
+    let folder = private_folder();
+    let server = Server::bind(Config::for_tests(folder.path()))
+        .await
+        .unwrap();
+    let service = server.service.clone();
+    let address = server.address().unwrap();
+    let running = Running {
+        address,
+        task: tokio::spawn(server.run()),
+    };
+    let members = Members::start(folder.path(), &running).await;
+    let owner = members.owner.keys.id().signer;
+
+    let pause = || {
+        tokio::time::pause();
+        let mut service = service.lock().unwrap();
+        let (id, _) = service.accept(address.ip()).unwrap();
+        let delay = service.proof_delay(id, Some(owner));
+        service.disconnect(id);
+        tokio::time::resume();
+        delay
+    };
+    assert_eq!(pause(), Some(Duration::ZERO));
+    for failed in 1..=2 {
+        let (read, mut send) = TcpStream::connect(address).await.unwrap().into_split();
+        let mut read = Reader::new(read);
+        let hello = read.read(State::Small).await.unwrap();
+        let proof = [&hello.body[..2], &owner.to_bytes(), &[0; 64]].concat();
+        write(&mut send, &Frame::new(Kind::Proof, proof))
+            .await
+            .unwrap();
+        assert!(read.read(State::Small).await.is_err());
+        assert_eq!(pause(), Some(crate::limits::STRANGER_PAUSE * failed));
+    }
+    assert_eq!(
+        members.owner.connect(address).await.role(),
+        essorun_connection::Role::Device
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pairing_slot_has_one_device_and_addresses_have_a_share() {
     use crate::{Db, peers::Outbox, service::Service};
 
     let folder = private_folder();
@@ -353,26 +395,39 @@ fn a_pairing_slot_has_one_device_and_addresses_have_a_share() {
         (slot, offer)
     };
     let ok = Frame::empty(Kind::Ok);
-    let busy = Frame::problem(Problem::Busy);
     let (slot, bytes) = offer(1, ok.clone());
-    for _ in 1..crate::limits::PAIRS_PER_ADDRESS {
-        offer(1, ok.clone());
+    for number in 1..crate::limits::PAIRS {
+        if number.is_multiple_of(16) {
+            tokio::time::advance(Duration::from_millis(250)).await;
+        }
+        offer(1 + (number / 4) as u8, ok.clone());
     }
-    offer(1, busy.clone());
-    for number in crate::limits::PAIRS_PER_ADDRESS..crate::limits::PAIRS {
-        offer(
-            1 + (number / crate::limits::PAIRS_PER_ADDRESS) as u8,
-            ok.clone(),
-        );
-    }
-    offer(100, busy);
     assert_eq!(
         ask(&owner, 101, Kind::TakeOffer, slot.clone()),
-        Frame::new(Kind::Data, bytes)
+        Frame::new(Kind::Data, bytes.clone())
     );
     assert_eq!(
-        ask(&other, 102, Kind::TakeOffer, slot),
+        ask(&other, 102, Kind::TakeOffer, slot.clone()),
         Frame::problem(Problem::Missing)
+    );
+    let newcomer = Person::new(MemberKind::Phone);
+    let code = PairingCode::random();
+    assert_eq!(
+        ask(
+            &newcomer,
+            100,
+            Kind::Offer,
+            [
+                code.slot().as_str().as_bytes(),
+                &newcomer.known.offer(&code).unwrap(),
+            ]
+            .concat()
+        ),
+        ok,
+    );
+    assert_eq!(
+        ask(&owner, 101, Kind::TakeOffer, slot),
+        Frame::new(Kind::Data, bytes)
     );
 }
 
@@ -613,12 +668,12 @@ async fn admission_and_a_replaced_machine_cut_old_connections() {
 // A Mac has only one address of its own at first, and this needs several.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_pairing_slot_has_one_device_and_the_own_machine_has_a_share() {
+async fn a_loopback_pairing_slot_has_one_owner_and_one_answering_device() {
     let mut s = setup().await;
     let other = Person::new(MemberKind::Computer);
     s.members.add(&mut s.owner, &other).await;
     let mut other = other.connect(s.running.address).await;
-    for number in 0..=crate::limits::PAIRS_PER_ADDRESS {
+    for number in 0..5 {
         let person = Person::new(MemberKind::Phone);
         let code = PairingCode::random();
         let slot = code.slot().as_str().as_bytes().to_vec();
@@ -632,11 +687,7 @@ async fn a_pairing_slot_has_one_device_and_the_own_machine_has_a_share() {
             .unwrap();
         let offer = person.known.offer(&code).unwrap();
         let body = [&slot, &offer[..]].concat();
-        if number == crate::limits::PAIRS_PER_ADDRESS {
-            problem(&mut peer, Kind::Offer, body, Problem::Busy).await;
-        } else {
-            ok(&mut peer, Kind::Offer, body).await;
-        }
+        ok(&mut peer, Kind::Offer, body).await;
         if number == 0 {
             assert_eq!(
                 ask(&mut s.owner, Kind::TakeOffer, slot.clone()).await.body,
@@ -751,20 +802,22 @@ async fn restore_requires_the_signer_and_explicit_phone_consent() {
     assert!(asked.await.unwrap().is_err());
 }
 
-#[test]
-fn tentative_connections_are_bounded_by_address_and_in_total() {
+#[tokio::test(start_paused = true)]
+async fn tentative_connections_are_bounded_by_address_and_in_total() {
     let folder = private_folder();
     let mut service = crate::Service::load(crate::Db::open(folder.path()).unwrap()).unwrap();
     let mut sockets = Vec::new();
     for host in 1..=32 {
+        tokio::time::advance(crate::limits::LOGIN_GRACE).await;
+        let first = sockets.len();
         for _ in 0..crate::limits::UNKNOWN_PER_ADDRESS + 1 {
             let address = std::net::IpAddr::from([10, 0, 0, host]);
-            sockets.push(service.accept(address).unwrap().1);
+            if let Some((_, socket)) = service.accept(address) {
+                sockets.push(socket);
+            }
         }
-        let live_from_here = sockets
+        let live_from_here = sockets[first..]
             .iter()
-            .rev()
-            .take(crate::limits::UNKNOWN_PER_ADDRESS + 1)
             .filter(|socket| socket.has_changed().is_ok())
             .count();
         assert!(live_from_here <= crate::limits::UNKNOWN_PER_ADDRESS);
@@ -826,7 +879,7 @@ async fn local_listener_survives_an_unwritable_log_and_tcp_accept_recovers() {
     )
     .await;
     let mut held = Vec::new();
-    for _ in 0..crate::limits::PER_ADDRESS {
+    for _ in 0..crate::limits::COMPUTER_CONNECTIONS {
         match tokio::time::timeout(
             Duration::from_millis(350),
             Client::connect(limited.1, &s.members.owner.keys.signing),

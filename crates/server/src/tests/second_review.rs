@@ -122,7 +122,7 @@ async fn a_displayed_applicant_survives_other_tentative_connections() {
     assert!(line(&mut local).await.contains("Compare"));
     assert!(line(&mut local).await.starts_with("Type "));
     let mut held = Vec::new();
-    for _ in 0..crate::limits::UNKNOWN_PER_ADDRESS + 1 {
+    for _ in 1..crate::limits::UNKNOWN_PER_ADDRESS {
         let stream = TcpStream::connect(running.address).await.unwrap();
         let mut reader = Reader::new(stream);
         assert_eq!(
@@ -131,6 +131,8 @@ async fn a_displayed_applicant_survives_other_tentative_connections() {
         );
         held.push(reader);
     }
+    let mut excess = Reader::new(TcpStream::connect(running.address).await.unwrap());
+    assert!(excess.read(State::Small).await.is_err());
     assert!(!asked.is_finished());
     local.get_mut().write_all(b"yes\n").await.unwrap();
     assert!(line(&mut local).await.contains("Saved"));

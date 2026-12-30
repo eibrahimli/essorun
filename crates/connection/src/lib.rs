@@ -256,6 +256,8 @@ pub struct Reader<R> {
     body: Vec<u8>,
     body_read: usize,
     progress: Instant,
+    frame_timeout: bool,
+    frame_started: Option<Instant>,
 }
 
 impl<R: AsyncRead + Unpin> Reader<R> {
@@ -267,6 +269,16 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             body: Vec::new(),
             body_read: 0,
             progress: Instant::now(),
+            frame_timeout: false,
+            frame_started: None,
+        }
+    }
+
+    /// Bound a started frame as well as gaps between its bytes.
+    pub fn with_frame_timeout(stream: R) -> Self {
+        Self {
+            frame_timeout: true,
+            ..Self::new(stream)
         }
     }
 
@@ -279,6 +291,20 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         state: State,
         reply_by: Option<Instant>,
     ) -> Result<Frame, Error> {
+        if self.frame_timeout && self.header_read == 0 {
+            fill(
+                &mut self.stream,
+                &mut self.header[..1],
+                &mut self.header_read,
+                &mut self.progress,
+                limits::IDLE,
+                reply_by,
+                None,
+            )
+            .await?;
+            self.frame_started = Some(self.progress);
+        }
+        let header_by = self.frame_started.map(|start| start + limits::PROGRESS);
         fill(
             &mut self.stream,
             &mut self.header[..4],
@@ -286,6 +312,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             &mut self.progress,
             limits::IDLE,
             reply_by,
+            header_by,
         )
         .await?;
         let size = u32::from_be_bytes(self.header[..4].try_into().unwrap()) as usize;
@@ -299,6 +326,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             &mut self.progress,
             limits::PROGRESS,
             reply_by,
+            header_by,
         )
         .await?;
         let kind = Kind::try_from(self.header[4])?;
@@ -316,10 +344,18 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             &mut self.progress,
             limits::PROGRESS,
             reply_by.filter(|_| !kind.is_reply()),
+            self.frame_started.map(|start| {
+                start
+                    + limits::PROGRESS
+                    + std::time::Duration::from_millis(
+                        (size as u64 * 1000).div_ceil(limits::FRAME_BYTES_PER_SECOND),
+                    )
+            }),
         )
         .await?;
         self.header_read = 0;
         self.body_read = 0;
+        self.frame_started = None;
         Ok(Frame::new(kind, std::mem::take(&mut self.body)))
     }
 }
@@ -331,13 +367,18 @@ async fn fill(
     progress: &mut Instant,
     first: std::time::Duration,
     reply_by: Option<Instant>,
+    frame_by: Option<Instant>,
 ) -> Result<(), Error> {
     while *used < bytes.len() {
         let wait = if *used == 0 { first } else { limits::PROGRESS };
         let step = *progress + wait;
+        let step = frame_by.map_or(step, |frame| step.min(frame));
         let deadline = reply_by.map_or(step, |reply| step.min(reply));
         if reply_by == Some(deadline) && Instant::now() >= deadline {
             return Err(Error::OutcomeUnknown);
+        }
+        if frame_by == Some(deadline) && Instant::now() >= deadline {
+            return Err(Error::Timeout);
         }
         let n = timeout_at(deadline, stream.read(&mut bytes[*used..]))
             .await
