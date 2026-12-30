@@ -1,7 +1,6 @@
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
-    net::SocketAddr,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -11,7 +10,9 @@ use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
     aead::{Aead, Payload},
 };
-use essorun_core::{devices::DeviceList, id::Id, keys::DeviceKeys, members::Change};
+use essorun_core::{
+    address::ServerAddress, devices::DeviceList, id::Id, keys::DeviceKeys, members::Change,
+};
 use nix::{
     fcntl::{Flock, FlockArg, OFlag},
     unistd::{fsync, geteuid},
@@ -36,7 +37,7 @@ pub(super) struct State {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Profile {
-    pub address: SocketAddr,
+    pub address: ServerAddress,
     pub id: Id,
     pub keys: Vec<u8>,
     pub list: Vec<u8>,
@@ -49,7 +50,7 @@ pub(super) struct Profile {
 }
 
 impl Profile {
-    pub fn new(address: SocketAddr, id: Id, keys: &DeviceKeys, list: &DeviceList) -> Self {
+    pub fn new(address: ServerAddress, id: Id, keys: &DeviceKeys, list: &DeviceList) -> Self {
         Self {
             address,
             id,
@@ -153,7 +154,7 @@ pub(super) struct Vault {
 
 #[derive(PartialEq, Eq)]
 struct Operation {
-    active: Option<(SocketAddr, Id, bool)>,
+    active: Option<(ServerAddress, Id, bool)>,
     pending: Option<Zeroizing<Vec<u8>>>,
 }
 
@@ -290,7 +291,7 @@ impl Vault {
             .state
             .active
             .as_ref()
-            .map(|one| (one.address, one.id.clone(), one.blocked));
+            .map(|one| (one.address.clone(), one.id.clone(), one.blocked));
         let pending = self.state.pending.as_ref().map(|one| {
             Zeroizing::new(serde_json::to_vec(one).expect("a saved operation serializes"))
         });
@@ -493,6 +494,59 @@ fn temporary_file(folder: &Path) -> io::Result<tempfile::NamedTempFile> {
     tempfile::Builder::new()
         .prefix(TEMP_PREFIX)
         .tempfile_in(folder)
+}
+
+#[test]
+fn saved_profiles_and_pending_starts_keep_server_addresses() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use essorun_core::address::{DoorKey, ServerAddress, ServerKey};
+
+    let legacy = serde_json::json!({
+        "address": "[fd00::1%5]:7443",
+        "id": Id::random(),
+        "keys": [], "list": [], "shown": [0, 0], "blocked": false,
+    });
+    let mut profile: Profile = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(
+        profile.address,
+        ServerAddress::from("[fd00::1%5]:7443".parse::<std::net::SocketAddr>().unwrap())
+    );
+    assert_eq!(
+        serde_json::to_value(&profile).unwrap()["address"],
+        legacy["address"]
+    );
+    let old_address = profile.address.clone();
+    let active = profile.clone();
+    profile.address = old_address
+        .clone()
+        .with_keys(ServerKey::from_bytes([7; 16]), DoorKey::from_bytes([8; 16]));
+    let address = profile.address.clone();
+    let state = State {
+        active: Some(active),
+        pending: Some(Pending::Start {
+            candidate: profile,
+            change: vec![],
+            first: true,
+        }),
+    };
+    let folder = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    let keychain = super::TestKeychain::new(folder.path()).unwrap();
+    #[cfg(target_os = "macos")]
+    let _scope = super::use_test_keychain(keychain.path());
+    let mut vault = Vault::open(folder.path()).unwrap();
+    vault.save(state).unwrap();
+    drop(vault);
+    let loaded = Vault::open(folder.path()).unwrap().state;
+    assert_eq!(loaded.active.unwrap().address, old_address);
+    let Some(Pending::Start { candidate, .. }) = loaded.pending else {
+        panic!("lost pending start")
+    };
+    assert_eq!(candidate.address, address);
 }
 
 #[test]

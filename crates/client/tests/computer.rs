@@ -262,7 +262,7 @@ async fn a_wrong_address_does_not_keep_an_unsent_offer() {
         Err(Error::Offline(_))
     ));
     assert!(computer.offer_computer(address, name.clone()).await.is_ok());
-    assert_eq!(computer.joining(), Some((address, &name)));
+    assert_eq!(computer.joining(), Some((&address.into(), &name)));
     running.abort();
 }
 

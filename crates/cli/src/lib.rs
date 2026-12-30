@@ -5,7 +5,7 @@
 //! - `open` and `story`: show and follow a session. `question`: its questions.
 //! - `typing`: reads what the user types into a terminal.
 //! - `screen` and `clean`: the only way to the terminal, which makes every text
-//!   safe.
+//!   safe. `keys`: keeps server keys out of the errors.
 //! - `jobs`: the commands for work that starts by itself.
 //! - `connectors`: installs what Essorun needs to talk to the agents.
 //! - `service`: starts the daemon together with the machine.
@@ -17,6 +17,7 @@ mod commands;
 mod computer;
 mod connectors;
 mod jobs;
+mod keys;
 mod line;
 mod open;
 mod question;
@@ -29,21 +30,31 @@ use std::{ffi::OsString, process::ExitCode};
 
 use clap::Parser;
 
+const SERVER_LINE_HINT: &str = "Give the server line after --server.";
+
 #[doc(hidden)]
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    let arguments = match arguments::Arguments::try_parse_from(args) {
-        Ok(arguments) => arguments,
-        Err(error) => {
-            // This is also the way of `--help`. It can repeat what was typed.
-            let text = error.render().to_string();
-            if error.use_stderr() {
-                screen::error(text.trim_end());
-            } else {
-                screen::piece(&text);
+    let mut args = args.into_iter();
+    let executable = args.next();
+    let arguments =
+        match arguments::Arguments::try_parse_from(executable.iter().cloned().chain(args)) {
+            Ok(arguments) => arguments,
+            Err(mut error) => {
+                // This is also the way of `--help`.
+                if error.use_stderr() {
+                    if let Some(message) =
+                        arguments::private_argument_error(&mut error, executable.as_deref())
+                    {
+                        screen::error(&message);
+                    } else {
+                        print_error(clean::text(&error.render().to_string()).trim_end());
+                    }
+                } else {
+                    screen::piece(&clean::text(&error.render().to_string()));
+                }
+                return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
             }
-            return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
-        }
-    };
+        };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
@@ -55,9 +66,18 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     match ended {
         Ok(()) => ExitCode::SUCCESS,
         Err(trouble) => {
-            screen::error(&sentence(&trouble.to_string()));
+            print_error(&clean::text(&sentence(&trouble.to_string())));
             ExitCode::FAILURE
         }
+    }
+}
+
+fn print_error(text: &str) {
+    if let Some(hidden) = keys::hide(text) {
+        screen::error(&hidden);
+        screen::error(SERVER_LINE_HINT);
+    } else {
+        screen::error(text);
     }
 }
 

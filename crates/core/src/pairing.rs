@@ -98,6 +98,72 @@ const WORDS: usize = 6;
 
 const TEXT: usize = 28;
 
+#[derive(Clone, Copy)]
+pub(crate) enum CodeKind {
+    Pairing,
+    Server,
+    Door,
+}
+
+impl CodeKind {
+    fn check(self, bytes: &[u8]) -> [u8; 2] {
+        // Different masks guarantee distinct checks for the same 128 bits.
+        let mask = match self {
+            Self::Pairing => 0,
+            Self::Server => 1,
+            Self::Door => 2,
+        };
+        let [first, second, ..] = hash(CHECK, bytes);
+        [first ^ mask, second & 0xf0]
+    }
+
+    pub(crate) fn write(self, bytes: &[u8; 16]) -> Zeroizing<String> {
+        let all = Writer::with_space(18)
+            .add(bytes)
+            .add(&self.check(bytes))
+            .finish();
+        let all = to_letters(&all);
+        let mut text = Zeroizing::new(String::with_capacity(TEXT + TEXT / 4));
+        for (place, letter) in all.chars().take(TEXT).enumerate() {
+            if place > 0 && place % 4 == 0 {
+                text.push('-');
+            }
+            text.push(letter);
+        }
+        text
+    }
+
+    pub(crate) fn read(self, text: &str) -> Result<Zeroizing<[u8; 16]>, Mistyped> {
+        let mut letters = Zeroizing::new(String::with_capacity(TEXT + 1));
+        for letter in text.chars() {
+            if letter == '-' || matches!(self, Self::Pairing) && letter.is_whitespace() {
+                continue;
+            }
+            if letters.len() == TEXT {
+                return Err(Mistyped::Length);
+            }
+            letters.push(match letter.to_ascii_lowercase() {
+                'o' => '0',
+                'i' | 'l' => '1',
+                'u' => return Err(Mistyped::Letter(letters.len() + 1)),
+                letter if letter.is_ascii_alphanumeric() => letter,
+                _ => return Err(Mistyped::Letter(letters.len() + 1)),
+            });
+        }
+        if letters.len() != TEXT {
+            return Err(Mistyped::Length);
+        }
+        // 28 letters are 140 bits. One more makes 18 bytes and an empty bit.
+        letters.push('0');
+        let bytes = from_letters::<18>(&letters).ok_or(Mistyped::DoesNotFit)?;
+        let mut code = Zeroizing::new([0; 16]);
+        code.copy_from_slice(&bytes[..16]);
+        (self.check(code.as_slice()) == bytes[16..])
+            .then_some(code)
+            .ok_or(Mistyped::DoesNotFit)
+    }
+}
+
 /// Connects two sides that do not know each other yet.
 pub struct PairingCode(Zeroizing<[u8; 16]>);
 
@@ -125,50 +191,13 @@ impl PairingCode {
 
     /// For the screen and the QR code, such as `0k3f-9m2x-...`.
     pub fn to_secret_text(&self) -> Zeroizing<String> {
-        let [first, second] = self.check();
-        let all = Writer::with_space(18).add(self.0.as_slice());
-        let all = to_letters(&all.add(&[first, second]).finish());
-        let mut text = Zeroizing::new(String::with_capacity(TEXT + TEXT / 4));
-        for (place, letter) in all.chars().take(TEXT).enumerate() {
-            if place > 0 && place % 4 == 0 {
-                text.push('-');
-            }
-            text.push(letter);
-        }
-        text
+        CodeKind::Pairing.write(&self.0)
     }
 
     /// Reads a typed or scanned code. Letter case, spaces and lines between the
     /// groups do not matter, and `o`, `i` and `l` are read as numbers.
     pub fn from_text(text: &str) -> Result<Self, Mistyped> {
-        let mut letters = Zeroizing::new(String::with_capacity(TEXT + 1));
-        for letter in text.chars() {
-            if letter.is_whitespace() || letter == '-' {
-                continue;
-            }
-            if letters.len() == TEXT {
-                return Err(Mistyped::Length);
-            }
-            letters.push(match letter.to_ascii_lowercase() {
-                'o' => '0',
-                'i' | 'l' => '1',
-                'u' => return Err(Mistyped::Letter(letters.len() + 1)),
-                letter if letter.is_ascii_alphanumeric() => letter,
-                _ => return Err(Mistyped::Letter(letters.len() + 1)),
-            });
-        }
-        if letters.len() != TEXT {
-            return Err(Mistyped::Length);
-        }
-        // 28 letters are 140 bits. One more makes 18 bytes and an empty bit.
-        letters.push('0');
-        let bytes = from_letters::<18>(&letters).ok_or(Mistyped::DoesNotFit)?;
-        let mut code = random::<16>();
-        code.copy_from_slice(&bytes[..16]);
-        let code = Self(code);
-        (code.check() == bytes[16..])
-            .then_some(code)
-            .ok_or(Mistyped::DoesNotFit)
+        CodeKind::Pairing.read(text).map(Self)
     }
 
     /// The name of the place on the server where both sides meet. It says
@@ -176,11 +205,6 @@ impl PairingCode {
     pub fn slot(&self) -> Id {
         let bytes = derive::<10>(self.0.as_slice(), SLOT);
         Id::try_from(to_letters(bytes.as_slice()).to_string()).expect("10 bytes are 16 letters")
-    }
-
-    fn check(&self) -> [u8; 2] {
-        let [first, second, ..] = hash(CHECK, self.0.as_slice());
-        [first, second & 0xf0]
     }
 
     fn lock(&self, label: Label, plain: &[u8]) -> Result<Vec<u8>, CannotLock> {

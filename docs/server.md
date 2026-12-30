@@ -32,6 +32,20 @@ all of it.
 A deleted locked copy can stay in unused parts of the database file until
 those parts are written over.
 
+## Server names
+
+A server name on a private network means you trust that network's name lookup to direct your device to the server. The signed list still protects the content.
+
+Inside one running program, such as the daemon, connections to the same server
+share a lookup that is still running. If a lookup succeeds after its caller
+stopped waiting, that program can use the answer for its next connection, once
+and within 30 seconds. Otherwise it looks the name up again. Each `essorun`
+command is a new program, so it always starts with a lookup of its own.
+
+Each connection has ten seconds for the lookup and login together. It tries
+IPv6 and IPv4 in turn. If a TCP attempt times out, it can try that address
+again within the same ten seconds.
+
 ## Device list history
 
 A phone can refresh the list to repair shared recovery data. The server allows
@@ -47,7 +61,7 @@ contact the running server through a socket in that folder.
 
 | Command | What it does |
 | --- | --- |
-| `essorun-server run --listen <address:port>` | Listens at one private network address. |
+| `essorun-server run --listen <address:port>` | Listens at one private IPv4 address or one private IPv6 address in brackets. |
 | `essorun-server first-start` | Lets you review and approve the first device for an empty server. |
 | `essorun-server new-start` | Lets you review and approve a new list of devices. It keeps the locked session copies. |
 | `essorun-server restore` | Closes access after you bring back a database backup. Connect the computer with the latest list first. Check the list before you agree to open the server. |
@@ -97,8 +111,9 @@ minute. These counts contain no addresses or keys.
    `essorun-server --folder <path> run --listen <address:port>`.
 2. In a second terminal on the server, run
    `sudo essorun-server --folder <path> first-start`. Use the same folder.
-3. On the computer, run `essorun setup --server <address:port>`. Save the
-   24 recovery words, then type the three words it asks for.
+3. On the computer, run `essorun setup --server <address:port>` with a
+   [host name or IP address](command-line.md#connect-this-machine-to-a-server).
+   Save the 24 recovery words, then type the three words it asks for.
 4. Compare the six words on the computer and the server. If all six match,
    type `yes` in the server terminal. If they differ, type `no` and start
    setup again.

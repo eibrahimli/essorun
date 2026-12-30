@@ -1,9 +1,118 @@
 //! The commands and their options. The comments are the help for the user.
 
-use std::{net::SocketAddr, path::PathBuf};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
-use clap::{Args, Parser, Subcommand};
-use essorun_core::{id::Id, name::Name};
+use clap::{
+    Args, Parser, Subcommand,
+    builder::TypedValueParser,
+    error::{ContextKind, ContextValue, ErrorKind},
+};
+use essorun_core::{address::ServerAddress, id::Id, name::Name};
+
+#[derive(Clone)]
+struct ServerAddressParser;
+
+impl TypedValueParser for ServerAddressParser {
+    type Value = ServerAddress;
+
+    fn parse_ref(
+        &self,
+        command: &clap::Command,
+        _: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        // Clap's default value error prints the input, which can include a door key.
+        let invalid =
+            |message| clap::Error::raw(ErrorKind::ValueValidation, message).with_cmd(command);
+        value
+            .to_str()
+            .ok_or_else(|| invalid("give the server address as text".to_owned()))?
+            .parse::<ServerAddress>()
+            .map_err(|error| invalid(error.to_string()))
+    }
+}
+
+#[derive(Clone)]
+struct PrivateNameParser;
+
+impl TypedValueParser for PrivateNameParser {
+    type Value = Name;
+
+    fn parse_ref(
+        &self,
+        command: &clap::Command,
+        _: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        let invalid =
+            |message| clap::Error::raw(ErrorKind::ValueValidation, message).with_cmd(command);
+        let text = value
+            .to_str()
+            .ok_or_else(|| invalid("give the name as text".to_owned()))?;
+        Name::new(text).map_err(|error| invalid(format!("invalid value for --name: {error}")))
+    }
+}
+
+/// Setup and pair take no positional values. Keep their option diagnostics,
+/// but leave out the values, which may be pieces of a pasted server line.
+pub fn private_argument_error(
+    error: &mut clap::Error,
+    executable: Option<&OsStr>,
+) -> Option<String> {
+    let Some(ContextValue::StyledStr(usage)) = error.get(ContextKind::Usage) else {
+        return None;
+    };
+    let usage = usage.to_string();
+    let program = executable
+        .and_then(|path| Path::new(path).file_name())
+        .and_then(OsStr::to_str)
+        .unwrap_or("essorun");
+    let command = usage
+        .strip_prefix("Usage: ")?
+        .strip_prefix(program)?
+        .strip_prefix(' ')?
+        .split_whitespace()
+        .next()?;
+    if !matches!(command, "setup" | "pair") {
+        return None;
+    }
+
+    if error.kind() == ErrorKind::UnknownArgument {
+        let Some(ContextValue::String(argument)) = error.get(ContextKind::InvalidArg) else {
+            return None;
+        };
+        let option = argument.split('=').next().unwrap_or_default();
+        if !option.starts_with('-')
+            || !option.bytes().any(|letter| letter.is_ascii_alphabetic())
+            || !option
+                .bytes()
+                .all(|letter| letter == b'-' || letter.is_ascii_alphabetic())
+        {
+            return Some(format!(
+                "error: {command} does not take a value here. {}",
+                super::SERVER_LINE_HINT
+            ));
+        }
+        if option != argument {
+            let option = option.to_owned();
+            error.insert(ContextKind::InvalidArg, ContextValue::String(option));
+            error.remove(ContextKind::Suggested);
+        }
+    }
+    if let Some(ContextValue::String(value)) = error.get(ContextKind::InvalidValue)
+        && !value.is_empty()
+    {
+        error.insert(
+            ContextKind::InvalidValue,
+            ContextValue::String("...".into()),
+        );
+        error.remove(ContextKind::SuggestedValue);
+    }
+    None
+}
 
 /// Runs coding agents on this machine and lets you talk to them.
 ///
@@ -153,10 +262,10 @@ pub enum Command {
     ForgetPending,
     /// Pair this machine with a server and compare the six words
     Pair {
-        #[arg(long, value_name = "ADDRESS:PORT")]
-        server: SocketAddr,
+        #[arg(long, value_name = "ADDRESS:PORT", value_parser = ServerAddressParser)]
+        server: ServerAddress,
         /// How your devices show this machine. Without it, its host name counts
-        #[arg(long, value_parser = |text: &str| Name::new(text))]
+        #[arg(long, value_parser = PrivateNameParser)]
         name: Option<Name>,
     },
     /// Forget the pairing on this machine. A computer still has to remove the
@@ -172,10 +281,10 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct Setup {
-    #[arg(long, value_name = "ADDRESS:PORT")]
-    pub server: SocketAddr,
+    #[arg(long, value_name = "ADDRESS:PORT", value_parser = ServerAddressParser)]
+    pub server: ServerAddress,
     /// How your devices show this computer. The host name is used by default
-    #[arg(long, value_parser = |text: &str| Name::new(text))]
+    #[arg(long, value_parser = PrivateNameParser)]
     pub name: Option<Name>,
     /// Type the old recovery words and make a new start
     #[arg(long, conflicts_with_all = ["join", "new_start"])]

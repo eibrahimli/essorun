@@ -636,7 +636,9 @@ impl Following {
         loop {
             match self.connected(&send, &mut retry, &mut reconnecting).await {
                 Ok(()) => return,
-                Err(Error::NotSent(Failure::Offline(_) | Failure::NoAnswer(_))) => {
+                Err(Error::NotSent(
+                    Failure::Offline(_) | Failure::NoAnswer(_) | Failure::Lookup(_),
+                )) => {
                     if !reconnecting && send.send(Ok(RemoteEvent::Reconnecting)).await.is_err() {
                         return;
                     }

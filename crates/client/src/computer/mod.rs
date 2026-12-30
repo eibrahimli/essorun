@@ -26,7 +26,12 @@ mod wire;
 use std::{collections::BTreeMap, io, path::Path};
 
 use essorun_connection::Problem;
-use essorun_core::{CannotLock, Refused, pairing::Mistyped, recovery::WrongWords};
+use essorun_core::{
+    CannotLock, Refused,
+    address::{KeysUnsupported, ServerAddress},
+    pairing::Mistyped,
+    recovery::WrongWords,
+};
 use serde::{Deserialize, Serialize};
 
 pub use membership::{EditOutcome, Member, Membership, PendingEdit, Removal};
@@ -81,6 +86,10 @@ pub enum Error {
     WrongSavedRecovery,
     #[error("the server could not be reached: {0}")]
     Offline(#[source] essorun_connection::Error),
+    #[error(transparent)]
+    Lookup(essorun_connection::Error),
+    #[error(transparent)]
+    KeysUnsupported(#[from] KeysUnsupported),
     #[error("the server did not answer: {0}")]
     NoAnswer(#[source] essorun_connection::Error),
     #[error("the server sent an unexpected reply")]
@@ -165,6 +174,8 @@ impl From<essorun_connection::Error> for Error {
             Wire::OlderClient | Wire::OlderServer => Self::Version(error),
             Wire::WrongWords => Self::WrongCheck,
             Wire::Invalid | Wire::NewsFull => Self::Protocol,
+            Wire::Lookup { .. } => Self::Lookup(error),
+            Wire::KeysUnsupported(error) => Self::KeysUnsupported(error),
         }
     }
 }
@@ -202,7 +213,7 @@ pub fn computer_name() -> essorun_core::name::Name {
 
 pub struct Computer {
     vault: vault::Vault,
-    switch_to: Option<std::net::SocketAddr>,
+    switch_to: Option<ServerAddress>,
 }
 
 impl Computer {
@@ -224,12 +235,12 @@ impl Computer {
     }
 
     /// The saved server address, once setup or pairing has completed.
-    pub fn address(&self) -> Option<std::net::SocketAddr> {
+    pub fn address(&self) -> Option<&ServerAddress> {
         self.vault
             .state
             .active
             .as_ref()
-            .map(|profile| profile.address)
+            .map(|profile| &profile.address)
     }
 }
 
@@ -274,8 +285,10 @@ impl Computer {
         Ok(())
     }
 
-    fn check_address(&self, address: std::net::SocketAddr) -> Result<(), Error> {
-        if self.address().is_some_and(|old| old != address) && self.switch_to != Some(address) {
+    fn check_address(&self, address: &ServerAddress) -> Result<(), Error> {
+        if self.address().is_some_and(|old| old != address)
+            && self.switch_to.as_ref() != Some(address)
+        {
             return Err(Error::OtherServer);
         }
         Ok(())

@@ -18,10 +18,11 @@ use crate::{
 };
 
 pub async fn setup(args: Setup) -> Result<()> {
+    args.server.require_plain().map_err(Trouble::text)?;
     require_terminal()?;
     let mut computer = Computer::find()?;
-    if args.join && computer.confirming_join(args.server) {
-        if let Err(error) = computer.resume_join_confirmation(args.server).await {
+    if args.join && computer.confirming_join(&args.server) {
+        if let Err(error) = computer.resume_join_confirmation(&args.server).await {
             return Err(Trouble::text(format!(
                 "{error}. To forget the saved confirmation, run essorun forget-pending"
             )));
@@ -64,9 +65,9 @@ pub async fn setup(args: Setup) -> Result<()> {
     let continuing_join = args.join
         && computer
             .joining()
-            .is_some_and(|(address, _)| address == args.server);
-    if computer.address().is_some_and(|old| old != args.server) && !continuing_join {
-        let review = computer.review_address(args.server).await?;
+            .is_some_and(|(address, _)| address == &args.server);
+    if computer.address().is_some_and(|old| old != &args.server) && !continuing_join {
+        let review = computer.review_address(&args.server).await?;
         if review.same_list() {
             let prompt = if review.older() {
                 "This server shows an older copy of your signed list. Keep your saved list and use this address? Type yes to continue. "
@@ -91,11 +92,11 @@ pub async fn setup(args: Setup) -> Result<()> {
     let name = args.name.unwrap_or_else(|| {
         computer
             .joining()
-            .filter(|(server, _)| *server == args.server)
+            .filter(|(server, _)| *server == &args.server)
             .map_or_else(computer_name, |(_, name)| name.clone())
     });
     if args.join {
-        if computer.address() == Some(args.server)
+        if computer.address() == Some(&args.server)
             && !continuing_join
             && !confirm(
                 "This computer is already paired with this server. Create a new pairing? Type yes to continue. ",
@@ -481,8 +482,8 @@ fn show_saved_welcome(computer: &Computer) {
 pub fn forget_pending() -> Result<()> {
     require_terminal()?;
     let mut computer = Computer::find()?;
-    if let Some(address) = computer.address()
-        && computer.confirming_join(address)
+    if let Some(address) = computer.address().cloned()
+        && computer.confirming_join(&address)
     {
         screen::line(
             "This computer saved the pairing. Forgetting the confirmation does not change the signed list.",
@@ -490,7 +491,7 @@ pub fn forget_pending() -> Result<()> {
         if !confirm("Forget the saved confirmation? Type yes to continue. ") {
             return Err(cancelled());
         }
-        computer.forget_join_confirmation(address)?;
+        computer.forget_join_confirmation(&address)?;
         screen::line("Forgot the saved confirmation on this computer.");
         return Ok(());
     }

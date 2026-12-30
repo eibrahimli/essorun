@@ -31,6 +31,11 @@ To update, build again, copy both programs again, and run `essorun daemon instal
 ## Connect this machine to a server
 
 Run `essorun pair --server <address:port>` on the machine that runs the daemon.
+For `pair` and `setup`, give a host name such as `relay.example:7443`, an IPv4
+address, or an IPv6 address in brackets such as `[fd00::1]:7443`. Give the port
+the server listens on. For a link-local IPv6 address, you can give a numeric
+interface ID inside the brackets, as in `[fe80::1%2]:7443`.
+
 Enter its one-time code on an already connected device, and choose to add a
 machine. Compare the six words before the device adds it. Compare the six
 words shown after it is added, then type `yes` on this machine if they match.
@@ -85,6 +90,8 @@ with `list` and `open` to read them, including after getting back in with
 recovery words. If a new pairing uses the same name, use the old ID.
 
 Use `--file` on a remote `start` or `say` as you would on this machine.
+If the server name cannot be looked up, `say` can still save a text message
+when given the full session ID. A shortened ID needs the server's session list.
 Essorun keeps the text and files of a saved request in its private folder.
 If it gives you a saved ID, use `essorun --machine <name> retry-saved <id>`
 to send that same request. Check the session or job first if Essorun says

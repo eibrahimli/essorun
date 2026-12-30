@@ -74,7 +74,11 @@ impl Computer {
     ) -> Result<RemoteMachine, ComputerError> {
         let (list, id) = match self.read_current().await {
             Ok(Current { list, id, .. }) => (list, id),
-            Err(error @ (ComputerError::Offline(_) | ComputerError::NoAnswer(_))) => {
+            Err(
+                error @ (ComputerError::Offline(_)
+                | ComputerError::NoAnswer(_)
+                | ComputerError::Lookup(_)),
+            ) => {
                 let profile = self.vault.state.active.as_ref().ok_or(error)?;
                 (profile.list()?, profile.id.clone())
             }
@@ -205,7 +209,9 @@ impl RemoteMachine {
         let mut result = self.connect(computer).await;
         while matches!(
             &result,
-            Err(Error::NotSent(Failure::Offline(_) | Failure::NoAnswer(_)))
+            Err(Error::NotSent(
+                Failure::Offline(_) | Failure::NoAnswer(_) | Failure::Lookup(_)
+            ))
         ) && Instant::now() + CONNECT_AGAIN_AFTER < deadline
         {
             sleep(CONNECT_AGAIN_AFTER).await;
@@ -383,6 +389,7 @@ fn before(error: impl Into<ComputerError>) -> Error {
     let error = error.into();
     let failure = match error {
         ComputerError::Offline(error) => Failure::Offline(io::Error::other(error)),
+        ComputerError::Lookup(error) => Failure::Lookup(error),
         ComputerError::NoAnswer(error) => Failure::NoAnswer(io::Error::other(error)),
         ComputerError::Protocol => Failure::UnexpectedReply,
         error => Failure::Refused(Problem::other(error.to_string())),

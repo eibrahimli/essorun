@@ -101,7 +101,7 @@ impl Computer {
         if profile.blocked {
             return Err(Error::DifferentList);
         }
-        let peer = wire::connect(profile.address, &profile.keys()?.signing).await?;
+        let peer = wire::connect(&profile.address, &profile.keys()?.signing).await?;
         self.follow_on(peer, mutation).await
     }
 

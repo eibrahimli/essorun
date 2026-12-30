@@ -1,17 +1,41 @@
-use std::{collections::VecDeque, net::SocketAddr, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    io,
+    net::SocketAddr,
+    time::Duration,
+};
 
-use essorun_core::{keys::SigningKey, members::Change, recovery::RecoveryKey};
+use essorun_core::{
+    address::ServerAddress, keys::SigningKey, members::Change, recovery::RecoveryKey,
+};
 use tokio::{
     net::{
         TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 
 use crate::{
-    Error, Fields, Frame, Kind, News, Reader, Role, State, limits, login, write, write_part,
+    Error, Fields, Frame, Kind, News, Problem, Reader, Role, State, limits, login,
+    resolve::resolve, write, write_part,
 };
+
+#[cfg(test)]
+mod tests;
+
+// Let the system resolver try a second DNS server after five seconds. The
+// connection and the login still fit inside the ten-second total.
+const LOOKUP_TIME: Duration = Duration::from_secs(6);
+// Give untried numbers a short TCP try first. A timed-out dial gets another
+// turn with more time. Keep a separate login deadline for the server's pause
+// and to move on from a silent peer. The final attempt gets all remaining time.
+const TCP_TRY_TIME: Duration = Duration::from_secs(1);
+const EARLY_TRY_TIME: Duration = Duration::from_secs(4);
+
+// Addresses that answer late in a test, and the error they then give.
+#[cfg(test)]
+tokio::task_local! { static TEST_TCP: Vec<(SocketAddr, Duration, Option<io::ErrorKind>)>; }
 
 /// One connection. Drive `receive` while idle to answer heartbeats and get news.
 /// When a request is interrupted, reconnect and check its outcome before retrying.
@@ -29,13 +53,139 @@ pub struct Client {
 }
 
 impl Client {
-    pub async fn connect(address: SocketAddr, key: &SigningKey) -> Result<Self, Error> {
-        timeout(limits::LOGIN, async {
-            let stream = TcpStream::connect(address).await?;
-            Self::login(stream, address, key).await
+    pub async fn connect(
+        address: impl Into<ServerAddress>,
+        key: &SigningKey,
+    ) -> Result<Self, Error> {
+        Self::connect_with(&address.into(), key, None, resolve).await
+    }
+
+    /// The test proxy forwards to the configured endpoint and never changes the login proof.
+    #[doc(hidden)]
+    pub async fn connect_through(
+        address: &ServerAddress,
+        proxy: SocketAddr,
+        key: &SigningKey,
+    ) -> Result<Self, Error> {
+        Self::connect_with(address, key, Some(proxy), resolve).await
+    }
+
+    async fn connect_with(
+        address: &ServerAddress,
+        key: &SigningKey,
+        proxy: Option<SocketAddr>,
+        lookup: impl AsyncFnOnce(&str, u16) -> io::Result<Vec<SocketAddr>>,
+    ) -> Result<Self, Error> {
+        address.require_plain()?;
+        let deadline = Instant::now() + limits::LOGIN;
+        if let Some(called) = address.socket() {
+            let stream = timeout_at(deadline, connect_tcp(proxy.unwrap_or(called)))
+                .await
+                .map_err(|_| Error::Timeout)??;
+            return Self::login_by(stream, called, key, deadline).await;
+        }
+        let (host, port) = address
+            .host_name()
+            .expect("an endpoint is either a number or a name");
+        let addresses = match timeout(LOOKUP_TIME, lookup(host, port)).await {
+            Ok(Ok(addresses)) if !addresses.is_empty() => addresses,
+            Ok(Err(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NetworkDown
+                        | io::ErrorKind::NetworkUnreachable
+                        | io::ErrorKind::HostUnreachable
+                ) =>
+            {
+                return Err(error.into());
+            }
+            _ => {
+                return Err(Error::Lookup {
+                    name: host.to_owned(),
+                });
+            }
+        };
+
+        let ipv6_first = addresses[0].is_ipv6();
+        let mut seen = HashSet::new();
+        let (mut first, mut other): (VecDeque<_>, VecDeque<_>) = addresses
+            .into_iter()
+            .filter(|address| seen.insert(*address))
+            .partition(|address| address.is_ipv6() == ipv6_first);
+        let mut result = Error::Timeout;
+        let mut silent = false;
+        let mut retry = VecDeque::new();
+        loop {
+            let (called, fresh) =
+                if let Some(called) = first.pop_front().or_else(|| other.pop_front()) {
+                    std::mem::swap(&mut first, &mut other);
+                    (called, true)
+                } else if let Some(called) = retry.pop_front() {
+                    (called, false)
+                } else {
+                    break;
+                };
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let others = first.len() + other.len() + retry.len();
+            let (connect_by, login_by) = if others == 0 {
+                (deadline, deadline)
+            } else {
+                let candidates = u32::try_from(others + 1).unwrap_or(u32::MAX);
+                let share = EARLY_TRY_TIME.min((deadline - now) / candidates);
+                let tcp = if fresh {
+                    TCP_TRY_TIME.min(share / 4)
+                } else {
+                    share / 2
+                };
+                (now + tcp, now + share)
+            };
+            let stream = match timeout_at(connect_by, connect_tcp(proxy.unwrap_or(called))).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => {
+                    if !address_unreachable(error.kind())
+                        || !matches!(&result, Error::Io(prior) if prior.kind() == io::ErrorKind::ConnectionRefused)
+                    {
+                        result = error.into();
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    silent = true;
+                    if fresh && others > 0 {
+                        retry.push_back(called);
+                    }
+                    continue;
+                }
+            };
+            match Self::login_by(stream, called, key, login_by).await {
+                Ok(client) => return Ok(client),
+                Err(error @ (Error::OlderClient | Error::OlderServer | Error::WrongWords)) => {
+                    return Err(error);
+                }
+                Err(Error::Timeout) => silent = true,
+                Err(error) => result = error,
+            }
+        }
+        // A network without IPv6 says nothing about a server that was silent on
+        // its other address.
+        Err(match result {
+            Error::Io(error) if silent && address_unreachable(error.kind()) => Error::Timeout,
+            result => result,
         })
-        .await
-        .map_err(|_| Error::Timeout)?
+    }
+
+    async fn login_by(
+        stream: TcpStream,
+        called: SocketAddr,
+        key: &SigningKey,
+        login_by: Instant,
+    ) -> Result<Self, Error> {
+        timeout_at(login_by, Self::login(stream, called, key))
+            .await
+            .map_err(|_| Error::Timeout)?
     }
 
     /// Authenticate on an open stream. Use the configured server endpoint as
@@ -73,6 +223,13 @@ impl Client {
         let reply = read.read(State::Small).await?;
         let role = match (reply.kind, reply.body.as_slice()) {
             (Kind::Identity, [role]) => Role::try_from(*role)?,
+            (Kind::Error, [problem]) => {
+                return Err(match Problem::try_from(*problem)? {
+                    Problem::OlderClient => Error::OlderClient,
+                    Problem::OlderServer => Error::OlderServer,
+                    _ => Error::Invalid,
+                });
+            }
             _ => return Err(Error::Invalid),
         };
         Ok(Self {
@@ -95,14 +252,15 @@ impl Client {
 
     /// Retry the connection only. A request is never saved here or replayed.
     pub async fn connect_retry(
-        address: SocketAddr,
+        address: impl Into<ServerAddress>,
         key: &SigningKey,
         mut retries: usize,
     ) -> Result<Self, Error> {
+        let address = address.into();
         let mut backoff = Backoff::default();
         loop {
-            match Self::connect(address, key).await {
-                Err(Error::Io(_) | Error::Timeout) if retries > 0 => {
+            match Self::connect_with(&address, key, None, resolve).await {
+                Err(Error::Io(_) | Error::Timeout | Error::Lookup { .. }) if retries > 0 => {
                     retries -= 1;
                     sleep(backoff.next_delay()).await;
                 }
@@ -269,6 +427,28 @@ impl Client {
             )?;
         }
     }
+}
+
+fn address_unreachable(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::AddrNotAvailable
+    )
+}
+
+async fn connect_tcp(address: SocketAddr) -> io::Result<TcpStream> {
+    #[cfg(test)]
+    if let Ok(Some((_, delay, error))) =
+        TEST_TCP.try_with(|all| all.iter().find(|one| one.0 == address).copied())
+    {
+        sleep(delay).await;
+        if let Some(error) = error {
+            return Err(error.into());
+        }
+    }
+    TcpStream::connect(address).await
 }
 
 fn remember(

@@ -6,13 +6,13 @@ mod wire;
 
 use std::{
     collections::VecDeque,
-    net::SocketAddr,
     sync::{Arc, Mutex},
 };
 
 use essorun_connection::{Backoff, Client, Fields, Frame, Kind, Problem, Role, limits};
 use essorun_core::{
     Refused,
+    address::ServerAddress,
     api::{CommandOutcome, Moment, Reply, Request, ServerStatus},
     command::{Answer, LockedCommand},
     id::Id,
@@ -96,24 +96,21 @@ impl Remote {
     }
 }
 
-fn offline(address: SocketAddr) -> ServerStatus {
+fn offline(address: &ServerAddress) -> ServerStatus {
     ServerStatus {
-        address,
+        address: address.without_keys(),
         connected: false,
         pending: None,
     }
 }
 
 async fn connect(
-    address: SocketAddr,
+    address: &ServerAddress,
     key: &essorun_core::keys::SigningKey,
 ) -> Result<Client, essorun_connection::Error> {
     #[cfg(debug_assertions)]
     if let Some(proxy) = crate::testing::settings().and_then(|settings| settings.remote_proxy) {
-        let stream = tokio::time::timeout(limits::LOGIN, tokio::net::TcpStream::connect(proxy))
-            .await
-            .map_err(|_| essorun_connection::Error::Timeout)??;
-        return Client::authenticate(stream, address, key).await;
+        return Client::connect_through(address, proxy, key).await;
     }
     Client::connect(address, key).await
 }
@@ -145,11 +142,10 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
                 continue;
             }
         };
-        let address = pairing.server;
         if let Some(blocked) = pairing.blocked {
             remote.set_status(
                 db,
-                Some(offline(address)),
+                Some(offline(&pairing.server)),
                 Some(blocked.reason().to_string()),
             );
             tokio::select! {
@@ -159,7 +155,7 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
             continue;
         }
         let connection = tokio::select! {
-            result = connect(address, &pairing.keys.signing) => result,
+            result = connect(&pairing.server, &pairing.keys.signing) => result,
             _ = changed.changed() => continue,
             _ = stopping.changed() => return,
         };
@@ -181,7 +177,7 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
             Err(error) => Err(error.into()),
         };
         if let Err(error) = result {
-            remote.set_status(db, Some(offline(address)), Some(error.to_string()));
+            remote.set_status(db, Some(offline(&pairing.server)), Some(error.to_string()));
         } else {
             // A local pairing change already published its own status.
             backoff = Backoff::default();
@@ -261,7 +257,7 @@ async fn connected(
                     *backoff = Backoff::default();
                 }
                 daemon.remote.set_status(&daemon.hub.database, Some(ServerStatus {
-                    address: pairing.server,
+                    address: pairing.server.without_keys(),
                     connected: true,
                     pending: Some(copies.pending()),
                 }), copies.warning());

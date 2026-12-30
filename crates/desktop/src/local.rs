@@ -184,6 +184,9 @@ fn request_failure(error: Error) -> Failure {
 fn stream_failure(reason: essorun_client::Failure) -> Failure {
     match reason {
         essorun_client::Failure::Refused(problem) => Failure::Refused(problem),
+        essorun_client::Failure::Lookup(error) => {
+            Failure::Refused(Problem::other(error.to_string()))
+        }
         essorun_client::Failure::UnexpectedReply => Failure::UnexpectedReply,
         essorun_client::Failure::NoAnswer(_) | essorun_client::Failure::Offline(_) => {
             Failure::NoAnswer

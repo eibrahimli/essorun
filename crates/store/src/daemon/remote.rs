@@ -1,9 +1,10 @@
 //! Saved identity, command receipts and what still needs a copy.
 
-use std::{collections::BTreeSet, net::SocketAddr};
+use std::collections::BTreeSet;
 
 use essorun_core::{
     Refused,
+    address::ServerAddress,
     api::SessionInfo,
     command::{NotSaved, SeenCommands},
     devices::DeviceList,
@@ -39,11 +40,16 @@ impl Blocked {
 }
 
 pub struct Pairing {
-    pub server: SocketAddr,
+    pub server: ServerAddress,
     pub machine: Id,
     pub keys: DeviceKeys,
     pub list: DeviceList,
     pub blocked: Option<Blocked>,
+}
+
+fn read_address(row: &rusqlite::Row<'_>) -> Result<ServerAddress> {
+    let text = row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+    ServerAddress::from_saved(text).map_err(|_| Error::Unreadable)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -67,14 +73,78 @@ fn copy_head(row: &rusqlite::Row<'_>) -> rusqlite::Result<CopyHead> {
     })
 }
 
+#[test]
+fn old_numeric_and_new_keyed_server_addresses_survive_the_daemon_store() {
+    use essorun_core::{
+        address::{DoorKey, ServerAddress, ServerKey},
+        devices::{Kind, Known},
+        members::ServerView,
+        name::Name,
+        recovery::RecoveryKey,
+    };
+
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("daemon.db");
+    let mut store = DaemonStore::open(&file).unwrap();
+    let keys = DeviceKeys::random();
+    let known = Known {
+        id: Id::random(),
+        device: keys.id(),
+        kind: Kind::Computer,
+        name: Name::new("Owner").unwrap(),
+    };
+    let change = DeviceList::start(&known, &keys.signing, &RecoveryKey::random()).unwrap();
+    let view = ServerView {
+        links: vec![change.link().to_bytes()],
+        letter: change.letter_for(keys.id().signer),
+        copy: Some(change.copy()),
+        ..Default::default()
+    };
+    let list = DeviceList::started(&change, None, &keys, &view)
+        .unwrap()
+        .list;
+    let old_text = "[fd00::1%5]:7443";
+    store
+        .db
+        .execute(
+            "INSERT INTO remote_pairing VALUES (1, ?, ?, ?, ?, NULL)",
+            params![
+                old_text,
+                known.id.as_str(),
+                keys.to_secret_bytes().as_slice(),
+                list.to_secret_bytes().as_slice()
+            ],
+        )
+        .unwrap();
+    let mut pairing = store.pairing().unwrap().unwrap();
+    assert_eq!(
+        pairing.server,
+        ServerAddress::from(old_text.parse::<std::net::SocketAddr>().unwrap())
+    );
+    assert!(store.set_pairing_reviewed(Some(&pairing), 0).unwrap());
+    let saved: String = store
+        .db
+        .query_row("SELECT server FROM remote_pairing", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(saved, old_text);
+
+    pairing.server = pairing
+        .server
+        .clone()
+        .with_keys(ServerKey::from_bytes([7; 16]), DoorKey::from_bytes([8; 16]));
+    assert!(store.set_pairing_reviewed(Some(&pairing), 0).unwrap());
+    drop(store);
+    let store = DaemonStore::open(&file).unwrap();
+    assert_eq!(store.pairing().unwrap().unwrap().server, pairing.server);
+}
+
 impl DaemonStore {
-    pub fn paired_server(&self) -> Result<Option<SocketAddr>> {
-        let server: Option<String> = self
-            .db
-            .query_row("SELECT server FROM remote_pairing", [], |row| row.get(0))
-            .optional()?;
-        server
-            .map(|address| address.parse().map_err(|_| Error::Unreadable))
+    pub fn paired_server(&self) -> Result<Option<ServerAddress>> {
+        self.db
+            .query_row("SELECT server FROM remote_pairing", [], |row| {
+                Ok(read_address(row))
+            })
+            .optional()?
             .transpose()
     }
 
@@ -99,10 +169,7 @@ impl DaemonStore {
                         _ => return Err(Error::Unreadable),
                     };
                     Ok(Pairing {
-                        server: row
-                            .get::<_, String>(0)?
-                            .parse()
-                            .map_err(|_| Error::Unreadable)?,
+                        server: read_address(row)?,
                         machine: to_id(row.get(1)?)?,
                         keys,
                         list,
@@ -139,7 +206,7 @@ impl DaemonStore {
                 db.execute(
                     "INSERT INTO remote_pairing VALUES (1, ?, ?, ?, ?, NULL)",
                     params![
-                        pairing.server.to_string(),
+                        pairing.server.to_secret_text().as_str(),
                         pairing.machine.as_str(),
                         pairing.keys.to_secret_bytes().as_slice(),
                         pairing.list.to_secret_bytes().as_slice(),

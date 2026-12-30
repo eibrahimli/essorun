@@ -1,8 +1,9 @@
-use std::{net::SocketAddr, time::Duration};
+use std::time::Duration;
 
 use essorun_connection::{Client, Frame, Kind, Problem, Role};
 use essorun_core::{
     Refused,
+    address::ServerAddress,
     api::Moment,
     devices::{Edit, Kind as MemberKind, Known},
     id::Id,
@@ -126,9 +127,9 @@ impl Computer {
             !join.attempted || join.expired())
     }
 
-    pub fn joining(&self) -> Option<(SocketAddr, &Name)> {
+    pub fn joining(&self) -> Option<(&ServerAddress, &Name)> {
         match &self.vault.state.pending {
-            Some(Pending::Join(join)) => Some((join.candidate.address, &join.name)),
+            Some(Pending::Join(join)) => Some((&join.candidate.address, &join.name)),
             _ => None,
         }
     }
@@ -137,12 +138,14 @@ impl Computer {
     /// publish the same offer if the prior call lost its answer.
     pub async fn offer_computer(
         &mut self,
-        address: SocketAddr,
+        address: impl Into<ServerAddress>,
         name: Name,
     ) -> Result<ComputerOffer, Error> {
+        let address = address.into();
+        address.require_plain()?;
         let _mutation = self.vault.mutation()?;
-        if !self.joining().is_some_and(|(saved, _)| saved == address) {
-            self.check_address(address)?;
+        if !self.joining().is_some_and(|(saved, _)| saved == &address) {
+            self.check_address(&address)?;
         }
         let saved = match &self.vault.state.pending {
             Some(Pending::Join(join)) => {
@@ -200,7 +203,7 @@ impl Computer {
         let known = join.known()?;
         if !join.sent {
             let keys = join.candidate.keys()?;
-            let mut peer = wire::connect(address, &keys.signing).await?;
+            let mut peer = wire::connect(&join.candidate.address, &keys.signing).await?;
             match peer.role() {
                 Role::Unknown => {
                     join.attempted = true;
@@ -266,7 +269,7 @@ impl Computer {
             return Err(Error::OtherPairing);
         }
         let (candidate, keys) = (&join.candidate, join.candidate.keys()?);
-        let mut peer = wire::connect(candidate.address, &keys.signing).await?;
+        let mut peer = wire::connect(&candidate.address, &keys.signing).await?;
         let links = Links::read(&mut peer, 0).await?;
         let old = self
             .vault
@@ -293,15 +296,15 @@ impl Computer {
 
     /// The user compared the words and this computer saved the pairing.
     /// Only the confirmation of that pairing may still be outstanding.
-    pub fn confirming_join(&self, address: SocketAddr) -> bool {
+    pub fn confirming_join(&self, address: &ServerAddress) -> bool {
         self.vault
             .state
             .active
             .as_ref()
-            .is_some_and(|profile| profile.address == address && profile.confirming_join)
+            .is_some_and(|profile| &profile.address == address && profile.confirming_join)
     }
 
-    pub async fn resume_join_confirmation(&mut self, address: SocketAddr) -> Result<(), Error> {
+    pub async fn resume_join_confirmation(&mut self, address: &ServerAddress) -> Result<(), Error> {
         let _mutation = self.vault.mutation()?;
         if !self.confirming_join(address) {
             return Err(Error::StaleReview);
@@ -313,7 +316,7 @@ impl Computer {
     }
 
     /// The caller agreed to drop the saved confirmation. The pairing stays.
-    pub fn forget_join_confirmation(&mut self, address: SocketAddr) -> Result<(), Error> {
+    pub fn forget_join_confirmation(&mut self, address: &ServerAddress) -> Result<(), Error> {
         let _mutation = self.vault.mutation()?;
         if !self.confirming_join(address) {
             return Err(Error::StaleReview);
@@ -388,7 +391,7 @@ impl Join {
 
 async fn read_welcome(join: &Join, code: &PairingCode) -> Result<Vec<u8>, Error> {
     let keys: DeviceKeys = join.candidate.keys()?;
-    let mut peer = wire::connect(join.candidate.address, &keys.signing).await?;
+    let mut peer = wire::connect(&join.candidate.address, &keys.signing).await?;
     loop {
         match wire::ask(
             &mut peer,
@@ -400,7 +403,7 @@ async fn read_welcome(join: &Join, code: &PairingCode) -> Result<Vec<u8>, Error>
             Err(Error::Server(Problem::Missing)) => {}
             Err(Error::NoAnswer(_)) => {
                 // A role change fences an unknown login. Reconnect for reads only.
-                peer = wire::connect(join.candidate.address, &keys.signing).await?;
+                peer = wire::connect(&join.candidate.address, &keys.signing).await?;
             }
             result => return result,
         }
