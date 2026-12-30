@@ -158,18 +158,7 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             tool.simply(request, "It counts from the next message on.")
                 .await
         }
-        Command::Cancel { session } => {
-            let session = tool.find(&session).await?;
-            let done = if tool.line.is_remote() {
-                "The machine confirmed the cancel request."
-            } else if story::is_working(session.state) {
-                "The agent is told to stop. Messages that were not sent yet still wait."
-            } else {
-                "The agent did nothing. If a message still waited, it is dropped."
-            };
-            let session = session.id;
-            tool.simply(Request::Cancel { session }, done).await
-        }
+        Command::Cancel { session } => tool.cancel(&session).await,
         Command::Rename { session, name } => {
             let session = tool.find(&session).await?.id;
             let reply = tool
@@ -476,6 +465,45 @@ impl Tool {
             screen::json(&reply);
         } else {
             screen::line(done);
+        }
+        Ok(())
+    }
+
+    async fn cancel(&self, start: &str) -> Result<()> {
+        const CONFIRMED: &str = "The machine confirmed the cancel request.";
+        let before = self.find(start).await?;
+        let session = before.id;
+        let reply = self
+            .line
+            .ask(&Request::Cancel {
+                session: session.clone(),
+            })
+            .await?;
+        if self.json {
+            screen::json(&reply);
+        } else if self.line.is_remote() {
+            // The server copy can lag behind the reply.
+            screen::line(CONFIRMED);
+        } else {
+            match self.line.session(&session).await {
+                Ok(after) if after.queue.waiting > 0 => {
+                    if story::is_working(before.state) {
+                        screen::line("The agent is told to stop.");
+                    }
+                    screen::line(&format!(
+                        "The queue still waits. Run {} continue {} to send it.",
+                        self.line.invocation(),
+                        session.short(),
+                    ));
+                }
+                Ok(_) if story::is_working(before.state) => screen::line(
+                    "The agent is told to stop. Messages that were not sent yet still wait.",
+                ),
+                Ok(_) => {
+                    screen::line("The agent did nothing. If a message still waited, it is dropped.")
+                }
+                Err(_) => screen::line(CONFIRMED),
+            }
         }
         Ok(())
     }

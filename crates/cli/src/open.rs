@@ -6,7 +6,7 @@ use std::{
 };
 
 use essorun_core::{
-    api::{Reply, Request, SessionInfo, SessionState},
+    api::{Reply, Request, SessionState},
     id::Id,
 };
 use tokio::signal::unix::{SignalKind, signal};
@@ -45,7 +45,7 @@ enum Connection {
 /// Shows the session until the user leaves. Without a terminal, it ends when
 /// everything was read from the input and the agent is done.
 pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
-    let info = look(line, session).await?;
+    let info = line.session(session).await?;
     let newest = info.newest;
     let after = if options.all {
         0
@@ -146,7 +146,7 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
                 None if is_terminal => return Ok(()),
                 None => {
                     input_is_open = false;
-                    view.leave_after = Some(if line.is_remote() { view.newest } else { look(line, session).await?.newest });
+                    view.leave_after = Some(if line.is_remote() { view.newest } else { line.session(session).await?.newest });
                 }
             }
         }
@@ -154,19 +154,6 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
             view.story.close();
             return Ok(());
         }
-    }
-}
-
-/// The session as it is now.
-async fn look(line: &Line, session: &Id) -> Result<SessionInfo> {
-    let request = Request::Read {
-        session: session.clone(),
-        after: u64::MAX,
-        most: 1,
-    };
-    match line.ask(&request).await? {
-        Reply::History { session, .. } => Ok(session),
-        _ => Err(Trouble::text("the daemon gave a strange answer")),
     }
 }
 

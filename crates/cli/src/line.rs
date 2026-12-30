@@ -15,7 +15,7 @@ use essorun_client::{
     },
 };
 use essorun_core::{
-    api::{LocalRequest, Problem, Reply, Request},
+    api::{LocalRequest, Problem, Reply, Request, SessionInfo},
     id::Id,
 };
 use tokio::{
@@ -138,6 +138,18 @@ impl Line {
             self.invocation(),
             session.short(),
         )
+    }
+
+    pub async fn session(&self, session: &Id) -> Result<SessionInfo> {
+        let request = Request::Read {
+            session: session.clone(),
+            after: u64::MAX,
+            most: 1,
+        };
+        match self.ask(&request).await? {
+            Reply::History { session, .. } => Ok(session),
+            _ => Err(Trouble::text("the daemon gave a strange answer")),
+        }
     }
 
     pub async fn wait_for_copy(&self, session: &Id) -> Result<()> {
