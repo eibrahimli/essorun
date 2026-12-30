@@ -285,7 +285,7 @@ impl RemoteMachine {
         }
         // A later login can retry the address update if local storage is busy.
         // Keep the command's own outcome.
-        let _ = computer.save_door(&current.id, &current.peer);
+        let _ = computer.save_door(&current.id, current.address_generation, &current.peer);
         result.map_err(|error| saved.previous_outcome(error))
     }
 

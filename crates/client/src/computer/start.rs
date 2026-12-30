@@ -394,6 +394,7 @@ pub struct AddressReview {
     review: Review,
     same_list: bool,
     older: bool,
+    verified: Option<DeviceList>,
 }
 
 impl AddressReview {
@@ -422,53 +423,96 @@ impl Computer {
         let list = profile.list()?;
         let mut peer = wire::connect(&address, &keys.signing).await?;
         let mut older = false;
-        let same_list = if matches!(peer.role(), Role::Device | Role::Removed) {
-            let from = list.number().saturating_sub(1);
-            let links = match Links::read(&mut peer, from).await {
-                Err(Error::Server(essorun_connection::Problem::Closed))
-                    if peer.role() == Role::Device =>
-                {
-                    wire::begin(&mut peer, false).await?;
-                    Links::read(&mut peer, from).await?
-                }
-                result => result?,
-            };
-            let view = links.view();
-            let present = list
-                .members()
-                .devices()
-                .iter()
-                .any(|entry| entry.device == keys.id());
-            if !present {
-                // A removed computer's list stops at its removal link.
-                view.links.last() == Some(&list.members().to_bytes())
-            } else {
-                match list.follow(&keys, &view, None) {
-                    Ok(followed) if followed.removed_by.is_some() => true,
-                    Ok(followed) if followed.parts == Parts::Good && view.letter.is_some() => true,
-                    Ok(_) => return Err(essorun_core::Refused::PartMissing.into()),
-                    Err(essorun_core::Refused::Older) => {
-                        older = true;
-                        true
+        let mut verified = None;
+        let same_list =
+            if matches!(peer.role(), Role::Device | Role::Removed) {
+                let from = list.number().saturating_sub(1);
+                let links = match Links::read(&mut peer, from).await {
+                    Err(Error::Server(essorun_connection::Problem::Closed))
+                        if peer.role() == Role::Device =>
+                    {
+                        wire::begin(&mut peer, false).await?;
+                        Links::read(&mut peer, from).await?
                     }
-                    Err(essorun_core::Refused::OtherMembers) => false,
-                    Err(error) => return Err(error.into()),
+                    result => result?,
+                };
+                let view = links.view();
+                let present = list
+                    .members()
+                    .devices()
+                    .iter()
+                    .any(|entry| entry.device == keys.id());
+                if !present {
+                    // A removed computer's list stops at its removal link.
+                    view.links.last() == Some(&list.members().to_bytes())
+                } else {
+                    match list.follow(&keys, &view, None) {
+                        Ok(followed) if followed.removed_by.is_some() => true,
+                        Ok(followed) if followed.parts == Parts::Good && view.letter.is_some() => {
+                            if peer.role() == Role::Device
+                                && followed.list.members().devices().iter().any(|entry| {
+                                    entry.id == profile.id && entry.device == keys.id()
+                                })
+                            {
+                                verified = Some(followed.list);
+                            }
+                            true
+                        }
+                        Ok(_) => return Err(essorun_core::Refused::PartMissing.into()),
+                        Err(essorun_core::Refused::Older) => {
+                            older = true;
+                            true
+                        }
+                        Err(essorun_core::Refused::OtherMembers) => false,
+                        Err(error) => return Err(error.into()),
+                    }
                 }
-            }
-        } else {
-            false
-        };
+            } else {
+                false
+            };
         Ok(AddressReview {
             address,
             review: self.vault.review()?,
             same_list,
             older,
+            verified,
         })
     }
 
     /// The caller has approved moving to this address. For another server,
     /// preserve the old profile on disk until setup or pairing is complete.
     pub fn accept_address(&mut self, review: AddressReview) -> Result<(), Error> {
+        self.save_address(review, None)
+    }
+
+    /// Keep a pairing only after the new address showed a current signed list
+    /// that still includes this computer. Setup also supports deliberate recovery.
+    pub async fn move_to(
+        &mut self,
+        from: &ServerAddress,
+        address: ServerAddress,
+    ) -> Result<(), Error> {
+        let mut review = self.review_address(address).await?;
+        if self.address() != Some(from) {
+            return Err(Error::StaleReview);
+        }
+        let list = review.verified.take().ok_or_else(|| {
+            if review.older {
+                Error::Refused(essorun_core::Refused::Older)
+            } else if review.same_list {
+                Error::Removed
+            } else {
+                Error::DifferentList
+            }
+        })?;
+        self.save_address(review, Some(list))
+    }
+
+    fn save_address(
+        &mut self,
+        review: AddressReview,
+        list: Option<DeviceList>,
+    ) -> Result<(), Error> {
         let _mutation = self.vault.mutation()?;
         if self.vault.review()? != review.review {
             return Err(Error::StaleReview);
@@ -478,6 +522,13 @@ impl Computer {
             let profile = next.active.as_mut().ok_or(Error::NotSetUp)?;
             profile.address = review.address;
             profile.door_revision = 0;
+            // Connections opened before this save cannot update the new line,
+            // even if the server still uses the same public key.
+            profile.address_generation = profile.address_generation.wrapping_add(1);
+            if let Some(list) = list {
+                profile.set_list(&list);
+                profile.blocked = false;
+            }
             if self.disposable_join() {
                 next.pending = None;
             }

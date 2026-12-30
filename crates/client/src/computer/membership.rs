@@ -84,6 +84,7 @@ pub(super) struct Current {
     pub list: DeviceList,
     pub keys: DeviceKeys,
     pub id: Id,
+    pub address_generation: u64,
     pub recovery_uses: Vec<essorun_core::members::LetIn>,
 }
 
@@ -127,6 +128,7 @@ impl Computer {
         self.vault.reload()?;
         let active = self.vault.state.active.as_ref().ok_or(Error::NotSetUp)?;
         if active.id != current.id
+            || active.address_generation != current.address_generation
             || active
                 .address
                 .keys()
@@ -143,7 +145,12 @@ impl Computer {
         Ok(refreshed)
     }
 
-    pub(super) fn save_door(&mut self, id: &Id, peer: &Client) -> Result<(), Error> {
+    pub(super) fn save_door(
+        &mut self,
+        id: &Id,
+        generation: u64,
+        peer: &Client,
+    ) -> Result<(), Error> {
         let Some(door) = peer.door_update() else {
             return Ok(());
         };
@@ -154,6 +161,7 @@ impl Computer {
             .as_mut()
             .filter(|profile| {
                 &profile.id == id
+                    && profile.address_generation == generation
                     && profile
                         .address
                         .keys()
@@ -175,6 +183,7 @@ impl Computer {
             return Err(Error::DifferentList);
         }
         let (id, keys, list) = (profile.id.clone(), profile.keys()?, profile.list()?);
+        let address_generation = profile.address_generation;
         if !matches!(peer.role(), Role::Device | Role::Removed) {
             // A backup may predate this computer. The login role alone does
             // not prove that the computer was removed.
@@ -247,6 +256,7 @@ impl Computer {
             list,
             keys,
             id,
+            address_generation,
             recovery_uses: followed.let_ins,
         })
     }
@@ -267,6 +277,7 @@ impl Computer {
             keys,
             id,
             recovery_uses,
+            ..
         } = self.read_current().await?;
         let body = list.confirm(&id, &keys.signing);
         if !wire::ask(&mut peer, Frame::new(Kind::Confirm, body), Kind::Ok)

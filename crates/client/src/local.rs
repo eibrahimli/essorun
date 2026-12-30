@@ -139,10 +139,12 @@ impl Line {
             LocalRequest::PairStart { .. }
             | LocalRequest::PairWait { .. }
             | LocalRequest::PairAgree { .. }
-            | LocalRequest::PairAgreeReviewed { .. } => SLOW_REPLY_WAIT,
+            | LocalRequest::PairAgreeReviewed { .. }
+            | LocalRequest::Move { .. } => SLOW_REPLY_WAIT,
             LocalRequest::Unpair
             | LocalRequest::UnpairReviewed { .. }
-            | LocalRequest::PairingReview => REPLY_WAIT,
+            | LocalRequest::PairingReview
+            | LocalRequest::MoveSource => REPLY_WAIT,
         };
         let wire = self.send(serde_json::to_vec(request)).await?;
         Self::answer(wire, Instant::now() + wait).await

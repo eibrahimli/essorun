@@ -227,7 +227,8 @@ So keep the private network installed for at least two weeks.
 | 2. Limits | Built in pull request 34. A flood from 16 or more networks can still keep out a device that was not connected lately. See the [door key](#the-door-key) |
 | 3. Addresses | Names and IPv6 work on the private network. The stores can keep a full line with keys. Connections with keys need step 4 |
 | 4. Locked connection | Built on the locked connection branch. The Linux server, CLI and daemon checks passed. The strict review is pending |
-| 5 to 8 | Not started |
+| 5. Move and replace keys | Implemented on the move branch. The strict review is pending. See [move](../command-line.md#move-to-a-new-server-line) and [key replacement](../server.md#replace-the-server-key) |
+| 6 to 8 | Not started |
 
 ## Not checked
 

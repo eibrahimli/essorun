@@ -637,7 +637,8 @@ async fn recover_backup(legacy: bool, after: AfterBackup) {
         .await
         .unwrap();
     let restored = server.address().unwrap();
-    assert_eq!(address.same_server(&restored), !legacy);
+    // Both database-only copies lack the marker, so each starts with fresh keys.
+    assert!(!address.same_server(&restored));
     let running = tokio::spawn(server.run());
     let mut terminal = admin(restored_folder.path(), "new-start\n").await;
     let review = computer.review_address(&restored).await.unwrap();

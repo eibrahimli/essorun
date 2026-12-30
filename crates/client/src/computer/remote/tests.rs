@@ -343,6 +343,44 @@ async fn a_full_line_upgrades_an_old_saved_address_without_repairing() {
 }
 
 #[tokio::test]
+async fn a_following_computer_cannot_save_a_door_update_from_before_a_move() {
+    let fixture = Fixture::start().await;
+    let base = fixture._folders.path().join("computer");
+    let mut follower = Computer::open(&base).unwrap();
+    let mut old = follower.read_current().await.unwrap();
+
+    let mut moving = Computer::open(&base).unwrap();
+    let (pin, door) = fixture.address.require_keys().unwrap();
+    let port = fixture.address.socket().unwrap().port();
+    let moved = format!("localhost:{port}")
+        .parse::<essorun_core::address::ServerAddress>()
+        .unwrap()
+        .with_keys(*pin, door.clone());
+    moving
+        .move_to(&fixture.address, moved.clone())
+        .await
+        .unwrap();
+
+    let socket = fixture._folders.path().join("server/server.sock");
+    let mut admin = BufReader::new(UnixStream::connect(socket).await.unwrap());
+    admin.write_all(b"new-door-key\n").await.unwrap();
+    let mut answer = String::new();
+    admin.read_line(&mut answer).await.unwrap();
+    assert!(answer.starts_with("Saved."));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while old.peer.receive().await.unwrap().kind != Kind::DoorKey {}
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        follower.save_door(&old.id, old.address_generation, &old.peer),
+        Err(super::ComputerError::StaleReview)
+    ));
+    moving.refresh().unwrap();
+    assert_eq!(moving.address(), Some(&moved));
+}
+
+#[tokio::test]
 async fn a_fresh_login_updates_the_door_after_its_saved_revision_is_rolled_back() {
     let fixture = Fixture::start().await;
     let mut computer = Computer::open(fixture._folders.path().join("computer")).unwrap();

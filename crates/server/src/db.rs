@@ -3,7 +3,7 @@
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -19,7 +19,7 @@ use essorun_core::{
 use rusqlite::{Connection, Error, ErrorCode, OptionalExtension, Transaction, params};
 use zeroize::Zeroizing;
 
-use crate::limits;
+use crate::{limits, locked::Identity};
 
 const STEPS: &[&str] = &[
     "
@@ -228,6 +228,119 @@ impl Db {
                 },
             )
             .map_err(io_error)
+    }
+
+    pub fn load_identity(&mut self) -> io::Result<Option<Identity>> {
+        let path = self.folder.join("server-key.db");
+        let marker = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&path)?;
+        if !marker.metadata()?.is_file() {
+            return Err(io::Error::other(
+                "The server key marker must be a regular file.",
+            ));
+        }
+        let path = path.canonicalize()?;
+        self.db
+            .execute(
+                "ATTACH DATABASE CAST(?1 AS TEXT) AS server_key",
+                [path.as_os_str().as_bytes()],
+            )
+            .map_err(io_error)?;
+        self.db
+            .execute_batch(
+                "PRAGMA server_key.journal_mode = DELETE;
+                 PRAGMA server_key.synchronous = EXTRA;
+                 CREATE TABLE IF NOT EXISTS server_key.marker (
+                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                     pin BLOB NOT NULL CHECK (length(pin) = 16)
+                 ) STRICT;",
+            )
+            .map_err(io_error)?;
+        let pin: Option<[u8; 16]> = self
+            .db
+            .query_row("SELECT pin FROM server_key.marker", [], |row| row.get(0))
+            .optional()
+            .map_err(io_error)?;
+        let Some(pin) = pin else {
+            // A database alone could be a backup of an already retired key.
+            return self.replace_identity().map(|(identity, _)| Some(identity));
+        };
+        let identity = Identity::from_private_key(&self.private_key()?)?;
+        Ok((identity.pin.to_bytes() == pin).then_some(identity))
+    }
+
+    pub fn replace_identity(&mut self) -> io::Result<(Identity, DoorUpdate)> {
+        let private = tls::generate_private_key()?;
+        let identity = Identity::from_private_key(&private)?;
+        let door = DoorUpdate {
+            revision: 1,
+            key: DoorKey::random(),
+        };
+        let bytes = door.key.to_secret_bytes();
+        // SQLite uses one commit for attached files in rollback journal mode.
+        // WAL would commit the marker and the keys independently after a crash.
+        let saved = (|| {
+            for statement in [
+                "PRAGMA main.journal_mode = DELETE",
+                "PRAGMA server_key.journal_mode = DELETE",
+            ] {
+                let mode: String = self
+                    .db
+                    .query_row(statement, [], |row| row.get(0))
+                    .map_err(io_error)?;
+                if mode != "delete" {
+                    return Err(io::Error::other(
+                        "Could not use one journal for the server key change.",
+                    ));
+                }
+            }
+            self.db
+                .pragma_update(None, "synchronous", "EXTRA")
+                .map_err(io_error)?;
+            let tx = self.db.transaction().map_err(io_error)?;
+            tx.execute(
+                "UPDATE main.locked_connection SET private_key = ?1, door_key = ?2, revision = 1
+                 WHERE singleton = 1",
+                params![private.as_slice(), bytes.as_slice()],
+            )
+            .map_err(io_error)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO server_key.marker VALUES (1, ?1)",
+                [identity.pin.to_bytes().as_slice()],
+            )
+            .map_err(io_error)?;
+            #[cfg(test)]
+            test_cut("server-key/before-commit");
+            tx.commit().map_err(|error| {
+                // Removing the shared journal commits both files. A later
+                // directory sync can still fail. Stop the workers and let
+                // SQLite recover before serving any identity again.
+                assert!(
+                    error.sqlite_error_code() != Some(ErrorCode::SystemIoFailure),
+                    "Server key commit encountered an I/O error. Restart to recover the database."
+                );
+                io_error(error)
+            })?;
+            #[cfg(test)]
+            test_cut("server-key/after-commit");
+            Ok::<(), io::Error>(())
+        })();
+        // Failure to switch journal modes after a commit cannot undo the keys.
+        if self
+            .db
+            .execute_batch("PRAGMA main.journal_mode = WAL; PRAGMA main.synchronous = FULL;")
+            .is_err()
+        {
+            crate::log(format_args!(
+                "Could not switch the server database back to WAL mode."
+            ));
+        }
+        saved?;
+        Ok((identity, door))
     }
 
     pub fn rotate_door(&self) -> io::Result<DoorUpdate> {

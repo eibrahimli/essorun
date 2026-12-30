@@ -119,6 +119,10 @@ async fn online(socket: &Path) {
 }
 
 async fn local(path: &Path, request: Value) -> Value {
+    local_with_timeout(path, request, WAIT).await
+}
+
+async fn local_with_timeout(path: &Path, request: Value, wait: Duration) -> Value {
     let mut stream = BufReader::new(UnixStream::connect(path).await.unwrap());
     stream
         .get_mut()
@@ -126,7 +130,7 @@ async fn local(path: &Path, request: Value) -> Value {
         .await
         .unwrap();
     let mut line = String::new();
-    timeout(WAIT, stream.read_line(&mut line))
+    timeout(wait, stream.read_line(&mut line))
         .await
         .unwrap()
         .unwrap();
@@ -681,14 +685,23 @@ async fn a_device_can_start_a_job_answer_its_question_and_cancel() {
 }
 
 #[tokio::test]
-async fn review_a_legacy_address_keeps_the_pairing_and_says_the_machine_is_offline() {
+async fn move_from_a_legacy_address_keeps_the_pairing_and_history() {
     let mut machine = Machine::running();
     let socket = machine.folder().join("private/daemon.sock");
     let path = machine.folder().join("private/daemon.db");
     let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (_server, address) = address(folder.path()).await;
     let mut device = Device::start(&address, folder.path()).await;
-    device.pair(&socket, &address).await;
+    let daemon = device.pair(&socket, &address).await;
+    let session = machine.start_session(PRIVATE_TEXT);
+    machine.wait_for(&session, SessionState::Ready);
+    timeout(WAIT, async {
+        while device.session_info(&daemon, &session).await.is_none() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     machine.kill();
     let legacy = address.without_keys().to_string();
     {
@@ -712,7 +725,7 @@ async fn review_a_legacy_address_keeps_the_pairing_and_says_the_machine_is_offli
     .await
     .unwrap();
     let shown = status["status"]["warnings"].to_string();
-    assert!(shown.contains("A later version"), "{shown}");
+    assert!(shown.contains("essorun move"), "{shown}");
     assert!(shown.contains("pairing and history"), "{shown}");
     assert_eq!(status["status"]["server"]["connected"], false);
     let db = rusqlite::Connection::open(&path).unwrap();
@@ -720,6 +733,23 @@ async fn review_a_legacy_address_keeps_the_pairing_and_says_the_machine_is_offli
         .query_row("SELECT server FROM remote_pairing", [], |row| row.get(0))
         .unwrap();
     assert_eq!(saved, legacy);
+    drop(db);
+
+    let current = local(&socket, json!("move-source")).await;
+    let source = &current["move-source"]["source"];
+    assert_eq!(source["endpoint"], legacy);
+    assert!(source["pin"].is_null());
+    assert_eq!(
+        local(
+            &socket,
+            json!({"move": {"source": source, "server": &address}})
+        )
+        .await,
+        json!("done")
+    );
+    online(&socket).await;
+    assert!(device.session_info(&daemon, &session).await.is_some());
+    assert_eq!(machine.messages(), [PRIVATE_TEXT]);
 }
 
 #[tokio::test]

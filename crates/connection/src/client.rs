@@ -77,6 +77,25 @@ impl Client {
         proxy: Option<SocketAddr>,
         lookup: impl AsyncFnOnce(&str, u16) -> io::Result<Vec<SocketAddr>>,
     ) -> Result<Self, Error> {
+        Self::connect_with_proof(address, key, proxy, Kind::Proof, lookup).await
+    }
+
+    /// Signs in for a read-only list check without replacing the machine's live connection.
+    pub async fn check_machine(
+        address: &ServerAddress,
+        key: &SigningKey,
+        proxy: Option<SocketAddr>,
+    ) -> Result<Self, Error> {
+        Self::connect_with_proof(address, key, proxy, Kind::CheckMachine, resolve).await
+    }
+
+    async fn connect_with_proof(
+        address: &ServerAddress,
+        key: &SigningKey,
+        proxy: Option<SocketAddr>,
+        proof_kind: Kind,
+        lookup: impl AsyncFnOnce(&str, u16) -> io::Result<Vec<SocketAddr>>,
+    ) -> Result<Self, Error> {
         let (pin, door) = address.require_keys()?;
         let deadline = Instant::now() + limits::LOGIN;
         if let Some(called) = address.socket() {
@@ -84,6 +103,7 @@ impl Client {
                 proxy.unwrap_or(called),
                 (*pin, door),
                 key,
+                proof_kind,
                 deadline,
                 deadline,
             )
@@ -136,6 +156,7 @@ impl Client {
                 proxy.unwrap_or(called),
                 (*pin, door),
                 key,
+                proof_kind,
                 connect_by,
                 login_by,
             )
@@ -162,13 +183,14 @@ impl Client {
         endpoint: SocketAddr,
         server: (ServerKey, &DoorKey),
         key: &SigningKey,
+        proof_kind: Kind,
         connect_by: Instant,
         login_by: Instant,
     ) -> Result<Self, Error> {
         let stream = timeout_at(connect_by, TcpStream::connect(endpoint))
             .await
             .map_err(|_| Error::Timeout)??;
-        timeout_at(login_by, Self::login(stream, server, key))
+        timeout_at(login_by, Self::login(stream, server, key, proof_kind))
             .await
             .map_err(|_| Error::Timeout)?
     }
@@ -182,15 +204,19 @@ impl Client {
     ) -> Result<Self, Error> {
         let address = address.into();
         let (pin, door) = address.require_keys()?;
-        timeout(limits::LOGIN, Self::login(stream, (*pin, door), key))
-            .await
-            .map_err(|_| Error::Timeout)?
+        timeout(
+            limits::LOGIN,
+            Self::login(stream, (*pin, door), key, Kind::Proof),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
     }
 
     async fn login(
         stream: TcpStream,
         (pin, door): (ServerKey, &DoorKey),
         key: &SigningKey,
+        proof_kind: Kind,
     ) -> Result<Self, Error> {
         stream.set_nodelay(true)?;
         let stream = tls::connect(stream, pin, door).await?;
@@ -221,7 +247,8 @@ impl Client {
         fields.end()?;
         let mut proof = version.to_be_bytes().to_vec();
         proof.extend_from_slice(&login::prove(key, &random, version, &binding));
-        write(&mut send, &Frame::new(Kind::Proof, proof)).await?;
+        // TLS already protects this frame kind and binds the proof to this stream.
+        write(&mut send, &Frame::new(proof_kind, proof)).await?;
         let reply = read.read(State::Small).await.map_err(|error| match error {
             Error::Io(ref source)
                 if matches!(

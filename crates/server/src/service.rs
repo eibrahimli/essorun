@@ -8,6 +8,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     net::IpAddr,
+    sync::Arc,
     time::Duration,
 };
 
@@ -17,6 +18,7 @@ use essorun_connection::{
     limits as wire, login,
 };
 use essorun_core::{
+    address::ServerAddress,
     devices::Kind as MemberKind,
     id::Id,
     keys::Signer,
@@ -31,10 +33,17 @@ use self::admission::{
     Admission, Pool, Socket, address_group, canonical_address, place, wide_group,
 };
 
-use crate::{db::Db, limits, locked::UsedDoors, peers::Outbox};
+use crate::{
+    db::Db,
+    limits,
+    locked::{Identity, UsedDoors},
+    peers::Outbox,
+};
 
 pub(crate) use first::FirstPlace;
 use first::Lane;
+
+pub(crate) const KEY_MISMATCH: &str = "The database has a different server key from the saved marker. Network access is closed. Run essorun-server new-server-key here or bring back the matching database.\n";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Access {
@@ -95,6 +104,7 @@ struct Peer {
     signer: Signer,
     access: Access,
     rank: Option<Rank>,
+    checking_address: bool,
     out: Outbox,
     setup: Option<u64>,
     since: Instant,
@@ -161,6 +171,7 @@ pub(crate) struct Service {
     peers: HashMap<u64, Peer>,
     admission: Admission,
     door: watch::Sender<DoorUpdate>,
+    identity: watch::Sender<Option<Arc<Identity>>>,
     used_doors: UsedDoors,
     first: [Lane; 2],
     no_door_rate: [limits::Bucket; 2],
@@ -185,6 +196,7 @@ impl Service {
             peers: HashMap::new(),
             admission: Admission::new(),
             door,
+            identity: watch::Sender::new(None),
             used_doors: UsedDoors::default(),
             first: [Lane::default(), Lane::default()],
             no_door_rate: [limits::Bucket::new(), limits::Bucket::new()],
@@ -204,6 +216,39 @@ impl Service {
 
     pub fn door_updates(&self) -> watch::Receiver<DoorUpdate> {
         self.door.subscribe()
+    }
+
+    pub fn use_identity(&mut self, identity: Option<Identity>) {
+        self.identity.send_replace(identity.map(Arc::new));
+    }
+
+    pub fn identity_updates(&self) -> watch::Receiver<Option<Arc<Identity>>> {
+        self.identity.subscribe()
+    }
+
+    pub fn identity(&self) -> Option<Arc<Identity>> {
+        self.identity.borrow().clone()
+    }
+
+    pub fn address(&self, endpoint: ServerAddress) -> Option<ServerAddress> {
+        Some(endpoint.with_keys(self.identity()?.pin, self.door.borrow().key.clone()))
+    }
+
+    pub fn rotate_identity(&mut self) -> io::Result<()> {
+        let (identity, door) = self.db.replace_identity()?;
+        // The same lock assigns the first-message place and its TLS key. Drop
+        // those places and all later login places before publishing the new key.
+        self.first = [Lane::default(), Lane::default()];
+        self.approval = None;
+        self.pairs.clear();
+        let old: Vec<_> = self.sockets.keys().copied().collect();
+        for id in old {
+            self.disconnect(id);
+        }
+        self.used_doors = UsedDoors::default();
+        self.door.send_replace(door);
+        self.use_identity(Some(identity));
+        Ok(())
     }
 
     pub fn rotate_door(&mut self) -> io::Result<()> {
@@ -509,6 +554,48 @@ impl Service {
         }
     }
 
+    pub fn attach_address_check(
+        &mut self,
+        id: u64,
+        signer: Signer,
+        out: Outbox,
+    ) -> Result<Access, Problem> {
+        let socket = self.sockets.get(&id).ok_or(Problem::Closed)?;
+        let access = Access::from(self.members.as_ref(), signer);
+        match access {
+            Access::Machine(_) if self.restoring => return Err(Problem::Closed),
+            Access::Machine(_) => {}
+            Access::Removed => return Err(Problem::Removed),
+            Access::Unknown if socket.door => {}
+            _ => return Err(Problem::Forbidden),
+        }
+        if self
+            .peers
+            .values()
+            .any(|peer| peer.checking_address && peer.signer == signer)
+        {
+            return Err(Problem::Busy);
+        }
+        // Keep the tentative place. A check can read links only, and cannot
+        // replace a signed-in machine or receive its inventory or commands.
+        let now = Instant::now();
+        self.peers.insert(
+            id,
+            Peer {
+                signer,
+                access: access.clone(),
+                rank: None,
+                checking_address: true,
+                out,
+                setup: None,
+                since: now,
+                last_read: now,
+                confirmed: None,
+            },
+        );
+        Ok(access)
+    }
+
     pub fn attach(&mut self, id: u64, signer: Signer, out: Outbox) -> Result<Access, Problem> {
         let socket = self.sockets.get(&id).ok_or(Problem::Closed)?;
         let address = socket.address;
@@ -540,7 +627,11 @@ impl Service {
         let mut count = 0;
         let mut oldest = None;
         let needs_silence = matches!(rank, Some(Rank::Phone | Rank::Computer));
-        for (&other, peer) in self.peers.iter().filter(|(_, peer)| peer.signer == signer) {
+        for (&other, peer) in self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.signer == signer && !peer.checking_address)
+        {
             count += 1;
             if (!needs_silence || now.duration_since(peer.last_read) >= limits::REPLACE_AFTER)
                 && self.approval_holds(other, now).is_none()
@@ -598,6 +689,7 @@ impl Service {
                 signer,
                 access: access.clone(),
                 rank,
+                checking_address: false,
                 out,
                 setup: None,
                 since: now,
@@ -668,11 +760,11 @@ impl Service {
         let Some(peer) = self.peers.remove(&id) else {
             return;
         };
-        if peer.access.known() {
+        if peer.rank.is_some() {
             let still_open = self
                 .peers
                 .iter()
-                .filter(|(_, other)| other.signer == peer.signer && other.access.known())
+                .filter(|(_, other)| other.signer == peer.signer && other.rank.is_some())
                 .max_by_key(|&(&id, other)| (other.since, id))
                 .map(|(&id, _)| self.sockets[&id].address);
             self.admission
@@ -853,7 +945,9 @@ impl Service {
     pub fn read_state(&self, id: u64) -> Option<State> {
         let peer = self.peers.get(&id)?;
         Some(match peer.access {
-            Access::Device(_) | Access::Machine(_) if !self.restoring => State::Member,
+            Access::Device(_) | Access::Machine(_) if !self.restoring && !peer.checking_address => {
+                State::Member
+            }
             _ if self.has_setup(peer) => State::Setup,
             _ => State::Small,
         })

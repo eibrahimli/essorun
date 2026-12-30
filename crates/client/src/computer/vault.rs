@@ -40,6 +40,8 @@ pub(super) struct Profile {
     pub address: ServerAddress,
     #[serde(default)]
     pub door_revision: u64,
+    #[serde(default)]
+    pub address_generation: u64,
     pub id: Id,
     pub keys: Vec<u8>,
     pub list: Vec<u8>,
@@ -56,6 +58,7 @@ impl Profile {
         Self {
             address,
             door_revision: 0,
+            address_generation: 0,
             id,
             keys: keys.to_secret_bytes().to_vec(),
             list: list.to_secret_bytes().to_vec(),

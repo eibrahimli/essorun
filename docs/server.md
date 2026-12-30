@@ -54,6 +54,7 @@ contact the running server through a socket in that folder.
 | `essorun-server first-start` | Prints the full server line and lets you review and approve the first device for an empty server. |
 | `essorun-server address [host:port]` | Prints the full server line for the host and port you give. With no argument it uses the listening address. |
 | `essorun-server new-door-key` | Changes the door key and closes stranger connections that used the old one. Paired devices and machines receive the new key on their locked connection or at their next login. |
+| `essorun-server new-server-key` | Replaces the server key and the door key after you type `yes`. Prints the new full line. |
 | `essorun-server new-start` | Lets you review and approve a new list of devices. It keeps the locked session copies. |
 | `essorun-server restore` | Closes access after you bring back a database backup. Connect the computer with the latest list first. Check the list before you agree to open the server. |
 | `essorun-server status` | Shows whether the server is ready, empty or closed for restore. Counts refused and pushed-out connections and first messages without a usable door token. |
@@ -82,8 +83,8 @@ The server checks its proof in the first TLS message before doing key
 exchange or signing. Connections with a valid proof can use the shared
 places. Paired devices also have 48 shared login places for reconnecting
 after a key change. A computer that was off during the change can use the
-new line if those places are full. A machine may need to be paired again
-until a later version can move its pairing to the new line. A removed device
+new line if those places are full. A machine can use `essorun move` to take
+the line and keep its pairing. A removed device
 keeps the door key it received. Change it with `essorun-server new-door-key`
 after a theft.
 
@@ -142,31 +143,50 @@ minute. These counts contain no addresses or keys.
 A new start always [needs the password of the administrator](decisions/0075-a-new-start-needs-the-password.md).
 So run the server as a system user of its own, whose folder nobody else can
 open. Then local commands such as `first-start`, `address` and
-`new-door-key` work only for the server user or with `sudo`.
+`new-server-key` work only for the server user or with `sudo`.
 
 Look whether your user can use `sudo` without a password. Run
 `sudo -k`, and then `sudo -n true`. It has to say that a password is needed.
 When it says nothing, every program of your user can become the administrator,
 also an agent in [YOLO](security.md#yolo).
 
+## Replace the server key
+
+Run `sudo essorun-server --folder <path> new-server-key` in the server's
+terminal and type `yes`. The server closes every remote connection and starts
+using both new keys at once. Devices need the new line to connect again.
+
+Copy the printed line from that terminal. Use `essorun-server address <host:port>`
+there if devices reach another host or port. Give the line privately to each
+device. On a daemon machine run `essorun move`. On a computer you can also use
+`essorun setup --server '<line>'`.
+
 ## Backups
 
 Use SQLite's `.backup` command while the server is running. For example, open
 `server.db` with `sqlite3` and enter `.backup server-backup.db`. Keep the backup
 in a private folder. The backup brings back both the server key and the door
-key. Use `essorun-server address` to get its full line. A backup from before
-locked connections gets a new server key when it starts. Every device needs
-the new line, and machines need to be paired again until step 5 of the relay plan.
+key from the date of the backup. `server-key.db` beside the live database
+holds only the short form of the current public key. Leave that marker in place
+when you restore the database.
 
-For the planned public relay, see [what a stolen backup can
-expose](plans/open-relay.md#threats).
-
-If you copy files by hand, stop the server first. Keep `server.db` and any
+If you copy files by hand, shut the server down cleanly first. Keep `server.db` and any
 `server.db-wal` file from the same stopped server together. The WAL holds recent
 writes that may still be missing from the database file.
 
-For an older database, start with `run --restore` to keep access closed.
-The server's `restore` command waits for a device to supply a signed list.
+If the database and marker disagree, the server opens only its local socket.
+Bring back the matching database, or run `new-server-key` locally and give
+devices the fresh line. A server with no marker makes fresh keys, including on
+the first start of this version and after a database-only copy to a new folder.
+
+A restore of the whole folder can also bring back the old marker. The server
+cannot detect that rollback. Devices that took the new line refuse the old key.
+Replace the key again before sharing a line from the restored folder.
+
+For an older database, start with `run --restore` to keep access closed until
+you approve the list. If the marker also blocks the network, resolve the key
+first and get the line with `essorun-server address`. If the server is already
+running, `restore` closes access and waits for a signed list to review.
 The command-line tool can reopen the server with a new start. If you have
 the computer with the latest list, run `sudo essorun-server --folder <path> new-start`
 on the server and `essorun setup --new-start` on that computer. Paste the
@@ -180,6 +200,7 @@ devices and machines again.
 
 1. After bringing back a backup, run
    `essorun-server --folder <path> run --restore --listen <address:port>`.
+   If the key marker blocks the network, run `new-server-key` locally first.
    If you ran `restore` by mistake on a working server, leave the server
    running. End any waiting `restore` command before the next step.
 2. In another terminal on the server machine, run

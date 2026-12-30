@@ -17,6 +17,11 @@ impl Service {
             self.cut(peer);
             return false;
         }
+        if connection.checking_address
+            && !matches!(frame.kind, Kind::Links | Kind::Ping | Kind::Pong)
+        {
+            return self.send(peer, Frame::problem(Problem::Forbidden));
+        }
         let setup = self.has_setup(connection);
         let bulk = matches!(
             frame.kind,
@@ -563,11 +568,9 @@ impl Service {
         if !self.peers.contains_key(&device) {
             return Err(Problem::Closed);
         }
-        let Some((id, peer)) = self
-            .peers
-            .iter()
-            .find(|(_, peer)| matches!(&peer.access, Access::Machine(id) if *id == machine))
-        else {
+        let Some((id, peer)) = self.peers.iter().find(|(_, peer)| {
+            !peer.checking_address && matches!(&peer.access, Access::Machine(id) if *id == machine)
+        }) else {
             return Err(Problem::MachineOff);
         };
         if peer.confirmed != self.head() {

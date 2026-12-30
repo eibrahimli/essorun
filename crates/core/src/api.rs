@@ -217,12 +217,27 @@ pub enum LocalRequest {
     UnpairReviewed {
         deletions: u64,
     },
+    MoveSource,
+    Move {
+        source: MoveSource,
+        server: crate::address::ServerAddress,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveSource {
+    pub endpoint: crate::address::ServerAddress,
+    pub pin: Option<[u8; 16]>,
+    pub machine: Id,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum Reply {
     Done,
+    MoveSource {
+        source: Option<MoveSource>,
+    },
     PairOffer {
         ticket: Id,
         code: String,

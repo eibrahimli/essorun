@@ -1,6 +1,7 @@
 //! An optional connection. Losing it never cancels a request that was accepted.
 
 mod copies;
+mod moving;
 mod pair;
 mod wire;
 
@@ -20,7 +21,7 @@ use essorun_core::{
 };
 use essorun_store::daemon::{Blocked, Pairing};
 use tokio::{
-    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::{Instant, sleep},
 };
 
@@ -45,6 +46,9 @@ pub(crate) struct Remote {
     status: Mutex<(Option<ServerStatus>, Option<String>)>,
     changed: watch::Sender<()>,
     pending: tokio::sync::Mutex<Option<Arc<pair::Attempt>>>,
+    moving: Arc<AsyncMutex<()>>,
+    move_ready: Notify,
+    candidate: Mutex<Option<moving::Candidate>>,
     /// The user has not seen the warning about lost commands yet.
     lost_commands: AsyncMutex<bool>,
 }
@@ -126,6 +130,7 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
         if *stopping.borrow() {
             return;
         }
+        remote.save_move(db).await;
         let pairing = db.read(|store| store.pairing()).await;
         let mut pairing = match pairing {
             Ok(Some(pairing)) => pairing,
@@ -136,6 +141,7 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
                 remote.set_status(db, None, warning);
                 tokio::select! {
                     _ = changed.changed() => {},
+                    _ = remote.move_ready.notified() => {},
                     _ = stopping.changed() => return,
                     _ = sleep(backoff.next_delay()), if result.is_err() => {},
                 }
@@ -150,16 +156,18 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
             );
             tokio::select! {
                 _ = changed.changed() => {},
+                _ = remote.move_ready.notified() => {},
                 _ = stopping.changed() => return,
             }
             continue;
         }
         if pairing.server.keys().is_none() {
             remote.set_status(db, Some(offline(&pairing.server)), Some(
-                "This machine needs the full server line from essorun-server address. A later version will move the pairing to that line. Until then this machine stays offline and keeps its pairing and history here.".into()
+                "This machine needs the full server line from essorun-server address. Run essorun move to keep its pairing and history.".into()
             ));
             tokio::select! {
                 _ = changed.changed() => {},
+                _ = remote.move_ready.notified() => {},
                 _ = stopping.changed() => return,
             }
             continue;
@@ -167,6 +175,7 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
         let connection = tokio::select! {
             result = connect(&pairing.server, &pairing.keys.signing) => result,
             _ = changed.changed() => continue,
+            _ = remote.move_ready.notified() => continue,
             _ = stopping.changed() => return,
         };
         let result = match connection {
@@ -187,7 +196,15 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
             Err(error) => Err(error.into()),
         };
         if let Err(error) = result {
-            remote.set_status(db, Some(offline(&pairing.server)), Some(error.to_string()));
+            let warning = if matches!(
+                error,
+                Error::Wire(essorun_connection::Error::ServerKeyMismatch)
+            ) {
+                format!("{error} Run essorun move.")
+            } else {
+                error.to_string()
+            };
+            remote.set_status(db, Some(offline(&pairing.server)), Some(warning));
         } else {
             // A local pairing change already published its own status.
             backoff = Backoff::default();
@@ -196,6 +213,7 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
         tokio::select! {
             _ = sleep(backoff.next_delay()) => {},
             _ = changed.changed() => backoff = Backoff::default(),
+            _ = remote.move_ready.notified() => backoff = Backoff::default(),
             _ = stopping.changed() => return,
         }
     }
@@ -214,6 +232,7 @@ async fn connected(
         return Err(Error::Text(UNKNOWN));
     }
     follow(daemon, client, pairing, true).await?;
+    save_door(daemon, client, pairing, true).await?;
     let mut copies = Copies::new(daemon, client, &pairing.machine).await?;
     loop {
         let counts = |machine: &Id, until| *machine == pairing.machine && until > Instant::now();
@@ -223,6 +242,11 @@ async fn connected(
             biased;
             _ = stopping.changed() => return Ok(()),
             _ = changed.changed() => return Ok(()),
+            _ = daemon.remote.move_ready.notified() => {
+                if daemon.remote.save_move(&daemon.hub.database).await {
+                    return Ok(());
+                }
+            }
             event = client.receive(), if work.waiting() < MOST_WORKING => {
                 let event = event?;
                 match event.kind {
@@ -238,7 +262,7 @@ async fn connected(
                         }
                     }
                     Kind::InventoryPage => {},
-                    Kind::DoorKey => save_door(daemon, client, pairing).await?,
+                    Kind::DoorKey => save_door(daemon, client, pairing, false).await?,
                     _ => return Err(essorun_connection::Error::Invalid.into()),
                 }
             },
@@ -322,30 +346,44 @@ async fn follow(
             .confirm(&pairing.machine, &pairing.keys.signing);
         ask(client, Frame::new(Kind::Confirm, signed), Kind::Ok).await?;
     }
-    save_door(daemon, client, pairing).await?;
     Ok(moved)
 }
 
-async fn save_door(daemon: &Daemon, client: &Client, pairing: &mut Pairing) -> Result<(), Error> {
+async fn save_door(
+    daemon: &Daemon,
+    client: &Client,
+    pairing: &mut Pairing,
+    login: bool,
+) -> Result<(), Error> {
     let Some(door) = client.door_update() else {
         return Ok(());
     };
+    // A verified fresh login can be to a restored server with an older door
+    // revision. On a live socket, only take newer notices.
+    if !login && door.revision <= pairing.door_revision {
+        return Ok(());
+    }
     let next = door.apply(&pairing.server)?;
-    if next == pairing.server {
+    if next == pairing.server && door.revision == pairing.door_revision {
         return Ok(());
     }
     let machine = pairing.machine.clone();
     let before = pairing.server.clone();
+    let before_revision = pairing.door_revision;
     let after = next.clone();
+    let revision = door.revision;
     let saved = daemon
         .hub
         .database
-        .change(move |store| store.update_pairing_address(&machine, &before, &after))
+        .change(move |store| {
+            store.update_pairing_address(&machine, &before, before_revision, &after, revision)
+        })
         .await?;
     if !saved {
         return Err(Error::Text("The pairing changed on this machine."));
     }
     pairing.server = next;
+    pairing.door_revision = revision;
     Ok(())
 }
 
@@ -423,6 +461,7 @@ impl Work {
     }
 
     /// Takes what this connection still has, before it is given up.
+    /// Only commands carry over. A late door key belongs to the old address.
     async fn save_arrived(&mut self, client: &mut Client, machine: &Id) {
         for _ in 0..=limits::CLIENT_NEWS {
             if self.arrived.len() >= 2 * MOST_WORKING {

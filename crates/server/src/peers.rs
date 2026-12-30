@@ -304,7 +304,8 @@ async fn talk_locked(
         greeting.extend_from_slice(&challenge);
         write(&mut send, &Frame::new(Kind::Challenge, greeting)).await?;
         let proof = read.read(State::Small).await?;
-        if proof.kind != Kind::Proof || proof.body.len() != 98 {
+        let checking = proof.kind == Kind::CheckMachine;
+        if !matches!(proof.kind, Kind::Proof | Kind::CheckMachine) || proof.body.len() != 98 {
             return Err(Error::Invalid);
         }
         let version = u16::from_be_bytes(proof.body[..2].try_into().unwrap());
@@ -342,9 +343,14 @@ async fn talk_locked(
             }
             let (out, inbox) = Outbox::new();
             let mut service = guard.service.lock().unwrap();
-            service.attach(guard.peer, signer, out).map(|access| {
+            let attached = if checking {
+                service.attach_address_check(guard.peer, signer, out)
+            } else {
+                service.attach(guard.peer, signer, out)
+            };
+            attached.map(|access| {
                 let door = access.known().then(|| service.door_updates());
-                (access, inbox, door)
+                (access, inbox, door, checking)
             })
         } else {
             Err(Problem::Busy)
@@ -368,7 +374,7 @@ async fn talk_locked(
     .await
     .map_err(|_| Error::Timeout)
     .and_then(|result| result);
-    let (access, inbox, door) = match accepted {
+    let (access, inbox, door, checking) = match accepted {
         Ok(accepted) => accepted,
         Err(error) => {
             guard.service.lock().unwrap().refused_login(guard.peer);
@@ -399,6 +405,7 @@ async fn talk_locked(
     let result = tokio::select! {
         biased;
         _ = close.changed() => Ok(()),
+        _ = sleep(wire::LOGIN), if checking => Ok(()),
         result = receive => result,
         result = write_messages(&mut output, access, control, replies, news, door) => result,
     };

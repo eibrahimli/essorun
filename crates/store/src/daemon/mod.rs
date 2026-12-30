@@ -57,12 +57,13 @@ pub use sessions::{Details, Planned, Started};
 
 /// Each step leads to the next version. A step that was once released is never
 /// changed.
-const STEPS: [&str; 5] = [
+const STEPS: [&str; 6] = [
     include_str!("tables-1.sql"),
     include_str!("tables-2.sql"),
     include_str!("tables-3.sql"),
     include_str!("tables-4.sql"),
     include_str!("tables-5.sql"),
+    include_str!("tables-6.sql"),
 ];
 
 /// The new state of a session, and why.
