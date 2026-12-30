@@ -3,9 +3,12 @@ use crate::{
     testing::{DesktopTest, picture_of, wait_for_answers},
 };
 use essorun_blocks::look::Theme;
+use essorun_core::api::{Item, Problem, SessionState};
 use essorun_desktop::{
+    daemon::Failure,
     example::{self, Scene},
     memory::{DraftKey, Memory},
+    state::Delivery,
     tabs::{Tab, Tabs},
 };
 use gpui_kit::{
@@ -81,21 +84,36 @@ fn changed_files_open_beside_chat_and_keep_its_draft() {
             .memory()
             .drafts
             .iter()
-            .find(|d| matches!(&d.key,DraftKey::Comment(_,line) if line.number==41))
+            .find(|d| matches!(&d.key, DraftKey::Comment(_, line) if line.number == 41))
             .unwrap();
+        assert_eq!(
+            state.delivery(&comment.key),
+            Some(&Delivery::NotSent(Failure::Refused(Problem::Busy)))
+        );
+        assert!(!comment.not_sent);
         assert_eq!(comment.text, "Read this number from the settings, please.");
         assert_eq!(state.draft(&chat), "Unsent");
     });
     let machine = test.example.machine(&key.machine).unwrap();
     machine.add_entry(
         &key.id,
-        essorun_core::api::Item::State {
-            state: essorun_core::api::SessionState::Ready,
+        Item::State {
+            state: SessionState::Ready,
             reason: None,
         },
     );
     wait_for_answers(&mut test);
-    frame(&mut test, |window, cx| window.click("send-comment", cx));
+    frame(&mut test, |window, cx| {
+        let state = state.read(cx);
+        let draft = state
+            .memory()
+            .drafts
+            .iter()
+            .find(|d| matches!(d.key, DraftKey::Comment(..)))
+            .unwrap();
+        assert_eq!(state.delivery(&draft.key), None);
+        window.click("send-comment", cx);
+    });
     wait_for_answers(&mut test);
     frame(&mut test, |window, cx| {
         assert!(window.try_find("line-comment").is_none());
