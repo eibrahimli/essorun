@@ -16,7 +16,7 @@ With the app, a user can:
 4. **Schedule:** make, pause and delete a job, and see each of its runs.
 5. **Use a terminal:** a plain one, an agent in its own terminal, and a copy of a chat.
 6. **Use the VPS:** connect it, and work on it in the same way as on the Mac.
-7. **Get back in:** on a Mac that has no keys yet, the 24 words bring back the whole history.
+7. **Get back in:** use the 24 words on a Mac with no keys to open the history still available. Under the relay plan, [the administrator must allow recovery](../decisions/0082-a-server-on-the-internet.md#decision).
 
 **It has failed if** a click allows more than the user read, a text that the user wrote is lost, something looks sent or finished that is not, or an agent or a job stops because the app was closed.
 

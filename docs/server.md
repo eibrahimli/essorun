@@ -1,8 +1,9 @@
 # The server
 
-The server runs on your private network. It passes locked commands to machines
-that are online. It keeps locked copies of session history and the latest
-session state, so devices can read them when a machine is off.
+Today the server runs on your private network. See the [plan for a server on
+the internet](plans/open-relay.md). The server passes locked commands to
+machines that are online. It keeps locked copies of session history and the
+latest session state, so devices can read them when a machine is off.
 
 The server keeps the signed list of devices, their confirmations, and locked
 keys. It can see which machine wrote a copy and how large it is. It cannot
@@ -21,10 +22,6 @@ Copies from the former pairing stay on the server. After removing the old
 machine from the device list, a connected computer can read those copies or
 delete them with `essorun forget-copies <machine-id>`.
 
-A phone can refresh the list to repair shared recovery data. Each phone can
-make three such changes in 24 hours. If the server reports that the membership
-history is full, make a new start from a computer with the latest list.
-
 If one session cannot be copied, the others still are, and `essorun status`
 names the session and the reason. Before sending a batch of entries or a session
 state, the daemon saves how far that part goes. If the server has more than this
@@ -34,6 +31,13 @@ all of it.
 
 A deleted locked copy can stay in unused parts of the database file until
 those parts are written over.
+
+## Device list history
+
+A phone can refresh the list to repair shared recovery data. The server allows
+three such changes per phone key in 24 hours. The [history can still
+fill](open-questions.md#safety). If the server reports that it is full, make a
+new start from a computer with the latest list.
 
 ## Commands
 
@@ -119,6 +123,9 @@ also an agent in [YOLO](security.md#yolo).
 Use SQLite's `.backup` command while the server is running. For example, open
 `server.db` with `sqlite3` and enter `.backup server-backup.db`. Keep the backup
 in a private folder.
+
+For the planned public relay, see [what a stolen backup can
+expose](plans/open-relay.md#threats).
 
 If you copy files by hand, stop the server first. Keep `server.db` and any
 `server.db-wal` file from the same stopped server together. The WAL holds recent

@@ -1,6 +1,6 @@
 # 0008: Your own server, on a private network
 
-**Status:** accepted, 24 December 2026
+**Status:** replaced by [0082](0082-a-server-on-the-internet.md), 29 December 2026. Accepted on 24 December 2026, and still how it works until 0082 is built
 
 ## Decision
 
