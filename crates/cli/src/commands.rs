@@ -9,8 +9,8 @@ use std::{
 use essorun_core::{
     address::ServerAddress,
     api::{
-        ChangeProject, Edit, LocalRequest, NewSession, Problem, ProjectSettings, Reply, Request,
-        SessionInfo, Setting, Status,
+        ChangeProject, Edit, LocalRequest, NewSession, Problem, ProjectSettings, QueueInfo, Reply,
+        Request, SessionInfo, Setting, Status, TakenBack,
     },
     id::Id,
     name::Name,
@@ -85,14 +85,15 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             message,
             repeat,
             files,
+            queue,
         } => {
             let info = tool.find(&session).await?;
             let repeats = repeat.is_some();
             let id = repeat.unwrap_or_else(Id::random);
-            let local_busy = !tool.line.is_remote() && story::is_working(info.state);
+            let local_busy = !queue && !tool.line.is_remote() && story::is_working(info.state);
             let upload = if !files.is_empty() && local_busy {
                 if !repeats {
-                    return Err(Problem::Busy.into());
+                    return Err(Trouble::text(tool.line.busy_hint(&info.id)));
                 }
                 // A repeat may already have reached the daemon. The file ids
                 // are the same, so the daemon can acknowledge it without an upload.
@@ -109,18 +110,26 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             };
             let session = info.id;
             let request = Request::Say {
+                queue,
                 id,
                 session: session.clone(),
                 text: message,
                 files: upload.ids.clone(),
             };
             upload.send(&tool.line, &request).await?;
-            let done = format!(
-                "Sent. See the answer with: {} open {}",
-                tool.line.invocation(),
-                session.short()
-            );
-            tool.simply(request, &done).await
+            match tool.line.ask(&request).await {
+                Ok(reply) => tool.show_say(reply, &session),
+                Err(error) if error.is_busy() => Err(Trouble::text(tool.line.busy_hint(&session))),
+                Err(error) => Err(error),
+            }
+        }
+        Command::Queue {
+            session,
+            take_back,
+            repeat,
+        } => {
+            let session = tool.find(&session).await?.id;
+            tool.queue(&session, take_back, repeat).await
         }
         Command::Continue { session } => {
             let session = tool.find(&session).await?.id;
@@ -149,18 +158,7 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             tool.simply(request, "It counts from the next message on.")
                 .await
         }
-        Command::Cancel { session } => {
-            let session = tool.find(&session).await?;
-            let done = if tool.line.is_remote() {
-                "The machine confirmed the cancel request."
-            } else if story::is_working(session.state) {
-                "The agent is told to stop. Messages that were not sent yet still wait."
-            } else {
-                "The agent did nothing. If a message still waited, it is dropped."
-            };
-            let session = session.id;
-            tool.simply(Request::Cancel { session }, done).await
-        }
+        Command::Cancel { session } => tool.cancel(&session).await,
         Command::Rename { session, name } => {
             let session = tool.find(&session).await?.id;
             let reply = tool
@@ -241,6 +239,137 @@ impl Tool {
             }
         }
     }
+    fn show_say(&self, reply: Reply, session: &Id) -> Result<()> {
+        let text = match reply {
+            Reply::Done => format!(
+                "Sent. See the answer with: {} open {}",
+                self.line.invocation(),
+                session.short(),
+            ),
+            Reply::Queued { paused: true, .. } => format!(
+                "Saved. The queue is paused. Send it with: {} continue {}",
+                self.line.invocation(),
+                session.short(),
+            ),
+            Reply::Queued { paused: false, .. } => {
+                "Saved. It goes to the agent when the work is done.".into()
+            }
+            _ => return Err(strange()),
+        };
+        if self.json {
+            screen::json(&reply);
+        } else {
+            screen::line(&text);
+        }
+        Ok(())
+    }
+
+    async fn read_queue(&self, session: &Id) -> Result<QueueInfo> {
+        let page = |after| Request::Queue {
+            session: session.clone(),
+            after,
+        };
+        'snapshot: for _ in 0..3 {
+            let Reply::Queue(mut queue) = self.line.ask(&page(None)).await? else {
+                return Err(strange());
+            };
+            while let Some(after) = queue.next.take() {
+                let Reply::Queue(next) = self.line.ask(&page(Some(after))).await? else {
+                    return Err(strange());
+                };
+                if next.version != queue.version {
+                    continue 'snapshot;
+                }
+                queue.messages.extend(next.messages);
+                queue.next = next.next;
+            }
+            return Ok(queue);
+        }
+        Err(Trouble::text(
+            "the queue changed while it was being read. Try again",
+        ))
+    }
+
+    async fn queue(
+        &self,
+        session: &Id,
+        take_back: Option<String>,
+        repeat: Option<Id>,
+    ) -> Result<()> {
+        if let Some(prefix) = take_back {
+            let message = match Id::try_from(prefix.clone()) {
+                Ok(id) => id,
+                Err(_) => {
+                    let queue = self.read_queue(session).await?;
+                    let mut matches = queue
+                        .messages
+                        .into_iter()
+                        .filter(|one| one.id.as_str().starts_with(&prefix));
+                    let Some(message) = matches.next() else {
+                        return Err(Problem::MessageGone.into());
+                    };
+                    if matches.next().is_some() {
+                        return Err(Trouble::text(
+                            "more than one queued message has that prefix. Write more letters",
+                        ));
+                    }
+                    message.id
+                }
+            };
+            let request = Request::TakeBack {
+                id: repeat.unwrap_or_else(Id::random),
+                session: session.clone(),
+                message,
+            };
+            let Reply::TakenBack(taken) = self.line.ask(&request).await? else {
+                return Err(strange());
+            };
+            self.show_taken_back(taken);
+            return Ok(());
+        }
+        let queue = self.read_queue(session).await?;
+        if self.json {
+            screen::json(&Reply::Queue(queue));
+        } else {
+            if queue.paused {
+                screen::line(&format!(
+                    "The queue is paused. Send it with: {} continue {}",
+                    self.line.invocation(),
+                    session.short(),
+                ));
+            }
+            if queue.messages.is_empty() {
+                screen::line("No messages wait in the queue.");
+            }
+            for message in queue.messages {
+                screen::line(&format!("{}  {}", message.id.short(), message.text));
+                for file in message.files {
+                    screen::line(&format!("        {}", file.info.name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn show_taken_back(&self, taken: TakenBack) {
+        if self.json {
+            screen::json(&Reply::TakenBack(taken));
+            return;
+        }
+        screen::line("The message is out of the queue.");
+        screen::line(&taken.text);
+        for file in &taken.files {
+            screen::line(&file.info.name);
+        }
+        if !taken.files.is_empty() {
+            screen::line(&format!(
+                "Attach the files again with --file when you use {} say {} --queue.",
+                self.line.invocation(),
+                taken.session.short(),
+            ));
+        }
+    }
+
     async fn saved_requests(&self, id: Option<&Id>, forget: bool, old: bool) -> Result<()> {
         use essorun_client::computer::{Computer, SavedSummary};
         if old && self.line.is_remote() {
@@ -254,10 +383,10 @@ impl Tool {
                 && !forget
             {
                 let reply = self.line.retry_saved(id).await?;
-                if self.json {
-                    screen::json(&reply);
-                } else {
-                    screen::line("The machine answered the saved request.");
+                match reply {
+                    Reply::TakenBack(taken) => self.show_taken_back(taken),
+                    _ if self.json => screen::json(&reply),
+                    _ => screen::line("The machine answered the saved request."),
                 }
                 return Ok(());
             }
@@ -336,6 +465,45 @@ impl Tool {
             screen::json(&reply);
         } else {
             screen::line(done);
+        }
+        Ok(())
+    }
+
+    async fn cancel(&self, start: &str) -> Result<()> {
+        const CONFIRMED: &str = "The machine confirmed the cancel request.";
+        let before = self.find(start).await?;
+        let session = before.id;
+        let reply = self
+            .line
+            .ask(&Request::Cancel {
+                session: session.clone(),
+            })
+            .await?;
+        if self.json {
+            screen::json(&reply);
+        } else if self.line.is_remote() {
+            // The server copy can lag behind the reply.
+            screen::line(CONFIRMED);
+        } else {
+            match self.line.session(&session).await {
+                Ok(after) if after.queue.waiting > 0 => {
+                    if story::is_working(before.state) {
+                        screen::line("The agent is told to stop.");
+                    }
+                    screen::line(&format!(
+                        "The queue still waits. Run {} continue {} to send it.",
+                        self.line.invocation(),
+                        session.short(),
+                    ));
+                }
+                Ok(_) if story::is_working(before.state) => screen::line(
+                    "The agent is told to stop. Messages that were not sent yet still wait.",
+                ),
+                Ok(_) => {
+                    screen::line("The agent did nothing. If a message still waited, it is dropped.")
+                }
+                Err(_) => screen::line(CONFIRMED),
+            }
         }
         Ok(())
     }

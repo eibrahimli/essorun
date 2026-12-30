@@ -85,12 +85,24 @@ pub enum Command {
     Say {
         session: String,
         message: String,
+        /// Save the message to send when the agent is done
+        #[arg(long)]
+        queue: bool,
         /// Attach a file. You can use this more than once
         #[arg(long = "file", value_name = "PATH")]
         files: Vec<PathBuf>,
         /// Send a message again that was cut off, with the id that was shown then.
         /// It arrives only once
         #[arg(long, value_name = "ID", value_parser = id)]
+        repeat: Option<Id>,
+    },
+    /// See waiting messages, or take one back to edit it
+    Queue {
+        session: String,
+        #[arg(long, value_name = "ID")]
+        take_back: Option<String>,
+        /// Repeat a take-back using the same request ID
+        #[arg(long, value_name = "ID", value_parser = id, requires = "take_back")]
         repeat: Option<Id>,
     },
     /// Send the messages that still wait, for example after a failure, or let the run

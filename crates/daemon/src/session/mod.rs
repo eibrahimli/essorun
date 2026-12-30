@@ -23,16 +23,16 @@
 //! | It dies ... | On the disk | The next start |
 //! | --- | --- | --- |
 //! | between pieces of an upload, or before the message is saved | no message, only any unclaimed uploads | removes those uploads. The device can upload them again from offset zero |
-//! | after the message is saved, before the device gets the answer | `waiting` and its complete files | sends the message. When the device asks again, the id is known, so nothing happens twice |
-//! | while the workspace is made or the setup runs | `waiting`, no start commit | ends what still runs, removes the half workspace and makes a new one. No agent was in it yet |
-//! | while the agent starts, or before its conversation is saved | `waiting` | starts the agent again. An empty conversation may stay behind |
+//! | after the message is saved, before the device gets the answer | `waiting` and its complete files | resumes ordinary messages and pauses the queue. A repeat with the same id does no new work |
+//! | while the workspace is made or the setup runs | `waiting`, no start commit | ends what still runs. When ordinary work resumes, it removes the half workspace and makes a new one |
+//! | while the agent starts, or before its conversation is saved | `waiting` | starts the agent again for ordinary work. An empty conversation may stay behind |
 //! | after `sending` is saved, before the prompt is sent | `sending` and its files | `unknown`. The user is told that the message may have arrived |
 //! | while the agent works | `sending`, and the answer up to 300 ms ago | `unknown`. The workspace and this part of the answer are kept |
 //! | while a question waits, or after its answer is saved | `sending` | `unknown`, and the question is closed without an answer |
 //! | after a turn finishes with an open question | `done` and an open question | keeps the question open without starting an agent |
 //! | after the last late answer is saved | the answer and any retry message | sends the waiting message by the usual rules. Any automatic permission is forgotten |
 //! | after the agent is done, before that is saved | `sending` | `unknown`. The work is in the workspace |
-//! | after `done` is saved | `done` | nothing to do |
+//! | after `done` is saved | `done` | the answer is kept and any queued follow-ups are paused |
 //! | while the session is deleted | marked as "deleting", with file rows until the files are gone | goes on with deleting. Nothing is sent |
 //!
 //! With `kill -9` nothing that was saved is lost. A power cut can also lose the
@@ -53,10 +53,14 @@
 //! # What still waits is sent only when the user wants it
 //!
 //! Sometimes a message waits behind another one, because the first one could not
-//! be sent. `Say` and `Continue` send everything that waits, in its order. But
+//! be sent. `Say` and `Continue` send ordinary waiting messages in order. But
 //! after an interruption, a cancel, a refusal, a limit or an error, nothing is
 //! sent by itself any more: the user wrote the next message before knowing this.
 //! The history then names what waits.
+//!
+//! Opted-in queued messages enter the history when taken for sending. A good
+//! turn or a successful job can release them. After a stop or restart, only
+//! Continue unpauses them.
 //!
 //! # A talk is no order
 //!
@@ -98,7 +102,7 @@ use essorun_store::{
 };
 use tokio::{
     sync::{mpsc, oneshot},
-    time::{Instant, sleep, sleep_until},
+    time::{Duration, Instant, sleep, sleep_until},
 };
 
 use self::{
@@ -131,6 +135,12 @@ pub enum Command {
         id: Id,
         text: String,
         files: Vec<Id>,
+        queue: bool,
+        reply: Answer,
+    },
+    TakeBack {
+        id: Id,
+        message: Id,
         reply: Answer,
     },
     Answer {
@@ -205,6 +215,9 @@ pub struct Session {
     hub: Arc<Hub>,
     inbox: mpsc::Receiver<Command>,
     cancel_finished: Option<Instant>,
+    queue_cancel_until: Option<Instant>,
+    /// The stop still has to be saved. Its grace begins when its debt is paid.
+    stop_pending: bool,
     stop_answers: Vec<Answer>,
     git: Git,
     /// What the agent said and what is not in `debts` yet.
@@ -232,9 +245,15 @@ fn tell(reply: Answer, what: Reply) {
     let _ = reply.send(what);
 }
 
+const QUEUE_CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+fn cancel_keeps_queue(until: Option<Instant>, requested: Instant) -> bool {
+    until.is_some_and(|until| requested <= until)
+}
+
 async fn next_command(
     inbox: &mut mpsc::Receiver<Command>,
-    cancel_finished: &mut Option<Instant>,
+    cancel_finished: Option<Instant>,
 ) -> Option<Command> {
     loop {
         match inbox.recv().await? {
@@ -244,10 +263,7 @@ async fn next_command(
             } if cancel_finished.is_some_and(|finished| requested <= finished) => {
                 tell(reply, Reply::Done);
             }
-            command => {
-                *cancel_finished = None;
-                return Some(command);
-            }
+            command => return Some(command),
         }
     }
 }
@@ -263,6 +279,8 @@ impl Session {
             hub,
             inbox,
             cancel_finished: None,
+            queue_cancel_until: None,
+            stop_pending: false,
             stop_answers: Vec::new(),
             git: Git::default(),
             collector: Collector::default(),
@@ -342,6 +360,7 @@ impl Session {
     async fn settle(&mut self) -> Result<bool, Break> {
         while let Some(first) = self.debts.first() {
             let id = self.id.clone();
+            let saves_stop = first.saves_stop();
             let saved = self
                 .hub
                 .database
@@ -349,6 +368,10 @@ impl Session {
             match saved.await {
                 Ok(()) => {
                     self.debts.first_is_saved();
+                    if saves_stop {
+                        self.stop_pending = false;
+                        self.queue_cancel_until = Some(Instant::now() + QUEUE_CANCEL_GRACE);
+                    }
                     self.hub.news.tell(&self.id);
                 }
                 Err(error) if error.is_temporary() => {
@@ -453,6 +476,17 @@ impl Session {
         let mut stopped = pin!(self.hub.stopped());
         let idle_until = Instant::now() + self.hub.limits.idle;
         loop {
+            if self.debts.is_empty() {
+                if std::mem::take(&mut self.goes_on) {
+                    return Next::Work;
+                }
+                // A request can fill the queue while Ready waits for disk space.
+                match self.look_up(|store, id| store.queue_is_ready(id)).await {
+                    Ok(true) => return Next::Work,
+                    Ok(false) => {}
+                    Err(_) => return Next::End,
+                }
+            }
             let flush_at = self
                 .collector
                 .since()
@@ -461,7 +495,7 @@ impl Session {
             let is_open = self.live.is_some();
             tokio::select! {
                 () = &mut stopped => return Next::End,
-                command = next_command(&mut self.inbox, &mut self.cancel_finished) => {
+                command = next_command(&mut self.inbox, self.cancel_finished) => {
                     let Some(command) = command else { return Next::End };
                     if let Some(next) = self.answer_at_rest(command).await {
                         return next;
@@ -476,6 +510,9 @@ impl Session {
                         ));
                         self.note_last_words().await;
                         self.close_agent().await;
+                        if self.pause_queue(false).await.is_err() {
+                            return Next::End;
+                        }
                     }
                     // Nobody is there who could answer, so it is refused.
                     AgentEvent::Permission(ask) => ask.refuse(),
@@ -493,7 +530,6 @@ impl Session {
                     }
                 }
                 () = at(again_at) => match self.settle().await {
-                    Ok(true) if std::mem::take(&mut self.goes_on) => return Next::Work,
                     Ok(_) => {}
                     Err(_) => return Next::End,
                 }
@@ -526,18 +562,23 @@ impl Session {
                 id,
                 text,
                 files,
+                queue,
                 reply,
             } => {
                 return self
-                    .start_work(reply, move |store, session, next, now| {
-                        store.say(session, &id, &text, &files, next, now)
+                    .start_work(reply, Some(id.clone()), move |store, session, next, now| {
+                        if queue {
+                            store.enqueue(session, &id, &text, &files, Some(next), now)
+                        } else {
+                            store.say(session, &id, &text, &files, next, now)
+                        }
                     })
                     .await;
             }
             Command::Continue { reply } => {
                 match self.look_up(|store, id| store.has_late_questions(id)).await {
                     Ok(true) => {
-                        tell(reply, reply_to_say(Ok(Said::NeedsAnswer), &self.id));
+                        tell(reply, reply_to_say(Ok(Said::NeedsAnswer), &self.id, None));
                         return None;
                     }
                     Ok(false) => {}
@@ -551,7 +592,7 @@ impl Session {
                     return None;
                 }
                 return self
-                    .start_work(reply, |store, session, next, now| {
+                    .start_work(reply, None, |store, session, next, now| {
                         store.go_on(session, next, words::GO_ON, now)
                     })
                     .await;
@@ -571,6 +612,9 @@ impl Session {
             Command::DeleteReviewed { review, reply } => {
                 return Some(Next::DeleteReviewed { review, reply });
             }
+            Command::TakeBack { id, message, reply } => {
+                self.take_back(id, message, reply).await;
+            }
             Command::Answer {
                 question,
                 choice,
@@ -578,7 +622,11 @@ impl Session {
             } => {
                 return self.answer_at_rest_question(question, choice, reply).await;
             }
-            Command::Cancel { wait, reply, .. } => match self.cancel_at_rest(wait).await {
+            Command::Cancel {
+                wait,
+                reply,
+                requested,
+            } => match self.cancel_at_rest(wait, requested).await {
                 Ok(answer) => tell(reply, answer),
                 Err(_) => return Some(Next::End),
             },
@@ -609,13 +657,27 @@ impl Session {
 
     /// Nothing is done now, so this drops the messages that wait. When only the task
     /// of a run waits, the run is over with it.
-    async fn cancel_at_rest(&mut self, wait: bool) -> Result<Reply, Break> {
+    async fn cancel_at_rest(&mut self, wait: bool, requested: Instant) -> Result<Reply, Break> {
+        let keep_queue =
+            !wait && (self.stop_pending || cancel_keeps_queue(self.queue_cancel_until, requested));
+        let waiting = move |store: &mut DaemonStore, id: &Id| {
+            if keep_queue {
+                store.ordinary_waiting(id)
+            } else {
+                store.waiting(id)
+            }
+        };
         if self
             .look_up(|store, id| store.has_late_questions(id))
             .await?
         {
-            let mut next =
-                Change::because(SessionState::Ready, "You closed the unanswered questions.");
+            let waiting = self.look_up(waiting).await?;
+            let mut text = "You closed the unanswered questions.".to_string();
+            if !waiting.is_empty() {
+                text.push(' ');
+                text.push_str(&words::dropped(&waiting));
+            }
+            let mut next = Change::because(SessionState::Ready, text).with_paused_queue();
             if self
                 .look_up(|store, id| store.run(id))
                 .await?
@@ -629,7 +691,9 @@ impl Session {
             let id = self.id.clone();
             return Ok(self
                 .short_change(move |store| {
-                    store.drop_waiting(&id, &next, Moment::now()).map(|_| ())
+                    store
+                        .drop_waiting(&id, &next, Moment::now(), keep_queue)
+                        .map(|_| ())
                 })
                 .await);
         }
@@ -653,7 +717,7 @@ impl Session {
             let _git_is_done = self.git.lock().await;
             return Ok(stop_reply(stopped));
         }
-        let waiting = self.look_up(|store, id| store.waiting(id)).await?;
+        let waiting = self.look_up(waiting).await?;
         if waiting.is_empty() {
             return Ok(Reply::Done);
         }
@@ -670,8 +734,16 @@ impl Session {
             return stopped.map(stop_reply);
         }
         let run_waits = run.is_some_and(|run| run.info.state == RunState::Interrupted);
-        let from_user = self.waiting_from_user().await?;
-        let next = if run_waits && from_user.is_empty() {
+        let from_user = if keep_queue {
+            self.waiting_from_user().await?
+        } else {
+            self.look_up(|store, id| store.droppable_from_user(id))
+                .await?
+        };
+        let next = if run_waits
+            && self.task_waits().await?
+            && self.waiting_from_user().await?.is_empty()
+        {
             let text = "You stopped it before the agent got its task.";
             Change::because(SessionState::Ready, words::dropped(&waiting))
                 .with_run(RunChange::because(RunState::Failed, text))
@@ -680,15 +752,19 @@ impl Session {
         };
         let id = self.id.clone();
         Ok(self
-            .short_change(move |store| store.drop_waiting(&id, &next, Moment::now()).map(|_| ()))
+            .short_change(move |store| {
+                store
+                    .drop_waiting(&id, &next, Moment::now(), keep_queue)
+                    .map(|_| ())
+            })
             .await)
     }
 
     async fn stopped_before_sending(&mut self, files: Option<String>) -> Result<bool, Break> {
         let state = self.run.as_ref().map(|run| run.info.state);
         if state.is_some_and(RunState::is_over) {
-            // It was at its end already, and only the disk was full.
-            return self.settle().await;
+            // Save the real end of the run and stop before sending its queue.
+            return self.pause_queue(true).await;
         }
         let what = match state {
             Some(RunState::Checking) => "You stopped the check.",
@@ -703,7 +779,8 @@ impl Session {
             .stop_here(what, words::YOU_STOPPED_IT)
             .await?
             .with_retry_files(files);
-        self.owe(|items| Owed::State { items, next });
+        self.stop_pending = true;
+        self.owe(|items| Owed::Stop { items, next });
         self.settle().await
     }
 
@@ -754,8 +831,14 @@ impl Session {
         }) {
             self.reopen_stopped_work().await;
             let _ = self.flush().await;
-            self.cancel_finished = Some(Instant::now());
         }
+        self.cancel_finished = Some(Instant::now());
+    }
+
+    async fn pause_queue(&mut self, stopped: bool) -> Result<bool, Break> {
+        self.stop_pending |= stopped;
+        self.owe(|items| Owed::PauseQueue { items, stopped });
+        self.settle().await
     }
 
     /// The end of the present step, when it does not come to its own end. `what` is
@@ -778,7 +861,8 @@ impl Session {
         } else {
             ""
         };
-        let mut next = Change::because(SessionState::Ready, format!("{what}{committed}{how}"));
+        let mut next = Change::because(SessionState::Ready, format!("{what}{committed}{how}"))
+            .with_paused_queue();
         next.run = step.map(Box::new);
         Ok(next)
     }
@@ -806,6 +890,7 @@ impl Session {
     async fn start_work(
         &mut self,
         reply: Answer,
+        message: Option<Id>,
         ask: impl FnOnce(&mut DaemonStore, &Id, &Change, Moment) -> Result<Said> + Send + 'static,
     ) -> Option<Next> {
         // What the agent said on its own comes before the new message.
@@ -839,7 +924,7 @@ impl Session {
         let said = said.await;
         let is_new = matches!(said, Ok(Said::New));
         self.hub.news.tell(&self.id);
-        tell(reply, reply_to_say(said, &self.id));
+        tell(reply, reply_to_say(said, &self.id, message));
         if is_new || std::mem::take(&mut self.goes_on) {
             return Some(Next::Work);
         }
@@ -852,8 +937,13 @@ impl Session {
     async fn answer_while_busy(&mut self, command: Command) -> Option<Break> {
         match command {
             Command::Go => {}
-            // It does that already.
-            Command::Continue { reply } => tell(reply, Reply::Done),
+            Command::Continue { reply } => {
+                let id = self.id.clone();
+                let answer = self
+                    .short_change(move |store| store.unpause_queue(&id))
+                    .await;
+                tell(reply, answer);
+            }
             Command::Retry { reply } => {
                 // The store refuses it, because the session is busy.
                 self.retry(reply).await;
@@ -862,16 +952,30 @@ impl Session {
                 id,
                 text,
                 files,
+                queue,
                 reply,
             } => {
                 let session = self.id.clone();
-                let next = Change::to(SessionState::Working);
-                // The store knows whether it is an old request. A new one is
-                // refused there, because the session is busy.
-                let said = self.hub.database.change(move |store| {
-                    store.say(&session, &id, &text, &files, &next, Moment::now())
-                });
-                tell(reply, reply_to_say(said.await, &self.id));
+                let message = id.clone();
+                let said = self
+                    .hub
+                    .database
+                    .change(move |store| {
+                        if queue {
+                            store.enqueue(&session, &id, &text, &files, None, Moment::now())
+                        } else {
+                            let next = Change::to(SessionState::Working);
+                            store.say(&session, &id, &text, &files, &next, Moment::now())
+                        }
+                    })
+                    .await;
+                if matches!(said, Ok(Said::Queued { .. })) {
+                    self.hub.news.tell(&self.id);
+                }
+                tell(reply, reply_to_say(said, &self.id, Some(message)));
+            }
+            Command::TakeBack { id, message, reply } => {
+                self.take_back(id, message, reply).await;
             }
             Command::Answer { reply, .. } => tell(reply, problem(Problem::QuestionGone)),
             Command::Set {
@@ -916,6 +1020,30 @@ impl Session {
         None
     }
 
+    async fn take_back(&self, id: Id, message: Id, reply: Answer) {
+        use essorun_store::daemon::TakeBack;
+        let session = self.id.clone();
+        let at = self.hub.clock.now();
+        let taken = self
+            .hub
+            .database
+            .change(move |store| store.take_back(&session, &id, &message, at))
+            .await;
+        let answer = match taken {
+            Ok(TakeBack::Taken(taken)) => {
+                self.hub.news.tell(&self.id);
+                Reply::TakenBack(taken)
+            }
+            Ok(TakeBack::Gone) => problem(Problem::MessageGone),
+            Ok(TakeBack::Sending) => problem(Problem::MessageSending),
+            Ok(TakeBack::IdInUse) => {
+                problem(Problem::other("another take-back already used this id"))
+            }
+            Err(error) => problem(Problem::other(error)),
+        };
+        tell(reply, answer);
+    }
+
     async fn choose(&self, setting: String, value: String) -> Reply {
         let id = self.id.clone();
         self.short_change(move |store| store.choose(&id, &setting, Some(&value), Moment::now()))
@@ -951,7 +1079,7 @@ impl Session {
             let command = tokio::select! {
                 done = &mut step => return Ok(done),
                 () = &mut stopped => return Err(Break::Stopping),
-                command = next_command(&mut self.inbox, &mut self.cancel_finished) => {
+                command = next_command(&mut self.inbox, self.cancel_finished) => {
                     command.ok_or(Break::Stopping)?
                 }
             };
@@ -964,6 +1092,9 @@ impl Session {
     /// Sends the waiting messages, one after the other, and takes the later
     /// steps of a run.
     async fn work(&mut self) -> Next {
+        // A new piece of work can be stopped even if its Cancel arrived while
+        // the previous stop was still being saved.
+        self.cancel_finished = None;
         let ended = self.carry_out().await;
         self.leave_seat();
         let done = match ended {
@@ -1029,10 +1160,10 @@ impl Session {
         let mut is_second_try = false;
         loop {
             self.settle_patiently().await?;
-            let Some(beginning) = self.ready_messages().await?.into_iter().next() else {
+            if self.ready_messages().await?.is_empty() {
                 // The state could still say that something waits.
                 return self.set_state(Change::to(SessionState::Ready)).await;
-            };
+            }
             let details = self.details().await?;
             if details.start_commit.is_none() {
                 self.prepare(details).await?;
@@ -1051,6 +1182,16 @@ impl Session {
                 continue;
             };
             point("sending-saved");
+            let beginning = if message.text.trim().is_empty() {
+                message
+                    .files
+                    .iter()
+                    .map(|one| one.info.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                words::title(&message.text)
+            };
             let live = self.live.as_ref().ok_or(Break::Broken)?;
             let mut files = Vec::new();
             if !message.files.is_empty() {
@@ -1073,14 +1214,27 @@ impl Session {
                 };
                 files = prompt;
             }
-            let prompt = match live.agent.send_turn(&message.text, files).await {
+            #[cfg(debug_assertions)]
+            let agent_stopped = message.receipt.queued && crate::testing::stop_before_queued_send();
+            #[cfg(not(debug_assertions))]
+            let agent_stopped = false;
+            let sent = if agent_stopped {
+                Err(essorun_agent::Error::Stopped {
+                    stderr: String::new(),
+                })
+            } else {
+                live.agent.send_turn(&message.text, files).await
+            };
+            let prompt = match sent {
                 Ok(prompt) => prompt,
                 Err(error) => {
                     // An error means that the text never left us.
                     let message = message.receipt;
                     self.debts.add(Owed::GiveBack { message }, 0);
                     self.close_agent().await;
+                    point("before-give-back");
                     self.settle_patiently().await?;
+                    point("give-back-saved");
                     // The agent may have ended while it was idle.
                     if is_second_try || !matches!(error, essorun_agent::Error::Stopped { .. }) {
                         return Err(Break::Failed(error.to_string()));
@@ -1190,8 +1344,10 @@ impl Session {
             }
             self.live = Some(live);
         }
+        // Set can arrive while a place or a new agent is being opened.
+        let settings = self.details().await?.info.settings;
         let live = self.live.as_mut().ok_or(Break::Broken)?;
-        let Err(refused) = live.set_all(&details.info.settings).await else {
+        let Err(refused) = live.set_all(&settings).await else {
             return Ok(());
         };
         // Otherwise the session could never go on.
@@ -1389,10 +1545,15 @@ fn stop_reply(saved: bool) -> Reply {
     }
 }
 
-fn reply_to_say(said: Result<Said>, session: &Id) -> Reply {
+fn reply_to_say(said: Result<Said>, session: &Id, message: Option<Id>) -> Reply {
     match said {
         Ok(Said::New | Said::Again) => Reply::Done,
         Ok(Said::Busy) => problem(Problem::Busy),
+        Ok(Said::QueueFull) => problem(Problem::QueueFull),
+        Ok(Said::Queued { paused }) => Reply::Queued {
+            id: message.expect("only Say saves a message in the queue"),
+            paused,
+        },
         Ok(Said::IdInUse) => problem(Problem::other(
             "another message was already sent with this id",
         )),
@@ -1468,7 +1629,6 @@ async fn at(moment: Option<Instant>) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1511,6 +1671,28 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn cancel_queue_grace_period_uses_the_request_time() {
+        let finished = Instant::now();
+        let deadline = Some(finished + QUEUE_CANCEL_GRACE);
+        assert!(cancel_keeps_queue(
+            deadline,
+            finished - Duration::from_millis(1)
+        ));
+        assert!(cancel_keeps_queue(
+            deadline,
+            finished + Duration::from_millis(300)
+        ));
+        assert!(cancel_keeps_queue(
+            deadline,
+            finished + Duration::from_secs(2)
+        ));
+        assert!(!cancel_keeps_queue(
+            deadline,
+            finished + Duration::from_millis(2001)
+        ));
+    }
+
     #[tokio::test]
     async fn another_cancel_during_reopening_stops_nothing_else() {
         let finished = Instant::now();
@@ -1533,7 +1715,7 @@ mod tests {
         .await
         .unwrap();
 
-        let command = next_command(&mut inbox, &mut Some(finished)).await;
+        let command = next_command(&mut inbox, Some(finished)).await;
         assert_eq!(duplicate.await.unwrap(), Reply::Done);
         let Some(Command::Cancel { reply, .. }) = command else {
             panic!("the later cancel must still be carried out");

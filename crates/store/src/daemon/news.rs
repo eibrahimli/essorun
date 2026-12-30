@@ -42,7 +42,7 @@ impl DaemonStore {
                 let event = if *table == "sessions" && event == "UPDATE" {
                     // Copy counters and durability marks leave the watch row unchanged.
                     "UPDATE OF id, project, agent, title, state, archived, deleting, created,
-                               changed, newest, branch, workspace, settings, new_worktree"
+                               changed, newest, branch, workspace, settings, new_worktree, queue_version"
                 } else {
                     event
                 };

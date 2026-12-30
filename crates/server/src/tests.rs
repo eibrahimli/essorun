@@ -816,6 +816,7 @@ async fn a_slow_machine_does_not_hold_up_other_clients() {
             sent: Moment::now(),
             lifetime_seconds: 600,
             request: Request::Say {
+                queue: false,
                 files: Vec::new(),
                 id: Id::random(),
                 session: Id::random(),
@@ -1270,6 +1271,7 @@ async fn readable_content_is_absent_from_wire_database_side_files_and_log() {
         sent: Moment::now(),
         lifetime_seconds: 600,
         request: Request::Say {
+            queue: false,
             files: Vec::new(),
             id: Id::random(),
             session: session.clone(),

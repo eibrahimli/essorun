@@ -6,7 +6,7 @@ use std::{
 };
 
 use essorun_core::{
-    api::{Problem, Reply, Request, SessionInfo, SessionState},
+    api::{Reply, Request, SessionState},
     id::Id,
 };
 use tokio::signal::unix::{SignalKind, signal};
@@ -45,7 +45,7 @@ enum Connection {
 /// Shows the session until the user leaves. Without a terminal, it ends when
 /// everything was read from the input and the agent is done.
 pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
-    let info = look(line, session).await?;
+    let info = line.session(session).await?;
     let newest = info.newest;
     let after = if options.all {
         0
@@ -61,6 +61,7 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
         newest,
         shown: after,
         state: SessionState::Ready,
+        queue: Default::default(),
         leave_after: None,
         json: options.json,
         offline: false,
@@ -145,7 +146,7 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
                 None if is_terminal => return Ok(()),
                 None => {
                     input_is_open = false;
-                    view.leave_after = Some(if line.is_remote() { view.newest } else { look(line, session).await?.newest });
+                    view.leave_after = Some(if line.is_remote() { view.newest } else { line.session(session).await?.newest });
                 }
             }
         }
@@ -153,19 +154,6 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
             view.story.close();
             return Ok(());
         }
-    }
-}
-
-/// The session as it is now.
-async fn look(line: &Line, session: &Id) -> Result<SessionInfo> {
-    let request = Request::Read {
-        session: session.clone(),
-        after: u64::MAX,
-        most: 1,
-    };
-    match line.ask(&request).await? {
-        Reply::History { session, .. } => Ok(session),
-        _ => Err(Trouble::text("the daemon gave a strange answer")),
     }
 }
 
@@ -191,6 +179,7 @@ struct View<'a> {
     /// The number of the last entry on the screen.
     shown: u64,
     state: SessionState,
+    queue: essorun_core::api::QueueSummary,
     /// Leave when this entry was shown and the agent is done.
     leave_after: Option<u64>,
     json: bool,
@@ -237,6 +226,21 @@ impl View<'_> {
             self.shown = through;
             self.newest = self.newest.max(session.newest);
         }
+        if !self.json
+            && self.queue != session.queue
+            && (self.queue.waiting > 0 || session.queue.waiting > 0)
+        {
+            let paused = if session.queue.paused {
+                " (paused)"
+            } else {
+                ""
+            };
+            self.tell(&format!(
+                "Queue{paused}: {} waiting.",
+                session.queue.waiting
+            ));
+        }
+        self.queue = session.queue;
         self.state = session.state;
         if self.shown < session.newest {
             self.state = SessionState::Working;
@@ -284,6 +288,7 @@ impl View<'_> {
                     return Ok(true);
                 }
                 Typed::Message => Request::Say {
+                    queue: false,
                     files: Vec::new(),
                     id: Id::random(),
                     session,
@@ -298,11 +303,8 @@ impl View<'_> {
                 }
                 Ok(true)
             }
-            Err(Trouble::Problem(Problem::Busy)) => {
-                self.tell(
-                    "The agent still works, so your text was not sent. Wait, or stop the agent \
-                     with /cancel.",
-                );
+            Err(error) if error.is_busy() => {
+                self.tell(&self.line.busy_hint(self.session));
                 Ok(true)
             }
             Err(Trouble::Problem(problem)) => {

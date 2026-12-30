@@ -21,8 +21,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Change, DaemonStore, Safety, from_json, history, is_active, key, known_key, messages::count,
-    moment, save_state, state, to_id, to_json,
+    Change, DaemonStore, Safety, from_json, history, is_active, key, known_key,
+    messages::OF_THE_RUN, moment, save_state, state, to_id, to_json,
 };
 use crate::{Error, Result};
 
@@ -374,6 +374,16 @@ pub(super) fn change(db: &Connection, session: i64, next: &RunChange, at: Moment
         next.message,
         next.retry_files,
     ])?;
+    if matches!(
+        next.state,
+        RunState::Failed | RunState::Interrupted | RunState::Skipped
+    ) || next
+        .outcome
+        .as_ref()
+        .is_some_and(|outcome| outcome.state == RunState::Failed)
+    {
+        super::queue::set_paused(db, session, true)?;
+    }
     if next.state.is_over() {
         // What Essorun itself wanted to tell the agent has no meaning any more.
         // It must not stand before the next message of the user.
@@ -431,12 +441,19 @@ pub(super) fn go_on(db: &Connection, session: i64, text: &str, at: Moment) -> Re
     let step = match again {
         // The agent was done already.
         Some(step) => RunChange::to(from_word(&step)?),
-        None => RunChange {
-            message: (count(db, session, "waiting")? == 0)
-                .then(|| with_check(db, session, text))
-                .transpose()?,
-            ..RunChange::to(RunState::Working)
-        },
+        None => {
+            let sql = format!(
+                "SELECT EXISTS (SELECT 1 FROM messages
+                WHERE session = ?1 AND state = 'waiting' AND ({OF_THE_RUN}))"
+            );
+            let task_or_repair_waits: bool = db.query_row(&sql, [session], |row| row.get(0))?;
+            RunChange {
+                message: (!task_or_repair_waits)
+                    .then(|| with_check(db, session, text))
+                    .transpose()?,
+                ..RunChange::to(RunState::Working)
+            }
+        }
     };
     change(db, session, &step, at)?;
     Ok(true)
@@ -571,6 +588,7 @@ impl DaemonStore {
             )?;
             let next = Change::because(SessionState::Working, note);
             save_state(db, session, &next.with_run(RunChange::to(step)), at)?;
+            super::queue::clear_empty_pause(db, session)?;
             Ok(Retried::Yes(Box::new(known(db, run)?)))
         })
     }

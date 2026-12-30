@@ -313,6 +313,41 @@ fn work_can_be_cancelled() {
     assert!(open.contains("You stopped"), "{open}");
 }
 
+#[test]
+fn cancel_reports_the_queue_that_still_waits_after_a_stop() {
+    let machine = Machine::running();
+    let session = machine.session("say begin\nwait 60000");
+    eventually("it works", || {
+        let list = machine.essorun(&["list"]).good();
+        list.contains("working").then_some(())
+    });
+    machine
+        .essorun(&["say", &session, "--queue", "say keep me"])
+        .good();
+    let stopped = machine.essorun(&["cancel", &session]).good();
+    let mut lines = stopped.lines();
+    assert_eq!(lines.next(), Some("The agent is told to stop."));
+    assert!(lines.next().unwrap().starts_with("The queue still waits."));
+    assert!(machine.settled(&session).contains("You stopped"));
+
+    let kept = machine.essorun(&["cancel", &session]).good();
+    assert!(kept.contains("The queue still waits"), "{kept}");
+    assert!(
+        kept.contains(&format!("essorun continue {}", &session[..6])),
+        "{kept}"
+    );
+    assert!(!kept.contains("dropped"), "{kept}");
+    assert!(!kept.contains("The agent is told to stop."), "{kept}");
+
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let dropped = machine.essorun(&["cancel", &session]).good();
+    assert!(dropped.contains("it is dropped"), "{dropped}");
+    assert_eq!(
+        machine.json(&["queue", &session])["queue"]["messages"],
+        serde_json::json!([])
+    );
+}
+
 /// The agent is signed out, so the message waits. The user signs in and sends it
 /// with one command, or drops it.
 #[test]
@@ -554,5 +589,48 @@ fn a_busy_session_is_checked_before_files_are_uploaded() {
             .unwrap()
             .count(),
         0
+    );
+}
+
+#[test]
+fn the_queue_can_be_seen_and_edited_from_the_command_line() {
+    let machine = Machine::running();
+    let session = machine.session("ask keep working");
+    machine.settled(&session);
+    let busy = machine.essorun(&["say", &session, "say hello"]).bad();
+    assert!(
+        busy.contains("essorun say") && busy.contains("--queue"),
+        "{busy}"
+    );
+    let file = machine.home().join("notes.txt");
+    std::fs::write(&file, "notes").unwrap();
+    let saved = machine
+        .essorun(&[
+            "say",
+            &session,
+            "--queue",
+            "say edit me",
+            "--file",
+            file.to_str().unwrap(),
+        ])
+        .good();
+    assert!(
+        saved.contains("Saved. It goes to the agent when the work is done."),
+        "{saved}"
+    );
+    let listed = machine.json(&["queue", &session]);
+    let row = &listed["queue"]["messages"][0];
+    let id = row["id"].as_str().unwrap();
+    assert_eq!(row["text"], "say edit me");
+    assert_eq!(row["files"][0]["info"]["name"], "notes.txt");
+    let taken = machine
+        .essorun(&["queue", &session, "--take-back", &id[..6]])
+        .good();
+    for word in ["say edit me", "notes.txt", "out of the queue", "--file"] {
+        assert!(taken.contains(word), "{taken}");
+    }
+    assert_eq!(
+        machine.json(&["queue", &session])["queue"]["messages"],
+        serde_json::json!([])
     );
 }

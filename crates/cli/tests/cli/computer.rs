@@ -302,7 +302,11 @@ impl Terminal {
             }
             assert!(Instant::now() < end, "did not show {marker}");
             let mut fd = [PollFd::new(self.pty.as_fd(), PollFlags::POLLIN)];
-            if poll(&mut fd, 250_u16).unwrap() > 0 {
+            let ready = match poll(&mut fd, 250_u16) {
+                Err(nix::errno::Errno::EINTR) => 0,
+                result => result.unwrap(),
+            };
+            if ready > 0 {
                 let mut bytes = [0; 1024];
                 let used = self.pty.read(&mut bytes).unwrap_or_default();
                 assert_ne!(used, 0, "ended before {marker}: {}", self.shown);
@@ -1935,4 +1939,102 @@ fn killed_membership_tool_keeps_the_same_offer_and_changes() {
         4,
         "one start, one add, one rotation and one removal"
     );
+}
+
+#[test]
+fn a_lost_take_back_reply_is_recovered_after_the_machine_restarts() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (_server, address) = server(&folder, None, false);
+    let relay = Relay::start(address.parse().unwrap());
+    let computer = Machine::computer();
+    let mut runner = Machine::new();
+    runner.start_through(relay.address);
+    runner.essorun(&["project", "add", "my-app"]).good();
+    let mut local = admin(&folder, "first-start");
+    let mut setup = Terminal::run(
+        &computer,
+        &["setup", "--server", &address, "--name", "Office"],
+    );
+    save_words(&mut setup);
+    approve(&mut setup, &mut local);
+    pair_machine(&computer, &runner, &address);
+
+    let session = runner.session("ask wait here");
+    runner.settled(&session);
+    let command =
+        |args: &[&str]| computer.json(&[&["--machine", "Build machine"][..], args].concat());
+    eventually("the server has the queue session", || {
+        let listing = computer.essorun(&["--machine", "Build machine", "list"]);
+        (listing.worked && listing.out.contains(&session[..6])).then_some(())
+    });
+    let text = "Private text to take back";
+    let saved = command(&["say", &session, "--queue", text]);
+    let id = saved["queued"]["id"].as_str().unwrap();
+    let queue = command(&["queue", &session]);
+    assert_eq!(queue["queue"]["messages"][0]["text"], text);
+    assert_eq!(queue["queue"]["messages"][0]["id"], id);
+    eventually("the locked session state has the queue summary", || {
+        let listing = command(&["list"]);
+        assert!(!listing.to_string().contains(text));
+        listing["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|info| info["id"] == session && info["queue"]["waiting"] == 1)
+            .then_some(())
+    });
+    relay.loss.store(1, Ordering::SeqCst);
+    let pending = Process(
+        computer
+            .command(&[
+                "--machine",
+                "Build machine",
+                "queue",
+                &session,
+                "--take-back",
+                id,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    eventually("the relay lost the take-back reply", || {
+        (relay.loss.load(Ordering::SeqCst) == 2).then_some(())
+    });
+    let journal = command(&["retry-saved"]);
+    let [row] = journal.as_array().unwrap().as_slice() else {
+        panic!("{journal}")
+    };
+    assert_eq!(row["kind"], "take-back");
+    assert_eq!(row["preview"], id);
+    assert!(!journal.to_string().contains(text));
+    let take = row["id"].as_str().unwrap();
+    drop(pending);
+    assert_eq!(
+        runner.json(&["queue", &session])["queue"]["messages"],
+        serde_json::json!([])
+    );
+    runner.stop();
+    runner.start_through(relay.address);
+    eventually("the restarted daemon can answer remote requests", || {
+        let listing =
+            computer.essorun(&["--json", "--machine", "Build machine", "queue", &session]);
+        if !listing.worked {
+            return None;
+        }
+        let queue: serde_json::Value = serde_json::from_str(&listing.out).unwrap();
+        assert_eq!(queue["queue"]["paused"], false);
+        Some(())
+    });
+
+    let reply = computer
+        .essorun(&["--machine", "Build machine", "retry-saved", take])
+        .good();
+    assert!(
+        reply.contains(text) && reply.contains("out of the queue"),
+        "{reply}"
+    );
+    assert_eq!(command(&["retry-saved"]), serde_json::json!([]));
 }
