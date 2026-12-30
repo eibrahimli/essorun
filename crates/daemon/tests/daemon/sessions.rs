@@ -303,6 +303,7 @@ fn the_same_request_many_times_does_its_work_once() {
     let new = machine.new_session("say one");
     let id = new.id.clone();
     let say = Request::Say {
+        queue: false,
         files: Vec::new(),
         id: Id::random(),
         session: id.clone(),
@@ -554,6 +555,7 @@ fn requests_that_make_no_sense_have_a_clear_answer() {
             session: nobody.clone(),
         },
         Request::Say {
+            queue: false,
             files: Vec::new(),
             id: Id::random(),
             session: nobody.clone(),

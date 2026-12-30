@@ -15,7 +15,7 @@ use essorun_client::{
     },
 };
 use essorun_core::{
-    api::{LocalRequest, Problem, Reply, Request},
+    api::{LocalRequest, Problem, Reply, Request, SessionInfo},
     id::Id,
 };
 use tokio::{
@@ -84,6 +84,11 @@ pub enum Trouble {
 }
 
 impl Trouble {
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Problem(Problem::Busy))
+            || matches!(self, Self::SavedRemote { error, .. } if matches!(**error, Error::Refused(Problem::Busy)))
+    }
+
     pub fn text(text: impl ToString) -> Self {
         Self::Text(text.to_string())
     }
@@ -124,6 +129,26 @@ impl Line {
         match self {
             Self::Local(_) => "essorun".into(),
             Self::Remote(machine) => format!("essorun --machine {}", machine.id()),
+        }
+    }
+
+    pub fn busy_hint(&self, session: &Id) -> String {
+        format!(
+            "The agent is still working. Save a follow-up with: {} say {} --queue \"...\"",
+            self.invocation(),
+            session.short(),
+        )
+    }
+
+    pub async fn session(&self, session: &Id) -> Result<SessionInfo> {
+        let request = Request::Read {
+            session: session.clone(),
+            after: u64::MAX,
+            most: 1,
+        };
+        match self.ask(&request).await? {
+            Reply::History { session, .. } => Ok(session),
+            _ => Err(Trouble::text("the daemon gave a strange answer")),
         }
     }
 
@@ -214,9 +239,10 @@ impl Line {
                 _ = interrupt.recv() => Err(progress.interrupted()),
             };
         };
-        let mut answer = Self::ask_once(socket, request).await;
+        let invocation = self.invocation();
+        let mut answer = Self::ask_once(socket, request, &invocation).await;
         // The CLI keeps its retry policy for requests it knows how to repeat.
-        let Some(trouble) = when_cut_off(request) else {
+        let Some(trouble) = when_cut_off(request, &invocation) else {
             return answer;
         };
         let mut tries = 0;
@@ -225,7 +251,7 @@ impl Line {
         {
             tries += 1;
             sleep(BETWEEN).await;
-            answer = Self::ask_once(socket, request).await;
+            answer = Self::ask_once(socket, request, &invocation).await;
         }
         match answer {
             // The first try may have done its work, although nobody answers now.
@@ -243,12 +269,16 @@ impl Line {
         }
     }
 
-    async fn ask_once(socket: &essorun_client::Line, request: &Request) -> Result<Reply> {
+    async fn ask_once(
+        socket: &essorun_client::Line,
+        request: &Request,
+        invocation: &str,
+    ) -> Result<Reply> {
         match socket.ask(request).await {
             Err(Error::Uncertain(Failure::NoAnswer(error)))
                 if error.kind() == ErrorKind::TimedOut =>
             {
-                Err(when_cut_off(request).unwrap_or(Trouble::Ended))
+                Err(when_cut_off(request, invocation).unwrap_or(Trouble::Ended))
             }
             answer => answer.map_err(trouble),
         }
@@ -441,7 +471,7 @@ fn remote_message(error: &Error) -> String {
 
 /// What the user hears when nobody answers a request that can be repeated: the
 /// daemon knows its id, so the work is done only once.
-fn when_cut_off(request: &Request) -> Option<Trouble> {
+fn when_cut_off(request: &Request, invocation: &str) -> Option<Trouble> {
     let repeat = match request {
         Request::AddFile { .. } => {
             return Some(Trouble::text(
@@ -449,18 +479,30 @@ fn when_cut_off(request: &Request) -> Option<Trouble> {
             ));
         }
         Request::Say {
-            id, session, files, ..
+            id,
+            session,
+            files,
+            queue,
+            ..
         } => {
             let hint = attachment_hint(files);
+            let queue = if *queue { " --queue" } else { "" };
             format!(
-                "essorun say {} --repeat {id} \"...\"{hint}",
+                "{invocation} say {}{queue} --repeat {id} \"...\"{hint}",
                 session.short()
             )
+        }
+        Request::TakeBack {
+            id,
+            session,
+            message,
+        } => {
+            format!("{invocation} queue {session} --take-back {message} --repeat {id}")
         }
         Request::Start(new) => {
             let hint = attachment_hint(&new.files);
             format!(
-                "essorun start --project {} --agent {} --repeat {} \"...\"{hint}",
+                "{invocation} start --project {} --agent {} --repeat {} \"...\"{hint}",
                 new.project, new.agent, new.id
             )
         }

@@ -82,7 +82,7 @@ The commit holds what the agent changed and what you changed by hand while the a
 | --- | --- |
 | The server stops | Agents and jobs continue. Your devices see the news when it is back |
 | The daemon or its machine restarts | A job that may have reached the agent continues the same conversation. If that is impossible, it is marked "interrupted" and waits for you. A job that never reached the agent starts again if it is only a few minutes late, and is skipped otherwise |
-| The same happens in a normal session | A message that did not reach the agent yet is sent now. Every other message may have reached it, so it is never sent again by itself. The session is marked "interrupted", and its history and workspace stay |
+| The same happens in a normal session | An ordinary message that was waiting to be sent goes on as before. If a message may already have reached the agent, the session is marked "interrupted" and that message is never sent again by itself. A queue with waiting messages pauses until Continue. The history and workspace stay |
 | The machine was off at the job's time | The job is skipped until its next time, and you are told. A job that runs only once stays visible, so you can run it now |
 | The check fails | The agent gets the error and tries again. After the last try the job is marked failed, and its work stays on its branch |
 | The connection drops | The daemon continues the work it accepted. After reconnecting it also looks at commands that had just arrived, if they still count, and sends the answers and the missing history entries in order. If a device got no answer, it may need to check the session or job to see what happened |

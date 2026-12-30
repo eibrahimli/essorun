@@ -35,6 +35,7 @@ pub(crate) fn reply_wait(request: &Request) -> Duration {
         | Request::Start(_)
         | Request::AddFile { .. }
         | Request::Say { .. }
+        | Request::TakeBack { .. }
         | Request::Answer { .. }
         | Request::AnswerSaved { .. }
         | Request::Cancel { .. }
@@ -52,6 +53,7 @@ pub(crate) fn reply_wait(request: &Request) -> Duration {
         | Request::RetryRun { .. } => SLOW_REPLY_WAIT,
         Request::Projects
         | Request::Sessions { .. }
+        | Request::Queue { .. }
         | Request::ChangedFiles { .. }
         | Request::Read { .. }
         | Request::Follow { .. }
