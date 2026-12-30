@@ -503,7 +503,7 @@ fn a_right_server_line_keeps_the_real_errors() {
     let help = machine
         .essorun(&["setup", "--server", &line, "--help"])
         .good();
-    assert!(help.contains("Usage: essorun setup"), "{help}");
+    assert!(help.contains(" setup [OPTIONS]"), "{help}");
     assert_no_group(&line, &help);
     for (args, real) in [
         (
