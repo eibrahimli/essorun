@@ -295,7 +295,11 @@ impl Terminal {
             }
             assert!(Instant::now() < end, "did not show {marker}");
             let mut fd = [PollFd::new(self.pty.as_fd(), PollFlags::POLLIN)];
-            if poll(&mut fd, 250_u16).unwrap() > 0 {
+            let ready = match poll(&mut fd, 250_u16) {
+                Err(nix::errno::Errno::EINTR) => 0,
+                result => result.unwrap(),
+            };
+            if ready > 0 {
                 let mut bytes = [0; 1024];
                 let used = self.pty.read(&mut bytes).unwrap_or_default();
                 assert_ne!(used, 0, "ended before {marker}: {}", self.shown);

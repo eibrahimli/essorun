@@ -38,6 +38,10 @@ pub enum Owed {
         items: Vec<Item>,
         next: Change,
     },
+    PauseQueue {
+        items: Vec<Item>,
+        stopped: bool,
+    },
     Recovered {
         items: Vec<Item>,
     },
@@ -57,7 +61,12 @@ pub enum Owed {
 
 impl Owed {
     pub fn saves_stop(&self) -> bool {
-        matches!(self, Self::Stop { .. } | Self::End { stopped: true, .. })
+        matches!(
+            self,
+            Self::Stop { .. }
+                | Self::End { stopped: true, .. }
+                | Self::PauseQueue { stopped: true, .. }
+        )
     }
 
     pub fn save(&self, store: &mut DaemonStore, session: &Id) -> Result<()> {
@@ -70,6 +79,11 @@ impl Owed {
                     crate::testing::full_at("ready")?;
                 }
                 store.set_state(session, next, items, now)
+            }
+            Self::PauseQueue { items, .. } => {
+                #[cfg(debug_assertions)]
+                crate::testing::full_at("pause-queue")?;
+                store.pause_queue(session, items, now)
             }
             Self::Recovered { items } => store.finish_reopening(session, items, now),
             Self::End {

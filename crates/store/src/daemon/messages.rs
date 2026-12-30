@@ -282,11 +282,18 @@ impl DaemonStore {
             };
             let sql = format!(
                 "UPDATE messages SET state = 'dropped'
-                 WHERE session = ?1 AND state = 'waiting' AND ({which})"
+                 WHERE session = ?1 AND state = 'waiting' AND ({which})
+                 RETURNING CASE WHEN queued_at IS NOT NULL AND NOT queued_in_history THEN id END"
             );
-            let dropped = db.execute(&sql, [key])?;
+            let mut drop = db.prepare(&sql)?;
+            let dropped = drop
+                .query_map([key], |row| row.get::<_, Option<String>>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for id in dropped.iter().flatten() {
+                queue::remember_cancelled(db, &to_id(id.clone())?, at)?;
+            }
             save_state(db, key, next, at)?;
-            Ok(dropped)
+            Ok(dropped.len())
         })
     }
 
@@ -428,7 +435,7 @@ pub(super) fn repeated(
     opted_in: bool,
 ) -> Result<Option<Said>> {
     let sql = "SELECT session, text, queued_at IS NOT NULL AND state = 'waiting',
-               taken_at IS NOT NULL, taken_files FROM messages WHERE id = ?";
+               removed_at IS NOT NULL, removed_files FROM messages WHERE id = ?";
     let row = db
         .query_row(sql, [id.as_str()], |row| {
             Ok((
@@ -440,18 +447,18 @@ pub(super) fn repeated(
             ))
         })
         .optional()?;
-    let Some((owner, old_text, queued, taken, taken_files)) = row else {
+    let Some((owner, old_text, queued, removed, removed_files)) = row else {
         return Ok(None);
     };
-    if owner != key || (!(taken && taken_files.is_none()) && old_text != text) {
+    if owner != key || (!(removed && removed_files.is_none()) && old_text != text) {
         return Ok(Some(Said::IdInUse));
     }
-    let same_files = match taken_files {
+    let same_files = match removed_files {
         Some(saved) => from_json::<Vec<QueuedFile>>(&saved)?
             .iter()
             .map(|one| &one.id)
             .eq(files),
-        None if taken => true, // The retained id is all that remains after expiry.
+        None if removed => true, // The retained id is all that remains after expiry.
         None => attachments::for_message(db, id)?
             .iter()
             .map(|one| &one.id)

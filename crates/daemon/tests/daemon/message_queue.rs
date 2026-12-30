@@ -1168,6 +1168,136 @@ fn disk_gate(machine: &mut Machine) -> std::path::PathBuf {
 }
 
 #[test]
+fn an_interrupted_run_keeps_its_queue_paused_after_a_plain_say() {
+    use crate::jobs::{Jobs, pull_request};
+    use essorun_core::api::RunState;
+
+    let mut jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write work.txt from-work\nask whether to finish");
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    jobs.machine.wait_for_question(&id);
+    jobs.cancel(&id);
+    jobs.wait_for(&job, RunState::Interrupted);
+    jobs.machine.say(&id, "say ordinary talk");
+    jobs.machine.wait_for_word(&id, "text: ordinary talk");
+    jobs.machine.wait_for(&id, SessionState::Ready);
+
+    let assert_queued_paused = |machine: &Machine, text| {
+        let message = Id::random();
+        let reply = ask(machine, say(&id, &message, text));
+        assert_eq!(reply, json!({"queued": {"id": message, "paused": true}}));
+        message
+    };
+    let message = assert_queued_paused(&jobs.machine, "say taken back");
+    assert!(matches!(
+        jobs.machine.ask(Request::TakeBack {
+            session: id.clone(),
+            message,
+            id: Id::random()
+        }),
+        Reply::TakenBack(_)
+    ));
+    jobs.machine.restart();
+    assert!(jobs.machine.info(&id).queue.paused);
+
+    jobs.machine.say(&id, "ask during ordinary talk");
+    let question = jobs.machine.wait_for_question(&id);
+    continue_session(&jobs.machine, &id);
+    assert_queued_paused(&jobs.machine, "say queued talk");
+    assert_eq!(jobs.machine.answer(&id, question, "yes"), Reply::Done);
+    jobs.machine.wait_for(&id, SessionState::Ready);
+    assert_eq!(queue(&jobs.machine, &id)["paused"], true);
+    assert!(jobs.machine.info(&id).queue.paused);
+    continue_session(&jobs.machine, &id);
+    jobs.machine.wait_for_word(&id, "text: queued talk");
+    assert_eq!(
+        jobs.last_run(&job).unwrap().state,
+        RunState::FinishedNotChecked
+    );
+    assert!(jobs.machine.messages()[3].contains("finish the task"));
+}
+
+#[test]
+fn a_stop_while_the_finished_run_cannot_save_keeps_the_queue() {
+    use crate::jobs::{Jobs, pull_request};
+    use essorun_core::api::RunState;
+
+    let mut machine = Machine::new();
+    let disk = disk_gate(&mut machine);
+    let jobs = Jobs::on(machine, None, json!({}));
+    let job = pull_request("write work.txt from-work\nask whether to finish");
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    let question = jobs.machine.wait_for_question(&id);
+    let message = enqueue(&jobs.machine, &id, "say kept after run");
+    std::fs::write(&disk, "ready").unwrap();
+    assert_eq!(jobs.machine.answer(&id, question, "yes"), Reply::Done);
+    eventually("the run end could not be saved", || {
+        disk.with_extension("tried").exists().then_some(())
+    });
+    let cancel = Request::Cancel {
+        session: id.clone(),
+    };
+    assert!(
+        matches!(jobs.machine.ask(cancel.clone()), Reply::Problem(Problem::Other { text }) if text.contains("full"))
+    );
+    assert_eq!(jobs.machine.ask(cancel.clone()), Reply::Done);
+    std::fs::remove_file(disk).unwrap();
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(jobs.machine.ask(cancel), Reply::Done);
+    assert_eq!(queue(&jobs.machine, &id)["paused"], true);
+    assert_eq!(
+        queue(&jobs.machine, &id)["messages"][0]["id"],
+        json!(message)
+    );
+    assert_eq!(jobs.machine.messages().len(), 1);
+    continue_session(&jobs.machine, &id);
+    jobs.machine.wait_for_word(&id, "text: kept after run");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_idle_agent_pause_owed_to_disk_keeps_the_session_at_rest() {
+    let mut machine = Machine::new();
+    let disk = disk_gate(&mut machine);
+    machine.start();
+    machine.add_project();
+    let id = machine.start_session("say first");
+    machine.wait_for(&id, SessionState::Ready);
+    let agent = machine
+        .programs()
+        .into_iter()
+        .find(|&pid| pid != machine.pid())
+        .unwrap();
+    std::fs::write(&disk, "pause-queue").unwrap();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(agent),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    eventually("the idle pause could not be saved", || {
+        disk.with_extension("tried").exists().then_some(())
+    });
+
+    assert_eq!(
+        machine.ask(Request::Cancel {
+            session: id.clone()
+        }),
+        Reply::Done
+    );
+    assert!(
+        matches!(machine.try_to_say(&id, "say when saved"), Reply::Problem(Problem::Other { text }) if text.contains("full"))
+    );
+    assert_eq!(machine.info(&id).state, SessionState::Ready);
+    std::fs::remove_file(disk).unwrap();
+    machine.wait_for_word(&id, "The agent ended while it had nothing to do");
+    machine.say(&id, "say when saved");
+    machine.wait_for_word(&id, "text: when saved");
+    assert_eq!(machine.messages(), ["say first", "say when saved"]);
+}
+
+#[test]
 fn a_new_follow_up_wakes_the_queue_after_deferred_ready() {
     let mut machine = Machine::new();
     let disk = disk_gate(&mut machine);

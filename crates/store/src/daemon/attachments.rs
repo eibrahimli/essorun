@@ -437,7 +437,7 @@ pub(super) fn claim(db: &Connection, message: &Id, ids: &[Id]) -> Result<Vec<Fil
         return Err(refused("a file can only appear once in a message"));
     }
     let sql = "SELECT a.name, a.size, a.kind,
-                      a.message IS NULL OR (old.taken_files IS NOT NULL AND old.session = new.session)
+                      a.message IS NULL OR (old.removed_files IS NOT NULL AND old.session = new.session)
                FROM attachments a
                LEFT JOIN messages old ON old.id = a.message
                JOIN messages new ON new.id = ?2

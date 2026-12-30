@@ -510,7 +510,7 @@ impl Session {
                         ));
                         self.note_last_words().await;
                         self.close_agent().await;
-                        if self.pause_queue().await.is_err() {
+                        if self.pause_queue(false).await.is_err() {
                             return Next::End;
                         }
                     }
@@ -763,8 +763,8 @@ impl Session {
     async fn stopped_before_sending(&mut self, files: Option<String>) -> Result<bool, Break> {
         let state = self.run.as_ref().map(|run| run.info.state);
         if state.is_some_and(RunState::is_over) {
-            // It was at its end already, and only the disk was full.
-            return self.settle().await;
+            // Save the real end of the run and stop before sending its queue.
+            return self.pause_queue(true).await;
         }
         let what = match state {
             Some(RunState::Checking) => "You stopped the check.",
@@ -835,9 +835,10 @@ impl Session {
         self.cancel_finished = Some(Instant::now());
     }
 
-    async fn pause_queue(&mut self) -> Result<(), Break> {
-        let id = self.id.clone();
-        self.save(move |store| store.pause_queue(&id)).await
+    async fn pause_queue(&mut self, stopped: bool) -> Result<bool, Break> {
+        self.stop_pending |= stopped;
+        self.owe(|items| Owed::PauseQueue { items, stopped });
+        self.settle().await
     }
 
     /// The end of the present step, when it does not come to its own end. `what` is

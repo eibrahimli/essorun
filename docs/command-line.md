@@ -220,7 +220,7 @@ essorun open 4f7a
 
 Essorun refuses a new queued message when 50 are already waiting. The daemon sends one at a time after a good turn. If the agent is already at rest and the queue is open, it sends the message right away. The history shows each queued message when the daemon first takes it for sending. A message that comes back into the queue stays visible in the history.
 
-A stop, failure, or abnormal end pauses the queue. The queue also pauses if a turn ends with a permission request that could not be saved. A restart pauses queues with waiting messages. A plain `say`, a late Yes, or a job retry clears the pause when it starts new work with an empty queue. A queued `say` at rest still waits if the queue is paused.
+A stop, failure, or abnormal end pauses the queue. The queue also pauses if a turn ends with a permission request that could not be saved. A restart pauses queues with waiting messages and keeps interrupted runs paused. A plain `say`, a late Yes, or a job retry clears an empty pause when it starts new work, unless the run is interrupted. A queued `say` at rest still waits if the queue is paused.
 
 Use `continue` to unpause a queue with waiting messages. For a stopped job, Continue goes on with the run. Queued messages wait until the entire run finishes, including checks and publishing. After a run fails, Continue sends the queue as a conversation. Use `job retry` to repeat the run.
 
@@ -248,7 +248,7 @@ Use `--file` once for each attachment. From an open conversation, run `essorun s
 
 A message can carry up to 10 files and 20 MB in total. PNG, JPEG, WebP and GIF pictures can have up to 3.5 MB each, 14 MB together and 2000 pixels on the longer side. The command-line tool checks every file before uploading and leaves resizing to you. If you use `--repeat`, give the same files in the same order.
 
-The history shows each attachment's name, kind and size. Essorun keeps the files until you delete the session. An agent that accepts pictures gets them directly. For other attachments, the agent gets a link to a read-only file outside the workspace.
+The history shows each attachment's name, kind and size. Essorun keeps files sent to the agent until you delete the session. When Cancel drops a queued message that never entered the history, Essorun removes its stored text and any unused files after a day. An agent that accepts pictures gets them directly. For other attachments, the agent gets a link to a read-only file outside the workspace.
 
 ## Plan a job
 

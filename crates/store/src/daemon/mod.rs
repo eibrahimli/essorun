@@ -549,14 +549,14 @@ mod tests {
             store.enqueue(&session, &message, "different", &files, None, Moment(11)),
             Ok(Said::IdInUse)
         ));
-        store.expire_taken_messages(Moment(86_400_009)).unwrap();
+        store.expire_removed_messages(Moment(86_400_009)).unwrap();
         assert_eq!(
             store
                 .take_back(&session, &request, &message, Moment(86_400_009))
                 .unwrap(),
             taken
         );
-        store.expire_taken_messages(Moment(86_400_010)).unwrap();
+        store.expire_removed_messages(Moment(86_400_010)).unwrap();
         assert_eq!(store.discarded_uploads().unwrap().len(), 1);
         assert_eq!(
             store
@@ -583,6 +583,115 @@ mod tests {
                 .messages
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn cancelled_queue_text_and_unused_files_expire_but_the_message_id_still_counts() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let old = file::open(&file, &STEPS[..1]).unwrap();
+        old.execute_batch(FILLED).unwrap();
+        drop(old);
+        let mut store = DaemonStore::open(&file).unwrap();
+        let session = to_id("0000000000000003".into()).unwrap();
+        let (message, seen, reused) = (Id::random(), Id::random(), Id::random());
+        let (upload, kept, reclaimed) = (Id::random(), Id::random(), Id::random());
+        for id in [&upload, &kept, &reclaimed] {
+            store
+                .db
+                .execute(
+                    "INSERT INTO attachments(id, name, size, received, created, kind)
+                 VALUES (?1, 'notes.txt', 0, 0, 0, ?2)",
+                    params![
+                        id.as_str(),
+                        to_json(&essorun_core::api::FileKind::File).unwrap()
+                    ],
+                )
+                .unwrap();
+        }
+        store
+            .enqueue(
+                &session,
+                &seen,
+                "in history",
+                std::slice::from_ref(&kept),
+                None,
+                Moment(5),
+            )
+            .unwrap();
+        let first = store.take_message(&session, Moment(6)).unwrap().unwrap();
+        store.give_back(&first.receipt).unwrap();
+        let files = [upload, reclaimed.clone()];
+        assert!(matches!(
+            store.enqueue(
+                &session,
+                &message,
+                "cancelled text",
+                &files,
+                None,
+                Moment(7)
+            ),
+            Ok(Said::Queued { .. })
+        ));
+        let next = Change::to(SessionState::Ready);
+        store
+            .drop_waiting(&session, &next, Moment(10), false)
+            .unwrap();
+        let text = |store: &DaemonStore, id: &Id| -> String {
+            store
+                .db
+                .query_row(
+                    "SELECT text FROM messages WHERE id = ?",
+                    [id.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert!(matches!(
+            store.enqueue(
+                &session,
+                &reused,
+                "new message",
+                &[reclaimed],
+                None,
+                Moment(11)
+            ),
+            Ok(Said::Queued { .. })
+        ));
+        assert!(matches!(
+            store.enqueue(
+                &session,
+                &message,
+                "cancelled text",
+                &files,
+                None,
+                Moment(12)
+            ),
+            Ok(Said::Again)
+        ));
+        store.expire_removed_messages(Moment(86_400_009)).unwrap();
+        assert_eq!(text(&store, &message), "cancelled text");
+        assert!(store.discarded_uploads().unwrap().is_empty());
+        store.expire_removed_messages(Moment(86_400_010)).unwrap();
+        assert_eq!(text(&store, &message), "");
+        assert_eq!(text(&store, &seen), "in history");
+        assert_eq!(attachments::for_message(&store.db, &seen).unwrap().len(), 1);
+        assert_eq!(
+            attachments::for_message(&store.db, &reused).unwrap().len(),
+            1
+        );
+        assert_eq!(store.discarded_uploads().unwrap().len(), 1);
+        assert!(matches!(
+            store.enqueue(
+                &session,
+                &message,
+                "different",
+                &[],
+                None,
+                Moment(86_400_011)
+            ),
+            Ok(Said::Again)
+        ));
     }
 
     #[test]

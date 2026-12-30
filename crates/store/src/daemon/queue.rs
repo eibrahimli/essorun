@@ -1,12 +1,12 @@
 use essorun_core::{
-    api::{Moment, QueueInfo, QueuedFile, QueuedMessage, RunState, TakenBack},
+    api::{Item, Moment, QueueInfo, QueuedFile, QueuedMessage, RunState, TakenBack},
     id::Id,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    Change, DaemonStore, Safety, Said, attachments, from_json, is_active, key, known_key, messages,
-    runs, save_state, state, to_id, to_json, to_number,
+    Change, DaemonStore, Safety, Said, attachments, from_json, history, is_active, key, known_key,
+    messages, runs, save_state, state, to_id, to_json, to_number,
 };
 use crate::{Error, Result};
 
@@ -19,9 +19,10 @@ pub enum TakeBack {
 }
 
 impl DaemonStore {
-    pub fn expire_taken_messages(&mut self, now: Moment) -> Result<()> {
+    pub fn expire_removed_messages(&mut self, now: Moment) -> Result<()> {
         let before = now.0.saturating_sub(86_400_000);
-        let expired = "SELECT id FROM messages WHERE taken_at <= ?1 AND taken_files IS NOT NULL";
+        let expired =
+            "SELECT id FROM messages WHERE removed_at <= ?1 AND removed_files IS NOT NULL";
         let exists = format!("SELECT EXISTS ({expired})");
         if !self
             .db
@@ -36,7 +37,7 @@ impl DaemonStore {
             );
             db.execute(&discard, [before])?;
             let clear = format!(
-                "UPDATE messages SET text = '', taken_files = NULL
+                "UPDATE messages SET text = '', removed_files = NULL
                                  WHERE id IN ({expired})"
             );
             db.execute(&clear, [before])?;
@@ -172,7 +173,7 @@ impl DaemonStore {
             }
             let row = db
                 .query_row(
-                    "SELECT state, text, take_id, taken_files FROM messages
+                    "SELECT state, text, take_id, removed_files FROM messages
                  WHERE session = ? AND id = ? AND queued_at IS NOT NULL",
                     params![key, message.as_str()],
                     |row| {
@@ -185,21 +186,21 @@ impl DaemonStore {
                     },
                 )
                 .optional()?;
-            let Some((state, text, take_id, taken_files)) = row else {
+            let Some((state, text, take_id, removed_files)) = row else {
                 return Ok(TakeBack::Gone);
             };
             let files = match state.as_str() {
                 "waiting" => {
                     let files = message_files(db, message)?;
                     db.execute(
-                        "UPDATE messages SET state = 'dropped', take_id = ?, taken_at = ?,
-                         taken_files = ? WHERE id = ?",
+                        "UPDATE messages SET state = 'dropped', take_id = ?, removed_at = ?,
+                         removed_files = ? WHERE id = ?",
                         params![id.as_str(), at.0, to_json(&files)?, message.as_str()],
                     )?;
                     files
                 }
-                "dropped" if take_id.as_deref() == Some(id.as_str()) && taken_files.is_some() => {
-                    from_json(&taken_files.ok_or(Error::Unreadable)?)?
+                "dropped" if take_id.as_deref() == Some(id.as_str()) && removed_files.is_some() => {
+                    from_json(&removed_files.ok_or(Error::Unreadable)?)?
                 }
                 "dropped" => return Ok(TakeBack::Gone),
                 _ => return Ok(TakeBack::Sending),
@@ -220,18 +221,22 @@ impl DaemonStore {
         })
     }
 
-    pub fn pause_queue(&mut self, session: &Id) -> Result<()> {
+    pub fn pause_queue(&mut self, session: &Id, items: &[Item], at: Moment) -> Result<()> {
         self.change(Safety::OnDisk, |db| {
-            set_paused(db, known_key(db, session)?, true).map(|_| ())
+            let key = known_key(db, session)?;
+            history::append(db, key, items, at)?;
+            set_paused(db, key, true)?;
+            Ok(())
         })
     }
 }
 
 pub(super) fn set_paused(db: &Connection, key: i64, paused: bool) -> Result<bool> {
-    Ok(db.execute(
-        "UPDATE sessions SET queue_paused = ?2 WHERE key = ?1 AND queue_paused <> ?2",
-        params![key, paused],
-    )? != 0)
+    let sql = format!(
+        "UPDATE sessions SET queue_paused = ?2
+        WHERE key = ?1 AND queue_paused <> ?2 AND (?2 OR NOT {INTERRUPTED_RUN})"
+    );
+    Ok(db.prepare_cached(&sql)?.execute(params![key, paused])? != 0)
 }
 
 pub(super) fn paused(db: &Connection, key: i64) -> Result<bool> {
@@ -244,21 +249,24 @@ pub(super) fn paused(db: &Connection, key: i64) -> Result<bool> {
 
 const HAS_WAITING: &str = "EXISTS (SELECT 1 FROM messages WHERE session = sessions.key
     AND queued_at IS NOT NULL AND state = 'waiting')";
+const INTERRUPTED_RUN: &str = "EXISTS (SELECT 1 FROM runs WHERE session = sessions.key
+    AND state = 'interrupted')";
 
-/// A pause protects work that was already queued when the user began again.
+/// A pause protects queued work and a run that still needs Continue.
 pub(super) fn clear_empty_pause(db: &Connection, key: i64) -> Result<()> {
     let sql = format!(
         "UPDATE sessions SET queue_paused = 0
-        WHERE key = ? AND queue_paused AND NOT {HAS_WAITING}"
+        WHERE key = ? AND queue_paused AND NOT ({HAS_WAITING} OR {INTERRUPTED_RUN})"
     );
     db.execute(&sql, [key])?;
     Ok(())
 }
 
 pub(super) fn recover_pauses(db: &Connection) -> Result<()> {
+    let paused = format!("({HAS_WAITING} OR {INTERRUPTED_RUN})");
     let sql = format!(
-        "UPDATE sessions SET queue_paused = {HAS_WAITING}
-        WHERE queue_paused <> {HAS_WAITING}"
+        "UPDATE sessions SET queue_paused = {paused}
+        WHERE queue_paused <> {paused}"
     );
     db.execute(&sql, [])?;
     Ok(())
@@ -272,6 +280,15 @@ fn message_files(db: &Connection, message: &Id) -> Result<Vec<QueuedFile>> {
             info: file.info,
         })
         .collect())
+}
+
+pub(super) fn remember_cancelled(db: &Connection, message: &Id, at: Moment) -> Result<()> {
+    let files = message_files(db, message)?;
+    db.execute(
+        "UPDATE messages SET removed_at = ?, removed_files = ? WHERE id = ?",
+        params![at.0, to_json(&files)?, message.as_str()],
+    )?;
+    Ok(())
 }
 
 pub(super) fn ready(db: &Connection, key: i64) -> Result<bool> {

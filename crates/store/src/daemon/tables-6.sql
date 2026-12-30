@@ -7,11 +7,12 @@ ALTER TABLE messages ADD COLUMN queued_at INTEGER;
 -- Its first take already wrote a User entry.
 ALTER TABLE messages ADD COLUMN queued_in_history INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE messages ADD COLUMN take_id TEXT;
-ALTER TABLE messages ADD COLUMN taken_at INTEGER;
--- The receipt keeps the original file list even after its files are reclaimed.
-ALTER TABLE messages ADD COLUMN taken_files TEXT;
+-- When a queued message was taken back or dropped before it reached history.
+ALTER TABLE messages ADD COLUMN removed_at INTEGER;
+-- Keep the original file list even after its files are reclaimed.
+ALTER TABLE messages ADD COLUMN removed_files TEXT;
 CREATE UNIQUE INDEX take_back_ids ON messages(take_id) WHERE take_id IS NOT NULL;
-CREATE INDEX retained_take_backs ON messages(taken_at) WHERE taken_files IS NOT NULL;
+CREATE INDEX retained_removed_messages ON messages(removed_at) WHERE removed_files IS NOT NULL;
 CREATE INDEX queued_messages ON messages(session, number)
     WHERE queued_at IS NOT NULL AND state = 'waiting';
 
