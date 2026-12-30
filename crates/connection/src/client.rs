@@ -33,8 +33,9 @@ const LOOKUP_TIME: Duration = Duration::from_secs(6);
 const TCP_TRY_TIME: Duration = Duration::from_secs(1);
 const EARLY_TRY_TIME: Duration = Duration::from_secs(4);
 
+// Addresses that answer late in a test, and the error they then give.
 #[cfg(test)]
-tokio::task_local! { static TEST_SLOW_TCP: SocketAddr; }
+tokio::task_local! { static TEST_TCP: Vec<(SocketAddr, Duration, Option<io::ErrorKind>)>; }
 
 /// One connection. Drive `receive` while idle to answer heartbeats and get news.
 /// When a request is interrupted, reconnect and check its outcome before retrying.
@@ -112,6 +113,7 @@ impl Client {
             .filter(|address| seen.insert(*address))
             .partition(|address| address.is_ipv6() == ipv6_first);
         let mut result = Error::Timeout;
+        let mut silent = false;
         let mut retry = VecDeque::new();
         loop {
             let (called, fresh) =
@@ -147,6 +149,7 @@ impl Client {
                     continue;
                 }
                 Err(_) => {
+                    silent = true;
                     if fresh && others > 0 {
                         retry.push_back(called);
                     }
@@ -158,11 +161,26 @@ impl Client {
                 Err(error @ (Error::OlderClient | Error::OlderServer | Error::WrongWords)) => {
                     return Err(error);
                 }
-                Err(Error::Timeout) => {}
+                Err(Error::Timeout) => silent = true,
                 Err(error) => result = error,
             }
         }
-        Err(result)
+        // A network without IPv6 says nothing about a server that was silent on
+        // its other address.
+        Err(match result {
+            Error::Io(error)
+                if silent
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::NetworkUnreachable
+                            | io::ErrorKind::HostUnreachable
+                            | io::ErrorKind::AddrNotAvailable
+                    ) =>
+            {
+                Error::Timeout
+            }
+            result => result,
+        })
     }
 
     async fn login_by(
@@ -419,11 +437,13 @@ impl Client {
 
 async fn connect_tcp(address: SocketAddr) -> io::Result<TcpStream> {
     #[cfg(test)]
-    if TEST_SLOW_TCP
-        .try_with(|slow| *slow == address)
-        .unwrap_or(false)
+    if let Ok(Some((_, delay, error))) =
+        TEST_TCP.try_with(|all| all.iter().find(|one| one.0 == address).copied())
     {
-        sleep(Duration::from_millis(1200)).await;
+        sleep(delay).await;
+        if let Some(error) = error {
+            return Err(error.into());
+        }
     }
     TcpStream::connect(address).await
 }

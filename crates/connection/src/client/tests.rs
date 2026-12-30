@@ -32,15 +32,57 @@ async fn a_slow_tcp_result_can_connect_after_another_is_refused() {
     let peer = peer(listener, Role::Machine, Duration::ZERO);
     let address = format!("relay.example:{}", good.port()).parse().unwrap();
     let key = SigningKey::random();
-    let client = TEST_SLOW_TCP
+    let client = TEST_TCP
         .scope(
-            good,
+            vec![(good, Duration::from_millis(1200), None)],
             Client::connect_with(&address, &key, None, async |_, _| Ok(vec![good, refused])),
         )
         .await
         .unwrap();
     assert_eq!(client.role(), Role::Machine);
     peer.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_address_that_cannot_be_used_here_does_not_hide_a_silent_one() {
+    use io::ErrorKind::{
+        AddrNotAvailable, ConnectionRefused, HostUnreachable, NetworkUnreachable, TimedOut,
+    };
+
+    let ipv4 = SocketAddr::from(([192, 0, 2, 1], 443));
+    let ipv6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 443));
+    let address = "relay.example:443".parse().unwrap();
+    let key = SigningKey::random();
+    let silent = (Duration::from_secs(60), None);
+    let fails = |kind| (Duration::ZERO, Some(kind));
+    // `TimedOut` stands for the error of a silent server.
+    for (first, second, shown) in [
+        (silent, fails(NetworkUnreachable), TimedOut),
+        (fails(NetworkUnreachable), silent, TimedOut),
+        (silent, fails(HostUnreachable), TimedOut),
+        (silent, fails(AddrNotAvailable), TimedOut),
+        (silent, fails(ConnectionRefused), ConnectionRefused),
+        (fails(ConnectionRefused), silent, ConnectionRefused),
+        (
+            fails(NetworkUnreachable),
+            fails(NetworkUnreachable),
+            NetworkUnreachable,
+        ),
+    ] {
+        let dials = vec![(ipv4, first.0, first.1), (ipv6, second.0, second.1)];
+        let result = TEST_TCP
+            .scope(
+                dials,
+                Client::connect_with(&address, &key, None, async |_, _| Ok(vec![ipv4, ipv6])),
+            )
+            .await;
+        let kind = match result {
+            Err(Error::Timeout) => TimedOut,
+            Err(Error::Io(error)) => error.kind(),
+            _ => panic!("no server was there"),
+        };
+        assert_eq!(kind, shown, "{first:?} {second:?}");
+    }
 }
 
 #[tokio::test]
