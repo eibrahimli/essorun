@@ -535,7 +535,7 @@ impl RemoteMachine {
             .read_record::<Record>(&name, MAX_SAVED)
             .map_err(invalid)?
         {
-            Some(record) if record.request == *request => record,
+            Some(record) if same_request(&record.request, request) => record,
             Some(_) => return Err(invalid("this ID already has a different saved request")),
             None if saved_only => {
                 return Err(invalid(
@@ -568,7 +568,37 @@ impl RemoteMachine {
     }
 }
 
+fn same_request(saved: &Request, request: &Request) -> bool {
+    if let (
+        Request::Say {
+            id,
+            session,
+            text,
+            files,
+            ..
+        },
+        Request::Say {
+            id: other_id,
+            session: other_session,
+            text: other_text,
+            files: other_files,
+            ..
+        },
+    ) = (saved, request)
+    {
+        (id, session, text, files) == (other_id, other_session, other_text, other_files)
+    } else {
+        saved == request
+    }
+}
+
 impl Saved {
+    pub fn request<'a>(&'a self, original: &'a Request) -> &'a Request {
+        self.0
+            .as_ref()
+            .map_or(original, |saved| &saved.record.request)
+    }
+
     pub fn attempted(&self) -> bool {
         self.0.as_ref().is_some_and(|request| request.attempted)
     }

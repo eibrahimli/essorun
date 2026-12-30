@@ -1013,3 +1013,215 @@ fn a_second_cancel_after_stop_keeps_the_queue_during_the_grace_period() {
             .contains("say kept for later")
     );
 }
+
+#[test]
+fn a_skipped_run_keeps_its_session_and_does_not_send_its_task() {
+    use crate::jobs::{Jobs, job};
+    use essorun_core::api::RunState;
+
+    let machine = Machine::new();
+    let mut project = machine.project_settings();
+    let release = machine.home().join("release-setup");
+    project.setup = Some(format!(
+        "while [ ! -e '{}' ]; do sleep 0.1; done",
+        release.display(),
+    ));
+    let mut jobs = Jobs::with_project(machine, project, json!({}));
+    let job = job("say the old job task");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let id = jobs.wait_for(&job, RunState::Preparing).session.unwrap();
+    let queued = enqueue(&jobs.machine, &id, "say kept after skip");
+    jobs.machine.kill();
+    jobs.set_clock(26);
+    jobs.machine.start();
+    let run = jobs.wait_for(&job, RunState::Skipped);
+    assert_eq!(run.session.as_ref(), Some(&id));
+    assert_eq!(
+        queue(&jobs.machine, &id)["messages"][0]["id"],
+        json!(queued)
+    );
+    assert_eq!(queue(&jobs.machine, &id)["paused"], true);
+    jobs.machine.wait_for_word(&id, "more than 10 minutes late");
+    assert!(jobs.machine.messages().is_empty());
+    std::fs::write(release, "").unwrap();
+    continue_session(&jobs.machine, &id);
+    jobs.machine.wait_for_word(&id, "text: kept after skip");
+    assert_eq!(jobs.machine.messages(), ["say kept after skip"]);
+    assert_eq!(jobs.last_run(&job).unwrap().state, RunState::Skipped);
+}
+
+fn stopped_job() -> (crate::jobs::Jobs, essorun_core::api::JobSettings, Id) {
+    use crate::jobs::{Jobs, pull_request};
+
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("write work.txt from-work\nask whether to finish");
+    jobs.add(&job);
+    let id = jobs.run_now(&job);
+    jobs.machine.wait_for_question(&id);
+    enqueue(
+        &jobs.machine,
+        &id,
+        "write talk.txt from-talk\nsay talk answer",
+    );
+    jobs.cancel(&id);
+    jobs.wait_for(&job, essorun_core::api::RunState::Interrupted);
+    (jobs, job, id)
+}
+
+#[test]
+fn dropping_only_the_queue_keeps_a_started_run_resumable() {
+    use essorun_core::api::RunState;
+
+    let (jobs, job, id) = stopped_job();
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    jobs.cancel(&id);
+    assert_eq!(queue(&jobs.machine, &id)["messages"], json!([]));
+    assert_eq!(jobs.last_run(&job).unwrap().state, RunState::Interrupted);
+    continue_session(&jobs.machine, &id);
+    jobs.wait_for(&job, RunState::FinishedNotChecked);
+}
+
+#[test]
+fn continue_finishes_an_interrupted_run_before_sending_the_queue() {
+    use essorun_core::api::RunState;
+
+    let (jobs, job, id) = stopped_job();
+    continue_session(&jobs.machine, &id);
+    jobs.machine.wait_for_word(&id, "text: talk answer");
+    let run = jobs.last_run(&job).unwrap();
+    assert_eq!(run.state, RunState::FinishedNotChecked);
+    assert!(run.pull_request.is_some());
+    assert!(jobs.files(&run).iter().all(|file| file != "talk.txt"));
+    assert!(jobs.machine.messages()[1].contains("finish the task"));
+    assert!(jobs.machine.messages()[2].contains("write talk.txt"));
+    check_continue_after_a_failed_run_sends_the_queue_as_talk();
+}
+
+fn check_continue_after_a_failed_run_sends_the_queue_as_talk() {
+    use crate::jobs::{Jobs, pull_request};
+    use essorun_core::api::RunState;
+
+    let jobs = Jobs::new(None, json!({}));
+    let job = pull_request("ask first\nwrite work.txt from-work");
+    jobs.add(&job);
+    jobs.write("gh-says", "temporarily unavailable");
+    let id = jobs.run_now(&job);
+    let question = jobs.machine.wait_for_question(&id);
+    enqueue(&jobs.machine, &id, "say after failed run");
+    assert_eq!(jobs.machine.answer(&id, question, "yes"), Reply::Done);
+    jobs.wait_for(&job, RunState::Failed);
+    assert_eq!(queue(&jobs.machine, &id)["paused"], true);
+    continue_session(&jobs.machine, &id);
+    jobs.machine.wait_for_word(&id, "text: after failed run");
+    assert_eq!(jobs.last_run(&job).unwrap().state, RunState::Failed);
+}
+
+fn disk_gate(machine: &mut Machine) -> std::path::PathBuf {
+    let gate = machine.home().join("disk-full");
+    machine.settings["full_disk_gate"] = json!(gate);
+    gate
+}
+
+#[test]
+fn a_new_follow_up_wakes_the_queue_after_deferred_ready() {
+    let mut machine = Machine::new();
+    let disk = disk_gate(&mut machine);
+    let opened = machine.home().join("opened");
+    let release = machine.home().join("release");
+    machine.set_agent_behind(&format!(
+        r#"if [ -e '{opened}' ]; then
+              while [ ! -e '{release}' ]; do sleep 0.1; done
+           fi
+           touch '{opened}'; exec "$@""#,
+        opened = opened.display(),
+        release = release.display(),
+    ));
+    machine.start();
+    machine.add_project();
+    let id = machine.start_session("say first");
+    machine.wait_for(&id, SessionState::Ready);
+    assert_eq!(
+        machine.ask(Request::Archive {
+            session: id.clone()
+        }),
+        Reply::Done
+    );
+    let first = Id::random();
+    assert_eq!(
+        ask(&machine, say(&id, &first, "say taken back")),
+        json!("done")
+    );
+    let reply = machine.ask(Request::TakeBack {
+        session: id.clone(),
+        message: first,
+        id: Id::random(),
+    });
+    assert!(matches!(reply, Reply::TakenBack(_)));
+    std::fs::write(&disk, "ready").unwrap();
+    std::fs::write(release, "").unwrap();
+    eventually("Ready could not be saved", || {
+        disk.with_extension("tried").exists().then_some(())
+    });
+    enqueue(&machine, &id, "say after deferred ready");
+    std::fs::remove_file(disk).unwrap();
+    machine.wait_for_word(&id, "text: after deferred ready");
+    assert_eq!(
+        machine.messages(),
+        ["say first", "say after deferred ready"]
+    );
+}
+
+#[test]
+fn a_stop_owes_its_pause_and_starts_its_grace_when_saved() {
+    let mut machine = Machine::new();
+    let disk = disk_gate(&mut machine);
+    let mut project = machine.project_settings();
+    project.setup = Some("sleep 40".into());
+    machine.start();
+    assert_eq!(machine.ask(Request::AddProject(project)), Reply::Done);
+    let id = machine.start_session("say first");
+    machine.wait_for(&id, SessionState::Preparing);
+    enqueue(&machine, &id, "say keep me");
+    std::fs::write(&disk, "ready").unwrap();
+    let cancel = Request::Cancel {
+        session: id.clone(),
+    };
+    assert!(matches!(machine.ask(cancel.clone()), Reply::Problem(_)));
+    assert!(disk.with_extension("tried").exists());
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    assert_eq!(machine.ask(cancel.clone()), Reply::Done);
+    assert_eq!(queue(&machine, &id)["messages"][0]["text"], "say keep me");
+    std::fs::remove_file(disk).unwrap();
+    machine.wait_for_word(&id, "You stopped it before the message was sent");
+    assert_eq!(machine.ask(cancel), Reply::Done);
+    assert_eq!(queue(&machine, &id)["messages"][0]["text"], "say keep me");
+    assert_eq!(queue(&machine, &id)["paused"], true);
+}
+
+#[test]
+fn a_permission_that_cannot_be_saved_pauses_the_queue() {
+    let mut machine = Machine::new();
+    let disk = disk_gate(&mut machine);
+    let release = machine.home().join("release");
+    machine.start();
+    machine.add_project();
+    let id = machine.start_session(&format!(
+        "say first\nrun while [ ! -e '{}' ]; do sleep 0.1; done\nask-late example.com",
+        release.display(),
+    ));
+    machine.wait_for_word(&id, "release");
+    enqueue(&machine, &id, "say after unsaved permission");
+    std::fs::write(&disk, "question").unwrap();
+    std::fs::write(release, "").unwrap();
+    eventually("the question could not be saved", || {
+        disk.with_extension("tried").exists().then_some(())
+    });
+    machine.wait_for(&id, SessionState::Ready);
+    assert_eq!(queue(&machine, &id)["paused"], true);
+    assert_eq!(
+        queue(&machine, &id)["messages"][0]["text"],
+        "say after unsaved permission"
+    );
+    assert_eq!(machine.messages().len(), 1);
+}

@@ -23,16 +23,16 @@
 //! | It dies ... | On the disk | The next start |
 //! | --- | --- | --- |
 //! | between pieces of an upload, or before the message is saved | no message, only any unclaimed uploads | removes those uploads. The device can upload them again from offset zero |
-//! | after the message is saved, before the device gets the answer | `waiting` and its complete files | sends the message. When the device asks again, the id is known, so nothing happens twice |
-//! | while the workspace is made or the setup runs | `waiting`, no start commit | ends what still runs, removes the half workspace and makes a new one. No agent was in it yet |
-//! | while the agent starts, or before its conversation is saved | `waiting` | starts the agent again. An empty conversation may stay behind |
+//! | after the message is saved, before the device gets the answer | `waiting` and its complete files | resumes ordinary messages and pauses the queue. A repeat with the same id does no new work |
+//! | while the workspace is made or the setup runs | `waiting`, no start commit | ends what still runs. When ordinary work resumes, it removes the half workspace and makes a new one |
+//! | while the agent starts, or before its conversation is saved | `waiting` | starts the agent again for ordinary work. An empty conversation may stay behind |
 //! | after `sending` is saved, before the prompt is sent | `sending` and its files | `unknown`. The user is told that the message may have arrived |
 //! | while the agent works | `sending`, and the answer up to 300 ms ago | `unknown`. The workspace and this part of the answer are kept |
 //! | while a question waits, or after its answer is saved | `sending` | `unknown`, and the question is closed without an answer |
 //! | after a turn finishes with an open question | `done` and an open question | keeps the question open without starting an agent |
 //! | after the last late answer is saved | the answer and any retry message | sends the waiting message by the usual rules. Any automatic permission is forgotten |
 //! | after the agent is done, before that is saved | `sending` | `unknown`. The work is in the workspace |
-//! | after `done` is saved | `done` | nothing to do |
+//! | after `done` is saved | `done` | the answer is kept and any queued follow-ups are paused |
 //! | while the session is deleted | marked as "deleting", with file rows until the files are gone | goes on with deleting. Nothing is sent |
 //!
 //! With `kill -9` nothing that was saved is lost. A power cut can also lose the
@@ -53,7 +53,7 @@
 //! # What still waits is sent only when the user wants it
 //!
 //! Sometimes a message waits behind another one, because the first one could not
-//! be sent. `Say` and `Continue` send everything that waits, in its order. But
+//! be sent. `Say` and `Continue` send ordinary waiting messages in order. But
 //! after an interruption, a cancel, a refusal, a limit or an error, nothing is
 //! sent by itself any more: the user wrote the next message before knowing this.
 //! The history then names what waits.
@@ -216,6 +216,8 @@ pub struct Session {
     inbox: mpsc::Receiver<Command>,
     cancel_finished: Option<Instant>,
     queue_cancel_until: Option<Instant>,
+    /// The stop still has to be saved. Its grace begins when its debt is paid.
+    stop_pending: bool,
     stop_answers: Vec<Answer>,
     git: Git,
     /// What the agent said and what is not in `debts` yet.
@@ -278,6 +280,7 @@ impl Session {
             inbox,
             cancel_finished: None,
             queue_cancel_until: None,
+            stop_pending: false,
             stop_answers: Vec::new(),
             git: Git::default(),
             collector: Collector::default(),
@@ -357,6 +360,7 @@ impl Session {
     async fn settle(&mut self) -> Result<bool, Break> {
         while let Some(first) = self.debts.first() {
             let id = self.id.clone();
+            let saves_stop = first.saves_stop();
             let saved = self
                 .hub
                 .database
@@ -364,6 +368,10 @@ impl Session {
             match saved.await {
                 Ok(()) => {
                     self.debts.first_is_saved();
+                    if saves_stop {
+                        self.stop_pending = false;
+                        self.queue_cancel_until = Some(Instant::now() + QUEUE_CANCEL_GRACE);
+                    }
                     self.hub.news.tell(&self.id);
                 }
                 Err(error) if error.is_temporary() => {
@@ -468,6 +476,17 @@ impl Session {
         let mut stopped = pin!(self.hub.stopped());
         let idle_until = Instant::now() + self.hub.limits.idle;
         loop {
+            if self.debts.is_empty() {
+                if std::mem::take(&mut self.goes_on) {
+                    return Next::Work;
+                }
+                // A request can fill the queue while Ready waits for disk space.
+                match self.look_up(|store, id| store.queue_is_ready(id)).await {
+                    Ok(true) => return Next::Work,
+                    Ok(false) => {}
+                    Err(_) => return Next::End,
+                }
+            }
             let flush_at = self
                 .collector
                 .since()
@@ -511,7 +530,6 @@ impl Session {
                     }
                 }
                 () = at(again_at) => match self.settle().await {
-                    Ok(true) if std::mem::take(&mut self.goes_on) => return Next::Work,
                     Ok(_) => {}
                     Err(_) => return Next::End,
                 }
@@ -640,7 +658,8 @@ impl Session {
     /// Nothing is done now, so this drops the messages that wait. When only the task
     /// of a run waits, the run is over with it.
     async fn cancel_at_rest(&mut self, wait: bool, requested: Instant) -> Result<Reply, Break> {
-        let keep_queue = !wait && cancel_keeps_queue(self.queue_cancel_until, requested);
+        let keep_queue =
+            !wait && (self.stop_pending || cancel_keeps_queue(self.queue_cancel_until, requested));
         let waiting = move |store: &mut DaemonStore, id: &Id| {
             if keep_queue {
                 store.ordinary_waiting(id)
@@ -721,7 +740,10 @@ impl Session {
             self.look_up(|store, id| store.droppable_from_user(id))
                 .await?
         };
-        let next = if run_waits && self.waiting_from_user().await?.is_empty() {
+        let next = if run_waits
+            && self.task_waits().await?
+            && self.waiting_from_user().await?.is_empty()
+        {
             let text = "You stopped it before the agent got its task.";
             Change::because(SessionState::Ready, words::dropped(&waiting))
                 .with_run(RunChange::because(RunState::Failed, text))
@@ -757,7 +779,8 @@ impl Session {
             .stop_here(what, words::YOU_STOPPED_IT)
             .await?
             .with_retry_files(files);
-        self.owe(|items| Owed::State { items, next });
+        self.stop_pending = true;
+        self.owe(|items| Owed::Stop { items, next });
         self.settle().await
     }
 
@@ -809,13 +832,7 @@ impl Session {
             self.reopen_stopped_work().await;
             let _ = self.flush().await;
         }
-        self.note_stop_finished();
-    }
-
-    fn note_stop_finished(&mut self) {
-        let now = Instant::now();
-        self.cancel_finished = Some(now);
-        self.queue_cancel_until = Some(now + QUEUE_CANCEL_GRACE);
+        self.cancel_finished = Some(Instant::now());
     }
 
     async fn pause_queue(&mut self) -> Result<(), Break> {

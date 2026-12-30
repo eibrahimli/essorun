@@ -218,11 +218,13 @@ essorun open 4f7a
 
 ### Messages that wait in a queue
 
-The queue can hold up to 50 messages. The daemon sends one at a time after a good turn. If the agent is already at rest and the queue is open, it sends the message right away. The history shows each queued message when the daemon first takes it for sending. If the daemon knows the message never left, it puts it back in its place in the queue and keeps the original history entry.
+Essorun refuses a new queued message when 50 are already waiting. The daemon sends one at a time after a good turn. If the agent is already at rest and the queue is open, it sends the message right away. The history shows each queued message when the daemon first takes it for sending. A message that comes back into the queue stays visible in the history.
 
-A stop or failure pauses the queue. A restart pauses only queues with waiting messages. A plain `say`, a late Yes, or a job retry clears the pause when it starts new work with an empty queue. A queued `say` at rest still waits if the queue is paused. If messages already wait in a paused queue, use `continue` to send them. On a job session, queued messages wait until the entire run finishes, including checks and publishing.
+A stop, failure, or abnormal end pauses the queue. The queue also pauses if a turn ends with a permission request that could not be saved. A restart pauses queues with waiting messages. A plain `say`, a late Yes, or a job retry clears the pause when it starts new work with an empty queue. A queued `say` at rest still waits if the queue is paused.
 
-`cancel` at rest removes the queued messages for good and names their beginnings in the history. A second `cancel` within two seconds after a stop finishes leaves the queue in place. Use `queue --take-back` to get a single waiting message back before removing the queue.
+Use `continue` to unpause a queue with waiting messages. For a stopped job, Continue goes on with the run. Queued messages wait until the entire run finishes, including checks and publishing. After a run fails, Continue sends the queue as a conversation. Use `job retry` to repeat the run.
+
+`cancel` at rest removes the queued messages for good and names their beginnings in the history. A second `cancel` leaves the queue in place while the stop is being saved and for two seconds after it is saved. Use `queue --take-back` to get a single waiting message back before removing the queue.
 
 `queue --take-back` prints the text and the names of its files. Send it again with `say --queue` to place it at the end. Use `--file` to attach the files again. Both forms of `queue` accept `--json`. On another computer, use `--machine`. If a take-back reply is lost, `retry-saved` with its saved ID can recover the text and file list for one day.
 

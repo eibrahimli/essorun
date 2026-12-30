@@ -130,8 +130,8 @@ impl DaemonStore {
     ///
     /// When there is none that could be sent, an interrupted run goes on: with the
     /// step after the work, with its task, or with `text`, a message of our own.
-    /// What the user wrote goes first and alone. It can be a question about this
-    /// run, and the work of a run that goes on is published.
+    /// Ordinary messages go first. They can be questions about the run.
+    /// The work of a run that goes on is published before its queue can be sent.
     pub fn go_on(&mut self, session: &Id, next: &Change, text: &str, at: Moment) -> Result<Said> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
@@ -372,13 +372,13 @@ const ALL: &str = "TRUE";
 const FROM_USER: &str = "NOT own AND NOT (id = (SELECT id FROM sessions WHERE key = ?1) \
      AND EXISTS (SELECT 1 FROM runs WHERE session = ?1))";
 // own = 2 is a retry Essorun wrote for a late answer, including in a talk.
-const FOR_TALK: &str = "(own = 2 OR (NOT own AND id <> (SELECT id FROM sessions WHERE key = ?1)))";
-const OF_THE_RUN: &str =
+const FOR_TALK: &str = "queued_at IS NULL AND (own = 2 OR
+    (NOT own AND id <> (SELECT id FROM sessions WHERE key = ?1)))";
+pub(super) const OF_THE_RUN: &str =
     "queued_at IS NULL AND (own OR id = (SELECT id FROM sessions WHERE key = ?1))";
 
-/// A talk and the work of a run never mix, because the work is published. What the
-/// user wrote waits as long as the run works. While the run waits for the user, it is
-/// the other way round, and the task waits.
+/// A run sends its own messages while it works. While it waits for Continue, it
+/// can send ordinary talk. Queued talk waits until the run ends.
 fn which_are_ready(db: &Connection, key: i64) -> Result<&'static str> {
     Ok(match runs::state_of(db, key)? {
         Some(RunState::Interrupted) => FOR_TALK,

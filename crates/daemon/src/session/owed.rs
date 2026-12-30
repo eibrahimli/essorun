@@ -34,6 +34,10 @@ pub enum Owed {
         items: Vec<Item>,
         next: Change,
     },
+    Stop {
+        items: Vec<Item>,
+        next: Change,
+    },
     Recovered {
         items: Vec<Item>,
     },
@@ -43,6 +47,7 @@ pub enum Owed {
         end: MessageEnd,
         items: Vec<Item>,
         next: Change,
+        stopped: bool,
     },
     /// The message never left us.
     GiveBack {
@@ -51,17 +56,28 @@ pub enum Owed {
 }
 
 impl Owed {
+    pub fn saves_stop(&self) -> bool {
+        matches!(self, Self::Stop { .. } | Self::End { stopped: true, .. })
+    }
+
     pub fn save(&self, store: &mut DaemonStore, session: &Id) -> Result<()> {
         let now = Moment::now();
         match self {
             Self::Pieces { items } => store.add(session, items, now).map(|_| ()),
-            Self::State { items, next } => store.set_state(session, next, items, now),
+            Self::State { items, next } | Self::Stop { items, next } => {
+                #[cfg(debug_assertions)]
+                if next.state == essorun_core::api::SessionState::Ready {
+                    crate::testing::full_at("ready")?;
+                }
+                store.set_state(session, next, items, now)
+            }
             Self::Recovered { items } => store.finish_reopening(session, items, now),
             Self::End {
                 message,
                 end,
                 items,
                 next,
+                ..
             } => store.finish(message, *end, items, next, now),
             Self::GiveBack { message } => store.give_back(message),
         }

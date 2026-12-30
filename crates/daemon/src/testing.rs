@@ -55,6 +55,7 @@ pub struct TestSettings {
     pub die_at: Option<String>,
     /// The same, but there our own code has a fault.
     pub fault_at: Option<String>,
+    pub full_disk_gate: Option<PathBuf>,
     /// Fail this many queued sends before any text can leave the daemon.
     pub stop_before_queued_send: u32,
     /// Dial through a test relay while authenticating the real server address.
@@ -91,6 +92,17 @@ pub fn point(name: &str) {
         // The signal may need a moment. Nothing may happen in the meantime.
         std::thread::sleep(Duration::from_secs(60));
     }
+}
+
+/// Refuse a particular save while the test holds its gate.
+pub fn full_at(step: &str) -> essorun_store::Result<()> {
+    if let Some(gate) = settings().and_then(|settings| settings.full_disk_gate.as_ref())
+        && std::fs::read_to_string(gate).is_ok_and(|wanted| wanted == step)
+    {
+        std::fs::write(gate.with_extension("tried"), "").expect("the test gate is writable");
+        return Err(essorun_store::Error::Full);
+    }
+    Ok(())
 }
 
 pub fn stop_before_queued_send() -> bool {

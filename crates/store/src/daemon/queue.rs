@@ -1,5 +1,5 @@
 use essorun_core::{
-    api::{Moment, QueueInfo, QueuedFile, QueuedMessage, TakenBack},
+    api::{Moment, QueueInfo, QueuedFile, QueuedMessage, RunState, TakenBack},
     id::Id,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -90,7 +90,7 @@ impl DaemonStore {
             if let Some(next) = next
                 && !paused
                 && !is_active(state(db, key)?)
-                && run.is_none_or(|run| run.is_over())
+                && run_allows_queue(run)
             {
                 db.execute("UPDATE sessions SET archived = 0 WHERE key = ?", [key])?;
                 save_state(db, key, next, at)?;
@@ -275,12 +275,16 @@ fn message_files(db: &Connection, message: &Id) -> Result<Vec<QueuedFile>> {
 }
 
 pub(super) fn ready(db: &Connection, key: i64) -> Result<bool> {
-    Ok(!paused(db, key)? && eligible(db, key)?)
+    Ok(!paused(db, key)? && !super::late_answers::pending(db, key)? && eligible(db, key)?)
+}
+
+fn run_allows_queue(run: Option<RunState>) -> bool {
+    run.is_none_or(|run| run != RunState::Interrupted && run.is_over())
 }
 
 /// There is a queued message the session can send if the user unpauses it.
 pub(super) fn eligible(db: &Connection, key: i64) -> Result<bool> {
-    if runs::state_of(db, key)?.is_some_and(|run| !run.is_over()) {
+    if !run_allows_queue(runs::state_of(db, key)?) {
         return Ok(false);
     }
     Ok(db.query_row(
