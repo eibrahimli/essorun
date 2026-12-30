@@ -157,7 +157,7 @@ impl Hub {
 async fn watched_step<T, Remember: Future<Output = ()>>(
     step: impl Future<Output = T>,
     every: Duration,
-    scan: impl Fn() -> Vec<Program> + Clone + Send + 'static,
+    scan: impl Fn() -> Option<Vec<Program>> + Clone + Send + 'static,
     mut remember: impl FnMut(Vec<Program>) -> Remember,
 ) -> T {
     let watch = async {
@@ -166,7 +166,8 @@ async fn watched_step<T, Remember: Future<Output = ()>>(
         let mut known = Vec::new();
         loop {
             look.tick().await;
-            if let Ok(now) = spawn_blocking(scan.clone()).await
+            // Without an answer, the saved ones stay.
+            if let Ok(Some(now)) = spawn_blocking(scan.clone()).await
                 && now != known
             {
                 remember(now.clone()).await;
@@ -180,10 +181,11 @@ async fn watched_step<T, Remember: Future<Output = ()>>(
     }
 }
 
-/// Everything that this daemon has started, directly or not.
-fn own_programs() -> Vec<Program> {
+/// Everything that this daemon has started, directly or not. `None` means that
+/// the system gave no answer.
+fn own_programs() -> Option<Vec<Program>> {
     let me = std::process::id().cast_signed();
-    let all = process::family(me).into_iter();
+    let all = process::family(me)?.into_iter();
     let mut all: Vec<Program> = all
         .filter(|one| one.pid != me)
         .map(|one| Program {
@@ -192,7 +194,7 @@ fn own_programs() -> Vec<Program> {
         })
         .collect();
     all.sort_unstable_by_key(|one| one.pid);
-    all
+    Some(all)
 }
 
 /// A message of Essorun itself in the history.
@@ -202,11 +204,17 @@ pub fn notice(text: impl Into<String>) -> Item {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        },
+        time::Duration,
+    };
 
     use tokio::{sync::Semaphore, time::timeout};
 
-    use super::watched_step;
+    use super::{Program, watched_step};
 
     #[tokio::test]
     async fn a_watched_step_makes_progress_during_a_slow_look() {
@@ -222,11 +230,36 @@ mod tests {
                 began.add_permits(1);
                 std::thread::sleep(Duration::from_millis(200));
                 finished.add_permits(1);
-                Vec::new()
+                Some(Vec::new())
             }
         };
         let watched = watched_step(step, Duration::from_millis(5), scan, |_| async {});
         timeout(Duration::from_secs(2), watched).await.unwrap();
         finished.acquire().await.unwrap().forget();
+    }
+
+    #[tokio::test]
+    async fn a_look_without_an_answer_keeps_what_was_saved() {
+        let program = |pid| Program { pid, started: 1 };
+        let looks = Arc::new(Semaphore::new(0));
+        let scan = {
+            let (looks, number) = (looks.clone(), Arc::new(AtomicU32::new(0)));
+            move || {
+                looks.add_permits(1);
+                match number.fetch_add(1, Ordering::SeqCst) {
+                    0 => Some(vec![program(7)]),
+                    1 | 2 => None,
+                    _ => Some(vec![program(8)]),
+                }
+            }
+        };
+        let mut saved = Vec::new();
+        let step = async { looks.acquire_many(5).await.unwrap().forget() };
+        let watched = watched_step(step, Duration::from_millis(5), scan, |programs| {
+            saved.push(programs);
+            async {}
+        });
+        timeout(Duration::from_secs(5), watched).await.unwrap();
+        assert_eq!(saved, [[program(7)], [program(8)]]);
     }
 }

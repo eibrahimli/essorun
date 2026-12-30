@@ -137,7 +137,11 @@ impl Machine {
     fn describe(&self) -> String {
         let mut text = format!("\n=== the machine ===\nsettings: {}\n", self.started_with);
         text += &match self.daemon.as_ref().map(|daemon| daemon.id() as i32) {
-            Some(pid) => format!("the daemon: {pid}, alive: {}\n", alive(pid)),
+            Some(pid) => {
+                let all = process::list();
+                let alive = all.map(|all| all.iter().any(|one| one.pid == pid));
+                format!("the daemon: {pid}, alive: {alive:?}\n")
+            }
             None => "the daemon: not running\n".into(),
         };
         let socket = self.folder().join("private/daemon.sock");
@@ -152,7 +156,7 @@ impl Machine {
         let family = self
             .daemon
             .as_ref()
-            .map(|one| process::family(one.id() as i32));
+            .and_then(|one| process::family(one.id() as i32));
         let family = family.unwrap_or_default();
         for line in all.unwrap_or_default().lines() {
             let pid = line
@@ -208,12 +212,19 @@ impl Machine {
             .env("ESSORUN_FOLDER", self.folder())
             .env("ESSORUN_TEST", self.settings.to_string())
             .env("PATH", self.path())
+            .env("ESSORUN_SILENT_PS", self.silent_ps())
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             // As systemd and launchd start it.
             .process_group(0);
         command
+    }
+
+    /// While this file exists, the system does not tell the daemon which
+    /// programs run, as with a `ps` that hangs.
+    pub fn silent_ps(&self) -> PathBuf {
+        self.home().join("silent-ps")
     }
 
     /// The programs in this folder go before those of the system.
@@ -277,13 +288,17 @@ impl Machine {
         self.daemon.as_ref().unwrap().id() as i32
     }
 
-    /// Waits until the daemon has written down this program of its own.
-    pub fn wait_until_saved(&self, pid: i32) {
+    /// Whether the daemon has written down this program of its own.
+    pub fn is_saved(&self, pid: i32) -> bool {
         let file = self.folder().join("private/daemon.db");
+        let store = DaemonStore::open_to_read(&file);
+        let saved = store.and_then(|store| store.programs(&boot()));
+        saved.is_ok_and(|saved| saved.iter().any(|one| one.pid == pid))
+    }
+
+    pub fn wait_until_saved(&self, pid: i32) {
         eventually("the program is written down", || {
-            let store = DaemonStore::open_to_read(&file).ok()?;
-            let saved = store.programs(&boot()).ok()?;
-            saved.iter().any(|one| one.pid == pid).then_some(())
+            self.is_saved(pid).then_some(())
         });
     }
 
@@ -460,7 +475,8 @@ impl Machine {
             all.any(|one| one.starts_with(temp.as_bytes()))
                 || works_here.is_ok_and(|folder| folder.starts_with(&self.home))
         };
-        let all = process::list().into_iter().map(|process| process.pid);
+        let all = process::list().unwrap();
+        let all = all.into_iter().map(|process| process.pid);
         all.filter(ours).collect()
     }
 
@@ -635,7 +651,8 @@ pub fn boot() -> String {
 }
 
 pub fn alive(pid: i32) -> bool {
-    process::list().iter().any(|one| one.pid == pid)
+    let all = eventually("the system lists the programs", process::list);
+    all.iter().any(|one| one.pid == pid)
 }
 
 /// Tries again and again until there is an answer.

@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::{
     jobs::{Jobs, job, pull_request, reason},
-    machine::{Machine, boot, eventually, git},
+    machine::{Machine, alive, boot, eventually, git},
 };
 
 fn mode(path: &Path) -> u32 {
@@ -43,7 +43,7 @@ impl Other {
     }
 
     fn runs(&self) -> bool {
-        process::list().iter().any(|one| one.pid == self.pid())
+        alive(self.pid())
     }
 }
 
@@ -354,17 +354,76 @@ fn a_sandbox_that_was_just_starting_is_ended() {
             .args(["-c", "sleep 300; true"])
             .arg(&workspace),
     );
-    let runs = |pid: i32| process::list().iter().any(|one| one.pid == pid);
 
     machine.kill();
     std::thread::sleep(Duration::from_millis(300));
-    assert!(runs(pid), "the test proves something");
+    assert!(alive(pid), "the test proves something");
     std::fs::remove_file(&wait).unwrap();
     machine.start();
-    assert!(!runs(pid), "the sandbox still waits");
-    assert!(runs(other.pid()), "a program of the user was ended");
+    assert!(!alive(pid), "the sandbox still waits");
+    assert!(other.runs(), "a program of the user was ended");
     machine.wait_for(&id, SessionState::Ready);
     assert_eq!(machine.messages(), ["say hello"]);
+}
+
+/// An agent works and has left a program behind, whose number is saved.
+fn with_a_saved_program() -> (Machine, Id, i32) {
+    let machine = Machine::with_limits(json!({ "look": 50 }));
+    let id = machine.start_session("leave 300\nwait 60000");
+    let left = eventually("the program runs", || {
+        let story = machine.story(&id);
+        story
+            .iter()
+            .find_map(|line| line.strip_prefix("text: ")?.parse().ok())
+    });
+    machine.wait_until_saved(left);
+    (machine, id, left)
+}
+
+fn warns(machine: &Machine, text: &str) -> bool {
+    let Reply::Status(status) = machine.ask(Request::Status) else {
+        panic!("no status")
+    };
+    status.warnings.iter().any(|one| one.contains(text))
+}
+
+/// With an answer again, the next daemon ends the program and forgets it.
+fn assert_the_next_start_ends_it(mut machine: Machine, left: i32) {
+    machine.kill();
+    std::fs::remove_file(machine.silent_ps()).unwrap();
+    machine.start();
+    assert!(!alive(left) && !machine.is_saved(left));
+}
+
+/// Without a list of the programs, nobody knows that they have ended.
+#[test]
+fn an_agent_that_ends_without_a_list_keeps_its_saved_programs() {
+    let (machine, session, left) = with_a_saved_program();
+    std::fs::write(machine.silent_ps(), "").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(machine.is_saved(left), "a look without an answer forgot it");
+    let cancel = Request::Cancel {
+        session: session.clone(),
+    };
+    assert_eq!(machine.ask(cancel), Reply::Done);
+    machine.wait_for(&session, SessionState::Ready);
+    assert!(machine.is_saved(left), "the end of the turn forgot it");
+    assert_eq!(machine.ask(Request::Archive { session }), Reply::Done);
+    assert!(machine.is_saved(left), "the end of the agent forgot it");
+    assert!(warns(&machine, "programs of an agent have ended"));
+    assert_the_next_start_ends_it(machine, left);
+}
+
+#[test]
+fn a_new_daemon_without_a_list_keeps_the_saved_programs() {
+    let (mut machine, _, left) = with_a_saved_program();
+    machine.kill();
+    std::fs::write(machine.silent_ps(), "").unwrap();
+    machine.start();
+    assert!(alive(left), "the test proves something");
+    assert!(machine.is_saved(left), "the new daemon forgot it");
+    assert!(warns(&machine, "from before the last start may still run"));
+    assert_the_next_start_ends_it(machine, left);
 }
 
 /// A number that belongs to another program now must be left alone.
@@ -373,6 +432,7 @@ fn a_number_that_was_used_again_is_left_alone() {
     let mut machine = Machine::running();
     let other = Other::start(Command::new("/bin/sleep").arg("300"));
     let now = process::list()
+        .unwrap()
         .into_iter()
         .find(|one| one.pid == other.pid());
     let started = now.unwrap().started;
