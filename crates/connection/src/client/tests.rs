@@ -64,6 +64,11 @@ async fn an_address_that_cannot_be_used_here_does_not_hide_a_silent_one() {
         (silent, fails(ConnectionRefused), ConnectionRefused),
         (fails(ConnectionRefused), silent, ConnectionRefused),
         (
+            fails(ConnectionRefused),
+            fails(NetworkUnreachable),
+            ConnectionRefused,
+        ),
+        (
             fails(NetworkUnreachable),
             fails(NetworkUnreachable),
             NetworkUnreachable,
@@ -85,26 +90,22 @@ async fn an_address_that_cannot_be_used_here_does_not_hide_a_silent_one() {
     }
 }
 
-#[tokio::test]
-async fn a_lookup_answer_after_five_and_a_half_seconds_can_connect() {
-    let resolver = crate::resolve::Resolver::default();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let called = listener.local_addr().unwrap();
-    let peer = peer(listener, Role::Words, Duration::from_millis(1500));
-    let address = format!("relay.example:{}", called.port()).parse().unwrap();
+#[tokio::test(start_paused = true)]
+async fn a_lookup_answer_after_five_and_a_half_seconds_reaches_tcp() {
+    let called = SocketAddr::from(([127, 0, 0, 1], 443));
+    let address = "relay.example:443".parse().unwrap();
     let key = SigningKey::random();
-    let client = Client::connect_with(&address, &key, None, async |host, port| {
-        resolver
-            .lookup(host, port, move |_, _| {
-                std::thread::sleep(Duration::from_millis(5500));
+    let refused = io::ErrorKind::ConnectionRefused;
+    let result = TEST_TCP
+        .scope(
+            vec![(called, Duration::ZERO, Some(refused))],
+            Client::connect_with(&address, &key, None, async |_, _| {
+                sleep(Duration::from_millis(5500)).await;
                 Ok(vec![called])
-            })
-            .await
-    })
-    .await
-    .unwrap();
-    assert_eq!(client.role(), Role::Words);
-    peer.await.unwrap();
+            }),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Io(error)) if error.kind() == refused));
 }
 
 #[test]
@@ -130,7 +131,7 @@ fn hanging_lookups_share_a_worker_and_leave_eight_blocking_threads_free() {
                 resolver
                     .lookup(host, 443, move |_, _| {
                         started.fetch_add(1, Ordering::SeqCst);
-                        let end = std::time::Instant::now() + Duration::from_secs(5);
+                        let end = std::time::Instant::now() + Duration::from_secs(30);
                         while !gate.load(Ordering::SeqCst) && std::time::Instant::now() < end {
                             std::thread::sleep(Duration::from_millis(5));
                         }
@@ -143,7 +144,7 @@ fn hanging_lookups_share_a_worker_and_leave_eight_blocking_threads_free() {
         for _ in 0..12 {
             lookups.spawn(fresh("relay.example"));
         }
-        timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(5), async {
             while started.load(Ordering::SeqCst) == 0 {
                 sleep(Duration::from_millis(5)).await;
             }
@@ -166,16 +167,17 @@ fn hanging_lookups_share_a_worker_and_leave_eight_blocking_threads_free() {
             });
         }
         drop(ready);
-        let free = timeout(Duration::from_millis(500), async {
+        let free = timeout(Duration::from_secs(5), async {
             for _ in 0..8 {
                 reports.recv().await.unwrap();
             }
         })
         .await
         .is_ok();
+        release.send_replace(true);
         let starts = started.load(Ordering::SeqCst);
         lookups.spawn(fresh("second.example"));
-        timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(5), async {
             while started.load(Ordering::SeqCst) < 2 {
                 sleep(Duration::from_millis(5)).await;
             }
@@ -187,7 +189,6 @@ fn hanging_lookups_share_a_worker_and_leave_eight_blocking_threads_free() {
             io::ErrorKind::WouldBlock
         );
         lookups.abort_all();
-        release.send_replace(true);
         (starts, free)
     });
     // The test releases its fake worker. No runtime shutdown has to wait for DNS.

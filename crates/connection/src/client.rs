@@ -145,7 +145,11 @@ impl Client {
             let stream = match timeout_at(connect_by, connect_tcp(proxy.unwrap_or(called))).await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => {
-                    result = error.into();
+                    if !address_unreachable(error.kind())
+                        || !matches!(&result, Error::Io(prior) if prior.kind() == io::ErrorKind::ConnectionRefused)
+                    {
+                        result = error.into();
+                    }
                     continue;
                 }
                 Err(_) => {
@@ -168,17 +172,7 @@ impl Client {
         // A network without IPv6 says nothing about a server that was silent on
         // its other address.
         Err(match result {
-            Error::Io(error)
-                if silent
-                    && matches!(
-                        error.kind(),
-                        io::ErrorKind::NetworkUnreachable
-                            | io::ErrorKind::HostUnreachable
-                            | io::ErrorKind::AddrNotAvailable
-                    ) =>
-            {
-                Error::Timeout
-            }
+            Error::Io(error) if silent && address_unreachable(error.kind()) => Error::Timeout,
             result => result,
         })
     }
@@ -433,6 +427,15 @@ impl Client {
             )?;
         }
     }
+}
+
+fn address_unreachable(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::AddrNotAvailable
+    )
 }
 
 async fn connect_tcp(address: SocketAddr) -> io::Result<TcpStream> {
