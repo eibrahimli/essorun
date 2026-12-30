@@ -29,6 +29,8 @@ pub const HEARTBEAT: Duration = Duration::from_secs(20);
 pub const IDLE: Duration = Duration::from_secs(60);
 /// A partial frame must move bytes in either direction within this time.
 pub const PROGRESS: Duration = Duration::from_secs(20);
+/// The server allows 20 seconds plus the body size at this rate.
+pub(crate) const FRAME_BYTES_PER_SECOND: u64 = 8 * 1024;
 /// Retry a lost connection quickly at first.
 pub const RETRY_FIRST: Duration = Duration::from_secs(1);
 /// Keep retries infrequent during a long outage.

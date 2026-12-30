@@ -279,3 +279,56 @@ async fn what_came_before_the_connection_ended_is_still_handed_out() {
     // Nothing can be asked on a connection that ended.
     assert!(client.ask(Frame::empty(Kind::Inventory)).await.is_err());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_server_reader_stops_a_frame_that_drips_bytes() {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let bytes = [0, 0, 0, 4, Kind::Offer as u8, 1, 2, 3];
+    for start in [0, 5] {
+        let (mut send, recv) = duplex(16);
+        let mut reader = Reader::with_frame_timeout(recv);
+        let drip = async {
+            send.write_all(&bytes[..start]).await.unwrap();
+            for byte in &bytes[start..] {
+                sleep(Duration::from_secs(8)).await;
+                send.write_u8(*byte).await.unwrap();
+            }
+        };
+        let receive = async {
+            assert!(matches!(
+                timeout(Duration::from_secs(35), reader.read(State::Small)).await,
+                Ok(Err(essorun_connection::Error::Timeout))
+            ));
+        };
+        tokio::join!(drip, receive);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_reader_allows_four_megabytes_at_phone_speed() {
+    use std::time::Duration;
+    use tokio::time::sleep;
+
+    for speed in [30_000, 8 * 1024] {
+        let (mut send, recv) = duplex(32_000);
+        let mut reader = Reader::with_frame_timeout(recv);
+        let send_body = async {
+            let mut left = 4 * 1024 * 1024u32;
+            send.write_u32(left + 1).await.unwrap();
+            send.write_u8(Kind::Change as u8).await.unwrap();
+            let chunk = vec![7; speed];
+            while left > 0 {
+                sleep(Duration::from_secs(1)).await;
+                let size = left.min(chunk.len() as u32);
+                send.write_all(&chunk[..size as usize]).await.unwrap();
+                left -= size;
+            }
+            Ok::<_, essorun_connection::Error>(())
+        };
+        let (frame, ()) = tokio::try_join!(reader.read(State::Member), send_body).unwrap();
+        assert_eq!(frame.body.len(), 4 * 1024 * 1024);
+        assert!(frame.body.iter().all(|&byte| byte == 7));
+    }
+}
