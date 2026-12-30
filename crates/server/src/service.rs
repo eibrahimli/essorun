@@ -88,6 +88,7 @@ struct Peer {
     out: Outbox,
     setup: Option<u64>,
     since: Instant,
+    last_read: Instant,
     confirmed: Option<[u8; 32]>,
 }
 
@@ -260,10 +261,23 @@ impl Service {
     /// caller can take a signed-in place or refresh a remembered address.
     pub fn proof_delay(&mut self, peer: u64, claimed: Option<Signer>) -> Option<Duration> {
         let group = self.sockets.get(&peer)?.group;
+        let now = Instant::now();
         if claimed.is_some_and(|signer| Access::from(self.members.as_ref(), signer).known()) {
-            return Some(Duration::ZERO);
+            return Some(self.admission.known_delay(group, now));
         }
-        self.admission.stranger_delay(group, Instant::now())
+        self.admission.stranger_delay(group, now)
+    }
+
+    pub fn failed_proof(&mut self, id: u64) {
+        if let Some(socket) = self.sockets.get(&id) {
+            self.admission.failed_proof(socket.group, Instant::now());
+        }
+    }
+
+    pub fn received(&mut self, id: u64, now: Instant) {
+        if let Some(peer) = self.peers.get_mut(&id) {
+            peer.last_read = now;
+        }
     }
 
     pub fn verified_delay(&mut self, id: u64, signer: Signer) -> Option<Duration> {
@@ -311,14 +325,21 @@ impl Service {
         let share = rank.map_or(1, Rank::share);
         let mut count = 0;
         let mut oldest = None;
-        for (&other, _) in self.peers.iter().filter(|(_, peer)| peer.signer == signer) {
+        let needs_silence = matches!(rank, Some(Rank::Phone | Rank::Computer));
+        for (&other, peer) in self.peers.iter().filter(|(_, peer)| peer.signer == signer) {
             count += 1;
-            if self.approval_holds(other, now).is_none() {
+            if (!needs_silence || now.duration_since(peer.last_read) >= limits::REPLACE_AFTER)
+                && self.approval_holds(other, now).is_none()
+            {
                 oldest = Some(oldest.map_or(other, |id: u64| id.min(other)));
             }
         }
         let displaced = if count >= share {
-            Some(oldest.ok_or(Problem::Closed)?)
+            Some(oldest.ok_or(if needs_silence {
+                Problem::Busy
+            } else {
+                Problem::Closed
+            })?)
         } else if let Some(rank) = rank
             && self
                 .peers
@@ -346,8 +367,8 @@ impl Service {
             let first = self.db.inventory(machine, "", false)?;
             out.send(Frame::new(Kind::InventoryPage, first), true)?;
         }
-        // A signer at its own limit replaces its oldest socket, leaving
-        // new actions and a machine's reconnect free to proceed.
+        // Computers and phones at their own limit can reclaim silent sockets.
+        // Machines always replace their one connection.
         for old in displaced.into_iter().chain(shared_victim) {
             self.displace(old);
         }
@@ -366,6 +387,7 @@ impl Service {
                 out,
                 setup: None,
                 since: now,
+                last_read: now,
                 confirmed: None,
             },
         );

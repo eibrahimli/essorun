@@ -7,6 +7,7 @@ use super::*;
 
 impl Service {
     pub fn handle(&mut self, peer: u64, frame: Frame) -> bool {
+        self.received(peer, Instant::now());
         let Some(connection) = self.peers.get(&peer) else {
             return false;
         };

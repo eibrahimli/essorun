@@ -304,6 +304,48 @@ async fn an_invalid_proof_does_not_spend_the_words_window() {
     );
 }
 
+#[tokio::test]
+async fn failed_proofs_slow_the_claimed_owner_without_locking_out_the_owner() {
+    let folder = private_folder();
+    let server = Server::bind(Config::for_tests(folder.path()))
+        .await
+        .unwrap();
+    let service = server.service.clone();
+    let address = server.address().unwrap();
+    let running = Running {
+        address,
+        task: tokio::spawn(server.run()),
+    };
+    let members = Members::start(folder.path(), &running).await;
+    let owner = members.owner.keys.id().signer;
+
+    let pause = || {
+        tokio::time::pause();
+        let mut service = service.lock().unwrap();
+        let (id, _) = service.accept(address.ip()).unwrap();
+        let delay = service.proof_delay(id, Some(owner));
+        service.disconnect(id);
+        tokio::time::resume();
+        delay
+    };
+    assert_eq!(pause(), Some(Duration::ZERO));
+    for failed in 1..=2 {
+        let (read, mut send) = TcpStream::connect(address).await.unwrap().into_split();
+        let mut read = Reader::new(read);
+        let hello = read.read(State::Small).await.unwrap();
+        let proof = [&hello.body[..2], &owner.to_bytes(), &[0; 64]].concat();
+        write(&mut send, &Frame::new(Kind::Proof, proof))
+            .await
+            .unwrap();
+        assert!(read.read(State::Small).await.is_err());
+        assert_eq!(pause(), Some(crate::limits::STRANGER_PAUSE * failed));
+    }
+    assert_eq!(
+        members.owner.connect(address).await.role(),
+        essorun_connection::Role::Device
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_pairing_slot_has_one_device_and_addresses_have_a_share() {
     use crate::{Db, peers::Outbox, service::Service};

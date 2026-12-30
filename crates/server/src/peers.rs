@@ -13,7 +13,7 @@ use essorun_connection::{
     Error, Frame, Kind, News, Problem, Reader, State, limits as wire, login, write,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::{Instant, sleep, timeout},
@@ -175,7 +175,13 @@ async fn talk(
     stream.set_nodelay(true)?;
     let called = test_relay.unwrap_or(stream.local_addr()?);
     let (read, mut send) = stream.into_split();
-    let mut read = Reader::with_frame_timeout(read);
+    let mut read = Reader::with_frame_timeout(ProgressReader {
+        peer: guard,
+        stream: read,
+        // The attached peer starts with a fresh timestamp. Skip the lock
+        // for progress during the login itself.
+        next_update: Instant::now() + wire::LOGIN,
+    });
     let accepted = timeout(wire::LOGIN, async {
         let challenge = login::challenge()?;
         let mut greeting = login::VERSION.to_be_bytes().to_vec();
@@ -206,7 +212,9 @@ async fn talk(
         if !pause.is_zero() {
             sleep(pause).await;
         }
-        let signer = login::check(proof, &challenge, version, called)?;
+        let signer = login::check(proof, &challenge, version, called).inspect_err(|_| {
+            guard.service.lock().unwrap().failed_proof(guard.peer);
+        })?;
         let pause = guard
             .service
             .lock()
@@ -271,6 +279,38 @@ async fn talk(
         .await;
     }
     result
+}
+
+// A slow upload can be alive long before its frame is complete. Sample
+// incoming bytes without taking the service lock for every chunk.
+struct ProgressReader<'a, R> {
+    peer: &'a PeerGuard,
+    stream: R,
+    next_update: Instant,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<'_, R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buffer.filled().len();
+        let result = Pin::new(&mut this.stream).poll_read(cx, buffer);
+        if matches!(result, Poll::Ready(Ok(()))) && buffer.filled().len() > before {
+            let now = Instant::now();
+            if now >= this.next_update {
+                this.peer
+                    .service
+                    .lock()
+                    .unwrap()
+                    .received(this.peer.peer, now);
+                this.next_update = now + wire::HEARTBEAT / 4;
+            }
+        }
+        result
+    }
 }
 
 async fn read_messages(
@@ -475,8 +515,7 @@ mod rate_tests {
     };
     use tokio::{io::AsyncWriteExt, time::advance};
 
-    #[tokio::test(start_paused = true)]
-    async fn a_burst_is_read_then_a_known_device_waits_with_the_service_unlocked() {
+    fn known_computer() -> (tempfile::TempDir, Shared, DeviceKeys) {
         let folder = tempfile::tempdir().unwrap();
         let mut db = crate::Db::open(folder.path()).unwrap();
         let keys = DeviceKeys::random();
@@ -489,7 +528,54 @@ mod rate_tests {
         let first = DeviceList::start(&owner, &keys.signing, &RecoveryKey::random()).unwrap();
         let state = ServerState::start(&first.to_bytes()).unwrap();
         db.save_members(&state, true, true).unwrap();
-        let service = Arc::new(Mutex::new(crate::Service::load(db).unwrap()));
+        (
+            folder,
+            Arc::new(Mutex::new(crate::Service::load(db).unwrap())),
+            keys,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bytes_in_an_unfinished_frame_keep_a_slow_connection_live() {
+        use tokio::io::AsyncReadExt;
+
+        let (_folder, service, keys) = known_computer();
+        let open = |host| {
+            let mut service = service.lock().unwrap();
+            let (id, close) = service.accept([10, 0, 0, host].into()).unwrap();
+            let (out, _reply) = Outbox::recorded();
+            service.attach(id, keys.id().signer, out).unwrap();
+            (id, close)
+        };
+        let (peer, slow_socket) = open(1);
+        let (_, silent_socket) = open(2);
+        for host in 3..=32 {
+            open(host);
+        }
+
+        let guard = PeerGuard {
+            service: service.clone(),
+            peer,
+        };
+        let (mut send, stream) = tokio::io::duplex(16);
+        let mut reader = ProgressReader {
+            peer: &guard,
+            stream,
+            next_update: Instant::now(),
+        };
+        advance(wire::HEARTBEAT * 2).await;
+        send.write_u8(0).await.unwrap();
+        reader.read_u8().await.unwrap();
+
+        advance(wire::HEARTBEAT).await;
+        open(33);
+        assert!(slow_socket.has_changed().is_ok());
+        assert!(silent_socket.has_changed().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_is_read_then_a_known_device_waits_with_the_service_unlocked() {
+        let (_folder, service, keys) = known_computer();
         let (peer, _close) = service
             .lock()
             .unwrap()

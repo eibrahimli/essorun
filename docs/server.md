@@ -52,9 +52,11 @@ contact the running server through a socket in that folder.
 ## Connection limits
 
 A computer can use 32 connections, a phone 16, and a machine one. A terminal
-that follows a remote session uses two. At its own limit, a signer replaces
-its oldest available connection. When the known places are full, a new login
-can replace the oldest available connection of the signer with the most places.
+that follows a remote session uses two. At its own limit, a computer or phone
+can replace a connection after about 50 seconds of silence. If all its
+connections are live, the new login is refused. A machine always
+replaces its one connection. When the known places are full, a new login can
+replace the oldest available connection of the signer with the most places.
 If the newcomer's next connection would bring it up to that signer's current
 share, a computer has priority over a machine, and a machine over a phone.
 At equal rank, the newcomer waits for a place.
@@ -66,12 +68,13 @@ starts in the shared pool. Devices that use the same IPv4 address can compete
 for the same login places. A restart forgets all addresses. The server remembers
 each address again when a known device or machine signs in from it.
 
-The shared pool counts an IPv6 /64 network as one group. An IPv4 address
+The shared pool counts private IPv6 addresses separately, including unique
+local and link-local addresses. One private IPv6 /64 can use up to 12 of the
+16 shared places. Global IPv6 addresses count by /64. An IPv4 address
 written inside IPv6 counts as IPv4. A crowded group can lose a place to a
 newcomer, even during the short time normally allowed for signing in. A flood
 from many addresses can keep out devices whose addresses the server does not
-remember. A single stranger in the same IPv6 /64 can do this too. Jobs keep
-running.
+remember. Jobs keep running.
 
 Connections and messages have rate limits. An unfinished message has a time
 limit based on its size. Strangers can stay for up to three minutes on their

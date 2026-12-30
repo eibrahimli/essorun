@@ -12,6 +12,12 @@ pub const COMPUTER_CONNECTIONS: usize = 32;
 pub const PHONE_CONNECTIONS: usize = 16;
 pub const UNKNOWN: usize = 16;
 pub const UNKNOWN_PER_ADDRESS: usize = 4;
+pub const UNKNOWN_PER_PRIVATE_PREFIX: usize = UNKNOWN - UNKNOWN_PER_ADDRESS;
+/// Allow more than two missed heartbeats while letting a client that slept
+/// replace a dead socket before the normal idle timeout.
+pub const REPLACE_AFTER: Duration = essorun_connection::limits::IDLE.saturating_sub(
+    Duration::from_secs(essorun_connection::limits::HEARTBEAT.as_secs() / 2),
+);
 /// Separate login places for the recent addresses of known signers.
 pub const RECENT: usize = 8;
 pub const RECENT_PER_SIGNER: usize = 2;

@@ -105,15 +105,50 @@ async fn untrusted_roles_share_attempt_limits_but_keep_their_roles() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_failed_proof_pause_is_local_bounded_and_expires() {
+    let (_folder, mut service, [owner, ..], ..) = setup();
+    let (id, _) = service.accept(group(1)).unwrap();
+    for _ in 0..=limits::STRANGER_TRIES {
+        service.failed_proof(id);
+    }
+    assert_eq!(
+        service.proof_delay(id, Some(owner)),
+        Some(limits::STRANGER_MAX_PAUSE)
+    );
+    let (out, _reply) = Outbox::recorded();
+    assert!(matches!(
+        service.attach(id, owner, out),
+        Ok(Access::Device(_))
+    ));
+    let (other, _) = service.accept(group(2)).unwrap();
+    assert_eq!(
+        service.proof_delay(other, Some(owner)),
+        Some(Duration::ZERO)
+    );
+    tokio::time::advance(limits::STRANGER_WINDOW).await;
+    let (fresh, _) = service.accept(group(1)).unwrap();
+    assert_eq!(
+        service.proof_delay(fresh, Some(owner)),
+        Some(Duration::ZERO)
+    );
+}
+
 #[test]
 fn v6_groups_and_mapped_v4_share_only_stranger_limits() {
+    for prefix in ["fd00:ab", "fc00:ab", "fe80:ab"] {
+        let first = format!("{prefix}::1").parse().unwrap();
+        let other = format!("{prefix}::2").parse().unwrap();
+        assert_eq!(address_group(first), first);
+        assert_ne!(address_group(first), address_group(other));
+    }
     assert_eq!(
-        address_group("fd00:ab::5".parse().unwrap()),
-        address_group("fd00:ab:0:0:8::9".parse().unwrap())
+        address_group("2001:db8::5".parse().unwrap()),
+        address_group("2001:db8::8:0:0:9".parse().unwrap())
     );
     assert_ne!(
-        address_group("fd00:ab:0:1::1".parse().unwrap()),
-        address_group("fd00:ab::1".parse().unwrap())
+        address_group("2001:db8:0:1::1".parse().unwrap()),
+        address_group("2001:db8::1".parse().unwrap())
     );
     assert_eq!(address_group("::ffff:10.0.0.7".parse().unwrap()), group(7));
 
@@ -141,17 +176,31 @@ async fn one_signer_replaces_its_oldest_connection_across_addresses() {
     let (out, _reply) = Outbox::recorded();
     service.attach(kept, owner, out).unwrap();
     let mut opened = Vec::new();
-    for host in 2..=18 {
+    for host in 2..=17 {
         let (id, close) = service.accept(group(host)).unwrap();
         let (out, _reply) = Outbox::recorded();
         service.attach(id, phone, out).unwrap();
         opened.push((id, close));
     }
-    assert!(opened[0].1.has_changed().is_err());
+    tokio::time::advance(wire::HEARTBEAT).await;
+    for (index, (id, _)) in opened.iter().enumerate() {
+        if index != 1 {
+            assert!(service.handle(*id, Frame::empty(Kind::Pong)));
+        }
+    }
+    tokio::time::advance(wire::IDLE - wire::HEARTBEAT - Duration::from_secs(1)).await;
+    let (fresh, _) = service.accept(group(18)).unwrap();
+    let (out, _reply) = Outbox::recorded();
+    assert!(matches!(
+        service.attach(fresh, phone, out),
+        Ok(Access::Device(_))
+    ));
+    assert!(opened[1].1.has_changed().is_err());
     assert!(
-        opened[1..]
+        opened
             .iter()
-            .all(|(id, _)| service.peers.contains_key(id))
+            .enumerate()
+            .all(|(index, (id, _))| { index == 1 || service.peers.contains_key(id) })
     );
     assert!(service.peers.contains_key(&kept));
     let (id, _) = service.accept(group(19)).unwrap();
@@ -739,6 +788,8 @@ mod review_tests {
             Frame::new(Kind::PairWelcome, [slot, &welcome].concat())
         ));
         assert_eq!(reply(), Some(Frame::empty(Kind::Ok)));
+        // A fenced login's worker drops the socket before reconnecting.
+        service.disconnect(id);
         let (joined, _, mut new_reply, access) =
             attempted(service, address, new.device.signer).unwrap();
         assert_eq!(access, Access::Device(new.id));
@@ -925,6 +976,67 @@ mod review_tests {
         format!("fd00:ab::{host:x}").parse().unwrap()
     }
 
+    async fn private_ipv6_flood_leaves_room_for_a_new_address(addresses: u16) {
+        let (_folder, mut service, [owner, machine, _, removed, ..], keys, list) = setup();
+        for _ in 0..40 {
+            for host in 10..10 + addresses {
+                if let Some((id, _)) = service.accept(ula(host)) {
+                    if service.proof_delay(id, Some(removed)).is_some() {
+                        let (out, _reply) = Outbox::recorded();
+                        assert_eq!(service.attach(id, removed, out), Ok(Access::Removed));
+                    }
+                    service.disconnect(id);
+                }
+            }
+        }
+        advance(Duration::from_secs(1)).await;
+        for _ in 0..limits::UNKNOWN_PER_ADDRESS {
+            for host in 10..10 + addresses {
+                let _ = service.accept(ula(host));
+            }
+        }
+
+        let held = service.sockets.len();
+        assert_eq!(
+            held,
+            (usize::from(addresses) * limits::UNKNOWN_PER_ADDRESS)
+                .min(limits::UNKNOWN_PER_PRIVATE_PREFIX)
+        );
+        let (id, close, reply, _) = attempted(&mut service, ula(1), owner)
+            .expect("a cold computer can connect from a different private IPv6 address");
+        assert!(attempted(&mut service, ula(2), machine).is_some());
+        pair(&mut service, id, reply, &list, &keys, ula(3));
+        assert!(close.has_changed().is_ok());
+        eprintln!(
+            "{addresses} private IPv6 groups held {held} places. Computer, machine and pairing got in."
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_private_ipv6_address_cannot_stop_a_cold_login_or_pairing() {
+        private_ipv6_flood_leaves_room_for_a_new_address(1).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eight_private_ipv6_addresses_cannot_stop_a_cold_login_or_pairing() {
+        private_ipv6_flood_leaves_room_for_a_new_address(8).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn global_ipv6_addresses_share_places_and_proof_attempts_by_prefix() {
+        let (_folder, mut service, ..) = setup();
+        let address = |host| format!("2001:db8::{host:x}").parse().unwrap();
+        for host in 1..=4 {
+            let (id, _) = service.accept(address(host)).unwrap();
+            assert_eq!(
+                service.proof_delay(id, None),
+                Some(limits::STRANGER_PAUSE * (host - 1))
+            );
+        }
+        assert!(service.accept(address(5)).is_none());
+        assert!(service.accept("2001:db8:0:1::1".parse().unwrap()).is_some());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_flood_inside_the_owners_ipv6_network_cannot_take_reserved_places() {
         let (_folder, mut service, [owner, machine, ..], keys, list) = setup();
@@ -1073,15 +1185,37 @@ mod review_tests {
     #[tokio::test(start_paused = true)]
     async fn computers_can_keep_thirty_two_connections_for_following_terminals() {
         let (_folder, mut service, [owner, machine, ..], ..) = setup();
-        let first = attempted(&mut service, group(1), owner).unwrap().0;
-        for host in 2..=32 {
-            assert!(attempted(&mut service, group(host), owner).is_some());
+        let mut live = Vec::new();
+        for host in 1..=32 {
+            let (id, close, _, _) = attempted(&mut service, group(host), owner).unwrap();
+            live.push((id, close));
         }
-        assert!(service.peers.contains_key(&first));
-        assert_eq!(service.peers.len(), 32);
-        assert!(attempted(&mut service, group(33), owner).is_some());
-        assert!(!service.peers.contains_key(&first));
+        advance(wire::HEARTBEAT).await;
+        for (id, _) in &live {
+            assert!(service.handle(*id, Frame::empty(Kind::Pong)));
+        }
+        advance(wire::HEARTBEAT).await;
+        assert!(attempted(&mut service, group(33), owner).is_none());
+        assert!(
+            live.iter().all(|(id, close)| {
+                service.peers.contains_key(id) && close.has_changed().is_ok()
+            })
+        );
         assert!(attempted(&mut service, group(34), machine).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_computer_returning_from_sleep_can_replace_its_silent_connections() {
+        let (_folder, mut service, [owner, ..], ..) = setup();
+        let old: Vec<_> = (1..=32)
+            .map(|host| attempted(&mut service, group(host), owner).unwrap().1)
+            .collect();
+        advance(wire::IDLE - Duration::from_secs(1)).await;
+        for _ in 0..32 {
+            assert!(attempted(&mut service, group(40), owner).is_some());
+        }
+        assert!(old.iter().all(|close| close.has_changed().is_err()));
+        assert_eq!(service.peers.len(), 32);
     }
 
     #[tokio::test(start_paused = true)]

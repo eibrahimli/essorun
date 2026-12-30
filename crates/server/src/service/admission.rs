@@ -17,11 +17,27 @@ pub(super) fn canonical_address(address: IpAddr) -> IpAddr {
     }
 }
 
+fn private_v6(ip: Ipv6Addr) -> bool {
+    ip.is_unique_local() || ip.is_unicast_link_local()
+}
+
+fn prefix64(ip: Ipv6Addr) -> Ipv6Addr {
+    Ipv6Addr::from(u128::from(ip) & (u128::MAX << 64))
+}
+
 pub(super) fn address_group(address: IpAddr) -> IpAddr {
     match canonical_address(address) {
         IpAddr::V4(ip) if ip.is_loopback() => Ipv4Addr::LOCALHOST.into(),
         IpAddr::V4(ip) => ip.into(),
-        IpAddr::V6(ip) => Ipv6Addr::from(u128::from(ip) & (u128::MAX << 64)).into(),
+        IpAddr::V6(ip) if private_v6(ip) => ip.into(),
+        IpAddr::V6(ip) => prefix64(ip).into(),
+    }
+}
+
+fn local_prefix(group: IpAddr) -> Option<Ipv6Addr> {
+    match group {
+        IpAddr::V6(ip) if private_v6(ip) => Some(prefix64(ip)),
+        _ => None,
     }
 }
 
@@ -72,22 +88,29 @@ pub(super) fn place(
     let mut groups = HashMap::<_, usize>::new();
     let mut total = 0;
     let mut recent = 0;
-    let mut ceiling = limits::UNKNOWN;
-    if matches!(pool, Pool::Recent(_)) {
-        ceiling = limits::RECENT;
-    }
+    let (ceiling, prefix) = if pool == Pool::Stranger {
+        (limits::UNKNOWN, local_prefix(group))
+    } else {
+        (limits::RECENT, None)
+    };
+    let in_prefix = |socket: &Socket| prefix.is_some_and(|p| local_prefix(socket.group) == Some(p));
+    let mut prefix_count = 0;
     for (&id, socket) in sockets {
         if replacing == Some(id) || !pool.same_pool(socket.pool) {
             continue;
         }
         total += 1;
+        prefix_count += usize::from(in_prefix(socket));
         recent += usize::from(matches!(pool, Pool::Recent(_)) && socket.pool == pool);
         *groups.entry(socket.place_group()).or_default() += 1;
     }
     let incoming = groups.get(&group).copied().unwrap_or(0);
     let group_full = incoming >= limits::UNKNOWN_PER_ADDRESS;
     let recent_full = recent >= limits::RECENT_PER_SIGNER;
-    if !group_full && !recent_full && total < ceiling {
+    // Give each private IPv6 address its own group. Even with many aliases
+    // in one /64, that network must leave shared places for other networks.
+    let prefix_full = prefix_count >= limits::UNKNOWN_PER_PRIVATE_PREFIX;
+    if !group_full && !recent_full && !prefix_full && total < ceiling {
         return Some(None);
     }
     sockets
@@ -95,6 +118,7 @@ pub(super) fn place(
         .filter(|&(&id, socket)| {
             pool.same_pool(socket.pool)
                 && (!group_full || socket.place_group() == group)
+                && (!prefix_full || in_prefix(socket))
                 && (!recent_full || socket.pool == pool)
                 && replacing != Some(id)
                 && (groups[&socket.place_group()] >= incoming + 2
@@ -109,15 +133,24 @@ struct Address {
     opens: Bucket,
     first: Instant,
     tries: u8,
+    failed: u8,
 }
 
 impl Address {
-    fn tries(&self, now: Instant) -> u8 {
-        if now.duration_since(self.first) < limits::STRANGER_WINDOW {
-            self.tries
-        } else {
-            0
+    fn in_window(&self, now: Instant) -> bool {
+        now.duration_since(self.first) < limits::STRANGER_WINDOW
+    }
+
+    fn start_window(&mut self, now: Instant) {
+        if !self.in_window(now) || (self.tries == 0 && self.failed == 0) {
+            self.first = now;
+            self.tries = 0;
+            self.failed = 0;
         }
+    }
+
+    fn delay(count: u8) -> Duration {
+        (limits::STRANGER_PAUSE * u32::from(count)).min(limits::STRANGER_MAX_PAUSE)
     }
 }
 
@@ -223,15 +256,26 @@ impl Admission {
 
     pub fn stranger_delay(&mut self, group: IpAddr, now: Instant) -> Option<Duration> {
         let address = self.address(group, now);
-        let used = address.tries(now);
+        address.start_window(now);
+        let used = address.tries;
         if used >= limits::STRANGER_TRIES {
             return None;
         }
-        if used == 0 {
-            address.first = now;
-        }
-        address.tries = used + 1;
-        Some((limits::STRANGER_PAUSE * u32::from(used)).min(limits::STRANGER_MAX_PAUSE))
+        address.tries += 1;
+        Some(Address::delay(used))
+    }
+
+    pub fn known_delay(&self, group: IpAddr, now: Instant) -> Duration {
+        self.addresses
+            .get(&group)
+            .filter(|address| address.in_window(now))
+            .map_or(Duration::ZERO, |address| Address::delay(address.failed))
+    }
+
+    pub fn failed_proof(&mut self, group: IpAddr, now: Instant) {
+        let address = self.address(group, now);
+        address.start_window(now);
+        address.failed = address.failed.saturating_add(1);
     }
 
     fn address(&mut self, group: IpAddr, now: Instant) -> &mut Address {
@@ -240,6 +284,7 @@ impl Admission {
                 opens: Bucket::new(),
                 first: now,
                 tries: 0,
+                failed: 0,
             });
         }
         // Keep groups with more live attempts or less connection credit.
@@ -249,7 +294,11 @@ impl Admission {
             .iter()
             .min_by_key(|&(_, address)| {
                 (
-                    address.tries(now),
+                    if address.in_window(now) {
+                        address.tries.max(address.failed)
+                    } else {
+                        0
+                    },
                     Reverse(address.opens.credit(now, limits::OPENS_PER_ADDRESS)),
                     address.first,
                 )
@@ -335,6 +384,7 @@ mod tests {
                     opens: Bucket::new(),
                     first: now,
                     tries: 2,
+                    failed: 0,
                 },
             );
         }
