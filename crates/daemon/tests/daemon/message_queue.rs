@@ -37,6 +37,50 @@ fn continue_session(machine: &Machine, session: &Id) {
 }
 
 #[test]
+fn changed_files_leaves_waiting_and_sending_messages_alone() {
+    let machine = Machine::running();
+    let session = machine.start_session("write new.txt hello\nask first question");
+    let first = machine.wait_for_question(&session);
+    let sending = enqueue(&machine, &session, "ask second question");
+    let taken = enqueue(&machine, &session, "write taken.txt unused");
+    let review = || {
+        machine.ask(Request::ChangedFiles {
+            session: session.clone(),
+        })
+    };
+    let before = queue(&machine, &session);
+    let Reply::ChangedFiles(files) = review() else {
+        panic!("expected a diff of the workspace");
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "new.txt");
+    assert_eq!(queue(&machine, &session), before);
+
+    let take = Request::TakeBack {
+        session: session.clone(),
+        message: taken,
+        id: Id::random(),
+    };
+    let receipt = machine.ask(take.clone());
+    assert!(matches!(receipt, Reply::TakenBack(_)));
+    assert_eq!(review(), Reply::ChangedFiles(files.clone()));
+    assert_eq!(machine.ask(take), receipt);
+
+    assert_eq!(machine.answer(&session, first, "yes"), Reply::Done);
+    machine.wait_for_word(&session, "second question");
+    assert_eq!(review(), Reply::ChangedFiles(files));
+    assert_eq!(queue(&machine, &session)["messages"], json!([]));
+    assert_eq!(
+        machine.ask(Request::TakeBack {
+            session,
+            message: sending,
+            id: Id::random()
+        }),
+        Reply::Problem(Problem::MessageSending)
+    );
+}
+
+#[test]
 fn the_queue_is_separate_from_the_history_and_goes_in_order() {
     let machine = Machine::running();
     let session = machine.start_session("ask first");

@@ -240,3 +240,46 @@ async fn inspect(hub: &Hub, details: Details) -> Option<u32> {
         .await
         .ok()
 }
+
+/// Review is on demand. A slow reader never holds up the session's inbox.
+pub async fn review(hub: &Hub, id: Id) -> essorun_core::api::Reply {
+    use crate::{daemon::other, session::no_session};
+    use essorun_core::api::{FileDiff, Reply};
+    let find = id.clone();
+    let details = match hub.database.read(move |store| store.details(&find)).await {
+        Ok(Some(details)) if !details.deleting => details,
+        Ok(_) => return no_session(&id),
+        Err(error) => return other(error),
+    };
+    let Some(start) = details.start_commit else {
+        return other("The workspace is not ready yet.");
+    };
+    let info = details.info;
+    let project = match open_project(hub, &info.project, Needs::Nothing).await {
+        Ok(project) => project,
+        Err(error) => return other(error),
+    };
+    let workspace = Workspace {
+        folder: info.workspace,
+        branch: info.branch,
+        start,
+    };
+    match hub
+        .workspaces
+        .review(&project, &workspace, !info.new_worktree)
+        .await
+    {
+        Ok(files) => Reply::ChangedFiles(
+            files
+                .into_iter()
+                .map(|file| FileDiff {
+                    path: file.path,
+                    added: file.added,
+                    removed: file.removed,
+                    patch: file.patch,
+                })
+                .collect(),
+        ),
+        Err(error) => other(error),
+    }
+}

@@ -54,6 +54,7 @@ pub(crate) fn reply_wait(request: &Request) -> Duration {
         Request::Projects
         | Request::Sessions { .. }
         | Request::Queue { .. }
+        | Request::ChangedFiles { .. }
         | Request::Read { .. }
         | Request::Follow { .. }
         | Request::Rename { .. }

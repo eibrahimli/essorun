@@ -117,7 +117,7 @@ Three rules keep the builders out of each other's way:
 | News about a machine | `Watch` sends the status, projects, all sessions and jobs, then changes and deletions | M4 |
 | The number of changed files of a session | Included in machine news. The number can be unknown | M4 |
 | Delete a reviewed session | `DeleteReviewed` checks the title, state, archive flag and unmerged work warning | M4 |
-| The changed files of a session, with their lines | The daemon records the commit where the work began | M5 |
+| The changed files of a session, with their lines | `ChangedFiles` reads the current workspace against the commit where the work began | M5 |
 | Which finished and failed jobs the user has seen | It is not saved | M6 |
 | Terminals: open, type, change the size, close, show earlier output again, and start an agent in one, also with a copy of a chat | [Planned together with the apps](../decisions/0056-chat-or-terminal.md) | M7 |
 | Free disk space, the safety check, and limits that the user can change | It warns when the disk is almost full, and the limits are fixed | M8 |

@@ -52,6 +52,10 @@ pub enum Request {
     Sessions {
         archived: bool,
     },
+    /// The current workspace compared with the start of the session.
+    ChangedFiles {
+        session: Id,
+    },
     /// The history of a session after the entry with this number (0 is the start).
     Read {
         session: Id,
@@ -258,6 +262,7 @@ pub enum Reply {
     Projects(Vec<ProjectSettings>),
     Session(SessionInfo),
     Sessions(Vec<SessionInfo>),
+    ChangedFiles(Vec<FileDiff>),
     /// The newest state of the session, and a part of its history.
     History {
         session: SessionInfo,
@@ -272,6 +277,16 @@ pub enum Reply {
     DeletedExceptAgentCopy,
     Problem(Problem),
     News(News),
+}
+
+/// A relative name and its unified diff, without the Git file headers.
+/// A binary file has no text. An empty patch can be a mode-only change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDiff {
+    pub path: String,
+    pub added: u32,
+    pub removed: u32,
+    pub patch: Option<String>,
 }
 
 /// What the device showed the user before asking to delete a session.

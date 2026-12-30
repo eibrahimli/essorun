@@ -220,6 +220,9 @@ impl Daemon {
                     .read(move |store| store.sessions(archived));
                 sessions.await.map_or_else(other, Reply::Sessions)
             }
+            Request::ChangedFiles { session } => {
+                crate::file_counts::review(&self.hub, session).await
+            }
             Request::Read {
                 session,
                 after,
