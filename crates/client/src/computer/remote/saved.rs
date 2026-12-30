@@ -32,6 +32,7 @@ pub fn request_class(request: &Request) -> RequestClass<'_> {
         | Runs { .. }
         | Sessions { .. }
         | Read { .. }
+        | ChangedFiles { .. }
         | Watch
         | Follow { .. } => return RequestClass::ReadOnly,
         Start(new) => (&new.id, 0),

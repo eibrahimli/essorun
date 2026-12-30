@@ -574,11 +574,11 @@ pub async fn unmerged(project: &Project, workspace: &Workspace) -> Result<Unmerg
     Ok(Unmerged { commits, files })
 }
 
-pub async fn changed_files(
+async fn for_review(
     project: &Project,
     workspace: &Workspace,
     own_checkout: bool,
-) -> Result<u32> {
+) -> Result<(PathBuf, PathBuf, String)> {
     let folder = real(&workspace.folder)?;
     if folder != workspace.folder || !folder.symlink_metadata()?.is_dir() {
         return Err(not_ours(workspace));
@@ -604,6 +604,24 @@ pub async fn changed_files(
     if is_sparse(&own).await? {
         return Err(other("the workspace is a sparse checkout".into()));
     }
+    Ok((folder, own, head))
+}
+
+pub async fn review(
+    project: &Project,
+    workspace: &Workspace,
+    own_checkout: bool,
+) -> Result<Vec<stage::FileDiff>> {
+    let (folder, own, head) = for_review(project, workspace, own_checkout).await?;
+    stage::review(project, &folder, &own, &workspace.start, &head).await
+}
+
+pub async fn changed_files(
+    project: &Project,
+    workspace: &Workspace,
+    own_checkout: bool,
+) -> Result<u32> {
+    let (folder, own, head) = for_review(project, workspace, own_checkout).await?;
     stage::changed_files(project, &folder, &own, &workspace.start, &head).await
 }
 

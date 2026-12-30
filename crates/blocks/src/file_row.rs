@@ -18,6 +18,7 @@ pub struct FileRow {
     name: SharedString,
     path: SharedString,
     count: SharedString,
+    stacked: bool,
     selected: bool,
     disabled: bool,
     click: Option<Click>,
@@ -36,11 +37,18 @@ impl FileRow {
             name: name.into(),
             path: path.into(),
             count: count.into(),
+            stacked: false,
             selected: false,
             disabled: false,
             click: None,
             focus: None,
         }
+    }
+
+    /// Place the path below the file name in a narrow side list.
+    pub fn stacked(mut self, stacked: bool) -> Self {
+        self.stacked = stacked;
+        self
     }
 
     pub fn selected(mut self, selected: bool) -> Self {
@@ -92,7 +100,7 @@ impl RenderOnce for FileRow {
         .when_some(self.focus, |row, focus| row.track_focus(&focus))
         .when(self.selected, |row| row.bg(c.selected))
         .w_full()
-        .h(px(26.))
+        .h(px(if self.stacked { 42. } else { 26. }))
         .px(px(9.))
         .rounded(px(6.))
         .child(
@@ -111,7 +119,8 @@ impl RenderOnce for FileRow {
                         .flex()
                         .min_w_0()
                         .flex_1()
-                        .items_center()
+                        .when(self.stacked, |d| d.flex_col().justify_center())
+                        .when(!self.stacked, |d| d.items_center())
                         .mr(px(8.))
                         .overflow_hidden()
                         .child(
@@ -129,9 +138,10 @@ impl RenderOnce for FileRow {
                                 .id("path")
                                 .test_support()
                                 .text_ellipsis_start()
-                                .ml(px(8.))
+                                .when(!self.stacked, |d| d.ml(px(8.)))
                                 .min_w(px(path_min))
-                                .flex_1(),
+                                .when(self.stacked, |d| d.w_full())
+                                .when(!self.stacked, |d| d.flex_1()),
                         ),
                 )
                 .child(

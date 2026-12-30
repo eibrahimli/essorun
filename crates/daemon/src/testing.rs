@@ -215,6 +215,15 @@ impl Workspaces for PlainWorkspaces {
         ))
     }
 
+    fn review<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        own_checkout: bool,
+    ) -> Later<'a, Vec<essorun_workspace::FileDiff>> {
+        Box::pin(without_fence(project.review(workspace, own_checkout)))
+    }
+
     fn begin_work<'a>(
         &'a self,
         project: &'a Project,

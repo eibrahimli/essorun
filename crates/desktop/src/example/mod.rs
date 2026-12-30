@@ -9,8 +9,8 @@ use crate::{
 };
 use essorun_core::{
     api::{
-        AgentStatus, Entry, Item, Moment, NewSession, Problem, ProjectSettings, Reply, Request,
-        SessionInfo, SessionState, Status, ToolState, ToolStep,
+        AgentStatus, Entry, FileDiff, Item, Moment, NewSession, Problem, ProjectSettings, Reply,
+        Request, SessionInfo, SessionState, Status, ToolState, ToolStep,
     },
     id::Id,
 };
@@ -210,6 +210,7 @@ struct Machine {
     changed: Option<mpsc::UnboundedSender<()>>,
     messages: BTreeMap<Id, (Id, usize)>,
     next_say: Option<Fault>,
+    next_review: Option<Result<Vec<FileDiff>>>,
     next_start: Option<Fault>,
     next_rename: Option<Fault>,
     agent_copy_stays: bool,
@@ -481,6 +482,11 @@ impl ExampleDaemon {
             clock,
             state: Arc::new(Mutex::new(machine)),
         }
+    }
+
+    /// Override the next snapshot, for example when a file changes during review.
+    pub fn next_review(&self, result: Result<Vec<FileDiff>>) {
+        self.state.lock().expect("example state").next_review = Some(result);
     }
 
     pub fn fail_next_message(&self, fault: Fault) {
@@ -894,6 +900,19 @@ impl Machine {
                         .cloned()
                         .collect(),
                 )
+            }
+            Request::ChangedFiles { session } => {
+                if !self.sessions.contains_key(&session) {
+                    return Ok(Reply::Problem(missing("session", session)));
+                }
+                if let Some(result) = self.next_review.take() {
+                    return result.map(Reply::ChangedFiles);
+                }
+                Reply::ChangedFiles(if session == key(Scene::Login).id {
+                    fixtures::changed_files()
+                } else {
+                    Vec::new()
+                })
             }
             Request::Read {
                 session,

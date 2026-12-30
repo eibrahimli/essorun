@@ -89,6 +89,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0077](0077-a-failed-session-needs-you.md) | A failed session is under "Needs you" | It leaves the list when the user does something with it |
 | [0079](0079-user-messages-on-the-right.md) | User messages stand on the right | Agent answers and cards use the whole column |
 | [0080](0080-same-names-for-permission-modes.md) | The permission modes have the same names for every agent | Four names, and **Full access** is yellow |
+| [0081](0081-changed-files.md) | The file list moves with the width of the panel | Only **All changes** when the other filters lack information |
 
 ## Adding a decision
 

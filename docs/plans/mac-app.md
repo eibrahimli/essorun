@@ -117,7 +117,7 @@ Three rules keep the builders out of each other's way:
 | News about a machine | `Watch` sends the status, projects, all sessions and jobs, then changes and deletions | M4 |
 | The number of changed files of a session | Included in machine news. The number can be unknown | M4 |
 | Delete a reviewed session | `DeleteReviewed` checks the title, state, archive flag and unmerged work warning | M4 |
-| The changed files of a session, with their lines | The daemon records the commit where the work began | M5 |
+| The changed files of a session, with their lines | `ChangedFiles` compares the workspace with the commit where the work began | M5 |
 | Which finished and failed jobs the user has seen | It is not saved | M6 |
 | Terminals: open, type, change the size, close, show earlier output again, and start an agent in one, also with a copy of a chat | [Planned together with the apps](../decisions/0056-chat-or-terminal.md) | M7 |
 | Free disk space, the safety check, and limits that the user can change | It warns when the disk is almost full, and the limits are fixed | M8 |
@@ -127,6 +127,8 @@ Three rules keep the builders out of each other's way:
 - The way through the server belongs in `crates/client`, so that the app and the command-line tool share it.
 
 The file count includes edits and removals, new files that Git does not ignore, and paths changed in commits since the session began. A rename can count twice. In the project's own folder, the user's edits count too. Edits by hand are counted with the next change of the session or the next time somebody starts watching after everyone has disconnected. The count leaves out the contents of nested Git projects and submodules. A sparse checkout or an unavailable workspace can have an unknown count. A file that Git normally passes through an external filter can count as changed.
+
+The review shows the difference that remains. A file changed and then restored can appear in the count above the chat and be absent from the review. The [filters](../decisions/0081-changed-files.md) use the paths reported by completed file operations. Each matching file shows its whole difference, including any edits by hand. A shared file can contain work from several turns.
 
 For reviewed deletion, the daemon checks the session and its work before closing the agent, then checks again. If closing the agent changes the work, the session stays and the next message opens the agent again. The warning describes how much work is there. Different edits can produce the same warning, and another program or a person can still edit the folder.
 
@@ -140,7 +142,6 @@ They are in the [open questions](../open-questions.md). A step starts when the m
 
 | Before | Questions |
 | --- | --- |
-| M5 | How does the work of a normal session become a commit? |
 | M6 | When does a job leave "Needs you"? Does a job have the buttons **Run now**, **Run again** and **Edit**? |
 | M7 | How long does a terminal stay open? Is **Open a copy** there only for agents that can do it? |
 | M8 | What does the page of a machine show? Does a new recovery key ask for the fingerprint first? Does the app try again by itself while the server does not answer? |
@@ -197,7 +198,7 @@ The phone apps, versions for Windows and Linux, moving a running session between
 | M2. Building blocks | Done. What was not drawn is a [suggestion](../open-questions.md#apps) |
 | M3. Window | Done. What was not drawn is a [suggestion](../open-questions.md#apps) |
 | M4. Sessions | Built, and waits for the maintainer. What was not drawn is a [suggestion](../open-questions.md#apps) |
-| M5. Changed files | Not started |
+| M5. Changed files | Built, and waits for the maintainer. The [Commit button can wait](../decisions/0081-changed-files.md) |
 | M6. Jobs | Not started |
 | M7. Terminals | Not started |
 | M8. Machines and devices | Not started |

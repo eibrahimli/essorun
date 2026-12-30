@@ -22,7 +22,7 @@ pub use git::spawn;
 pub use place::Checkout;
 pub use publish::{PushedBranch, PushedBranches, RemovedBranch};
 pub use pull_request::{PullRequest, harmless, quoted};
-pub use stage::LeftOut;
+pub use stage::{FileDiff, LeftOut};
 
 pub enum RunCommitDifference {
     Checkout,
@@ -266,6 +266,11 @@ impl Project {
     /// Counts paths changed since the start of the session in a throwaway index.
     pub async fn changed_files(&self, workspace: &Workspace, own_checkout: bool) -> Result<u32> {
         place::changed_files(self, workspace, own_checkout).await
+    }
+
+    /// The net changes from the start of the session, including new files.
+    pub async fn review(&self, workspace: &Workspace, own_checkout: bool) -> Result<Vec<FileDiff>> {
+        place::review(self, workspace, own_checkout).await
     }
 
     /// Checks the branch, index and non-ignored files against the run's saved commit.
