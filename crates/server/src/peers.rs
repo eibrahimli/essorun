@@ -1,25 +1,28 @@
 use std::{
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
 use essorun_connection::{
-    Error, Frame, Kind, News, Problem, Reader, State, limits as wire, login, write,
+    Error, Frame, Kind, News, Problem, Reader, State, door::DoorUpdate, limits as wire, login, tls,
+    write,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch},
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
+use tokio_rustls::StartHandshake;
 
-use crate::{Shared, limits, service::Access};
+use crate::{
+    Shared, limits,
+    locked::{self, FirstBytes},
+    service::Access,
+};
 
 struct Pending {
     frame: Frame,
@@ -35,14 +38,14 @@ pub(crate) struct Outbox {
     reply_bytes: Arc<Semaphore>,
     page: Arc<Semaphore>,
     news: Arc<PendingNews>,
-    close: watch::Sender<Vec<[u8; 16]>>,
+    _close: watch::Sender<()>,
 }
 
 struct Inbox {
     control: mpsc::Receiver<Pending>,
     replies: mpsc::Receiver<Pending>,
     news: Arc<PendingNews>,
-    close: watch::Receiver<Vec<[u8; 16]>>,
+    close: watch::Receiver<()>,
 }
 
 #[derive(Default)]
@@ -66,14 +69,14 @@ impl Outbox {
     fn new() -> (Self, Inbox) {
         let (control, control_rx) = mpsc::channel(limits::WAITING_FRAMES);
         let (replies, reply_rx) = mpsc::channel(limits::REPLY_FRAMES);
-        let (close, close_rx) = watch::channel(Vec::new());
+        let (close, close_rx) = watch::channel(());
         let news = Arc::new(PendingNews::default());
         (
             Self {
                 control,
                 replies,
                 news: news.clone(),
-                close,
+                _close: close,
                 control_bytes: Arc::new(Semaphore::new(limits::CONTROL_BYTES)),
                 reply_bytes: Arc::new(Semaphore::new(limits::REPLY_BYTES)),
                 page: Arc::new(Semaphore::new(1)),
@@ -85,10 +88,6 @@ impl Outbox {
                 close: close_rx,
             },
         )
-    }
-
-    pub fn finish_routes(&self, tokens: Vec<[u8; 16]>) {
-        self.close.send_replace(tokens);
     }
 
     pub fn mark(&self, frame: Frame) -> Result<(), Problem> {
@@ -140,17 +139,61 @@ impl Outbox {
 }
 
 pub(crate) async fn serve(
-    service: Shared,
     stream: TcpStream,
-    peer: u64,
-    mut tentative: watch::Receiver<()>,
-    test_relay: Option<SocketAddr>,
+    address: SocketAddr,
+    place: HelloPlace,
+    tls: Arc<rustls::ServerConfig>,
+    public_key: Arc<[u8]>,
+    #[cfg(feature = "test-frames")] test_frames: Option<Arc<std::path::Path>>,
 ) {
+    let service = place.service.clone();
+    let hello = if stream.set_nodelay(true).is_ok() {
+        locked::hello(stream).await
+    } else {
+        return;
+    };
+    let reserved_first = place.place.1;
+    drop(place);
+    let Ok(Some(hello)) = hello else {
+        service.lock().unwrap().refused_hello();
+        return;
+    };
+    let pool = service.lock().unwrap().accept_hello(
+        address.ip(),
+        hello.client_hello().server_name(),
+        reserved_first,
+    );
+    let Some((peer, mut tentative, door)) = pool else {
+        return;
+    };
     let guard = PeerGuard { service, peer };
     tokio::select! {
         biased;
         _ = tentative.changed() => {}
-        _ = talk(&guard, stream, test_relay) => {}
+        _ = talk(
+            &guard, hello, tls, &public_key, door,
+            #[cfg(feature = "test-frames")]
+            (test_frames.as_deref(), address),
+        ) => {}
+    }
+}
+
+pub(crate) struct HelloPlace {
+    service: Shared,
+    place: (IpAddr, bool),
+}
+
+impl HelloPlace {
+    pub fn new(service: Shared, place: (IpAddr, bool)) -> Self {
+        Self { service, place }
+    }
+}
+
+impl Drop for HelloPlace {
+    fn drop(&mut self) {
+        if let Ok(mut service) = self.service.lock() {
+            service.end_hello(self.place);
+        }
     }
 }
 
@@ -169,12 +212,57 @@ impl Drop for PeerGuard {
 
 async fn talk(
     guard: &PeerGuard,
-    stream: TcpStream,
-    test_relay: Option<SocketAddr>,
+    hello: StartHandshake<FirstBytes>,
+    config: Arc<rustls::ServerConfig>,
+    public_key: &[u8],
+    door: bool,
+    #[cfg(feature = "test-frames")] test_frames: (Option<&std::path::Path>, SocketAddr),
 ) -> Result<(), Error> {
-    stream.set_nodelay(true)?;
-    let called = test_relay.unwrap_or(stream.local_addr()?);
-    let (read, mut send) = stream.into_split();
+    let started = Instant::now();
+    let deadline = started
+        + if door {
+            wire::LOGIN
+        } else {
+            limits::NO_DOOR_LOGIN
+        };
+    let handshake = timeout_at(deadline, hello.into_stream(config))
+        .await
+        .map_err(|_| Error::Timeout)
+        .and_then(|result| result.map_err(Error::from));
+    let mut stream = handshake.inspect_err(|_| {
+        guard.service.lock().unwrap().refused_login(guard.peer);
+    })?;
+    let binding = login::Binding {
+        public_key,
+        exporter: stream
+            .get_ref()
+            .1
+            .export_keying_material([0; 32], tls::EXPORTER, None)
+            .map_err(io::Error::other)?,
+    };
+    // Rustls may buffer the final record if the socket stops accepting bytes.
+    // The writer below drains each record before handing over another one.
+    stream.get_mut().1.set_buffer_limit(Some(RECORD_PLAINTEXT));
+    #[cfg(feature = "test-frames")]
+    if let Some(folder) = test_frames.0
+        && let Some((mut transport, application)) =
+            crate::test_frames::local_pair(folder, test_frames.1).await
+    {
+        return tokio::select! {
+            result = tokio::io::copy_bidirectional(&mut stream, &mut transport) => result.map(|_| ()).map_err(Error::from),
+            result = talk_locked(guard, application, &binding, deadline) => result,
+        };
+    }
+    talk_locked(guard, stream, &binding, deadline).await
+}
+
+async fn talk_locked(
+    guard: &PeerGuard,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    binding: &login::Binding<'_>,
+    deadline: Instant,
+) -> Result<(), Error> {
+    let (read, mut send) = tokio::io::split(stream);
     let mut read = Reader::with_frame_timeout(ProgressReader {
         peer: guard,
         stream: read,
@@ -182,7 +270,7 @@ async fn talk(
         // for progress during the login itself.
         next_update: Instant::now() + wire::LOGIN,
     });
-    let accepted = timeout(wire::LOGIN, async {
+    let accepted = timeout_at(deadline, async {
         let challenge = login::challenge()?;
         let mut greeting = login::VERSION.to_be_bytes().to_vec();
         greeting.extend_from_slice(&challenge);
@@ -212,7 +300,7 @@ async fn talk(
         if !pause.is_zero() {
             sleep(pause).await;
         }
-        let signer = login::check(proof, &challenge, version, called).inspect_err(|_| {
+        let signer = login::check(proof, &challenge, version, binding).inspect_err(|_| {
             guard.service.lock().unwrap().failed_proof(guard.peer);
         })?;
         let pause = guard
@@ -225,24 +313,45 @@ async fn talk(
             sleep(pause).await;
         }
         let (out, inbox) = Outbox::new();
-        let access = guard
-            .service
-            .lock()
-            .unwrap()
-            .attach(guard.peer, signer, out)
-            .map_err(|_| Error::Invalid)?;
-        Ok::<_, Error>((access, inbox))
+        let attached = {
+            let mut service = guard.service.lock().unwrap();
+            service.attach(guard.peer, signer, out).map(|access| {
+                let door = access.known().then(|| service.door_updates());
+                (access, inbox, door)
+            })
+        };
+        match attached {
+            Ok(attached) => Ok(attached),
+            Err(Problem::Removed) => {
+                // This verified former member gets only an advisory message.
+                // A flag from the server does not replace the signed list.
+                write(&mut send, &Frame::problem(Problem::Removed)).await?;
+                let _ = send.shutdown().await;
+                Err(Error::RemovalNotice)
+            }
+            Err(_) => Err(Error::Invalid),
+        }
     })
     .await
     .map_err(|_| Error::Timeout)
     .and_then(|result| result);
-    let (access, inbox) = match accepted {
+    let (access, inbox, door) = match accepted {
         Ok(accepted) => accepted,
         Err(error) => {
             guard.service.lock().unwrap().refused_login(guard.peer);
             return Err(error);
         }
     };
+    #[cfg(test)]
+    if std::env::var_os("ESSORUN_FIXTURE_CUT").as_deref() == Some("measure-locked".as_ref()) {
+        let budget = if door.is_some() {
+            wire::LOGIN
+        } else {
+            limits::NO_DOOR_LOGIN
+        };
+        let login = Instant::now().saturating_duration_since(deadline - budget);
+        crate::log(format_args!("TLS server login: {} µs", login.as_micros()));
+    }
     let Inbox {
         control,
         replies,
@@ -250,33 +359,18 @@ async fn talk(
         mut close,
     } = inbox;
     let receive = read_messages(guard, read, access.known());
-    let partial = AtomicBool::new(false);
     let mut output = FencedWriter {
         peer: guard,
         stream: send,
-        partial: &partial,
     };
     let result = tokio::select! {
         biased;
         _ = close.changed() => Ok(()),
         result = receive => result,
-        result = write_messages(&mut output, access, control, replies, news, &partial) => result,
+        result = write_messages(&mut output, access, control, replies, news, door) => result,
     };
-    // These notices contain only the old device's own route tags. Once fenced,
-    // a socket can send them only if doing so would begin at a frame boundary.
-    let tokens = close.borrow().clone();
-    if !tokens.is_empty() && !partial.load(Ordering::Relaxed) {
-        let _ = timeout(wire::PROGRESS, async {
-            for token in tokens {
-                write(
-                    &mut output.stream,
-                    &Frame::new(Kind::ForwardAnswer, token.to_vec()),
-                )
-                .await?;
-            }
-            Ok::<_, Error>(())
-        })
-        .await;
+    if result.is_ok() {
+        let _ = timeout(limits::ACCEPT_PAUSE, output.shutdown()).await;
     }
     result
 }
@@ -343,12 +437,13 @@ async fn read_messages(
     }
 }
 
-// Even on a multi-thread runtime, a nonblocking socket write and a change of
-// roles take the same lock. Bytes already accepted by TCP cannot be recalled.
+// One plaintext chunk fits in one TLS record. The service lock fences both
+// the handoff and any flush against membership removal.
+const RECORD_PLAINTEXT: usize = 8 * 1024;
+
 struct FencedWriter<'a, W> {
     peer: &'a PeerGuard,
     stream: W,
-    partial: &'a AtomicBool,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for FencedWriter<'_, W> {
@@ -364,19 +459,26 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for FencedWriter<'_, W> {
         if service.read_state(this.peer.peer).is_none() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let result = Pin::new(&mut this.stream).poll_write(cx, bytes);
-        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
-            this.partial.store(true, Ordering::Relaxed);
-        }
-        result
+        std::task::ready!(Pin::new(&mut this.stream).poll_flush(cx))?;
+        Pin::new(&mut this.stream).poll_write(cx, &bytes[..bytes.len().min(RECORD_PLAINTEXT)])
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+        let this = self.get_mut();
+        let service = this.peer.service.lock().unwrap();
+        if service.read_state(this.peer.peer).is_none() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        Pin::new(&mut this.stream).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+        let this = self.get_mut();
+        let service = this.peer.service.lock().unwrap();
+        if service.read_state(this.peer.peer).is_none() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        Pin::new(&mut this.stream).poll_shutdown(cx)
     }
 }
 
@@ -386,27 +488,28 @@ async fn write_messages(
     mut control: mpsc::Receiver<Pending>,
     mut replies: mpsc::Receiver<Pending>,
     news: Arc<PendingNews>,
-    partial: &AtomicBool,
+    mut door: Option<watch::Receiver<DoorUpdate>>,
 ) -> Result<(), Error> {
-    write(
-        &mut stream,
-        &Frame::new(Kind::Identity, vec![access.role() as u8]),
-    )
-    .await?;
-    partial.store(false, Ordering::Relaxed);
+    let mut identity = vec![access.role() as u8];
+    if let Some(door) = &mut door {
+        identity.extend(door.borrow_and_update().to_bytes());
+    }
+    write(&mut stream, &Frame::new(Kind::Identity, identity)).await?;
     loop {
         let next = tokio::select! {
             biased;
+            update = changed_door(&mut door) => {
+                write(&mut stream, &Frame::new(Kind::DoorKey, update)).await?;
+                continue;
+            }
             frame = replies.recv() => frame,
             frame = control.recv() => frame,
             frame = news.next() => {
                 write(&mut stream, &frame).await?;
-                partial.store(false, Ordering::Relaxed);
                 continue;
             }
             _ = sleep(wire::HEARTBEAT) => {
                 write(&mut stream, &Frame::empty(Kind::Ping)).await?;
-                partial.store(false, Ordering::Relaxed);
                 continue;
             }
         };
@@ -422,10 +525,18 @@ async fn write_messages(
         // Progress on this byte stream counts as a sign of life. The other
         // direction keeps reading and writing its own heartbeat independently.
         write(&mut stream, &next.frame).await?;
-        partial.store(false, Ordering::Relaxed);
         drop(next);
         tokio::task::yield_now().await;
     }
+}
+
+async fn changed_door(door: &mut Option<watch::Receiver<DoorUpdate>>) -> Vec<u8> {
+    if let Some(door) = door
+        && door.changed().await.is_ok()
+    {
+        return door.borrow_and_update().to_bytes();
+    }
+    std::future::pending().await
 }
 
 #[cfg(test)]
@@ -450,7 +561,7 @@ mod tests {
                 inbox.control,
                 inbox.replies,
                 inbox.news,
-                &AtomicBool::new(false),
+                None,
             )
             .await
         });

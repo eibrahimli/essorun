@@ -38,6 +38,8 @@ pub(super) struct State {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Profile {
     pub address: ServerAddress,
+    #[serde(default)]
+    pub door_revision: u64,
     pub id: Id,
     pub keys: Vec<u8>,
     pub list: Vec<u8>,
@@ -53,6 +55,7 @@ impl Profile {
     pub fn new(address: ServerAddress, id: Id, keys: &DeviceKeys, list: &DeviceList) -> Self {
         Self {
             address,
+            door_revision: 0,
             id,
             keys: keys.to_secret_bytes().to_vec(),
             list: list.to_secret_bytes().to_vec(),

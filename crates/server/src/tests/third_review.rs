@@ -70,7 +70,7 @@ async fn a_machine_that_is_off_blocks_no_commands_to_the_others() {
     s.members.add(&mut s.owner, &on).await;
     let confirmed = s.members.list.confirm(&off.known.id, &off.keys.signing);
     ok(&mut writer, Kind::Confirm, confirmed).await;
-    let mut other = s.members.ready(&on, s.running.address).await;
+    let mut other = s.members.ready(&on, &s.running.address).await;
     for _ in 0..crate::limits::COMMANDS_PER_DEVICE {
         let command = say(&s.members, &off, "x".into());
         ok(&mut s.owner, Kind::Command, command).await;

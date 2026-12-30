@@ -1,6 +1,4 @@
-//! Proof of who is calling, bound to this challenge and the endpoint they called.
-
-use std::net::{IpAddr, SocketAddr};
+//! Proof of who is calling, bound to the TLS session and the server's full key.
 
 use bip39::Language;
 use essorun_core::{
@@ -9,10 +7,15 @@ use essorun_core::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Fields};
+use crate::{Error, Fields, Kind};
 
-pub const VERSION: u16 = 1;
-const LABEL: Label = Label::new("essorun/server-login/1");
+pub const VERSION: u16 = 2;
+const LABEL: Label = Label::new("essorun/server-login/2");
+
+pub struct Binding<'a> {
+    pub public_key: &'a [u8],
+    pub exporter: [u8; 32],
+}
 
 pub fn challenge() -> std::io::Result<[u8; 32]> {
     let mut random = [0; 32];
@@ -20,27 +23,25 @@ pub fn challenge() -> std::io::Result<[u8; 32]> {
     Ok(random)
 }
 
-fn signed(challenge: &[u8; 32], version: u16, called: SocketAddr) -> Vec<u8> {
-    let mut out = challenge.to_vec();
+fn signed(challenge: &[u8; 32], version: u16, binding: &Binding<'_>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(67 + binding.public_key.len());
+    out.push(Kind::Proof as u8);
     out.extend_from_slice(&version.to_be_bytes());
-    match called.ip() {
-        IpAddr::V4(ip) => {
-            out.push(4);
-            out.extend_from_slice(&ip.octets());
-        }
-        IpAddr::V6(ip) => {
-            out.push(6);
-            out.extend_from_slice(&ip.octets());
-        }
-    }
-    out.extend_from_slice(&called.port().to_be_bytes());
+    out.extend_from_slice(challenge);
+    out.extend_from_slice(binding.public_key);
+    out.extend_from_slice(&binding.exporter);
     out
 }
 
-pub fn prove(key: &SigningKey, challenge: &[u8; 32], version: u16, called: SocketAddr) -> Vec<u8> {
+pub fn prove(
+    key: &SigningKey,
+    challenge: &[u8; 32],
+    version: u16,
+    binding: &Binding<'_>,
+) -> Vec<u8> {
     let mut out = key.signer().to_bytes().to_vec();
     out.extend_from_slice(
-        &key.sign(LABEL, &signed(challenge, version, called))
+        &key.sign(LABEL, &signed(challenge, version, binding))
             .to_bytes(),
     );
     out
@@ -55,7 +56,7 @@ pub fn check(
     proof: &[u8],
     challenge: &[u8; 32],
     version: u16,
-    called: SocketAddr,
+    binding: &Binding<'_>,
 ) -> Result<Signer, Error> {
     let signer = signer(proof)?;
     let signature = Signature::from_bytes(
@@ -66,7 +67,7 @@ pub fn check(
             .map_err(|_| Error::Invalid)?,
     );
     signer
-        .check(LABEL, &signed(challenge, version, called), &signature)
+        .check(LABEL, &signed(challenge, version, binding), &signature)
         .map_err(|_| Error::Invalid)?;
     Ok(signer)
 }

@@ -92,7 +92,7 @@ impl Remote {
         name: Name,
     ) -> Result<Reply, Error> {
         server
-            .require_plain()
+            .require_keys()
             .map_err(essorun_connection::Error::from)?;
         let mut pending = self.pending.lock().await;
         let replacing = db.read(|store| store.paired_server()).await?;
@@ -179,8 +179,13 @@ impl Remote {
         {
             return Err(Error::Text(EXPIRED));
         }
+        let server = if let Some(door) = client.door_update() {
+            door.apply(&attempt.server)?
+        } else {
+            attempt.server.clone()
+        };
         let pairing = Pairing {
-            server: attempt.server.clone(),
+            server,
             machine: attempt.known.id.clone(),
             keys: DeviceKeys::from_secret_bytes(&attempt.keys.to_secret_bytes())?,
             list,

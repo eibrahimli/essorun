@@ -28,7 +28,7 @@ use std::{collections::BTreeMap, io, path::Path};
 use essorun_connection::Problem;
 use essorun_core::{
     CannotLock, Refused,
-    address::{KeysUnsupported, ServerAddress},
+    address::{KeysRequired, ServerAddress},
     pairing::Mistyped,
     recovery::WrongWords,
 };
@@ -89,13 +89,17 @@ pub enum Error {
     #[error(transparent)]
     Lookup(essorun_connection::Error),
     #[error(transparent)]
-    KeysUnsupported(#[from] KeysUnsupported),
+    KeysRequired(#[from] KeysRequired),
     #[error("the server did not answer: {0}")]
     NoAnswer(#[source] essorun_connection::Error),
     #[error("the server sent an unexpected reply")]
     Protocol,
     #[error("{0}")]
     Version(#[source] essorun_connection::Error),
+    #[error("{0}")]
+    ServerIdentity(#[source] essorun_connection::Error),
+    #[error("{0}")]
+    RemovalNotice(#[source] essorun_connection::Error),
     #[error("{}", .0.text())]
     Server(Problem),
     #[error(transparent)]
@@ -175,7 +179,9 @@ impl From<essorun_connection::Error> for Error {
             Wire::WrongWords => Self::WrongCheck,
             Wire::Invalid | Wire::NewsFull => Self::Protocol,
             Wire::Lookup { .. } => Self::Lookup(error),
-            Wire::KeysUnsupported(error) => Self::KeysUnsupported(error),
+            Wire::KeysRequired(error) => Self::KeysRequired(error),
+            Wire::ServerKeyMismatch => Self::ServerIdentity(error),
+            Wire::RemovalNotice => Self::RemovalNotice(error),
         }
     }
 }

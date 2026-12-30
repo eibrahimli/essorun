@@ -6,7 +6,9 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
+use essorun_core::address::ServerAddress;
 use essorun_server::{Config, Server};
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Parser)]
 #[command(about = "Keep and pass locked Essorun messages on a private network")]
@@ -35,6 +37,10 @@ enum Command {
     Restore,
     /// Show whether the server is ready.
     Status,
+    /// Print the full server line. Supply the host and port your devices use.
+    Address { endpoint: Option<String> },
+    /// Change the door key.
+    NewDoorKey,
 }
 
 fn main() -> std::process::ExitCode {
@@ -49,6 +55,7 @@ fn run(args: Args) -> io::Result<()> {
     let folder = args
         .folder
         .ok_or_else(|| io::Error::other("Give the server folder with --folder."))?;
+    let mut address = false;
     let command = match args.command {
         Command::Run { listen, restore } => {
             return tokio::runtime::Builder::new_current_thread()
@@ -60,25 +67,46 @@ fn run(args: Args) -> io::Result<()> {
                     Server::bind(config).await?.run().await
                 });
         }
-        Command::FirstStart => "first-start",
-        Command::NewStart => "new-start",
-        Command::Restore => "restore",
-        Command::Status => "status",
+        Command::FirstStart => "first-start".to_owned(),
+        Command::NewStart => "new-start".to_owned(),
+        Command::Restore => "restore".to_owned(),
+        Command::Status => "status".to_owned(),
+        Command::NewDoorKey => "new-door-key".to_owned(),
+        Command::Address { endpoint } => {
+            address = true;
+            match endpoint {
+                Some(endpoint) => {
+                    let endpoint = Zeroizing::new(endpoint);
+                    let endpoint = endpoint
+                        .parse::<ServerAddress>()
+                        .ok()
+                        .filter(|endpoint| endpoint.keys().is_none())
+                        .ok_or_else(|| io::Error::other("Give only a host and port."))?;
+                    format!("address {endpoint}")
+                }
+                None => "address".to_owned(),
+            }
+        }
     };
     let mut socket = UnixStream::connect(folder.join("server.sock")).map_err(|error| {
         io::Error::new(error.kind(), "Could not reach the server in that folder.")
     })?;
     writeln!(socket, "{command}")?;
     let mut reader = io::BufReader::new(socket.try_clone()?);
-    let mut line = String::new();
+    let mut line = Zeroizing::new(String::new());
     let mut accepted = false;
     while reader.read_line(&mut line)? != 0 {
         accepted |= line.starts_with("Saved.")
+            || (address
+                && line
+                    .trim_end()
+                    .parse::<ServerAddress>()
+                    .is_ok_and(|line| line.keys().is_some()))
             || (command == "status"
                 && ["Ready.", "Empty.", "Closed for restore."]
                     .iter()
                     .any(|prefix| line.starts_with(prefix)));
-        print!("{line}");
+        print!("{}", *line);
         if line.starts_with("Type ") {
             let mut answer = String::new();
             io::stdout().flush()?;
@@ -87,7 +115,7 @@ fn run(args: Args) -> io::Result<()> {
             }
             socket.write_all(answer.as_bytes())?;
         }
-        line.clear();
+        line.zeroize();
     }
     if accepted {
         Ok(())

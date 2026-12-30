@@ -18,7 +18,7 @@ use essorun_core::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream, UnixStream},
+    net::{TcpListener, UnixStream},
     task::{JoinHandle, JoinSet},
 };
 
@@ -34,7 +34,7 @@ pub(super) struct Fixture {
     list: DeviceList,
     pub(super) writer: Client,
     keys: DeviceKeys,
-    address: SocketAddr,
+    address: essorun_core::address::ServerAddress,
     _folders: tempfile::TempDir,
     server: JoinHandle<std::io::Result<()>>,
 }
@@ -64,10 +64,12 @@ impl Fixture {
         admin.get_mut().write_all(b"first-start\n").await.unwrap();
         let mut line = String::new();
         admin.read_line(&mut line).await.unwrap();
+        line.clear();
+        admin.read_line(&mut line).await.unwrap();
         assert!(line.starts_with("Waiting"));
         let mut owner = Computer::open(folders.path().join("computer")).unwrap();
         let draft = owner
-            .prepare_start(address, Name::new("Reader").unwrap(), StartMode::First)
+            .prepare_start(&address, Name::new("Reader").unwrap(), StartMode::First)
             .await
             .unwrap();
         let words = draft.words();
@@ -102,7 +104,7 @@ impl Fixture {
         .unwrap();
         let list = owner.read_current().await.unwrap().list;
         let remote = owner.machine("Builder").await.unwrap();
-        let mut writer = Client::connect(address, &keys.signing).await.unwrap();
+        let mut writer = Client::connect(&address, &keys.signing).await.unwrap();
         wire::write(
             &mut writer,
             Frame::new(Kind::Confirm, list.confirm(&machine.id, &keys.signing)),
@@ -202,6 +204,7 @@ impl Drop for Fixture {
 }
 
 async fn relay(
+    folder: std::path::PathBuf,
     address: SocketAddr,
     delay: Duration,
     drop_entry: Option<u64>,
@@ -221,13 +224,16 @@ async fn relay(
                         refusals -= 1;
                         continue;
                     }
+                    let folder = folder.clone();
                     peers.spawn(async move {
+                        let _ = essorun_server::test_frames::relay(&folder, client, address, async move |client, server| {
                         let (from_client, to_client) = client.into_split();
-                        let (from_server, to_server) = TcpStream::connect(address).await.unwrap().into_split();
+                        let (from_server, to_server) = server.into_split();
                         tokio::select! {
                             _ = forward(from_client, to_server, delay, None) => {},
                             _ = forward(from_server, to_client, delay, drop_entry) => {},
                         }
+                        }).await;
                     });
                 }
                 _ = peers.join_next(), if !peers.is_empty() => {},
@@ -238,8 +244,8 @@ async fn relay(
 }
 
 async fn forward(
-    read: tokio::net::tcp::OwnedReadHalf,
-    mut to: tokio::net::tcp::OwnedWriteHalf,
+    read: tokio::net::unix::OwnedReadHalf,
+    mut to: tokio::net::unix::OwnedWriteHalf,
     delay: Duration,
     drop_entry: Option<u64>,
 ) {
@@ -281,7 +287,14 @@ async fn inventory_latency() {
     for _ in 1..200 {
         fixture.session("Other", 0).await;
     }
-    let (relay, task) = relay(fixture.address, Duration::from_millis(60), None, 0).await;
+    let (relay, task) = relay(
+        fixture._folders.path().join("server"),
+        fixture.address.socket().unwrap(),
+        Duration::from_millis(60),
+        None,
+        0,
+    )
+    .await;
     wire::TEST_RELAY
         .scope(relay, async {
             let started = Instant::now();
@@ -303,6 +316,51 @@ async fn inventory_latency() {
 }
 
 #[tokio::test]
+async fn a_full_line_upgrades_an_old_saved_address_without_repairing() {
+    let fixture = Fixture::start().await;
+    let folder = fixture._folders.path().join("computer");
+    let mut computer = Computer::open(folder).unwrap();
+    let mut old = computer.vault.state.clone();
+    let profile = old.active.as_mut().unwrap();
+    let id = profile.id.clone();
+    let signer = profile.keys().unwrap().id().signer;
+    profile.address = profile.address.without_keys();
+    profile.door_revision = 0;
+    computer.vault.save(old).unwrap();
+
+    assert!(matches!(
+        computer.members().await,
+        Err(super::ComputerError::KeysRequired(_))
+    ));
+    assert_eq!(computer.address(), Some(&fixture.address.without_keys()));
+    let review = computer.review_address(&fixture.address).await.unwrap();
+    assert!(review.same_list());
+    computer.accept_address(review).unwrap();
+    let current = computer.read_current().await.unwrap();
+    assert_eq!(current.id, id);
+    assert_eq!(current.keys.id().signer, signer);
+    assert_eq!(computer.address(), Some(&fixture.address));
+}
+
+#[tokio::test]
+async fn a_fresh_login_updates_the_door_after_its_saved_revision_is_rolled_back() {
+    let fixture = Fixture::start().await;
+    let mut computer = Computer::open(fixture._folders.path().join("computer")).unwrap();
+    let mut saved = computer.vault.state.clone();
+    let profile = saved.active.as_mut().unwrap();
+    let (pin, _) = profile.address.require_keys().unwrap();
+    profile.address = profile
+        .address
+        .clone()
+        .with_keys(*pin, essorun_core::address::DoorKey::random());
+    profile.door_revision += 1;
+    computer.vault.save(saved).unwrap();
+
+    computer.read_current().await.unwrap();
+    assert_eq!(computer.address(), Some(&fixture.address));
+}
+
+#[tokio::test]
 async fn one_bad_state_does_not_hide_other_sessions() {
     let mut fixture = Fixture::start().await;
     let good = fixture.session("Verified", 0).await;
@@ -318,7 +376,14 @@ async fn one_bad_state_does_not_hide_other_sessions() {
 async fn a_gap_preserves_the_entries_on_both_sides() {
     let mut fixture = Fixture::start().await;
     let session = fixture.session("With a gap", 3).await;
-    let (relay, task) = relay(fixture.address, Duration::ZERO, Some(2), 0).await;
+    let (relay, task) = relay(
+        fixture._folders.path().join("server"),
+        fixture.address.socket().unwrap(),
+        Duration::ZERO,
+        Some(2),
+        0,
+    )
+    .await;
     let copy = wire::TEST_RELAY
         .scope(relay, fixture.remote.read(&session, 0, 3))
         .await
@@ -343,7 +408,14 @@ async fn unavailable_server_is_reconnected_before_one_command_is_sent() {
     };
 
     let mut fixture = Fixture::start().await;
-    let (relay, task) = relay(fixture.address, Duration::ZERO, None, 2).await;
+    let (relay, task) = relay(
+        fixture._folders.path().join("server"),
+        fixture.address.socket().unwrap(),
+        Duration::ZERO,
+        None,
+        2,
+    )
+    .await;
     let session = Id::random();
     let request = Request::Cancel { session };
     let mut events = Vec::new();
@@ -479,7 +551,7 @@ async fn the_lifetime_ends_waiting_only_if_the_machine_connection_changed() {
                             .unwrap();
                     } else {
                         let other = DeviceKeys::random();
-                        let unused = Client::connect(fixture.address, &other.signing)
+                        let unused = Client::connect(&fixture.address, &other.signing)
                             .await
                             .unwrap();
                         drop(std::mem::replace(&mut fixture.writer, unused));

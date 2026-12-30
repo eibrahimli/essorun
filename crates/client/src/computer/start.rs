@@ -147,7 +147,7 @@ impl Computer {
         mode: StartMode<'_>,
     ) -> Result<StartDraft, Error> {
         let address = address.into();
-        address.require_plain()?;
+        address.require_keys()?;
         let prior = self.vault.review()?;
         self.vault.reload()?;
         if prior != self.vault.review()? {
@@ -380,7 +380,7 @@ impl Computer {
         address: impl Into<ServerAddress>,
     ) -> Result<AddressReview, Error> {
         let address = address.into();
-        address.require_plain()?;
+        address.require_keys()?;
         self.vault.reload()?;
         if !self.disposable_join() {
             self.check_no_pending()?;
@@ -443,7 +443,9 @@ impl Computer {
         }
         if review.same_list {
             let mut next = self.vault.state.clone();
-            next.active.as_mut().ok_or(Error::NotSetUp)?.address = review.address;
+            let profile = next.active.as_mut().ok_or(Error::NotSetUp)?;
+            profile.address = review.address;
+            profile.door_revision = 0;
             if self.disposable_join() {
                 next.pending = None;
             }

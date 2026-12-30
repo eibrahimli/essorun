@@ -1,16 +1,15 @@
 use super::*;
 use essorun_connection::{Reader, State, put_part};
-use tokio::net::TcpStream;
 
 #[tokio::test]
 async fn routes_survive_reconnect_and_end_when_the_machine_is_removed() {
     let dir = private_folder();
     let running = Running::start(dir.path()).await;
     let mut members = Members::start(dir.path(), &running).await;
-    let mut owner = members.owner.connect(running.address).await;
+    let mut owner = members.owner.connect(&running.address).await;
     let machine = Person::new(MemberKind::Machine);
     members.add(&mut owner, &machine).await;
-    let mut writer = members.ready(&machine, running.address).await;
+    let mut writer = members.ready(&machine, &running.address).await;
     let request = Id::random();
     let command = Command {
         id: request.clone(),
@@ -26,7 +25,7 @@ async fn routes_survive_reconnect_and_end_when_the_machine_is_removed() {
     let route = ok(&mut owner, Kind::Command, command.clone()).await;
     news(&mut writer, Kind::ForwardCommand).await;
     drop(writer);
-    let mut again = members.ready(&machine, running.address).await;
+    let mut again = members.ready(&machine, &running.address).await;
     let answer = Answer {
         command: request,
         reply: Reply::Done,
@@ -61,14 +60,14 @@ async fn routes_survive_reconnect_and_end_when_the_machine_is_removed() {
 }
 
 #[tokio::test]
-async fn replacing_the_list_ends_routes_on_the_old_device() {
+async fn replacing_the_list_closes_the_old_device_without_a_last_route_notice() {
     let dir = private_folder();
     let running = Running::start(dir.path()).await;
     let mut members = Members::start(dir.path(), &running).await;
-    let mut owner = members.owner.connect(running.address).await;
+    let mut owner = members.owner.connect(&running.address).await;
     let machine = Person::new(MemberKind::Machine);
     members.add(&mut owner, &machine).await;
-    let mut writer = members.ready(&machine, running.address).await;
+    let mut writer = members.ready(&machine, &running.address).await;
     let command = Command {
         id: Id::random(),
         from: members.owner.keys.id().signer,
@@ -80,7 +79,7 @@ async fn replacing_the_list_ends_routes_on_the_old_device() {
     .lock(&members.owner.keys.signing, &members.list)
     .unwrap()
     .to_bytes();
-    let route = ok(&mut owner, Kind::Command, command).await;
+    assert_eq!(ok(&mut owner, Kind::Command, command).await.len(), 16);
     news(&mut writer, Kind::ForwardCommand).await;
 
     let mut local = admin(dir.path(), "new-start").await;
@@ -92,7 +91,7 @@ async fn replacing_the_list_ends_routes_on_the_old_device() {
         &RecoveryKey::random(),
     )
     .unwrap();
-    let mut peer = applicant.connect(running.address).await;
+    let mut peer = applicant.connect(&running.address).await;
     ok(&mut peer, Kind::Begin, []).await;
     let asked =
         tokio::spawn(async move { peer.ask(Frame::new(Kind::Start, proposal.to_bytes())).await });
@@ -101,8 +100,13 @@ async fn replacing_the_list_ends_routes_on_the_old_device() {
     local.get_mut().write_all(b"yes\n").await.unwrap();
     assert!(line(&mut local).await.contains("Saved"));
     assert!(asked.await.unwrap().is_err());
-    assert_eq!(news(&mut owner, Kind::ForwardAnswer).await.body, route);
-    assert!(owner.receive().await.is_err());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(frame) = owner.receive().await {
+            assert_ne!(frame.kind, Kind::ForwardAnswer);
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -115,7 +119,7 @@ async fn a_displayed_applicant_survives_other_tentative_connections() {
     let applicant = Person::new(MemberKind::Computer);
     let words = RecoveryKey::random();
     let proposal = DeviceList::start(&applicant.known, &applicant.keys.signing, &words).unwrap();
-    let mut peer = applicant.connect(running.address).await;
+    let mut peer = applicant.connect(&running.address).await;
     ok(&mut peer, Kind::Begin, []).await;
     let asked =
         tokio::spawn(async move { peer.ask(Frame::new(Kind::Start, proposal.to_bytes())).await });
@@ -123,7 +127,7 @@ async fn a_displayed_applicant_survives_other_tentative_connections() {
     assert!(line(&mut local).await.starts_with("Type "));
     let mut held = Vec::new();
     for _ in 1..crate::limits::UNKNOWN_PER_ADDRESS {
-        let stream = TcpStream::connect(running.address).await.unwrap();
+        let stream = super::repairs::lock(&running.address).await.unwrap();
         let mut reader = Reader::new(stream);
         assert_eq!(
             reader.read(State::Small).await.unwrap().kind,
@@ -131,8 +135,9 @@ async fn a_displayed_applicant_survives_other_tentative_connections() {
         );
         held.push(reader);
     }
-    let mut excess = Reader::new(TcpStream::connect(running.address).await.unwrap());
-    assert!(excess.read(State::Small).await.is_err());
+    if let Ok(stream) = super::repairs::lock(&running.address).await {
+        assert!(Reader::new(stream).read(State::Small).await.is_err());
+    }
     assert!(!asked.is_finished());
     local.get_mut().write_all(b"yes\n").await.unwrap();
     assert!(line(&mut local).await.contains("Saved"));
@@ -145,7 +150,7 @@ async fn a_computer_displaces_a_noncomputer_stage_and_a_signer_has_one_stage() {
     let dir = private_folder();
     let running = Running::start(dir.path()).await;
     let mut members = Members::start(dir.path(), &running).await;
-    let mut owner = members.owner.connect(running.address).await;
+    let mut owner = members.owner.connect(&running.address).await;
     let phone = Person::new(MemberKind::Phone);
     members.add(&mut owner, &phone).await;
     let saved = private_folder();
@@ -187,10 +192,10 @@ async fn a_computer_displaces_a_noncomputer_stage_and_a_signer_has_one_stage() {
         .unwrap();
     let mut staged = Vec::new();
     put_part(&mut staged, refresh.link().to_bytes());
-    let mut phone_peer = phone.connect(address).await;
+    let mut phone_peer = phone.connect(&address).await;
     ok(&mut phone_peer, Kind::Begin, []).await;
     ok(&mut phone_peer, Kind::CatchUp, staged.clone()).await;
-    let mut duplicate = phone.connect(address).await;
+    let mut duplicate = phone.connect(&address).await;
     ok(&mut duplicate, Kind::Begin, []).await;
     problem(&mut duplicate, Kind::CatchUp, staged.clone(), Problem::Busy).await;
     assert!(line(&mut local).await.contains("turned away"));
@@ -198,12 +203,12 @@ async fn a_computer_displaces_a_noncomputer_stage_and_a_signer_has_one_stage() {
     let mut held = Vec::new();
     for _ in 1..crate::limits::RESTORE_STAGES {
         let stranger = Person::new(MemberKind::Computer);
-        let mut peer = stranger.connect(address).await;
+        let mut peer = stranger.connect(&address).await;
         ok(&mut peer, Kind::Begin, []).await;
         ok(&mut peer, Kind::CatchUp, staged.clone()).await;
         held.push(peer);
     }
-    let mut owner = members.owner.connect(address).await;
+    let mut owner = members.owner.connect(&address).await;
     ok(&mut owner, Kind::Begin, []).await;
     ok(&mut owner, Kind::CatchUp, newest).await;
     assert!(line(&mut local).await.contains("turned away"));
@@ -223,7 +228,7 @@ async fn a_computer_displaces_a_noncomputer_stage_and_a_signer_has_one_stage() {
     assert!(line(&mut local).await.contains("Saved"));
     assert!(asked.await.unwrap().is_err());
     assert_eq!(
-        phone.connect(address).await.role(),
+        phone.connect(&address).await.role(),
         essorun_connection::Role::Removed
     );
     backup.abort();
@@ -303,16 +308,16 @@ async fn a_pinned_reader_cannot_spend_the_membership_reserve() {
     let dir = private_folder();
     let running = Running::start(dir.path()).await;
     let mut members = Members::start(dir.path(), &running).await;
-    let mut owner = members.owner.connect(running.address).await;
+    let mut owner = members.owner.connect(&running.address).await;
     let phone = Person::new(MemberKind::Phone);
     let machine = Person::new(MemberKind::Machine);
     members.add(&mut owner, &phone).await;
     members.add(&mut owner, &machine).await;
-    let mut writer = members.ready(&machine, running.address).await;
+    let mut writer = members.ready(&machine, &running.address).await;
     let session = Id::random();
     let key = SessionKey::new(&members.list, &session, &machine.keys.signing).unwrap();
     ok(&mut writer, Kind::Envelope, key.envelope().to_bytes()).await;
-    let mut lost_phone = phone.connect(running.address).await;
+    let mut lost_phone = phone.connect(&running.address).await;
     let reader = rusqlite::Connection::open(dir.path().join("server.db")).unwrap();
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM entries;")
@@ -375,7 +380,7 @@ async fn a_pinned_reader_cannot_spend_the_membership_reserve() {
         members.change(&mut owner, &refresh).await;
     }
     assert_eq!(
-        phone.connect(running.address).await.role(),
+        phone.connect(&running.address).await.role(),
         essorun_connection::Role::Removed
     );
     assert_eq!(
@@ -389,10 +394,10 @@ async fn a_durable_delete_hides_the_copy_before_batches_and_resumes_after_restar
     let dir = private_folder();
     let mut running = Running::start(dir.path()).await;
     let mut members = Members::start(dir.path(), &running).await;
-    let mut owner = members.owner.connect(running.address).await;
+    let mut owner = members.owner.connect(&running.address).await;
     let machine = Person::new(MemberKind::Machine);
     members.add(&mut owner, &machine).await;
-    let mut writer = members.ready(&machine, running.address).await;
+    let mut writer = members.ready(&machine, &running.address).await;
     let session = Id::random();
     let key = SessionKey::new(&members.list, &session, &machine.keys.signing).unwrap();
     ok(&mut writer, Kind::Envelope, key.envelope().to_bytes()).await;

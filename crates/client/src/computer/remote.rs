@@ -263,14 +263,16 @@ impl RemoteMachine {
         saved.sending(&computer)?;
         progress(CommandProgress::Sending { id: id.clone() });
         let sent = Instant::now();
-        let answer = self.answer(&mut current, &order, body, &saved, sent);
-        tokio::pin!(answer);
-        let result = tokio::select! {
-            biased;
-            result = &mut answer => result,
-            _ = sleep_until(sent + PROGRESS_AFTER) => {
-                progress(CommandProgress::NoAnswerYet { id });
-                answer.await
+        let result = {
+            let answer = self.answer(&mut current, &order, body, &saved, sent);
+            tokio::pin!(answer);
+            tokio::select! {
+                biased;
+                result = &mut answer => result,
+                _ = sleep_until(sent + PROGRESS_AFTER) => {
+                    progress(CommandProgress::NoAnswerYet { id });
+                    answer.await
+                }
             }
         };
         match &result {
@@ -281,6 +283,9 @@ impl RemoteMachine {
             }
             _ => {}
         }
+        // A later login can retry the address update if local storage is busy.
+        // Keep the command's own outcome.
+        let _ = computer.save_door(&current.id, &current.peer);
         result.map_err(|error| saved.previous_outcome(error))
     }
 

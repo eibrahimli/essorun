@@ -34,7 +34,7 @@ pub(super) fn address_group(address: IpAddr) -> IpAddr {
     }
 }
 
-fn local_prefix(group: IpAddr) -> Option<Ipv6Addr> {
+pub(super) fn local_prefix(group: IpAddr) -> Option<Ipv6Addr> {
     match group {
         IpAddr::V6(ip) if private_v6(ip) => Some(prefix64(ip)),
         _ => None,
@@ -45,6 +45,7 @@ fn local_prefix(group: IpAddr) -> Option<Ipv6Addr> {
 pub(super) enum Pool {
     Stranger,
     Recent(Signer),
+    NoDoor(bool),
     Known,
 }
 
@@ -62,6 +63,7 @@ pub(super) struct Socket {
     pub group: IpAddr,
     pub since: Instant,
     pub pool: Pool,
+    pub door: bool,
     pub _close: watch::Sender<()>,
 }
 
@@ -221,6 +223,12 @@ impl Admission {
             })
     }
 
+    pub fn is_recent_address(&self, address: IpAddr, now: Instant) -> bool {
+        self.recent
+            .values()
+            .any(|entry| entry.address == address && entry.until.is_none_or(|until| now < until))
+    }
+
     /// The caller has found a place for an eligible signer.
     pub fn open_reserved(&mut self, signer: Signer, now: Instant) -> Option<()> {
         self.reserved.take(now, limits::RECENT_OPENS).ok()?;
@@ -231,17 +239,15 @@ impl Admission {
             .ok()
     }
 
-    pub fn shared_available(&self, group: IpAddr, now: Instant) -> bool {
-        let group_ready = self.addresses.get(&group).map_or(
+    pub fn open_group(&mut self, group: IpAddr, now: Instant) -> Option<()> {
+        let ready = self.addresses.get(&group).map_or(
             self.new_address_after.is_none_or(|after| now >= after),
             |address| address.opens.can_take(now, limits::OPENS_PER_ADDRESS),
         );
-        group_ready && self.opens.can_take(now, limits::OPENS)
-    }
-
-    /// The caller has checked the budgets and found a place.
-    pub fn open_shared(&mut self, group: IpAddr, now: Instant) -> Option<()> {
-        // Only a new group's inherited debt can fail after that check. Wait
+        if !ready {
+            return None;
+        }
+        // Only a new group's inherited debt can fail after the check. Wait
         // for its next token before scanning the full table for another group.
         if let Err(wait) = self
             .address(group, now)
@@ -251,6 +257,14 @@ impl Admission {
             self.new_address_after = Some(now + wait);
             return None;
         }
+        Some(())
+    }
+
+    pub fn shared_available(&self, now: Instant) -> bool {
+        self.opens.can_take(now, limits::OPENS)
+    }
+
+    pub fn open_shared(&mut self, now: Instant) -> Option<()> {
         self.opens.take(now, limits::OPENS).ok()
     }
 
@@ -394,12 +408,11 @@ mod tests {
 
         let first = address(2000);
         let next = address(2001);
-        assert!(admission.shared_available(first, now));
-        assert!(admission.open_shared(first, now).is_none());
-        assert!(!admission.shared_available(next, now));
-        assert!(admission.shared_available(address(2), now));
+        assert!(admission.open_group(first, now).is_none());
+        assert!(admission.open_group(next, now).is_none());
+        assert!(!admission.addresses.contains_key(&next));
+        assert!(admission.open_group(address(2), now).is_some());
         tokio::time::advance(Duration::from_millis(63)).await;
-        assert!(admission.shared_available(next, Instant::now()));
-        assert!(admission.open_shared(next, Instant::now()).is_some());
+        assert!(admission.open_group(next, Instant::now()).is_some());
     }
 }

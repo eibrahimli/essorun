@@ -6,7 +6,7 @@ struct Setup {
     machine: Machine,
     socket: std::path::PathBuf,
     folder: tempfile::TempDir,
-    address: SocketAddr,
+    address: ServerAddress,
     relay: Relay,
     device: Device,
     _server: ServerProcess,
@@ -16,14 +16,14 @@ struct Setup {
 async fn setup() -> Setup {
     let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (server, address) = address(folder.path()).await;
-    let relay = Relay::new(address).await;
+    let relay = Relay::new(folder.path(), address.socket().unwrap()).await;
     let mut machine = Machine::with_real_workspaces(false);
     machine.settings["remote_proxy"] = json!(relay.address);
     machine.start();
     machine.add_project();
     Setup {
         socket: machine.folder().join("private/daemon.sock"),
-        device: Device::start(address, folder.path()).await,
+        device: Device::start(&address, folder.path()).await,
         machine,
         folder,
         address,
@@ -71,7 +71,7 @@ async fn watch_reports_server_status_without_an_environment_refresh() {
     use essorun_core::api::News;
 
     let mut s = setup().await;
-    s.device.pair(&s.socket, s.address).await;
+    s.device.pair(&s.socket, &s.address).await;
     let mut feed = watch(&s.socket).await;
     let News::Snapshot(initial) = next_news(&mut feed).await else {
         panic!("expected snapshot")
@@ -103,7 +103,7 @@ async fn a_remote_reviewed_delete_notifies_watch_and_does_not_run_twice() {
     use essorun_core::api::{DeleteReview, News};
 
     let mut s = setup().await;
-    let daemon = s.device.pair(&s.socket, s.address).await;
+    let daemon = s.device.pair(&s.socket, &s.address).await;
     let watch_reply = s.device.order(&daemon, Request::Watch).await;
     assert!(matches!(watch_reply, Reply::Problem(problem)
         if problem.to_string().contains("locked session cop")));
@@ -175,7 +175,10 @@ async fn copied(s: &mut Setup, daemon: &Id, session: &Id) {
 async fn a_yes_that_failed_can_be_said_again() {
     let mut s = setup().await;
     let name = "Studio of the violet otter";
-    let (new, agree) = s.device.add_machine(&s.socket, s.address, Some(name)).await;
+    let (new, agree) = s
+        .device
+        .add_machine(&s.socket, &s.address, Some(name))
+        .await;
     assert_eq!(new.name.as_str(), name);
     s.relay.cut_at(Kind::Links);
     let failed = local(&s.socket, agree.clone()).await;
@@ -193,7 +196,7 @@ async fn a_yes_that_failed_can_be_said_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_machine_without_a_chosen_name_shows_its_host_name() {
     let mut s = setup().await;
-    let (new, _) = s.device.add_machine(&s.socket, s.address, None).await;
+    let (new, _) = s.device.add_machine(&s.socket, &s.address, None).await;
     let host = nix::unistd::gethostname().unwrap();
     let first = host.to_str().unwrap().split('.').next().unwrap();
     assert_eq!(new.name.as_str(), first);
@@ -206,7 +209,7 @@ async fn a_command_that_came_just_before_a_break_is_still_answered() {
     use essorun_core::api::{CommandOutcome, Problem};
 
     let mut s = setup().await;
-    let daemon = s.device.pair(&s.socket, s.address).await;
+    let daemon = s.device.pair(&s.socket, &s.address).await;
     // The daemon has the command, and the connection ends before it looks at it.
     let new = s.machine.new_session(PRIVATE_TEXT);
     let order = s
@@ -233,7 +236,7 @@ async fn a_command_that_came_just_before_a_break_is_still_answered() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_receipt_is_told_until_somebody_saw_it() {
     let mut s = setup().await;
-    let daemon = s.device.pair(&s.socket, s.address).await;
+    let daemon = s.device.pair(&s.socket, &s.address).await;
     assert!(s.machine.stop().0.success());
     s.machine.start_and_die_at("remote/command-saved");
     s.machine.wait_until_answers();
@@ -266,7 +269,7 @@ async fn only_a_delivered_status_spends_the_lost_receipt_warning() {
     use essorun_core::api::News;
 
     let mut s = setup().await;
-    let daemon = s.device.pair(&s.socket, s.address).await;
+    let daemon = s.device.pair(&s.socket, &s.address).await;
     assert!(s.machine.stop().0.success());
     s.machine.start_and_die_at("remote/command-saved");
     s.machine.wait_until_answers();
@@ -332,7 +335,7 @@ async fn one_session_that_cannot_be_copied_stops_no_other() {
     assert_eq!(db.execute(broken, [bad.as_str()]).unwrap(), 1);
     drop(db);
     s.machine.start();
-    let daemon = s.device.pair(&s.socket, s.address).await;
+    let daemon = s.device.pair(&s.socket, &s.address).await;
     copied(&mut s, &daemon, &good).await;
     until("the user hears of the other one", async || {
         let warnings = status(&s.socket).await["warnings"].to_string();
@@ -346,7 +349,7 @@ async fn one_session_that_cannot_be_copied_stops_no_other() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_list_of_a_newer_version_stops_commands_only_until_the_update() {
     let mut s = setup().await;
-    let daemon = s.device.pair(&s.socket, s.address).await;
+    let daemon = s.device.pair(&s.socket, &s.address).await;
     s.relay.show_newer_list(true);
     let order = s.device.command(&daemon, Moment::now(), Request::Projects);
     let _ = s.device.dispatch(&order).await;
@@ -381,7 +384,7 @@ fn restore_backup(file: &Path, backup: &[u8]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_machine_from_an_old_backup_never_mixes_two_histories() {
     let mut s = setup().await;
-    let daemon = s.device.pair(&s.socket, s.address).await;
+    let daemon = s.device.pair(&s.socket, &s.address).await;
     let id = s.machine.start_session("say before the backup");
     s.machine.wait_for(&id, SessionState::Ready);
     copied(&mut s, &daemon, &id).await;
@@ -427,7 +430,7 @@ async fn a_machine_from_an_old_backup_never_mixes_two_histories() {
     assert_eq!(s.device.entries(&daemon, &id, 0).await, on_server);
 
     // A new pairing copies all of it.
-    let latest = s.device.pair(&s.socket, s.address).await;
+    let latest = s.device.pair(&s.socket, &s.address).await;
     copied(&mut s, &latest, &id).await;
     let history = s.machine.history(&id);
     assert_eq!(s.device.entries(&latest, &id, 0).await, history);
@@ -441,7 +444,7 @@ async fn a_machine_from_an_old_backup_never_mixes_two_histories() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_copy_acknowledgement_does_not_make_a_split() {
     let mut s = setup().await;
-    let daemon = s.device.pair(&s.socket, s.address).await;
+    let daemon = s.device.pair(&s.socket, &s.address).await;
     s.relay.lose_ack_for(Kind::EntryBatch);
     let id = s.machine.start_session("say the copy survived");
     s.machine.wait_for(&id, SessionState::Ready);
@@ -466,7 +469,7 @@ async fn a_lost_copy_acknowledgement_does_not_make_a_split() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_daemon_backup_with_only_the_state_behind_is_also_detected() {
     let mut s = setup().await;
-    let daemon = s.device.pair(&s.socket, s.address).await;
+    let daemon = s.device.pair(&s.socket, &s.address).await;
     let id = s.machine.start_session("say same entries");
     s.machine.wait_for(&id, SessionState::Ready);
     copied(&mut s, &daemon, &id).await;
@@ -527,7 +530,7 @@ async fn oversized_membership_and_inventory_end_the_connection() {
         (Kind::Inventory, "The server sent too many sessions"),
     ] {
         let mut s = setup().await;
-        s.device.pair(&s.socket, s.address).await;
+        s.device.pair(&s.socket, &s.address).await;
         s.relay.oversized(kind);
         s.machine.restart();
         until(message, async || {
@@ -542,7 +545,7 @@ async fn oversized_membership_and_inventory_end_the_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_inventory_followed_by_failure_does_not_reset_the_retry_delay() {
     let mut s = setup().await;
-    s.device.pair(&s.socket, s.address).await;
+    s.device.pair(&s.socket, &s.address).await;
     assert!(s.machine.stop().0.success());
     s.relay.offline(true);
     s.machine.start();
@@ -573,7 +576,7 @@ async fn an_inventory_followed_by_failure_does_not_reset_the_retry_delay() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_healthy_idle_copy_check_resets_the_retry_delay() {
     let mut s = setup().await;
-    s.device.pair(&s.socket, s.address).await;
+    s.device.pair(&s.socket, &s.address).await;
     s.relay.close_for(Some(Kind::Confirm));
     let confirms = s.relay.count(Kind::Confirm);
     s.device.change(Edit::Refresh).await;
@@ -644,7 +647,7 @@ async fn a_disconnected_pairing_wait_stops_until_reopened() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deletion_stays_noted_until_the_server_did_it() {
     let mut s = setup().await;
-    let daemon = s.device.pair(&s.socket, s.address).await;
+    let daemon = s.device.pair(&s.socket, &s.address).await;
     let id = s.machine.start_session("say hello");
     s.machine.wait_for(&id, SessionState::Ready);
     copied(&mut s, &daemon, &id).await;
@@ -686,7 +689,7 @@ async fn a_deletion_stays_noted_until_the_server_did_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_daemon_looks_at_all_sessions_only_once() {
     let mut s = setup().await;
-    let daemon = s.device.pair(&s.socket, s.address).await;
+    let daemon = s.device.pair(&s.socket, &s.address).await;
     assert!(s.machine.stop().0.success());
     s.machine.start_and_die_at("remote/full-look:2");
     s.machine.wait_until_answers();
@@ -701,7 +704,7 @@ async fn an_idle_daemon_looks_at_all_sessions_only_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_of_a_finished_command_stays_on_the_machine() {
     let mut s = setup().await;
-    let daemon = s.device.pair(&s.socket, s.address).await;
+    let daemon = s.device.pair(&s.socket, &s.address).await;
     let mut unknown = s.machine.new_session(PRIVATE_TEXT);
     unknown.project = "unknown-violet-project".into();
     let say = Request::Say {

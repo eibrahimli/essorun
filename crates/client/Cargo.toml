@@ -32,9 +32,10 @@ tokio = { workspace = true, features = ["net"] }
 [dev-dependencies]
 essorun-daemon = { path = "../daemon" }
 essorun-fake-agent.workspace = true
-essorun-server = { path = "../server" }
+essorun-server = { path = "../server", features = ["test-frames"] }
 nix.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 essorun-client = { path = ".", features = ["test-keychain"] }

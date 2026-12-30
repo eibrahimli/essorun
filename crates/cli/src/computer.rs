@@ -18,7 +18,7 @@ use crate::{
 };
 
 pub async fn setup(args: Setup) -> Result<()> {
-    args.server.require_plain().map_err(Trouble::text)?;
+    args.server.require_keys().map_err(Trouble::text)?;
     require_terminal()?;
     let mut computer = Computer::find()?;
     if args.join && computer.confirming_join(&args.server) {

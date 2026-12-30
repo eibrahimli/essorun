@@ -418,6 +418,11 @@ impl RemoteMachine {
                 }
                 loop {
                     let frame = current.peer.receive().await.map_err(before)?;
+                    if frame.kind == Kind::DoorKey {
+                        computer
+                            .save_door(&current.id, &current.peer)
+                            .map_err(before)?;
+                    }
                     if self.copy_changed(&frame, session)? {
                         break;
                     }
@@ -696,15 +701,31 @@ impl Following {
             if !more {
                 while !change.ready() {
                     tokio::select! {
-                        frame = news.receive() => self.news(&frame.map_err(before)?, &mut change)?,
+                        frame = news.receive() => {
+                            let frame = frame.map_err(before)?;
+                            if frame.kind == Kind::DoorKey {
+                                self.computer.save_door(&read.id, &news).map_err(before)?;
+                            }
+                            self.news(&frame, &mut change)?;
+                        }
                         // Keep the idle read connection answering heartbeats too.
-                        frame = read.peer.receive() => { frame.map_err(before)?; },
+                        frame = read.peer.receive() => {
+                            if frame.map_err(before)?.kind == Kind::DoorKey {
+                                self.computer.save_door(&read.id, &read.peer).map_err(before)?;
+                            }
+                        }
                     }
                 }
             }
             for _ in 0..limits::CLIENT_NEWS {
                 match tokio::time::timeout(std::time::Duration::ZERO, news.receive()).await {
-                    Ok(frame) => self.news(&frame.map_err(before)?, &mut change)?,
+                    Ok(frame) => {
+                        let frame = frame.map_err(before)?;
+                        if frame.kind == Kind::DoorKey {
+                            self.computer.save_door(&read.id, &news).map_err(before)?;
+                        }
+                        self.news(&frame, &mut change)?;
+                    }
                     Err(_) => break,
                 }
             }

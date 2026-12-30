@@ -142,7 +142,7 @@ impl Computer {
         name: Name,
     ) -> Result<ComputerOffer, Error> {
         let address = address.into();
-        address.require_plain()?;
+        address.require_keys()?;
         let _mutation = self.vault.mutation()?;
         if !self.joining().is_some_and(|(saved, _)| saved == &address) {
             self.check_address(&address)?;
@@ -178,6 +178,7 @@ impl Computer {
                 };
                 let draft = Join {
                     candidate: Profile {
+                        door_revision: 0,
                         id,
                         address,
                         keys: keys.to_secret_bytes().to_vec(),

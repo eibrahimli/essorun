@@ -23,6 +23,25 @@ pub const RECENT: usize = 8;
 pub const RECENT_PER_SIGNER: usize = 2;
 pub const RECENT_ADDRESSES: usize = 128;
 pub const RECENT_LIFE: Duration = Duration::from_secs(10 * 60);
+// 512 first messages + 16 shared logins + 8 recent logins + 4 + 4 without
+// a door token + 64 signed in = 608 remote sockets, including evictions
+// still closing. With 4 local clients, 2 listeners and 1 in accept, the
+// socket budget is 615. This leaves 409 of 1024 descriptors for SQLite
+// (database, WAL, SHM and temporary files), the directory lock, and the runtime.
+pub const FIRST_TOTAL: usize = 512;
+pub const FIRST_RECENT: usize = 16;
+pub const FIRST_MESSAGES: usize = FIRST_TOTAL - FIRST_RECENT;
+pub const FIRST_RECENT_PER_GROUP: usize = 8;
+pub const FIRST_PER_GROUP: usize = 48;
+pub const FIRST_PER_GROUP_BUSY: usize = 4;
+pub const FIRST_PER_PRIVATE_PREFIX: usize = FIRST_TOTAL / 4;
+pub const NO_DOOR: usize = 4;
+pub const NO_DOOR_RECENT: usize = 4;
+pub const REMOTE_CONNECTIONS: usize =
+    FIRST_TOTAL + UNKNOWN + RECENT + NO_DOOR + NO_DOOR_RECENT + KNOWN_CONNECTIONS;
+pub const NO_DOOR_PER_GROUP: usize = 2;
+pub const NO_DOOR_OPENS: Rate = Rate::per_second(8, 8);
+pub const NO_DOOR_LOGIN: Duration = Duration::from_secs(3);
 /// Give a newcomer time for a round trip and proof before another can evict it.
 pub const LOGIN_GRACE: Duration = Duration::from_secs(2);
 /// Leave time to send a large setup frame on a slow link.
@@ -167,6 +186,6 @@ pub const CLEANUP_RETRY: Duration = Duration::from_secs(1);
 /// On a busy disk, fail a competing SQLite write within one heartbeat.
 pub const DB_WAIT: Duration = Duration::from_secs(2);
 /// Local administration only needs a verb or short consent.
-pub const ADMIN_LINE: usize = 64;
+pub const ADMIN_LINE: usize = 272;
 /// An administrator may inspect status while a start is waiting for consent.
 pub const ADMIN_CONNECTIONS: usize = 4;

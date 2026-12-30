@@ -56,29 +56,33 @@ async fn a_cancelled_read_can_continue_but_a_cut_frame_fails() {
 }
 
 #[test]
-fn login_proof_names_challenge_version_and_called_address() {
+fn login_proof_names_challenge_version_server_and_connection() {
     let key = SigningKey::random();
-    let address = "127.0.0.1:8000".parse().unwrap();
+    let binding = login::Binding {
+        public_key: &[1; 44],
+        exporter: [2; 32],
+    };
     let challenge = [42; 32];
-    let proof = login::prove(&key, &challenge, login::VERSION, address);
+    let proof = login::prove(&key, &challenge, login::VERSION, &binding);
     assert_eq!(
-        login::check(&proof, &challenge, login::VERSION, address).unwrap(),
+        login::check(&proof, &challenge, login::VERSION, &binding).unwrap(),
         key.signer()
     );
-    assert!(login::check(&proof, &[43; 32], login::VERSION, address).is_err());
-    assert!(login::check(&proof, &challenge, login::VERSION + 1, address).is_err());
-    assert!(
-        login::check(
-            &proof,
-            &challenge,
-            login::VERSION,
-            "127.0.0.1:8001".parse().unwrap()
-        )
-        .is_err()
-    );
+    assert!(login::check(&proof, &[43; 32], login::VERSION, &binding).is_err());
+    assert!(login::check(&proof, &challenge, login::VERSION + 1, &binding).is_err());
+    let other_server = login::Binding {
+        public_key: &[3; 44],
+        ..binding
+    };
+    assert!(login::check(&proof, &challenge, login::VERSION, &other_server).is_err());
+    let other_stream = login::Binding {
+        exporter: [4; 32],
+        ..binding
+    };
+    assert!(login::check(&proof, &challenge, login::VERSION, &other_stream).is_err());
     let mut changed = proof;
     changed[32] ^= 1;
-    assert!(login::check(&changed, &challenge, login::VERSION, address).is_err());
+    assert!(login::check(&changed, &challenge, login::VERSION, &binding).is_err());
 }
 
 #[test]
@@ -169,29 +173,10 @@ fn too_many_distinct_news_marks_are_refused() {
 async fn heartbeats_do_not_keep_an_unanswered_request_alive() {
     use essorun_connection::Client;
     use std::time::Duration;
-    use tokio::{
-        net::TcpListener,
-        time::{Instant, sleep, timeout},
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let peer = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (input, mut output) = stream.into_split();
+    use tokio::time::{Instant, sleep, timeout};
+    let address = server(1, |stream| async move {
+        let (input, mut output) = tokio::io::split(stream);
         let mut reader = Reader::new(input);
-        write(
-            &mut output,
-            &Frame::new(
-                Kind::Challenge,
-                [&login::VERSION.to_be_bytes()[..], &[0; 32]].concat(),
-            ),
-        )
-        .await
-        .unwrap();
-        reader.read(State::Small).await.unwrap();
-        write(&mut output, &Frame::new(Kind::Identity, vec![1]))
-            .await
-            .unwrap();
         assert_eq!(reader.read(State::Member).await.unwrap().kind, Kind::Begin);
         loop {
             sleep(Duration::from_secs(5)).await;
@@ -199,7 +184,8 @@ async fn heartbeats_do_not_keep_an_unanswered_request_alive() {
                 break;
             }
         }
-    });
+    })
+    .await;
     let mut client = Client::connect(address, &SigningKey::random())
         .await
         .unwrap();
@@ -218,25 +204,44 @@ async fn heartbeats_do_not_keep_an_unanswered_request_alive() {
             .contains("outcome is not known")
     );
     assert!(start.elapsed() >= Duration::from_secs(60));
-    peer.abort();
 }
 
 /// Lets one client log in, and then does what `then` says.
-async fn server<F, W>(role: u8, then: F) -> std::net::SocketAddr
+async fn server<F, W>(role: u8, then: F) -> essorun_core::address::ServerAddress
 where
-    F: FnOnce(tokio::net::TcpStream) -> W + Send + 'static,
+    F: FnOnce(tokio_rustls::server::TlsStream<tokio::net::TcpStream>) -> W + Send + 'static,
     W: Future<Output = ()> + Send,
 {
+    use essorun_connection::{Role, door::DoorUpdate, tls};
+    use essorun_core::address::{DoorKey, ServerAddress};
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let (config, public) = tls::server_config(&tls::generate_private_key().unwrap()).unwrap();
+    let door = DoorKey::random();
+    let address = ServerAddress::from(listener.local_addr().unwrap())
+        .with_keys(tls::fingerprint(&public), door.clone());
     tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = tokio_rustls::TlsAcceptor::from(config)
+            .accept(stream)
+            .await
+            .unwrap();
         let hello = [&login::VERSION.to_be_bytes()[..], &[7; 32]].concat();
         write(&mut stream, &Frame::new(Kind::Challenge, hello))
             .await
             .unwrap();
         Reader::new(&mut stream).read(State::Small).await.unwrap();
-        write(&mut stream, &Frame::new(Kind::Identity, vec![role]))
+        let mut identity = vec![role];
+        if matches!(Role::try_from(role).unwrap(), Role::Device | Role::Machine) {
+            identity.extend(
+                DoorUpdate {
+                    revision: 1,
+                    key: door,
+                }
+                .to_bytes(),
+            );
+        }
+        write(&mut stream, &Frame::new(Kind::Identity, identity))
             .await
             .unwrap();
         then(stream).await;

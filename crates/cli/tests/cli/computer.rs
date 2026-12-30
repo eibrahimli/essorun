@@ -9,13 +9,14 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use essorun_connection::{Frame, Kind, Reader, Role, State, write};
+use essorun_connection::{Frame, Kind, Reader, State, write};
+use essorun_core::address::ServerAddress;
 use nix::poll::{PollFd, PollFlags, poll};
 
 use crate::machine::{Machine, eventually};
@@ -45,15 +46,10 @@ fn server_process() {
             } else {
                 config
             };
-            let config = if let Ok(relay) = std::env::var("ESSORUN_COMPUTER_TEST_RELAY") {
-                config.through_test_relay(relay.parse().unwrap())
-            } else {
-                config
-            };
             let server = essorun_server::Server::bind(config).await.unwrap();
             std::fs::write(
                 folder.join("address"),
-                server.address().unwrap().to_string(),
+                server.address().unwrap().to_secret_text().as_bytes(),
             )
             .unwrap();
             server.run().await.unwrap();
@@ -73,29 +69,14 @@ struct Relay {
     address: SocketAddr,
     loss: Arc<AtomicU8>,
     gate: Arc<AtomicU8>,
-    upstream: Arc<OnceLock<SocketAddr>>,
     offers: Arc<Mutex<Vec<Vec<u8>>>>,
     wire: Arc<Mutex<Vec<Vec<u8>>>>,
     _runtime: tokio::runtime::Runtime,
 }
 
 impl Relay {
-    fn start(server: SocketAddr) -> Self {
-        let relay = Self::waiting();
-        relay.upstream.set(server).unwrap();
-        relay
-    }
-
-    fn waiting() -> Self {
-        Self::waiting_with_words_delay(Duration::ZERO)
-    }
-
-    fn waiting_with_words_delay(words_delay: Duration) -> Self {
-        use tokio::{
-            net::{TcpListener, TcpStream},
-            sync::Mutex as AsyncMutex,
-            task::JoinSet,
-        };
+    fn start(folder: &Path, backend: SocketAddr) -> Self {
+        use tokio::{net::TcpListener, sync::Mutex as AsyncMutex, task::JoinSet};
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -107,11 +88,11 @@ impl Relay {
         let address = listen.local_addr().unwrap();
         let loss = Arc::new(AtomicU8::new(0));
         let gate = Arc::new(AtomicU8::new(0));
-        let upstream = Arc::new(OnceLock::new());
         let offers = Arc::new(Mutex::new(Vec::new()));
         let wire = Arc::new(Mutex::new(Vec::new()));
         let (fault, capture) = (loss.clone(), wire.clone());
-        let (target, selected) = (upstream.clone(), gate.clone());
+        let selected = gate.clone();
+        let folder = folder.to_owned();
         let seen_offers = offers.clone();
         runtime.spawn(async move {
             let mut peers = JoinSet::new();
@@ -119,12 +100,12 @@ impl Relay {
                 tokio::select! {
                     accepted = listen.accept() => {
                         let (client, _) = accepted.unwrap();
-                        let server = *target.get().unwrap();
+                        let folder = folder.clone();
                         let (fault, capture) = (fault.clone(), capture.clone());
                         let selected = selected.clone();
                         let seen_offers = seen_offers.clone();
                         peers.spawn(async move {
-                            let Ok(server) = TcpStream::connect(server).await else { return };
+                            let _ = essorun_server::test_frames::relay(&folder, client, backend, async move |client, server| {
                             let (from_machine, to_machine) = client.into_split();
                             let (from_server, mut to_server) = server.into_split();
                             let to_machine = AsyncMutex::new(to_machine);
@@ -149,9 +130,6 @@ impl Relay {
                                     let mut from_server = Reader::new(from_server);
                                     while let Ok(frame) = from_server.read(State::Member).await {
                                         capture.lock().unwrap().push(frame.body.clone());
-                                        if !words_delay.is_zero() && frame.kind == Kind::Identity && frame.body == [Role::Words as u8] {
-                                            tokio::time::sleep(words_delay).await;
-                                        }
                                         if frame.kind.is_reply() && gated.swap(false, Ordering::SeqCst) {
                                             assert_eq!(frame.kind, Kind::Ok);
                                             selected.store(u8::MAX, Ordering::SeqCst);
@@ -161,6 +139,7 @@ impl Relay {
                                     }
                                 } => {},
                             }
+                            }).await;
                         });
                     }
                     _ = peers.join_next(), if !peers.is_empty() => {}
@@ -171,7 +150,6 @@ impl Relay {
             address,
             loss,
             gate,
-            upstream,
             offers,
             wire,
             _runtime: runtime,
@@ -208,15 +186,6 @@ fn contains_text(bytes: &[u8], text: &str) -> bool {
 }
 
 fn server(folder: &Path, listen: Option<&str>, restore: bool) -> (Process, String) {
-    server_with_relay(folder, listen, restore, None)
-}
-
-fn server_with_relay(
-    folder: &Path,
-    listen: Option<&str>,
-    restore: bool,
-    relay: Option<SocketAddr>,
-) -> (Process, String) {
     match std::fs::remove_file(folder.join("address")) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -228,29 +197,72 @@ fn server_with_relay(
         .env("ESSORUN_COMPUTER_TEST_SERVER", folder)
         .env_remove("ESSORUN_COMPUTER_TEST_ADDRESS")
         .env_remove("ESSORUN_COMPUTER_TEST_BACKUP")
-        .env_remove("ESSORUN_COMPUTER_TEST_RELAY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(address) = listen {
-        command.env("ESSORUN_COMPUTER_TEST_ADDRESS", address);
+        command.env("ESSORUN_COMPUTER_TEST_ADDRESS", target(address).to_string());
     }
     if restore {
         command.env("ESSORUN_COMPUTER_TEST_BACKUP", "1");
     }
-    if let Some(relay) = relay {
-        command.env("ESSORUN_COMPUTER_TEST_RELAY", relay.to_string());
-    }
     let child = Process(command.spawn().unwrap());
-    let address: SocketAddr = eventually("the server address", || {
+    let address: ServerAddress = eventually("the server address", || {
         std::fs::read_to_string(folder.join("address"))
             .ok()?
             .parse()
             .ok()
     });
-    (child, address.to_string())
+    (child, address.to_secret_text().to_string())
 }
 
+fn target(address: &str) -> SocketAddr {
+    address.parse::<ServerAddress>().unwrap().socket().unwrap()
+}
+
+fn with_endpoint(address: &str, endpoint: &str) -> String {
+    let saved: ServerAddress = address.parse().unwrap();
+    let (pin, door) = saved.require_keys().unwrap();
+    endpoint
+        .parse::<ServerAddress>()
+        .unwrap()
+        .with_keys(*pin, door.clone())
+        .to_secret_text()
+        .to_string()
+}
+
+struct PortForward {
+    address: SocketAddr,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl PortForward {
+    fn start(backend: SocketAddr) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        runtime.spawn(async move {
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    if let Ok(mut server) = tokio::net::TcpStream::connect(backend).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    }
+                });
+            }
+        });
+        Self {
+            address,
+            _runtime: runtime,
+        }
+    }
+}
 fn stopped_backup(folder: &Path, backup: &Path) {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
@@ -337,6 +349,16 @@ fn admin(folder: &Path, command: &str) -> BufReader<UnixStream> {
         .unwrap();
     let mut local = BufReader::new(socket);
     writeln!(local.get_mut(), "{command}").unwrap();
+    if command == "first-start" {
+        assert!(
+            server_line(&mut local)
+                .trim_end()
+                .parse::<ServerAddress>()
+                .unwrap()
+                .keys()
+                .is_some()
+        );
+    }
     assert!(server_line(&mut local).contains("Waiting for a device"));
     local
 }
@@ -419,7 +441,7 @@ fn pair_computer(owner: &Machine, joining: &mut Terminal) {
 }
 
 #[test]
-fn keyed_server_lines_are_refused_without_showing_the_keys() {
+fn old_or_malformed_server_lines_are_refused_without_showing_the_keys() {
     use essorun_core::address::{DoorKey, ServerAddress, ServerKey};
 
     let machine = Machine::running();
@@ -431,7 +453,7 @@ fn keyed_server_lines_are_refused_without_showing_the_keys() {
     let door = line.rsplit_once('/').unwrap().1;
     let malformed = format!("{}/extra", line.as_str());
     for (given, message) in [
-        (line.as_str(), "does not support server addresses with keys"),
+        ("localhost:7443", "essorun-server address"),
         (malformed.as_str(), "server key and a door key"),
     ] {
         for command in ["setup", "pair"] {
@@ -459,8 +481,8 @@ fn setup_pair_and_list_by_server_name() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
     let (_server, address) = server(&folder, None, false);
-    let port = address.parse::<SocketAddr>().unwrap().port();
-    let address = format!("localhost:{port}");
+    let port = target(&address).port();
+    let address = with_endpoint(&address, &format!("localhost:{port}"));
     let owner = Machine::computer();
     let runner = Machine::running();
     let mut local = admin(&folder, "first-start");
@@ -575,7 +597,7 @@ fn a_saved_late_answer_runs_once_and_a_second_computer_sees_it() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
     let (_server, address) = server(&folder, None, false);
-    let relay = Relay::start(address.parse().unwrap());
+    let relay = Relay::start(&folder, target(&address));
     let owner = Machine::computer();
     let guest = Machine::computer();
     let mut runner = Machine::new();
@@ -801,7 +823,7 @@ fn check_lost_answers(rounds: std::ops::Range<u8>) {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
     let (_server, address) = server(&folder, None, false);
-    let relay = Relay::start(address.parse().unwrap());
+    let relay = Relay::start(&folder, target(&address));
     let computer = Machine::computer();
     let mut runner = Machine::new();
     runner.start_through(relay.address);
@@ -990,7 +1012,7 @@ fn first_start_pair_remove_and_get_back_in() {
     let folder = root.path().join("server");
     let (running, address) = server(&folder, None, false);
     let computer = Machine::computer();
-    let proxy = Relay::start(address.parse().unwrap());
+    let proxy = Relay::start(&folder, target(&address));
     let mut runner = Machine::new();
     runner.start_through(proxy.address);
     runner.essorun(&["project", "add", "my-app"]).good();
@@ -1583,11 +1605,9 @@ fn first_start_pair_remove_and_get_back_in() {
 fn recovery_by_name_reads_a_lost_machine_from_its_previous_list() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
-    // Add network delay to the real server's pause for the recovery login.
-    let relay = Relay::waiting_with_words_delay(Duration::from_millis(500));
-    let (_server, backend) = server_with_relay(&folder, None, false, Some(relay.address));
-    relay.upstream.set(backend.parse().unwrap()).unwrap();
-    let address = relay.address.to_string();
+    let (_server, backend) = server(&folder, None, false);
+    let relay = PortForward::start(target(&backend));
+    let address = with_endpoint(&backend, &relay.address.to_string());
     let computer = Machine::computer();
     let runner = Machine::running();
     let mut local = admin(&folder, "first-start");
@@ -1609,7 +1629,7 @@ fn recovery_by_name_reads_a_lost_machine_from_its_previous_list() {
     drop((runner, computer));
     let recovered = Machine::computer();
     let mut local = admin(&folder, "new-start");
-    let address = format!("localhost:{}", relay.address.port());
+    let address = with_endpoint(&backend, &format!("localhost:{}", relay.address.port()));
     let mut setup = Terminal::run(&recovered, &["setup", "--server", &address, "--with-words"]);
     setup.through("Enter your 24 recovery words. ");
     setup.send(&words);
@@ -1752,8 +1772,8 @@ fn moving_address_requires_agreement_and_keeps_the_old_profile_until_success() {
 
     let (_running, moved) = server(&folder, None, false);
     assert_ne!(address, moved);
-    let port = moved.parse::<SocketAddr>().unwrap().port();
-    let moved = format!("localhost:{port}");
+    let port = target(&moved).port();
+    let moved = with_endpoint(&moved, &format!("localhost:{port}"));
     let mut move_address = Terminal::run(&computer, &["setup", "--server", &moved]);
     move_address
         .through("The server shows your signed list. Use this address? Type yes to continue. ");
@@ -1830,10 +1850,9 @@ fn a_saved_first_start_can_be_forgotten_after_another_computer_wins() {
 fn killed_membership_tool_keeps_the_same_offer_and_changes() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
-    let relay = Relay::waiting();
-    let (_server, backend) = server_with_relay(&folder, None, false, Some(relay.address));
-    relay.upstream.set(backend.parse().unwrap()).unwrap();
-    let address = relay.address.to_string();
+    let (_server, backend) = server(&folder, None, false);
+    let relay = Relay::start(&folder, target(&backend));
+    let address = with_endpoint(&backend, &relay.address.to_string());
     let owner = Machine::computer();
     let guest = Machine::computer();
     let mut local = admin(&folder, "first-start");

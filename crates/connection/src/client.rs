@@ -6,19 +6,20 @@ use std::{
 };
 
 use essorun_core::{
-    address::ServerAddress, keys::SigningKey, members::Change, recovery::RecoveryKey,
+    address::{DoorKey, ServerAddress, ServerKey},
+    keys::SigningKey,
+    members::Change,
+    recovery::RecoveryKey,
 };
 use tokio::{
-    net::{
-        TcpStream, lookup_host,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-    },
+    io::{ReadHalf, WriteHalf, split},
+    net::{TcpStream, lookup_host},
     time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 
 use crate::{
-    Error, Fields, Frame, Kind, News, Problem, Reader, Role, State, limits, login, write,
-    write_part,
+    Error, Fields, Frame, Kind, News, Problem, Reader, Role, State, door::DoorUpdate, limits,
+    login, tls, write, write_part,
 };
 
 #[cfg(test)]
@@ -37,9 +38,12 @@ const EARLY_TRY_TIME: Duration = Duration::from_secs(4);
 /// One connection. Drive `receive` while idle to answer heartbeats and get news.
 /// When a request is interrupted, reconnect and check its outcome before retrying.
 pub struct Client {
-    read: Option<Reader<OwnedReadHalf>>,
-    write: Option<OwnedWriteHalf>,
+    read: Option<Reader<ReadHalf<tls::ClientStream>>>,
+    write: Option<WriteHalf<tls::ClientStream>>,
     role: Role,
+    server_key: ServerKey,
+    door: Option<DoorUpdate>,
+    door_changed: bool,
     state: State,
     last_write: Instant,
     waiting: bool,
@@ -73,10 +77,17 @@ impl Client {
         proxy: Option<SocketAddr>,
         lookup: impl AsyncFnOnce(&str, u16) -> io::Result<Vec<SocketAddr>>,
     ) -> Result<Self, Error> {
-        address.require_plain()?;
+        let (pin, door) = address.require_keys()?;
         let deadline = Instant::now() + limits::LOGIN;
         if let Some(called) = address.socket() {
-            return Self::dial(called, proxy, key, deadline, deadline).await;
+            return Self::dial(
+                proxy.unwrap_or(called),
+                (*pin, door),
+                key,
+                deadline,
+                deadline,
+            )
+            .await;
         }
         let (host, port) = address
             .host_name()
@@ -121,9 +132,22 @@ impl Client {
                 let share = EARLY_TRY_TIME.min((deadline - now) / candidates);
                 (now + TCP_TRY_TIME.min(share / 3), now + share)
             };
-            match Self::dial(called, proxy, key, connect_by, login_by).await {
+            match Self::dial(
+                proxy.unwrap_or(called),
+                (*pin, door),
+                key,
+                connect_by,
+                login_by,
+            )
+            .await
+            {
                 Ok(client) => return Ok(client),
-                Err(error @ (Error::OlderClient | Error::OlderServer | Error::WrongWords)) => {
+                Err(
+                    error @ (Error::OlderClient
+                    | Error::OlderServer
+                    | Error::ServerKeyMismatch
+                    | Error::RemovalNotice),
+                ) => {
                     return Err(error);
                 }
                 Err(error) => result = error,
@@ -133,39 +157,56 @@ impl Client {
     }
 
     async fn dial(
-        called: SocketAddr,
-        proxy: Option<SocketAddr>,
+        endpoint: SocketAddr,
+        server: (ServerKey, &DoorKey),
         key: &SigningKey,
         connect_by: Instant,
         login_by: Instant,
     ) -> Result<Self, Error> {
-        let stream = timeout_at(connect_by, TcpStream::connect(proxy.unwrap_or(called)))
+        let stream = timeout_at(connect_by, TcpStream::connect(endpoint))
             .await
             .map_err(|_| Error::Timeout)??;
-        timeout_at(login_by, Self::login(stream, called, key))
+        timeout_at(login_by, Self::login(stream, server, key))
             .await
             .map_err(|_| Error::Timeout)?
     }
 
-    /// Authenticate on an open stream. Use the configured server endpoint as
-    /// the called address, including when a relay carries the TCP connection.
+    /// Authenticate on an open TCP stream, using the pin and door key from
+    /// the configured address even if the stream crosses a port forward.
     pub async fn authenticate(
         stream: TcpStream,
-        address: SocketAddr,
+        address: impl Into<ServerAddress>,
         key: &SigningKey,
     ) -> Result<Self, Error> {
-        timeout(limits::LOGIN, Self::login(stream, address, key))
+        let address = address.into();
+        let (pin, door) = address.require_keys()?;
+        timeout(limits::LOGIN, Self::login(stream, (*pin, door), key))
             .await
             .map_err(|_| Error::Timeout)?
     }
 
     async fn login(
         stream: TcpStream,
-        address: SocketAddr,
+        (pin, door): (ServerKey, &DoorKey),
         key: &SigningKey,
     ) -> Result<Self, Error> {
         stream.set_nodelay(true)?;
-        let (read, mut send) = stream.into_split();
+        let stream = tls::connect(stream, pin, door).await?;
+        let connection = stream.get_ref().1;
+        let public = connection
+            .peer_certificates()
+            .and_then(|keys| keys.first())
+            .ok_or(Error::Invalid)?
+            .as_ref()
+            .to_vec();
+        let exporter = connection
+            .export_keying_material([0; 32], tls::EXPORTER, None)
+            .map_err(io::Error::other)?;
+        let binding = login::Binding {
+            public_key: &public,
+            exporter,
+        };
+        let (read, mut send) = split(stream);
         let mut read = Reader::new(read);
         let challenge = read.read(State::Small).await?;
         if challenge.kind != Kind::Challenge {
@@ -177,15 +218,27 @@ impl Client {
         let random = fields.array()?;
         fields.end()?;
         let mut proof = version.to_be_bytes().to_vec();
-        proof.extend_from_slice(&login::prove(key, &random, version, address));
+        proof.extend_from_slice(&login::prove(key, &random, version, &binding));
         write(&mut send, &Frame::new(Kind::Proof, proof)).await?;
         let reply = read.read(State::Small).await?;
-        let role = match (reply.kind, reply.body.as_slice()) {
-            (Kind::Identity, [role]) => Role::try_from(*role)?,
+        let (role, door) = match (reply.kind, reply.body.as_slice()) {
+            (Kind::Identity, [role, rest @ ..]) => {
+                let role = Role::try_from(*role)?;
+                let door = if matches!(role, Role::Device | Role::Machine) {
+                    Some(DoorUpdate::from_bytes(rest)?)
+                } else {
+                    if !rest.is_empty() {
+                        return Err(Error::Invalid);
+                    }
+                    None
+                };
+                (role, door)
+            }
             (Kind::Error, [problem]) => {
                 return Err(match Problem::try_from(*problem)? {
                     Problem::OlderClient => Error::OlderClient,
                     Problem::OlderServer => Error::OlderServer,
+                    Problem::Removed => Error::RemovalNotice,
                     _ => Error::Invalid,
                 });
             }
@@ -195,6 +248,9 @@ impl Client {
             read: Some(read),
             write: Some(send),
             role,
+            server_key: pin,
+            door,
+            door_changed: false,
             state: match role {
                 Role::Unknown => State::Small,
                 Role::Machine | Role::Device => State::Member,
@@ -232,6 +288,24 @@ impl Client {
         self.role
     }
 
+    pub fn door_update(&self) -> Option<&DoorUpdate> {
+        self.door.as_ref()
+    }
+
+    pub fn server_key(&self) -> ServerKey {
+        self.server_key
+    }
+
+    fn notice_door(door: &mut Option<DoorUpdate>, frame: &Frame) -> Result<bool, Error> {
+        let update = DoorUpdate::from_bytes(&frame.body)?;
+        let before = door.as_ref().ok_or(Error::Invalid)?;
+        if update.revision > before.revision {
+            *door = Some(update);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     async fn flush_heartbeat(&mut self) -> Result<(), Error> {
         if let Some((header, used)) = self.heartbeat.as_mut() {
             write_part(self.write.as_mut().ok_or(Error::Invalid)?, header, used).await?;
@@ -258,6 +332,11 @@ impl Client {
             match frame.kind {
                 Kind::Ping => self.heartbeat(Kind::Pong),
                 Kind::Pong => {}
+                Kind::DoorKey => {
+                    if Self::notice_door(&mut self.door, &frame)? {
+                        return Ok(Frame::empty(Kind::DoorKey));
+                    }
+                }
                 _ => return Ok(frame),
             }
         }
@@ -271,6 +350,9 @@ impl Client {
     /// What came before the connection ended is still handed out, and then the
     /// error. So nobody loses a command or an answer that was already here.
     pub async fn receive(&mut self) -> Result<Frame, Error> {
+        if std::mem::take(&mut self.door_changed) {
+            return Ok(Frame::empty(Kind::DoorKey));
+        }
         if let Some(frame) = self.reliable.pop_front() {
             self.reliable_bytes -= frame.wire_len();
             return Ok(frame);
@@ -359,6 +441,9 @@ impl Client {
             match frame.kind {
                 Kind::Ping => self.heartbeat = Some(([0, 0, 0, 1, Kind::Pong as u8], 0)),
                 Kind::Pong => {}
+                Kind::DoorKey => {
+                    self.door_changed |= Self::notice_door(&mut self.door, &frame)?;
+                }
                 _ if frame.kind.is_reply() && reply.is_none() => reply = Some(frame),
                 _ => remember(
                     &mut self.news,
@@ -377,6 +462,10 @@ impl Client {
             let frame = self.incoming(Some(deadline)).await?;
             if frame.kind.is_reply() {
                 return Ok(frame);
+            }
+            if frame.kind == Kind::DoorKey {
+                self.door_changed = true;
+                continue;
             }
             remember(
                 &mut self.news,

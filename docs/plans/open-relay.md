@@ -128,7 +128,7 @@ After restoring a database, keep network access closed until the administrator h
 
 **What an address touches today:** `setup`, `pair`, `--join`, saved computer profiles and daemon pairings, status, messages and login. Old addresses have neither key. Keep them working in pull request 3. Once the locked connection is required, ask for the new line before connecting.
 
-**Library:** `rustls`. Its first outside review was in [2020](https://cure53.de/pentest-report_rustls.pdf) and found only small things. It gets security repairs several times a year, so updates matter. It is a new library, so decision [0032](../decisions/0032-encryption-library.md) gets an addition. To check in pull request 4: a bare server key without a certificate, the size of the program, and the build on the Mac and Android.
+**Library:** `rustls`. Its first outside review was in [2020](https://cure53.de/pentest-report_rustls.pdf) and found only small things. It gets security repairs several times a year, so updates matter. See [Security](../security.md#were-the-libraries-checked-by-others) for the library and its provider. To check in pull request 4: a bare server key without a certificate, the size of the program, and the build on the Mac and Android.
 
 ### Options
 
@@ -226,7 +226,8 @@ So keep the private network installed for at least two weeks.
 | 1. Decision and plan | This page |
 | 2. Limits | Built in pull request 34. A flood from 16 or more networks can still keep out a device that was not connected lately. See the [door key](#the-door-key) |
 | 3. Addresses | Names and IPv6 work on the private network. The stores can keep a full line with keys. Connections with keys need step 4 |
-| 4 to 8 | Not started |
+| 4. Locked connection | Built on the locked connection branch. The Linux server, CLI and daemon checks passed. The strict review is pending |
+| 5 to 8 | Not started |
 
 ## Not checked
 
