@@ -11,7 +11,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0005](0005-rust-server-and-daemon.md) | Rust for the server and daemon | Fast, with low memory use |
 | [0006](0006-gpui-desktop-app.md) | GPUI for the desktop app | Rust on the Mac, drawn by the graphics card |
 | [0007](0007-native-phone-apps.md) | Native phone apps with a shared core | Android first, iPhone later |
-| [0008](0008-private-server.md) | Your own server, on a private network | No public address and no hosted service |
+| [0008](0008-private-server.md) | Your own server, on a private network | Replaced by 0082 |
 | [0009](0009-daemon-runs-jobs.md) | The daemon keeps the schedule | Jobs start even when the server is off |
 | [0010](0010-sqlite.md) | SQLite for storage | One file, no extra program |
 | [0011](0011-one-workspace-per-session.md) | Each session has its own workspace | Replaced by [0057](0057-new-worktree-checkbox.md) |
@@ -47,6 +47,9 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0074](0074-yolo-on-a-computer.md) | YOLO on a computer starts only from a computer | A phone cannot get the keys of a computer that way |
 | [0075](0075-a-new-start-needs-the-password.md) | A new start needs the administrator's password | An agent on the machine of the server cannot allow one |
 | [0078](0078-a-question-waits-after-the-turn.md) | A question waits for the user, also after the agent has finished | A Yes that comes hours later still counts, and a hanging command still ends |
+| [0082](0082-a-server-on-the-internet.md) | Your own server can be reached from the internet | No other network program on any device. Not built yet |
+| [0083](0083-the-mac-key-without-a-question.md) | Essorun reads its key on the Mac without asking each time | A question at every command would be clicked away |
+| [0084](0084-a-phone-repairs-the-list-three-times-a-day.md) | A phone can repair the device list three times a day | A stolen phone cannot fill the list |
 
 ## The apps
 

@@ -31,7 +31,7 @@ A daemon also signs everything that it writes. So the server cannot make up an a
 
 ## Setting up
 
-1. Your VPS, phone and computer join the same private network.
+1. Your VPS, phone and computer join the same private network. It has to lock the connection itself, as WireGuard does. A normal home or office network does not, and there somebody in between could see who connects, delete copies on the server, or block a machine until it is paired again.
 2. Your first device creates the main key and shows the recovery key as 24 words.
 3. Setup ends only after you confirm that you saved the words.
 4. To add a machine, run `essorun pair` on it and scan the QR code with a connected device.
