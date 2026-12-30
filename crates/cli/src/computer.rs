@@ -6,7 +6,7 @@ use essorun_client::computer::{
     CheckedRecovery, Computer, EditOutcome, Error, Member, PendingEdit, PendingOperation,
     RecoveryCheck, StartMode, computer_name,
 };
-use essorun_core::devices::Kind;
+use essorun_core::{address::ServerAddress, devices::Kind};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -18,11 +18,11 @@ use crate::{
 };
 
 pub async fn setup(args: Setup) -> Result<()> {
-    args.server.require_keys().map_err(Trouble::text)?;
+    let server = server_line(args.server)?;
     require_terminal()?;
     let mut computer = Computer::find()?;
-    if args.join && computer.confirming_join(&args.server) {
-        if let Err(error) = computer.resume_join_confirmation(&args.server).await {
+    if args.join && computer.confirming_join(&server) {
+        if let Err(error) = computer.resume_join_confirmation(&server).await {
             return Err(Trouble::text(format!(
                 "{error}. To forget the saved confirmation, run essorun forget-pending"
             )));
@@ -32,11 +32,14 @@ pub async fn setup(args: Setup) -> Result<()> {
         return Ok(());
     }
     if let Some(waiting) = computer.waiting_start()? {
-        if waiting.address != args.server
+        if !waiting.address.same_server(&server)
             || args.join
             || (waiting.first && (args.new_start || args.with_words))
         {
             return Err(Error::PendingStart.into());
+        }
+        if waiting.address != server {
+            computer.use_start_address(&server)?;
         }
         match computer.check_start().await {
             Ok(true) => {
@@ -65,9 +68,9 @@ pub async fn setup(args: Setup) -> Result<()> {
     let continuing_join = args.join
         && computer
             .joining()
-            .is_some_and(|(address, _)| address == &args.server);
-    if computer.address().is_some_and(|old| old != &args.server) && !continuing_join {
-        let review = computer.review_address(&args.server).await?;
+            .is_some_and(|(address, _)| address.same_server(&server));
+    if computer.address().is_some_and(|old| old != &server) && !continuing_join {
+        let review = computer.review_address(&server).await?;
         if review.same_list() {
             let prompt = if review.older() {
                 "This server shows an older copy of your signed list. Keep your saved list and use this address? Type yes to continue. "
@@ -79,24 +82,32 @@ pub async fn setup(args: Setup) -> Result<()> {
             }
             computer.accept_address(review)?;
             screen::line("The server address was updated.");
-            return Ok(());
+            if !args.new_start && !args.with_words {
+                return Ok(());
+            }
+        } else {
+            let prompt = if args.new_start || args.with_words {
+                "Use this computer's saved keys to start again at this server? Type yes to continue. "
+            } else {
+                "This computer will lose its keys for the old server after setup or pairing on the new one. Type yes to continue. "
+            };
+            if !confirm(prompt) {
+                return Err(cancelled());
+            }
+            computer.accept_address(review)?;
         }
-        if !confirm(
-            "This computer will lose its keys for the old server after setup or pairing on the new one. Type yes to continue. ",
-        ) {
-            return Err(cancelled());
-        }
-        computer.accept_address(review)?;
     }
 
     let name = args.name.unwrap_or_else(|| {
         computer
             .joining()
-            .filter(|(server, _)| *server == &args.server)
+            .filter(|(saved, _)| saved.same_server(&server))
             .map_or_else(computer_name, |(_, name)| name.clone())
     });
     if args.join {
-        if computer.address() == Some(&args.server)
+        if computer
+            .address()
+            .is_some_and(|old| old.same_server(&server))
             && !continuing_join
             && !confirm(
                 "This computer is already paired with this server. Create a new pairing? Type yes to continue. ",
@@ -104,7 +115,7 @@ pub async fn setup(args: Setup) -> Result<()> {
         {
             return Err(cancelled());
         }
-        let offer = match computer.offer_computer(args.server, name).await {
+        let offer = match computer.offer_computer(server, name).await {
             Err(Error::OtherPairing) => {
                 screen::line("There is a saved pairing for another address or name.");
                 return ask_to_forget(&mut computer);
@@ -145,7 +156,7 @@ pub async fn setup(args: Setup) -> Result<()> {
         StartMode::First
     };
     let first = matches!(mode, StartMode::First);
-    let draft = computer.prepare_start(args.server, name, mode).await?;
+    let draft = computer.prepare_start(server, name, mode).await?;
     drop(old);
     if !draft.source_complete() {
         screen::line("Some older session keys or device names are missing.");
@@ -583,6 +594,22 @@ fn secret(prompt: &str) -> Result<Zeroizing<String>> {
     } else {
         Ok(answer)
     }
+}
+
+pub(crate) fn server_line(supplied: Option<ServerAddress>) -> Result<ServerAddress> {
+    let address = match supplied {
+        Some(address) => address,
+        None => {
+            require_terminal()?;
+            let _hidden = Mode::hidden().map_err(Trouble::text)?;
+            secret("Paste the server line: ")?
+                .trim()
+                .parse()
+                .map_err(Trouble::text)?
+        }
+    };
+    address.require_keys().map_err(Trouble::text)?;
+    Ok(address)
 }
 
 fn require_terminal() -> Result<()> {

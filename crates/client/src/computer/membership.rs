@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use essorun_connection::{Client, Fields, Frame, Kind, Page, Role};
 use essorun_core::{
     CannotLock, Refused,
+    address::ServerAddress,
     devices::{Agreement, DeviceList, Edit, Kind as MemberKind},
     id::Id,
     keys::{DeviceKeys, Signer},
@@ -93,20 +94,32 @@ enum Follow {
 
 impl Computer {
     pub(super) async fn current(&mut self) -> Result<Current, Error> {
-        self.follow_membership(true).await
+        self.follow_membership(None, true).await
     }
 
     pub(super) async fn read_current(&mut self) -> Result<Current, Error> {
         self.vault.reload()?;
-        self.follow_membership(false).await
+        self.follow_membership(None, false).await
     }
 
-    async fn follow_membership(&mut self, mutation: bool) -> Result<Current, Error> {
+    pub(super) async fn current_at(&mut self, address: &ServerAddress) -> Result<Current, Error> {
+        self.follow_membership(Some(address), true).await
+    }
+
+    async fn follow_membership(
+        &mut self,
+        address: Option<&ServerAddress>,
+        mutation: bool,
+    ) -> Result<Current, Error> {
         let profile = self.vault.state.active.as_ref().ok_or(Error::NotSetUp)?;
         if profile.blocked {
             return Err(Error::DifferentList);
         }
-        let peer = wire::connect(&profile.address, &profile.keys()?.signing).await?;
+        let peer = wire::connect(
+            address.unwrap_or(&profile.address),
+            &profile.keys()?.signing,
+        )
+        .await?;
         self.follow_on(peer, Follow::Login { mutation }).await
     }
 

@@ -56,7 +56,7 @@ contact the running server through a socket in that folder.
 | `essorun-server new-door-key` | Changes the door key and closes stranger connections that used the old one. Paired devices and machines receive the new key on their locked connection or at their next login. |
 | `essorun-server new-start` | Lets you review and approve a new list of devices. It keeps the locked session copies. |
 | `essorun-server restore` | Closes access after you bring back a database backup. Connect the computer with the latest list first. Check the list before you agree to open the server. |
-| `essorun-server status` | Shows whether the server is ready, empty or closed for restore. Shows refused and pushed out connections since the server started. |
+| `essorun-server status` | Shows whether the server is ready, empty or closed for restore. Counts refused and pushed-out connections and first messages without a usable door token. |
 
 ## Connection limits
 
@@ -81,23 +81,27 @@ The full server line includes the [door key](security.md#the-connection-to-the-s
 The server checks its proof in the first TLS message before doing key
 exchange or signing. Connections with a valid proof can use the shared
 places. Paired devices also have a small, separate pool for reconnecting
-after a key change. A device that was off during the change needs the new
-line if those places are full. A removed device keeps the door key it received.
-Change it with `essorun-server new-door-key` after a theft.
+after a key change. A computer that was off during the change can use the
+new line if those places are full. A machine may need to be paired again
+until a later version can move its pairing to the new line. A removed device
+keeps the door key it received. Change it with `essorun-server new-door-key`
+after a theft.
 
-The server gives a silent old client two seconds before sending an upgrade
-greeting. A TLS first message has up to five seconds to finish. There are up
-to 512 first-message places, including 16 for remembered addresses. Private
-IPv6 addresses count separately. One private /64 can use up to 128 shared
-first-message places.
+After two seconds of silence the server sends an upgrade greeting only to
+clients with private source addresses. A TLS first message has up to five
+seconds to finish. There are up to 512 places, including 16 for remembered
+addresses. A newcomer below its group's limit can take the oldest place from
+the busiest group in its lane. Private IPv6 addresses count separately. A
+private /64 can use up to 128 shared first-message places. Global IPv6 groups
+count by /64 and a /56 can use up to a quarter of its lane.
 
 The shared pool counts private IPv6 addresses separately, including unique
 local and link-local addresses. One private IPv6 /64 can use up to 12 of the
 16 shared places. Global IPv6 addresses count by /64. An IPv4 address
 written inside IPv6 counts as IPv4. A crowded group can lose a place to a
-newcomer, even during the short time normally allowed for signing in. A large
-flood can still fill the network or keep the server from reading a first
-message. Jobs keep running.
+newcomer, even during the short time normally allowed for signing in. A flood
+can still fill the network or keep a client from signing in, especially when
+the flood and the client share an address.
 
 Connections and messages have rate limits. An unfinished message has a time
 limit based on its size. Strangers can stay for up to three minutes on their
@@ -116,7 +120,7 @@ minute. These counts contain no addresses or keys.
    `essorun-server --folder <path> run --listen <address:port>`.
 2. In a second terminal on the server, run
    `sudo essorun-server --folder <path> first-start`. Use the same folder.
-3. On the computer, run `essorun setup --server '<full server line>'`.
+3. On the computer, run `essorun setup` and paste the full server line.
    If your computer reaches a different host or port, get its full line
    with `essorun-server address <host:port>`.
    Save the 24 recovery words, then type the three words it asks for.
@@ -144,7 +148,10 @@ also an agent in [YOLO](security.md#yolo).
 
 Use SQLite's `.backup` command while the server is running. For example, open
 `server.db` with `sqlite3` and enter `.backup server-backup.db`. Keep the backup
-in a private folder.
+in a private folder. The backup brings back both the server key and the door
+key. Use `essorun-server address` to get its full line. A backup from before
+locked connections gets a new server key when it starts. Every device needs
+the new line, and machines need to be paired again until step 5 of the relay plan.
 
 For the planned public relay, see [what a stolen backup can
 expose](plans/open-relay.md#threats).
@@ -157,9 +164,10 @@ For an older database, start with `run --restore` to keep access closed.
 The server's `restore` command waits for a device to supply a signed list.
 The command-line tool can reopen the server with a new start. If you have
 the computer with the latest list, run `sudo essorun-server --folder <path> new-start`
-on the server and `essorun setup --server '<full server line>' --new-start` on that
-computer. Compare the six words before you agree, then pair your other
-devices and machines again.
+on the server and `essorun setup --new-start` on that computer. Paste the
+line from the restored server and approve the address if asked. This uses
+the computer's saved list even if the server key or door key changed. Compare the six words before you agree, then pair your other devices
+and machines again.
 
 ### When you have only the 24 words
 
@@ -170,8 +178,8 @@ devices and machines again.
 2. In another terminal on the server machine, run
    `sudo essorun-server --folder <path> new-start`. While it waits, a device can
    read the saved list with the 24 words that match it.
-3. Run `essorun setup --server '<full server line>' --with-words` on the computer.
-   Enter the 24 words from the time of the backup. Save and check the new 24
+3. Run `essorun setup --with-words` on the computer and paste the restored
+   server's line. Enter the 24 words from the time of the backup. Save and check the new 24
    words the tool gives you. If this computer has a newer signed list than
    the backup, use `--new-start` on this computer so it keeps the newer keys.
 4. Compare the six words shown on the device and in the server terminal.

@@ -165,7 +165,7 @@ pub enum Command {
     /// Pair this machine with a server and compare the six words
     Pair {
         #[arg(long, value_name = "ADDRESS:PORT", value_parser = ServerAddressParser)]
-        server: ServerAddress,
+        server: Option<ServerAddress>,
         /// How your devices show this machine. Without it, its host name counts
         #[arg(long, value_parser = |text: &str| Name::new(text))]
         name: Option<Name>,
@@ -184,7 +184,7 @@ pub enum Command {
 #[derive(Debug, Args)]
 pub struct Setup {
     #[arg(long, value_name = "ADDRESS:PORT", value_parser = ServerAddressParser)]
-    pub server: ServerAddress,
+    pub server: Option<ServerAddress>,
     /// How your devices show this computer. The host name is used by default
     #[arg(long, value_parser = |text: &str| Name::new(text))]
     pub name: Option<Name>,

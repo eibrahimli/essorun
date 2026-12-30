@@ -1,12 +1,13 @@
 //! Owns the live roles and transitions. No socket operation waits in this lock.
 
 mod admission;
+mod first;
 mod requests;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
-    net::{IpAddr, Ipv6Addr},
+    net::IpAddr,
     time::Duration,
 };
 
@@ -27,10 +28,13 @@ use tokio::{
 };
 
 use self::admission::{
-    Admission, Pool, Socket, address_group, canonical_address, local_prefix, place,
+    Admission, Pool, Socket, address_group, canonical_address, global_prefix, place,
 };
 
 use crate::{db::Db, limits, locked::UsedDoors, peers::Outbox};
+
+pub(crate) use first::FirstPlace;
+use first::Lane;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Access {
@@ -158,9 +162,7 @@ pub(crate) struct Service {
     admission: Admission,
     door: watch::Sender<DoorUpdate>,
     used_doors: UsedDoors,
-    first_messages: HashMap<(IpAddr, bool), usize>,
-    first_prefixes: HashMap<Ipv6Addr, usize>,
-    first_count: [usize; 2],
+    first: [Lane; 2],
     no_door_rate: [limits::Bucket; 2],
     word_try: Option<Instant>,
     let_in_try: Option<Instant>,
@@ -184,9 +186,7 @@ impl Service {
             admission: Admission::new(),
             door,
             used_doors: UsedDoors::default(),
-            first_messages: HashMap::new(),
-            first_prefixes: HashMap::new(),
-            first_count: [0; 2],
+            first: [Lane::default(), Lane::default()],
             no_door_rate: [limits::Bucket::new(), limits::Bucket::new()],
             word_try: None,
             let_in_try: None,
@@ -226,17 +226,18 @@ impl Service {
         Ok(())
     }
 
-    pub fn begin_hello(&mut self, source: IpAddr) -> Option<(IpAddr, bool)> {
+    pub fn begin_hello(&mut self, source: IpAddr) -> Option<FirstPlace> {
         let address = canonical_address(source);
         let group = address_group(address);
         let now = Instant::now();
         let recent = self.admission.is_recent_address(address, now);
-        let per_group = if self.first_count.iter().sum::<usize>() < limits::FIRST_TOTAL / 2 {
-            limits::FIRST_PER_GROUP
-        } else {
-            limits::FIRST_PER_GROUP_BUSY
-        };
-        let budgets = [
+        let per_group =
+            if self.first.iter().map(|lane| lane.len).sum::<usize>() < limits::FIRST_TOTAL / 2 {
+                limits::FIRST_PER_GROUP
+            } else {
+                limits::FIRST_PER_GROUP_BUSY
+            };
+        for (allowed, reserved, group, capacity, per_group) in [
             (
                 recent,
                 true,
@@ -245,56 +246,25 @@ impl Service {
                 limits::FIRST_RECENT_PER_GROUP,
             ),
             (true, false, group, limits::FIRST_MESSAGES, per_group),
-        ];
-        for (allowed, reserved, group, capacity, per_group) in budgets {
-            let lane = usize::from(reserved);
-            let key = (group, reserved);
-            let prefix = if reserved { None } else { local_prefix(group) };
+        ] {
             if allowed
-                && self.first_count[lane] < capacity
-                && self.first_messages.get(&key).copied().unwrap_or(0) < per_group
-                && prefix.is_none_or(|prefix| {
-                    self.first_prefixes.get(&prefix).copied().unwrap_or(0)
-                        < limits::FIRST_PER_PRIVATE_PREFIX
-                })
-                // Charge parsing to the address group before spawning a task.
-                // Remembered addresses have their own lane and login budget.
+                && self.first[usize::from(reserved)]
+                    .below_share(group, reserved, per_group, capacity)
                 && (reserved || self.admission.open_group(group, now).is_some())
             {
-                self.first_count[lane] += 1;
-                *self.first_messages.entry(key).or_default() += 1;
-                if let Some(prefix) = prefix {
-                    *self.first_prefixes.entry(prefix).or_default() += 1;
-                }
-                return Some(key);
+                let id = self.next();
+                let (place, evicted) =
+                    self.first[usize::from(reserved)].insert(group, id, reserved, capacity);
+                self.admission.counts.pushed_out += u64::from(evicted);
+                return Some(place);
             }
         }
         self.admission.counts.refused += 1;
         None
     }
 
-    pub fn end_hello(&mut self, key: (IpAddr, bool)) {
-        let count = self
-            .first_messages
-            .get_mut(&key)
-            .expect("live ClientHello place");
-        *count -= 1;
-        self.first_count[usize::from(key.1)] -= 1;
-        if *count == 0 {
-            self.first_messages.remove(&key);
-        }
-        if !key.1
-            && let Some(prefix) = local_prefix(key.0)
-        {
-            let count = self
-                .first_prefixes
-                .get_mut(&prefix)
-                .expect("live private prefix");
-            *count -= 1;
-            if *count == 0 {
-                self.first_prefixes.remove(&prefix);
-            }
-        }
+    pub fn end_hello(&mut self, place: &FirstPlace) -> bool {
+        self.first[usize::from(place.reserved)].end(place)
     }
 
     pub fn refused_hello(&mut self) {
@@ -307,10 +277,13 @@ impl Service {
         name: Option<&str>,
         reserved_first: bool,
     ) -> Option<(u64, watch::Receiver<()>, bool)> {
+        let group = address_group(address);
+        let quota = global_prefix(group).map_or(group, IpAddr::V6);
         let good = door::seconds().is_ok_and(|seconds| {
             self.used_doors
-                .check(name, &self.door.borrow().key, seconds)
+                .check(name, &self.door.borrow().key, seconds, quota)
         });
+        self.admission.counts.no_door += u64::from(!good);
         self.accept_with_door(address, good, reserved_first)
             .map(|(id, close)| (id, close, good))
     }
@@ -318,8 +291,8 @@ impl Service {
     #[cfg(test)]
     pub fn accept(&mut self, address: IpAddr) -> Option<(u64, watch::Receiver<()>)> {
         let place = self.begin_hello(address)?;
-        self.end_hello(place);
-        self.accept_with_door(address, true, place.1)
+        self.end_hello(&place);
+        self.accept_with_door(address, true, place.reserved)
     }
 
     fn accept_with_door(
@@ -348,23 +321,25 @@ impl Service {
     ) -> Option<(u64, watch::Receiver<()>)> {
         let group = address_group(address);
         let recent = self.admission.is_recent_address(address, now);
-        for (allowed, reserved, ceiling) in [
-            (recent, true, limits::NO_DOOR_RECENT),
-            (true, false, limits::NO_DOOR),
+        for (allowed, reserved, place_group, rate) in [
+            (recent, true, address, limits::NO_DOOR_RECENT_OPENS),
+            (true, false, group, limits::NO_DOOR_OPENS),
         ] {
-            let rate = &mut self.no_door_rate[usize::from(reserved)];
-            if !allowed || !rate.can_take(now, limits::NO_DOOR_OPENS) {
+            let lane = usize::from(reserved);
+            if !allowed || !self.no_door_rate[lane].can_take(now, rate) {
                 continue;
             }
             let pool = Pool::NoDoor(reserved);
-            let sockets = self.sockets.values().filter(|socket| socket.pool == pool);
-            if sockets.clone().count() >= ceiling
-                || sockets.filter(|socket| socket.group == group).count()
-                    >= limits::NO_DOOR_PER_GROUP
-            {
+            let Some(victim) = self.place(place_group, pool, None, now) else {
+                continue;
+            };
+            if !reserved && self.admission.open_no_door(group, now).is_none() {
                 continue;
             }
-            rate.take(now, limits::NO_DOOR_OPENS).ok()?;
+            self.no_door_rate[lane].take(now, rate).ok()?;
+            if let Some(old) = victim {
+                self.displace(old);
+            }
             return Some(self.remember_socket(address, group, pool, now, false));
         }
         None

@@ -67,7 +67,8 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("The connection ended: {0}")]
+    // Rustls errors and transport diagnostics can contain library URLs.
+    #[error("The connection ended: {}", .0.kind())]
     Io(#[from] io::Error),
     #[error("The message does not fit the protocol.")]
     Invalid,
@@ -79,6 +80,10 @@ pub enum Error {
     KeysRequired(#[from] essorun_core::address::KeysRequired),
     #[error("The server key does not match the saved server line.")]
     ServerKeyMismatch,
+    #[error(
+        "The server refused this login. The server line may be old or a clock may be wrong. Get the line again with essorun-server address and check the date on both devices."
+    )]
+    LoginRefused,
     #[error("The server says this device was removed. Check the signed list on another device.")]
     RemovalNotice,
     #[error("The server did not reply in time. The outcome is not known.")]

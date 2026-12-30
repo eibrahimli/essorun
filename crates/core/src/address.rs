@@ -112,6 +112,11 @@ impl ServerAddress {
         self.keys.as_ref()
     }
 
+    /// Two locked lines identify the same server when their pins match.
+    pub fn same_server(&self, other: &Self) -> bool {
+        matches!((self.keys(), other.keys()), (Some((left, _)), Some((right, _))) if left == right)
+    }
+
     pub fn with_keys(mut self, server: ServerKey, door: DoorKey) -> Self {
         self.keys = Some((server, door));
         self

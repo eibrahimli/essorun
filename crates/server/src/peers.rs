@@ -1,6 +1,6 @@
 use std::{
     io,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -141,28 +141,39 @@ impl Outbox {
 pub(crate) async fn serve(
     stream: TcpStream,
     address: SocketAddr,
-    place: HelloPlace,
+    mut place: HelloPlace,
+    legacy_greeting: bool,
     tls: Arc<rustls::ServerConfig>,
     public_key: Arc<[u8]>,
     #[cfg(feature = "test-frames")] test_frames: Option<Arc<std::path::Path>>,
 ) {
     let service = place.service.clone();
-    let hello = if stream.set_nodelay(true).is_ok() {
-        locked::hello(stream).await
-    } else {
+    if stream.set_nodelay(true).is_err() {
         return;
+    }
+    let hello = tokio::select! {
+        biased;
+        _ = place.place.as_mut().unwrap().gone.changed() => return,
+        result = locked::hello(stream, legacy_greeting) => result,
     };
-    let reserved_first = place.place.1;
-    drop(place);
-    let Ok(Some(hello)) = hello else {
-        service.lock().unwrap().refused_hello();
-        return;
+    let (hello, pool) = {
+        let mut service = service.lock().unwrap();
+        let place = place.place.take().unwrap();
+        // Eviction may have won the race just after the read finished.
+        if !service.end_hello(&place) {
+            return;
+        }
+        let Ok(Some(hello)) = hello else {
+            service.refused_hello();
+            return;
+        };
+        let pool = service.accept_hello(
+            address.ip(),
+            hello.client_hello().server_name(),
+            place.reserved,
+        );
+        (hello, pool)
     };
-    let pool = service.lock().unwrap().accept_hello(
-        address.ip(),
-        hello.client_hello().server_name(),
-        reserved_first,
-    );
     let Some((peer, mut tentative, door)) = pool else {
         return;
     };
@@ -180,19 +191,24 @@ pub(crate) async fn serve(
 
 pub(crate) struct HelloPlace {
     service: Shared,
-    place: (IpAddr, bool),
+    place: Option<crate::service::FirstPlace>,
 }
 
 impl HelloPlace {
-    pub fn new(service: Shared, place: (IpAddr, bool)) -> Self {
-        Self { service, place }
+    pub fn new(service: Shared, place: crate::service::FirstPlace) -> Self {
+        Self {
+            service,
+            place: Some(place),
+        }
     }
 }
 
 impl Drop for HelloPlace {
     fn drop(&mut self) {
-        if let Ok(mut service) = self.service.lock() {
-            service.end_hello(self.place);
+        if let Some(place) = &self.place
+            && let Ok(mut service) = self.service.lock()
+        {
+            service.end_hello(place);
         }
     }
 }
@@ -242,7 +258,7 @@ async fn talk(
     };
     // Rustls may buffer the final record if the socket stops accepting bytes.
     // The writer below drains each record before handing over another one.
-    stream.get_mut().1.set_buffer_limit(Some(RECORD_PLAINTEXT));
+    limit_tls_output(stream.get_mut().1);
     #[cfg(feature = "test-frames")]
     if let Some(folder) = test_frames.0
         && let Some((mut transport, application)) =
@@ -441,6 +457,10 @@ async fn read_messages(
 // the handoff and any flush against membership removal.
 const RECORD_PLAINTEXT: usize = 8 * 1024;
 
+fn limit_tls_output(connection: &mut rustls::ServerConnection) {
+    connection.set_buffer_limit(Some(RECORD_PLAINTEXT));
+}
+
 struct FencedWriter<'a, W> {
     peer: &'a PeerGuard,
     stream: W,
@@ -544,6 +564,45 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn review_tls_buffers_at_most_one_application_record() {
+        use std::io::Write;
+        use tokio::net::TcpListener;
+
+        let (config, public) = tls::server_config(&tls::generate_private_key().unwrap()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = listener.local_addr().unwrap();
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_rustls::TlsAcceptor::from(config)
+                .accept(stream)
+                .await
+                .unwrap()
+        };
+        let client = async {
+            let stream = TcpStream::connect(socket).await.unwrap();
+            let config = tls::client_config(tls::fingerprint(&public)).unwrap();
+            tokio_rustls::TlsConnector::from(config)
+                .connect("relay.example".try_into().unwrap(), stream)
+                .await
+                .unwrap()
+        };
+        let (mut server, _client) = tokio::join!(server, client);
+        let connection = server.get_mut().1;
+        limit_tls_output(connection);
+        let plaintext = [0; 2 * RECORD_PLAINTEXT];
+        assert_eq!(
+            connection.writer().write(&plaintext).unwrap(),
+            RECORD_PLAINTEXT
+        );
+        assert_eq!(connection.writer().write(&plaintext).unwrap(), 0);
+        let mut record = Vec::new();
+        connection.write_tls(&mut record).unwrap();
+        let length = usize::from(u16::from_be_bytes(record[3..5].try_into().unwrap()));
+        assert_eq!(record.len(), 5 + length);
+        assert!(length <= RECORD_PLAINTEXT + 32);
+    }
+
+    #[tokio::test]
     async fn an_expired_command_is_not_written() {
         let (out, mut inbox) = Outbox::new();
         out.send(Frame::new(Kind::ForwardCommand, vec![1]), false)
@@ -644,6 +703,73 @@ mod rate_tests {
             Arc::new(Mutex::new(crate::Service::load(db).unwrap())),
             keys,
         )
+    }
+
+    #[tokio::test]
+    async fn review_the_writer_is_fenced_after_membership_removal() {
+        use essorun_core::devices::Edit;
+        let folder = tempfile::tempdir().unwrap();
+        let owner = DeviceKeys::random();
+        let removed = DeviceKeys::random();
+        let known = |keys: &DeviceKeys| Known {
+            id: Id::random(),
+            device: keys.id(),
+            kind: MemberKind::Computer,
+            name: Name::new("Computer").unwrap(),
+        };
+        let first =
+            DeviceList::start(&known(&owner), &owner.signing, &RecoveryKey::random()).unwrap();
+        let mut state = ServerState::start(&first.to_bytes()).unwrap();
+        let list = DeviceList::started(&first, None, &owner, &state.view(owner.id().signer, 0))
+            .unwrap()
+            .list;
+        let add = list
+            .change(&owner.signing, Edit::Add(&known(&removed)))
+            .unwrap();
+        state.apply(&add.to_bytes()).unwrap();
+        let list = list
+            .follow(&owner, &state.view(owner.id().signer, 1), Some(&add))
+            .unwrap()
+            .list;
+        let mut db = crate::Db::open(folder.path()).unwrap();
+        db.save_members(&state, true, true).unwrap();
+        let mut service = crate::Service::load(db).unwrap();
+        let (owner_id, _) = service.accept([10, 0, 0, 1].into()).unwrap();
+        let (removed_id, _) = service.accept([10, 0, 0, 2].into()).unwrap();
+        for (id, keys) in [(owner_id, &owner), (removed_id, &removed)] {
+            let (out, _reply) = Outbox::recorded();
+            service.attach(id, keys.id().signer, out).unwrap();
+        }
+        let guard = PeerGuard {
+            service: Arc::new(Mutex::new(service)),
+            peer: removed_id,
+        };
+        let mut writer = FencedWriter {
+            peer: &guard,
+            stream: tokio::io::sink(),
+        };
+        writer.write_all(b"before removal").await.unwrap();
+        let change = list
+            .change(
+                &owner.signing,
+                Edit::Remove {
+                    signers: &[removed.id().signer],
+                    words: None,
+                },
+            )
+            .unwrap();
+        guard
+            .service
+            .lock()
+            .unwrap()
+            .handle(owner_id, Frame::new(Kind::Change, change.to_bytes()));
+        for result in [
+            writer.write_all(b"after removal").await,
+            writer.flush().await,
+            writer.shutdown().await,
+        ] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -290,6 +290,19 @@ impl DeviceList {
         self.members().number()
     }
 
+    /// Keep a computer's private history alongside a list recovered with words.
+    /// The recovered chain and its current recovery letter stay authoritative.
+    pub fn keep_local_history(&mut self, saved: &Self) {
+        if let (Some(private), Some(old)) = (&mut self.private, &saved.private) {
+            for (name, key) in &old.keys {
+                private.keys.entry(*name).or_insert_with(|| key.clone());
+            }
+            for (hash, name) in &old.names {
+                private.names.entry(*hash).or_insert_with(|| name.clone());
+            }
+        }
+    }
+
     pub fn main(&self) -> MainPublic {
         self.members().main()
     }

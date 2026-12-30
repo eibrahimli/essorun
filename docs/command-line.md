@@ -30,12 +30,15 @@ To update, build again, copy both programs again, and run `essorun daemon instal
 
 ## Connect this machine to a server
 
-Run `essorun pair --server '<full server line>'` on the machine that runs
-the daemon. Get the line with `essorun-server address` on the server.
+Run `essorun pair` on the machine that runs the daemon. Paste the full line
+when asked. Get it with `essorun-server address` on the server.
 If the machine uses a different host or port, give it to the address
 command. It takes a name such as `relay.example:7443`, an IPv4 address or
 a bracketed IPv6 address such as `[fd00::1]:7443`. For a link-local IPv6
 address, you can give a numeric interface ID, as in `[fe80::1%2]:7443`.
+
+You can also pass `--server '<full server line>'` to `pair` or `setup`. The
+prompt keeps the door key out of command history and process listings.
 
 Enter its one-time code on an already connected device, and choose to add a
 machine. Compare the six words before the device adds it. Compare the six
@@ -108,8 +111,8 @@ Add `--forget` to review and remove that old text.
 ### Add a machine or computer
 
 1. On the machine that runs the daemon, run
-   `essorun pair --server '<full server line>'`. To add a computer instead, run
-   `essorun setup --server '<full server line>' --join` on that computer.
+   `essorun pair`. To add a computer instead, run `essorun setup --join` on
+   that computer. Paste the full server line when asked.
 2. On a connected computer, run `essorun add machine <code>` or
    `essorun add computer <code>` with the code shown on the other screen.
 3. Check the name and compare the six words on both screens. If they match,
@@ -133,7 +136,7 @@ Run `essorun new-words` to replace the recovery words. Save the new words and
 answer three checks. Wait for the tool to say the new words are in use.
 
 To get back in with your words, open `new-start` on the server and run
-`essorun setup --server '<full server line>' --with-words` on your computer.
+`essorun setup --with-words` on your computer. Paste the full server line.
 Enter the old words, save and check the new words, and compare the six words
 before approving at the server. If you have the computer with the latest
 saved list, you can use `--new-start` in place of `--with-words`.
@@ -149,14 +152,15 @@ repeating the change. If you were changing the recovery words, keep both
 sets until you know which ones count. If the server saved a first setup,
 keep the words from that setup even if you forget the local proposal.
 
-Use `essorun setup --server '<new server line>'` to change the server
-address or update an old saved address. If the server shows your signed
+Run `essorun setup` and paste the new line to change or update a saved
+server address. If the server shows your signed
 list, confirm the new address to keep the computer's pairing.
 For a different server, the computer keeps its old keys until you finish
 setup there or pair with `--join`.
 
-A daemon that still has an old saved address keeps its pairing and history.
-Moving that pairing to a full server line is [step 5 of the relay plan](plans/open-relay.md#pull-requests-in-order).
+A daemon with an old saved address keeps its pairing and history here.
+It stays offline until it is paired again or can move to the full server line
+in a later version. Moving that pairing is [step 5 of the relay plan](plans/open-relay.md#pull-requests-in-order).
 
 ## Add a project
 

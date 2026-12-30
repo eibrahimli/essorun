@@ -29,10 +29,10 @@ This replaces [decision 0008](../decisions/0008-private-server.md).
 **On the Mac, once**
 
 5. Paste the full line, including the door key. Until the Mac app has its setup screens (step M8), use the terminal.
-   `essorun setup --server '<line with server key and door key>' --code '<start code>'`
+   `essorun setup --code '<start code>'`
 6. Save the 24 words, type three of them, compare the six words with the server, and type `yes` there.
 
-**For each further machine:** `essorun pair --server <line>`, as today. `sudo essorun-server address` shows the line again.
+**For each further machine:** Run `essorun pair` and paste the line when asked. `sudo essorun-server address` shows the line again.
 
 **For the phone, later:** install the app and scan the QR code on the Mac. The code holds the full line, including the server key and the door key.
 
@@ -78,7 +78,7 @@ The last column assumes the server key is safe. See [the risk of a stolen key](#
 
 | What a stranger could try | What stops it today | What we add |
 | --- | --- | --- |
-| Find the server with a scan | Private address | It is found. It says nothing before the locked connection stands |
+| Find the server with a scan | Private address | It can be found. The old upgrade greeting is sent only to private source addresses |
 | Listen, or stand in between | The private network | TLS 1.3, and the server's key in the address |
 | Pose as the server with a key from a stolen backup while standing in between | The private network. There is no server key in backups today | [Replace the stolen key](#replacing-a-stolen-server-key). Until devices take the new key, the false server could see who connects, delete copies and block a machine. Session text stays locked |
 | Guess a pairing code | 128 random bits, and only a connected device may ask | Nothing needed |

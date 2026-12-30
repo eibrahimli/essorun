@@ -41,6 +41,15 @@ pub(super) fn local_prefix(group: IpAddr) -> Option<Ipv6Addr> {
     }
 }
 
+pub(super) fn global_prefix(group: IpAddr) -> Option<Ipv6Addr> {
+    match group {
+        IpAddr::V6(ip) if !private_v6(ip) && !ip.is_loopback() && !ip.is_unspecified() => {
+            Some(Ipv6Addr::from(u128::from(ip) & (u128::MAX << 72)))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pool {
     Stranger,
@@ -53,7 +62,10 @@ impl Pool {
     fn same_pool(self, other: Self) -> bool {
         matches!(
             (self, other),
-            (Self::Stranger, Self::Stranger) | (Self::Recent(_), Self::Recent(_))
+            (Self::Stranger, Self::Stranger)
+                | (Self::Recent(_), Self::Recent(_))
+                | (Self::NoDoor(false), Self::NoDoor(false))
+                | (Self::NoDoor(true), Self::NoDoor(true))
         )
     }
 }
@@ -70,7 +82,7 @@ pub(super) struct Socket {
 impl Socket {
     fn place_group(&self) -> IpAddr {
         match self.pool {
-            Pool::Recent(_) => self.address,
+            Pool::Recent(_) | Pool::NoDoor(true) => self.address,
             _ => self.group,
         }
     }
@@ -90,10 +102,19 @@ pub(super) fn place(
     let mut groups = HashMap::<_, usize>::new();
     let mut total = 0;
     let mut recent = 0;
-    let (ceiling, prefix) = if pool == Pool::Stranger {
-        (limits::UNKNOWN, local_prefix(group))
-    } else {
-        (limits::RECENT, None)
+    let (ceiling, group_budget, prefix) = match pool {
+        Pool::Stranger => (
+            limits::UNKNOWN,
+            limits::UNKNOWN_PER_ADDRESS,
+            local_prefix(group),
+        ),
+        Pool::NoDoor(false) => (limits::NO_DOOR, limits::NO_DOOR_PER_GROUP, None),
+        Pool::NoDoor(true) => (
+            limits::NO_DOOR_RECENT,
+            limits::NO_DOOR_RECENT_PER_GROUP,
+            None,
+        ),
+        _ => (limits::RECENT, limits::UNKNOWN_PER_ADDRESS, None),
     };
     let in_prefix = |socket: &Socket| prefix.is_some_and(|p| local_prefix(socket.group) == Some(p));
     let mut prefix_count = 0;
@@ -107,13 +128,23 @@ pub(super) fn place(
         *groups.entry(socket.place_group()).or_default() += 1;
     }
     let incoming = groups.get(&group).copied().unwrap_or(0);
-    let group_full = incoming >= limits::UNKNOWN_PER_ADDRESS;
+    let group_full = incoming >= group_budget;
     let recent_full = recent >= limits::RECENT_PER_SIGNER;
     // Give each private IPv6 address its own group. Even with many aliases
     // in one /64, that network must leave shared places for other networks.
     let prefix_full = prefix_count >= limits::UNKNOWN_PER_PRIVATE_PREFIX;
     if !group_full && !recent_full && !prefix_full && total < ceiling {
         return Some(None);
+    }
+    if matches!(pool, Pool::NoDoor(_)) {
+        if group_full {
+            return None;
+        }
+        return sockets
+            .iter()
+            .filter(|&(&id, socket)| socket.pool == pool && !protected(id))
+            .min_by_key(|&(&id, socket)| (Reverse(groups[&socket.place_group()]), id))
+            .map(|(&id, _)| Some(id));
     }
     sockets
         .iter()
@@ -133,6 +164,7 @@ pub(super) fn place(
 
 struct Address {
     opens: Bucket,
+    no_door: Bucket,
     first: Instant,
     tries: u8,
     failed: u8,
@@ -167,14 +199,15 @@ struct Recent {
 pub(super) struct Counts {
     pub refused: u64,
     pub pushed_out: u64,
+    pub no_door: u64,
 }
 
 impl std::fmt::Display for Counts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Refused connections: {}. Pushed out connections: {}.",
-            self.refused, self.pushed_out
+            "Refused connections: {}. Pushed out connections: {}. Without a valid door token: {}.",
+            self.refused, self.pushed_out, self.no_door
         )
     }
 }
@@ -260,6 +293,13 @@ impl Admission {
         Some(())
     }
 
+    pub fn open_no_door(&mut self, group: IpAddr, now: Instant) -> Option<()> {
+        self.address(group, now)
+            .no_door
+            .take(now, limits::NO_DOOR_GROUP_OPENS)
+            .ok()
+    }
+
     pub fn shared_available(&self, now: Instant) -> bool {
         self.opens.can_take(now, limits::OPENS)
     }
@@ -296,6 +336,7 @@ impl Admission {
         if self.addresses.len() < limits::ADDRESSES || self.addresses.contains_key(&group) {
             return self.addresses.entry(group).or_insert_with(|| Address {
                 opens: Bucket::new(),
+                no_door: Bucket::new(),
                 first: now,
                 tries: 0,
                 failed: 0,
@@ -367,6 +408,7 @@ impl Admission {
         let delta = Counts {
             refused: self.counts.refused - self.reported.refused,
             pushed_out: self.counts.pushed_out - self.reported.pushed_out,
+            no_door: self.counts.no_door - self.reported.no_door,
         };
         self.reported = self.counts;
         self.report_at = now + limits::STRANGER_REPORT;
@@ -396,6 +438,7 @@ mod tests {
                 address(host),
                 Address {
                     opens: Bucket::new(),
+                    no_door: Bucket::new(),
                     first: now,
                     tries: 2,
                     failed: 0,

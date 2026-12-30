@@ -156,7 +156,7 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
         }
         if pairing.server.keys().is_none() {
             remote.set_status(db, Some(offline(&pairing.server)), Some(
-                "This machine needs the full server line from essorun-server address. The move command will keep its pairing and local history.".into()
+                "This machine needs the full server line from essorun-server address. A later version will move the pairing to that line. Until then this machine stays offline and keeps its pairing and history here.".into()
             ));
             tokio::select! {
                 _ = changed.changed() => {},

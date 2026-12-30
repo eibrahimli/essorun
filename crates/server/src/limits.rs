@@ -23,24 +23,32 @@ pub const RECENT: usize = 8;
 pub const RECENT_PER_SIGNER: usize = 2;
 pub const RECENT_ADDRESSES: usize = 128;
 pub const RECENT_LIFE: Duration = Duration::from_secs(10 * 60);
-// 512 first messages + 16 shared logins + 8 recent logins + 4 + 4 without
-// a door token + 64 signed in = 608 remote sockets, including evictions
-// still closing. With 4 local clients, 2 listeners and 1 in accept, the
-// socket budget is 615. This leaves 409 of 1024 descriptors for SQLite
-// (database, WAL, SHM and temporary files), the directory lock, and the runtime.
+// 512 first messages + 16 shared and 8 recent logins + 16 shared and
+// 4 recent logins without a door token + 64 signed in = 620 remote places.
+// Allow 32 more sockets for workers still closing. With 4 local clients,
+// 2 listeners and 1 socket in accept, this is 659 of 1024 descriptors.
+// SQLite, the directory lock and the runtime have 365 descriptors left.
 pub const FIRST_TOTAL: usize = 512;
 pub const FIRST_RECENT: usize = 16;
 pub const FIRST_MESSAGES: usize = FIRST_TOTAL - FIRST_RECENT;
 pub const FIRST_RECENT_PER_GROUP: usize = 8;
 pub const FIRST_PER_GROUP: usize = 48;
 pub const FIRST_PER_GROUP_BUSY: usize = 4;
-pub const FIRST_PER_PRIVATE_PREFIX: usize = FIRST_TOTAL / 4;
-pub const NO_DOOR: usize = 4;
+pub const NO_DOOR: usize = 16;
 pub const NO_DOOR_RECENT: usize = 4;
-pub const REMOTE_CONNECTIONS: usize =
-    FIRST_TOTAL + UNKNOWN + RECENT + NO_DOOR + NO_DOOR_RECENT + KNOWN_CONNECTIONS;
-pub const NO_DOOR_PER_GROUP: usize = 2;
-pub const NO_DOOR_OPENS: Rate = Rate::per_second(8, 8);
+pub const CLOSING_CONNECTIONS: usize = 32;
+pub const REMOTE_CONNECTIONS: usize = FIRST_TOTAL
+    + UNKNOWN
+    + RECENT
+    + NO_DOOR
+    + NO_DOOR_RECENT
+    + KNOWN_CONNECTIONS
+    + CLOSING_CONNECTIONS;
+pub const NO_DOOR_PER_GROUP: usize = 4;
+pub const NO_DOOR_RECENT_PER_GROUP: usize = 2;
+pub const NO_DOOR_OPENS: Rate = Rate::per_second(64, 64);
+pub const NO_DOOR_GROUP_OPENS: Rate = Rate::per_second(4, 4);
+pub const NO_DOOR_RECENT_OPENS: Rate = Rate::per_second(8, 8);
 pub const NO_DOOR_LOGIN: Duration = Duration::from_secs(3);
 /// Give a newcomer time for a round trip and proof before another can evict it.
 pub const LOGIN_GRACE: Duration = Duration::from_secs(2);

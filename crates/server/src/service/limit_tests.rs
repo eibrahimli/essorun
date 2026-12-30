@@ -98,10 +98,13 @@ fn first_hello_socket_budget_leaves_room_for_the_database() {
         + limits::NO_DOOR_RECENT
         + limits::KNOWN_CONNECTIONS;
     // Two listeners and one socket being accepted before it gets a place.
-    assert_eq!(tcp, limits::REMOTE_CONNECTIONS);
-    let sockets = tcp + limits::ADMIN_CONNECTIONS + 2 + 1;
+    assert_eq!(
+        tcp + limits::CLOSING_CONNECTIONS,
+        limits::REMOTE_CONNECTIONS
+    );
+    let sockets = limits::REMOTE_CONNECTIONS + limits::ADMIN_CONNECTIONS + 2 + 1;
     assert!(first <= 512, "{first} first-message places");
-    assert_eq!(sockets, 615);
+    assert_eq!(sockets, 659);
 }
 
 #[tokio::test(start_paused = true)]
@@ -112,9 +115,9 @@ async fn first_hello_leaves_room_for_a_cold_address_in_the_same_private_prefix()
             .map(|_| service.begin_hello(first.parse().unwrap()).unwrap())
             .collect();
         let other = service.begin_hello(next.parse().unwrap()).unwrap();
-        service.end_hello(other);
+        service.end_hello(&other);
         for place in held {
-            service.end_hello(place);
+            service.end_hello(&place);
         }
     }
 }
@@ -132,7 +135,7 @@ async fn first_hello_limits_one_home_to_forty_eight_below_half_full() {
     held.extend((32..48).map(|_| service.begin_hello(address).unwrap()));
     assert!(service.begin_hello(address).is_none());
     for place in held {
-        service.end_hello(place);
+        service.end_hello(&place);
     }
 }
 
@@ -148,9 +151,9 @@ async fn first_hello_bounds_ipv6_aliases_within_each_prefix() {
             .collect();
         assert!(service.begin_hello(address(ceiling + 1, 1)).is_none());
         let other = service.begin_hello(address(1, 2)).unwrap();
-        service.end_hello(other);
+        service.end_hello(&other);
         for place in held {
-            service.end_hello(place);
+            service.end_hello(&place);
         }
     }
 }
@@ -164,16 +167,26 @@ async fn first_hello_keeps_sixteen_separate_places_for_remembered_addresses() {
     let held: Vec<_> = (1..=496)
         .map(|host| service.begin_hello(group(host)).unwrap())
         .collect();
-    assert!(service.begin_hello(group(497)).is_none());
+    let replacement = service.begin_hello(group(497)).unwrap();
+    assert!(held[0].gone.has_changed().is_err());
+    assert!(!service.end_hello(&held[0]));
     let recent: Vec<_> = [600, 601]
         .into_iter()
         .flat_map(|host| std::iter::repeat_n(group(host), 8))
         .map(|address| service.begin_hello(address).unwrap())
         .collect();
-    assert!(service.begin_hello(group(600)).is_none());
-    assert!(service.begin_hello(group(602)).is_none());
-    for place in held.into_iter().chain(recent) {
-        service.end_hello(place);
+    let overflowing = service.begin_hello(group(600)).unwrap();
+    assert!(!overflowing.reserved);
+    let recent_replacement = service.begin_hello(group(602)).unwrap();
+    assert!(recent_replacement.reserved);
+    assert!(recent[0].gone.has_changed().is_err());
+    assert!(!service.end_hello(&recent[0]));
+    for place in
+        held.into_iter()
+            .chain(recent)
+            .chain([replacement, overflowing, recent_replacement])
+    {
+        service.end_hello(&place);
     }
 }
 
@@ -182,8 +195,8 @@ fn hello_without_door(
     address: IpAddr,
 ) -> Option<(u64, watch::Receiver<()>, bool)> {
     let place = service.begin_hello(address)?;
-    service.end_hello(place);
-    service.accept_hello(address, None, place.1)
+    service.end_hello(&place);
+    service.accept_hello(address, None, place.reserved)
 }
 
 #[tokio::test(start_paused = true)]
@@ -195,19 +208,19 @@ async fn first_hello_churn_from_one_group_without_door_tokens_is_rate_limited() 
         for _ in 0..1_000 {
             if let Some(place) = service.begin_hello(address) {
                 started += 1;
-                service.end_hello(place);
+                service.end_hello(&place);
             }
         }
         tokio::time::advance(Duration::from_millis(100)).await;
     }
     assert_eq!(started, 46);
     let other = service.begin_hello(group(2)).unwrap();
-    service.end_hello(other);
+    service.end_hello(&other);
 
     // At one second the address has earned 16 extra tokens in all.
     for _ in 0..2 {
         let place = service.begin_hello(address).unwrap();
-        service.end_hello(place);
+        service.end_hello(&place);
     }
     assert!(service.begin_hello(address).is_none());
     service.admission.remember(owner, address);
@@ -216,7 +229,7 @@ async fn first_hello_churn_from_one_group_without_door_tokens_is_rate_limited() 
         .collect();
     assert!(service.begin_hello(address).is_none());
     for place in recent {
-        service.end_hello(place);
+        service.end_hello(&place);
     }
 }
 
@@ -236,9 +249,11 @@ async fn first_hello_charges_each_group_once_and_only_good_tokens_use_shared_cre
     for _ in 0..32 {
         let address = group(100);
         let place = service.begin_hello(address).unwrap();
-        service.end_hello(place);
+        service.end_hello(&place);
         let name = door::new_token(&key).unwrap();
-        let (id, _, good) = service.accept_hello(address, Some(&name), place.1).unwrap();
+        let (id, _, good) = service
+            .accept_hello(address, Some(&name), place.reserved)
+            .unwrap();
         assert!(good);
         service.disconnect(id);
     }
@@ -248,9 +263,11 @@ async fn first_hello_charges_each_group_once_and_only_good_tokens_use_shared_cre
     for host in 101..=100 + (limits::SHARED_OPENS_PER_SECOND as u16 - 32) {
         let address = group(host);
         let place = service.begin_hello(address).unwrap();
-        service.end_hello(place);
+        service.end_hello(&place);
         let name = door::new_token(&key).unwrap();
-        let (id, _, good) = service.accept_hello(address, Some(&name), place.1).unwrap();
+        let (id, _, good) = service
+            .accept_hello(address, Some(&name), place.reserved)
+            .unwrap();
         assert!(good);
         service.disconnect(id);
     }
@@ -310,10 +327,10 @@ async fn sixty_four_groups_without_the_door_cannot_use_shared_login_places() {
     {
         let address = group(100 + index as u16);
         let first = service.begin_hello(address).unwrap();
-        service.end_hello(first);
+        service.end_hello(&first);
         let token = essorun_connection::door::new_token(&door).unwrap();
         let (id, _, good) = service
-            .accept_hello(address, Some(&token), first.1)
+            .accept_hello(address, Some(&token), first.reserved)
             .unwrap();
         assert!(good);
         assert!(service.proof_delay(id, Some(signer)).is_some());
@@ -325,7 +342,7 @@ async fn sixty_four_groups_without_the_door_cannot_use_shared_login_places() {
         );
     }
     for place in reading {
-        service.end_hello(place);
+        service.end_hello(&place);
     }
 }
 
@@ -716,7 +733,7 @@ async fn status_counts_refused_and_displaced_connections() {
     assert!(service.accept(group(100)).is_some());
     assert_eq!(
         service.status(),
-        "Empty. Waiting for the first start.\nRefused connections: 1. Pushed out connections: 1.\n"
+        "Empty. Waiting for the first start.\nRefused connections: 1. Pushed out connections: 1. Without a valid door token: 0.\n"
     );
 }
 
@@ -1512,5 +1529,123 @@ mod review_tests {
         advance(wire::APPROVAL - limits::STRANGER_LIFE).await;
         service.maintain().unwrap();
         assert!(close.has_changed().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_newcomers_survive_a_sustained_first_message_flood() {
+    use std::{collections::VecDeque, net::Ipv6Addr};
+    use tokio::time::advance;
+
+    for one_prefix in [true, false] {
+        let (_folder, mut service, ..) = setup();
+        let mut held = VecDeque::new();
+        let mut successes = 0;
+        let mut newcomer = None;
+        for tick in 0..120_000u32 {
+            if tick >= 10_000 {
+                while held.front().is_some_and(|(until, _)| *until <= tick) {
+                    let (_, place) = held.pop_front().unwrap();
+                    service.end_hello(&place);
+                }
+            }
+            let network = (tick % 256) as u16;
+            let source = if one_prefix {
+                Ipv6Addr::new(0x2001, 0xdb8, 0, network, 0, 0, 0, 1)
+            } else {
+                Ipv6Addr::new(0x2001, 0xdb8, network, 0, 0, 0, 0, 1)
+            };
+            if let Some(place) = service.begin_hello(source.into()) {
+                held.push_back((tick + 10_000, place));
+            }
+            if tick % 2000 == 0 {
+                newcomer = service.begin_hello(group(1000));
+            }
+            if tick % 2000 == 300
+                && let Some(place) = newcomer.take()
+                && service.end_hello(&place)
+            {
+                successes += 1;
+            }
+            advance(Duration::from_micros(500)).await;
+        }
+        eprintln!("2000/s for 60 s, one /56={one_prefix}: {successes}/60");
+        assert!(successes >= 59, "only {successes} newcomers got in");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_a_cold_machine_can_login_with_an_old_door_during_a_flood() {
+    for groups in [2, 8] {
+        let (_folder, mut service, [_, machine, ..], ..) = setup();
+        let mut held = VecDeque::new();
+        let mut successes = 0;
+        for tick in 0..800 {
+            while held.front().is_some_and(|(until, _)| *until <= tick) {
+                let (_, id) = held.pop_front().unwrap();
+                service.disconnect(id);
+            }
+            for host in 1..=groups {
+                if let Some((id, _, _)) = hello_without_door(&mut service, group(host)) {
+                    held.push_back((tick + 60, id));
+                }
+            }
+            if tick % 20 == 5
+                && let Some((id, _, _)) = hello_without_door(&mut service, group(1000))
+            {
+                let (out, _reply) = Outbox::recorded();
+                assert!(matches!(
+                    service.attach(id, machine, out),
+                    Ok(Access::Machine(_))
+                ));
+                service.disconnect(id);
+                // Simulate another cold source on the machine's next attempt.
+                service.admission.retain_known(|_| false);
+                successes += 1;
+            }
+            tokio::time::advance(Duration::from_millis(50)).await;
+        }
+        eprintln!("{groups} no-door flood groups: {successes}/40");
+        assert_eq!(successes, 40);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_one_group_cannot_fill_the_door_table() {
+    let (_folder, mut service, ..) = setup();
+    let key = service.door_updates().borrow().key.clone();
+    let address = group(1);
+    for _ in 0..1024 {
+        let label = door::new_token(&key).unwrap();
+        if let Some((id, _, _)) = service.accept_hello(address, Some(&label), false) {
+            service.disconnect(id);
+        }
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let label = door::new_token(&key).unwrap();
+    let (id, _, good) = service.accept_hello(address, Some(&label), false).unwrap();
+    assert!(!good);
+    service.disconnect(id);
+    let label = door::new_token(&key).unwrap();
+    assert!(
+        service
+            .accept_hello(group(2), Some(&label), false)
+            .unwrap()
+            .2
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_the_global_first_message_prefix_uses_only_a_quarter_of_its_lane() {
+    use std::net::Ipv6Addr;
+    let (_folder, mut service, ..) = setup();
+    let address = |network| Ipv6Addr::new(0x2001, 0xdb8, 0, network, 0, 0, 0, 1).into();
+    let held = (0..256)
+        .filter_map(|network| service.begin_hello(address(network)))
+        .collect::<Vec<_>>();
+    assert_eq!(held.len(), limits::FIRST_MESSAGES / 4);
+    assert!(service.begin_hello(address(256)).is_some());
+    for place in held {
+        service.end_hello(&place);
     }
 }

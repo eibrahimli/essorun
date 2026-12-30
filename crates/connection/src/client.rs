@@ -146,6 +146,7 @@ impl Client {
                     error @ (Error::OlderClient
                     | Error::OlderServer
                     | Error::ServerKeyMismatch
+                    | Error::LoginRefused
                     | Error::RemovalNotice),
                 ) => {
                     return Err(error);
@@ -220,7 +221,20 @@ impl Client {
         let mut proof = version.to_be_bytes().to_vec();
         proof.extend_from_slice(&login::prove(key, &random, version, &binding));
         write(&mut send, &Frame::new(Kind::Proof, proof)).await?;
-        let reply = read.read(State::Small).await?;
+        let reply = read.read(State::Small).await.map_err(|error| match error {
+            Error::Io(ref source)
+                if matches!(
+                    source.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                Error::LoginRefused
+            }
+            other => other,
+        })?;
         let (role, door) = match (reply.kind, reply.body.as_slice()) {
             (Kind::Identity, [role, rest @ ..]) => {
                 let role = Role::try_from(*role)?;

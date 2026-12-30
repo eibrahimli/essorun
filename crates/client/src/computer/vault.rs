@@ -74,6 +74,17 @@ impl Profile {
         Ok(DeviceList::from_own_database(&self.list)?)
     }
 
+    pub(super) fn take_login_door(
+        &mut self,
+        peer: &essorun_connection::Client,
+    ) -> Result<(), Error> {
+        if let Some(door) = peer.door_update() {
+            self.address = door.apply(&self.address)?;
+            self.door_revision = door.revision;
+        }
+        Ok(())
+    }
+
     pub fn set_list(&mut self, list: &DeviceList) {
         self.list.zeroize();
         self.list = list.to_secret_bytes().to_vec();

@@ -81,7 +81,7 @@ pub enum Error {
     #[error("these recovery words do not match the list on the server")]
     WrongRecovery,
     #[error(
-        "these recovery words do not match the list on the server. If this is an older backup, run essorun setup --server <address> --new-start"
+        "these recovery words do not match the list on the server. If this is an older backup, run essorun setup --new-start"
     )]
     WrongSavedRecovery,
     #[error("the server could not be reached: {0}")]
@@ -98,6 +98,8 @@ pub enum Error {
     Version(#[source] essorun_connection::Error),
     #[error("{0}")]
     ServerIdentity(#[source] essorun_connection::Error),
+    #[error(transparent)]
+    LoginRefused(essorun_connection::Error),
     #[error("{0}")]
     RemovalNotice(#[source] essorun_connection::Error),
     #[error("{}", .0.text())]
@@ -113,7 +115,7 @@ pub enum Error {
     #[error("the computer is out of the signed list. Pair it again or make a new start")]
     Removed,
     #[error(
-        "the server has an older list. Use essorun setup --server <address> --new-start on the computer with the latest list"
+        "the server has an older list. Use essorun setup --new-start on the computer with the latest list"
     )]
     OlderList,
     #[error(
@@ -164,9 +166,7 @@ pub enum Error {
         "the saved pairing uses another address or name. Run essorun forget-pending to replace it"
     )]
     OtherPairing,
-    #[error(
-        "this computer has a newer signed list. Use essorun setup --server <address> --new-start"
-    )]
+    #[error("this computer has a newer signed list. Use essorun setup --new-start")]
     OlderRecovery,
 }
 
@@ -181,6 +181,7 @@ impl From<essorun_connection::Error> for Error {
             Wire::Lookup { .. } => Self::Lookup(error),
             Wire::KeysRequired(error) => Self::KeysRequired(error),
             Wire::ServerKeyMismatch => Self::ServerIdentity(error),
+            Wire::LoginRefused => Self::LoginRefused(error),
             Wire::RemovalNotice => Self::RemovalNotice(error),
         }
     }
@@ -292,7 +293,7 @@ impl Computer {
     }
 
     fn check_address(&self, address: &ServerAddress) -> Result<(), Error> {
-        if self.address().is_some_and(|old| old != address)
+        if self.address().is_some_and(|old| !old.same_server(address))
             && self.switch_to.as_ref() != Some(address)
         {
             return Err(Error::OtherServer);

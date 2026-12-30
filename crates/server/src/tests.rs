@@ -199,9 +199,7 @@ async fn rubbish_and_slow_or_oversized_first_messages_end() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "uses the system OpenSSL executable as an independent TLS 1.2 client"]
 async fn refuses_a_tls_twelve_client() {
     let folder = private_folder();
     let running = Running::start(folder.path()).await;
@@ -219,8 +217,14 @@ async fn refuses_a_tls_twelve_client() {
             .output(),
     )
     .await
-    .unwrap()
     .unwrap();
+    let output = match output {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("OpenSSL is unavailable for the TLS 1.2 check.");
+            return;
+        }
+        result => result.unwrap(),
+    };
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("alert protocol version"),
@@ -2149,3 +2153,148 @@ mod repairs;
 mod second_review;
 
 mod third_review;
+
+#[tokio::test]
+async fn review_a_stale_line_gets_a_login_refusal_and_a_status_count() {
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let (pin, _) = running.address.require_keys().unwrap();
+    let stale = running
+        .address
+        .clone()
+        .with_keys(*pin, essorun_core::address::DoorKey::random());
+    let failure = Client::connect(&stale, &SigningKey::random())
+        .await
+        .err()
+        .unwrap();
+    let text = failure.to_string();
+    assert!(text.contains("The server refused this login"), "{text}");
+    assert!(text.contains("essorun-server address"), "{text}");
+    let status = admin(folder.path(), "status").await;
+    let mut status = status;
+    let mut text = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut status, &mut text)
+        .await
+        .unwrap();
+    assert!(text.contains("Without a valid door token: 1"), "{text}");
+}
+
+#[tokio::test]
+async fn review_a_repeated_token_takes_the_no_door_path_on_real_connections() {
+    use essorun_connection::{Reader, State, login};
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let (pin, door) = running.address.require_keys().unwrap();
+    let name = essorun_connection::door::new_token(door).unwrap();
+    let signing = SigningKey::random();
+    for first in [true, false] {
+        let tcp = tokio::net::TcpStream::connect(running.address.socket().unwrap())
+            .await
+            .unwrap();
+        let mut tls = repairs::lock_named(tcp, *pin, name.clone()).await.unwrap();
+        let session = tls.get_ref().1;
+        let public = session.peer_certificates().unwrap()[0].as_ref().to_vec();
+        let binding = login::Binding {
+            public_key: &public,
+            exporter: session
+                .export_keying_material([0; 32], essorun_connection::tls::EXPORTER, None)
+                .unwrap(),
+        };
+        let challenge = Reader::new(&mut tls).read(State::Small).await.unwrap();
+        let mut proof = login::VERSION.to_be_bytes().to_vec();
+        proof.extend_from_slice(&login::prove(
+            &signing,
+            &challenge.body[2..].try_into().unwrap(),
+            login::VERSION,
+            &binding,
+        ));
+        essorun_connection::write(&mut tls, &Frame::new(Kind::Proof, proof))
+            .await
+            .unwrap();
+        let reply = Reader::new(&mut tls).read(State::Small).await;
+        if first {
+            assert_eq!(reply.unwrap().kind, Kind::Identity);
+        } else {
+            assert!(reply.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn review_an_unfinished_large_hello_is_cut_at_the_byte_limit() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        time::timeout,
+    };
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let mut tcp = TcpStream::connect(running.address.socket().unwrap())
+        .await
+        .unwrap();
+    // A complete 9 KiB TLS record containing the beginning of a 10 KiB
+    // ClientHello. It cannot be parsed or rejected as a complete message yet.
+    let mut record = vec![22, 3, 1, 0x24, 0, 1, 0, 0x28, 0];
+    record.resize(5 + 9 * 1024, 0);
+    tcp.write_all(&record).await.unwrap();
+    let result = timeout(Duration::from_secs(2), tcp.read_u8())
+        .await
+        .unwrap();
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn review_a_no_door_handshake_cannot_hold_an_unanswered_login() {
+    use essorun_connection::{Reader, State};
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let (pin, _) = running.address.require_keys().unwrap();
+    let tcp = tokio::net::TcpStream::connect(running.address.socket().unwrap())
+        .await
+        .unwrap();
+    let mut tls = repairs::lock_named(tcp, *pin, "example.invalid".into())
+        .await
+        .unwrap();
+    let mut read = Reader::new(&mut tls);
+    assert_eq!(read.read(State::Small).await.unwrap().kind, Kind::Challenge);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(4), read.read(State::Small))
+            .await
+            .unwrap()
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn review_the_task_cap_includes_sockets_that_are_still_closing() {
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        sync::watch,
+        task::JoinSet,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (closing, open) = watch::channel(());
+    let mut tasks = JoinSet::new();
+    for _ in 0..2000 {
+        let client = TcpStream::connect(address).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        drop(client);
+        if crate::remote_room(&tasks) {
+            let mut open = open.clone();
+            tasks.spawn(async move {
+                let _ = open.changed().await;
+                drop(socket);
+            });
+        }
+    }
+    assert_eq!(tasks.len(), 652);
+    drop(closing);
+    // Closed workers still occupy their places until the accept loop joins them.
+    assert!(!crate::remote_room(&tasks));
+    tasks.join_next().await.unwrap().unwrap();
+    assert!(crate::remote_room(&tasks));
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+}

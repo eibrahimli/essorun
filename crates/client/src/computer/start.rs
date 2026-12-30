@@ -157,13 +157,10 @@ impl Computer {
             self.check_no_pending()?;
         }
         self.check_address(&address)?;
-        let active = self
-            .vault
-            .state
-            .active
-            .as_ref()
-            .filter(|profile| profile.address == address);
-        if matches!(mode, StartMode::First) && active.is_some() {
+        let active = self.vault.state.active.as_ref();
+        if matches!(mode, StartMode::First)
+            && active.is_some_and(|profile| profile.address.same_server(&address))
+        {
             return Err(Error::AlreadySetUp);
         }
         if matches!(mode, StartMode::Again) && active.is_none() {
@@ -189,8 +186,8 @@ impl Computer {
                     });
                 }
                 let saved = wire::words_state(&mut peer).await?;
-                if let Some(profile) = active {
-                    let local = profile.list()?;
+                let local = active.map(Profile::list).transpose()?;
+                if let Some(local) = &local {
                     let head = saved.head();
                     if head.number() < local.number()
                         && local.links(head.number() - 1).first() == Some(&head.to_bytes())
@@ -198,7 +195,11 @@ impl Computer {
                         return Err(Error::OlderRecovery);
                     }
                 }
-                Some(saved.restore(&words)?)
+                let mut recovered = saved.restore(&words)?;
+                if let Some(local) = &local {
+                    recovered.keep_local_history(local);
+                }
+                Some(recovered)
             }
         };
         let source_complete = old.as_ref().is_none_or(DeviceList::is_complete);
@@ -234,6 +235,24 @@ impl Computer {
             first: *first,
             approval_words: wire::approval_words(&decode_change(change)?),
         }))
+    }
+
+    /// Use a fresh line to check or resend the same signed proposal.
+    pub fn use_start_address(&mut self, address: &ServerAddress) -> Result<(), Error> {
+        let _mutation = self.vault.mutation()?;
+        let mut next = self.vault.state.clone();
+        let Some(Pending::Start { candidate, .. }) = &mut next.pending else {
+            return Err(Error::NotSetUp);
+        };
+        if !candidate.address.same_server(address) {
+            return Err(Error::PendingStart);
+        }
+        if candidate.address != *address {
+            candidate.address = address.clone();
+            candidate.door_revision = 0;
+            self.vault.save(next)?;
+        }
+        Ok(())
     }
 
     pub async fn start(&mut self, start: CheckedStart) -> Result<(), Error> {
@@ -299,6 +318,9 @@ impl Computer {
         }
         let mut candidate = candidate;
         candidate.set_list(&followed.list);
+        if !removed {
+            candidate.take_login_door(&peer)?;
+        }
         self.activate(candidate)?;
         if removed {
             Err(Error::Removed)

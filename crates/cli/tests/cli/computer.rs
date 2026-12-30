@@ -390,11 +390,11 @@ fn approve(tool: &mut Terminal, local: &mut BufReader<UnixStream>) {
 }
 
 fn pair_machine(computer: &Machine, runner: &Machine, address: &str) {
-    let mut pairing = Terminal::run(
-        runner,
-        &["pair", "--server", address, "--name", "Build machine"],
-    );
-    pairing.through("Enter this code on your connected device.\r\n");
+    let mut pairing = Terminal::run(runner, &["pair", "--name", "Build machine"]);
+    pairing.through("Paste the server line: ");
+    pairing.send(address);
+    let shown = pairing.through("Enter this code on your connected device.\r\n");
+    assert!(!shown.contains(address));
     let code = pairing.line();
     pairing.through("Compare these words before adding the machine.\r\n");
     let before = pairing.line();
@@ -1018,10 +1018,9 @@ fn first_start_pair_remove_and_get_back_in() {
     runner.essorun(&["project", "add", "my-app"]).good();
     let other = Machine::computer();
     let mut local = admin(&folder, "first-start");
-    let mut first = Terminal::run(
-        &computer,
-        &["setup", "--server", &address, "--name", "Office"],
-    );
+    let mut first = Terminal::run(&computer, &["setup", "--name", "Office"]);
+    first.through("Paste the server line: ");
+    first.send(&address);
     let old = save_words(&mut first);
     approve(&mut first, &mut local);
 
@@ -1728,9 +1727,7 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
     let mut older = Terminal::run(&computer, &["setup", "--server", &address, "--with-words"]);
     older.through("Enter your 24 recovery words. ");
     older.send(&old);
-    older.through(
-        "This computer has a newer signed list. Use essorun setup --server <address> --new-start.",
-    );
+    older.through("This computer has a newer signed list. Use essorun setup --new-start.");
     older.finished(false);
     drop((local, running));
     let (_running, _) = server(&backup, Some(&address), true);
@@ -1954,4 +1951,16 @@ fn killed_membership_tool_keeps_the_same_offer_and_changes() {
         4,
         "one start, one add, one rotation and one removal"
     );
+}
+
+#[test]
+fn review_setup_and_pair_prompt_for_a_server_line() {
+    let machine = Machine::new();
+    for command in ["setup", "pair"] {
+        let mut tool = Terminal::run(&machine, &[command]);
+        tool.through("Paste the server line:");
+        tool.send("localhost:7443");
+        tool.through("essorun-server address");
+        tool.finished(false);
+    }
 }

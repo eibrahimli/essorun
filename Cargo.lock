@@ -2049,6 +2049,7 @@ dependencies = [
  "essorun-server",
  "getrandom 0.4.4",
  "nix",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

@@ -26,6 +26,10 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - Can the daemon's keys be protected from an agent in [its own terminal](security.md#terminals)?
 - Do the walls of Essorun stay in every other [permission mode](ui.md#permission-modes)? Step 1 tested only one mode of Codex and one of Claude Code.
 
+## Relay
+
+- Should TLS switch from ring to a provider with post-quantum key exchange before public addresses are enabled? Check binary size, licences, first-message limits and builds on Linux, Mac and Android before deciding. See [step 8 of the relay plan](plans/open-relay.md#pull-requests-in-order).
+
 ## Moving a running session
 
 - Which agents can do this first?

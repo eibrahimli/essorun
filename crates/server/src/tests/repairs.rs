@@ -59,7 +59,15 @@ pub(super) async fn lock_stream(
 ) -> std::io::Result<Locked> {
     let (pin, door) = address.require_keys().unwrap();
     let token = essorun_connection::door::new_token(door).unwrap();
-    tokio_rustls::TlsConnector::from(essorun_connection::tls::client_config(*pin).unwrap())
+    lock_named(stream, *pin, token).await
+}
+
+pub(super) async fn lock_named(
+    stream: TcpStream,
+    pin: essorun_core::address::ServerKey,
+    token: String,
+) -> std::io::Result<Locked> {
+    tokio_rustls::TlsConnector::from(essorun_connection::tls::client_config(pin).unwrap())
         .connect(
             rustls::pki_types::ServerName::try_from(token).unwrap(),
             stream,

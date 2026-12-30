@@ -272,6 +272,52 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
+    async fn review_a_second_tls_handshake_still_proves_the_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (server, public) = server_config(&generate_private_key().unwrap()).unwrap();
+        let client = client_config(fingerprint(&public)).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server.clone());
+        let connector = TlsConnector::from(client.clone());
+        let peer = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = acceptor.accept(stream).await.unwrap();
+                assert_ne!(
+                    stream.get_ref().1.handshake_kind(),
+                    Some(rustls::HandshakeKind::Resumed)
+                );
+                stream.write_u8(1).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        });
+        for attempt in 0..2 {
+            let start = std::time::Instant::now();
+            let stream = TcpStream::connect(address).await.unwrap();
+            let name = ServerName::try_from("relay.example").unwrap();
+            let mut stream = connector.connect(name, stream).await.unwrap();
+            if attempt == 0 {
+                eprintln!(
+                    "First TLS handshake including TCP connect: {} µs",
+                    start.elapsed().as_micros()
+                );
+            }
+            assert_ne!(
+                stream.get_ref().1.handshake_kind(),
+                Some(rustls::HandshakeKind::Resumed)
+            );
+            assert_eq!(stream.read_u8().await.unwrap(), 1);
+        }
+        peer.await.unwrap();
+        assert_eq!(server.send_tls13_tickets, 0);
+        assert_eq!(server.max_tls13_tickets, 0);
+        assert_eq!(server.max_early_data_size, 0);
+        assert!(!server.session_storage.can_cache());
+        assert!(!client.enable_early_data);
+    }
+
+    #[tokio::test]
     async fn a_matching_key_with_a_false_signature_is_refused() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (_, pinned) = server_config(&generate_private_key().unwrap()).unwrap();

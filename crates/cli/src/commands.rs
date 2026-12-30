@@ -735,8 +735,8 @@ impl Tool {
         Ok(())
     }
 
-    async fn pair(&self, server: ServerAddress, name: Option<Name>) -> Result<()> {
-        server.require_keys().map_err(Trouble::text)?;
+    async fn pair(&self, server: Option<ServerAddress>, name: Option<Name>) -> Result<()> {
+        let server = crate::computer::server_line(server)?;
         if !can_confirm() {
             return Err(Trouble::text(
                 "pairing needs a terminal so you can compare and confirm the words",

@@ -127,8 +127,8 @@ Someone on the network sees the network addresses, traffic sizes and times,
 and a random-looking name at the start of each connection. The name carries a
 timestamp, a random number and a short proof of the door key. An observer can
 block traffic or race to use an observed proof before it expires or is used.
-The server checks the timestamp against its current clock and remembers used
-proofs in a fixed-size table. A full table sends callers to the small pool.
+The clocks on the device and server must agree within two minutes. The
+server remembers used proofs in a fixed-size table. A full table sends callers to the small pool.
 A restart can let a still-current proof be used again.
 
 The door key gives access to shared login places. A separate, smaller set of
@@ -173,7 +173,7 @@ Project names, machine names, file names and all text are locked.
 - A device or machine that comes back from an old backup is like one that has not heard of a removal yet, until the server shows it the newest list. A bad server can hide it, also when a machine confirmed the removal before.
 - Somebody with your unlocked phone can add a machine with the name of yours. Essorun shows this on your other devices. It cannot write into the sessions of your machine.
 - Somebody with your unlocked phone cannot take away your 24 words, and they always open your newest main key. But the phone can spoil the copy of your older main keys on the server. The next change from another device repairs it. When you have no other device, nothing repairs it. Then you lose the sessions from before your main key changed last, for example from before a new start. Those that your machines still have come back.
-- After the server comes back from a backup, connect the device that you used last first. It gives the server what is missing. When another device connects first, everything since the backup is undone. A device that you removed can be back, and old 24 words can count again. Look at the list, remove the lost device again, and take new words. When a phone or the removed device was first, your computer may not fit to the list any more. Then make a new start with the computer that you used last. Nothing is lost.
+- After the server comes back from a backup, connect the device that you used last first. It gives the server what is missing. When another device connects first, everything since the backup is undone. A device that you removed can be back, and old 24 words can count again. Look at the list, remove the lost device again, and take new words. When a phone or the removed device was first, your computer may not fit to the list any more. Then make a [new start with the computer you used last](server.md#backups). Use the restored server’s line so setup can keep that computer’s saved list and keys.
 - Somebody with your unlocked phone can also be first after the server comes back from a backup. Then everybody that you added since the backup is out, also a computer. This is the second way around the limit of a phone. The server takes no change after a backup until you agree on its machine. So connect your computer first, and then agree.
 - When a machine comes back from an old backup and the server hides its newest messages, one message can have two texts.
 - Somebody who takes over a machine can read and change the sessions of that machine, also after you removed it.
@@ -238,7 +238,7 @@ So whoever can use one of your connected computers can also use your machines. [
 | `chacha20poly1305` | Locks text | [NCC Group, 2020](https://www.nccgroup.com/research/public-report-rustcrypto-aesgcm-and-chacha20pluspoly1305-implementation-review/). No significant findings. We use a newer version |
 | `ed25519-dalek` | Signs | Only a short look by [Quarkslab, 2019](https://blog.quarkslab.com/security-audit-of-dalek-libraries.html), which checked the mathematics below it (`curve25519-dalek`) in depth. Minor issues only. We found no outside review of the version that we use |
 | `rustls` | Locks and authenticates the connection using TLS 1.3 | [Cure53, 2020](https://cure53.de/pentest-report_rustls.pdf). This was an earlier version |
-| `ring` | Provides the encryption and key exchange for TLS and makes the server's Ed25519 key | |
+| `ring` | Provides the encryption and key exchange for TLS and makes the server's Ed25519 key | [Cure53, 2020](https://cure53.de/pentest-report_rustls.pdf). The audit included an earlier version of ring |
 
 The way in which Essorun puts them together was not reviewed by an outside expert.
 

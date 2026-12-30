@@ -189,7 +189,7 @@ impl Server {
                     clean_up = Instant::now() + pause;
                 }
                 accepted = async { sleep_until(next_tcp).await; self.tcp.accept().await },
-                    if tcp.len() < limits::REMOTE_CONNECTIONS => {
+                    if remote_room(&tcp) => {
                     let (stream, address) = match accepted {
                         Ok(connection) => connection,
                         Err(error) => {
@@ -203,7 +203,7 @@ impl Server {
                     if let Some(hello) = hello {
                         let place = peers::HelloPlace::new(service, hello);
                         tcp.spawn(peers::serve(
-                            stream, address, place, self.tls.clone(), self.public_key.clone(),
+                            stream, address, place, allowed(address.ip(), listen.ip().is_loopback()), self.tls.clone(), self.public_key.clone(),
                             #[cfg(feature = "test-frames")]
                             self.test_frames.clone(),
                         ));
@@ -224,6 +224,10 @@ impl Server {
             }
         }
     }
+}
+
+fn remote_room<T: 'static>(tasks: &JoinSet<T>) -> bool {
+    tasks.len() < limits::REMOTE_CONNECTIONS
 }
 
 pub(crate) fn log(message: std::fmt::Arguments<'_>) {
