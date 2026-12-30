@@ -6,7 +6,7 @@
 use std::{
     io::{ErrorKind, Read},
     os::{
-        fd::OwnedFd,
+        fd::{AsFd, OwnedFd},
         unix::{net::UnixStream, process::CommandExt},
     },
     path::{Path, PathBuf},
@@ -17,6 +17,8 @@ use std::{
 };
 
 use nix::{
+    errno::Errno,
+    poll::{PollFd, PollFlags, PollTimeout, poll},
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
@@ -75,11 +77,21 @@ impl Helpers {
     }
 
     fn output(&'static self, program: &Path, args: &[&str], end: Instant) -> Option<String> {
+        self.output_with_socket(program, args, end, UnixStream::pair)
+    }
+
+    fn output_with_socket(
+        &'static self,
+        program: &Path,
+        args: &[&str],
+        end: Instant,
+        socket: impl FnOnce() -> std::io::Result<(UnixStream, UnixStream)>,
+    ) -> Option<String> {
         let question = args.first().copied().unwrap_or_default();
         if Instant::now() >= end || !self.may_ask(program, question) {
             return None;
         }
-        let (mut read, write) = UnixStream::pair().ok()?;
+        let (mut read, write) = socket().ok()?;
         read.set_nonblocking(true).ok()?;
         let mut child = Command::new(program)
             .args(args)
@@ -92,7 +104,7 @@ impl Helpers {
             .ok()?;
 
         let mut answer = Vec::new();
-        let mut bytes = [0; 8192];
+        let mut bytes = [0; 32 * 1024];
         let mut eof = false;
         while Instant::now() < end {
             if eof {
@@ -104,22 +116,26 @@ impl Helpers {
                     Ok(None) => {}
                     Err(_) => break,
                 }
+                sleep(Duration::from_millis(5).min(end.saturating_duration_since(Instant::now())));
             } else {
                 match read.read(&mut bytes) {
-                    Ok(0) => {
-                        eof = true;
-                        continue;
+                    Ok(0) => eof = true,
+                    Ok(size) => answer.extend_from_slice(&bytes[..size]),
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        let mut fds = [PollFd::new(read.as_fd(), PollFlags::POLLIN)];
+                        let remaining = end.saturating_duration_since(Instant::now());
+                        let timeout = PollTimeout::try_from(remaining).unwrap_or(PollTimeout::MAX);
+                        // Read again on hangup too. The writer can close with
+                        // data still in the socket.
+                        match poll(&mut fds, timeout) {
+                            Ok(_) | Err(Errno::EINTR) => {}
+                            Err(_) => break,
+                        }
                     }
-                    Ok(size) => {
-                        answer.extend_from_slice(&bytes[..size]);
-                        continue;
-                    }
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
                     Err(_) => break,
                 }
             }
-            sleep(Duration::from_millis(5).min(end.saturating_duration_since(Instant::now())));
         }
 
         // lsof can fork. The leader has not been reaped, so its group number
@@ -195,12 +211,40 @@ mod tests {
         sync::atomic::{AtomicBool, Ordering::SeqCst},
     };
 
-    use nix::{errno::Errno, sys::signal::kill};
+    use nix::sys::signal::kill;
 
     use super::*;
 
     /// Writes its number into a file and hangs.
     const HANG: &str = r#"echo $$ > "$1"; exec /bin/sleep 300"#;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_small_socket_can_drain_a_large_answer_quickly() {
+        use nix::sys::socket::{setsockopt, sockopt::SndBuf};
+
+        static HELPERS: Helpers = Helpers::new(has_ended);
+        // Leave the socket empty briefly between bursts, as when a helper
+        // gathers more data. The reader should wake as soon as it can read.
+        let writer =
+            r#"$| = 1; for (1..256) { print "\0" x 4096; select undef, undef, undef, 0.0005 }"#;
+        let start = Instant::now();
+        let answer = HELPERS.output_with_socket(
+            Path::new("/usr/bin/perl"),
+            &["-e", writer],
+            start + Duration::from_secs(2),
+            || {
+                let (read, write) = UnixStream::pair()?;
+                setsockopt(&write, SndBuf, &1024)?;
+                Ok((read, write))
+            },
+        );
+        let took = start.elapsed();
+        let answer = answer.unwrap_or_else(|| panic!("no answer after {took:?}"));
+        assert_eq!(answer.len(), 1024 * 1024);
+        assert!(answer.bytes().all(|byte| byte == 0));
+        assert!(took < Duration::from_millis(1500), "reading took {took:?}");
+    }
 
     /// Lets go of the helpers after some seconds, so that a test which waits for
     /// them fails and does not hang.
