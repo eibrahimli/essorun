@@ -170,22 +170,23 @@ impl ChangedFiles {
                     page.refresh(cx);
                     return;
                 }
+                let files = match result {
+                    Ok(files) => files,
+                    Err(error) => {
+                        // A failed read says nothing about the previous snapshot.
+                        page.failure = Some(error);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let mut wanted = page.file().map(|file| file.path.clone());
                 if wanted.is_none() {
                     wanted = page.comment.as_ref().map(|c| c.line.path.clone());
                 }
                 page.remember_position();
                 page.selected = None;
-                match result {
-                    Ok(files) => {
-                        page.files = files;
-                        page.failure = None;
-                    }
-                    Err(error) => {
-                        page.files.clear();
-                        page.failure = Some(error);
-                    }
-                }
+                page.files = files;
+                page.failure = None;
                 page.update_scopes(cx);
                 if let Some(path) = wanted
                     && let Some(&id) = page.visible.iter().find(|&&id| page.files[id].path == path)

@@ -3,7 +3,7 @@ use crate::{
     testing::{DesktopTest, picture_of, wait_for_answers},
 };
 use essorun_blocks::look::Theme;
-use essorun_core::api::{Item, Problem, SessionState};
+use essorun_core::api::{FileDiff, Item, Problem, SessionState};
 use essorun_desktop::{
     daemon::Failure,
     example::{self, Scene},
@@ -126,6 +126,53 @@ fn changed_files_open_beside_chat_and_keep_its_draft() {
         messages[&key].last().unwrap(),
         "src/auth/session.ts:41\nRead this number from the settings, please."
     );
+}
+
+fn finish_with(test: &mut DesktopTest, result: Result<Vec<FileDiff>, Failure>) {
+    let key = example::key(Scene::Login);
+    let machine = test.example.machine(&key.machine).unwrap();
+    machine.next_review(result);
+    machine.add_entry(
+        &key.id,
+        Item::State {
+            state: SessionState::Ready,
+            reason: None,
+        },
+    );
+    wait_for_answers(test);
+    frame(test, |_, _| {});
+}
+
+#[test]
+fn failed_refresh_keeps_the_selected_diff_below_the_error_until_retry() {
+    let mut test = DesktopTest::open(Theme::Dark, 1440., 900., memory(), false);
+    open(&mut test);
+    frame(&mut test, |w, c| w.click("review-next", c));
+    finish_with(
+        &mut test,
+        Err(Failure::Refused(Problem::other("temporary read failure"))),
+    );
+    frame(&mut test, |w, c| {
+        assert!(w.try_find(("changed-file", 3usize)).is_some());
+        assert!(w.find("retry-diff").bounds().bottom() <= w.find("review-files").bounds().top());
+        assert!(
+            w.find(("diff-line", 0usize))
+                .label()
+                .unwrap()
+                .contains("function reset")
+        );
+        w.click("retry-diff", c);
+    });
+    wait_for_answers(&mut test);
+    frame(&mut test, |w, _| {
+        assert!(w.try_find("retry-diff").is_none());
+        assert!(
+            w.find(("diff-line", 0usize))
+                .label()
+                .unwrap()
+                .contains("function reset")
+        );
+    });
 }
 
 #[test]

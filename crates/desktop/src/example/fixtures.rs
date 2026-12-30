@@ -432,6 +432,7 @@ pub(super) fn machine(mac: bool, options: Options) -> Machine {
         next_start: None,
         messages: BTreeMap::new(),
         next_say: None,
+        next_review: None,
         next_rename: None,
         agent_copy_stays: false,
         next_stop: None,

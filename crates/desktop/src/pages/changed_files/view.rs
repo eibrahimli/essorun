@@ -46,7 +46,7 @@ impl ChangedFiles {
         let numbers = count(added, removed);
         let summary = if self.loading.is_some() {
             "Loading…".to_string()
-        } else if self.failure.is_some() {
+        } else if self.failure.is_some() && self.files.is_empty() {
             String::new()
         } else if numbers.is_empty() {
             format!("{total} {noun}")
@@ -311,17 +311,8 @@ impl ChangedFiles {
             .min_w_0()
             .flex_1()
             .overflow_hidden();
-        if let Some(error) = &self.failure {
-            let text = self.state.read(cx).failure_words(&self.key.machine, error);
-            return div()
-                .p(px(12.))
-                .child(TextStyle::Text13.paragraph(text, c.failed, Spacing::Normal))
-                .child(
-                    Button::new("retry-diff", "Try again")
-                        .on_click(cx.listener(|page, _, _, cx| page.refresh(cx))),
-                );
-        }
         let message = match self.file() {
+            None if self.failure.is_some() => return div(),
             None if self.loading.is_some() => "Loading changes…",
             None => "No changed files.",
             Some(file) if file.patch.is_none() => "No text preview for this file.",
@@ -395,6 +386,32 @@ impl Render for ChangedFiles {
             })
             .when(!compact, |d| d.child(self.header(cx)))
             .child(self.toolbar(cx))
+            .when_some(self.failure.as_ref(), |d, error| {
+                let text = self.state.read(cx).failure_words(&self.key.machine, error);
+                d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .child(
+                            TextStyle::Text13
+                                .paragraph(text, colours(cx).failed, Spacing::Normal)
+                                .min_w_0()
+                                .flex_1()
+                                .max_h(px(60.))
+                                .id("review-error")
+                                .overflow_y_scroll(),
+                        )
+                        .child(
+                            Button::new("retry-diff", "Try again")
+                                .small()
+                                .on_click(cx.listener(|page, _, _, cx| page.refresh(cx))),
+                        ),
+                )
+            })
             .children(self.detached_comment(cx))
             .child(
                 div()

@@ -2,7 +2,7 @@
 //! in the same order. No client-supplied path is ever opened.
 use super::{Fenced, READ};
 use crate::{Error, Project, Result};
-use std::{io::Read, path::Path};
+use std::{collections::BTreeSet, fs::File, io::Read, path::Path};
 
 #[derive(Debug)]
 pub struct FileDiff {
@@ -33,6 +33,31 @@ pub(crate) async fn review(
     // Start from HEAD in an empty private index. This ignores assume-unchanged
     // and leaves the user's staged changes and object store alone.
     let git = Fenced::for_count(project, folder, own, head, false).await?;
+    let mut names = new_files(&git, head).await?;
+    let mut retries = 0;
+    let output = loop {
+        match diff(&git, start, &names).await {
+            Ok(output) => break output,
+            Err(Error::Git { .. }) if !names.is_empty() && retries < 3 => {
+                // A temporary file may vanish between ls-files, add and diff.
+                // Reset the scratch index and only retry paths seen both times.
+                // The same name can already be back, so bound the retries.
+                let current = new_files(&git, head).await?;
+                names.retain(|name| current.contains(name));
+                retries += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let mut bytes = Vec::new();
+    output.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(problem("the diff is larger than 2 MB"));
+    }
+    parse(&bytes)
+}
+
+async fn new_files(git: &Fenced<'_>, head: &str) -> Result<BTreeSet<Vec<u8>>> {
     let script = r#"
         "$0" read-tree -i --reset "$1" &&
         "$0" ls-files --others --exclude-standard -z"#;
@@ -44,29 +69,29 @@ pub(crate) async fn review(
     if new.len() as u64 > MAX_BYTES {
         return Err(problem("the list of new files is too large"));
     }
-    let mut names = Vec::new();
+    let mut names = BTreeSet::new();
     for path in crate::git::parts(&new).filter(|path| !path.ends_with(b"/")) {
-        names.extend_from_slice(path);
-        names.push(0);
+        names.insert(path.to_vec());
+        if names.len() > MAX_FILES {
+            return Err(problem("more than 2,000 new files"));
+        }
     }
-    if names.iter().filter(|&&b| b == 0).count() > MAX_FILES {
-        return Err(problem("more than 2,000 new files"));
+    Ok(names)
+}
+
+async fn diff(git: &Fenced<'_>, start: &str, names: &BTreeSet<Vec<u8>>) -> Result<File> {
+    let mut paths = Vec::new();
+    for name in names {
+        paths.extend_from_slice(name);
+        paths.push(0);
     }
-    git.scratch.ask("new", names)?;
+    git.scratch.ask("new", paths)?;
     let script = r#"
         { [ ! -s "$ASKED/new" ] ||
           "$0" --literal-pathspecs add -N --pathspec-from-file="$ASKED/new" --pathspec-file-nul; } &&
         "$0" -c core.bigFileThreshold=2m diff --no-color --no-ext-diff --no-textconv \
           --no-renames --ignore-submodules=all --numstat -z --patch --unified=3 "$1" --"#;
-    let mut bytes = Vec::new();
-    git.run(READ, script, &[start], false)
-        .await?
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(problem("the diff is larger than 2 MB"));
-    }
-    parse(&bytes)
+    git.run(READ, script, &[start], false).await
 }
 
 fn parse(bytes: &[u8]) -> Result<Vec<FileDiff>> {
