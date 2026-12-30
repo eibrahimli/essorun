@@ -36,12 +36,15 @@ those parts are written over.
 
 A server name on a private network means you trust that network's name lookup to direct your device to the server. The signed list still protects the content.
 
-A connection can join a lookup already in progress. If a lookup succeeds after
-its caller stops waiting, the next connection can use that answer once, within
-30 seconds. Otherwise a new connection starts a fresh lookup. Each connection
-has ten seconds for the lookup and login together. It tries IPv6 and IPv4 in
-turn. If a TCP attempt times out, it can try that address again within the
-same ten seconds.
+Inside one running program, such as the daemon, connections to the same server
+share a lookup that is still running. If a lookup succeeds after its caller
+stopped waiting, that program can use the answer for its next connection, once
+and within 30 seconds. Otherwise it looks the name up again. Each `essorun`
+command is a new program, so it always starts with a lookup of its own.
+
+Each connection has ten seconds for the lookup and login together. It tries
+IPv6 and IPv4 in turn. If a TCP attempt times out, it can try that address
+again within the same ten seconds.
 
 ## Device list history
 
