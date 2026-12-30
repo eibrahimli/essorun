@@ -47,10 +47,9 @@ const PS: &str = "/bin/ps";
 /// How often we look while the command runs.
 const PAUSE: Duration = Duration::from_millis(100);
 const LONGEST_STOP: Duration = Duration::from_secs(10);
-/// Without the first list nothing can start. So a busy Mac gets more time for
-/// it, and one that hangs is asked again.
+/// Without the first list nothing can start. Give a busy Mac more time and
+/// retry if the list fails early.
 const LONGEST_START: Duration = Duration::from_secs(10);
-const LONGEST_FIRST_TRY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Process {
@@ -228,35 +227,46 @@ impl Family {
     /// Looks in every way. Returns None if a query did not answer.
     fn kill_all(&mut self, end: Instant, lsof: Option<&Path>) -> Option<usize> {
         let all = list(end)?;
-        let known = self.kill_known(&all);
+        let mut known = self.kill_known(&all);
         let lost = self.lost(&all);
         if lost.is_empty() {
-            Some(known)
-        } else {
-            let marked = with_mark(&format!("{MARK}={}", self.mark.word), &lost, end);
-            let open = lsof.map_or_else(
-                || Some(OpenFiles::new()),
-                |lsof| open_files(lsof, &lost, end),
-            );
-            // Asking took a moment.
-            let now = list(end)?;
-            for process in now.iter().filter(|one| lost.contains(&one.pid)) {
-                let same = all
-                    .iter()
-                    .any(|old| old.pid == process.pid && old.started == process.started);
-                let ours = marked
-                    .as_ref()
-                    .is_some_and(|pids| pids.contains(&process.pid))
-                    || open
-                        .as_ref()
-                        .is_some_and(|files| self.mark.is_on(process, files));
-                if same && ours {
-                    self.seen.insert(process.pid, process.started.clone());
-                }
-            }
-            let found = self.kill_known(&now);
-            (marked.is_some() && open.is_some()).then_some(known + found)
+            return Some(known);
         }
+        let marked = with_mark(&format!("{MARK}={}", self.mark.word), &lost, end);
+        // Use the answer from ps while there is still time to check it. lsof
+        // can take what is left of the stop budget.
+        if let Some(pids) = marked.as_ref().filter(|pids| !pids.is_empty()) {
+            known += self.kill_found(&all, end, |_, process| pids.contains(&process.pid))?;
+        }
+        let open = lsof.map_or_else(
+            || Some(OpenFiles::new()),
+            |lsof| open_files(lsof, &lost, end),
+        );
+        let found = self.kill_found(&all, end, |mark, process| {
+            lost.contains(&process.pid)
+                && open
+                    .as_ref()
+                    .is_some_and(|files| mark.is_on(process, files))
+        })?;
+        (marked.is_some() && open.is_some()).then_some(known + found)
+    }
+
+    fn kill_found(
+        &mut self,
+        before: &[Process],
+        end: Instant,
+        ours: impl Fn(&Mark, &Process) -> bool,
+    ) -> Option<usize> {
+        let now = list(end)?;
+        for process in now.iter().filter(|one| ours(&self.mark, one)) {
+            if before
+                .iter()
+                .any(|old| old.pid == process.pid && old.started == process.started)
+            {
+                self.seen.insert(process.pid, process.started.clone());
+            }
+        }
+        Some(self.kill_known(&now))
     }
 
     /// Programs that could be ours, although nothing leads to them. A program
@@ -340,11 +350,13 @@ fn list(end: Instant) -> Option<Vec<Process>> {
 
 fn first_list(ps: &Path, end: Instant) -> Option<Vec<Process>> {
     while Instant::now() < end {
-        let all = ask_ps(ps, end.min(Instant::now() + LONGEST_FIRST_TRY));
+        let all = ask_ps(ps, end);
         if all.is_some() {
             return all;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(
+            Duration::from_millis(20).min(end.saturating_duration_since(Instant::now())),
+        );
     }
     None
 }
@@ -524,6 +536,7 @@ mod tests {
             .arg(&mark.file)
             .args(["env", "-i", "/bin/sh", "-c", &script, "sh"])
             .arg(&out)
+            .arg(&mark.word)
             .current_dir(&work)
             .process_group(0)
             .spawn()
@@ -626,10 +639,25 @@ mod tests {
         assert_eq!(left, 0);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_marked_orphan_is_stopped_before_a_slow_open_file_query() {
+        let script = r#"
+            (cd / && ESSORUN_FENCE="$2" perl -e "$alone" "$1" 9<&-)
+            (cd / && perl -e "$alone" "$1" 9<&-)
+            wait"#;
+        let left = left_after_stop(script, 2, |family, folder| {
+            let lsof = fake_tool(folder, "lsof", "touch asked; exec /bin/sleep 3");
+            family.stop_with(Instant::now() + Duration::from_secs(1), Some(&lsof));
+            assert!(folder.join("asked").exists());
+        });
+        assert_eq!(left, 1);
+    }
+
     #[test]
     fn a_slow_first_list_does_not_fail_the_start() {
         let temp = tempfile::tempdir().unwrap();
-        let ps = fake_tool(temp.path(), "ps", r#"/bin/sleep 3; exec /bin/ps "$@""#);
+        let ps = fake_tool(temp.path(), "ps", r#"/bin/sleep 6; exec /bin/ps "$@""#);
         let mark = Mark::new_with(&ps, temp.path(), Vec::new()).unwrap();
         let me = std::process::id().cast_signed();
         assert!(mark.before.contains_key(&me));
