@@ -7,7 +7,7 @@ use super::{
 use crate::{
     conversation::{Ending, Question, Rest, Turn},
     daemon::{Daemon, Failure, Result},
-    memory::Attempt,
+    memory::{Attempt, CommentLine},
 };
 use essorun_core::{
     api::{
@@ -226,6 +226,53 @@ impl AppState {
         self.call(machine, Call::Core(Request::AgentSettings { agent }), cx)
     }
 
+    pub fn changed_files(&self, key: &Key, cx: &Context<Self>) -> Task<Result<Reply>> {
+        self.call(
+            &key.machine,
+            Call::Core(Request::ChangedFiles {
+                session: key.id.clone(),
+            }),
+            cx,
+        )
+    }
+
+    /// Move an editable draft and its delivery status together. A retry must
+    /// keep the exact path and line sent with its original request id.
+    pub fn move_comment(
+        &mut self,
+        session: &Key,
+        line: &mut CommentLine,
+        number: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let old = DraftKey::Comment(session.clone(), line.clone());
+        if self.unconfirmed(&old).is_some() {
+            return;
+        }
+        line.number = number;
+        let new = DraftKey::Comment(session.clone(), line.clone());
+        // A previous send at the new location may have left a receipt.
+        self.deliveries.retain(|(key, _)| *key != new);
+        if let Some((key, _)) = self.deliveries.iter_mut().find(|(key, _)| *key == old) {
+            *key = new.clone();
+        }
+        if let Some(draft) = self.memory.drafts.iter_mut().find(|draft| draft.key == old) {
+            draft.key = new.clone();
+            self.save();
+            cx.emit(Change::Draft(new));
+        }
+    }
+
+    pub fn comment(
+        &mut self,
+        session: Key,
+        line: CommentLine,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_message(DraftKey::Comment(session.clone(), line), session, text, cx);
+    }
+
     pub fn say(&mut self, session: Key, text: String, cx: &mut Context<Self>) {
         self.send_message(DraftKey::Session(session.clone()), session, text, cx);
     }
@@ -247,7 +294,14 @@ impl AppState {
             files: Vec::new(),
             id: id.clone(),
             session: session.id,
-            text: text.clone(),
+            text: match &draft {
+                DraftKey::Comment(_, line) => {
+                    let side = if line.removed { " (removed line)" } else { "" };
+                    let path = line.path.escape_debug();
+                    format!("{path}:{}{side}\n{text}", line.number)
+                }
+                _ => text.clone(),
+            },
         };
         let attempt = Attempt::Message {
             id,
@@ -338,7 +392,7 @@ impl AppState {
                     let busy = error == Failure::Refused(Problem::Busy);
                     state.not_delivered(&key, &attempt, again, error, cx);
                     if busy
-                        && let DraftKey::Session(session) = &key
+                        && let Some(session) = message_session(&key)
                         && state.message_position(&key) != before
                     {
                         state.clear_busy_messages(|key| key == session, cx);
@@ -351,10 +405,7 @@ impl AppState {
 
     /// Marks the session news that was known when a message was sent.
     fn message_position(&self, draft: &DraftKey) -> Option<(SessionState, u64, Moment)> {
-        let DraftKey::Session(key) = draft else {
-            return None;
-        };
-        let info = &self.session(key)?.session.info;
+        let info = &self.session(message_session(draft)?)?.session.info;
         Some((info.state, info.newest, info.changed))
     }
 
@@ -477,7 +528,7 @@ impl AppState {
                 .find(|draft| draft.key == *key)
             && draft.attempt.is_none()
         {
-            draft.not_sent = !busy_message(key, &delivery);
+            draft.not_sent = busy_message(key, &delivery).is_none();
             self.save();
         }
         self.deliveries.retain(|(old, _)| old != key);
@@ -495,11 +546,8 @@ impl AppState {
             .deliveries
             .iter()
             .filter_map(|(draft, delivery)| {
-                let DraftKey::Session(key) = draft else {
-                    return None;
-                };
-                (busy_message(draft, delivery)
-                    && changed(key)
+                let key = busy_message(draft, delivery)?;
+                (changed(key)
                     && self
                         .session(key)
                         .is_some_and(|row| !works(row.session.info.state)))
@@ -1229,9 +1277,19 @@ impl AppState {
     }
 }
 
-fn busy_message(key: &DraftKey, delivery: &Delivery) -> bool {
-    matches!(key, DraftKey::Session(_))
-        && *delivery == Delivery::NotSent(Failure::Refused(Problem::Busy))
+fn message_session(key: &DraftKey) -> Option<&Key> {
+    match key {
+        DraftKey::Session(session) | DraftKey::Comment(session, _) => Some(session),
+        _ => None,
+    }
+}
+
+fn busy_message<'a>(draft: &'a DraftKey, delivery: &Delivery) -> Option<&'a Key> {
+    if *delivery == Delivery::NotSent(Failure::Refused(Problem::Busy)) {
+        message_session(draft)
+    } else {
+        None
+    }
 }
 
 fn denied(ask: &Question) -> bool {

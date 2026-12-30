@@ -8,6 +8,7 @@
 | [UI](ui.md) | How do the apps look and work, and which screens are drawn? |
 | [Decisions](decisions/README.md) | What did we choose, and why? |
 | [Plan: server and daemon](plans/server-and-daemon.md) | What is built first, in which steps, and when is it finished? |
+| [Plan: a server on the internet](plans/open-relay.md) | How can devices reach the server without a private network, and how is it protected? |
 | [Plan: Mac app](plans/mac-app.md) | In which steps is the Mac app built, and what does it need from the daemon and the server? |
 | [The command-line tool](command-line.md) | How do I set up and use Essorun until the apps exist? |
 | [The server](server.md) | What does the server keep, and what commands does it have? |

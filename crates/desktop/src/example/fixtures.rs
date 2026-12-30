@@ -433,6 +433,7 @@ pub(super) fn machine(mac: bool, options: Options) -> Machine {
         next_start: None,
         messages: BTreeMap::new(),
         next_say: None,
+        next_review: None,
         next_rename: None,
         agent_copy_stays: false,
         next_stop: None,
@@ -725,7 +726,7 @@ fn login(story: &mut Story) {
         story,
         ago(5),
         "clock",
-        &["session.ts", "login.test.ts"],
+        &["src/auth/session.ts", "tests/login.test.ts"],
         ToolState::Done,
     );
     text(
@@ -740,6 +741,13 @@ fn login(story: &mut Story) {
         "Good. Please check the password reset too, it looks similar.",
     );
     story.state(ago(4), Working, None);
+    edit(
+        story,
+        ago(2),
+        "reset",
+        &["src/auth/reset.ts", "tests/reset.test.ts"],
+        ToolState::Done,
+    );
     tool(
         story,
         ago(2),
@@ -989,4 +997,66 @@ fn jobs(mac: bool) -> Vec<Job> {
             paused: next.is_none(), next, last_runs, active_run: None,
         } }
     }).collect()
+}
+
+/// The four files in the Changed files drawing.
+pub fn changed_files() -> Vec<essorun_core::api::FileDiff> {
+    use essorun_core::api::FileDiff;
+    let file = |path: &str, added, removed, patch| FileDiff {
+        path: path.into(),
+        added,
+        removed,
+        patch: Some(patch),
+    };
+    let tests = |count: u32, action: &str| {
+        let mut patch = format!("@@ -0,0 +1,{count} @@\n");
+        for i in 1..=count {
+            patch.push_str(&format!("+testClockOffset({action}, {i});\n"));
+        }
+        patch
+    };
+    vec![
+        file(
+            "src/auth/session.ts",
+            6,
+            2,
+            "@@ -38,7 +38,7 @@
+ export async function renew(session: Session) {
+-  const now = Date.now();
++  const now = await serverTime();
+   const age = now - session.createdAt;
+-  if (age > LIMIT) return end(session);
++  if (age > THIRTY_DAYS) return end(session);
+   session.renewedAt = now;
+   return save(session);
+ }
+@@ -60,0 +61,4 @@
++async function serverTime() {
++  const clock = await getClock();
++  return clock.now();
++}
+"
+            .into(),
+        ),
+        file(
+            "src/auth/reset.ts",
+            5,
+            2,
+            "@@ -17,5 +17,8 @@
+ export async function reset(token: Token) {
+-  const now = Date.now();
++  const now = await serverTime();
+-  if (now - token.createdAt > LIMIT) return false;
++  if (now - token.createdAt > RESET_WINDOW) {
++    await expire(token);
++    return false;
++  }
+   return consume(token);
+ }
+"
+            .into(),
+        ),
+        file("tests/login.test.ts", 24, 0, tests(24, "renew")),
+        file("tests/reset.test.ts", 21, 0, tests(21, "reset")),
+    ]
 }

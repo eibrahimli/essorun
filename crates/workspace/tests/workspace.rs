@@ -3782,6 +3782,41 @@ async fn changed_files_honor_ignore_case() {
 }
 
 #[tokio::test]
+async fn review_keeps_stable_changes_while_new_files_disappear() {
+    needs_fence!();
+    let sample = Sample::alone();
+    let (project, workspace) = sample.workspace(&[]).await;
+    let folder = &workspace.folder;
+    sh(
+        folder,
+        "echo changed > file; echo new > stable; echo temp > tmp0.tmp; git init -q 'inner [1]'",
+    );
+    // Never reuse a name. A list saved before the next rename is stale.
+    let churn = async {
+        let mut path = folder.join("tmp0.tmp");
+        for i in 1..=u64::MAX {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let next = folder.join(format!("tmp{i}.tmp"));
+            fs::rename(&path, &next).unwrap();
+            path = next;
+        }
+    };
+    let reviews = async {
+        for _ in 0..4 {
+            let files = project.review(&workspace, false).await.unwrap();
+            for name in ["file", "stable"] {
+                assert!(files.iter().any(|f| f.path == name && f.added == 1));
+            }
+            assert!(!files.iter().any(|f| f.path.starts_with("inner")));
+        }
+    };
+    tokio::select! {
+        () = churn => unreachable!(),
+        () = reviews => {}
+    }
+}
+
+#[tokio::test]
 async fn review_reads_changes_without_touching_the_index() {
     needs_fence!();
     let sample = Sample::alone();

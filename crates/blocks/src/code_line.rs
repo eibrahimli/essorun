@@ -28,6 +28,7 @@ pub struct CodeLine {
     number: Option<u32>,
     kind: Kind,
     code: SharedString,
+    wrap: bool,
     disabled: bool,
     click: Option<Click>,
     focus: Option<FocusHandle>,
@@ -45,10 +46,17 @@ impl CodeLine {
             number: number.into(),
             kind,
             code: code.into(),
+            wrap: false,
             disabled: false,
             click: None,
             focus: None,
         }
+    }
+
+    /// Wrap in a split pane, keeping one number and sign for the whole line.
+    pub fn wrap(mut self) -> Self {
+        self.wrap = true;
+        self
     }
 
     pub fn disabled(mut self, disabled: bool) -> Self {
@@ -112,14 +120,15 @@ impl RenderOnce for CodeLine {
             .when_some(self.focus, |row, focus| row.track_focus(&focus))
             .w_full()
             .flex_none()
-            .h(px(20.))
+            .when(!self.wrap, |row| row.h(px(20.)))
             .bg(background)
             .child(
                 div()
                     .flex()
                     .m(px(-1.))
-                    .h(px(20.))
-                    .items_center()
+                    .min_h(px(20.))
+                    .when(!self.wrap, |row| row.h(px(20.)).items_center())
+                    .when(self.wrap, |row| row.w_full().items_start())
                     .child(
                         TextStyle::Code11
                             .line(number, c.text_faint)
@@ -140,8 +149,13 @@ impl RenderOnce for CodeLine {
                             .relative()
                             .top(px(0.5))
                             .text_color(code_colour)
-                            .whitespace_nowrap()
-                            .flex_none()
+                            .when(!self.wrap, |text| text.whitespace_nowrap().flex_none())
+                            .when(self.wrap, |text| {
+                                text.whitespace_normal()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .line_height(px(20.))
+                            })
                             .id("code")
                             .test_support()
                             .child(text),
@@ -309,6 +323,35 @@ mod tests {
             let short = window.find("removed").bounds();
             assert!(short.left() < px(0.));
             assert_eq!(short.right(), window.find("added").bounds().right());
+        });
+    }
+
+    #[test]
+    fn wrapped_lines_grow_without_widening_the_panel() {
+        struct Wrapped;
+        impl Render for Wrapped {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().flex().flex_col().w_full().child(
+                    CodeLine::new(
+                        "long",
+                        41,
+                        Kind::Added,
+                        "a long expression with several words that need more than one line",
+                    )
+                    .wrap(),
+                )
+            }
+        }
+        let mut hidden =
+            Hidden::layout(Theme::Dark, 200., 180., |_, cx| cx.new(|_| Wrapped).into());
+        hidden.update(|window, cx| {
+            window.render_frame(cx);
+            let line = window.find("long").bounds();
+            let text = window.within("long").find("code").bounds();
+            assert!(line.size.width <= px(200.));
+            assert!(text.right() <= line.right());
+            assert!(text.size.height > px(16.));
+            assert!(line.size.height >= text.size.height);
         });
     }
 

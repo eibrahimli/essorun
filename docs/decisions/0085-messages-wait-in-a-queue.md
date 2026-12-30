@@ -1,4 +1,4 @@
-# 0081: Messages can wait in a queue
+# 0085: Messages can wait in a queue
 
 **Status:** accepted, 28 December 2026
 

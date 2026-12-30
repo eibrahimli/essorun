@@ -358,7 +358,7 @@ impl Render for Parts {
         let layout = tabs.tree.layout(area);
         self.pages.retain(|tab, _| {
             tabs.location(tab).is_some()
-                && !matches!(tab, Tab::Session(key) if state.conversation(key).is_none())
+                && !matches!(tab, Tab::Session(key) | Tab::ChangedFiles(key) if state.conversation(key).is_none())
         });
         self.focus.retain(|id, _| tabs.part(*id).is_some());
         for part in tabs.tree.parts() {

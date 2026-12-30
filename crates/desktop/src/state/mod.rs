@@ -600,7 +600,7 @@ impl AppState {
 
     /// Whether the machine has answered and no longer has the session of this tab.
     pub fn is_gone(&self, tab: &Tab) -> bool {
-        matches!(tab, Tab::Session(key) if self.session(key).is_none()
+        matches!(tab, Tab::Session(key) | Tab::ChangedFiles(key) if self.session(key).is_none()
             && self.machine(&key.machine).is_some_and(|machine| machine.status.is_some()))
     }
 
@@ -610,6 +610,7 @@ impl AppState {
         for draft in &self.memory.drafts {
             let tab = match &draft.key {
                 DraftKey::Session(key) | DraftKey::Denial(key, _) => Tab::Session(key.clone()),
+                DraftKey::Comment(key, _) => Tab::ChangedFiles(key.clone()),
                 DraftKey::NewSession(id) => Tab::NewSession(id.clone()),
             };
             let delivery = self.delivery(&draft.key);
@@ -631,7 +632,8 @@ impl AppState {
             draft.attempt.is_some()
                 && self.delivery(&draft.key) != Some(&Delivery::Sending)
                 && match tab {
-                    Tab::Session(key) => draft.key.session() == Some(key),
+                    Tab::Session(key) => matches!(&draft.key, DraftKey::Session(other) | DraftKey::Denial(other,_) if other==key),
+                    Tab::ChangedFiles(key) => matches!(&draft.key, DraftKey::Comment(other,_) if other==key),
                     Tab::NewSession(id) => {
                         matches!(&draft.key, DraftKey::NewSession(other) if other == id)
                     }
@@ -676,7 +678,11 @@ impl AppState {
             self.save();
         }
         self.update_tabs(
-            |tabs| tabs.retain(|tab| !matches!(tab, Tab::Session(key) if gone(key))),
+            |tabs| {
+                tabs.retain(
+                    |tab| !matches!(tab, Tab::Session(key) | Tab::ChangedFiles(key) if gone(key)),
+                )
+            },
             cx,
         );
     }

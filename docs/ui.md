@@ -152,7 +152,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 | New session | [One message box](decisions/0042-one-message-box.md), with buttons for the project, machine, agent, model, reasoning and [permission mode](#permission-modes). They are already filled in. On the Mac, they are [below the box](decisions/0058-buttons-below-the-message-box.md), a switch above it changes from Chat to [Terminal](decisions/0056-chat-or-terminal.md), and a checkbox decides about a [new worktree](decisions/0057-new-worktree-checkbox.md) |
 | A machine that is asleep | [Nothing is sent to it](decisions/0043-no-work-for-a-sleeping-machine.md), and the VPS is offered |
 | Jobs | [One row for each job](decisions/0044-one-row-for-each-job.md). Its page shows all runs, and there you can [pause or delete the job](decisions/0050-pause-or-delete-a-job.md). An open lock marks a job [with **Full access**](decisions/0052-permission-modes-for-jobs.md) |
-| Changed files | You can [comment on a line](decisions/0045-comment-on-a-line.md). There is no code editor |
+| Changed files | The [file list](decisions/0081-changed-files.md) moves with the panel width. You can [comment on a line](decisions/0045-comment-on-a-line.md). There is no code editor |
 | Pairing | [A QR code and a one-time code](decisions/0046-qr-code-and-one-time-code.md) |
 | Recovery key | Setup [asks for three of the 24 words](decisions/0047-type-three-words.md) |
 | No connection | You see [that something was not sent](decisions/0048-show-what-was-not-sent.md). Everything already on the device can still be read |

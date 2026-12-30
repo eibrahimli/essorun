@@ -60,12 +60,22 @@ pub enum DraftKey {
     Session(Key),
     NewSession(Id),
     Denial(Key, u64),
+    Comment(Key, CommentLine),
+}
+
+/// Enough to restore a comment without saving the contents of the file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentLine {
+    pub path: String,
+    pub number: u32,
+    pub removed: bool,
+    pub fingerprint: u64,
 }
 
 impl DraftKey {
     pub fn session(&self) -> Option<&Key> {
         match self {
-            Self::Session(key) | Self::Denial(key, _) => Some(key),
+            Self::Session(key) | Self::Denial(key, _) | Self::Comment(key, _) => Some(key),
             Self::NewSession(_) => None,
         }
     }

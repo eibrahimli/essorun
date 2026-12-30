@@ -7,9 +7,9 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - How are sessions backed up?
 - Which package cache does the setup command use? The builder [suggests](decisions/0019-commands-in-a-sandbox.md) one that belongs to Essorun. This is how it is built now.
 - Should Essorun fill Git submodules when it makes a workspace? Today it leaves their folders empty.
-- A session without a [worktree of its own](decisions/0057-new-worktree-checkbox.md) works next to the user's own changes. How does the list of changed files show only what the agent changed?
+- A session without a [worktree of its own](decisions/0057-new-worktree-checkbox.md) works next to the user's own changes. The [filters](decisions/0081-changed-files.md) select files. When the user and agent edit the same file, how can the app show only the lines the agent changed?
 - When the local main branch has commits that the remote one does not have, which one is the newest? Today a workspace starts from the local one, because nothing is missing in it. When both have their own commits, the remote one counts ([decision 0021](decisions/0021-newest-main-branch.md)).
-- How does the work of a normal session become a commit? A job [commits by itself](decisions/0016-job-results.md). In a normal session the user does it in the workspace for now. The builder suggests a command and a button for it.
+- How does the work of a normal session become a commit? A job [commits by itself](decisions/0016-job-results.md). In a normal session the user does it in the workspace for now. The [button can wait](decisions/0081-changed-files.md).
 
 ## Safety
 
@@ -21,6 +21,7 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - May an agent use the user's own skills, hooks and servers again? They are [off](results/step-1-proof.md#what-this-costs), because they run outside the sandbox.
 - Should a run whose work changes workflow files wait for the user before it is pushed? Today it does not wait, and GitHub can [run these files](security.md#jobs-that-make-a-pull-request) as soon as the branch is there.
 - Can a command that somebody allows from an unlocked phone [reach the keys of a computer](security.md#protecting-the-server)? YOLO on a computer [cannot be started from a phone](decisions/0074-yolo-on-a-computer.md).
+- How do we keep room in the device list history? A stolen unlocked phone can add more phones. Each gets its own [repair limit](decisions/0084-a-phone-repairs-the-list-three-times-a-day.md), so together they can still fill the history. The builder suggests one space limit for changes from all phones, including additions. Keep room for a computer to remove devices. Check that normal pairing and repairs still work.
 - Can the daemon's keys be protected while an agent runs in [YOLO](security.md#yolo)?
 - Can the daemon's keys be protected from an agent in [its own terminal](security.md#terminals)?
 - Do the walls of Essorun stay in every other [permission mode](ui.md#permission-modes)? Step 1 tested only one mode of Codex and one of Claude Code.
