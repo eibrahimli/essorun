@@ -51,6 +51,15 @@ pub trait Workspaces: Send + Sync {
         Box::pin(project.changed_files(workspace, own_checkout))
     }
 
+    fn review<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        own_checkout: bool,
+    ) -> Later<'a, Vec<essorun_workspace::FileDiff>> {
+        Box::pin(project.review(workspace, own_checkout))
+    }
+
     fn begin_work<'a>(
         &'a self,
         project: &'a Project,

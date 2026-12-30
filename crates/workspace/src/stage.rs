@@ -7,6 +7,10 @@
 //! the project, changes nothing. What comes out is one number, the tree, and the
 //! objects of it, which are checked before they get into the project.
 
+mod review;
+pub use review::FileDiff;
+pub(super) use review::review;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::{OsStr, OsString},
