@@ -1,7 +1,6 @@
-use std::net::SocketAddr;
-
 use essorun_connection::{Frame, Kind, Role, login::WordCheck};
 use essorun_core::{
+    address::ServerAddress,
     devices::{DeviceList, Kind as MemberKind, Known, Parts},
     id::Id,
     keys::DeviceKeys,
@@ -63,7 +62,7 @@ pub struct CheckedRecovery(pub(super) RecoveryKey);
 pub struct StartDraft {
     recovery: RecoveryCheck,
     old: Option<DeviceList>,
-    address: SocketAddr,
+    address: ServerAddress,
     known: Known,
     keys: DeviceKeys,
     source_complete: bool,
@@ -135,7 +134,7 @@ impl CheckedStart {
 }
 
 pub struct WaitingStart {
-    pub address: SocketAddr,
+    pub address: ServerAddress,
     pub first: bool,
     pub approval_words: String,
 }
@@ -143,19 +142,21 @@ pub struct WaitingStart {
 impl Computer {
     pub async fn prepare_start(
         &mut self,
-        address: SocketAddr,
+        address: impl Into<ServerAddress>,
         name: Name,
         mode: StartMode<'_>,
     ) -> Result<StartDraft, Error> {
+        let address = address.into();
+        address.require_plain()?;
         let prior = self.vault.review()?;
         self.vault.reload()?;
         if prior != self.vault.review()? {
             self.switch_to = None;
         }
-        if self.switch_to != Some(address) || !self.disposable_join() {
+        if self.switch_to.as_ref() != Some(&address) || !self.disposable_join() {
             self.check_no_pending()?;
         }
-        self.check_address(address)?;
+        self.check_address(&address)?;
         let active = self
             .vault
             .state
@@ -169,7 +170,7 @@ impl Computer {
             return Err(Error::NotSetUp);
         }
         let keys = DeviceKeys::random();
-        let mut proposer = wire::connect(address, &keys.signing).await?;
+        let mut proposer = wire::connect(&address, &keys.signing).await?;
         wire::begin(&mut proposer, matches!(mode, StartMode::First)).await?;
         let old = match mode {
             StartMode::First => None,
@@ -179,7 +180,7 @@ impl Computer {
             }
             StartMode::WithWords(text) => {
                 let words = RecoveryKey::from_words(text)?;
-                let mut peer = wire::connect(address, &words.signing()).await?;
+                let mut peer = wire::connect(&address, &words.signing()).await?;
                 if peer.role() != Role::Words {
                     return Err(if active.is_some() {
                         Error::WrongSavedRecovery
@@ -229,7 +230,7 @@ impl Computer {
             return Ok(None);
         };
         Ok(Some(WaitingStart {
-            address: candidate.address,
+            address: candidate.address.clone(),
             first: *first,
             approval_words: wire::approval_words(&decode_change(change)?),
         }))
@@ -240,10 +241,10 @@ impl Computer {
         if self.vault.review()? != start.review {
             return Err(Error::StaleReview);
         }
-        if self.switch_to != Some(start.candidate.address) || !self.disposable_join() {
+        if self.switch_to.as_ref() != Some(&start.candidate.address) || !self.disposable_join() {
             self.check_no_pending()?;
         }
-        self.check_address(start.candidate.address)?;
+        self.check_address(&start.candidate.address)?;
         let mut peer = start.proposer;
         if let Err(error) = wire::begin(&mut peer, start.first).await {
             if !matches!(error, Error::NoAnswer(_)) {
@@ -251,7 +252,8 @@ impl Computer {
             }
             // The approval socket may have idled out while the words were
             // being written down. No proposal has been sent yet.
-            peer = wire::connect(start.candidate.address, &start.candidate.keys()?.signing).await?;
+            peer =
+                wire::connect(&start.candidate.address, &start.candidate.keys()?.signing).await?;
             wire::begin(&mut peer, start.first).await?;
         }
         let mut next = self.vault.state.clone();
@@ -280,7 +282,7 @@ impl Computer {
         };
         let (candidate, change) = (candidate.clone(), decode_change(change)?);
         let keys = candidate.keys()?;
-        let mut peer = wire::connect(candidate.address, &keys.signing).await?;
+        let mut peer = wire::connect(&candidate.address, &keys.signing).await?;
         if !matches!(peer.role(), Role::Device | Role::Removed) {
             return Ok(false);
         }
@@ -321,7 +323,7 @@ impl Computer {
             return Err(Error::NotSetUp);
         };
         let change = decode_change(change)?;
-        let mut peer = wire::connect(candidate.address, &candidate.keys()?.signing).await?;
+        let mut peer = wire::connect(&candidate.address, &candidate.keys()?.signing).await?;
         wire::begin(&mut peer, *first).await?;
         self.send_start(peer, change).await
     }
@@ -356,7 +358,7 @@ impl Computer {
 
 /// The result of checking a proposed server address with this computer's keys.
 pub struct AddressReview {
-    address: SocketAddr,
+    address: ServerAddress,
     review: Review,
     same_list: bool,
     older: bool,
@@ -373,7 +375,12 @@ impl AddressReview {
 }
 
 impl Computer {
-    pub async fn review_address(&mut self, address: SocketAddr) -> Result<AddressReview, Error> {
+    pub async fn review_address(
+        &mut self,
+        address: impl Into<ServerAddress>,
+    ) -> Result<AddressReview, Error> {
+        let address = address.into();
+        address.require_plain()?;
         self.vault.reload()?;
         if !self.disposable_join() {
             self.check_no_pending()?;
@@ -381,7 +388,7 @@ impl Computer {
         let profile = self.vault.state.active.as_ref().ok_or(Error::NotSetUp)?;
         let keys = profile.keys()?;
         let list = profile.list()?;
-        let mut peer = wire::connect(address, &keys.signing).await?;
+        let mut peer = wire::connect(&address, &keys.signing).await?;
         let mut older = false;
         let same_list = if matches!(peer.role(), Role::Device | Role::Removed) {
             let from = list.number().saturating_sub(1);

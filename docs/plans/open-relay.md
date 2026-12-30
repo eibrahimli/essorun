@@ -225,7 +225,8 @@ So keep the private network installed for at least two weeks.
 | --- | --- |
 | 1. Decision and plan | This page |
 | 2. Limits | Built in pull request 34. A flood from 16 or more networks can still keep out a device that was not connected lately. See the [door key](#the-door-key) |
-| 3 to 8 | Not started |
+| 3. Addresses | Names and IPv6 work on the private network. The stores can keep a full line with keys. Connections with keys need step 4 |
+| 4 to 8 | Not started |
 
 ## Not checked
 

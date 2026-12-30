@@ -417,6 +417,7 @@ fn remote_trouble(machine: &RemoteMachine, request: &Request, error: Error) -> T
 pub fn read_message(error: &Error) -> String {
     match error {
         Error::NotSent(Failure::Offline(cause) | Failure::NoAnswer(cause)) => cause.to_string(),
+        Error::NotSent(Failure::Lookup(cause)) => cause.to_string(),
         Error::NotSent(Failure::UnexpectedReply) => "the server sent an unexpected reply".into(),
         Error::NotSent(Failure::Refused(problem)) | Error::Refused(problem) => problem.to_string(),
         Error::InvalidRequest(reason) => reason.to_string(),
@@ -492,6 +493,7 @@ fn trouble(error: Error) -> Trouble {
 fn stream_trouble(failure: Failure) -> Trouble {
     match failure {
         Failure::Refused(problem) => problem.into(),
+        Failure::Lookup(error) => Trouble::text(error),
         Failure::Offline(error)
             if matches!(
                 error.kind(),

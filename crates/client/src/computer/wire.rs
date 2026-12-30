@@ -1,7 +1,6 @@
-use std::net::SocketAddr;
-
 use essorun_connection::{Client, Fields, Frame, Kind, Problem, login};
 use essorun_core::{
+    address::ServerAddress,
     keys::SigningKey,
     members::{ServerState, ServerView},
 };
@@ -11,14 +10,16 @@ use super::Error;
 const MEMBERS_BYTES: usize = 32 * 1024 * 1024;
 
 #[cfg(test)]
-tokio::task_local! { pub(super) static TEST_RELAY: SocketAddr; }
+tokio::task_local! { pub(super) static TEST_RELAY: std::net::SocketAddr; }
 
-pub(super) async fn connect(address: SocketAddr, signing: &SigningKey) -> Result<Client, Error> {
+pub(super) async fn connect(
+    address: &ServerAddress,
+    signing: &SigningKey,
+) -> Result<Client, Error> {
     async {
         #[cfg(test)]
         if let Ok(relay) = TEST_RELAY.try_with(|relay| *relay) {
-            let stream = tokio::net::TcpStream::connect(relay).await?;
-            return Client::authenticate(stream, address, signing).await;
+            return Client::connect_through(address, relay, signing).await;
         }
         Client::connect(address, signing).await
     }

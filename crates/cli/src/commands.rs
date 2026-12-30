@@ -3,11 +3,11 @@
 use std::{
     collections::BTreeMap,
     io::{BufRead, IsTerminal},
-    net::SocketAddr,
     path::Path,
 };
 
 use essorun_core::{
+    address::ServerAddress,
     api::{
         ChangeProject, Edit, LocalRequest, NewSession, Problem, ProjectSettings, Reply, Request,
         SessionInfo, Setting, Status,
@@ -735,7 +735,8 @@ impl Tool {
         Ok(())
     }
 
-    async fn pair(&self, server: SocketAddr, name: Option<Name>) -> Result<()> {
+    async fn pair(&self, server: ServerAddress, name: Option<Name>) -> Result<()> {
+        server.require_plain().map_err(Trouble::text)?;
         if !can_confirm() {
             return Err(Trouble::text(
                 "pairing needs a terminal so you can compare and confirm the words",

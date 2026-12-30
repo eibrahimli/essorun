@@ -1,8 +1,9 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use essorun_connection::{Frame, Kind, Problem, Role};
 use essorun_core::{
     Refused,
+    address::ServerAddress,
     api::{LocalRequest, Reply},
     devices::{Kind as MemberKind, Known},
     id::Id,
@@ -29,7 +30,7 @@ const DELETIONS_CHANGED: &str =
 
 pub(super) struct Attempt {
     ticket: Id,
-    server: SocketAddr,
+    server: ServerAddress,
     keys: DeviceKeys,
     known: Known,
     code: PairingCode,
@@ -84,7 +85,15 @@ impl Remote {
         Ok(Reply::Done)
     }
 
-    async fn offer(&self, db: &Database, server: SocketAddr, name: Name) -> Result<Reply, Error> {
+    async fn offer(
+        &self,
+        db: &Database,
+        server: ServerAddress,
+        name: Name,
+    ) -> Result<Reply, Error> {
+        server
+            .require_plain()
+            .map_err(essorun_connection::Error::from)?;
         let mut pending = self.pending.lock().await;
         let replacing = db.read(|store| store.paired_server()).await?;
         let keys = DeviceKeys::random();
@@ -95,7 +104,7 @@ impl Remote {
             name,
         };
         let code = PairingCode::random();
-        let mut client = super::connect(server, &keys.signing).await?;
+        let mut client = super::connect(&server, &keys.signing).await?;
         if client.role() != Role::Unknown {
             return Err(Error::Text("the server already knows the new pairing keys"));
         }
@@ -107,7 +116,7 @@ impl Remote {
             ticket: ticket.clone(),
             code: code.to_secret_text().to_string(),
             words: known.offer_words(),
-            replacing,
+            replacing: replacing.map(|address| address.without_keys()),
         };
         *pending = Some(Arc::new(Attempt {
             ticket,
@@ -159,7 +168,7 @@ impl Remote {
             let bytes = saved.as_ref().ok_or(Error::Text(NOT_AGREED))?;
             attempt.open(bytes)?.user_agreed()
         };
-        let mut client = super::connect(attempt.server, &attempt.keys.signing).await?;
+        let mut client = super::connect(&attempt.server, &attempt.keys.signing).await?;
         let links = Links::read(&mut client, 0).await?;
         let list = welcome.join(&attempt.keys, &links.view(), None)?.list;
         let mut pending = self.pending.lock().await;
@@ -171,7 +180,7 @@ impl Remote {
             return Err(Error::Text(EXPIRED));
         }
         let pairing = Pairing {
-            server: attempt.server,
+            server: attempt.server.clone(),
             machine: attempt.known.id.clone(),
             keys: DeviceKeys::from_secret_bytes(&attempt.keys.to_secret_bytes())?,
             list,
@@ -180,7 +189,7 @@ impl Remote {
         if pairing.list.present_signer(&pairing.machine) != Some(pairing.keys.id().signer) {
             return Err(Refused::Removed.into());
         }
-        let address = pairing.server;
+        let status = super::offline(&pairing.server);
         if !db
             .change(move |store| store.set_pairing_reviewed(Some(&pairing), deletions))
             .await?
@@ -188,7 +197,7 @@ impl Remote {
             return Err(Error::Text(DELETIONS_CHANGED));
         }
         *pending = None;
-        self.set_status(db, Some(super::offline(address)), None);
+        self.set_status(db, Some(status), None);
         self.changed.send_modify(|_| {});
         Ok(Reply::Done)
     }
@@ -205,7 +214,7 @@ impl Attempt {
         loop {
             let peer = match client.as_mut() {
                 Some(peer) => peer,
-                None => client.insert(super::connect(self.server, &self.keys.signing).await?),
+                None => client.insert(super::connect(&self.server, &self.keys.signing).await?),
             };
             let frame = Frame::new(Kind::TakeWelcome, slot.as_str().as_bytes().to_vec());
             // The server keeps this reply until the code expires. If the local

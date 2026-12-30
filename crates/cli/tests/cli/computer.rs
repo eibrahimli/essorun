@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use essorun_connection::{Frame, Kind, Reader, State, write};
+use essorun_connection::{Frame, Kind, Reader, Role, State, write};
 use nix::poll::{PollFd, PollFlags, poll};
 
 use crate::machine::{Machine, eventually};
@@ -87,6 +87,10 @@ impl Relay {
     }
 
     fn waiting() -> Self {
+        Self::waiting_with_words_delay(Duration::ZERO)
+    }
+
+    fn waiting_with_words_delay(words_delay: Duration) -> Self {
         use tokio::{
             net::{TcpListener, TcpStream},
             sync::Mutex as AsyncMutex,
@@ -145,6 +149,9 @@ impl Relay {
                                     let mut from_server = Reader::new(from_server);
                                     while let Ok(frame) = from_server.read(State::Member).await {
                                         capture.lock().unwrap().push(frame.body.clone());
+                                        if !words_delay.is_zero() && frame.kind == Kind::Identity && frame.body == [Role::Words as u8] {
+                                            tokio::time::sleep(words_delay).await;
+                                        }
                                         if frame.kind.is_reply() && gated.swap(false, Ordering::SeqCst) {
                                             assert_eq!(frame.kind, Kind::Ok);
                                             selected.store(u8::MAX, Ordering::SeqCst);
@@ -409,6 +416,68 @@ fn pair_computer(owner: &Machine, joining: &mut Terminal) {
     joining.through("Type yes to connect this computer. ");
     joining.send("yes");
     joining.finished(true);
+}
+
+#[test]
+fn keyed_server_lines_are_refused_without_showing_the_keys() {
+    use essorun_core::address::{DoorKey, ServerAddress, ServerKey};
+
+    let machine = Machine::running();
+    let address = "localhost:7443"
+        .parse::<ServerAddress>()
+        .unwrap()
+        .with_keys(ServerKey::from_bytes([7; 16]), DoorKey::from_bytes([8; 16]));
+    let line = address.to_secret_text();
+    let door = line.rsplit_once('/').unwrap().1;
+    let malformed = format!("{}/extra", line.as_str());
+    for (given, message) in [
+        (line.as_str(), "does not support server addresses with keys"),
+        (malformed.as_str(), "server key and a door key"),
+    ] {
+        for command in ["setup", "pair"] {
+            let error = machine.essorun(&[command, "--server", given]).bad();
+            assert!(error.contains(message), "{error}");
+            assert!(!error.contains(door));
+        }
+    }
+    assert!(
+        machine
+            .essorun(&["devices"])
+            .bad()
+            .contains("Set up this computer")
+    );
+    assert!(
+        !machine
+            .essorun(&["status"])
+            .good()
+            .contains("Server localhost")
+    );
+}
+
+#[test]
+fn setup_pair_and_list_by_server_name() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (_server, address) = server(&folder, None, false);
+    let port = address.parse::<SocketAddr>().unwrap().port();
+    let address = format!("localhost:{port}");
+    let owner = Machine::computer();
+    let runner = Machine::running();
+    let mut local = admin(&folder, "first-start");
+    let mut setup = Terminal::run(&owner, &["setup", "--server", &address]);
+    save_words(&mut setup);
+    approve(&mut setup, &mut local);
+    pair_machine(&owner, &runner, &address);
+
+    let guest = Machine::computer();
+    let mut joining = Terminal::run(&guest, &["setup", "--server", &address, "--join"]);
+    pair_computer(&owner, &mut joining);
+
+    let session = runner.session("List a session through localhost");
+    eventually("the session appears in the remote list", || {
+        let listing = guest.essorun(&["--machine", "Build machine", "list"]);
+        (listing.worked && listing.out.contains(&session[..6])).then_some(())
+    });
 }
 
 #[test]
@@ -1517,10 +1586,14 @@ fn first_start_pair_remove_and_get_back_in() {
 }
 
 #[test]
-fn recovery_reads_a_lost_machine_from_its_previous_list() {
+fn recovery_by_name_reads_a_lost_machine_from_its_previous_list() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
-    let (_server, address) = server(&folder, None, false);
+    // Add network delay to the real server's pause for the recovery login.
+    let relay = Relay::waiting_with_words_delay(Duration::from_millis(500));
+    let (_server, backend) = server_with_relay(&folder, None, false, Some(relay.address));
+    relay.upstream.set(backend.parse().unwrap()).unwrap();
+    let address = relay.address.to_string();
     let computer = Machine::computer();
     let runner = Machine::running();
     let mut local = admin(&folder, "first-start");
@@ -1542,6 +1615,7 @@ fn recovery_reads_a_lost_machine_from_its_previous_list() {
     drop((runner, computer));
     let recovered = Machine::computer();
     let mut local = admin(&folder, "new-start");
+    let address = format!("localhost:{}", relay.address.port());
     let mut setup = Terminal::run(&recovered, &["setup", "--server", &address, "--with-words"]);
     setup.through("Enter your 24 recovery words. ");
     setup.send(&words);
@@ -1684,6 +1758,8 @@ fn moving_address_requires_agreement_and_keeps_the_old_profile_until_success() {
 
     let (_running, moved) = server(&folder, None, false);
     assert_ne!(address, moved);
+    let port = moved.parse::<SocketAddr>().unwrap().port();
+    let moved = format!("localhost:{port}");
     let mut move_address = Terminal::run(&computer, &["setup", "--server", &moved]);
     move_address
         .through("The server shows your signed list. Use this address? Type yes to continue. ");

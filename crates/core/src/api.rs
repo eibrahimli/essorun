@@ -4,7 +4,7 @@
 //! machine, and locked through the server. Text for people is made by the
 //! command-line tool and the apps, not here.
 
-use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -195,7 +195,7 @@ pub enum Request {
 )]
 pub enum LocalRequest {
     PairStart {
-        server: SocketAddr,
+        server: crate::address::ServerAddress,
         /// How the devices show this machine. Without it, the daemon takes the
         /// name that the machine has in its network.
         #[serde(default)]
@@ -228,7 +228,7 @@ pub enum Reply {
         code: String,
         words: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        replacing: Option<SocketAddr>,
+        replacing: Option<crate::address::ServerAddress>,
     },
     PairWords {
         words: String,
@@ -515,7 +515,11 @@ pub struct Status {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerStatus {
-    pub address: SocketAddr,
+    #[serde(
+        serialize_with = "crate::address::ServerAddress::serialize_endpoint",
+        deserialize_with = "crate::address::ServerAddress::deserialize_endpoint"
+    )]
+    pub address: crate::address::ServerAddress,
     pub connected: bool,
     /// Entries, session states and deletions still to copy. Unknown until compared.
     pub pending: Option<u64>,

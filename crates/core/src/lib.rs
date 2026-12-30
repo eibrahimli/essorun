@@ -29,6 +29,7 @@
 //! There are no files, no clock and no network here. The caller gives the time.
 //! (`Moment::now` in [`api`] is the only function that looks at a clock.)
 
+pub mod address;
 pub mod api;
 pub mod attachments;
 mod bytes;

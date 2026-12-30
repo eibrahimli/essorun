@@ -48,7 +48,12 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         .enable_all()
         .build();
     let ended = match runtime {
-        Ok(runtime) => runtime.block_on(commands::run(arguments)),
+        Ok(runtime) => {
+            let result = runtime.block_on(commands::run(arguments));
+            // A timed-out host lookup may still be running in the system resolver.
+            runtime.shutdown_background();
+            result
+        }
         Err(error) => Err(line::Trouble::text(error)),
     };
     // A thread may still wait for the terminal, so nothing waits for it here.

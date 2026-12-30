@@ -57,6 +57,8 @@ pub enum Failure {
     Refused(#[source] Problem),
     #[error("the daemon could not be reached: {0}")]
     Offline(#[source] io::Error),
+    #[error(transparent)]
+    Lookup(essorun_connection::Error),
     #[error("the daemon did not answer: {0}")]
     NoAnswer(#[from] io::Error),
     #[error("the daemon sent an unexpected reply")]

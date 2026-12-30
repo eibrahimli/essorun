@@ -9,6 +9,9 @@ The server keeps the signed list of devices, their confirmations, and locked
 keys. It can see which machine wrote a copy and how large it is. It cannot
 read the text or the names inside. See [Security](security.md).
 
+A server name on a private network means you trust that network's name lookup to direct your device to the server.
+Essorun looks up the name again on each connection. The signed list still protects the content.
+
 Pair a daemon with [`essorun pair`](command-line.md#connect-this-machine-to-a-server).
 The daemon keeps running if the server goes away. On reconnect it checks the
 signed device list before accepting commands. It compares copies and sends the
@@ -47,7 +50,7 @@ contact the running server through a socket in that folder.
 
 | Command | What it does |
 | --- | --- |
-| `essorun-server run --listen <address:port>` | Listens at one private network address. |
+| `essorun-server run --listen <address:port>` | Listens at one private IPv4 address or one private IPv6 address in brackets. |
 | `essorun-server first-start` | Lets you review and approve the first device for an empty server. |
 | `essorun-server new-start` | Lets you review and approve a new list of devices. It keeps the locked session copies. |
 | `essorun-server restore` | Closes access after you bring back a database backup. Connect the computer with the latest list first. Check the list before you agree to open the server. |
@@ -60,8 +63,9 @@ contact the running server through a socket in that folder.
    `essorun-server --folder <path> run --listen <address:port>`.
 2. In a second terminal on the server, run
    `sudo essorun-server --folder <path> first-start`. Use the same folder.
-3. On the computer, run `essorun setup --server <address:port>`. Save the
-   24 recovery words, then type the three words it asks for.
+3. On the computer, run `essorun setup --server <address:port>` with a
+   [host name or IP address](command-line.md#connect-this-machine-to-a-server).
+   Save the 24 recovery words, then type the three words it asks for.
 4. Compare the six words on the computer and the server. If all six match,
    type `yes` in the server terminal. If they differ, type `no` and start
    setup again.

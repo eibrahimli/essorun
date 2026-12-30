@@ -71,6 +71,10 @@ pub enum Error {
     Invalid,
     #[error("The connection timed out.")]
     Timeout,
+    #[error("Could not look up the server name {name}.")]
+    Lookup { name: String },
+    #[error(transparent)]
+    KeysUnsupported(#[from] essorun_core::address::KeysUnsupported),
     #[error("The server did not reply in time. The outcome is not known.")]
     OutcomeUnknown,
     #[error("Too many places changed while waiting for the server.")]
