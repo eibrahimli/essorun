@@ -2155,7 +2155,7 @@ mod second_review;
 mod third_review;
 
 #[tokio::test]
-async fn review_a_stale_line_gets_a_login_refusal_and_a_status_count() {
+async fn a_stale_line_gets_a_login_refusal_and_a_status_count() {
     let folder = private_folder();
     let running = Running::start(folder.path()).await;
     let (pin, _) = running.address.require_keys().unwrap();
@@ -2180,7 +2180,7 @@ async fn review_a_stale_line_gets_a_login_refusal_and_a_status_count() {
 }
 
 #[tokio::test]
-async fn review_a_repeated_token_takes_the_no_door_path_on_real_connections() {
+async fn a_repeated_token_takes_the_no_door_path_on_real_connections() {
     use essorun_connection::{Reader, State, login};
     let folder = private_folder();
     let running = Running::start(folder.path()).await;
@@ -2221,7 +2221,7 @@ async fn review_a_repeated_token_takes_the_no_door_path_on_real_connections() {
 }
 
 #[tokio::test]
-async fn review_an_unfinished_large_hello_is_cut_at_the_byte_limit() {
+async fn an_unfinished_large_hello_is_cut_at_the_byte_limit() {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
@@ -2244,7 +2244,7 @@ async fn review_an_unfinished_large_hello_is_cut_at_the_byte_limit() {
 }
 
 #[tokio::test]
-async fn review_a_no_door_handshake_cannot_hold_an_unanswered_login() {
+async fn a_no_door_handshake_cannot_hold_an_unanswered_login() {
     use essorun_connection::{Reader, State};
     let folder = private_folder();
     let running = Running::start(folder.path()).await;
@@ -2266,7 +2266,7 @@ async fn review_a_no_door_handshake_cannot_hold_an_unanswered_login() {
 }
 
 #[tokio::test]
-async fn review_the_task_cap_includes_sockets_that_are_still_closing() {
+async fn the_task_cap_includes_sockets_that_are_still_closing() {
     use tokio::{
         net::{TcpListener, TcpStream},
         sync::watch,

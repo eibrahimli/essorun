@@ -109,9 +109,9 @@ pub async fn open(line: &Line, session: &Id, options: Options) -> Result<()> {
                     )));
                 };
                 match reply {
-                    FollowItem::Reconnecting => {
+                    FollowItem::Reconnecting(reason) => {
                         connection = Connection::Lost;
-                        view.tell("The connection was lost. Trying again.");
+                        view.tell(reason.as_deref().unwrap_or("The connection was lost. Trying again."));
                     }
                     FollowItem::Reconnected => {
                         // The input and the news can be ready on the same turn.

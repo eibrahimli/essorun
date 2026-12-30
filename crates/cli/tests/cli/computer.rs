@@ -1816,6 +1816,38 @@ fn moving_address_requires_agreement_and_keeps_the_old_profile_until_success() {
 }
 
 #[test]
+fn a_changed_server_key_at_the_same_endpoint_requires_agreement() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (running, old) = server(&folder, None, false);
+    let computer = Machine::computer();
+    let mut local = admin(&folder, "first-start");
+    let mut initial = Terminal::run(&computer, &["setup", "--server", &old, "--name", "Office"]);
+    save_words(&mut initial);
+    approve(&mut initial, &mut local);
+    drop(running);
+
+    let (other, new) = server(&root.path().join("other"), Some(&old), false);
+    let endpoint: ServerAddress = new.parse().unwrap();
+    assert_eq!(target(&old), target(&new));
+    assert_ne!(old, new);
+    let mut again = Terminal::run(&computer, &["setup", "--server", &new, "--new-start"]);
+    let shown = again.through("Type yes to continue. ");
+    assert!(
+        shown.contains(&format!(
+            "The server at {endpoint} has a different key now."
+        )),
+        "{shown}"
+    );
+    assert!(!shown.contains(&old) && !shown.contains(&new));
+    again.send("no");
+    again.finished(false);
+    drop(other);
+    let (_running, _) = server(&folder, Some(&old), false);
+    assert!(computer.essorun(&["devices"]).good().contains("Office"));
+}
+
+#[test]
 fn a_saved_first_start_can_be_forgotten_after_another_computer_wins() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
@@ -1971,7 +2003,7 @@ fn killed_membership_tool_keeps_the_same_offer_and_changes() {
 }
 
 #[test]
-fn review_setup_and_pair_prompt_for_a_server_line() {
+fn setup_and_pair_prompt_for_a_server_line() {
     let machine = Machine::new();
     for command in ["setup", "pair"] {
         let mut tool = Terminal::run(&machine, &[command]);
@@ -1983,10 +2015,10 @@ fn review_setup_and_pair_prompt_for_a_server_line() {
 }
 
 #[test]
-fn review_two_a_wrapped_secret_does_not_leave_input_for_the_shell() {
+fn a_wrapped_secret_does_not_leave_input_for_the_shell() {
     for command in ["pair", "setup"] {
         let machine = Machine::computer();
-        let (mut terminal, slave) = review_terminal(&machine, &[command]);
+        let (mut terminal, slave) = terminal_with_slave(&machine, &[command]);
         terminal.through("Paste the server line: ");
         terminal
             .pty
@@ -2003,7 +2035,76 @@ fn review_two_a_wrapped_secret_does_not_leave_input_for_the_shell() {
 }
 
 #[test]
-fn review_two_ctrl_c_discards_an_unfinished_paste_of_recovery_words() {
+fn a_bad_server_key_has_separate_paste_instructions() {
+    let machine = Machine::computer();
+    let mut terminal = Terminal::run(&machine, &["setup"]);
+    terminal.through("Paste the server line: ");
+    terminal.send("127.0.0.1:7443/Bad/Bad");
+    let shown = terminal.through("Paste the full server line on one line.");
+    assert!(
+        shown.contains("Check the 28 letters and numbers of the server key. Paste the full server line on one line."),
+        "{shown}"
+    );
+    terminal.finished(false);
+}
+
+#[test]
+fn a_late_server_line_fragment_is_discarded_before_echo_returns() {
+    for command in ["pair", "setup"] {
+        let machine = Machine::computer();
+        let (mut terminal, slave) = terminal_with_slave(&machine, &[command]);
+        terminal.through("Paste the server line: ");
+        terminal.pty.write_all(b"127.0.0.1:7443/Bad\n").unwrap();
+        terminal.through("\n");
+        std::thread::sleep(Duration::from_millis(65));
+        terminal.pty.write_all(b"example-late-fragment").unwrap();
+        terminal.finished(false);
+
+        terminal.pty.write_all(b"\n").unwrap();
+        let mut probe = [PollFd::new(slave.as_fd(), PollFlags::POLLIN)];
+        assert_ne!(poll(&mut probe, 1000u16).unwrap(), 0);
+        let mut line = [0; 128];
+        let length = nix::unistd::read(&slave, &mut line).unwrap();
+        assert_eq!(
+            &line[..length],
+            b"\n",
+            "{command} left a fragment in the terminal"
+        );
+    }
+}
+
+#[test]
+fn resuming_hidden_input_after_suspend_asks_to_paste_again() {
+    use nix::{
+        sys::{
+            signal::{Signal, kill},
+            wait::{WaitPidFlag, WaitStatus, waitpid},
+        },
+        unistd::Pid,
+    };
+
+    let machine = Machine::computer();
+    let (mut terminal, _slave) = terminal_with_slave(&machine, &["setup"]);
+    terminal.through("Paste the server line: ");
+    terminal.pty.write_all(b"example unfinished input").unwrap();
+    let pid = Pid::from_raw(terminal.tool.0.id().cast_signed());
+    kill(pid, Signal::SIGTSTP).unwrap();
+    eventually("the prompt is suspended", || {
+        matches!(
+            waitpid(pid, Some(WaitPidFlag::WUNTRACED | WaitPidFlag::WNOHANG)).unwrap(),
+            WaitStatus::Stopped(_, Signal::SIGTSTP)
+        )
+        .then_some(())
+    });
+    kill(pid, Signal::SIGCONT).unwrap();
+    terminal.through("The hidden input was cleared. Please enter it again.");
+    terminal.send("localhost:7443");
+    terminal.through("essorun-server address");
+    terminal.finished(false);
+}
+
+#[test]
+fn ctrl_c_discards_an_unfinished_paste_of_recovery_words() {
     let machine = Machine::computer();
     let address = "127.0.0.1:7443"
         .parse::<ServerAddress>()
@@ -2014,7 +2115,7 @@ fn review_two_ctrl_c_discards_an_unfinished_paste_of_recovery_words() {
         );
     let line = address.to_secret_text();
     let (mut terminal, slave) =
-        review_terminal(&machine, &["setup", "--server", &line, "--with-words"]);
+        terminal_with_slave(&machine, &["setup", "--server", &line, "--with-words"]);
     terminal.through("Enter your 24 recovery words. ");
     terminal.pty.write_all(b"example unfinished words").unwrap();
     nix::sys::signal::kill(
@@ -2031,11 +2132,14 @@ fn review_two_ctrl_c_discards_an_unfinished_paste_of_recovery_words() {
     assert_eq!(&line[..length], b"\n");
 }
 
-fn review_terminal(machine: &Machine, args: &[&str]) -> (Terminal, File) {
+fn terminal_with_slave(machine: &Machine, args: &[&str]) -> (Terminal, File) {
+    use std::os::unix::process::CommandExt;
+
     let pty = nix::pty::openpty(None, None).unwrap();
     let slave = File::from(pty.slave);
     let child = machine
         .command(args)
+        .process_group(0)
         .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap())
         .stderr(slave.try_clone().unwrap())

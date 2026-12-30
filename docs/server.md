@@ -95,9 +95,9 @@ the busiest network in its lane. For global IPv6 the server chooses the
 busiest /48, then the busiest /64 in it. A /56 can use up to a quarter of
 its lane. Private IPv6 addresses count separately. A private /64 can use
 up to 128 shared first-message places. The small login pool for stale or
-missing door keys counts global IPv6 by /56 and limits each group to
-four attempts per second. Across groups it opens up to 64 per second. It keeps two
-credits in that budget for groups with no waiting login.
+missing door keys counts global IPv6 places by /48 and limits each /56 to
+four attempts per second. Across groups it opens up to 64 per second. It keeps
+two credits for groups with no waiting login.
 
 The shared login pool for callers with a valid token counts private IPv6 addresses separately, including unique
 local and link-local addresses. One private IPv6 /64 can use up to 12 of the

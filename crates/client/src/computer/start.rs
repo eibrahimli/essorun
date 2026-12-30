@@ -175,7 +175,6 @@ impl Computer {
         let mut proposer = wire::connect(&address, &keys.signing).await?;
         wire::begin(&mut proposer, matches!(mode, StartMode::First)).await?;
         let mut saved_keys_shared = true;
-        let mut saved_history_preferred = false;
         let old = match mode {
             StartMode::First => None,
             StartMode::Again => {
@@ -204,7 +203,6 @@ impl Computer {
                 }
                 let mut recovered = saved.restore(&words)?;
                 if let Some(local) = &local {
-                    saved_history_preferred = !recovered.includes_list(local);
                     saved_keys_shared = recovered.keeps_start_history(local);
                     recovered.keep_local_history(local);
                 }
@@ -225,7 +223,7 @@ impl Computer {
             known,
             keys,
             source_complete,
-            saved_history_preferred,
+            saved_history_preferred: !saved_keys_shared,
             review: self.vault.review()?,
             proposer,
         })

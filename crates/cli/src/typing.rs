@@ -21,6 +21,7 @@ use std::{
         unix::fs::OpenOptionsExt,
     },
     sync::{Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
 };
 
 use nix::{
@@ -342,18 +343,22 @@ fn terminal() -> MutexGuard<'static, Option<Changed>> {
 /// Puts the terminal back, if it was changed. Call it before the program ends in
 /// a way that drops nothing.
 pub fn put_back() {
-    let _ = restore_terminal();
+    let _ = restore_terminal(true);
 }
 
-fn restore_terminal() -> bool {
+fn restore_terminal(after_input: bool) -> bool {
     if let Some(mut changed) = terminal().take() {
         if let Some(output) = &mut changed.output {
             let _ = output.write_all(MARK_NO_PASTES);
         }
         let mode = if changed.output.is_none() {
-            // Let the rest of a paste reach the input queue while echo is off.
-            std::thread::sleep(std::time::Duration::from_millis(STILL_TOGETHER as u64));
-            let _ = again(|| tcflush(&changed.input, FlushArg::TCIFLUSH));
+            if after_input {
+                discard_paste(&changed);
+            } else {
+                // A signal can arrive while a line-mode read is still blocked.
+                std::thread::sleep(Duration::from_millis(STILL_TOGETHER as u64));
+                let _ = again(|| tcflush(&changed.input, FlushArg::TCIFLUSH));
+            }
             SetArg::TCSAFLUSH
         } else {
             SetArg::TCSANOW
@@ -362,6 +367,28 @@ fn restore_terminal() -> bool {
         return true;
     }
     false
+}
+
+fn discard_paste(changed: &Changed) {
+    // Let select see even a fragment without a newline. Keep echo off.
+    let mut mode = changed.before.clone();
+    mode.local_flags
+        .remove(LocalFlags::ICANON | LocalFlags::ECHO);
+    mode.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
+    mode.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
+    if again(|| tcsetattr(&changed.input, SetArg::TCSANOW, &mode)).is_err() {
+        return;
+    }
+    let end = Instant::now() + Duration::from_secs(1);
+    loop {
+        let _ = again(|| tcflush(&changed.input, FlushArg::TCIFLUSH));
+        let wait = end
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(100));
+        if wait.is_zero() || !more_arrives(&changed.input, wait.as_millis() as i64) {
+            break;
+        }
+    }
 }
 
 /// Puts the terminal back when it is dropped.
@@ -446,7 +473,7 @@ fn change(secret: bool) -> std::io::Result<()> {
 /// Puts the terminal back, and then does what the signal does without us.
 fn watch_signals(signals: SigSet, secret: bool, handle_interrupt: bool) {
     while let Ok(signal) = again(|| signals.wait()) {
-        let changed = restore_terminal();
+        let changed = restore_terminal(false);
         // All of them, so that `kill` also ends a program that Ctrl-Z stopped.
         let _ = signals.thread_unblock();
         let _ = raise(signal);
@@ -457,8 +484,13 @@ fn watch_signals(signals: SigSet, secret: bool, handle_interrupt: bool) {
         // Still here: the program was stopped with Ctrl-Z and goes on now, or
         // it was told to ignore this signal.
         let _ = signals.thread_block();
-        if changed && change(secret).is_err() {
-            std::process::exit(1);
+        if changed {
+            if change(secret).is_err() {
+                std::process::exit(1);
+            }
+            if secret && signal == Signal::SIGTSTP {
+                screen::line("\nThe hidden input was cleared. Please enter it again.");
+            }
         }
     }
 }

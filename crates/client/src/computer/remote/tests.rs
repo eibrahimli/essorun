@@ -575,7 +575,7 @@ async fn the_lifetime_ends_waiting_only_if_the_machine_connection_changed() {
 }
 
 #[tokio::test]
-async fn review_two_history_command_and_follower_survive_a_refused_login() {
+async fn history_command_and_follower_survive_a_refused_login() {
     let mut fixture = Fixture::start().await;
     let session = fixture.session("Wanted", 1).await;
     let mut computer = fixture.remote.computer().unwrap();
@@ -610,7 +610,7 @@ async fn review_two_history_command_and_follower_survive_a_refused_login() {
         tokio::time::timeout(Duration::from_secs(5), feed.next_event())
             .await
             .unwrap(),
-        Some(Ok(super::RemoteEvent::Reconnecting))
+        Some(Ok(super::RemoteEvent::Reconnecting(None)))
     ));
     let command = fixture.remote.connect_before_sending(&mut computer);
     tokio::pin!(command);
@@ -633,13 +633,13 @@ async fn review_two_history_command_and_follower_survive_a_refused_login() {
 }
 
 #[tokio::test]
-async fn review_two_history_can_use_the_saved_list_after_an_old_line_is_refused() {
-    let fixture = Fixture::start().await;
-    let other = essorun_server::Server::bind(essorun_server::Config::for_tests(
-        &fixture._folders.path().join("other"),
-    ))
-    .await
-    .unwrap();
+async fn a_refused_login_keeps_saved_history_and_explains_the_retry_once() {
+    let mut fixture = Fixture::start().await;
+    let session = fixture.session("Wanted", 1).await;
+    let folder = fixture._folders.path().join("other");
+    let other = essorun_server::Server::bind(essorun_server::Config::for_tests(&folder))
+        .await
+        .unwrap();
     let address = other.address().unwrap();
     let pin = address.require_keys().unwrap().0;
     let task = tokio::spawn(other.run());
@@ -656,5 +656,35 @@ async fn review_two_history_can_use_the_saved_list_after_an_old_line_is_refused(
         computer.history_machine("Builder").await.unwrap().id(),
         fixture.remote.id()
     );
+
+    let mut follow = fixture.remote.follow(&session, 0).await.unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), follow.next_event())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let super::RemoteEvent::Reconnecting(Some(reason)) = event else {
+        panic!("expected a reason for retrying, got {event:?}");
+    };
+    assert_eq!(reason, essorun_connection::Error::LoginRefused.to_string());
+    let quiet = tokio::time::timeout(Duration::from_secs(8), follow.next_event());
+    tokio::select! {
+        biased;
+        event = quiet => panic!("the follower reported again or stopped: {event:?}"),
+        () = async {
+            loop {
+                use tokio::io::AsyncReadExt;
+                let mut local = UnixStream::connect(folder.join("server.sock")).await.unwrap();
+                local.write_all(b"status\n").await.unwrap();
+                let mut status = String::new();
+                local.read_to_string(&mut status).await.unwrap();
+                // Two direct logins above, then three attempts by the follower.
+                if status.contains("Without a valid door token: 5") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        } => {}
+    }
     task.abort();
 }

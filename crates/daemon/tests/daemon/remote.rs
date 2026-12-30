@@ -681,7 +681,7 @@ async fn a_device_can_start_a_job_answer_its_question_and_cancel() {
 }
 
 #[tokio::test]
-async fn review_a_legacy_address_keeps_the_pairing_and_says_the_machine_is_offline() {
+async fn a_legacy_address_keeps_the_pairing_and_says_the_machine_is_offline() {
     let mut machine = Machine::running();
     let socket = machine.folder().join("private/daemon.sock");
     let path = machine.folder().join("private/daemon.db");
@@ -723,7 +723,7 @@ async fn review_a_legacy_address_keeps_the_pairing_and_says_the_machine_is_offli
 }
 
 #[tokio::test]
-async fn review_a_stale_line_is_explained_in_pair_and_daemon_status() {
+async fn a_stale_line_is_explained_in_pair_and_daemon_status() {
     let mut machine = Machine::running();
     let socket = machine.folder().join("private/daemon.sock");
     let path = machine.folder().join("private/daemon.db");

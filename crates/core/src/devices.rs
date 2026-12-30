@@ -314,11 +314,6 @@ impl DeviceList {
         old.keys.keys().all(|key| keys.contains(key))
     }
 
-    /// Does this list include the signed head of the saved list?
-    pub fn includes_list(&self, saved: &Self) -> bool {
-        self.knows(saved.members().name())
-    }
-
     pub fn main(&self) -> MainPublic {
         self.members().main()
     }
