@@ -9,9 +9,6 @@ The server keeps the signed list of devices, their confirmations, and locked
 keys. It can see which machine wrote a copy and how large it is. It cannot
 read the text or the names inside. See [Security](security.md).
 
-A server name on a private network means you trust that network's name lookup to direct your device to the server.
-Essorun looks up the name again on each connection. The signed list still protects the content.
-
 Pair a daemon with [`essorun pair`](command-line.md#connect-this-machine-to-a-server).
 The daemon keeps running if the server goes away. On reconnect it checks the
 signed device list before accepting commands. It compares copies and sends the
@@ -34,6 +31,17 @@ all of it.
 
 A deleted locked copy can stay in unused parts of the database file until
 those parts are written over.
+
+## Server names
+
+A server name on a private network means you trust that network's name lookup to direct your device to the server. The signed list still protects the content.
+
+A connection can join a lookup already in progress. If a lookup succeeds after
+its caller stops waiting, the next connection can use that answer once, within
+30 seconds. Otherwise a new connection starts a fresh lookup. Each connection
+has ten seconds for the lookup and login together. It tries IPv6 and IPv4 in
+turn. If a TCP attempt times out, it can try that address again within the
+same ten seconds.
 
 ## Device list history
 

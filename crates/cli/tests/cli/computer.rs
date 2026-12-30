@@ -459,6 +459,140 @@ fn keyed_server_lines_are_refused_without_showing_the_keys() {
 }
 
 #[test]
+fn misplaced_server_lines_never_echo_keys() {
+    use essorun_core::address::{DoorKey, ServerAddress, ServerKey};
+
+    let machine = Machine::computer();
+    let line = "relay.example:443"
+        .parse::<ServerAddress>()
+        .unwrap()
+        .with_keys(ServerKey::from_bytes([7; 16]), DoorKey::from_bytes([8; 16]))
+        .to_secret_text();
+    let keys: Vec<_> = line
+        .split('/')
+        .skip(1)
+        .flat_map(|key| key.split('-'))
+        .collect();
+    let line = line.as_str();
+    let assignment = format!("--server={line}");
+    let name = format!("--name={line}");
+    let unknown = format!("--{line}");
+    let url = format!("https://{line}");
+    for args in [
+        vec!["setup", line],
+        vec!["setup", &url],
+        vec!["pair", line],
+        vec!["setup", &assignment, line],
+        vec!["pair", "--server", line, &assignment],
+        vec!["setup", "--name", line],
+        vec!["pair", "--server", "localhost:7443", &name],
+        vec![line],
+        vec!["help", line],
+        vec!["status", &unknown],
+        vec!["status", "--machine", line, "extra"],
+        vec!["status", "--machine", line],
+    ] {
+        let ran = machine.essorun(&args);
+        assert!(!ran.worked);
+        for key in &keys {
+            assert!(
+                !ran.out.contains(key) && !ran.error.contains(key),
+                "a key group was printed"
+            );
+        }
+        assert!(ran.error.contains("Give the server line after --server"));
+    }
+}
+
+#[test]
+fn ordinary_text_and_paths_with_long_components_reach_the_command() {
+    let machine = Machine::running();
+    let path = "crates/client/this-is-a-very-long-file-name-ok-abc.rs";
+    let file = machine.home().join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "example file").unwrap();
+
+    let session = machine.session("say ready");
+    machine.settled(&session);
+    let message = format!("please read {path}");
+    machine.essorun(&["say", &session, &message]).good();
+    machine.settled(&session);
+    assert!(machine.messages().contains(&message));
+
+    let attached = machine.session("say ready for a file");
+    machine.settled(&attached);
+    machine
+        .essorun(&["say", &attached, "received a file", "--file", path])
+        .good();
+    assert!(
+        machine
+            .settled(&attached)
+            .contains("this-is-a-very-long-file-name-ok-abc.rs")
+    );
+
+    let check = format!("test -f {path}");
+    let project = machine.json(&["project", "change", "my-app", "--check", &check]);
+    assert_eq!(project["project"]["check"], check);
+    machine
+        .essorun(&[
+            "schedule",
+            "--project",
+            "my-app",
+            "--agent",
+            "codex",
+            "--every",
+            "6h",
+            &message,
+        ])
+        .good();
+}
+
+#[test]
+fn misplaced_server_lines_with_mistyped_key_lengths_are_hidden() {
+    use essorun_core::address::{DoorKey, ServerAddress, ServerKey};
+
+    let machine = Machine::running();
+    let line = "relay.example:443"
+        .parse::<ServerAddress>()
+        .unwrap()
+        .with_keys(ServerKey::from_bytes([7; 16]), DoorKey::from_bytes([8; 16]))
+        .to_secret_text();
+    let mut keys = line.split('/').skip(1);
+    let server = keys.next().unwrap();
+    let door = keys.next().unwrap();
+    for (server, door) in [
+        (
+            server[..server.len() - 1].to_owned(),
+            door[..door.len() - 1].to_owned(),
+        ),
+        (format!("{server}a"), format!("{door}b")),
+    ] {
+        let line = format!("relay.example:443/{server}/{door}");
+        let name = format!("--name={line}");
+        let machine_arg = format!("--machine={line}");
+        let server_arg = format!("--server={line}");
+        for args in [
+            vec!["setup", &line],
+            vec!["pair", "--server", "localhost:7443", &name],
+            vec!["help", &line],
+            vec!["status", &machine_arg],
+            vec!["where", &line],
+            vec!["setup", &server_arg, &line],
+        ] {
+            let ran = machine.essorun(&args);
+            assert!(!ran.worked);
+            for group in server.split('-').chain(door.split('-')) {
+                assert!(
+                    !ran.out.contains(group) && !ran.error.contains(group),
+                    "a mistyped key group was printed"
+                );
+            }
+            assert!(ran.error.contains("Give the server line after --server"));
+        }
+    }
+}
+
+#[test]
 fn setup_pair_and_list_by_server_name() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");

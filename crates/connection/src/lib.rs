@@ -53,6 +53,7 @@ mod client;
 pub mod limits;
 pub mod login;
 mod news;
+mod resolve;
 
 use std::io;
 

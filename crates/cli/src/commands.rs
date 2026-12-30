@@ -6,6 +6,7 @@ use std::{
     path::Path,
 };
 
+use essorun_client::{Error, Failure};
 use essorun_core::{
     address::ServerAddress,
     api::{
@@ -87,13 +88,26 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             files,
             queue,
         } => {
-            let info = tool.find(&session).await?;
+            let (session, info) = match tool.find(&session).await {
+                Ok(info) => (info.id.clone(), Some(info)),
+                Err(error @ Trouble::Reading(Error::NotSent(Failure::Lookup(_))))
+                    if files.is_empty() =>
+                {
+                    // A full ID also identifies a text-only message when the inventory is down.
+                    (Id::try_from(session).map_err(|_| error)?, None)
+                }
+                Err(error) => return Err(error),
+            };
             let repeats = repeat.is_some();
             let id = repeat.unwrap_or_else(Id::random);
-            let local_busy = !queue && !tool.line.is_remote() && story::is_working(info.state);
+            let local_busy = !queue
+                && !tool.line.is_remote()
+                && info
+                    .as_ref()
+                    .is_some_and(|info| story::is_working(info.state));
             let upload = if !files.is_empty() && local_busy {
                 if !repeats {
-                    return Err(Trouble::text(tool.line.busy_hint(&info.id)));
+                    return Err(Trouble::text(tool.line.busy_hint(&session)));
                 }
                 // A repeat may already have reached the daemon. The file ids
                 // are the same, so the daemon can acknowledge it without an upload.
@@ -103,12 +117,11 @@ pub async fn run(arguments: Arguments) -> Result<()> {
                     .collect();
                 upload
             } else {
-                if !files.is_empty() && info.run.is_some() {
+                if !files.is_empty() && info.is_some_and(|info| info.run.is_some()) {
                     return Err(Problem::other("a job cannot have attached files").into());
                 }
                 attachments::prepare(&id, files)?
             };
-            let session = info.id;
             let request = Request::Say {
                 queue,
                 id,

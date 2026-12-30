@@ -90,6 +90,8 @@ with `list` and `open` to read them, including after getting back in with
 recovery words. If a new pairing uses the same name, use the old ID.
 
 Use `--file` on a remote `start` or `say` as you would on this machine.
+If the server name cannot be looked up, `say` can still save a text message
+when given the full session ID. A shortened ID needs the server's session list.
 Essorun keeps the text and files of a saved request in its private folder.
 If it gives you a saved ID, use `essorun --machine <name> retry-saved <id>`
 to send that same request. Check the session or job first if Essorun says

@@ -25,6 +25,188 @@ fn peer(listener: TcpListener, role: Role, delay: Duration) -> JoinHandle<()> {
 }
 
 #[tokio::test]
+async fn a_slow_tcp_result_can_connect_after_another_is_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let good = listener.local_addr().unwrap();
+    let refused = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, good.port()));
+    let peer = peer(listener, Role::Machine, Duration::ZERO);
+    let address = format!("relay.example:{}", good.port()).parse().unwrap();
+    let key = SigningKey::random();
+    let client = TEST_SLOW_TCP
+        .scope(
+            good,
+            Client::connect_with(&address, &key, None, async |_, _| Ok(vec![good, refused])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(client.role(), Role::Machine);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_lookup_answer_after_five_and_a_half_seconds_can_connect() {
+    let resolver = crate::resolve::Resolver::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let called = listener.local_addr().unwrap();
+    let peer = peer(listener, Role::Words, Duration::from_millis(1500));
+    let address = format!("relay.example:{}", called.port()).parse().unwrap();
+    let key = SigningKey::random();
+    let client = Client::connect_with(&address, &key, None, async |host, port| {
+        resolver
+            .lookup(host, port, move |_, _| {
+                std::thread::sleep(Duration::from_millis(5500));
+                Ok(vec![called])
+            })
+            .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.role(), Role::Words);
+    peer.await.unwrap();
+}
+
+#[test]
+fn hanging_lookups_share_a_worker_and_leave_eight_blocking_threads_free() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(8)
+        .build()
+        .unwrap();
+    let gate = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicUsize::new(0));
+    let resolver = crate::resolve::Resolver::default();
+    let (starts, free) = runtime.block_on(async {
+        let fresh = |host| {
+            let (gate, started) = (gate.clone(), started.clone());
+            let resolver = resolver.clone();
+            async move {
+                resolver
+                    .lookup(host, 443, move |_, _| {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        let end = std::time::Instant::now() + Duration::from_secs(5);
+                        while !gate.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Ok(vec![SocketAddr::from(([127, 0, 0, 1], 443))])
+                    })
+                    .await
+            }
+        };
+        let mut lookups = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            lookups.spawn(fresh("relay.example"));
+        }
+        timeout(Duration::from_secs(2), async {
+            while started.load(Ordering::SeqCst) == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut work = tokio::task::JoinSet::new();
+        let (ready, mut reports) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = tokio::sync::watch::channel(false);
+        for _ in 0..8 {
+            let (ready, mut released) = (ready.clone(), released.clone());
+            work.spawn_blocking(move || {
+                let _ = ready.send(());
+                while !*released.borrow_and_update() {
+                    if released.has_changed().is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+        }
+        drop(ready);
+        let free = timeout(Duration::from_millis(500), async {
+            for _ in 0..8 {
+                reports.recv().await.unwrap();
+            }
+        })
+        .await
+        .is_ok();
+        let starts = started.load(Ordering::SeqCst);
+        lookups.spawn(fresh("second.example"));
+        timeout(Duration::from_secs(2), async {
+            while started.load(Ordering::SeqCst) < 2 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fresh("third.example").await.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        lookups.abort_all();
+        release.send_replace(true);
+        (starts, free)
+    });
+    // The test releases its fake worker. No runtime shutdown has to wait for DNS.
+    gate.store(true, Ordering::SeqCst);
+    runtime.shutdown_background();
+    assert_eq!(starts, 1);
+    assert!(free);
+}
+
+#[tokio::test]
+async fn a_late_lookup_is_used_once_then_the_changed_answer_is_seen() {
+    let resolver = crate::resolve::Resolver::default();
+    let first = SocketAddr::from(([127, 0, 0, 1], 7443));
+    let changed = SocketAddr::from(([127, 0, 0, 2], 7443));
+    let (release, wait) = std::sync::mpsc::channel();
+    let (started, listening) = tokio::sync::oneshot::channel();
+    let pending = resolver.lookup("relay.example", 7443, move |_, _| {
+        let _ = started.send(());
+        wait.recv().unwrap();
+        Ok(vec![first])
+    });
+    {
+        tokio::pin!(pending);
+        tokio::select! {
+            _ = &mut pending => panic!("lookup ended before the answer"),
+            ready = listening => ready.unwrap(),
+        }
+    }
+    release.send(()).unwrap();
+    assert_eq!(
+        resolver
+            .lookup("relay.example", 7443, |_, _| panic!("late answer was lost"))
+            .await
+            .unwrap(),
+        [first]
+    );
+    assert_eq!(
+        resolver
+            .lookup("relay.example", 7443, move |_, _| Ok(vec![changed]))
+            .await
+            .unwrap(),
+        [changed]
+    );
+    assert!(
+        resolver
+            .lookup("relay.example", 7443, |_, _| Err(io::Error::from(
+                io::ErrorKind::NotFound
+            )))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        resolver
+            .lookup("relay.example", 7443, move |_, _| Ok(vec![first]))
+            .await
+            .unwrap(),
+        [first]
+    );
+}
+
+#[tokio::test]
 async fn a_delayed_login_works_with_a_single_number_or_with_an_alternative() {
     for alternatives in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

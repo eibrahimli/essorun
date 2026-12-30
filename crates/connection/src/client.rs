@@ -10,29 +10,31 @@ use essorun_core::{
 };
 use tokio::{
     net::{
-        TcpStream, lookup_host,
+        TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
     time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 
 use crate::{
-    Error, Fields, Frame, Kind, News, Problem, Reader, Role, State, limits, login, write,
-    write_part,
+    Error, Fields, Frame, Kind, News, Problem, Reader, Role, State, limits, login,
+    resolve::resolve, write, write_part,
 };
 
 #[cfg(test)]
 mod tests;
 
-const LOOKUP_TIME: Duration = Duration::from_secs(3);
-// Earlier results share the remaining time. Give TCP at most a third of its
-// share and one second. With two results, this leaves at least 2.5 seconds
-// for the first login even after a three-second lookup, enough for the server's
-// one-second recovery pause and network round trips. Cap that first attempt
-// at four seconds so a silent peer gives the next result a turn. The last
-// result can use all the time left for TCP and login.
+// Let the system resolver try a second DNS server after five seconds. The
+// connection and the login still fit inside the ten-second total.
+const LOOKUP_TIME: Duration = Duration::from_secs(6);
+// Give untried numbers a short TCP try first. A timed-out dial gets another
+// turn with more time. Keep a separate login deadline for the server's pause
+// and to move on from a silent peer. The final attempt gets all remaining time.
 const TCP_TRY_TIME: Duration = Duration::from_secs(1);
 const EARLY_TRY_TIME: Duration = Duration::from_secs(4);
+
+#[cfg(test)]
+tokio::task_local! { static TEST_SLOW_TCP: SocketAddr; }
 
 /// One connection. Drive `receive` while idle to answer heartbeats and get news.
 /// When a request is interrupted, reconnect and check its outcome before retrying.
@@ -76,7 +78,10 @@ impl Client {
         address.require_plain()?;
         let deadline = Instant::now() + limits::LOGIN;
         if let Some(called) = address.socket() {
-            return Self::dial(called, proxy, key, deadline, deadline).await;
+            let stream = timeout_at(deadline, connect_tcp(proxy.unwrap_or(called)))
+                .await
+                .map_err(|_| Error::Timeout)??;
+            return Self::login_by(stream, called, key, deadline).await;
         }
         let (host, port) = address
             .host_name()
@@ -107,41 +112,65 @@ impl Client {
             .filter(|address| seen.insert(*address))
             .partition(|address| address.is_ipv6() == ipv6_first);
         let mut result = Error::Timeout;
-        while let Some(called) = first.pop_front().or_else(|| other.pop_front()) {
-            std::mem::swap(&mut first, &mut other);
+        let mut retry = VecDeque::new();
+        loop {
+            let (called, fresh) =
+                if let Some(called) = first.pop_front().or_else(|| other.pop_front()) {
+                    std::mem::swap(&mut first, &mut other);
+                    (called, true)
+                } else if let Some(called) = retry.pop_front() {
+                    (called, false)
+                } else {
+                    break;
+                };
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            let others = first.len() + other.len();
+            let others = first.len() + other.len() + retry.len();
             let (connect_by, login_by) = if others == 0 {
                 (deadline, deadline)
             } else {
                 let candidates = u32::try_from(others + 1).unwrap_or(u32::MAX);
                 let share = EARLY_TRY_TIME.min((deadline - now) / candidates);
-                (now + TCP_TRY_TIME.min(share / 3), now + share)
+                let tcp = if fresh {
+                    TCP_TRY_TIME.min(share / 4)
+                } else {
+                    share / 2
+                };
+                (now + tcp, now + share)
             };
-            match Self::dial(called, proxy, key, connect_by, login_by).await {
+            let stream = match timeout_at(connect_by, connect_tcp(proxy.unwrap_or(called))).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => {
+                    result = error.into();
+                    continue;
+                }
+                Err(_) => {
+                    if fresh && others > 0 {
+                        retry.push_back(called);
+                    }
+                    continue;
+                }
+            };
+            match Self::login_by(stream, called, key, login_by).await {
                 Ok(client) => return Ok(client),
                 Err(error @ (Error::OlderClient | Error::OlderServer | Error::WrongWords)) => {
                     return Err(error);
                 }
+                Err(Error::Timeout) => {}
                 Err(error) => result = error,
             }
         }
         Err(result)
     }
 
-    async fn dial(
+    async fn login_by(
+        stream: TcpStream,
         called: SocketAddr,
-        proxy: Option<SocketAddr>,
         key: &SigningKey,
-        connect_by: Instant,
         login_by: Instant,
     ) -> Result<Self, Error> {
-        let stream = timeout_at(connect_by, TcpStream::connect(proxy.unwrap_or(called)))
-            .await
-            .map_err(|_| Error::Timeout)??;
         timeout_at(login_by, Self::login(stream, called, key))
             .await
             .map_err(|_| Error::Timeout)?
@@ -388,8 +417,15 @@ impl Client {
     }
 }
 
-async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-    Ok(lookup_host((host, port)).await?.collect())
+async fn connect_tcp(address: SocketAddr) -> io::Result<TcpStream> {
+    #[cfg(test)]
+    if TEST_SLOW_TCP
+        .try_with(|slow| *slow == address)
+        .unwrap_or(false)
+    {
+        sleep(Duration::from_millis(1200)).await;
+    }
+    TcpStream::connect(address).await
 }
 
 fn remember(
