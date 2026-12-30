@@ -249,7 +249,7 @@ impl RemoteMachine {
             to: self.machine.clone(),
             sent: Moment::now(),
             lifetime_seconds: LIFETIME,
-            request: request.clone(),
+            request: saved.request(request).clone(),
         };
         let locked = order
             .lock(&current.keys.signing, &current.list)

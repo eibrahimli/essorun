@@ -93,6 +93,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0079](0079-user-messages-on-the-right.md) | User messages stand on the right | Agent answers and cards use the whole column |
 | [0080](0080-same-names-for-permission-modes.md) | The permission modes have the same names for every agent | Four names, and **Full access** is yellow |
 | [0081](0081-changed-files.md) | The file list moves with the width of the panel | Only **All changes** when the other filters lack information |
+| [0085](0085-messages-wait-in-a-queue.md) | Messages can wait in a queue | Take a waiting message back to edit or remove it |
 
 ## Adding a decision
 

@@ -621,6 +621,7 @@ impl ExampleDaemon {
         for number in 0..count {
             let id = id(1000 + number);
             let info = SessionInfo {
+                queue: Default::default(),
                 id: id.clone(),
                 title: format!("Example session {}", number + 1),
                 newest: 0,
@@ -1190,6 +1191,7 @@ impl Machine {
         config.extend(request.settings);
         let mut story = Story::new(
             SessionInfo {
+                queue: Default::default(),
                 new_worktree: true,
                 id: request.id.clone(),
                 project: request.project,

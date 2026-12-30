@@ -85,6 +85,20 @@ pub enum Request {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<Id>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        queue: bool,
+    },
+    /// Lists messages still waiting in this session's queue.
+    Queue {
+        session: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<Id>,
+    },
+    /// Takes a message out for editing. The device makes the request id.
+    TakeBack {
+        id: Id,
+        session: Id,
+        message: Id,
     },
     /// Answers a question of the agent. `choice` is one of its choices.
     Answer {
@@ -223,6 +237,12 @@ pub enum LocalRequest {
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum Reply {
     Done,
+    Queued {
+        id: Id,
+        paused: bool,
+    },
+    Queue(QueueInfo),
+    TakenBack(TakenBack),
     PairOffer {
         ticket: Id,
         code: String,
@@ -326,6 +346,12 @@ pub enum Problem {
     Busy,
     #[error("this question was already answered or is gone")]
     QuestionGone,
+    #[error("the queue already has 50 messages")]
+    QueueFull,
+    #[error("this message is gone from the queue")]
+    MessageGone,
+    #[error("this message is already with the agent or on its way")]
+    MessageSending,
     #[error("the workspace has work that is not merged yet: {what}")]
     UnmergedWork { what: String },
     #[error("{}", warnings.join("\n"))]
@@ -496,6 +522,10 @@ pub struct NewSession {
     pub settings: BTreeMap<String, String>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 fn yes() -> bool {
     true
 }
@@ -567,6 +597,55 @@ pub struct SessionInfo {
     pub newest: u64,
     #[serde(default)]
     pub settings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "QueueSummary::is_empty")]
+    pub queue: QueueSummary,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueSummary {
+    pub waiting: u32,
+    pub paused: bool,
+    pub version: u64,
+}
+
+impl QueueSummary {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueInfo {
+    pub session: Id,
+    pub paused: bool,
+    pub version: u64,
+    pub messages: Vec<QueuedMessage>,
+    /// Continue after this id when the whole reply would exceed a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Id>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedMessage {
+    pub id: Id,
+    pub text: String,
+    pub files: Vec<QueuedFile>,
+    pub added: Moment,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedFile {
+    pub id: Id,
+    pub info: FileInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakenBack {
+    pub id: Id,
+    pub session: Id,
+    pub message: Id,
+    pub text: String,
+    pub files: Vec<QueuedFile>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

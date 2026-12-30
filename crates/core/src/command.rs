@@ -381,6 +381,7 @@ mod tests {
                 sent: self.now,
                 lifetime_seconds: MAX_LIFETIME_SECONDS,
                 request: Request::Say {
+                    queue: false,
                     files: Vec::new(),
                     id: Id::random(),
                     session: Id::random(),

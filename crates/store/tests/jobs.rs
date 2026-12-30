@@ -816,7 +816,13 @@ fn a_talk_does_not_wake_a_run_that_waits() {
     // Nobody wants the next one any more. The task still waits.
     assert_eq!(place.say(&run, "never mind"), Said::New);
     let ready = Change::to(SessionState::Ready);
-    assert_eq!(place.store.drop_waiting(&run, &ready, at(17)).unwrap(), 1);
+    assert_eq!(
+        place
+            .store
+            .drop_waiting(&run, &ready, at(17), false)
+            .unwrap(),
+        1
+    );
     assert_eq!(place.store.waiting(&run).unwrap(), [job.message.as_str()]);
     assert_eq!(place.store.waiting_from_user(&run).unwrap().len(), 0);
 

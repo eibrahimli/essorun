@@ -150,6 +150,7 @@ impl Fixture {
             self.send(&key, EntryKind::Entry, number, &entry).await;
         }
         let info = SessionInfo {
+            queue: Default::default(),
             id: if wrong_place {
                 Id::random()
             } else {
@@ -500,4 +501,41 @@ async fn the_lifetime_ends_waiting_only_if_the_machine_connection_changed() {
             Some(reply) => assert_eq!(result.unwrap(), reply),
         }
     }
+}
+
+#[tokio::test]
+async fn a_saved_say_keeps_its_original_queue_flag_on_retry() {
+    use essorun_core::api::{Reply, Request};
+
+    let fixture = Fixture::start().await;
+    let id = Id::random();
+    let mut request = Request::Say {
+        id: id.clone(),
+        session: Id::random(),
+        text: "follow-up".into(),
+        files: Vec::new(),
+        queue: true,
+    };
+    fixture.remote.prepare(&request).unwrap();
+    let original = request.clone();
+    let Request::Say { queue, .. } = &mut request else {
+        unreachable!();
+    };
+    *queue = false;
+    let computer = fixture.remote.computer().unwrap();
+    let saved = fixture
+        .remote
+        .save_request(&computer, &request, false)
+        .unwrap();
+    assert!(saved.matches_reply(&Reply::Queued {
+        id: id.clone(),
+        paused: false
+    }));
+    drop(saved);
+    assert_eq!(fixture.remote.pending(&id).unwrap(), [original]);
+    let Request::Say { text, .. } = &mut request else {
+        unreachable!();
+    };
+    text.push('!');
+    assert!(fixture.remote.prepare(&request).is_err());
 }

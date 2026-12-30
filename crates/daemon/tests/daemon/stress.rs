@@ -110,6 +110,7 @@ fn device(
         };
         let text = format!("say d{number}-{round}{what}");
         let request = Request::Say {
+            queue: false,
             files: Vec::new(),
             id: Id::random(),
             session: id.clone(),
