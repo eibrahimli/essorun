@@ -193,6 +193,7 @@ impl ChangedFiles {
                 {
                     page.select(Some(id));
                 }
+                page.relocate_comment(cx);
                 page.reveal_comment();
                 cx.notify();
             });

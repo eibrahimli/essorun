@@ -16,6 +16,7 @@ use gpui_kit::{
 
 pub(super) struct Comment {
     pub line: CommentLine,
+    recheck_after_send: bool,
     input: Entity<CommentBox>,
     _events: Subscription,
 }
@@ -78,11 +79,12 @@ impl ChangedFiles {
             }
             input
         });
-        let target = line.clone();
         let events = cx.subscribe_in(&input, window, move |page, input, event, window, cx| {
-            if page.comment.as_ref().is_none_or(|c| c.input != *input) {
+            let Some(comment) = page.comment.as_ref().filter(|c| c.input == *input) else {
                 return;
-            }
+            };
+            let target = comment.line.clone();
+            let draft = DraftKey::Comment(page.key.clone(), target.clone());
             match event {
                 CommentEvent::Changed => {
                     let text = input.read(cx).text(cx).to_string();
@@ -96,13 +98,8 @@ impl ChangedFiles {
                     page.close_comment(window, cx);
                 }
                 CommentEvent::Send(text) => {
-                    if page.comment_index().is_none() {
-                        input.update(cx, |input, cx| input.failed(cx));
-                        cx.notify();
-                        return;
-                    }
                     page.state.update(cx, |state, cx| {
-                        state.comment(page.key.clone(), target.clone(), text.to_string(), cx)
+                        state.comment(page.key.clone(), target, text.to_string(), cx)
                     });
                 }
             }
@@ -112,6 +109,7 @@ impl ChangedFiles {
         }
         self.comment = Some(Comment {
             line,
+            recheck_after_send: false,
             input,
             _events: events,
         });
@@ -140,10 +138,50 @@ impl ChangedFiles {
             Some(Delivery::Sent) if state.draft(&draft).is_empty() => {
                 self.close_comment(window, cx)
             }
-            Some(Delivery::NotSent(_)) => comment.input.update(cx, |input, cx| input.failed(cx)),
+            // Ready news can clear a busy refusal before this event is read.
+            Some(Delivery::NotSent(_)) | None if state.unconfirmed(&draft).is_none() => {
+                comment.input.update(cx, |input, cx| input.failed(cx));
+                if comment.recheck_after_send {
+                    self.relocate_comment(cx);
+                    self.reveal_comment();
+                }
+            }
             _ => {}
         }
         self.code.remeasure();
+    }
+
+    pub(super) fn relocate_comment(&mut self, cx: &mut Context<Self>) {
+        let Some(comment) = &mut self.comment else {
+            return;
+        };
+        // A refresh may arrive before the daemon refuses a busy send.
+        let line = &mut comment.line;
+        let draft = DraftKey::Comment(self.key.clone(), line.clone());
+        comment.recheck_after_send = self.state.read(cx).unconfirmed(&draft).is_some();
+        if comment.recheck_after_send {
+            return;
+        }
+        let Some(id) = self.files.iter().position(|file| file.path == line.path) else {
+            return;
+        };
+        let Some(patch) = self.files[id].patch.as_deref() else {
+            return;
+        };
+        let other;
+        let rows = if self.selected == Some(id) {
+            &self.rows
+        } else {
+            other = super::model::lines(patch);
+            &other
+        };
+        if let Some(number) = super::model::nearest(rows, patch, line)
+            && number != line.number
+        {
+            self.state.update(cx, |state, cx| {
+                state.move_comment(&self.key, line, number, cx)
+            });
+        }
     }
 
     pub(super) fn comment_index(&self) -> Option<usize> {
@@ -214,7 +252,7 @@ impl ChangedFiles {
             return None;
         }
         let c = colours(cx);
-        let mut area = div().flex_none().px(px(12.)).py(px(4.));
+        let area = div().flex_none().px(px(12.)).py(px(4.));
         let path = VisibleText::new(&target.path).display();
         let label = format!("{path}:{}", target.number);
         if let Some(id) = self.files.iter().position(|f| f.path == target.path)
@@ -233,31 +271,11 @@ impl ChangedFiles {
                 ),
             );
         }
-        let draft = DraftKey::Comment(self.key.clone(), target.clone());
-        area = area.child(
-            TextStyle::Text12.line(format!("Original line unavailable. {label}"), c.text_quiet),
-        );
-        if self.state.read(cx).unconfirmed(&draft).is_some() {
-            return Some(area.child(self.comment_box(cx)));
-        }
         Some(
             area.child(
-                VisibleText::lines(self.state.read(cx).draft(&draft)).element(
-                    TextStyle::Text13,
-                    c.text,
-                    c,
-                ),
+                TextStyle::Text12.line(format!("Original line unavailable. {label}"), c.text_quiet),
             )
-            .child(
-                Button::new("discard-comment", "Discard comment")
-                    .small()
-                    .on_click(cx.listener(move |page, _, window, cx| {
-                        page.state.update(cx, |state, cx| {
-                            state.set_draft(draft.clone(), String::new(), cx)
-                        });
-                        page.close_comment(window, cx);
-                    })),
-            ),
+            .child(self.comment_box(cx)),
         )
     }
 }

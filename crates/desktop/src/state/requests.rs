@@ -7,7 +7,7 @@ use super::{
 use crate::{
     conversation::{Ending, Question, Rest, Turn},
     daemon::{Daemon, Failure, Result},
-    memory::Attempt,
+    memory::{Attempt, CommentLine},
 };
 use essorun_core::{
     api::{
@@ -236,10 +236,37 @@ impl AppState {
         )
     }
 
+    /// Move an editable draft and its delivery status together. A retry must
+    /// keep the exact path and line sent with its original request id.
+    pub fn move_comment(
+        &mut self,
+        session: &Key,
+        line: &mut CommentLine,
+        number: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let old = DraftKey::Comment(session.clone(), line.clone());
+        if self.unconfirmed(&old).is_some() {
+            return;
+        }
+        line.number = number;
+        let new = DraftKey::Comment(session.clone(), line.clone());
+        // A previous send at the new location may have left a receipt.
+        self.deliveries.retain(|(key, _)| *key != new);
+        if let Some((key, _)) = self.deliveries.iter_mut().find(|(key, _)| *key == old) {
+            *key = new.clone();
+        }
+        if let Some(draft) = self.memory.drafts.iter_mut().find(|draft| draft.key == old) {
+            draft.key = new.clone();
+            self.save();
+            cx.emit(Change::Draft(new));
+        }
+    }
+
     pub fn comment(
         &mut self,
         session: Key,
-        line: crate::memory::CommentLine,
+        line: CommentLine,
         text: String,
         cx: &mut Context<Self>,
     ) {

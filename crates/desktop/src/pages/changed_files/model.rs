@@ -111,16 +111,40 @@ pub(super) struct Line {
     pub text: std::ops::Range<usize>,
 }
 impl Line {
-    pub fn target(&self, file: &FileDiff) -> Option<CommentLine> {
+    fn fingerprint(&self, patch: &str) -> u64 {
         let mut hash = DefaultHasher::new();
-        file.patch.as_ref()?[self.text.clone()].hash(&mut hash);
+        patch[self.text.clone()].hash(&mut hash);
+        hash.finish()
+    }
+
+    pub fn target(&self, file: &FileDiff) -> Option<CommentLine> {
         Some(CommentLine {
             path: file.path.clone(),
             number: self.number?,
             removed: matches!(self.kind, Kind::Removed),
-            fingerprint: hash.finish(),
+            fingerprint: self.fingerprint(file.patch.as_deref()?),
         })
     }
+}
+
+/// Added and context lines use new numbers, removed lines use old ones.
+pub(super) fn nearest(rows: &[Line], patch: &str, target: &CommentLine) -> Option<u32> {
+    let mut best = None;
+    for row in rows {
+        let Some(number) = row.number else { continue };
+        let distance = number.abs_diff(target.number);
+        if matches!(row.kind, Kind::Removed) != target.removed
+            || best.is_some_and(|(d, _)| d <= distance)
+            || row.fingerprint(patch) != target.fingerprint
+        {
+            continue;
+        }
+        best = Some((distance, number));
+        if distance == 0 {
+            break;
+        }
+    }
+    best.map(|(_, number)| number)
 }
 
 pub(super) fn lines(patch: &str) -> Vec<Line> {
@@ -192,6 +216,20 @@ mod tests {
             [Some(5), Some(7), Some(8), Some(9), None, Some(42), Some(55)]
         );
         assert_eq!(&patch[rows[6].text.clone()], "++b");
+    }
+
+    #[test]
+    fn a_removed_line_cannot_move_to_the_new_side() {
+        let patch = "@@ -41,3 +41 @@\n-changed\n-other\n-same\n+same\n";
+        let target = CommentLine {
+            path: "file".into(),
+            number: 41,
+            removed: true,
+            fingerprint: lines(patch)[2].fingerprint(patch),
+        };
+        assert_eq!(nearest(&lines(patch), patch, &target), Some(43));
+        let patch = "@@ -41 +41 @@\n-changed\n+same\n";
+        assert_eq!(nearest(&lines(patch), patch, &target), None);
     }
 
     #[test]

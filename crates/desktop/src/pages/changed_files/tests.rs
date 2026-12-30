@@ -143,6 +143,81 @@ fn finish_with(test: &mut DesktopTest, result: Result<Vec<FileDiff>, Failure>) {
     frame(test, |_, _| {});
 }
 
+fn refused_comment() -> DesktopTest {
+    let mut test = DesktopTest::open(Theme::Dark, 1440., 900., memory(), false);
+    open(&mut test);
+    note(&mut test);
+    frame(&mut test, |w, c| w.click("send-comment", c));
+    wait_for_answers(&mut test);
+    test
+}
+
+#[test]
+fn refused_comment_follows_nearest_matching_line_on_the_same_side() {
+    let mut test = refused_comment();
+    let text = "  if (age > THIRTY_DAYS) return end(session);";
+    // A deletion on 41 and additions on 38 and 42 all have identical text.
+    let patch = format!("@@ -41 +38,5 @@\n-{text}\n+{text}\n+a\n+b\n+c\n+{text}\n");
+    finish_with(
+        &mut test,
+        Ok(vec![FileDiff {
+            path: "src/auth/session.ts".into(),
+            added: 5,
+            removed: 1,
+            patch: Some(patch),
+        }]),
+    );
+    let state = test.state.clone();
+    frame(&mut test, |w, c| {
+        let drafts = &state.read(c).memory().drafts;
+        assert!(drafts.iter().any(
+            |d| matches!(&d.key, DraftKey::Comment(_, line) if line.number == 42 && !line.removed)
+        ));
+        assert!(
+            w.find("line-comment").bounds().top()
+                >= w.find(("diff-line", 5usize)).bounds().bottom()
+        );
+        w.click("send-comment", c);
+    });
+    wait_for_answers(&mut test);
+    assert_eq!(
+        test.example.user_messages()[&example::key(Scene::Login)]
+            .last()
+            .unwrap(),
+        "src/auth/session.ts:42\nRead this number from the settings, please."
+    );
+    frame(&mut test, |_, cx| {
+        assert!(
+            !state
+                .read(cx)
+                .memory()
+                .drafts
+                .iter()
+                .any(|d| matches!(d.key, DraftKey::Comment(..)))
+        )
+    });
+}
+
+#[test]
+fn vanished_line_keeps_a_refused_comment_editable_at_the_old_address() {
+    let mut test = refused_comment();
+    finish_with(&mut test, Ok(vec![]));
+    frame(&mut test, |w, c| {
+        assert!(w.try_find("line-comment").is_some());
+        w.within("line-comment").click("input-state", c);
+        w.press("cmd-down", c);
+        w.input(" Thanks.", c);
+    });
+    frame(&mut test, |w, c| w.click("send-comment", c));
+    wait_for_answers(&mut test);
+    assert_eq!(
+        test.example.user_messages()[&example::key(Scene::Login)]
+            .last()
+            .unwrap(),
+        "src/auth/session.ts:41\nRead this number from the settings, please. Thanks."
+    );
+}
+
 #[test]
 fn failed_refresh_keeps_the_selected_diff_below_the_error_until_retry() {
     let mut test = DesktopTest::open(Theme::Dark, 1440., 900., memory(), false);
