@@ -6,9 +6,13 @@
 
 On a Mac, the command-line tool reads the key of its settings from the Keychain without asking the user each time.
 
+Only the sentence above was decided. The builder suggests the rest:
+
 ## Why
 
 The tool is used many times a day. A question before every command would only teach the user to click it away.
+
+When the Keychain is unlocked, [any program running as you outside the agent sandbox](../security.md#the-mac-keychain) can read the key through `/usr/bin/security`.
 
 ## Other options
 
@@ -17,4 +21,4 @@ The tool is used many times a day. A question before every command would only te
 ## What follows
 
 - When the Mac is unlocked, whoever uses it can also use Essorun. A lost computer has to be [removed](../security.md) with another one.
-- macOS itself may still ask, for example after an update of the program or when the Keychain is locked.
+- macOS may still ask when the Keychain is locked.

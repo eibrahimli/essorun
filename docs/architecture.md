@@ -17,7 +17,7 @@ flowchart TB
 
 On the Mac, the app and the command-line tool can also talk to the Mac's own daemon directly, without the server.
 
-Devices reach the server only through a private network. Everything that passes through the server is locked, so the server cannot read it. See [Security](security.md).
+Today devices reach the server through a private network. The [relay plan](plans/open-relay.md) describes how they will reach it over the internet. Session text and commands stay locked as they pass through the server. See [Security](security.md).
 
 ## Parts
 

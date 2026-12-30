@@ -4,9 +4,11 @@ Everything you send to an agent, and everything it answers, is locked before it 
 
 The choices behind this page are [0008](decisions/0008-private-server.md), [0013](decisions/0013-end-to-end-encryption.md), [0014](decisions/0014-notifications-without-private-text.md), [0051](decisions/0051-choose-the-permission-mode.md), [0052](decisions/0052-permission-modes-for-jobs.md), [0056](decisions/0056-chat-or-terminal.md) and [0072](decisions/0072-a-phone-cannot-remove-devices.md).
 
+The network and recovery steps here describe the current private server. See the [plan for a server on the internet](plans/open-relay.md).
+
 ## What must be true
 
-- The server stores and passes on only locked content.
+- The server stores and passes on session text in locked form.
 - A break-in on one machine does not open the sessions of other machines.
 - Losing a phone does not mean losing your history.
 - Somebody with your unlocked phone cannot remove your other devices. Two [ways around this](#protecting-the-server) are still open.
@@ -39,20 +41,22 @@ A daemon also signs everything that it writes. So the server cannot make up an a
 
 Here, a *computer* is a device with the Mac app or the command-line tool.
 
-On a Mac, Essorun keeps the key that opens its private settings in the
-Keychain. This protects the settings if someone copies the disk or a backup
-without access to the unlocked Keychain. Essorun trusts macOS's
-`/usr/bin/security` to read the item, so it can read it without asking each
-time. An unsandboxed program running as you can use the same tool and read
-the private settings. Essorun's agent sandbox keeps the private folder out
-of reach. If the Keychain is locked over SSH, run `security unlock-keychain`
-before trying again.
-
 A QR code works once and expires after a few minutes. Every pairing screen also shows a one-time code to type or paste, which follows the same rules ([decision 0046](decisions/0046-qr-code-and-one-time-code.md)). Both screens then show the same 6 words, once before the new one is added and once at the end. When somebody else may have seen the code, compare them both times. If they differ, stop and start again with a new code.
 
 With a computer, you can create a new recovery key at any time. It always comes with a new main key, so the old words open nothing that is written later. Until the apps exist, the command-line tool creates the main key and uses a one-time code instead of a QR code.
 
 When a device is not on the private network, Essorun says so instead of showing a general connection error.
+
+### The Mac Keychain
+
+On a Mac, Essorun keeps the key that opens its private settings in the
+Keychain. This protects the settings if someone copies the disk or a backup
+without access to the unlocked Keychain. The Keychain item trusts macOS's
+`/usr/bin/security`, so an Essorun update should leave that access in place.
+With the Keychain unlocked, any program running as you outside the agent
+sandbox can use the same tool to read the key and open the settings.
+Essorun's agent sandbox keeps the private folder out of reach. If the Keychain
+is locked over SSH, run `security unlock-keychain` before trying again.
 
 ## Getting back in after losing a phone
 
@@ -130,12 +134,12 @@ Project names, machine names, file names and all text are locked.
 
 | Attack | Protection |
 | --- | --- |
-| A stranger looks for the server on the internet | It answers only inside your private network, and refuses to start on a public address |
+| A stranger looks for the server on the internet | Today it answers only inside your private network. See [when public addresses become possible](plans/open-relay.md#pull-requests-in-order) |
 | A stranger tries to log in | There are no passwords and no sign-up page. Only devices that you added can connect |
 | Someone tries again and again | Attempts are slowed down, then blocked |
-| Someone breaks into the server program | It holds only locked text, cannot sign commands, and cannot reach your projects or the daemon's keys |
+| Someone breaks into the server program | Session text stays locked. The server cannot sign commands or reach your projects or the daemon's keys. See the [planned protection for the server's own key](plans/open-relay.md#replacing-a-stolen-server-key) |
 | Someone overloads the server | Your devices may lose the connection for a while. Jobs still run |
-| An old version has a known weakness | Updates are signed, and you are told when one is ready |
+| An old version has a known weakness | Essorun does not yet sign server updates or show update notices. See the [proposal](plans/open-relay.md#answers) |
 
 **The VPS itself:** someone who takes over the whole VPS can read the code and sessions on it. Encryption cannot prevent that. During setup, Essorun checks the VPS and warns about SSH login with a password, a firewall that is too open, missing security updates, and agents that run as the administrator.
 
@@ -144,7 +148,7 @@ Project names, machine names, file names and all text are locked.
 - Every agent on a machine can read files you attached in other sessions on that machine.
 - Somebody with your unlocked phone can read everything, give orders to your machines, and add phones and machines, until you remove it.
 - An order from your unlocked phone may still go around its limit. YOLO on one of your computers [starts only from a computer](decisions/0074-yolo-on-a-computer.md). But a command that somebody allows from the phone may reach the keys of that computer, and they can remove your devices. Whether it can is an [open question](open-questions.md#safety). On the machine of the server, a new start [needs the administrator's password](decisions/0075-a-new-start-needs-the-password.md). When your user there can use `sudo` without a password, this does not help.
-- Somebody with your unlocked phone can fill your list, so that you cannot add anything. A computer removes all of it in one step.
+- Somebody with your unlocked phone can [fill the history of the device list](open-questions.md#safety), so that you cannot add anything. See [what to do when it fills](server.md#device-list-history).
 - Somebody who controls the server **and** has a phone that you removed can still use a machine that has not heard of the removal. Essorun notices this only when the confirmation of that machine arrives.
 - The server can hold messages back. A new device cannot tell whether the newest ones are missing.
 - A device or machine that comes back from an old backup is like one that has not heard of a removal yet, until the server shows it the newest list. A bad server can hide it, also when a machine confirmed the removal before.
@@ -212,7 +216,7 @@ So whoever can use one of your connected computers can also use your machines. [
 | Library | What it does | Outside review |
 | --- | --- | --- |
 | `crypto_box` | Locks something for one receiver | [Cure53, 2022](https://cure53.de/pentest-report_rust-libs_2022.pdf), version 0.7.1. No significant findings. We use 0.9 |
-| `chacha20poly1305` | Locks text | [NCC Group, 2020](https://web.archive.org/web/20200606025324/https://research.nccgroup.com/2020/02/26/public-report-rustcrypto-aes-gcm-and-chacha20poly1305-implementation-review/). No significant findings. We use a newer version |
+| `chacha20poly1305` | Locks text | [NCC Group, 2020](https://www.nccgroup.com/research/public-report-rustcrypto-aesgcm-and-chacha20pluspoly1305-implementation-review/). No significant findings. We use a newer version |
 | `ed25519-dalek` | Signs | Only a short look by [Quarkslab, 2019](https://blog.quarkslab.com/security-audit-of-dalek-libraries.html), which checked the mathematics below it (`curve25519-dalek`) in depth. Minor issues only. We found no outside review of the version that we use |
 
 The way in which Essorun puts them together was not reviewed by an outside expert.
