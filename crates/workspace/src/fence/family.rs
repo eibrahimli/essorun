@@ -42,9 +42,15 @@ const NUMBER: &str = "9";
 /// Opens the file whose name comes first, and becomes the command after it.
 pub const OPEN_FILE: &str = r#"exec 9<"$1" && shift && exec "$@""#;
 
+const PS: &str = "/bin/ps";
+
 /// How often we look while the command runs.
 const PAUSE: Duration = Duration::from_millis(100);
 const LONGEST_STOP: Duration = Duration::from_secs(10);
+/// Without the first list nothing can start. So a busy Mac gets more time for
+/// it, and one that hangs is asked again.
+const LONGEST_START: Duration = Duration::from_secs(10);
+const LONGEST_FIRST_TRY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Process {
@@ -78,7 +84,11 @@ pub struct Mark {
 impl Mark {
     /// `folder` is one that the command may read.
     pub fn new(folder: &Path, folders: Vec<PathBuf>) -> io::Result<Self> {
-        let all = list(Instant::now() + LONGEST)
+        Self::new_with(Path::new(PS), folder, folders)
+    }
+
+    fn new_with(ps: &Path, folder: &Path, folders: Vec<PathBuf>) -> io::Result<Self> {
+        let all = first_list(ps, Instant::now() + LONGEST_START)
             .ok_or_else(|| io::Error::other("could not list programs before starting the fence"))?;
         let mut bytes = [0; 16];
         File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -296,7 +306,7 @@ fn open_files(lsof: &Path, pids: &[i32], end: Instant) -> Option<OpenFiles> {
     let args = [
         "-w", "-n", "-P", "-a", "-p", &pids, "-d", &files, "-F", "pfn",
     ];
-    Some(parse_open_files(&output(lsof, &args, end)?))
+    Some(parse_open_files(&output(lsof, &args, soon(end))?))
 }
 
 /// One field on each line, and its first letter says which one it is.
@@ -325,11 +335,27 @@ fn numbers(pids: &[i32]) -> String {
 
 /// Everything that runs on this machine, without programs that have ended.
 fn list(end: Instant) -> Option<Vec<Process>> {
-    let text = output(
-        "/bin/ps",
-        &["-axo", "pid=,ppid=,pgid=,uid=,stat=,lstart="],
-        end,
-    )?;
+    ask_ps(Path::new(PS), soon(end))
+}
+
+fn first_list(ps: &Path, end: Instant) -> Option<Vec<Process>> {
+    while Instant::now() < end {
+        let all = ask_ps(ps, end.min(Instant::now() + LONGEST_FIRST_TRY));
+        if all.is_some() {
+            return all;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+/// While a command runs or stops, one question may not take all the time.
+fn soon(end: Instant) -> Instant {
+    end.min(Instant::now() + LONGEST)
+}
+
+fn ask_ps(ps: &Path, end: Instant) -> Option<Vec<Process>> {
+    let text = output(ps, &["-axo", "pid=,ppid=,pgid=,uid=,stat=,lstart="], end)?;
     let all: Vec<_> = text.lines().filter_map(parse).collect();
     // Even on an idle machine ps finds itself.
     (!all.is_empty()).then_some(all)
@@ -361,9 +387,9 @@ fn with_mark(mark: &str, pids: &[i32], end: Instant) -> Option<Vec<i32>> {
         "eww"
     };
     let text = output(
-        "/bin/ps",
+        PS,
         &[options, "-p", &numbers(pids), "-o", "pid=,command="],
-        end,
+        soon(end),
     )?;
     Some(
         text.lines()
@@ -551,8 +577,9 @@ mod tests {
         assert_eq!(left_after_stop(script, 1, |family, _| family.stop()), 1);
     }
 
-    fn fake_lsof(folder: &Path, script: &str) -> PathBuf {
-        let tool = folder.join("lsof");
+    /// Works in the folder in which it lies.
+    fn fake_tool(folder: &Path, name: &str, script: &str) -> PathBuf {
+        let tool = folder.join(name);
         fs::write(
             &tool,
             format!("#!/bin/sh\ncd -- \"${{0%/*}}\" || exit 1\n{script}\n"),
@@ -568,7 +595,7 @@ mod tests {
         let mut elapsed = Duration::ZERO;
         let mut asked = false;
         let left = left_after_stop(script, 2, |family, folder| {
-            let lsof = fake_lsof(folder, "touch asked; exec /bin/sleep 3");
+            let lsof = fake_tool(folder, "lsof", "touch asked; exec /bin/sleep 3");
             let start = Instant::now();
             family.stop_with(start + Duration::from_secs(1), Some(&lsof));
             elapsed = start.elapsed();
@@ -583,8 +610,9 @@ mod tests {
     fn a_helper_that_hangs_once_is_asked_again() {
         let script = r#"perl -e "$alone" "$1" 9<&-; wait"#;
         let left = left_after_stop(script, 1, |family, folder| {
-            let lsof = fake_lsof(
+            let lsof = fake_tool(
                 folder,
+                "lsof",
                 r#"
                 if [ ! -f asked ]; then
                     touch asked
@@ -596,5 +624,24 @@ mod tests {
             family.stop_with(Instant::now() + Duration::from_secs(5), Some(&lsof));
         });
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_slow_first_list_does_not_fail_the_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let ps = fake_tool(temp.path(), "ps", r#"/bin/sleep 3; exec /bin/ps "$@""#);
+        let mark = Mark::new_with(&ps, temp.path(), Vec::new()).unwrap();
+        let me = std::process::id().cast_signed();
+        assert!(mark.before.contains_key(&me));
+    }
+
+    #[test]
+    fn a_first_list_that_fails_once_is_asked_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = r#"[ -f asked ] || { touch asked; exit 2; }; exec /bin/ps "$@""#;
+        let ps = fake_tool(temp.path(), "ps", script);
+        let mark = Mark::new_with(&ps, temp.path(), Vec::new()).unwrap();
+        let me = std::process::id().cast_signed();
+        assert!(mark.before.contains_key(&me));
     }
 }
