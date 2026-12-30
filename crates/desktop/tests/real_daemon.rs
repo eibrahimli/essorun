@@ -299,6 +299,21 @@ mod mac {
         let working = app.wait("the working session", |state| {
             Some(state.session(&key)?.session.info.clone())
         });
+        let path = working.workspace.join("review.txt");
+        std::fs::write(&path, "hello\n").unwrap();
+        let reply = runtime
+            .block_on(local.request(Request::ChangedFiles {
+                session: key.id.clone(),
+            }))
+            .unwrap();
+        let Reply::ChangedFiles(files) = reply else {
+            panic!("expected a review");
+        };
+        let file = files.iter().find(|f| f.path == "review.txt").unwrap();
+        assert_eq!((file.added, file.removed), (1, 0));
+        assert!(file.patch.as_deref().unwrap().contains("+hello"));
+        std::fs::remove_file(path).unwrap();
+
         let delete = Operation::Delete(key.clone());
         app.change(|state, cx| {
             state.ask_delete(key.clone(), cx);

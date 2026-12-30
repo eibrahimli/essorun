@@ -1,5 +1,6 @@
 //! The shared shape of the pages inside a part.
 
+mod changed_files;
 mod conversation;
 mod new_session;
 mod project;
@@ -52,6 +53,9 @@ impl PageView {
 
     pub fn from_tab(state: Entity<AppState>, tab: &Tab, window: &mut Window, cx: &mut App) -> Self {
         match tab {
+            Tab::ChangedFiles(key) => {
+                Self::new::<changed_files::ChangedFiles>(state, key.clone(), window, cx)
+            }
             Tab::Session(key) => {
                 Self::new::<conversation::ConversationPage>(state, key.clone(), window, cx)
             }
@@ -68,6 +72,7 @@ impl PageView {
 
 pub fn caption(tab: &Tab, state: &AppState) -> Caption {
     match tab {
+        Tab::ChangedFiles(key) => changed_files::ChangedFiles::caption(key, state),
         Tab::Session(key) => conversation::ConversationPage::caption(key, state),
         Tab::NewSession(id) => new_session::NewSessionPage::caption(id, state),
         Tab::Project(name) => project::ProjectPage::caption(name, state),

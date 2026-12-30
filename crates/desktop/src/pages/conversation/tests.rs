@@ -515,7 +515,11 @@ fn the_drawing_places_the_turns_and_the_composer_and_disables_future_tools() {
         );
         let message = window.find_by_label("Message");
         assert_eq!(message.placeholder(), Some("Write to Codex"));
-        for label in ["Terminal", "Changed files, 4", "Workspace access"] {
+        assert_ne!(
+            window.find_by_label("Changed files, 4").disabled(),
+            Some(true)
+        );
+        for label in ["Terminal", "Workspace access"] {
             assert_eq!(window.find_by_label(label).disabled(), Some(true));
         }
     });
@@ -740,7 +744,7 @@ fn the_header_shortens_the_tools_then_the_branch_to_keep_the_project() {
             assert!(terminal.bounds().size.width < px(32.));
             assert!(files.bounds().size.width < px(45.));
             assert_eq!(terminal.disabled(), Some(true));
-            assert_eq!(files.disabled(), Some(true));
+            assert_ne!(files.disabled(), Some(true));
             assert!(name.right() < terminal.bounds().left());
             assert_eq!(files.bounds().right(), header.right() - px(10.));
             if width == 400. {
