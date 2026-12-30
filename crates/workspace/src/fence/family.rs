@@ -33,6 +33,8 @@ use nix::{
 };
 use tokio::sync::oneshot;
 
+use super::query::{LONGEST, output};
+
 /// The name of the mark in the environment.
 pub const MARK: &str = "ESSORUN_FENCE";
 /// The number of the open file. Shells know only numbers with one digit.
@@ -76,19 +78,20 @@ pub struct Mark {
 impl Mark {
     /// `folder` is one that the command may read.
     pub fn new(folder: &Path, folders: Vec<PathBuf>) -> io::Result<Self> {
+        let all = list(Instant::now() + LONGEST)
+            .ok_or_else(|| io::Error::other("could not list programs before starting the fence"))?;
         let mut bytes = [0; 16];
         File::open("/dev/urandom")?.read_exact(&mut bytes)?;
         let word: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
         let file = folder.join(format!(".essorun-{word}"));
         let mut new = OpenOptions::new();
         let new = new.write(true).create_new(true).open(&file)?;
-        let all = list().into_iter();
         Ok(Self {
             word,
             file,
             folders,
             user: new.metadata()?.uid(),
-            before: all.map(|one| (one.pid, one.started)).collect(),
+            before: all.into_iter().map(|one| (one.pid, one.started)).collect(),
         })
     }
 
@@ -163,15 +166,27 @@ impl Family {
 
     /// Remembers what runs now.
     fn look(&mut self) {
-        self.remember(&list());
+        if let Some(all) = list(Instant::now() + LONGEST) {
+            self.remember(&all);
+        }
     }
 
     /// Returns when everything has ended that we can find, or after some
     /// seconds.
     fn stop(&mut self) {
         let end = Instant::now() + LONGEST_STOP;
-        while self.kill_all() > 0 && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
+        let lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"]
+            .into_iter()
+            .map(Path::new)
+            .find(|file| file.exists());
+        self.stop_with(end, lsof);
+    }
+
+    fn stop_with(&mut self, end: Instant, lsof: Option<&Path>) {
+        while Instant::now() < end && self.kill_all(end, lsof) != Some(0) {
+            std::thread::sleep(
+                Duration::from_millis(20).min(end.saturating_duration_since(Instant::now())),
+            );
         }
     }
 
@@ -200,24 +215,37 @@ impl Family {
         }
     }
 
-    /// Looks in every way. Returns how many programs were still running.
-    fn kill_all(&mut self) -> usize {
-        let all = list();
+    /// Looks in every way. Returns None if a query did not answer.
+    fn kill_all(&mut self, end: Instant, lsof: Option<&Path>) -> Option<usize> {
+        let all = list(end)?;
         let known = self.kill_known(&all);
         let lost = self.lost(&all);
         if lost.is_empty() {
-            known
+            Some(known)
         } else {
-            let marked = with_mark(&format!("{MARK}={}", self.mark.word), &lost);
-            let open = open_files(&lost);
+            let marked = with_mark(&format!("{MARK}={}", self.mark.word), &lost, end);
+            let open = lsof.map_or_else(
+                || Some(OpenFiles::new()),
+                |lsof| open_files(lsof, &lost, end),
+            );
             // Asking took a moment.
-            let all = list();
-            for process in all.iter().filter(|one| lost.contains(&one.pid)) {
-                if marked.contains(&process.pid) || self.mark.is_on(process, &open) {
+            let now = list(end)?;
+            for process in now.iter().filter(|one| lost.contains(&one.pid)) {
+                let same = all
+                    .iter()
+                    .any(|old| old.pid == process.pid && old.started == process.started);
+                let ours = marked
+                    .as_ref()
+                    .is_some_and(|pids| pids.contains(&process.pid))
+                    || open
+                        .as_ref()
+                        .is_some_and(|files| self.mark.is_on(process, files));
+                if same && ours {
                     self.seen.insert(process.pid, process.started.clone());
                 }
             }
-            known + self.kill_known(&all)
+            let found = self.kill_known(&now);
+            (marked.is_some() && open.is_some()).then_some(known + found)
         }
     }
 
@@ -261,18 +289,14 @@ struct Open {
 type OpenFiles = BTreeMap<i32, Open>;
 
 /// Asks `lsof`, which belongs to the Mac.
-fn open_files(pids: &[i32]) -> OpenFiles {
-    let lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"];
-    let Some(lsof) = lsof.into_iter().find(|file| Path::new(file).exists()) else {
-        return OpenFiles::new();
-    };
+fn open_files(lsof: &Path, pids: &[i32], end: Instant) -> Option<OpenFiles> {
     let pids = numbers(pids);
     let files = format!("cwd,{NUMBER}");
     // Without warnings, without looking up names, and everything has to fit.
     let args = [
         "-w", "-n", "-P", "-a", "-p", &pids, "-d", &files, "-F", "pfn",
     ];
-    parse_open_files(&output(lsof, &args))
+    Some(parse_open_files(&output(lsof, &args, end)?))
 }
 
 /// One field on each line, and its first letter says which one it is.
@@ -299,23 +323,16 @@ fn numbers(pids: &[i32]) -> String {
     pids.join(",")
 }
 
-fn output(program: &str, args: &[&str]) -> String {
-    let output = std::process::Command::new(program)
-        .args(args)
-        .env("LC_ALL", "C")
-        .output();
-    output.map_or_else(
-        |_| String::new(),
-        |output| String::from_utf8_lossy(&output.stdout).into_owned(),
-    )
-}
-
 /// Everything that runs on this machine, without programs that have ended.
-fn list() -> Vec<Process> {
-    output("/bin/ps", &["-axo", "pid=,ppid=,pgid=,uid=,stat=,lstart="])
-        .lines()
-        .filter_map(parse)
-        .collect()
+fn list(end: Instant) -> Option<Vec<Process>> {
+    let text = output(
+        "/bin/ps",
+        &["-axo", "pid=,ppid=,pgid=,uid=,stat=,lstart="],
+        end,
+    )?;
+    let all: Vec<_> = text.lines().filter_map(parse).collect();
+    // Even on an idle machine ps finds itself.
+    (!all.is_empty()).then_some(all)
 }
 
 fn parse(line: &str) -> Option<Process> {
@@ -337,27 +354,73 @@ fn parse(line: &str) -> Option<Process> {
 
 /// The Mac does not show the environment of its own programs, such as `/bin/sh`.
 /// The environment can hold secrets, so nothing of it is kept.
-fn with_mark(mark: &str, pids: &[i32]) -> Vec<i32> {
+fn with_mark(mark: &str, pids: &[i32], end: Instant) -> Option<Vec<i32>> {
     let options = if cfg!(target_os = "macos") {
         "-Eww"
     } else {
         "eww"
     };
-    output(
+    let text = output(
         "/bin/ps",
         &[options, "-p", &numbers(pids), "-o", "pid=,command="],
+        end,
+    )?;
+    Some(
+        text.lines()
+            .filter(|line| line.split(' ').any(|word| word == mark))
+            .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+            .collect(),
     )
-    .lines()
-    .filter(|line| line.split(' ').any(|word| word == mark))
-    .filter_map(|line| line.split_whitespace().next()?.parse().ok())
-    .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::process::CommandExt;
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 
     use super::*;
+
+    #[test]
+    fn a_slow_helper_is_killed_and_collected() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid = temp.path().join("pid");
+        let start = Instant::now();
+        let answer = output(
+            "/bin/sh",
+            &[
+                "-c",
+                "sleep 3 & printf '%s\\n' \"$$\" \"$!\" > \"$1\"; echo partial; wait",
+                "sh",
+                pid.to_str().unwrap(),
+            ],
+            start + Duration::from_millis(500),
+        );
+        let pids = fs::read_to_string(pid).unwrap();
+        let mut pids = pids.lines().map(|pid| pid.parse().unwrap());
+        assert_eq!(
+            kill(Pid::from_raw(pids.next().unwrap()), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+        assert_eq!(answer, None);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let forked = pids.next().unwrap();
+        let end = Instant::now() + Duration::from_secs(1);
+        while list(end).unwrap().iter().any(|one| one.pid == forked) {
+            assert!(Instant::now() < end, "the helper left a program running");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_helper_can_write_more_than_a_pipe_holds() {
+        let answer = output(
+            "/bin/dd",
+            &["if=/dev/zero", "bs=65536", "count=16"],
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(answer.len(), 1024 * 1024);
+        assert!(answer.bytes().all(|byte| byte == 0));
+    }
 
     #[test]
     fn a_line_of_ps_is_read() {
@@ -413,7 +476,11 @@ mod tests {
     /// Starts a script as on the Mac, without a fence, and stops its family.
     /// Nobody looks before that. Returns how many programs are left of those
     /// that wrote their number into `$OUT`.
-    fn left_after_stop(script: &str, expected: usize) -> usize {
+    fn left_after_stop(
+        script: &str,
+        expected: usize,
+        stop: impl FnOnce(&mut Family, &Path),
+    ) -> usize {
         let temp = tempfile::tempdir().unwrap();
         let folder = temp.path().canonicalize().unwrap();
         let out = folder.join("pids");
@@ -435,27 +502,31 @@ mod tests {
             .process_group(0)
             .spawn()
             .unwrap();
+        let end = Instant::now() + LONGEST_STOP;
         let pids = loop {
             let text = fs::read_to_string(&out).unwrap_or_default();
             let pids: Vec<i32> = text.lines().filter_map(|pid| pid.parse().ok()).collect();
-            if pids.len() == expected {
+            if pids.len() >= expected || Instant::now() >= end {
                 break pids;
             }
             std::thread::sleep(Duration::from_millis(20));
         };
         let alive = || {
-            let all = list().into_iter();
-            all.filter(|one| pids.contains(&one.pid)).count()
+            let all = list(Instant::now() + LONGEST).unwrap();
+            all.into_iter()
+                .filter(|one| pids.contains(&one.pid))
+                .count()
         };
-        assert_eq!(alive(), expected);
+        let before = alive();
         let mut family = Family::new(child.id() as i32, mark);
-        let reaper = std::thread::spawn(move || child.wait());
-        family.stop();
-        reaper.join().unwrap().unwrap();
+        stop(&mut family, &folder);
         let left = alive();
         for pid in pids {
             let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
         }
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert_eq!(before, expected);
         left
     }
 
@@ -468,7 +539,7 @@ mod tests {
             (cd / && perl -e "$alone" "$1")
             perl -e "$alone" "$1" 9<&-
             wait"#;
-        assert_eq!(left_after_stop(script, 3), 0);
+        assert_eq!(left_after_stop(script, 3, |family, _| family.stop()), 0);
     }
 
     /// This is what the Mac does not cover: a program that leaves its group and
@@ -477,6 +548,53 @@ mod tests {
     #[test]
     fn a_program_that_hides_in_every_way_is_missed() {
         let script = r#"(cd / && perl -e "$alone" "$1" 9<&-); sleep 300"#;
-        assert_eq!(left_after_stop(script, 1), 1);
+        assert_eq!(left_after_stop(script, 1, |family, _| family.stop()), 1);
+    }
+
+    fn fake_lsof(folder: &Path, script: &str) -> PathBuf {
+        let tool = folder.join("lsof");
+        fs::write(
+            &tool,
+            format!("#!/bin/sh\ncd -- \"${{0%/*}}\" || exit 1\n{script}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        tool
+    }
+
+    #[test]
+    fn a_hanging_lsof_does_not_hold_up_stopping_known_programs() {
+        let script = r#"sleep 300 & echo $! >> "$1"; (cd / && perl -e "$alone" "$1" 9<&-); wait"#;
+        let mut elapsed = Duration::ZERO;
+        let mut asked = false;
+        let left = left_after_stop(script, 2, |family, folder| {
+            let lsof = fake_lsof(folder, "touch asked; exec /bin/sleep 3");
+            let start = Instant::now();
+            family.stop_with(start + Duration::from_secs(1), Some(&lsof));
+            elapsed = start.elapsed();
+            asked = folder.join("asked").exists();
+        });
+        assert!(asked);
+        assert_eq!(left, 1);
+        assert!(elapsed < Duration::from_secs(2), "stop took {elapsed:?}");
+    }
+
+    #[test]
+    fn a_helper_that_hangs_once_is_asked_again() {
+        let script = r#"perl -e "$alone" "$1" 9<&-; wait"#;
+        let left = left_after_stop(script, 1, |family, folder| {
+            let lsof = fake_lsof(
+                folder,
+                r#"
+                if [ ! -f asked ]; then
+                    touch asked
+                    exec /bin/sleep 6
+                fi
+                printf 'p%s\nfcwd\nn%s/work\n' "$(cat pids)" "$PWD"
+            "#,
+            );
+            family.stop_with(Instant::now() + Duration::from_secs(5), Some(&lsof));
+        });
+        assert_eq!(left, 0);
     }
 }

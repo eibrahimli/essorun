@@ -12,6 +12,7 @@ mod family;
 mod linux;
 mod mac;
 mod output;
+mod query;
 
 use std::{
     ffi::{OsStr, OsString},
@@ -99,6 +100,8 @@ const TRIES: u32 = 3;
 
 /// How long we wait until Linux has cleaned up programs that were killed.
 const CLEANING_UP: Duration = Duration::from_secs(10);
+const LAST_REPORT: Duration = Duration::from_secs(1);
+const REAP_FIRST: Duration = Duration::from_secs(1);
 
 /// Logins of programs, in the home folder. No command may read them. Some are
 /// folders in which a program puts its sockets.
@@ -652,7 +655,10 @@ impl First {
                     linux::stop(pid);
                 }
                 let _ = child.start_kill();
-                while matches!(child.try_wait(), Ok(None)) {
+                let end = std::time::Instant::now() + REAP_FIRST;
+                // Tokio reaps the child after drop if the system is still
+                // taking it down when this wait ends.
+                while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < end {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 drop(held);
@@ -695,12 +701,19 @@ impl Everything {
     /// Returns when nothing runs any more. Reads the rest of the report, which
     /// also says which program is the first one inside of bubblewrap.
     async fn stop(&mut self, report: &mut Report, reported: &mut Vec<u8>) {
+        let report_limit = if cfg!(target_os = "macos") {
+            LAST_REPORT
+        } else {
+            CLEANING_UP
+        };
         if let Some(family) = self.family.take() {
             family.stop().await;
         }
         let _ = self.first.kill().await;
-        let _ = timeout(CLEANING_UP, report.read_to_end(reported)).await;
-        if let Some(first) = linux::first_program(reported) {
+        let _ = timeout(report_limit, report.read_to_end(reported)).await;
+        if cfg!(target_os = "linux")
+            && let Some(first) = linux::first_program(reported)
+        {
             // Linux ends the first program only after all others in the fence.
             let end = Instant::now() + CLEANING_UP;
             while linux::runs(first) && Instant::now() < end {
