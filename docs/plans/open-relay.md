@@ -89,7 +89,7 @@ The last column assumes the server key is safe. See [the risk of a stolen key](#
 | Fill all places with connections | 16 for strangers, 4 for each address | More places, a longest time, and places kept for addresses from which a known device came lately |
 | Do this with many IPv6 addresses | Nothing | A whole IPv6 network (/64) counts as one address |
 | Do this with a removed phone | Nothing. **It can lock everybody out** | A removed device counts as a stranger. Each device has a small number of places |
-| Fill all places from 16 or more networks | Nothing | A [door key](#the-door-key) keeps out callers who only found the port |
+| Fill all places from 16 or more networks | Nothing | A [door key](#the-door-key) keeps out callers who only found the port. First-message places and the small login pool can still fill without the key |
 | Talk to the server without being asked | A stranger may offer a pairing at any time | A stranger gets nothing, unless a connected device opened a pairing or the administrator opened a start |
 | Fill the 16 places for pairing | 4 for each address | Many more places. The address with the most loses one first |
 | Send very slowly, or send pings for ever | 10 seconds for the login only | A longest time for each message and each stranger |

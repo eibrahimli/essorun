@@ -104,7 +104,7 @@ fn first_hello_socket_budget_leaves_room_for_the_database() {
     );
     let sockets = limits::REMOTE_CONNECTIONS + limits::ADMIN_CONNECTIONS + 2 + 1;
     assert!(first <= 512, "{first} first-message places");
-    assert_eq!(sockets, 659);
+    assert_eq!(sockets, 691);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1648,4 +1648,101 @@ async fn review_the_global_first_message_prefix_uses_only_a_quarter_of_its_lane(
     for place in held {
         service.end_hello(&place);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_two_no_door_login_survives_a_sustained_flood() {
+    use std::net::Ipv6Addr;
+    for groups in [8, 16, 32, 256] {
+        let mut results = Vec::new();
+        for delay in [0, 40, 80] {
+            let (_folder, mut service, [_, machine, ..], ..) = setup();
+            let mut held = VecDeque::new();
+            let mut pending = None;
+            let mut got = 0;
+            for step in 0..8000 {
+                while held.front().is_some_and(|(until, _)| *until <= step) {
+                    let (_, id) = held.pop_front().unwrap();
+                    service.disconnect(id);
+                }
+                let host = step % groups;
+                let source = if groups == 256 {
+                    Ipv6Addr::new(0x2001, 0xdb8, 0, host, 0, 0, 0, 1).into()
+                } else {
+                    group(host + 1)
+                };
+                if let Some((id, _, _)) = hello_without_door(&mut service, source) {
+                    held.push_back((step + 600, id));
+                }
+                if step % 200 == 19 {
+                    pending = hello_without_door(&mut service, group(1000));
+                }
+                if step % 200 == 19 + delay
+                    && let Some((id, _, _)) = pending.take()
+                {
+                    let (out, _reply) = Outbox::recorded();
+                    got += usize::from(matches!(
+                        service.attach(id, machine, out),
+                        Ok(Access::Machine(_))
+                    ));
+                    service.disconnect(id);
+                    service.admission.retain_known(|_| false);
+                }
+                tokio::time::advance(Duration::from_millis(5)).await;
+            }
+            results.push(got);
+        }
+        eprintln!("small pool, {groups} groups, 0/200/400 ms: {results:?}");
+        assert_eq!(results, [40; 3]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_two_first_messages_survive_one_busy_ipv6_48() {
+    use std::net::Ipv6Addr;
+    let mut results = Vec::new();
+    for (rate, ipv6) in [
+        (2000, true),
+        (4000, true),
+        (8000, true),
+        (2000, false),
+        (4000, false),
+    ] {
+        let (_folder, mut service, ..) = setup();
+        let mut held = VecDeque::new();
+        let mut pending = None;
+        let mut got = 0;
+        for step in 0..48 * rate {
+            while held
+                .front()
+                .is_some_and(|(until, _): &(u32, _)| *until <= step)
+            {
+                let (_, place) = held.pop_front().unwrap();
+                service.end_hello(&place);
+            }
+            let source = if ipv6 {
+                // Spread consecutive arrivals over all 256 /56s of one /48.
+                let network = (step as u16).rotate_left(8);
+                Ipv6Addr::new(0x2001, 0xdb8, 0, network, 0, 0, 0, 1).into()
+            } else {
+                group(1 + (step % 1000) as u16)
+            };
+            if let Some(place) = service.begin_hello(source) {
+                held.push_back((step + 5 * rate, place));
+            }
+            if step % rate == 19 {
+                pending = service.begin_hello(group(2000));
+            }
+            if step % rate == 19 + rate * 150 / 1000
+                && let Some(place) = pending.take()
+                && service.end_hello(&place)
+            {
+                got += 1;
+            }
+            tokio::time::advance(Duration::from_micros(1_000_000 / u64::from(rate))).await;
+        }
+        eprintln!("first messages, IPv6={ipv6}, {rate}/s: {got}/48");
+        results.push(got);
+    }
+    assert!(results[..4].iter().all(|&got| got >= 47), "{results:?}");
 }

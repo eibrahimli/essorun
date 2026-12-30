@@ -1,6 +1,6 @@
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::Duration,
 };
@@ -50,6 +50,10 @@ pub(super) fn global_prefix(group: IpAddr) -> Option<Ipv6Addr> {
     }
 }
 
+pub(super) fn wide_group(group: IpAddr) -> IpAddr {
+    global_prefix(group).map_or(group, IpAddr::V6)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pool {
     Stranger,
@@ -80,9 +84,10 @@ pub(super) struct Socket {
 }
 
 impl Socket {
-    fn place_group(&self) -> IpAddr {
+    pub(super) fn place_group(&self) -> IpAddr {
         match self.pool {
             Pool::Recent(_) | Pool::NoDoor(true) => self.address,
+            Pool::NoDoor(false) => wide_group(self.group),
             _ => self.group,
         }
     }
@@ -170,7 +175,24 @@ struct Address {
     failed: u8,
 }
 
+// Once credit is full, an earlier refill time is a stable tiebreaker.
+type AddressRank = (u8, Option<Instant>, Instant, IpAddr);
+
 impl Address {
+    fn rank(&self, group: IpAddr) -> AddressRank {
+        (
+            self.tries.max(self.failed),
+            self.opens.full_at(limits::OPENS_PER_ADDRESS),
+            self.first,
+            group,
+        )
+    }
+
+    fn expiry(&self, group: IpAddr) -> Option<(Instant, IpAddr)> {
+        (self.tries != 0 || self.failed != 0)
+            .then_some((self.first + limits::STRANGER_WINDOW, group))
+    }
+
     fn in_window(&self, now: Instant) -> bool {
         now.duration_since(self.first) < limits::STRANGER_WINDOW
     }
@@ -214,6 +236,8 @@ impl std::fmt::Display for Counts {
 
 pub(super) struct Admission {
     addresses: HashMap<IpAddr, Address>,
+    address_rank: BTreeSet<AddressRank>,
+    address_expiry: BTreeSet<(Instant, IpAddr)>,
     new_address_after: Option<Instant>,
     recent: HashMap<Signer, Recent>,
     opens: Bucket,
@@ -227,6 +251,8 @@ impl Admission {
     pub fn new() -> Self {
         Self {
             addresses: HashMap::new(),
+            address_rank: BTreeSet::new(),
+            address_expiry: BTreeSet::new(),
             new_address_after: None,
             recent: HashMap::new(),
             opens: Bucket::new(),
@@ -281,12 +307,10 @@ impl Admission {
             return None;
         }
         // Only a new group's inherited debt can fail after the check. Wait
-        // for its next token before scanning the full table for another group.
-        if let Err(wait) = self
-            .address(group, now)
-            .opens
-            .take(now, limits::OPENS_PER_ADDRESS)
-        {
+        // for its next token before replacing another group.
+        if let Err(wait) = self.update_address(group, now, |address| {
+            address.opens.take(now, limits::OPENS_PER_ADDRESS)
+        }) {
             self.new_address_after = Some(now + wait);
             return None;
         }
@@ -294,10 +318,10 @@ impl Admission {
     }
 
     pub fn open_no_door(&mut self, group: IpAddr, now: Instant) -> Option<()> {
-        self.address(group, now)
-            .no_door
-            .take(now, limits::NO_DOOR_GROUP_OPENS)
-            .ok()
+        self.update_address(group, now, |address| {
+            address.no_door.take(now, limits::NO_DOOR_GROUP_OPENS)
+        })
+        .ok()
     }
 
     pub fn shared_available(&self, now: Instant) -> bool {
@@ -309,14 +333,15 @@ impl Admission {
     }
 
     pub fn stranger_delay(&mut self, group: IpAddr, now: Instant) -> Option<Duration> {
-        let address = self.address(group, now);
-        address.start_window(now);
-        let used = address.tries;
-        if used >= limits::STRANGER_TRIES {
-            return None;
-        }
-        address.tries += 1;
-        Some(Address::delay(used))
+        self.update_address(group, now, |address| {
+            address.start_window(now);
+            let used = address.tries;
+            if used >= limits::STRANGER_TRIES {
+                return None;
+            }
+            address.tries += 1;
+            Some(Address::delay(used))
+        })
     }
 
     pub fn known_delay(&self, group: IpAddr, now: Instant) -> Duration {
@@ -327,41 +352,65 @@ impl Admission {
     }
 
     pub fn failed_proof(&mut self, group: IpAddr, now: Instant) {
-        let address = self.address(group, now);
-        address.start_window(now);
-        address.failed = address.failed.saturating_add(1);
+        self.update_address(group, now, |address| {
+            address.start_window(now);
+            address.failed = address.failed.saturating_add(1);
+        });
     }
 
-    fn address(&mut self, group: IpAddr, now: Instant) -> &mut Address {
-        if self.addresses.len() < limits::ADDRESSES || self.addresses.contains_key(&group) {
-            return self.addresses.entry(group).or_insert_with(|| Address {
+    fn expire_addresses(&mut self, now: Instant) {
+        while let Some(&(until, group)) = self.address_expiry.first() {
+            if until > now {
+                break;
+            }
+            self.address_expiry.pop_first();
+            let address = self.addresses.get_mut(&group).expect("live address");
+            self.address_rank.remove(&address.rank(group));
+            address.tries = 0;
+            address.failed = 0;
+            self.address_rank.insert(address.rank(group));
+        }
+    }
+
+    fn remove_address(&mut self, group: IpAddr) -> Option<Address> {
+        let address = self.addresses.remove(&group)?;
+        self.address_rank.remove(&address.rank(group));
+        if let Some(expiry) = address.expiry(group) {
+            self.address_expiry.remove(&expiry);
+        }
+        Some(address)
+    }
+
+    fn update_address<T>(
+        &mut self,
+        group: IpAddr,
+        now: Instant,
+        update: impl FnOnce(&mut Address) -> T,
+    ) -> T {
+        self.expire_addresses(now);
+        let mut address = if let Some(address) = self.remove_address(group) {
+            address
+        } else if self.addresses.len() == limits::ADDRESSES {
+            // Carry both rate debts to the new group. Proof pressure ages
+            // separately so an expired window cannot keep its place forever.
+            let &(_, _, _, old) = self.address_rank.first().expect("full address table");
+            self.remove_address(old).unwrap()
+        } else {
+            Address {
                 opens: Bucket::new(),
                 no_door: Bucket::new(),
                 first: now,
                 tries: 0,
                 failed: 0,
-            });
+            }
+        };
+        let result = update(&mut address);
+        self.address_rank.insert(address.rank(group));
+        if let Some(expiry) = address.expiry(group) {
+            self.address_expiry.insert(expiry);
         }
-        // Keep groups with more live attempts or less connection credit.
-        // Transfer the evicted entry's debt so cycling groups cannot reset it.
-        let old = self
-            .addresses
-            .iter()
-            .min_by_key(|&(_, address)| {
-                (
-                    if address.in_window(now) {
-                        address.tries.max(address.failed)
-                    } else {
-                        0
-                    },
-                    Reverse(address.opens.credit(now, limits::OPENS_PER_ADDRESS)),
-                    address.first,
-                )
-            })
-            .map(|(&group, _)| group)
-            .unwrap();
-        let inherited = self.addresses.remove(&old).unwrap();
-        self.addresses.entry(group).or_insert(inherited)
+        self.addresses.insert(group, address);
+        result
     }
 
     pub fn remember(&mut self, signer: Signer, address: IpAddr) {
@@ -425,6 +474,24 @@ impl Admission {
 mod tests {
     use super::*;
 
+    #[test]
+    fn expired_proof_pressure_no_longer_protects_an_address() {
+        let start = Instant::now();
+        let mut admission = Admission::new();
+        let group = |offset: u32| IpAddr::from((0x0a00_0000 + offset).to_be_bytes());
+        for _ in 0..3 {
+            admission.failed_proof(group(0), start);
+        }
+        let recent = start + limits::STRANGER_WINDOW - Duration::from_secs(1);
+        for offset in 1..limits::ADDRESSES as u32 {
+            admission.failed_proof(group(offset), recent);
+        }
+        let after = start + limits::STRANGER_WINDOW;
+        assert!(admission.open_group(group(2000), after).is_some());
+        assert!(!admission.addresses.contains_key(&group(0)));
+        assert!(admission.addresses.contains_key(&group(1)));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn repeated_new_groups_do_not_rescan_a_full_table_with_spent_inherited_credit() {
         let now = Instant::now();
@@ -434,20 +501,12 @@ mod tests {
             IpAddr::from([10, 0, high, low])
         };
         for host in 1..=limits::ADDRESSES as u16 {
-            admission.addresses.insert(
-                address(host),
-                Address {
-                    opens: Bucket::new(),
-                    no_door: Bucket::new(),
-                    first: now,
-                    tries: 2,
-                    failed: 0,
-                },
-            );
+            admission.update_address(address(host), now, |entry| entry.tries = 2);
         }
-        let least = admission.addresses.get_mut(&address(1)).unwrap();
-        least.tries = 1;
-        while least.opens.take(now, limits::OPENS_PER_ADDRESS).is_ok() {}
+        admission.update_address(address(1), now, |least| {
+            least.tries = 1;
+            while least.opens.take(now, limits::OPENS_PER_ADDRESS).is_ok() {}
+        });
 
         let first = address(2000);
         let next = address(2001);
@@ -458,4 +517,24 @@ mod tests {
         tokio::time::advance(Duration::from_millis(63)).await;
         assert!(admission.open_group(next, Instant::now()).is_some());
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "release measurement of a full address table"]
+fn review_two_address_churn_cost() {
+    let now = Instant::now();
+    let mut admission = Admission::new();
+    let started = std::time::Instant::now();
+    let mut opened = 0;
+    for attempt in 0..480_000u32 {
+        let group = IpAddr::from((0x0a00_0000 + attempt).to_be_bytes());
+        let tick = now + Duration::from_micros(125 * u64::from(attempt));
+        opened += usize::from(std::hint::black_box(admission.open_group(group, tick)).is_some());
+    }
+    assert_eq!(opened, 480_000);
+    eprintln!(
+        "480000 openings at 8000 simulated new networks/s: {:?}",
+        started.elapsed()
+    );
 }

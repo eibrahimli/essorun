@@ -100,6 +100,8 @@ pub enum Error {
     ServerIdentity(#[source] essorun_connection::Error),
     #[error(transparent)]
     LoginRefused(essorun_connection::Error),
+    #[error(transparent)]
+    LoginProblem(essorun_connection::Error),
     #[error("{0}")]
     RemovalNotice(#[source] essorun_connection::Error),
     #[error("{}", .0.text())]
@@ -166,7 +168,9 @@ pub enum Error {
         "the saved pairing uses another address or name. Run essorun forget-pending to replace it"
     )]
     OtherPairing,
-    #[error("this computer has a newer signed list. Use essorun setup --new-start")]
+    #[error(
+        "this computer has a newer signed list. Use essorun setup --new-start to keep the newer keys"
+    )]
     OlderRecovery,
 }
 
@@ -182,6 +186,7 @@ impl From<essorun_connection::Error> for Error {
             Wire::KeysRequired(error) => Self::KeysRequired(error),
             Wire::ServerKeyMismatch => Self::ServerIdentity(error),
             Wire::LoginRefused => Self::LoginRefused(error),
+            Wire::LoginProblem(_) => Self::LoginProblem(error),
             Wire::RemovalNotice => Self::RemovalNotice(error),
         }
     }

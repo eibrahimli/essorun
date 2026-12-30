@@ -341,11 +341,11 @@ async fn an_invalid_proof_does_not_spend_the_words_window() {
         .await
         .unwrap();
     assert_eq!(first.role(), essorun_connection::Role::Words);
-    assert!(
-        Client::connect(&s.running.address, &s.members.words.signing())
-            .await
-            .is_err()
-    );
+    let error = Client::connect(&s.running.address, &s.members.words.signing())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), Problem::Busy.text());
 }
 
 #[tokio::test]
@@ -925,15 +925,13 @@ async fn local_listener_survives_an_unwritable_log_and_tcp_accept_recovers() {
     .await;
     let mut held = Vec::new();
     for _ in 0..crate::limits::COMPUTER_CONNECTIONS {
-        match tokio::time::timeout(
-            Duration::from_millis(350),
-            Client::connect(&limited.1, &s.members.owner.keys.signing),
-        )
-        .await
-        {
-            Ok(Ok(peer)) => held.push(peer),
-            _ => break,
-        }
+        let mut stream = TcpStream::connect(limited.1.socket().unwrap())
+            .await
+            .unwrap();
+        // Keep the accepted file open while the server waits for a ClientHello.
+        // This fixture tests accept recovery, independently of TLS login time.
+        stream.write_all(&[22]).await.unwrap();
+        held.push(stream);
     }
     tokio::time::timeout(Duration::from_secs(3), async {
         while !fs::read_to_string(&log_file)
@@ -947,7 +945,7 @@ async fn local_listener_survives_an_unwritable_log_and_tcp_accept_recovers() {
     .unwrap();
     drop(held);
     assert_eq!(
-        Client::connect_retry(&limited.1, &s.members.owner.keys.signing, 1)
+        Client::connect_retry(&limited.1, &s.members.owner.keys.signing, 4)
             .await
             .unwrap()
             .role(),

@@ -147,6 +147,7 @@ impl Client {
                     | Error::OlderServer
                     | Error::ServerKeyMismatch
                     | Error::LoginRefused
+                    | Error::LoginProblem(_)
                     | Error::RemovalNotice),
                 ) => {
                     return Err(error);
@@ -253,6 +254,10 @@ impl Client {
                     Problem::OlderClient => Error::OlderClient,
                     Problem::OlderServer => Error::OlderServer,
                     Problem::Removed => Error::RemovalNotice,
+                    problem @ (Problem::Busy
+                    | Problem::DiskFull
+                    | Problem::Storage
+                    | Problem::Closed) => Error::LoginProblem(problem),
                     _ => Error::Invalid,
                 });
             }
@@ -289,7 +294,7 @@ impl Client {
         let mut backoff = Backoff::default();
         loop {
             match Self::connect_with(&address, key, None, resolve).await {
-                Err(Error::Io(_) | Error::Timeout | Error::Lookup { .. }) if retries > 0 => {
+                Err(error) if retries > 0 && error.retryable_login() => {
                     retries -= 1;
                     sleep(backoff.next_delay()).await;
                 }

@@ -37,8 +37,10 @@ command. It takes a name such as `relay.example:7443`, an IPv4 address or
 a bracketed IPv6 address such as `[fd00::1]:7443`. For a link-local IPv6
 address, you can give a numeric interface ID, as in `[fe80::1%2]:7443`.
 
-You can also pass `--server '<full server line>'` to `pair` or `setup`. The
-prompt keeps the door key out of command history and process listings.
+Paste the address and keys on one line. The prompt clears queued input before
+restoring terminal echo. You can also pass `--server '<full server line>'`
+to `pair` or `setup`. With that option the line can appear in command history
+and process listings.
 
 Enter its one-time code on an already connected device, and choose to add a
 machine. Compare the six words before the device adds it. Compare the six

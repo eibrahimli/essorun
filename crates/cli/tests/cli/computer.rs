@@ -392,7 +392,9 @@ fn approve(tool: &mut Terminal, local: &mut BufReader<UnixStream>) {
 fn pair_machine(computer: &Machine, runner: &Machine, address: &str) {
     let mut pairing = Terminal::run(runner, &["pair", "--name", "Build machine"]);
     pairing.through("Paste the server line: ");
-    pairing.send(address);
+    let (prefix, door) = address.rsplit_once('/').unwrap();
+    let (left, right) = door.split_at(door.len() / 2);
+    pairing.send(&format!("{prefix}/{left} {right}"));
     let shown = pairing.through("Enter this code on your connected device.\r\n");
     assert!(!shown.contains(address));
     let code = pairing.line();
@@ -1727,7 +1729,7 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
     let mut older = Terminal::run(&computer, &["setup", "--server", &address, "--with-words"]);
     older.through("Enter your 24 recovery words. ");
     older.send(&old);
-    older.through("This computer has a newer signed list. Use essorun setup --new-start.");
+    older.through("This computer has a newer signed list. Use essorun setup --new-start to keep the newer keys.");
     older.finished(false);
     drop((local, running));
     let (_running, _) = server(&backup, Some(&address), true);
@@ -1781,6 +1783,21 @@ fn moving_address_requires_agreement_and_keeps_the_old_profile_until_success() {
 
     let other = root.path().join("other");
     let (_other, other_address) = server(&other, None, false);
+    let mut again = Terminal::run(
+        &computer,
+        &["setup", "--server", &other_address, "--new-start"],
+    );
+    let old: ServerAddress = moved.parse().unwrap();
+    let new: ServerAddress = other_address.parse().unwrap();
+    let prompt = format!(
+        "This computer will leave {old} and start again at {new} with its saved keys. Type yes to continue."
+    );
+    let shown = again.through(&prompt);
+    assert!(!shown.contains(&moved) && !shown.contains(&other_address));
+    again.send("no");
+    again.finished(false);
+    assert!(computer.essorun(&["devices"]).good().contains("Office"));
+
     let args = [
         "setup",
         "--server",
@@ -1963,4 +1980,73 @@ fn review_setup_and_pair_prompt_for_a_server_line() {
         tool.through("essorun-server address");
         tool.finished(false);
     }
+}
+
+#[test]
+fn review_two_a_wrapped_secret_does_not_leave_input_for_the_shell() {
+    for command in ["pair", "setup"] {
+        let machine = Machine::computer();
+        let (mut terminal, slave) = review_terminal(&machine, &[command]);
+        terminal.through("Paste the server line: ");
+        terminal
+            .pty
+            .write_all(b"127.0.0.1:7443/Bad\nexample-door-fragment\n")
+            .unwrap();
+        terminal.finished(false);
+        let mut probe = [PollFd::new(slave.as_fd(), PollFlags::POLLIN)];
+        assert_eq!(
+            poll(&mut probe, 0u16).unwrap(),
+            0,
+            "{command} left a fragment in the terminal"
+        );
+    }
+}
+
+#[test]
+fn review_two_ctrl_c_discards_an_unfinished_paste_of_recovery_words() {
+    let machine = Machine::computer();
+    let address = "127.0.0.1:7443"
+        .parse::<ServerAddress>()
+        .unwrap()
+        .with_keys(
+            essorun_core::address::ServerKey::from_bytes([1; 16]),
+            essorun_core::address::DoorKey::from_bytes([2; 16]),
+        );
+    let line = address.to_secret_text();
+    let (mut terminal, slave) =
+        review_terminal(&machine, &["setup", "--server", &line, "--with-words"]);
+    terminal.through("Enter your 24 recovery words. ");
+    terminal.pty.write_all(b"example unfinished words").unwrap();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(terminal.tool.0.id().cast_signed()),
+        nix::sys::signal::Signal::SIGINT,
+    )
+    .unwrap();
+    terminal.finished(false);
+    terminal.pty.write_all(b"\n").unwrap();
+    let mut probe = [PollFd::new(slave.as_fd(), PollFlags::POLLIN)];
+    assert_ne!(poll(&mut probe, 1000u16).unwrap(), 0);
+    let mut line = [0; 128];
+    let length = nix::unistd::read(&slave, &mut line).unwrap();
+    assert_eq!(&line[..length], b"\n");
+}
+
+fn review_terminal(machine: &Machine, args: &[&str]) -> (Terminal, File) {
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let slave = File::from(pty.slave);
+    let child = machine
+        .command(args)
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    (
+        Terminal {
+            tool: Process(child),
+            pty: File::from(pty.master),
+            shown: String::new(),
+        },
+        slave,
+    )
 }

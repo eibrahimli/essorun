@@ -318,6 +318,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_two_client_disables_resumption_even_if_the_server_offers_it() {
+        use rustls::HandshakeKind;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut server, public) = server_config(&generate_private_key().unwrap()).unwrap();
+        let config = Arc::get_mut(&mut server).unwrap();
+        config.session_storage = rustls::server::ServerSessionMemoryCache::new(32);
+        config.send_tls13_tickets = 2;
+        config.max_tls13_tickets = 2;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let acceptor = tokio_rustls::TlsAcceptor::from(server);
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = acceptor.accept(stream).await.unwrap();
+                stream.write_u8(1).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        });
+        for enabled in [true, false] {
+            let mut client = client_config(fingerprint(&public)).unwrap();
+            if enabled {
+                Arc::get_mut(&mut client).unwrap().resumption = Resumption::in_memory_sessions(32);
+            }
+            let connector = TlsConnector::from(client);
+            for second in [false, true] {
+                let stream = TcpStream::connect(address).await.unwrap();
+                let name = ServerName::try_from("relay.example").unwrap();
+                let mut stream = connector.connect(name, stream).await.unwrap();
+                assert_eq!(stream.read_u8().await.unwrap(), 1);
+                assert_eq!(
+                    stream.get_ref().1.handshake_kind() == Some(HandshakeKind::Resumed),
+                    enabled && second
+                );
+            }
+        }
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_matching_key_with_a_false_signature_is_refused() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (_, pinned) = server_config(&generate_private_key().unwrap()).unwrap();

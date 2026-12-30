@@ -63,8 +63,8 @@ contact the running server through a socket in that folder.
 A computer can use 32 connections, a phone 16, and a machine one. A terminal
 that follows a remote session uses two. At its own limit, a computer or phone
 can replace a connection after about 50 seconds of silence. If all its
-connections are live, the new login is refused. A machine always
-replaces its one connection. When the known places are full, a new login can
+connections are live, a verified login gets a busy reply and can try again.
+A machine always replaces its one connection. When the known places are full, a new login can
 replace the oldest available connection of the signer with the most places.
 If the newcomer's next connection would bring it up to that signer's current
 share, a computer has priority over a machine, and a machine over a phone.
@@ -80,7 +80,7 @@ each address again when a known device or machine signs in from it.
 The full server line includes the [door key](security.md#the-connection-to-the-server).
 The server checks its proof in the first TLS message before doing key
 exchange or signing. Connections with a valid proof can use the shared
-places. Paired devices also have a small, separate pool for reconnecting
+places. Paired devices also have 48 shared login places for reconnecting
 after a key change. A computer that was off during the change can use the
 new line if those places are full. A machine may need to be paired again
 until a later version can move its pairing to the new line. A removed device
@@ -91,17 +91,22 @@ After two seconds of silence the server sends an upgrade greeting only to
 clients with private source addresses. A TLS first message has up to five
 seconds to finish. There are up to 512 places, including 16 for remembered
 addresses. A newcomer below its group's limit can take the oldest place from
-the busiest group in its lane. Private IPv6 addresses count separately. A
-private /64 can use up to 128 shared first-message places. Global IPv6 groups
-count by /64 and a /56 can use up to a quarter of its lane.
+the busiest network in its lane. For global IPv6 the server chooses the
+busiest /48, then the busiest /64 in it. A /56 can use up to a quarter of
+its lane. Private IPv6 addresses count separately. A private /64 can use
+up to 128 shared first-message places. The small login pool for stale or
+missing door keys counts global IPv6 by /56 and limits each group to
+four attempts per second. Across groups it opens up to 64 per second. It keeps two
+credits in that budget for groups with no waiting login.
 
-The shared pool counts private IPv6 addresses separately, including unique
+The shared login pool for callers with a valid token counts private IPv6 addresses separately, including unique
 local and link-local addresses. One private IPv6 /64 can use up to 12 of the
 16 shared places. Global IPv6 addresses count by /64. An IPv4 address
 written inside IPv6 counts as IPv4. A crowded group can lose a place to a
 newcomer, even during the short time normally allowed for signing in. A flood
 can still fill the network or keep a client from signing in, especially when
-the flood and the client share an address.
+the flood and the client share an address. In a simulation, 1,000 unrelated IPv4 addresses at 4,000 attempts per
+second kept out newcomers even though none had a door key.
 
 Connections and messages have rate limits. An unfinished message has a time
 limit based on its size. Strangers can stay for up to three minutes on their
@@ -166,8 +171,10 @@ The command-line tool can reopen the server with a new start. If you have
 the computer with the latest list, run `sudo essorun-server --folder <path> new-start`
 on the server and `essorun setup --new-start` on that computer. Paste the
 line from the restored server and approve the address if asked. This uses
-the computer's saved list even if the server key or door key changed. Compare the six words before you agree, then pair your other devices
-and machines again.
+the computer's saved list even if the server key or door key changed. If
+you start again at a different server, the prompt names the old and new
+addresses. Compare the six words before you agree, then pair your other
+devices and machines again.
 
 ### When you have only the 24 words
 
@@ -179,9 +186,10 @@ and machines again.
    `sudo essorun-server --folder <path> new-start`. While it waits, a device can
    read the saved list with the 24 words that match it.
 3. Run `essorun setup --with-words` on the computer and paste the restored
-   server's line. Enter the 24 words from the time of the backup. Save and check the new 24
-   words the tool gives you. If this computer has a newer signed list than
-   the backup, use `--new-start` on this computer so it keeps the newer keys.
+   server's line. Enter the 24 words from the time of the backup. Save and
+   check the new 24 words the tool gives you. If this computer has a newer
+   signed list or made another start since the backup, use `--new-start`
+   on this computer so the next devices can receive the newer keys too.
 4. Compare the six words shown on the device and in the server terminal.
    If they match, type `yes` in the server terminal. The server opens when it
    saves the new list. If you type `no` or the ten minutes pass, it stays closed.

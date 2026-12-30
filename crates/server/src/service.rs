@@ -28,7 +28,7 @@ use tokio::{
 };
 
 use self::admission::{
-    Admission, Pool, Socket, address_group, canonical_address, global_prefix, place,
+    Admission, Pool, Socket, address_group, canonical_address, place, wide_group,
 };
 
 use crate::{db::Db, limits, locked::UsedDoors, peers::Outbox};
@@ -278,7 +278,7 @@ impl Service {
         reserved_first: bool,
     ) -> Option<(u64, watch::Receiver<()>, bool)> {
         let group = address_group(address);
-        let quota = global_prefix(group).map_or(group, IpAddr::V6);
+        let quota = wide_group(group);
         let good = door::seconds().is_ok_and(|seconds| {
             self.used_doors
                 .check(name, &self.door.borrow().key, seconds, quota)
@@ -320,20 +320,32 @@ impl Service {
         now: Instant,
     ) -> Option<(u64, watch::Receiver<()>)> {
         let group = address_group(address);
+        let shared = wide_group(group);
         let recent = self.admission.is_recent_address(address, now);
         for (allowed, reserved, place_group, rate) in [
             (recent, true, address, limits::NO_DOOR_RECENT_OPENS),
-            (true, false, group, limits::NO_DOOR_OPENS),
+            (true, false, shared, limits::NO_DOOR_OPENS),
         ] {
             let lane = usize::from(reserved);
             if !allowed || !self.no_door_rate[lane].can_take(now, rate) {
                 continue;
             }
             let pool = Pool::NoDoor(reserved);
+            // Keep the last two credits for groups with no tentative socket.
+            // Otherwise a steady flood can spend each refill before a cold login.
+            if !reserved
+                && !self.no_door_rate[lane].can_take_leaving(now, rate, 2)
+                && self
+                    .sockets
+                    .values()
+                    .any(|socket| socket.pool == pool && socket.place_group() == place_group)
+            {
+                continue;
+            }
             let Some(victim) = self.place(place_group, pool, None, now) else {
                 continue;
             };
-            if !reserved && self.admission.open_no_door(group, now).is_none() {
+            if !reserved && self.admission.open_no_door(shared, now).is_none() {
                 continue;
             }
             self.no_door_rate[lane].take(now, rate).ok()?;
@@ -479,6 +491,18 @@ impl Service {
         Some(limits::WORDS_PAUSE)
     }
 
+    pub fn login_problem(&self, signer: Signer, problem: Problem) -> Option<Problem> {
+        let access = Access::from(self.members.as_ref(), signer);
+        match access {
+            Access::Device(_) | Access::Machine(_) | Access::Words => Some(match problem {
+                Problem::DiskFull | Problem::Storage | Problem::Closed => problem,
+                _ => Problem::Busy,
+            }),
+            Access::Removed => Some(Problem::Removed),
+            _ => None,
+        }
+    }
+
     pub fn refused_login(&mut self, id: u64) {
         if self.sockets.contains_key(&id) {
             self.admission.counts.refused += 1;
@@ -525,7 +549,7 @@ impl Service {
             }
         }
         let displaced = if count >= share {
-            Some(oldest.ok_or(if needs_silence {
+            Some(oldest.ok_or(if rank.is_some() {
                 Problem::Busy
             } else {
                 Problem::Closed
@@ -540,7 +564,7 @@ impl Service {
         {
             Some(
                 self.known_victim(signer, count + 1, rank, now)
-                    .ok_or(Problem::Closed)?,
+                    .ok_or(Problem::Busy)?,
             )
         } else {
             None

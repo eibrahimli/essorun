@@ -29,7 +29,10 @@ use nix::{
     sys::{
         select::{FdSet, select},
         signal::{SigSet, Signal, raise},
-        termios::{LocalFlags, SetArg, SpecialCharacterIndices, Termios, tcgetattr, tcsetattr},
+        termios::{
+            FlushArg, LocalFlags, SetArg, SpecialCharacterIndices, Termios, tcflush, tcgetattr,
+            tcsetattr,
+        },
         time::{TimeVal, TimeValLike},
     },
     unistd::{read, ttyname},
@@ -347,7 +350,15 @@ fn restore_terminal() -> bool {
         if let Some(output) = &mut changed.output {
             let _ = output.write_all(MARK_NO_PASTES);
         }
-        let _ = again(|| tcsetattr(&changed.input, SetArg::TCSANOW, &changed.before));
+        let mode = if changed.output.is_none() {
+            // Let the rest of a paste reach the input queue while echo is off.
+            std::thread::sleep(std::time::Duration::from_millis(STILL_TOGETHER as u64));
+            let _ = again(|| tcflush(&changed.input, FlushArg::TCIFLUSH));
+            SetArg::TCSAFLUSH
+        } else {
+            SetArg::TCSANOW
+        };
+        let _ = again(|| tcsetattr(&changed.input, mode, &changed.before));
         return true;
     }
     false

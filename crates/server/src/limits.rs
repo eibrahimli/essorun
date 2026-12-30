@@ -23,18 +23,18 @@ pub const RECENT: usize = 8;
 pub const RECENT_PER_SIGNER: usize = 2;
 pub const RECENT_ADDRESSES: usize = 128;
 pub const RECENT_LIFE: Duration = Duration::from_secs(10 * 60);
-// 512 first messages + 16 shared and 8 recent logins + 16 shared and
-// 4 recent logins without a door token + 64 signed in = 620 remote places.
+// 512 first messages + 16 shared and 8 recent logins + 48 shared and
+// 4 recent logins without a door token + 64 signed in = 652 remote places.
 // Allow 32 more sockets for workers still closing. With 4 local clients,
-// 2 listeners and 1 socket in accept, this is 659 of 1024 descriptors.
-// SQLite, the directory lock and the runtime have 365 descriptors left.
+// 2 listeners and 1 socket in accept, this is 691 of 1024 descriptors.
+// SQLite, the directory lock and the runtime have 333 descriptors left.
 pub const FIRST_TOTAL: usize = 512;
 pub const FIRST_RECENT: usize = 16;
 pub const FIRST_MESSAGES: usize = FIRST_TOTAL - FIRST_RECENT;
 pub const FIRST_RECENT_PER_GROUP: usize = 8;
 pub const FIRST_PER_GROUP: usize = 48;
 pub const FIRST_PER_GROUP_BUSY: usize = 4;
-pub const NO_DOOR: usize = 16;
+pub const NO_DOOR: usize = 48;
 pub const NO_DOOR_RECENT: usize = 4;
 pub const CLOSING_CONNECTIONS: usize = 32;
 pub const REMOTE_CONNECTIONS: usize = FIRST_TOTAL
@@ -123,8 +123,18 @@ impl Bucket {
         })
     }
 
+    pub fn full_at(&self, rate: Rate) -> Option<Instant> {
+        self.balance
+            .as_ref()
+            .map(|balance| balance.at + (rate.capacity() - balance.credit))
+    }
+
     pub fn can_take(&self, now: Instant, rate: Rate) -> bool {
-        self.credit(now, rate) >= rate.step
+        self.can_take_leaving(now, rate, 0)
+    }
+
+    pub fn can_take_leaving(&self, now: Instant, rate: Rate, spare: u32) -> bool {
+        self.credit(now, rate) >= rate.step * (1 + spare)
     }
 
     pub fn take(&mut self, now: Instant, rate: Rate) -> Result<(), Duration> {

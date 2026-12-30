@@ -66,6 +66,7 @@ pub struct StartDraft {
     known: Known,
     keys: DeviceKeys,
     source_complete: bool,
+    saved_history_preferred: bool,
     review: Review,
     proposer: essorun_connection::Client,
 }
@@ -86,6 +87,10 @@ impl StartDraft {
     /// Whether all keys and names expected from the previous list were available.
     pub fn source_complete(&self) -> bool {
         self.source_complete
+    }
+
+    pub fn saved_history_preferred(&self) -> bool {
+        self.saved_history_preferred
     }
 
     pub fn check(self, answers: [&str; 3]) -> Result<CheckedStart, Error> {
@@ -169,6 +174,8 @@ impl Computer {
         let keys = DeviceKeys::random();
         let mut proposer = wire::connect(&address, &keys.signing).await?;
         wire::begin(&mut proposer, matches!(mode, StartMode::First)).await?;
+        let mut saved_keys_shared = true;
+        let mut saved_history_preferred = false;
         let old = match mode {
             StartMode::First => None,
             StartMode::Again => {
@@ -197,12 +204,14 @@ impl Computer {
                 }
                 let mut recovered = saved.restore(&words)?;
                 if let Some(local) = &local {
+                    saved_history_preferred = !recovered.includes_list(local);
+                    saved_keys_shared = recovered.keeps_start_history(local);
                     recovered.keep_local_history(local);
                 }
                 Some(recovered)
             }
         };
-        let source_complete = old.as_ref().is_none_or(DeviceList::is_complete);
+        let source_complete = saved_keys_shared && old.as_ref().is_none_or(DeviceList::is_complete);
         let known = Known {
             id: Id::random(),
             device: keys.id(),
@@ -216,6 +225,7 @@ impl Computer {
             known,
             keys,
             source_complete,
+            saved_history_preferred,
             review: self.vault.review()?,
             proposer,
         })

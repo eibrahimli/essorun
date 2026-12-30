@@ -74,7 +74,7 @@ impl Computer {
     ) -> Result<RemoteMachine, ComputerError> {
         let (list, id) = match self.read_current().await {
             Ok(Current { list, id, .. }) => (list, id),
-            Err(error @ (ComputerError::Offline(_) | ComputerError::NoAnswer(_))) => {
+            Err(error) if offline_login(&error) || matches!(error, ComputerError::NoAnswer(_)) => {
                 let profile = self.vault.state.active.as_ref().ok_or(error)?;
                 (profile.list()?, profile.id.clone())
             }
@@ -386,10 +386,25 @@ fn invalid(error: impl ToString) -> Error {
     Error::InvalidRequest(io::Error::other(error.to_string()))
 }
 
+fn offline_login(error: &ComputerError) -> bool {
+    match error {
+        ComputerError::Offline(_) => true,
+        ComputerError::LoginRefused(error) | ComputerError::LoginProblem(error) => {
+            error.retryable_login()
+        }
+        _ => false,
+    }
+}
+
 fn before(error: impl Into<ComputerError>) -> Error {
     let error = error.into();
     let failure = match error {
         ComputerError::Offline(error) => Failure::Offline(io::Error::other(error)),
+        ComputerError::LoginRefused(error) | ComputerError::LoginProblem(error)
+            if error.retryable_login() =>
+        {
+            Failure::Offline(io::Error::other(error))
+        }
         ComputerError::Lookup(error) => Failure::Lookup(error),
         ComputerError::NoAnswer(error) => Failure::NoAnswer(io::Error::other(error)),
         ComputerError::Protocol => Failure::UnexpectedReply,

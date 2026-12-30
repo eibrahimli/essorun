@@ -303,6 +303,22 @@ impl DeviceList {
         }
     }
 
+    /// Would a start from this chain pass on every main key saved locally?
+    pub fn keeps_start_history(&self, saved: &Self) -> bool {
+        let Some(old) = &saved.private else {
+            return true;
+        };
+        let mut past = self.chain.past().clone();
+        past.keys.push(self.main().name());
+        let keys = past.shared().keys;
+        old.keys.keys().all(|key| keys.contains(key))
+    }
+
+    /// Does this list include the signed head of the saved list?
+    pub fn includes_list(&self, saved: &Self) -> bool {
+        self.knows(saved.members().name())
+    }
+
     pub fn main(&self) -> MainPublic {
         self.members().main()
     }

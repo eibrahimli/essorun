@@ -226,6 +226,11 @@ impl Drop for PeerGuard {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static CHECK_RECORD_BUFFER: fn(&mut rustls::ServerConnection);
+}
+
 async fn talk(
     guard: &PeerGuard,
     hello: StartHandshake<FirstBytes>,
@@ -259,6 +264,13 @@ async fn talk(
     // Rustls may buffer the final record if the socket stops accepting bytes.
     // The writer below drains each record before handing over another one.
     limit_tls_output(stream.get_mut().1);
+    #[cfg(test)]
+    if CHECK_RECORD_BUFFER
+        .try_with(|check| check(stream.get_mut().1))
+        .is_ok()
+    {
+        return Ok(());
+    }
     #[cfg(feature = "test-frames")]
     if let Some(folder) = test_frames.0
         && let Some((mut transport, application)) =
@@ -323,29 +335,34 @@ async fn talk_locked(
             .service
             .lock()
             .unwrap()
-            .verified_delay(guard.peer, signer)
-            .ok_or(Error::Invalid)?;
-        if !pause.is_zero() {
-            sleep(pause).await;
-        }
-        let (out, inbox) = Outbox::new();
-        let attached = {
+            .verified_delay(guard.peer, signer);
+        let attached = if let Some(pause) = pause {
+            if !pause.is_zero() {
+                sleep(pause).await;
+            }
+            let (out, inbox) = Outbox::new();
             let mut service = guard.service.lock().unwrap();
             service.attach(guard.peer, signer, out).map(|access| {
                 let door = access.known().then(|| service.door_updates());
                 (access, inbox, door)
             })
+        } else {
+            Err(Problem::Busy)
         };
         match attached {
             Ok(attached) => Ok(attached),
-            Err(Problem::Removed) => {
-                // This verified former member gets only an advisory message.
-                // A flag from the server does not replace the signed list.
-                write(&mut send, &Frame::problem(Problem::Removed)).await?;
-                let _ = send.shutdown().await;
-                Err(Error::RemovalNotice)
+            Err(problem) => {
+                let reply = guard.service.lock().unwrap().login_problem(signer, problem);
+                if let Some(reply) = reply {
+                    write(&mut send, &Frame::problem(reply)).await?;
+                    let _ = send.shutdown().await;
+                    if reply == Problem::Removed {
+                        // This advisory does not replace the signed list.
+                        return Err(Error::RemovalNotice);
+                    }
+                }
+                Err(Error::Invalid)
             }
-            Err(_) => Err(Error::Invalid),
         }
     })
     .await
@@ -564,19 +581,49 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn review_tls_buffers_at_most_one_application_record() {
+    async fn review_two_talk_buffers_at_most_one_application_record() {
         use std::io::Write;
         use tokio::net::TcpListener;
 
+        fn check(connection: &mut rustls::ServerConnection) {
+            let plaintext = [0; 2 * RECORD_PLAINTEXT];
+            assert_eq!(
+                connection.writer().write(&plaintext).unwrap(),
+                RECORD_PLAINTEXT
+            );
+            assert_eq!(connection.writer().write(&plaintext).unwrap(), 0);
+            let mut record = Vec::new();
+            connection.write_tls(&mut record).unwrap();
+            let length = usize::from(u16::from_be_bytes(record[3..5].try_into().unwrap()));
+            assert_eq!(record.len(), 5 + length);
+            assert!(length <= RECORD_PLAINTEXT + 32);
+        }
+
+        let folder = tempfile::tempdir().unwrap();
+        let db = crate::Db::open(folder.path()).unwrap();
+        let service = Arc::new(std::sync::Mutex::new(crate::Service::load(db).unwrap()));
         let (config, public) = tls::server_config(&tls::generate_private_key().unwrap()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket = listener.local_addr().unwrap();
         let server = async {
-            let (stream, _) = listener.accept().await.unwrap();
-            tokio_rustls::TlsAcceptor::from(config)
-                .accept(stream)
+            let (stream, _address) = listener.accept().await.unwrap();
+            let hello = locked::hello(stream, false).await.unwrap().unwrap();
+            let guard = PeerGuard { service, peer: 0 };
+            CHECK_RECORD_BUFFER
+                .scope(
+                    check,
+                    talk(
+                        &guard,
+                        hello,
+                        config,
+                        &public,
+                        true,
+                        #[cfg(feature = "test-frames")]
+                        (None, _address),
+                    ),
+                )
                 .await
-                .unwrap()
+                .unwrap();
         };
         let client = async {
             let stream = TcpStream::connect(socket).await.unwrap();
@@ -586,20 +633,7 @@ mod tests {
                 .await
                 .unwrap()
         };
-        let (mut server, _client) = tokio::join!(server, client);
-        let connection = server.get_mut().1;
-        limit_tls_output(connection);
-        let plaintext = [0; 2 * RECORD_PLAINTEXT];
-        assert_eq!(
-            connection.writer().write(&plaintext).unwrap(),
-            RECORD_PLAINTEXT
-        );
-        assert_eq!(connection.writer().write(&plaintext).unwrap(), 0);
-        let mut record = Vec::new();
-        connection.write_tls(&mut record).unwrap();
-        let length = usize::from(u16::from_be_bytes(record[3..5].try_into().unwrap()));
-        assert_eq!(record.len(), 5 + length);
-        assert!(length <= RECORD_PLAINTEXT + 32);
+        let _ = tokio::join!(server, client);
     }
 
     #[tokio::test]

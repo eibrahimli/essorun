@@ -573,3 +573,88 @@ async fn the_lifetime_ends_waiting_only_if_the_machine_connection_changed() {
         }
     }
 }
+
+#[tokio::test]
+async fn review_two_history_command_and_follower_survive_a_refused_login() {
+    let mut fixture = Fixture::start().await;
+    let session = fixture.session("Wanted", 1).await;
+    let mut computer = fixture.remote.computer().unwrap();
+    let keys = computer
+        .vault
+        .state
+        .active
+        .as_ref()
+        .unwrap()
+        .keys()
+        .unwrap();
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        held.push(
+            Client::connect_retry(&fixture.address, &keys.signing, 5)
+                .await
+                .unwrap(),
+        );
+    }
+    let error = Client::connect(&fixture.address, &keys.signing)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), essorun_connection::Problem::Busy.text());
+    assert_eq!(
+        computer.history_machine("Builder").await.unwrap().id(),
+        fixture.remote.id()
+    );
+
+    let mut feed = fixture.remote.follow(&session, 0).await.unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), feed.next_event())
+            .await
+            .unwrap(),
+        Some(Ok(super::RemoteEvent::Reconnecting))
+    ));
+    let command = fixture.remote.connect_before_sending(&mut computer);
+    tokio::pin!(command);
+    tokio::select! {
+        result = &mut command => panic!("command stopped waiting: {:?}", result.err()),
+        _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+    }
+    // A follower needs two connections. Free one more for the command.
+    held.truncate(29);
+    let read = async {
+        let copy = feed.next().await.expect("the follower ended").unwrap();
+        assert_eq!(copy.history.session.id, session);
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(command, read)
+    })
+    .await
+    .unwrap();
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
+#[tokio::test]
+async fn review_two_history_can_use_the_saved_list_after_an_old_line_is_refused() {
+    let fixture = Fixture::start().await;
+    let other = essorun_server::Server::bind(essorun_server::Config::for_tests(
+        &fixture._folders.path().join("other"),
+    ))
+    .await
+    .unwrap();
+    let address = other.address().unwrap();
+    let pin = address.require_keys().unwrap().0;
+    let task = tokio::spawn(other.run());
+    let mut computer = fixture.remote.computer().unwrap();
+    let mut next = computer.vault.state.clone();
+    next.active.as_mut().unwrap().address =
+        address.with_keys(pin, essorun_core::address::DoorKey::random());
+    computer.vault.save(next).unwrap();
+    assert!(matches!(
+        computer.members().await,
+        Err(super::ComputerError::LoginRefused(_))
+    ));
+    assert_eq!(
+        computer.history_machine("Builder").await.unwrap().id(),
+        fixture.remote.id()
+    );
+    task.abort();
+}

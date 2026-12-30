@@ -84,6 +84,8 @@ pub enum Error {
         "The server refused this login. The server line may be old or a clock may be wrong. Get the line again with essorun-server address and check the date on both devices."
     )]
     LoginRefused,
+    #[error("{}", .0.text())]
+    LoginProblem(Problem),
     #[error("The server says this device was removed. Check the signed list on another device.")]
     RemovalNotice,
     #[error("The server did not reply in time. The outcome is not known.")]
@@ -96,6 +98,19 @@ pub enum Error {
     OlderServer,
     #[error("The client program is older than this server.")]
     OlderClient,
+}
+
+impl Error {
+    pub fn retryable_login(&self) -> bool {
+        matches!(
+            self,
+            Self::Io(_)
+                | Self::Timeout
+                | Self::Lookup { .. }
+                | Self::LoginRefused
+                | Self::LoginProblem(Problem::Busy)
+        )
+    }
 }
 
 macro_rules! numbers {

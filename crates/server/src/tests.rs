@@ -2288,7 +2288,7 @@ async fn review_the_task_cap_includes_sockets_that_are_still_closing() {
             });
         }
     }
-    assert_eq!(tasks.len(), 652);
+    assert_eq!(tasks.len(), 684);
     drop(closing);
     // Closed workers still occupy their places until the accept loop joins them.
     assert!(!crate::remote_room(&tasks));

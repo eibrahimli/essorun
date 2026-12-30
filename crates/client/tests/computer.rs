@@ -512,11 +512,17 @@ async fn review_words_do_not_replace_a_newer_local_list() {
     recover_backup(false, AfterBackup::Words).await;
 }
 
+#[tokio::test]
+async fn review_two_words_from_an_older_chain_leave_keys_behind() {
+    recover_backup(false, AfterBackup::EarlierChain).await;
+}
+
 #[derive(Clone, Copy)]
 enum AfterBackup {
     NewStart,
     AddedComputer,
     Words,
+    EarlierChain,
 }
 
 async fn add_computer(computer: &mut Computer, guest: &mut Computer, address: &ServerAddress) {
@@ -605,7 +611,7 @@ async fn recover_backup(legacy: bool, after: AfterBackup) {
         .unwrap();
     let running = tokio::spawn(server.run());
     match after {
-        AfterBackup::NewStart => {
+        AfterBackup::NewStart | AfterBackup::EarlierChain => {
             let mut terminal = admin(server_folder.path(), "new-start\n").await;
             let draft = computer
                 .prepare_start(&address, name.clone(), StartMode::Again)
@@ -643,6 +649,14 @@ async fn recover_backup(legacy: bool, after: AfterBackup) {
                 .await,
             Err(Error::OlderRecovery),
         ));
+    }
+    if matches!(after, AfterBackup::EarlierChain) {
+        let draft = computer
+            .prepare_start(&restored, name.clone(), StartMode::WithWords(&words))
+            .await
+            .unwrap();
+        assert!(draft.saved_history_preferred());
+        assert!(!draft.source_complete());
     }
     let draft = computer
         .prepare_start(&restored, name, StartMode::Again)

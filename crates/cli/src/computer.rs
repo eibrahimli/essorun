@@ -69,32 +69,35 @@ pub async fn setup(args: Setup) -> Result<()> {
         && computer
             .joining()
             .is_some_and(|(address, _)| address.same_server(&server));
-    if computer.address().is_some_and(|old| old != &server) && !continuing_join {
+    if let Some(old) = computer.address().filter(|old| *old != &server).cloned()
+        && !continuing_join
+    {
         let review = computer.review_address(&server).await?;
-        if review.same_list() {
-            let prompt = if review.older() {
-                "This server shows an older copy of your signed list. Keep your saved list and use this address? Type yes to continue. "
-            } else {
-                "The server shows your signed list. Use this address? Type yes to continue. "
-            };
-            if !confirm(prompt) {
-                return Err(cancelled());
-            }
-            computer.accept_address(review)?;
+        let same_list = review.same_list();
+        let restarting = args.new_start || args.with_words;
+        let prompt = if restarting && !old.same_server(&server) {
+            format!(
+                "This computer will leave {old} and start again at {server} with its saved keys. Type yes to continue. "
+            )
+        } else if same_list && review.older() {
+            "This server shows an older copy of your signed list. Keep your saved list and use this address? Type yes to continue. ".into()
+        } else if same_list {
+            "The server shows your signed list. Use this address? Type yes to continue. ".into()
+        } else if restarting {
+            "Use this computer's saved keys to start again at this server? Type yes to continue. "
+                .into()
+        } else {
+            "This computer will lose its keys for the old server after setup or pairing on the new one. Type yes to continue. ".into()
+        };
+        if !confirm(&prompt) {
+            return Err(cancelled());
+        }
+        computer.accept_address(review)?;
+        if same_list {
             screen::line("The server address was updated.");
-            if !args.new_start && !args.with_words {
+            if !restarting {
                 return Ok(());
             }
-        } else {
-            let prompt = if args.new_start || args.with_words {
-                "Use this computer's saved keys to start again at this server? Type yes to continue. "
-            } else {
-                "This computer will lose its keys for the old server after setup or pairing on the new one. Type yes to continue. "
-            };
-            if !confirm(prompt) {
-                return Err(cancelled());
-            }
-            computer.accept_address(review)?;
         }
     }
 
@@ -158,8 +161,11 @@ pub async fn setup(args: Setup) -> Result<()> {
     let first = matches!(mode, StartMode::First);
     let draft = computer.prepare_start(server, name, mode).await?;
     drop(old);
+    if draft.saved_history_preferred() {
+        screen::line("Use --new-start to keep more of this computer's saved history.");
+    }
     if !draft.source_complete() {
-        screen::line("Some older session keys or device names are missing.");
+        screen::line("Some older session keys or device names are missing from the new list.");
     }
     let answers = check_words(&draft.words(), draft.positions(), |answers| {
         draft.matches(answers)
@@ -602,10 +608,24 @@ pub(crate) fn server_line(supplied: Option<ServerAddress>) -> Result<ServerAddre
         None => {
             require_terminal()?;
             let _hidden = Mode::hidden().map_err(Trouble::text)?;
-            secret("Paste the server line: ")?
-                .trim()
-                .parse()
-                .map_err(Trouble::text)?
+            let line = secret("Paste the server line: ")?;
+            let line = line.trim();
+            let cleaned;
+            let line = if let Some((endpoint, keys)) = line.split_once('/') {
+                // Only the two checked codes may contain extra spaces. A host
+                // or port could silently change if spaces were removed there.
+                let mut joined = Zeroizing::new(String::with_capacity(line.len()));
+                joined.push_str(endpoint);
+                joined.push('/');
+                joined.extend(keys.chars().filter(|c| !c.is_ascii_whitespace()));
+                cleaned = joined;
+                cleaned.as_str()
+            } else {
+                line
+            };
+            line.parse().map_err(|error| {
+                Trouble::text(format!("{error} Paste the full server line on one line."))
+            })?
         }
     };
     address.require_keys().map_err(Trouble::text)?;
