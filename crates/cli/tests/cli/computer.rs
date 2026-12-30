@@ -754,11 +754,8 @@ fn unpair_asks_before_dropping_an_offline_deletion() {
     let session = runner.session(title);
     runner.settled(&session);
     eventually("the server has the copy", || {
-        computer
-            .essorun(&["--machine", "Build machine", "list"])
-            .good()
-            .contains(&session[..6])
-            .then_some(())
+        let listing = computer.essorun(&["--machine", "Build machine", "list"]);
+        (listing.worked && listing.out.contains(&session[..6])).then_some(())
     });
     drop((local, running));
     runner.essorun(&["delete", &session, "--anyway"]).good();
@@ -1199,11 +1196,8 @@ fn first_start_pair_remove_and_get_back_in() {
         (proxy.loss.load(Ordering::SeqCst) == 2).then_some(())
     });
     eventually("the copy shows the new title", || {
-        computer
-            .essorun(&["--machine", "Build machine", "list"])
-            .good()
-            .contains(renamed)
-            .then_some(())
+        let listing = computer.essorun(&["--machine", "Build machine", "list"]);
+        (listing.worked && listing.out.contains(renamed)).then_some(())
     });
     runner.stop();
     let copied = computer

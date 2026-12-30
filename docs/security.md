@@ -72,7 +72,7 @@ When all three are gone, old chats stay locked. Your code is still in your folde
 
 ### Removing the lost phone
 
-Remove it with a computer. The server cuts it off at once, and your other devices switch to a new main key, so it cannot read new messages. Old messages that it already downloaded may still be on it, protected by the phone's own screen lock.
+Remove it with a computer. The server cuts it off at once, and your other devices switch to a new main key, so it cannot read new messages. If the lost phone reconnects, it can read the public list up to its removal to learn what happened. Old messages that it already downloaded may still be on it, protected by the phone's own screen lock.
 
 - Each machine confirms that it knows about the removal. Essorun shows which machines have not confirmed yet. Until then, the phone still counts there.
 - If Essorun says "Pair this machine again", do it soon. Somebody else may still have access to that machine.
@@ -134,9 +134,9 @@ Project names, machine names, file names and all text are locked.
 
 | Attack | Protection |
 | --- | --- |
-| A stranger looks for the server on the internet | Today it answers only inside your private network. See [when public addresses become possible](plans/open-relay.md#pull-requests-in-order) |
-| A stranger tries to log in | There are no passwords and no sign-up page. Only devices that you added can connect |
-| Someone tries again and again | Attempts are slowed down, then blocked |
+| A stranger looks for the server on the internet | Today the server refuses to listen on a public address. See [when public addresses become possible](plans/open-relay.md#pull-requests-in-order) |
+| A stranger tries to log in | Devices prove who they are by signing in. Strangers can pair or ask for setup |
+| Someone tries again and again | The [connection limits](server.md#connection-limits) slow down or refuse repeated attempts. Removed devices and logins with the recovery words or recovery access use the stranger places |
 | Someone breaks into the server program | Session text stays locked. The server cannot sign commands or reach your projects or the daemon's keys. See the [planned protection for the server's own key](plans/open-relay.md#replacing-a-stolen-server-key) |
 | Someone overloads the server | Your devices may lose the connection for a while. Jobs still run |
 | An old version has a known weakness | Essorun does not yet sign server updates or show update notices. See the [proposal](plans/open-relay.md#answers) |
@@ -228,6 +228,6 @@ The way in which Essorun puts them together was not reviewed by an outside exper
 3. A new phone gets back in through each of the three ways, and the VPS way shows only the sessions of that VPS.
 4. A removed phone cannot read new messages. It cannot send commands to a machine that has confirmed the removal.
 5. A notification contains no private text.
-6. The server does not answer from the public internet, and refuses to start on a public address.
+6. The server refuses to start on a public address.
 7. A device that was never added is refused, and repeated attempts are blocked.
 8. A phone with a changed app cannot remove a device or machine, add a computer, or change the main key or what the 24 words open. The server, the other devices and the machines all refuse it.

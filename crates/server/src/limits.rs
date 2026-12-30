@@ -2,32 +2,114 @@
 
 use std::time::Duration;
 
-/// Give a small private network room for devices, machines, and pairing.
-pub const CONNECTIONS: usize = 64;
-/// Leave other addresses places to connect during a burst.
-pub const PER_ADDRESS: usize = 16;
-/// Keep slots free for known peers when strangers open connections.
+use tokio::time::Instant;
+
+/// Keep room for the same number of logged-in devices and machines as before.
+pub const KNOWN_CONNECTIONS: usize = 64;
+/// One action normally uses one socket. A following terminal uses two.
+/// Allow fifteen following terminals and two actions from one computer.
+pub const COMPUTER_CONNECTIONS: usize = 32;
+pub const PHONE_CONNECTIONS: usize = 16;
 pub const UNKNOWN: usize = 16;
-/// Keep tentative slots available across addresses.
 pub const UNKNOWN_PER_ADDRESS: usize = 4;
-/// Remember recent callers with bounded space.
+pub const UNKNOWN_PER_PRIVATE_PREFIX: usize = UNKNOWN - UNKNOWN_PER_ADDRESS;
+/// Allow more than two missed heartbeats while letting a client that slept
+/// replace a dead socket before the normal idle timeout.
+pub const REPLACE_AFTER: Duration = essorun_connection::limits::IDLE.saturating_sub(
+    Duration::from_secs(essorun_connection::limits::HEARTBEAT.as_secs() / 2),
+);
+/// Separate login places for the recent addresses of known signers.
+pub const RECENT: usize = 8;
+pub const RECENT_PER_SIGNER: usize = 2;
+pub const RECENT_ADDRESSES: usize = 128;
+pub const RECENT_LIFE: Duration = Duration::from_secs(10 * 60);
+/// Give a newcomer time for a round trip and proof before another can evict it.
+pub const LOGIN_GRACE: Duration = Duration::from_secs(2);
+/// Leave time to send a large setup frame on a slow link.
+pub const STRANGER_LIFE: Duration = Duration::from_secs(3 * 60);
 pub const ADDRESSES: usize = 1024;
-/// Let ordinary pairing and recovery reconnect a few times.
-pub const STRANGER_TRIES: u8 = 8;
-/// Forget a burst of failed logins after a short pause.
+/// One address can share initial setup, pairing, recovery and removal notices.
+pub const STRANGER_TRIES: u8 = 16;
 pub const STRANGER_WINDOW: Duration = Duration::from_secs(60);
 /// Delay repeated proofs before checking their signatures.
 pub const STRANGER_PAUSE: Duration = Duration::from_millis(100);
+/// Leave enough of the tentative place's grace for a real recovery proof.
+pub const STRANGER_MAX_PAUSE: Duration = Duration::from_millis(700);
 /// Slow down checks of proofs using the recovery words.
 pub const WORDS_PAUSE: Duration = Duration::from_secs(1);
-/// Keep one try with the words from monopolizing verification.
 pub const WORDS_WINDOW: Duration = Duration::from_secs(3);
-/// A household can pair several people without filling all slots.
-pub const PAIRS: usize = 16;
-/// A stranger can post one offer without taking all the slots.
+/// At most 256 KiB for 128 pairs of wire::PAIR-sized bodies, plus metadata.
+pub const PAIRS: usize = 128;
 pub const PAIRS_PER_SIGNER: usize = 1;
-/// One address cannot claim every pairing slot.
-pub const PAIRS_PER_ADDRESS: usize = 4;
+pub const STRANGER_REPORT: Duration = Duration::from_secs(60);
+
+const GROUP_OPENS_PER_SECOND: u32 = 16;
+// Each shared place can be used by a different group that opens and closes
+// at its full rate. Give the shared bucket a full second of that traffic.
+pub const SHARED_OPENS_PER_SECOND: u32 = UNKNOWN as u32 * GROUP_OPENS_PER_SECOND;
+pub const OPENS: Rate = Rate::per_second(SHARED_OPENS_PER_SECOND as u64, SHARED_OPENS_PER_SECOND);
+pub const RECENT_OPENS: Rate = Rate::per_second(32, 32);
+pub const OPENS_PER_ADDRESS: Rate = Rate::per_second(GROUP_OPENS_PER_SECOND as u64, 32);
+pub const RECENT_OPENS_PER_SIGNER: Rate = Rate::per_second(4, 8);
+/// A machine catching up sends an envelope, entry batches, and a state per
+/// session, waiting for each reply. A burst covers many such small sessions.
+pub const MEMBER_MESSAGES: Rate = Rate::per_second(128, 256);
+/// Pairing polls about three times a second.
+pub const STRANGER_MESSAGES: Rate = Rate::per_second(8, 16);
+
+#[derive(Clone, Copy)]
+pub struct Rate {
+    step: Duration,
+    burst: u32,
+}
+
+impl Rate {
+    const fn per_second(count: u64, burst: u32) -> Self {
+        Self {
+            step: Duration::from_nanos(1_000_000_000 / count),
+            burst,
+        }
+    }
+
+    fn capacity(self) -> Duration {
+        self.step * self.burst
+    }
+}
+
+struct Balance {
+    at: Instant,
+    credit: Duration,
+}
+
+pub struct Bucket {
+    balance: Option<Balance>,
+}
+
+impl Bucket {
+    pub fn new() -> Self {
+        Self { balance: None }
+    }
+
+    pub fn credit(&self, now: Instant, rate: Rate) -> Duration {
+        self.balance.as_ref().map_or(rate.capacity(), |balance| {
+            (balance.credit + now.duration_since(balance.at)).min(rate.capacity())
+        })
+    }
+
+    pub fn can_take(&self, now: Instant, rate: Rate) -> bool {
+        self.credit(now, rate) >= rate.step
+    }
+
+    pub fn take(&mut self, now: Instant, rate: Rate) -> Result<(), Duration> {
+        let available = self.credit(now, rate);
+        let credit = available
+            .checked_sub(rate.step)
+            .ok_or_else(|| rate.step - available)?;
+        self.balance = Some(Balance { at: now, credit });
+        Ok(())
+    }
+}
+
 /// Bound the number of copies of the list held during a restore.
 pub const RESTORE_STAGES: usize = 4;
 /// Bound the extra links a peer can stage before local review.
