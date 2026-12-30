@@ -483,14 +483,12 @@ fn misplaced_server_lines_never_echo_keys() {
         vec!["setup", &url],
         vec!["pair", line],
         vec!["setup", &assignment, line],
-        vec!["pair", "--server", line, &assignment],
         vec!["setup", "--name", line],
         vec!["pair", "--server", "localhost:7443", &name],
         vec![line],
         vec!["help", line],
         vec!["status", &unknown],
-        vec!["status", "--machine", line, "extra"],
-        vec!["status", "--machine", line],
+        vec!["status", "--machine", line, line],
     ] {
         let ran = machine.essorun(&args);
         assert!(!ran.worked);
@@ -502,6 +500,223 @@ fn misplaced_server_lines_never_echo_keys() {
         }
         assert!(ran.error.contains("Give the server line after --server"));
     }
+    // These errors do not repeat the line, so they stay.
+    for (args, real) in [
+        (
+            &["status", "--machine", line][..],
+            "Set up this computer first",
+        ),
+        (
+            &["pair", "--server", line, &assignment],
+            "cannot be used multiple times",
+        ),
+    ] {
+        let error = machine.essorun(args).bad();
+        assert!(error.contains(real), "{error}");
+        assert_no_group(line, &error);
+    }
+}
+
+#[test]
+fn a_right_server_line_keeps_the_real_errors() {
+    let machine = Machine::computer();
+    let line = keyed_line();
+    let help = machine
+        .essorun(&["setup", "--server", &line, "--help"])
+        .good();
+    assert!(help.contains("Usage: essorun setup"), "{help}");
+    for (args, real) in [
+        (
+            &["setup", "--server", &line, "--with-word"][..],
+            "unexpected argument '--with-word'",
+        ),
+        (
+            &["setup", "--server", &line, "--join", "--new-start"],
+            "cannot be used with",
+        ),
+        (
+            &["pair", "--server", &line, "--name", "/x"],
+            "a name has 1 to 100 letters",
+        ),
+        (
+            &["setup", "--server", &line, "now"],
+            "unexpected argument 'now'",
+        ),
+    ] {
+        let error = machine.essorun(args).bad();
+        assert!(error.contains(real), "{error}");
+        assert!(!error.contains("Give the server line"), "{error}");
+        assert_no_group(&line, &error);
+    }
+}
+
+#[test]
+fn a_broken_line_after_server_gets_only_its_own_error() {
+    let machine = Machine::computer();
+    let line = keyed_line();
+    let (server, door) = line.rsplit_once('/').unwrap();
+    let last = if door.ends_with('2') { '3' } else { '2' };
+    let wrong = format!("{server}/{}{last}", &door[..door.len() - 1]);
+    let door_key = "Check the 28 letters and numbers of the door key.";
+    let both = "Give both a server key and a door key after the address.";
+    let slash = format!("/{door}");
+    let (start, end) = door.split_at(24);
+    let cut = format!("{server}/{start}");
+    for (args, real) in [
+        (&["setup", "--server", &wrong][..], door_key),
+        (&["pair", "--server", &wrong, "--nam", "x"], door_key),
+        (&["setup", "--server", &cut], door_key),
+        // A space or a line break cuts the line in two.
+        (&["setup", "--server", &cut, end], door_key),
+        (&["setup", "--server", server, &slash], both),
+        (&["setup", "--server", server, door], both),
+    ] {
+        let error = machine.essorun(args).bad();
+        assert_eq!(error.trim_end(), real);
+    }
+}
+
+#[test]
+fn broken_lines_in_a_wrong_place_show_no_key_group() {
+    let machine = Machine::running();
+    let line = keyed_line();
+    let (server, door) = line.rsplit_once('/').unwrap();
+    let spaces = door.replace('-', " ");
+    let (start, end) = door.split_at(24);
+    for typed in [
+        format!("{server}/ {door}"),
+        format!("{server}\n/{door}"),
+        format!("{server}/{spaces}"),
+        server.to_owned(),
+        format!("relay.example:443/{door}"),
+        format!("relay.example:443/{}", &door[..9]),
+        format!("{line}ab"),
+        line[..line.len() - 2].to_owned(),
+        format!("{line}:"),
+        format!("{server}/{start} {end}"),
+        line.replace('/', "%2F"),
+        door.to_owned(),
+        spaces.clone(),
+    ] {
+        for args in [
+            vec!["setup", &typed],
+            vec!["setup", "--name", &typed],
+            vec!["help", &typed],
+            vec!["where", &typed],
+            vec!["open", &typed],
+            vec!["say", &typed, "hello"],
+            vec!["runs", &typed],
+            vec!["set", "0123", &typed],
+        ] {
+            let ran = machine.essorun(&args);
+            assert!(!ran.worked);
+            assert_no_group(&line, &format!("{}{}", ran.out, ran.error));
+        }
+    }
+    let cut = format!("{server}/{start}");
+    let error = machine.essorun(&["where", &cut, end]).bad();
+    assert_no_group(&line, &error);
+}
+
+/// The text of a message is not in the error, and a name can look like a key.
+#[test]
+fn errors_that_the_user_needs_are_not_replaced() {
+    let machine = Machine::computer();
+    let long = "a/this-is-a-very-long-file-name-ok-abc/this-is-a-very-long-file-name-ok-abc";
+    for text in [&format!("read {long}"), &keyed_line()] {
+        let error = machine.essorun(&["say", "0123", text]).bad();
+        assert!(error.starts_with("Essorun is not running"), "{error}");
+        assert!(!error.contains("Give the server line"), "{error}");
+        let error = machine.essorun(&["say", "0123", text, "--quue"]).bad();
+        assert!(error.contains("unexpected argument '--quue'"), "{error}");
+    }
+
+    let private = machine.folder().join("private");
+    std::fs::create_dir_all(&private).unwrap();
+    let socket = private.join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let daemon = std::thread::spawn(move || {
+        let mut line = String::new();
+        let (stream, _) = listener.accept().unwrap();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        // It saved the message and dies.
+        std::fs::remove_file(&socket).unwrap();
+        line
+    });
+    let project = "test-2026-next-base";
+    let start = ["start", "--project", project, "--agent", "codex", "pay"];
+    let error = machine.essorun(&start).bad();
+    let request: serde_json::Value = serde_json::from_str(&daemon.join().unwrap()).unwrap();
+    let id = request["start"]["id"].as_str().unwrap();
+    assert!(error.contains("may have arrived"), "{error}");
+    assert!(error.contains(&format!("--repeat {id} ")), "{error}");
+}
+
+fn keyed_line() -> String {
+    use essorun_core::address::{DoorKey, ServerAddress, ServerKey};
+
+    let door = 0x0123_4567_89ab_cdef_0f1e_2d3c_4b5a_6978_u128;
+    "relay.example:443"
+        .parse::<ServerAddress>()
+        .unwrap()
+        .with_keys(
+            ServerKey::from_bytes([7; 16]),
+            DoorKey::from_bytes(door.to_be_bytes()),
+        )
+        .to_secret_text()
+        .to_string()
+}
+
+#[track_caller]
+fn assert_no_group(line: &str, shown: &str) {
+    for group in line.split('/').skip(1).flat_map(|key| key.split('-')) {
+        assert!(!shown.contains(group), "a key group was printed: {shown}");
+    }
+}
+
+/// `bwrap` gives the tool its own `/etc/hosts`, so no DNS server is asked.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_remote_message_is_saved_when_the_server_name_cannot_be_found() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (_server, address) = server(&folder, None, false);
+    let port = address.parse::<SocketAddr>().unwrap().port();
+    let named = format!("relay.invalid:{port}");
+    let mut owner = Machine::computer();
+    owner.known_name = Some("relay.invalid");
+    let runner = Machine::running();
+    let mut local = admin(&folder, "first-start");
+    let mut setup = Terminal::run(&owner, &["setup", "--server", &named]);
+    save_words(&mut setup);
+    approve(&mut setup, &mut local);
+    pair_machine(&owner, &runner, &address);
+    let session = runner.session("say ready");
+    runner.settled(&session);
+
+    owner.known_name = Some("other.invalid");
+    let remote = ["--machine", "Build machine"];
+    let text = "written while the name was gone";
+    let error = owner
+        .essorun(&[&remote[..], &["say", &session, text]].concat())
+        .bad();
+    assert!(error.contains("relay.invalid"), "{error}");
+    let saved = owner.json(&[&remote[..], &["retry-saved"]].concat());
+    let [row] = saved.as_array().unwrap().as_slice() else {
+        panic!("{saved}")
+    };
+    assert_eq!(row["kind"], "message");
+    let id = row["id"].as_str().unwrap();
+    assert!(error.contains(&format!("The saved ID is {id}")), "{error}");
+    assert!(!runner.messages().iter().any(|message| message == text));
+
+    owner.known_name = Some("relay.invalid");
+    owner
+        .essorun(&[&remote[..], &["retry-saved", id]].concat())
+        .good();
+    runner.settled(&session);
+    let sent = runner.messages();
+    assert_eq!(sent.iter().filter(|message| *message == text).count(), 1);
 }
 
 #[test]
@@ -575,7 +790,7 @@ fn misplaced_server_lines_with_mistyped_key_lengths_are_hidden() {
             vec!["setup", &line],
             vec!["pair", "--server", "localhost:7443", &name],
             vec!["help", &line],
-            vec!["status", &machine_arg],
+            vec!["status", &machine_arg, &line],
             vec!["where", &line],
             vec!["setup", &server_arg, &line],
         ] {
@@ -587,7 +802,12 @@ fn misplaced_server_lines_with_mistyped_key_lengths_are_hidden() {
                     "a mistyped key group was printed"
                 );
             }
-            assert!(ran.error.contains("Give the server line after --server"));
+            let real = if args[1] == server_arg {
+                "Check the 28 letters and numbers of the server key."
+            } else {
+                "Give the server line after --server"
+            };
+            assert!(ran.error.contains(real), "{}", ran.error);
         }
     }
 }
