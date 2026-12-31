@@ -66,7 +66,7 @@ pub enum Error {
         status: std::process::ExitStatus,
         stderr: String,
     },
-    #[error("set up this computer first with essorun setup --server <address>")]
+    #[error("set up this computer first with essorun setup")]
     NotSetUp,
     #[error("this computer is already set up. Use --new-start to replace the list")]
     AlreadySetUp,
@@ -121,7 +121,7 @@ pub enum Error {
     )]
     OlderList,
     #[error(
-        "the signed lists differ. If the server was restored from a backup, make a new start with the computer that has the latest list. If you made a new start on another computer, pair this one again with essorun setup --server <address> --join."
+        "the signed lists differ. If the server was restored from a backup, make a new start with the computer that has the latest list. If you made a new start on another computer, pair this one again with essorun setup --join."
     )]
     DifferentList,
     #[error(
