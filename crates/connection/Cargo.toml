@@ -15,9 +15,15 @@ workspace = true
 bip39.workspace = true
 essorun-core.workspace = true
 getrandom.workspace = true
+hmac.workspace = true
+ring.workspace = true
+rustls.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net"] }
+tokio-rustls.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

@@ -78,8 +78,8 @@ pub enum ParseError {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("this version does not support server addresses with keys")]
-pub struct KeysUnsupported;
+#[error("This server address needs its keys. Get the full line once with essorun-server address.")]
+pub struct KeysRequired;
 
 impl ServerAddress {
     /// Old numeric records use all the socket forms accepted by previous versions.
@@ -105,6 +105,11 @@ impl ServerAddress {
         self.keys.as_ref()
     }
 
+    /// Two locked lines identify the same server when their pins match.
+    pub fn same_server(&self, other: &Self) -> bool {
+        matches!((self.keys(), other.keys()), (Some((left, _)), Some((right, _))) if left == right)
+    }
+
     pub fn with_keys(mut self, server: ServerKey, door: DoorKey) -> Self {
         self.keys = Some((server, door));
         self
@@ -117,11 +122,8 @@ impl ServerAddress {
         }
     }
 
-    pub fn require_plain(&self) -> Result<(), KeysUnsupported> {
-        if self.keys.is_some() {
-            return Err(KeysUnsupported);
-        }
-        Ok(())
+    pub fn require_keys(&self) -> Result<&(ServerKey, DoorKey), KeysRequired> {
+        self.keys.as_ref().ok_or(KeysRequired)
     }
 
     pub fn to_secret_text(&self) -> Zeroizing<String> {

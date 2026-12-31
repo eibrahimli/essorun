@@ -240,6 +240,28 @@ impl DaemonStore {
         })
     }
 
+    pub fn update_pairing_address(
+        &mut self,
+        machine: &Id,
+        before: &ServerAddress,
+        after: &ServerAddress,
+    ) -> Result<bool> {
+        let changed = self.change(Safety::OnDisk, |db| {
+            let count = db.execute(
+                "UPDATE remote_pairing SET server = ?
+                 WHERE machine = ? AND blocked IS NULL AND server = ?",
+                params![
+                    after.to_secret_text().as_str(),
+                    machine.as_str(),
+                    before.to_secret_text().as_str(),
+                ],
+            )?;
+            Ok(count == 1)
+        })?;
+        self.text_left |= changed;
+        Ok(changed)
+    }
+
     pub fn pairing_current(&self, machine: &Id) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM remote_pairing WHERE machine = ? AND blocked IS NULL)",

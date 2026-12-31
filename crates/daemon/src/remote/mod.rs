@@ -154,6 +154,16 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
             }
             continue;
         }
+        if pairing.server.keys().is_none() {
+            remote.set_status(db, Some(offline(&pairing.server)), Some(
+                "This machine needs the full server line from essorun-server address. A later version will move the pairing to that line. Until then this machine stays offline and keeps its pairing and history here.".into()
+            ));
+            tokio::select! {
+                _ = changed.changed() => {},
+                _ = stopping.changed() => return,
+            }
+            continue;
+        }
         let connection = tokio::select! {
             result = connect(&pairing.server, &pairing.keys.signing) => result,
             _ = changed.changed() => continue,
@@ -228,6 +238,7 @@ async fn connected(
                         }
                     }
                     Kind::InventoryPage => {},
+                    Kind::DoorKey => save_door(daemon, client, pairing).await?,
                     _ => return Err(essorun_connection::Error::Invalid.into()),
                 }
             },
@@ -311,7 +322,31 @@ async fn follow(
             .confirm(&pairing.machine, &pairing.keys.signing);
         ask(client, Frame::new(Kind::Confirm, signed), Kind::Ok).await?;
     }
+    save_door(daemon, client, pairing).await?;
     Ok(moved)
+}
+
+async fn save_door(daemon: &Daemon, client: &Client, pairing: &mut Pairing) -> Result<(), Error> {
+    let Some(door) = client.door_update() else {
+        return Ok(());
+    };
+    let next = door.apply(&pairing.server)?;
+    if next == pairing.server {
+        return Ok(());
+    }
+    let machine = pairing.machine.clone();
+    let before = pairing.server.clone();
+    let after = next.clone();
+    let saved = daemon
+        .hub
+        .database
+        .change(move |store| store.update_pairing_address(&machine, &before, &after))
+        .await?;
+    if !saved {
+        return Err(Error::Text("The pairing changed on this machine."));
+    }
+    pairing.server = next;
+    Ok(())
 }
 
 async fn save_list(

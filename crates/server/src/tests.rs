@@ -1,6 +1,313 @@
 use crate::{Config, Server};
 use essorun_connection::{Client, Frame, Kind};
-use essorun_core::keys::SigningKey;
+use essorun_core::{address::ServerAddress, keys::SigningKey};
+
+#[tokio::test]
+async fn a_locked_connection_works_on_an_ipv6_listener() {
+    let folder = private_folder();
+    let server = Server::bind(Config::for_tests_on(
+        folder.path(),
+        "[::1]:0".parse().unwrap(),
+    ))
+    .await
+    .unwrap();
+    let address = server.address().unwrap();
+    let running = Running {
+        address,
+        task: tokio::spawn(server.run()),
+    };
+    let client = Client::connect(&running.address, &SigningKey::random())
+        .await
+        .unwrap();
+    assert_eq!(client.role(), essorun_connection::Role::Unknown);
+}
+
+#[tokio::test]
+async fn a_wrong_pin_is_refused_and_a_forwarded_port_works() {
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (pin, door) = running.address.require_keys().unwrap();
+    let forwarded =
+        ServerAddress::from(listener.local_addr().unwrap()).with_keys(*pin, door.clone());
+    let backend = running.address.socket().unwrap();
+    let proxy = tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut server = tokio::net::TcpStream::connect(backend).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    });
+    let key = SigningKey::random();
+    let false_pin = essorun_core::address::ServerKey::from_bytes([4; 16]);
+    let wrong = running.address.clone().with_keys(false_pin, door.clone());
+    assert!(matches!(
+        Client::connect(wrong, &key).await,
+        Err(essorun_connection::Error::ServerKeyMismatch)
+    ));
+    let client = Client::connect(&forwarded, &key).await.unwrap();
+    assert_eq!(client.role(), essorun_connection::Role::Unknown);
+    drop(client);
+    proxy.abort();
+    let _ = proxy.await;
+}
+
+#[tokio::test]
+async fn a_changed_record_is_refused_in_either_direction() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio::{
+        io::{AsyncRead, AsyncReadExt, AsyncWrite},
+        net::{TcpListener, TcpStream},
+    };
+
+    async fn relay(
+        mut from: impl AsyncRead + Unpin,
+        mut to: impl AsyncWrite + Unpin,
+        change: Arc<AtomicBool>,
+    ) -> std::io::Result<()> {
+        let mut header = [0; 5];
+        loop {
+            from.read_exact(&mut header).await?;
+            let size = u16::from_be_bytes(header[3..].try_into().unwrap());
+            let mut record = vec![0; usize::from(size)];
+            from.read_exact(&mut record).await?;
+            if header[0] == 23
+                && change.swap(false, Ordering::SeqCst)
+                && let Some(byte) = record.last_mut()
+            {
+                *byte ^= 1;
+            }
+            to.write_all(&header).await?;
+            to.write_all(&record).await?;
+        }
+    }
+
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    for towards_server in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (pin, door) = running.address.require_keys().unwrap();
+        let address =
+            ServerAddress::from(listener.local_addr().unwrap()).with_keys(*pin, door.clone());
+        let backend = running.address.socket().unwrap();
+        let change = Arc::new(AtomicBool::new(false));
+        let each_way = [Arc::new(AtomicBool::new(false)), change.clone()];
+        let proxy = tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let (from_client, to_client) = client.into_split();
+            let (from_server, to_server) = TcpStream::connect(backend).await.unwrap().into_split();
+            tokio::select! {
+                _ = relay(from_client, to_server, each_way[usize::from(towards_server)].clone()) => {},
+                _ = relay(from_server, to_client, each_way[usize::from(!towards_server)].clone()) => {},
+            }
+        });
+        let mut client = Client::connect(&address, &SigningKey::random())
+            .await
+            .unwrap();
+        change.store(true, Ordering::SeqCst);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                client.ask(Frame::empty(Kind::Links))
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
+        assert!(!change.load(Ordering::SeqCst));
+        proxy.abort();
+        let _ = proxy.await;
+    }
+}
+
+#[tokio::test]
+async fn a_tls_login_proof_cannot_be_used_on_another_connection_or_server() {
+    use essorun_connection::{Reader, State, tls, write};
+
+    let folder = private_folder();
+    let first_server = Running::start(folder.path()).await;
+    let other_folder = private_folder();
+    let other_server = Running::start(other_folder.path()).await;
+    let key = SigningKey::random();
+    let mut first = repairs::lock(&first_server.address).await.unwrap();
+    let connection = first.get_ref().1;
+    let key_bytes = connection.peer_certificates().unwrap()[0].as_ref().to_vec();
+    let original = login::Binding {
+        public_key: &key_bytes,
+        exporter: connection
+            .export_keying_material([0; 32], tls::EXPORTER, None)
+            .unwrap(),
+    };
+    let hello = Reader::new(&mut first).read(State::Small).await.unwrap();
+    let proof = |challenge: &[u8; 32]| {
+        Frame::new(
+            Kind::Proof,
+            [
+                login::VERSION.to_be_bytes().as_slice(),
+                &login::prove(&key, challenge, login::VERSION, &original),
+            ]
+            .concat(),
+        )
+    };
+    let signed = proof(hello.body[2..].try_into().unwrap());
+    write(&mut first, &signed).await.unwrap();
+    assert_eq!(
+        Reader::new(&mut first)
+            .read(State::Small)
+            .await
+            .unwrap()
+            .kind,
+        Kind::Identity
+    );
+    for (address, replay) in [
+        (&first_server.address, true),
+        (&first_server.address, false),
+        (&other_server.address, false),
+    ] {
+        let mut target = repairs::lock(address).await.unwrap();
+        let hello = Reader::new(&mut target).read(State::Small).await.unwrap();
+        let message = if replay {
+            signed.clone()
+        } else {
+            proof(hello.body[2..].try_into().unwrap())
+        };
+        write(&mut target, &message).await.unwrap();
+        assert!(Reader::new(&mut target).read(State::Small).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn rubbish_and_slow_or_oversized_first_messages_end() {
+    use tokio::{io::AsyncReadExt, net::TcpStream};
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let target = running.address.socket().unwrap();
+    for message in [
+        b"GET / HTTP/1.1\r\n\r\n".as_slice(),
+        b"rubbish".as_slice(),
+        &[22],
+        &[&[22, 3, 1, 0x40, 0], &[0; 8192][..]].concat(),
+    ] {
+        let mut stream = TcpStream::connect(target).await.unwrap();
+        stream.write_all(message).await.unwrap();
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(6), stream.read_to_end(&mut response))
+            .await
+            .expect("a refused first message cannot hold the socket");
+        assert!(!response.starts_with(&[0, 0, 0, 35, 1]));
+    }
+}
+
+#[tokio::test]
+async fn refuses_a_tls_twelve_client() {
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let output = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::process::Command::new("openssl")
+            .args([
+                "s_client",
+                "-tls1_2",
+                "-connect",
+                &running.address.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap();
+    let output = match output {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("OpenSSL is unavailable for the TLS 1.2 check.");
+            return;
+        }
+        result => result.unwrap(),
+    };
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("alert protocol version"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn the_door_changes_for_connected_devices_and_a_returning_machine() {
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let mut members = Members::start(folder.path(), &running).await;
+    let mut owner = members.owner.connect(&running.address).await;
+    let machine = Person::new(MemberKind::Machine);
+    members.add(&mut owner, &machine).await;
+    let offline = members.ready(&machine, &running.address).await;
+    drop(offline);
+    let stale = SigningKey::random();
+    let mut guest = Client::connect(&running.address, &stale).await.unwrap();
+    assert_eq!(guest.role(), essorun_connection::Role::Unknown);
+    let mut local = admin(folder.path(), "new-door-key").await;
+    assert!(line(&mut local).await.starts_with("Saved."));
+    let mut local = admin(folder.path(), "address relay.example:8443").await;
+    let mut text = zeroize::Zeroizing::new(String::new());
+    local.read_line(&mut text).await.unwrap();
+    let address: ServerAddress = text.trim_end().parse().unwrap();
+    assert_eq!(address.host_name(), Some(("relay.example", 8443)));
+    let (new_pin, new_door) = address.require_keys().unwrap();
+    let (old_pin, old_door) = running.address.require_keys().unwrap();
+    assert!(new_pin == old_pin && new_door != old_door);
+    news(&mut owner, Kind::DoorKey).await;
+    assert!(owner.door_update().unwrap().key == *new_door);
+    let machine = machine.connect(&running.address).await;
+    assert!(machine.door_update().unwrap().key == *new_door);
+    assert!(guest.ask(Frame::empty(Kind::Begin)).await.is_err());
+    assert!(Client::connect(&running.address, &stale).await.is_err());
+}
+
+#[tokio::test]
+async fn a_silent_old_client_gets_a_version_two_greeting() {
+    let folder = private_folder();
+    let server = Server::bind(Config::for_tests(folder.path()))
+        .await
+        .unwrap();
+    let address = server.socket_address().unwrap();
+    let task = tokio::spawn(server.run());
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut reader = essorun_connection::Reader::new(stream);
+    let started = tokio::time::Instant::now();
+    let reply = tokio::time::timeout(
+        Duration::from_secs(4),
+        reader.read(essorun_connection::State::Small),
+    )
+    .await;
+    task.abort();
+    let _ = task.await;
+
+    let greeting = reply.unwrap().unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(1800));
+    assert_eq!(greeting.kind, Kind::Challenge);
+    assert_eq!(greeting.body.len(), 34);
+    assert_eq!(greeting.body[..2], 2_u16.to_be_bytes());
+}
+
+#[tokio::test]
+async fn an_old_address_asks_for_the_full_server_line() {
+    let folder = private_folder();
+    let server = Server::bind(Config::for_tests(folder.path()))
+        .await
+        .unwrap();
+    let address = server.socket_address().unwrap();
+    let task = tokio::spawn(server.run());
+    let result = Client::connect(address, &SigningKey::random()).await;
+    task.abort();
+    let _ = task.await;
+
+    let message = result
+        .err()
+        .expect("an address without keys must not log in")
+        .to_string();
+    assert!(message.contains("essorun-server address"), "{message}");
+}
 
 #[tokio::test]
 async fn a_stranger_gets_no_data_and_the_program_refuses_public_and_wildcard_addresses() {
@@ -78,7 +385,7 @@ impl Person {
         Self { keys, known }
     }
 
-    async fn connect(&self, address: std::net::SocketAddr) -> Client {
+    async fn connect(&self, address: &ServerAddress) -> Client {
         Client::connect(address, &self.keys.signing).await.unwrap()
     }
 }
@@ -125,16 +432,24 @@ async fn admin(folder: &Path, command: &str) -> BufReader<UnixStream> {
 }
 
 async fn line(socket: &mut BufReader<UnixStream>) -> String {
-    let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(3), socket.read_line(&mut line))
-        .await
-        .unwrap()
-        .unwrap();
-    line
+    loop {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), socket.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        if !line
+            .trim_end()
+            .parse::<ServerAddress>()
+            .is_ok_and(|address| address.keys().is_some())
+        {
+            return line;
+        }
+    }
 }
 
 struct Running {
-    address: std::net::SocketAddr,
+    address: ServerAddress,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
@@ -177,7 +492,7 @@ impl Members {
         .list;
         let mut local = admin(folder, "first-start").await;
         assert!(line(&mut local).await.contains("Waiting"));
-        let mut client = owner.connect(server.address).await;
+        let mut client = owner.connect(&server.address).await;
         ok(&mut client, Kind::Begin, []).await;
         let saved_words = RecoveryKey::from_secret_bytes(&words.to_secret_bytes());
         let proposal = tokio::spawn(async move {
@@ -240,7 +555,7 @@ impl Members {
         self.change(peer, &change).await;
     }
 
-    async fn ready(&self, person: &Person, address: std::net::SocketAddr) -> Client {
+    async fn ready(&self, person: &Person, address: &ServerAddress) -> Client {
         let mut peer = person.connect(address).await;
         let inventory = news(&mut peer, Kind::InventoryPage).await;
         assert_eq!(inventory.body, [0]);
@@ -262,8 +577,8 @@ async fn two_devices_two_machines_pair_relay_and_cut_off_a_removed_phone() {
     let phone = Person::new(MemberKind::Phone);
     let mac = Person::new(MemberKind::Machine);
     let vps = Person::new(MemberKind::Machine);
-    let mut owner = members.owner.connect(running.address).await;
-    let mut new = phone.connect(running.address).await;
+    let mut owner = members.owner.connect(&running.address).await;
+    let mut new = phone.connect(&running.address).await;
     let code = PairingCode::random();
     let slot = code.slot();
     let offer = phone.known.offer(&code).unwrap();
@@ -281,7 +596,7 @@ async fn two_devices_two_machines_pair_relay_and_cut_off_a_removed_phone() {
         [slot_bytes, &welcome].concat(),
     )
     .await;
-    let mut phone_peer = phone.connect(running.address).await;
+    let mut phone_peer = phone.connect(&running.address).await;
     assert_eq!(
         ask(&mut phone_peer, Kind::TakeWelcome, slot_bytes)
             .await
@@ -289,7 +604,7 @@ async fn two_devices_two_machines_pair_relay_and_cut_off_a_removed_phone() {
         welcome
     );
     drop(phone_peer);
-    let mut phone_peer = phone.connect(running.address).await;
+    let mut phone_peer = phone.connect(&running.address).await;
     assert_eq!(
         ask(&mut phone_peer, Kind::TakeWelcome, slot_bytes)
             .await
@@ -298,8 +613,8 @@ async fn two_devices_two_machines_pair_relay_and_cut_off_a_removed_phone() {
     );
     members.add(&mut owner, &mac).await;
     members.add(&mut owner, &vps).await;
-    let mut mac_peer = members.ready(&mac, running.address).await;
-    let mut vps_peer = members.ready(&vps, running.address).await;
+    let mut mac_peer = members.ready(&mac, &running.address).await;
+    let mut vps_peer = members.ready(&vps, &running.address).await;
     for (device, sender, machine, receiver) in [
         (&members.owner, &mut owner, &mac, &mut mac_peer),
         (&phone, &mut phone_peer, &vps, &mut vps_peer),
@@ -364,7 +679,7 @@ async fn two_devices_two_machines_pair_relay_and_cut_off_a_removed_phone() {
     })
     .await;
     assert!(closed.is_ok());
-    let mut removed = phone.connect(running.address).await;
+    let mut removed = phone.connect(&running.address).await;
     assert_eq!(removed.role(), essorun_connection::Role::Removed);
     assert_eq!(
         ask(&mut removed, Kind::Links, 0u64.to_be_bytes())
@@ -381,9 +696,9 @@ async fn stored_copy_is_ordered_durable_bounded_and_can_be_deleted() {
     let mut running = Running::start(folder.path()).await;
     let mut members = Members::start(folder.path(), &running).await;
     let machine = Person::new(MemberKind::Machine);
-    let mut owner = members.owner.connect(running.address).await;
+    let mut owner = members.owner.connect(&running.address).await;
     members.add(&mut owner, &machine).await;
-    let mut writer = members.ready(&machine, running.address).await;
+    let mut writer = members.ready(&machine, &running.address).await;
     let session = Id::random();
     let key = SessionKey::new(&members.list, &session, &machine.keys.signing).unwrap();
     let place = [
@@ -449,7 +764,7 @@ async fn stored_copy_is_ordered_durable_bounded_and_can_be_deleted() {
         .unwrap();
     }
     let running = Running::start(folder.path()).await;
-    let mut owner = members.owner.connect(running.address).await;
+    let mut owner = members.owner.connect(&running.address).await;
     let mut cursor = 0u64;
     loop {
         let reply = ask(
@@ -474,7 +789,7 @@ async fn stored_copy_is_ordered_durable_bounded_and_can_be_deleted() {
         assert!(count > 0);
     }
     assert_eq!(cursor, 10_000);
-    let mut reconnect = machine.connect(running.address).await;
+    let mut reconnect = machine.connect(&running.address).await;
     let inventory = news(&mut reconnect, Kind::InventoryPage).await;
     assert!(
         inventory
@@ -518,7 +833,7 @@ async fn roles_cannot_use_each_others_requests() {
     let daemon = Person::new(MemberKind::Machine);
     let invited = Person::new(MemberKind::Computer);
     let stranger = Person::new(MemberKind::Computer);
-    let mut owner = members.owner.connect(running.address).await;
+    let mut owner = members.owner.connect(&running.address).await;
     members.add(&mut owner, &removed).await;
     members.add(&mut owner, &daemon).await;
     let remove = members
@@ -532,7 +847,7 @@ async fn roles_cannot_use_each_others_requests() {
         )
         .unwrap();
     members.change(&mut owner, &remove).await;
-    let mut words = Client::connect(running.address, &members.words.signing())
+    let mut words = Client::connect(&running.address, &members.words.signing())
         .await
         .unwrap();
     let admission = members
@@ -549,7 +864,7 @@ async fn roles_cannot_use_each_others_requests() {
             .name(),
         members.list.members().name()
     );
-    let mut machine = daemon.connect(running.address).await;
+    let mut machine = daemon.connect(&running.address).await;
     let another_id = Id::random();
     let place = [
         another_id.as_str().as_bytes(),
@@ -611,7 +926,7 @@ async fn roles_cannot_use_each_others_requests() {
             ],
         ),
         (
-            invited.connect(running.address).await,
+            invited.connect(&running.address).await,
             Role::LetIn,
             vec![
                 Kind::WordsState,
@@ -631,7 +946,7 @@ async fn roles_cannot_use_each_others_requests() {
             ],
         ),
         (
-            removed.connect(running.address).await,
+            removed.connect(&running.address).await,
             Role::Removed,
             vec![
                 Kind::WordsState,
@@ -656,7 +971,7 @@ async fn roles_cannot_use_each_others_requests() {
             ],
         ),
         (
-            stranger.connect(running.address).await,
+            stranger.connect(&running.address).await,
             Role::Unknown,
             vec![
                 Kind::Links,
@@ -705,7 +1020,7 @@ async fn restore_stages_the_newest_list_while_every_copy_stays_closed() {
     let running = Running::start(original.path()).await;
     let mut members = Members::start(original.path(), &running).await;
     let phone = Person::new(MemberKind::Phone);
-    let mut owner = members.owner.connect(running.address).await;
+    let mut owner = members.owner.connect(&running.address).await;
     members.add(&mut owner, &phone).await;
     let backed_up = members.list.number();
     let db = rusqlite::Connection::open(original.path().join("server.db")).unwrap();
@@ -751,7 +1066,7 @@ async fn restore_stages_the_newest_list_while_every_copy_stays_closed() {
         address: server.address().unwrap(),
         task: tokio::spawn(server.run()),
     };
-    let mut open_phone = phone.connect(backup.address).await;
+    let mut open_phone = phone.connect(&backup.address).await;
     problem(&mut open_phone, Kind::Entries, [], Problem::Closed).await;
     let mut local = admin(restored.path(), "restore").await;
     assert!(line(&mut local).await.contains("Waiting"));
@@ -762,12 +1077,12 @@ async fn restore_stages_the_newest_list_while_every_copy_stays_closed() {
         .await
         .is_ok()
     );
-    let mut removed = phone.connect(backup.address).await;
+    let mut removed = phone.connect(&backup.address).await;
     problem(&mut removed, Kind::Entries, [], Problem::Closed).await;
-    let mut new_owner = second.connect(backup.address).await;
+    let mut new_owner = second.connect(&backup.address).await;
     assert_eq!(new_owner.role(), essorun_connection::Role::Unknown);
     ok(&mut new_owner, Kind::Begin, []).await;
-    let mut another = members.owner.connect(backup.address).await;
+    let mut another = members.owner.connect(&backup.address).await;
     ok(&mut another, Kind::Begin, []).await;
     ok(&mut another, Kind::CatchUp, staged.clone()).await;
     ok(&mut new_owner, Kind::CatchUp, staged).await;
@@ -793,27 +1108,27 @@ async fn restore_stages_the_newest_list_while_every_copy_stays_closed() {
     local.get_mut().write_all(b"yes\n").await.unwrap();
     assert!(line(&mut local).await.contains("Saved"));
     assert!(proposed.await.unwrap().is_err());
-    let mut removed = phone.connect(backup.address).await;
+    let mut removed = phone.connect(&backup.address).await;
     assert_eq!(removed.role(), essorun_connection::Role::Removed);
     problem(&mut removed, Kind::Inventory, [], Problem::Forbidden).await;
     assert_eq!(
-        second.connect(backup.address).await.role(),
+        second.connect(&backup.address).await.role(),
         essorun_connection::Role::Device
     );
 }
 
 #[tokio::test]
-async fn a_slow_machine_does_not_hold_up_other_clients() {
+async fn a_slow_machine_does_not_hold_up_other_clients_and_is_fenced_on_removal() {
     let folder = private_folder();
     let running = Running::start(folder.path()).await;
     let mut members = Members::start(folder.path(), &running).await;
-    let mut owner = members.owner.connect(running.address).await;
+    let mut owner = members.owner.connect(&running.address).await;
     let slow = Person::new(MemberKind::Machine);
     let fast = Person::new(MemberKind::Machine);
     members.add(&mut owner, &slow).await;
     members.add(&mut owner, &fast).await;
-    let mut slow_reader = members.ready(&slow, running.address).await;
-    let mut fast_reader = members.ready(&fast, running.address).await;
+    let mut slow_reader = members.ready(&slow, &running.address).await;
+    let mut fast_reader = members.ready(&fast, &running.address).await;
     let request = |machine: &Person, text: String| {
         Command {
             id: Id::random(),
@@ -850,6 +1165,45 @@ async fn a_slow_machine_does_not_hold_up_other_clients() {
     })
     .await
     .unwrap();
+
+    // Keep the new machine socket's receive window below the queued command
+    // size so that revocation happens with a frame still in progress.
+    let tcp = tokio::net::TcpSocket::new_v4().unwrap();
+    tcp.set_recv_buffer_size(16 * 1024).unwrap();
+    let stream = tcp
+        .connect(running.address.socket().unwrap())
+        .await
+        .unwrap();
+    let mut slow_reader = Client::authenticate(stream, &running.address, &slow.keys.signing)
+        .await
+        .unwrap();
+    news(&mut slow_reader, Kind::InventoryPage).await;
+    ok(
+        &mut slow_reader,
+        Kind::Confirm,
+        members.list.confirm(&slow.known.id, &slow.keys.signing),
+    )
+    .await;
+    ok(&mut owner, Kind::Command, large).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let removal = members
+        .list
+        .change(
+            &members.owner.keys.signing,
+            Edit::Remove {
+                signers: &[slow.keys.id().signer],
+                words: None,
+            },
+        )
+        .unwrap();
+    members.change(&mut owner, &removal).await;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while let Ok(frame) = slow_reader.receive().await {
+            assert_ne!(frame.kind, Kind::ForwardCommand);
+        }
+    })
+    .await
+    .unwrap();
 }
 
 use std::{
@@ -859,7 +1213,7 @@ use std::{
     process::{Child, Command as Process, Stdio},
 };
 
-struct ChildServer(Child, SocketAddr);
+struct ChildServer(Child, ServerAddress);
 
 impl Drop for ChildServer {
     fn drop(&mut self) {
@@ -912,11 +1266,105 @@ impl ChildServer {
             .stderr(log)
             .spawn()
             .unwrap();
-        let mut this = Self(child, SocketAddr::from(([127, 0, 0, 1], 0)));
+        let mut this = Self(child, SocketAddr::from(([127, 0, 0, 1], 0)).into());
         let called = wait_for_file(&folder.join("address")).await;
         this.1 = std::str::from_utf8(&called).unwrap().parse().unwrap();
         this
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "takes a separate server process and holds 64 idle connections for measurement"]
+async fn measure_locked_connection() {
+    use tokio::{
+        io::AsyncReadExt,
+        net::TcpStream,
+        time::{Instant, sleep, timeout},
+    };
+
+    fn pss(pid: u32) -> u64 {
+        let report = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).unwrap();
+        report
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Pss:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .unwrap()
+    }
+
+    let folder = private_folder();
+    let owner = Person::new(MemberKind::Computer);
+    let other = Person::new(MemberKind::Computer);
+    let first =
+        DeviceList::start(&owner.known, &owner.keys.signing, &RecoveryKey::random()).unwrap();
+    let mut saved = ServerState::start(&first.to_bytes()).unwrap();
+    let list = DeviceList::started(
+        &first,
+        None,
+        &owner.keys,
+        &saved.view(owner.keys.id().signer, 0),
+    )
+    .unwrap()
+    .list;
+    let add = list
+        .change(&owner.keys.signing, Edit::Add(&other.known))
+        .unwrap();
+    saved.apply(&add.to_bytes()).unwrap();
+    {
+        let mut db = crate::Db::open(folder.path()).unwrap();
+        db.save_members(&saved, true, true).unwrap();
+    }
+    let server = ChildServer::start(folder.path(), "measure-locked").await;
+    let base = pss(server.0.id());
+    let login = Instant::now();
+    let mut peers = vec![owner.connect(&server.1).await];
+    let client = login.elapsed();
+    for key in std::iter::repeat_n(&owner.keys.signing, 31)
+        .chain(std::iter::repeat_n(&other.keys.signing, 32))
+    {
+        sleep(Duration::from_millis(70)).await;
+        peers.push(Client::connect_retry(&server.1, key, 4).await.unwrap());
+    }
+    assert_eq!(peers.len(), 64);
+    assert!(
+        peers
+            .iter()
+            .all(|peer| peer.role() == essorun_connection::Role::Device)
+    );
+    sleep(Duration::from_millis(100)).await;
+    let idle = pss(server.0.id());
+    let target = server.1.socket().unwrap();
+    let mut refused = Duration::ZERO;
+    for _ in 0..200 {
+        // Stay below the address rate limit so each request reaches the
+        // first-message reader. Keep the wait out of the measured time.
+        sleep(Duration::from_millis(65)).await;
+        let start = Instant::now();
+        let mut stream = TcpStream::connect(target).await.unwrap();
+        stream.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let reply = timeout(Duration::from_secs(2), stream.read_u8())
+            .await
+            .unwrap();
+        assert!(reply.is_err());
+        refused += start.elapsed();
+    }
+    let refused = refused / 200;
+    let logs = fs::read_to_string(folder.path().join("fixture.log")).unwrap();
+    let first = logs
+        .lines()
+        .find(|line| line.starts_with("TLS server login:"))
+        .unwrap();
+    println!("{first}; TLS client login: {} µs", client.as_micros());
+    println!("Server PSS: {base} KiB without clients, {idle} KiB with 64 idle clients");
+    println!(
+        "Mean refused HTTP first message: {} µs (200 loopback connections)",
+        refused.as_micros()
+    );
 }
 
 #[tokio::test]
@@ -931,8 +1379,8 @@ async fn server_in_child() {
         config
     };
     let server = Server::bind(config).await.unwrap();
-    let address = server.address().unwrap().to_string();
-    fs::write(folder.join("address.tmp"), address).unwrap();
+    let address = server.address().unwrap().to_secret_text();
+    fs::write(folder.join("address.tmp"), address.as_bytes()).unwrap();
     fs::rename(folder.join("address.tmp"), folder.join("address")).unwrap();
     server.run().await.unwrap();
 }
@@ -948,10 +1396,10 @@ async fn killed_changes_and_entries_have_one_durable_commit_point() {
     let folder = private_folder();
     let running = Running::start(folder.path()).await;
     let mut members = Members::start(folder.path(), &running).await;
-    let mut owner = members.owner.connect(running.address).await;
+    let mut owner = members.owner.connect(&running.address).await;
     let machine = Person::new(MemberKind::Machine);
     members.add(&mut owner, &machine).await;
-    let mut writer = members.ready(&machine, running.address).await;
+    let mut writer = members.ready(&machine, &running.address).await;
     let session = Id::random();
     let key = SessionKey::new(&members.list, &session, &machine.keys.signing).unwrap();
     ok(&mut writer, Kind::Envelope, key.envelope().to_bytes()).await;
@@ -979,7 +1427,7 @@ async fn killed_changes_and_entries_have_one_durable_commit_point() {
             snapshot(folder.path(), area.path());
             let cut = format!("{operation}/{step}");
             let child = ChildServer::start(area.path(), &cut).await;
-            let mut socket = person.connect(child.1).await;
+            let mut socket = person.connect(&child.1).await;
             let frame = Frame::new(kind, body.clone());
             let waiting = tokio::spawn(async move { socket.ask(frame).await });
             assert_eq!(
@@ -989,7 +1437,7 @@ async fn killed_changes_and_entries_have_one_durable_commit_point() {
             drop(child);
             assert!(waiting.await.unwrap().is_err());
             let reopened = Running::start(area.path()).await;
-            let mut reader = members.owner.connect(reopened.address).await;
+            let mut reader = members.owner.connect(&reopened.address).await;
             let head = news(&mut reader, Kind::MembersChanged).await;
             let expected = if operation == "members" && committed {
                 change.link()
@@ -1076,9 +1524,9 @@ async fn full_disk_in_child() {
     let mut running = Running::start(folder.path()).await;
     let mut members = Members::start(folder.path(), &running).await;
     let daemon = Person::new(MemberKind::Machine);
-    let mut owner = members.owner.connect(running.address).await;
+    let mut owner = members.owner.connect(&running.address).await;
     members.add(&mut owner, &daemon).await;
-    let mut writer = members.ready(&daemon, running.address).await;
+    let mut writer = members.ready(&daemon, &running.address).await;
     let session = Id::random();
     let key = SessionKey::new(&members.list, &session, &daemon.keys.signing).unwrap();
     let entry = SealedEntry::lock(
@@ -1123,8 +1571,8 @@ async fn full_disk_in_child() {
         .unwrap();
     }
     let running = Running::start(folder.path()).await;
-    let mut owner = members.owner.connect(running.address).await;
-    let mut writer = daemon.connect(running.address).await;
+    let mut owner = members.owner.connect(&running.address).await;
+    let mut writer = daemon.connect(&running.address).await;
     let filler = folder.path().join("fill");
     let mut file = fs::File::create(&filler).unwrap();
     for size in [64 * 1024, 4096, 512, 1] {
@@ -1163,7 +1611,7 @@ async fn full_disk_in_child() {
 
 #[tokio::test]
 async fn readable_content_is_absent_from_wire_database_side_files_and_log() {
-    use essorun_connection::{Reader, State, write};
+    use essorun_connection::State;
     use tokio::{
         io::{AsyncRead, AsyncReadExt, AsyncWrite},
         net::{TcpListener, TcpStream},
@@ -1198,39 +1646,34 @@ async fn readable_content_is_absent_from_wire_database_side_files_and_log() {
     let original = private_folder();
     let running = Running::start(original.path()).await;
     let mut list = Members::start(original.path(), &running).await;
-    let mut owner = list.owner.connect(running.address).await;
+    let mut owner = list.owner.connect(&running.address).await;
     let machine = Person::new(MemberKind::Machine);
     list.add(&mut owner, &machine).await;
     let folder = private_folder();
     snapshot(original.path(), folder.path());
     let child = ChildServer::start(folder.path(), "").await;
-    let address = child.1;
+    let address = &child.1;
+    let backend = address.socket().unwrap();
     let proxy = TcpListener::bind(Config::for_tests(folder.path()).listen)
         .await
         .unwrap();
     let proxy_address = proxy.local_addr().unwrap();
+    let (pin, door) = address.require_keys().unwrap();
+    let forwarded = ServerAddress::from(proxy_address).with_keys(*pin, door.clone());
     let capture = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let record = capture.clone();
     let proxy = tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             let (incoming, _) = proxy.accept().await.unwrap();
-            let outgoing = TcpStream::connect(address).await.unwrap();
+            let outgoing = TcpStream::connect(backend).await.unwrap();
             let (from_client, to_client) = incoming.into_split();
             let (from_server, to_server) = outgoing.into_split();
             tasks.spawn(transfer(from_client, to_server, record.clone()));
             tasks.spawn(transfer(from_server, to_client, record.clone()));
         }
     });
-    let connect = |key| async move {
-        Client::authenticate(
-            TcpStream::connect(proxy_address).await.unwrap(),
-            address,
-            key,
-        )
-        .await
-        .unwrap()
-    };
+    let connect = async |key: &SigningKey| Client::connect(&forwarded, key).await.unwrap();
     let mut owner = connect(&list.owner.keys.signing).await;
     let stranger = Person::new(MemberKind::Phone);
     let code = PairingCode::random();
@@ -1352,23 +1795,8 @@ async fn readable_content_is_absent_from_wire_database_side_files_and_log() {
 
     // A real TCP writer ends in the middle of a frame, after proving its role.
     let stream = TcpStream::connect(proxy_address).await.unwrap();
-    let (read, mut send) = stream.into_split();
-    let mut read = Reader::new(read);
-    let greeting = read.read(State::Small).await.unwrap();
-    let version = u16::from_be_bytes(greeting.body[..2].try_into().unwrap());
-    let proof = login::prove(
-        &machine.keys.signing,
-        greeting.body[2..].try_into().unwrap(),
-        version,
-        address,
-    );
-    write(
-        &mut send,
-        &Frame::new(Kind::Proof, [&version.to_be_bytes()[..], &proof].concat()),
-    )
-    .await
-    .unwrap();
-    assert_eq!(read.read(State::Small).await.unwrap().kind, Kind::Identity);
+    let repairs::Raw { mut read, mut send } =
+        repairs::raw(stream, &forwarded, &machine.keys.signing).await;
     let cut = SealedEntry::lock(
         &key,
         EntryKind::Entry,
@@ -1403,7 +1831,7 @@ async fn readable_content_is_absent_from_wire_database_side_files_and_log() {
         let wire = capture.lock().unwrap();
         assert!(
             wire.iter()
-                .any(|lane| lane.windows(entry.len()).any(|bytes| bytes == entry))
+                .all(|lane| !lane.windows(entry.len()).any(|bytes| bytes == entry))
         );
         assert!(wire.iter().all(|lane| {
             !lane
@@ -1434,10 +1862,10 @@ async fn a_new_start_keeps_old_copies_and_their_machine_identity() {
     let folder = private_folder();
     let running = Running::start(folder.path()).await;
     let mut list = Members::start(folder.path(), &running).await;
-    let mut owner = list.owner.connect(running.address).await;
+    let mut owner = list.owner.connect(&running.address).await;
     let machine = Person::new(MemberKind::Machine);
     list.add(&mut owner, &machine).await;
-    let mut writer = list.ready(&machine, running.address).await;
+    let mut writer = list.ready(&machine, &running.address).await;
     let session = Id::random();
     let key = SessionKey::new(&list.list, &session, &machine.keys.signing).unwrap();
     ok(&mut writer, Kind::Envelope, key.envelope().to_bytes()).await;
@@ -1470,7 +1898,7 @@ async fn a_new_start_keeps_old_copies_and_their_machine_identity() {
     )
     .unwrap()
     .list;
-    let mut proposer = new_owner.connect(running.address).await;
+    let mut proposer = new_owner.connect(&running.address).await;
     ok(&mut proposer, Kind::Begin, []).await;
     let proposed = tokio::spawn(async move {
         proposer
@@ -1482,7 +1910,7 @@ async fn a_new_start_keeps_old_copies_and_their_machine_identity() {
     local.get_mut().write_all(b"yes\n").await.unwrap();
     assert!(line(&mut local).await.contains("Saved"));
     assert!(proposed.await.unwrap().is_err());
-    let mut owner = new_owner.connect(running.address).await;
+    let mut owner = new_owner.connect(&running.address).await;
     let mut other = Person::new(MemberKind::Machine);
     other.known.id = machine.known.id.clone();
     let collision = new_list
@@ -1539,10 +1967,10 @@ async fn recover_during_new_start(from_backup: bool) {
     let backup = private_folder();
     let mut running = Running::start(live.path()).await;
     let mut members = Members::start(live.path(), &running).await;
-    let mut owner = members.owner.connect(running.address).await;
+    let mut owner = members.owner.connect(&running.address).await;
     let machine = Person::new(MemberKind::Machine);
     members.add(&mut owner, &machine).await;
-    let mut writer = members.ready(&machine, running.address).await;
+    let mut writer = members.ready(&machine, &running.address).await;
     let session = Id::random();
     let key = SessionKey::new(&members.list, &session, &machine.keys.signing).unwrap();
     ok(&mut writer, Kind::Envelope, key.envelope().to_bytes()).await;
@@ -1578,7 +2006,7 @@ async fn recover_during_new_start(from_backup: bool) {
     };
     let server = ChildServer::start_with_restore(folder, "", from_backup).await;
     if from_backup {
-        let mut recovery = Client::connect(server.1, &words.signing()).await.unwrap();
+        let mut recovery = Client::connect(&server.1, &words.signing()).await.unwrap();
         problem(
             &mut recovery,
             Kind::WordsState,
@@ -1590,7 +2018,7 @@ async fn recover_during_new_start(from_backup: bool) {
     }
     let mut restore = admin(folder, "restore").await;
     assert!(line(&mut restore).await.contains("Waiting"));
-    let mut recovery = Client::connect(server.1, &words.signing()).await.unwrap();
+    let mut recovery = Client::connect(&server.1, &words.signing()).await.unwrap();
     assert_eq!(recovery.role(), Role::Words);
     problem(
         &mut recovery,
@@ -1629,7 +2057,7 @@ async fn recover_during_new_start(from_backup: bool) {
             };
             problem(&mut recovery, kind, body, Problem::Closed).await;
         }
-        let mut stranger = Person::new(MemberKind::Computer).connect(server.1).await;
+        let mut stranger = Person::new(MemberKind::Computer).connect(&server.1).await;
         assert_eq!(stranger.role(), Role::Unknown);
         problem(
             &mut stranger,
@@ -1643,7 +2071,7 @@ async fn recover_during_new_start(from_backup: bool) {
             .start_again(&new_owner.known, &new_owner.keys.signing, &new_words)
             .unwrap();
         let fingerprint = login::approval_words(change.link().to_bytes());
-        let mut proposer = new_owner.connect(server.1).await;
+        let mut proposer = new_owner.connect(&server.1).await;
         ok(&mut proposer, Kind::Begin, []).await;
         let body = change.to_bytes();
         let proposed =
@@ -1680,7 +2108,7 @@ async fn recover_during_new_start(from_backup: bool) {
         line(&mut status).await,
         "Ready. Link 1. 1 devices, 0 machines.\n"
     );
-    let mut new_recovery = Client::connect(reopened.1, &new_words.signing())
+    let mut new_recovery = Client::connect(&reopened.1, &new_words.signing())
         .await
         .unwrap();
     let saved = words_state(&mut new_recovery).await;
@@ -1696,7 +2124,7 @@ async fn recover_during_new_start(from_backup: bool) {
     )
     .unwrap()
     .list;
-    let mut owner = new_owner.connect(reopened.1).await;
+    let mut owner = new_owner.connect(&reopened.1).await;
     assert_eq!(owner.role(), Role::Device);
     let place = [
         former_machine.as_str().as_bytes(),
@@ -1733,3 +2161,148 @@ mod repairs;
 mod second_review;
 
 mod third_review;
+
+#[tokio::test]
+async fn a_stale_line_gets_a_login_refusal_and_a_status_count() {
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let (pin, _) = running.address.require_keys().unwrap();
+    let stale = running
+        .address
+        .clone()
+        .with_keys(*pin, essorun_core::address::DoorKey::random());
+    let failure = Client::connect(&stale, &SigningKey::random())
+        .await
+        .err()
+        .unwrap();
+    let text = failure.to_string();
+    assert!(text.contains("The server refused this login"), "{text}");
+    assert!(text.contains("essorun-server address"), "{text}");
+    let status = admin(folder.path(), "status").await;
+    let mut status = status;
+    let mut text = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut status, &mut text)
+        .await
+        .unwrap();
+    assert!(text.contains("Without a valid door token: 1"), "{text}");
+}
+
+#[tokio::test]
+async fn a_repeated_token_takes_the_no_door_path_on_real_connections() {
+    use essorun_connection::{Reader, State, login};
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let (pin, door) = running.address.require_keys().unwrap();
+    let name = essorun_connection::door::new_token(door).unwrap();
+    let signing = SigningKey::random();
+    for first in [true, false] {
+        let tcp = tokio::net::TcpStream::connect(running.address.socket().unwrap())
+            .await
+            .unwrap();
+        let mut tls = repairs::lock_named(tcp, *pin, name.clone()).await.unwrap();
+        let session = tls.get_ref().1;
+        let public = session.peer_certificates().unwrap()[0].as_ref().to_vec();
+        let binding = login::Binding {
+            public_key: &public,
+            exporter: session
+                .export_keying_material([0; 32], essorun_connection::tls::EXPORTER, None)
+                .unwrap(),
+        };
+        let challenge = Reader::new(&mut tls).read(State::Small).await.unwrap();
+        let mut proof = login::VERSION.to_be_bytes().to_vec();
+        proof.extend_from_slice(&login::prove(
+            &signing,
+            &challenge.body[2..].try_into().unwrap(),
+            login::VERSION,
+            &binding,
+        ));
+        essorun_connection::write(&mut tls, &Frame::new(Kind::Proof, proof))
+            .await
+            .unwrap();
+        let reply = Reader::new(&mut tls).read(State::Small).await;
+        if first {
+            assert_eq!(reply.unwrap().kind, Kind::Identity);
+        } else {
+            assert!(reply.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unfinished_large_hello_is_cut_at_the_byte_limit() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        time::timeout,
+    };
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let mut tcp = TcpStream::connect(running.address.socket().unwrap())
+        .await
+        .unwrap();
+    // A complete 9 KiB TLS record containing the beginning of a 10 KiB
+    // ClientHello. It cannot be parsed or rejected as a complete message yet.
+    let mut record = vec![22, 3, 1, 0x24, 0, 1, 0, 0x28, 0];
+    record.resize(5 + 9 * 1024, 0);
+    tcp.write_all(&record).await.unwrap();
+    let result = timeout(Duration::from_secs(2), tcp.read_u8())
+        .await
+        .unwrap();
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn a_no_door_handshake_cannot_hold_an_unanswered_login() {
+    use essorun_connection::{Reader, State};
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let (pin, _) = running.address.require_keys().unwrap();
+    let tcp = tokio::net::TcpStream::connect(running.address.socket().unwrap())
+        .await
+        .unwrap();
+    let mut tls = repairs::lock_named(tcp, *pin, "example.invalid".into())
+        .await
+        .unwrap();
+    let mut read = Reader::new(&mut tls);
+    assert_eq!(read.read(State::Small).await.unwrap().kind, Kind::Challenge);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(4), read.read(State::Small))
+            .await
+            .unwrap()
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn the_task_cap_includes_sockets_that_are_still_closing() {
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        sync::watch,
+        task::JoinSet,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (closing, open) = watch::channel(());
+    let mut tasks = JoinSet::new();
+    for _ in 0..2000 {
+        let client = TcpStream::connect(address).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        drop(client);
+        if crate::remote_room(&tasks) {
+            let mut open = open.clone();
+            tasks.spawn(async move {
+                let _ = open.changed().await;
+                drop(socket);
+            });
+        }
+    }
+    assert_eq!(tasks.len(), 684);
+    drop(closing);
+    // Closed workers still occupy their places until the accept loop joins them.
+    assert!(!crate::remote_room(&tasks));
+    tasks.join_next().await.unwrap().unwrap();
+    assert!(crate::remote_room(&tasks));
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+}

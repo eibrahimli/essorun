@@ -74,9 +74,9 @@ async fn measure_an_idle_daemon_with_many_sessions() {
     sleep(TIME).await;
     let unpaired = processor_time(&s.machine) - before;
     let (_server, address) = address(s.folder.path()).await;
-    let mut device = Device::start(address, s.folder.path()).await;
+    let mut device = Device::start(&address, s.folder.path()).await;
     let began = Instant::now();
-    device.pair(&s.socket, address).await;
+    device.pair(&s.socket, &address).await;
     all_copied(&s.socket).await;
     let copying = began.elapsed();
     sleep(Duration::from_secs(1)).await;
@@ -97,8 +97,8 @@ async fn measure_a_copy_note() {
     let id = s.machine.start_session("say ready");
     s.machine.wait_for(&id, SessionState::Ready);
     let (_server, address) = address(s.folder.path()).await;
-    let mut device = Device::start(address, s.folder.path()).await;
-    let machine = device.pair(&s.socket, address).await;
+    let mut device = Device::start(&address, s.folder.path()).await;
+    let machine = device.pair(&s.socket, &address).await;
     all_copied(&s.socket).await;
     assert!(s.machine.stop().0.success());
     let mut store = DaemonStore::open(&s.machine.folder().join("private/daemon.db")).unwrap();
@@ -158,8 +158,8 @@ async fn measure_a_working_agent() {
     };
     let (alone_id, id) = (ready(&alone), ready(&s));
     let (_server, address) = address(s.folder.path()).await;
-    let mut device = Device::start(address, s.folder.path()).await;
-    let machine = device.pair(&s.socket, address).await;
+    let mut device = Device::start(&address, s.folder.path()).await;
+    let machine = device.pair(&s.socket, &address).await;
     all_copied(&s.socket).await;
     for (what, text, rounds) in [
         ("2,000 small pieces", pieces(2000), 21),
@@ -191,7 +191,7 @@ async fn measure_a_working_agent() {
         );
     }
     // It said nothing for so long that the server closed its connection.
-    device.reconnect(address).await;
+    device.reconnect(&address).await;
     delays(&s, &mut device, &machine, &id).await;
 }
 

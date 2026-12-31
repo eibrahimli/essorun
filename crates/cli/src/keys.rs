@@ -28,6 +28,9 @@ pub fn hide(text: &str) -> Option<String> {
 
 fn is_key(run: &str) -> bool {
     let grouped = run.contains('-');
+    if !grouped && run.bytes().all(|letter| letter.is_ascii_hexdigit()) {
+        return false;
+    }
     let letters = run.bytes().filter(|&letter| letter != b'-');
     if !(27..=29).contains(&letters.clone().count())
         || !letters.clone().any(|letter| letter.is_ascii_digit())
@@ -69,6 +72,9 @@ mod tests {
             "602fcc5a-fb83-4d4a-9b01-549e9a828304",
             "c431b46be8169bca334259a2da158271639fb286",
             "0123456789abcdef",
+            "c431b46be8169bca334259a2da1",
+            "C431B46BE8169BCA334259A2DA15",
+            "c431b46be8169bca334259a2da158",
             "2026-03-20",
             "relay.example:443/0w3g",
         ] {

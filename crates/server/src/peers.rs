@@ -2,24 +2,27 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
 use essorun_connection::{
-    Error, Frame, Kind, News, Problem, Reader, State, limits as wire, login, write,
+    Error, Frame, Kind, News, Problem, Reader, State, door::DoorUpdate, limits as wire, login, tls,
+    write,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch},
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
+use tokio_rustls::StartHandshake;
 
-use crate::{Shared, limits, service::Access};
+use crate::{
+    Shared, limits,
+    locked::{self, FirstBytes},
+    service::Access,
+};
 
 struct Pending {
     frame: Frame,
@@ -35,14 +38,14 @@ pub(crate) struct Outbox {
     reply_bytes: Arc<Semaphore>,
     page: Arc<Semaphore>,
     news: Arc<PendingNews>,
-    close: watch::Sender<Vec<[u8; 16]>>,
+    _close: watch::Sender<()>,
 }
 
 struct Inbox {
     control: mpsc::Receiver<Pending>,
     replies: mpsc::Receiver<Pending>,
     news: Arc<PendingNews>,
-    close: watch::Receiver<Vec<[u8; 16]>>,
+    close: watch::Receiver<()>,
 }
 
 #[derive(Default)]
@@ -66,14 +69,14 @@ impl Outbox {
     fn new() -> (Self, Inbox) {
         let (control, control_rx) = mpsc::channel(limits::WAITING_FRAMES);
         let (replies, reply_rx) = mpsc::channel(limits::REPLY_FRAMES);
-        let (close, close_rx) = watch::channel(Vec::new());
+        let (close, close_rx) = watch::channel(());
         let news = Arc::new(PendingNews::default());
         (
             Self {
                 control,
                 replies,
                 news: news.clone(),
-                close,
+                _close: close,
                 control_bytes: Arc::new(Semaphore::new(limits::CONTROL_BYTES)),
                 reply_bytes: Arc::new(Semaphore::new(limits::REPLY_BYTES)),
                 page: Arc::new(Semaphore::new(1)),
@@ -85,10 +88,6 @@ impl Outbox {
                 close: close_rx,
             },
         )
-    }
-
-    pub fn finish_routes(&self, tokens: Vec<[u8; 16]>) {
-        self.close.send_replace(tokens);
     }
 
     pub fn mark(&self, frame: Frame) -> Result<(), Problem> {
@@ -140,17 +139,77 @@ impl Outbox {
 }
 
 pub(crate) async fn serve(
-    service: Shared,
     stream: TcpStream,
-    peer: u64,
-    mut tentative: watch::Receiver<()>,
-    test_relay: Option<SocketAddr>,
+    address: SocketAddr,
+    mut place: HelloPlace,
+    legacy_greeting: bool,
+    tls: Arc<rustls::ServerConfig>,
+    public_key: Arc<[u8]>,
+    #[cfg(feature = "test-frames")] test_frames: Option<Arc<std::path::Path>>,
 ) {
+    let service = place.service.clone();
+    if stream.set_nodelay(true).is_err() {
+        return;
+    }
+    let hello = tokio::select! {
+        biased;
+        _ = place.place.as_mut().unwrap().gone.changed() => return,
+        result = locked::hello(stream, legacy_greeting) => result,
+    };
+    let (hello, pool) = {
+        let mut service = service.lock().unwrap();
+        let place = place.place.take().unwrap();
+        // Eviction may have won the race just after the read finished.
+        if !service.end_hello(&place) {
+            return;
+        }
+        let Ok(Some(hello)) = hello else {
+            service.refused_hello();
+            return;
+        };
+        let pool = service.accept_hello(
+            address.ip(),
+            hello.client_hello().server_name(),
+            place.reserved,
+        );
+        (hello, pool)
+    };
+    let Some((peer, mut tentative, door)) = pool else {
+        return;
+    };
     let guard = PeerGuard { service, peer };
     tokio::select! {
         biased;
         _ = tentative.changed() => {}
-        _ = talk(&guard, stream, test_relay) => {}
+        _ = talk(
+            &guard, hello, tls, &public_key, door,
+            #[cfg(feature = "test-frames")]
+            (test_frames.as_deref(), address),
+        ) => {}
+    }
+}
+
+pub(crate) struct HelloPlace {
+    service: Shared,
+    place: Option<crate::service::FirstPlace>,
+}
+
+impl HelloPlace {
+    pub fn new(service: Shared, place: crate::service::FirstPlace) -> Self {
+        Self {
+            service,
+            place: Some(place),
+        }
+    }
+}
+
+impl Drop for HelloPlace {
+    fn drop(&mut self) {
+        if let Some(place) = &self.place
+            && let Ok(mut service) = self.service.lock()
+        {
+            service.end_hello(place);
+        }
     }
 }
 
@@ -167,14 +226,71 @@ impl Drop for PeerGuard {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static CHECK_RECORD_BUFFER: fn(&mut rustls::ServerConnection);
+}
+
 async fn talk(
     guard: &PeerGuard,
-    stream: TcpStream,
-    test_relay: Option<SocketAddr>,
+    hello: StartHandshake<FirstBytes>,
+    config: Arc<rustls::ServerConfig>,
+    public_key: &[u8],
+    door: bool,
+    #[cfg(feature = "test-frames")] test_frames: (Option<&std::path::Path>, SocketAddr),
 ) -> Result<(), Error> {
-    stream.set_nodelay(true)?;
-    let called = test_relay.unwrap_or(stream.local_addr()?);
-    let (read, mut send) = stream.into_split();
+    let started = Instant::now();
+    let deadline = started
+        + if door {
+            wire::LOGIN
+        } else {
+            limits::NO_DOOR_LOGIN
+        };
+    let handshake = timeout_at(deadline, hello.into_stream(config))
+        .await
+        .map_err(|_| Error::Timeout)
+        .and_then(|result| result.map_err(Error::from));
+    let mut stream = handshake.inspect_err(|_| {
+        guard.service.lock().unwrap().refused_login(guard.peer);
+    })?;
+    let binding = login::Binding {
+        public_key,
+        exporter: stream
+            .get_ref()
+            .1
+            .export_keying_material([0; 32], tls::EXPORTER, None)
+            .map_err(io::Error::other)?,
+    };
+    // Rustls may buffer the final record if the socket stops accepting bytes.
+    // The writer below drains each record before handing over another one.
+    limit_tls_output(stream.get_mut().1);
+    #[cfg(test)]
+    if CHECK_RECORD_BUFFER
+        .try_with(|check| check(stream.get_mut().1))
+        .is_ok()
+    {
+        return Ok(());
+    }
+    #[cfg(feature = "test-frames")]
+    if let Some(folder) = test_frames.0
+        && let Some((mut transport, application)) =
+            crate::test_frames::local_pair(folder, test_frames.1).await
+    {
+        return tokio::select! {
+            result = tokio::io::copy_bidirectional(&mut stream, &mut transport) => result.map(|_| ()).map_err(Error::from),
+            result = talk_locked(guard, application, &binding, deadline) => result,
+        };
+    }
+    talk_locked(guard, stream, &binding, deadline).await
+}
+
+async fn talk_locked(
+    guard: &PeerGuard,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    binding: &login::Binding<'_>,
+    deadline: Instant,
+) -> Result<(), Error> {
+    let (read, mut send) = tokio::io::split(stream);
     let mut read = Reader::with_frame_timeout(ProgressReader {
         peer: guard,
         stream: read,
@@ -182,7 +298,7 @@ async fn talk(
         // for progress during the login itself.
         next_update: Instant::now() + wire::LOGIN,
     });
-    let accepted = timeout(wire::LOGIN, async {
+    let accepted = timeout_at(deadline, async {
         let challenge = login::challenge()?;
         let mut greeting = login::VERSION.to_be_bytes().to_vec();
         greeting.extend_from_slice(&challenge);
@@ -212,37 +328,63 @@ async fn talk(
         if !pause.is_zero() {
             sleep(pause).await;
         }
-        let signer = login::check(proof, &challenge, version, called).inspect_err(|_| {
+        let signer = login::check(proof, &challenge, version, binding).inspect_err(|_| {
             guard.service.lock().unwrap().failed_proof(guard.peer);
         })?;
         let pause = guard
             .service
             .lock()
             .unwrap()
-            .verified_delay(guard.peer, signer)
-            .ok_or(Error::Invalid)?;
-        if !pause.is_zero() {
-            sleep(pause).await;
+            .verified_delay(guard.peer, signer);
+        let attached = if let Some(pause) = pause {
+            if !pause.is_zero() {
+                sleep(pause).await;
+            }
+            let (out, inbox) = Outbox::new();
+            let mut service = guard.service.lock().unwrap();
+            service.attach(guard.peer, signer, out).map(|access| {
+                let door = access.known().then(|| service.door_updates());
+                (access, inbox, door)
+            })
+        } else {
+            Err(Problem::Busy)
+        };
+        match attached {
+            Ok(attached) => Ok(attached),
+            Err(problem) => {
+                let reply = guard.service.lock().unwrap().login_problem(signer, problem);
+                if let Some(reply) = reply {
+                    write(&mut send, &Frame::problem(reply)).await?;
+                    let _ = send.shutdown().await;
+                    if reply == Problem::Removed {
+                        // This advisory does not replace the signed list.
+                        return Err(Error::RemovalNotice);
+                    }
+                }
+                Err(Error::Invalid)
+            }
         }
-        let (out, inbox) = Outbox::new();
-        let access = guard
-            .service
-            .lock()
-            .unwrap()
-            .attach(guard.peer, signer, out)
-            .map_err(|_| Error::Invalid)?;
-        Ok::<_, Error>((access, inbox))
     })
     .await
     .map_err(|_| Error::Timeout)
     .and_then(|result| result);
-    let (access, inbox) = match accepted {
+    let (access, inbox, door) = match accepted {
         Ok(accepted) => accepted,
         Err(error) => {
             guard.service.lock().unwrap().refused_login(guard.peer);
             return Err(error);
         }
     };
+    #[cfg(test)]
+    if std::env::var_os("ESSORUN_FIXTURE_CUT").as_deref() == Some("measure-locked".as_ref()) {
+        let budget = if door.is_some() {
+            wire::LOGIN
+        } else {
+            limits::NO_DOOR_LOGIN
+        };
+        let login = Instant::now().saturating_duration_since(deadline - budget);
+        crate::log(format_args!("TLS server login: {} µs", login.as_micros()));
+    }
     let Inbox {
         control,
         replies,
@@ -250,33 +392,18 @@ async fn talk(
         mut close,
     } = inbox;
     let receive = read_messages(guard, read, access.known());
-    let partial = AtomicBool::new(false);
     let mut output = FencedWriter {
         peer: guard,
         stream: send,
-        partial: &partial,
     };
     let result = tokio::select! {
         biased;
         _ = close.changed() => Ok(()),
         result = receive => result,
-        result = write_messages(&mut output, access, control, replies, news, &partial) => result,
+        result = write_messages(&mut output, access, control, replies, news, door) => result,
     };
-    // These notices contain only the old device's own route tags. Once fenced,
-    // a socket can send them only if doing so would begin at a frame boundary.
-    let tokens = close.borrow().clone();
-    if !tokens.is_empty() && !partial.load(Ordering::Relaxed) {
-        let _ = timeout(wire::PROGRESS, async {
-            for token in tokens {
-                write(
-                    &mut output.stream,
-                    &Frame::new(Kind::ForwardAnswer, token.to_vec()),
-                )
-                .await?;
-            }
-            Ok::<_, Error>(())
-        })
-        .await;
+    if result.is_ok() {
+        let _ = timeout(limits::ACCEPT_PAUSE, output.shutdown()).await;
     }
     result
 }
@@ -343,12 +470,17 @@ async fn read_messages(
     }
 }
 
-// Even on a multi-thread runtime, a nonblocking socket write and a change of
-// roles take the same lock. Bytes already accepted by TCP cannot be recalled.
+// One plaintext chunk fits in one TLS record. The service lock fences both
+// the handoff and any flush against membership removal.
+const RECORD_PLAINTEXT: usize = 8 * 1024;
+
+fn limit_tls_output(connection: &mut rustls::ServerConnection) {
+    connection.set_buffer_limit(Some(RECORD_PLAINTEXT));
+}
+
 struct FencedWriter<'a, W> {
     peer: &'a PeerGuard,
     stream: W,
-    partial: &'a AtomicBool,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for FencedWriter<'_, W> {
@@ -364,19 +496,26 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for FencedWriter<'_, W> {
         if service.read_state(this.peer.peer).is_none() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let result = Pin::new(&mut this.stream).poll_write(cx, bytes);
-        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
-            this.partial.store(true, Ordering::Relaxed);
-        }
-        result
+        std::task::ready!(Pin::new(&mut this.stream).poll_flush(cx))?;
+        Pin::new(&mut this.stream).poll_write(cx, &bytes[..bytes.len().min(RECORD_PLAINTEXT)])
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+        let this = self.get_mut();
+        let service = this.peer.service.lock().unwrap();
+        if service.read_state(this.peer.peer).is_none() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        Pin::new(&mut this.stream).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+        let this = self.get_mut();
+        let service = this.peer.service.lock().unwrap();
+        if service.read_state(this.peer.peer).is_none() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        Pin::new(&mut this.stream).poll_shutdown(cx)
     }
 }
 
@@ -386,27 +525,28 @@ async fn write_messages(
     mut control: mpsc::Receiver<Pending>,
     mut replies: mpsc::Receiver<Pending>,
     news: Arc<PendingNews>,
-    partial: &AtomicBool,
+    mut door: Option<watch::Receiver<DoorUpdate>>,
 ) -> Result<(), Error> {
-    write(
-        &mut stream,
-        &Frame::new(Kind::Identity, vec![access.role() as u8]),
-    )
-    .await?;
-    partial.store(false, Ordering::Relaxed);
+    let mut identity = vec![access.role() as u8];
+    if let Some(door) = &mut door {
+        identity.extend(door.borrow_and_update().to_bytes());
+    }
+    write(&mut stream, &Frame::new(Kind::Identity, identity)).await?;
     loop {
         let next = tokio::select! {
             biased;
+            update = changed_door(&mut door) => {
+                write(&mut stream, &Frame::new(Kind::DoorKey, update)).await?;
+                continue;
+            }
             frame = replies.recv() => frame,
             frame = control.recv() => frame,
             frame = news.next() => {
                 write(&mut stream, &frame).await?;
-                partial.store(false, Ordering::Relaxed);
                 continue;
             }
             _ = sleep(wire::HEARTBEAT) => {
                 write(&mut stream, &Frame::empty(Kind::Ping)).await?;
-                partial.store(false, Ordering::Relaxed);
                 continue;
             }
         };
@@ -422,15 +562,79 @@ async fn write_messages(
         // Progress on this byte stream counts as a sign of life. The other
         // direction keeps reading and writing its own heartbeat independently.
         write(&mut stream, &next.frame).await?;
-        partial.store(false, Ordering::Relaxed);
         drop(next);
         tokio::task::yield_now().await;
     }
 }
 
+async fn changed_door(door: &mut Option<watch::Receiver<DoorUpdate>>) -> Vec<u8> {
+    if let Some(door) = door
+        && door.changed().await.is_ok()
+    {
+        return door.borrow_and_update().to_bytes();
+    }
+    std::future::pending().await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn talk_buffers_at_most_one_application_record() {
+        use std::io::Write;
+        use tokio::net::TcpListener;
+
+        fn check(connection: &mut rustls::ServerConnection) {
+            let plaintext = [0; 2 * RECORD_PLAINTEXT];
+            assert_eq!(
+                connection.writer().write(&plaintext).unwrap(),
+                RECORD_PLAINTEXT
+            );
+            assert_eq!(connection.writer().write(&plaintext).unwrap(), 0);
+            let mut record = Vec::new();
+            connection.write_tls(&mut record).unwrap();
+            let length = usize::from(u16::from_be_bytes(record[3..5].try_into().unwrap()));
+            assert_eq!(record.len(), 5 + length);
+            assert!(length <= RECORD_PLAINTEXT + 32);
+        }
+
+        let folder = tempfile::tempdir().unwrap();
+        let db = crate::Db::open(folder.path()).unwrap();
+        let service = Arc::new(std::sync::Mutex::new(crate::Service::load(db).unwrap()));
+        let (config, public) = tls::server_config(&tls::generate_private_key().unwrap()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = listener.local_addr().unwrap();
+        let server = async {
+            let (stream, _address) = listener.accept().await.unwrap();
+            let hello = locked::hello(stream, false).await.unwrap().unwrap();
+            let guard = PeerGuard { service, peer: 0 };
+            CHECK_RECORD_BUFFER
+                .scope(
+                    check,
+                    talk(
+                        &guard,
+                        hello,
+                        config,
+                        &public,
+                        true,
+                        #[cfg(feature = "test-frames")]
+                        (None, _address),
+                    ),
+                )
+                .await
+                .unwrap();
+        };
+        let client = async {
+            let stream = TcpStream::connect(socket).await.unwrap();
+            let config = tls::client_config(tls::fingerprint(&public)).unwrap();
+            tokio_rustls::TlsConnector::from(config)
+                .connect("relay.example".try_into().unwrap(), stream)
+                .await
+                .unwrap()
+        };
+        let _ = tokio::join!(server, client);
+    }
 
     #[tokio::test]
     async fn an_expired_command_is_not_written() {
@@ -450,7 +654,7 @@ mod tests {
                 inbox.control,
                 inbox.replies,
                 inbox.news,
-                &AtomicBool::new(false),
+                None,
             )
             .await
         });
@@ -533,6 +737,73 @@ mod rate_tests {
             Arc::new(Mutex::new(crate::Service::load(db).unwrap())),
             keys,
         )
+    }
+
+    #[tokio::test]
+    async fn the_writer_is_fenced_after_membership_removal() {
+        use essorun_core::devices::Edit;
+        let folder = tempfile::tempdir().unwrap();
+        let owner = DeviceKeys::random();
+        let removed = DeviceKeys::random();
+        let known = |keys: &DeviceKeys| Known {
+            id: Id::random(),
+            device: keys.id(),
+            kind: MemberKind::Computer,
+            name: Name::new("Computer").unwrap(),
+        };
+        let first =
+            DeviceList::start(&known(&owner), &owner.signing, &RecoveryKey::random()).unwrap();
+        let mut state = ServerState::start(&first.to_bytes()).unwrap();
+        let list = DeviceList::started(&first, None, &owner, &state.view(owner.id().signer, 0))
+            .unwrap()
+            .list;
+        let add = list
+            .change(&owner.signing, Edit::Add(&known(&removed)))
+            .unwrap();
+        state.apply(&add.to_bytes()).unwrap();
+        let list = list
+            .follow(&owner, &state.view(owner.id().signer, 1), Some(&add))
+            .unwrap()
+            .list;
+        let mut db = crate::Db::open(folder.path()).unwrap();
+        db.save_members(&state, true, true).unwrap();
+        let mut service = crate::Service::load(db).unwrap();
+        let (owner_id, _) = service.accept([10, 0, 0, 1].into()).unwrap();
+        let (removed_id, _) = service.accept([10, 0, 0, 2].into()).unwrap();
+        for (id, keys) in [(owner_id, &owner), (removed_id, &removed)] {
+            let (out, _reply) = Outbox::recorded();
+            service.attach(id, keys.id().signer, out).unwrap();
+        }
+        let guard = PeerGuard {
+            service: Arc::new(Mutex::new(service)),
+            peer: removed_id,
+        };
+        let mut writer = FencedWriter {
+            peer: &guard,
+            stream: tokio::io::sink(),
+        };
+        writer.write_all(b"before removal").await.unwrap();
+        let change = list
+            .change(
+                &owner.signing,
+                Edit::Remove {
+                    signers: &[removed.id().signer],
+                    words: None,
+                },
+            )
+            .unwrap();
+        guard
+            .service
+            .lock()
+            .unwrap()
+            .handle(owner_id, Frame::new(Kind::Change, change.to_bytes()));
+        for result in [
+            writer.write_all(b"after removal").await,
+            writer.flush().await,
+            writer.shutdown().await,
+        ] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -28,7 +28,7 @@ use std::{collections::BTreeMap, io, path::Path};
 use essorun_connection::Problem;
 use essorun_core::{
     CannotLock, Refused,
-    address::{KeysUnsupported, ServerAddress},
+    address::{KeysRequired, ServerAddress},
     pairing::Mistyped,
     recovery::WrongWords,
 };
@@ -66,7 +66,7 @@ pub enum Error {
         status: std::process::ExitStatus,
         stderr: String,
     },
-    #[error("set up this computer first with essorun setup --server <address>")]
+    #[error("set up this computer first with essorun setup")]
     NotSetUp,
     #[error("this computer is already set up. Use --new-start to replace the list")]
     AlreadySetUp,
@@ -81,7 +81,7 @@ pub enum Error {
     #[error("these recovery words do not match the list on the server")]
     WrongRecovery,
     #[error(
-        "these recovery words do not match the list on the server. If this is an older backup, run essorun setup --server <address> --new-start"
+        "these recovery words do not match the list on the server. If this is an older backup, run essorun setup --new-start"
     )]
     WrongSavedRecovery,
     #[error("the server could not be reached: {0}")]
@@ -89,13 +89,21 @@ pub enum Error {
     #[error(transparent)]
     Lookup(essorun_connection::Error),
     #[error(transparent)]
-    KeysUnsupported(#[from] KeysUnsupported),
+    KeysRequired(#[from] KeysRequired),
     #[error("the server did not answer: {0}")]
     NoAnswer(#[source] essorun_connection::Error),
     #[error("the server sent an unexpected reply")]
     Protocol,
     #[error("{0}")]
     Version(#[source] essorun_connection::Error),
+    #[error("{0}")]
+    ServerIdentity(#[source] essorun_connection::Error),
+    #[error(transparent)]
+    LoginRefused(essorun_connection::Error),
+    #[error(transparent)]
+    LoginProblem(essorun_connection::Error),
+    #[error("{0}")]
+    RemovalNotice(#[source] essorun_connection::Error),
     #[error("{}", .0.text())]
     Server(Problem),
     #[error(transparent)]
@@ -109,11 +117,11 @@ pub enum Error {
     #[error("the computer is out of the signed list. Pair it again or make a new start")]
     Removed,
     #[error(
-        "the server has an older list. Use essorun setup --server <address> --new-start on the computer with the latest list"
+        "the server has an older list. Use essorun setup --new-start on the computer with the latest list"
     )]
     OlderList,
     #[error(
-        "the signed lists differ. If the server was restored from a backup, make a new start with the computer that has the latest list. If you made a new start on another computer, pair this one again with essorun setup --server <address> --join."
+        "the signed lists differ. If the server was restored from a backup, make a new start with the computer that has the latest list. If you made a new start on another computer, pair this one again with essorun setup --join."
     )]
     DifferentList,
     #[error(
@@ -161,7 +169,7 @@ pub enum Error {
     )]
     OtherPairing,
     #[error(
-        "this computer has a newer signed list. Use essorun setup --server <address> --new-start"
+        "this computer has a newer signed list. Use essorun setup --new-start to keep the newer keys"
     )]
     OlderRecovery,
 }
@@ -175,7 +183,11 @@ impl From<essorun_connection::Error> for Error {
             Wire::WrongWords => Self::WrongCheck,
             Wire::Invalid | Wire::NewsFull => Self::Protocol,
             Wire::Lookup { .. } => Self::Lookup(error),
-            Wire::KeysUnsupported(error) => Self::KeysUnsupported(error),
+            Wire::KeysRequired(error) => Self::KeysRequired(error),
+            Wire::ServerKeyMismatch => Self::ServerIdentity(error),
+            Wire::LoginRefused => Self::LoginRefused(error),
+            Wire::LoginProblem(_) => Self::LoginProblem(error),
+            Wire::RemovalNotice => Self::RemovalNotice(error),
         }
     }
 }
@@ -286,7 +298,7 @@ impl Computer {
     }
 
     fn check_address(&self, address: &ServerAddress) -> Result<(), Error> {
-        if self.address().is_some_and(|old| old != address)
+        if self.address().is_some_and(|old| !old.same_server(address))
             && self.switch_to.as_ref() != Some(address)
         {
             return Err(Error::OtherServer);

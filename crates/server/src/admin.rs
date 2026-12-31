@@ -1,6 +1,7 @@
-use std::io;
+use std::{io, net::SocketAddr};
 
 use essorun_connection::limits::APPROVAL;
+use essorun_core::address::{ServerAddress, ServerKey};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
@@ -24,7 +25,12 @@ async fn line(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
     ))
 }
 
-pub(crate) async fn serve(service: Shared, mut stream: UnixStream) {
+pub(crate) async fn serve(
+    service: Shared,
+    mut stream: UnixStream,
+    listen: SocketAddr,
+    pin: ServerKey,
+) {
     let Ok(Ok(command)) = timeout(essorun_connection::limits::LOGIN, line(&mut stream)).await
     else {
         return;
@@ -36,8 +42,39 @@ pub(crate) async fn serve(service: Shared, mut stream: UnixStream) {
             return;
         }
         b"first-start" => StartMode::First,
+        b"new-door-key" => {
+            let result = service.lock().unwrap().rotate_door();
+            let message = if result.is_ok() {
+                b"Saved. The door key changed. Run essorun-server address for the new line.\n"
+                    .as_slice()
+            } else {
+                b"Could not save the new door key.\n".as_slice()
+            };
+            let _ = stream.write_all(message).await;
+            return;
+        }
         b"new-start" => StartMode::New,
         b"restore" => StartMode::Restore,
+        line if line == b"address" || line.starts_with(b"address ") => {
+            let endpoint = if line == b"address" {
+                Some(ServerAddress::from(listen))
+            } else {
+                std::str::from_utf8(&line[8..])
+                    .ok()
+                    .and_then(|host| host.parse::<ServerAddress>().ok())
+                    .filter(|address| address.keys().is_none())
+            };
+            if let Some(endpoint) = endpoint {
+                let _ = timeout(
+                    ADDRESS_WRITE,
+                    write_address(&service, &mut stream, endpoint, pin),
+                )
+                .await;
+            } else {
+                let _ = stream.write_all(b"Give a host and port.\n").await;
+            }
+            return;
+        }
         _ => {
             let _ = stream.write_all(b"Unknown local command.\n").await;
             return;
@@ -53,7 +90,28 @@ pub(crate) async fn serve(service: Shared, mut stream: UnixStream) {
     };
     let guard = ApprovalGuard { service, ticket };
     let deadline = Instant::now() + APPROVAL;
-    let _ = timeout_at(deadline, review(&guard, &mut stream, receiver, notices)).await;
+    let _ = timeout_at(deadline, async {
+        if mode == StartMode::First {
+            write_address(&guard.service, &mut stream, listen.into(), pin).await?;
+        }
+        review(&guard, &mut stream, receiver, notices).await
+    })
+    .await;
+}
+
+const ADDRESS_WRITE: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn write_address(
+    service: &Shared,
+    stream: &mut UnixStream,
+    endpoint: ServerAddress,
+    pin: ServerKey,
+) -> io::Result<()> {
+    let updates = service.lock().unwrap().door_updates();
+    let address = endpoint.with_keys(pin, updates.borrow().key.clone());
+    let line = address.to_secret_text();
+    stream.write_all(line.as_bytes()).await?;
+    stream.write_all(b"\n").await
 }
 
 async fn review(

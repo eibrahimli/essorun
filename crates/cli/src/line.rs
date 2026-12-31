@@ -56,14 +56,14 @@ pub enum Trouble {
     Remote(Error),
     #[error("{}", read_message(.0))]
     Reading(Error),
-    #[error("{}. Check with essorun --machine {machine} {check}", remote_message(.error))]
+    #[error("{} Check with essorun --machine {machine} {check}", crate::sentence(&remote_message(.error)))]
     RemoteOnce {
         error: Error,
         machine: Id,
         check: &'static str,
     },
     #[error(
-        "{}. Check with essorun --machine {machine} {check}. The saved ID is {id}. Use essorun --machine {machine} retry-saved {id} to send the same request", remote_message(.error)
+        "{} Check with essorun --machine {machine} {check}. The saved ID is {id}. Use essorun --machine {machine} retry-saved {id} to send the same request", crate::sentence(&remote_message(.error))
     )]
     SavedRemote {
         error: Box<Error>,
@@ -72,7 +72,7 @@ pub enum Trouble {
         check: &'static str,
     },
     #[error(
-        "Attachment upload: {error}. The message is saved as {id}. Use essorun --machine {machine} retry-saved {id} to send it with its files"
+        "Attachment upload: {} The message is saved as {id}. Use essorun --machine {machine} retry-saved {id} to send it with its files", crate::sentence(&.error.to_string())
     )]
     SavedUpload {
         error: Box<Trouble>,
@@ -365,7 +365,7 @@ pub struct Follow {
 
 pub enum FollowItem {
     History(Box<FollowBatch>),
-    Reconnecting,
+    Reconnecting(Option<String>),
     Reconnected,
 }
 
@@ -397,7 +397,7 @@ impl Follow {
                     through: Some(copy.through),
                     offline: !copy.online,
                 })),
-                Some(Ok(RemoteEvent::Reconnecting)) => FollowItem::Reconnecting,
+                Some(Ok(RemoteEvent::Reconnecting(reason))) => FollowItem::Reconnecting(reason),
                 Some(Ok(RemoteEvent::Reconnected)) => FollowItem::Reconnected,
                 Some(Err(error)) => return Err(Trouble::Reading(error)),
                 None => return Ok(None),

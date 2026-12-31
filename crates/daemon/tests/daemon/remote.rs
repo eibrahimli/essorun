@@ -8,6 +8,7 @@ use std::{
 
 use essorun_connection::{Client, Fields, Frame, Kind, Page, Problem, login};
 use essorun_core::{
+    address::ServerAddress,
     api::{Entry, Item, Moment, Reply, Request, SessionInfo, SessionState},
     command::{Command as Order, LockedAnswer},
     devices::{DeviceList, Edit, Kind as MemberKind, Known},
@@ -58,7 +59,7 @@ async fn server_process() {
     let server = essorun_server::Server::bind(config).await.unwrap();
     std::fs::write(
         folder.join("address"),
-        server.address().unwrap().to_string(),
+        server.address().unwrap().to_secret_text().as_bytes(),
     )
     .unwrap();
     server.run().await.unwrap();
@@ -73,11 +74,11 @@ impl Drop for ServerProcess {
     }
 }
 
-async fn address(folder: &Path) -> (ServerProcess, SocketAddr) {
+async fn address(folder: &Path) -> (ServerProcess, ServerAddress) {
     server_on(folder, None).await
 }
 
-async fn server_on(folder: &Path, address: Option<SocketAddr>) -> (ServerProcess, SocketAddr) {
+async fn server_on(folder: &Path, address: Option<SocketAddr>) -> (ServerProcess, ServerAddress) {
     std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
     let _ = std::fs::remove_file(folder.join("address"));
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -153,7 +154,7 @@ struct Device {
 }
 
 impl Device {
-    async fn start(address: SocketAddr, folder: &Path) -> Self {
+    async fn start(address: &ServerAddress, folder: &Path) -> Self {
         let keys = DeviceKeys::random();
         let words = RecoveryKey::random();
         let known = Known {
@@ -181,6 +182,15 @@ impl Device {
                 .unwrap();
             (admin, line)
         };
+        let (admin, full_line) = line(admin).await;
+        assert!(
+            full_line
+                .trim_end()
+                .parse::<ServerAddress>()
+                .unwrap()
+                .keys()
+                .is_some()
+        );
         let (admin, waiting) = line(admin).await;
         assert!(waiting.contains("Waiting"));
         let mut client = Client::connect(address, &keys.signing).await.unwrap();
@@ -209,7 +219,7 @@ impl Device {
         }
     }
 
-    async fn pair(&mut self, socket: &Path, address: SocketAddr) -> Id {
+    async fn pair(&mut self, socket: &Path, address: &ServerAddress) -> Id {
         let (new, agree) = self.add_machine(socket, address, None).await;
         assert_eq!(local(socket, agree).await, "done");
         online(socket).await;
@@ -220,7 +230,7 @@ impl Device {
     async fn add_machine(
         &mut self,
         socket: &Path,
-        address: SocketAddr,
+        address: &ServerAddress,
         name: Option<&str>,
     ) -> (Known, Value) {
         let mut start = json!({"pair-start": {"server": address}});
@@ -276,7 +286,7 @@ impl Device {
             .list;
     }
 
-    async fn reconnect(&mut self, address: SocketAddr) {
+    async fn reconnect(&mut self, address: &ServerAddress) {
         self.client = Client::connect(address, &self.keys.signing).await.unwrap();
     }
 
@@ -400,6 +410,67 @@ impl Device {
 }
 
 #[tokio::test]
+async fn the_daemon_saves_rotated_door_keys_online_and_after_restart() {
+    let mut machine = Machine::running();
+    let socket = machine.folder().join("private/daemon.sock");
+    let db = machine.folder().join("private/daemon.db");
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
+    let (_server, address) = address(folder.path()).await;
+    let mut device = Device::start(&address, folder.path()).await;
+    device.pair(&socket, &address).await;
+
+    let local_line = async |command: &str| {
+        let socket = UnixStream::connect(folder.path().join("server.sock"))
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(socket);
+        reader
+            .get_mut()
+            .write_all(command.as_bytes())
+            .await
+            .unwrap();
+        let mut text = String::new();
+        timeout(WAIT, reader.read_line(&mut text))
+            .await
+            .unwrap()
+            .unwrap();
+        text
+    };
+    let saved = async |expected: &ServerAddress| {
+        timeout(WAIT, async {
+            loop {
+                let db = rusqlite::Connection::open(&db).unwrap();
+                let got: String = db
+                    .query_row("SELECT server FROM remote_pairing", [], |row| row.get(0))
+                    .unwrap();
+                if got.parse::<ServerAddress>().unwrap() == *expected {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+
+    assert!(local_line("new-door-key\n").await.starts_with("Saved."));
+    let online_address = local_line("address\n").await.trim_end().parse().unwrap();
+    saved(&online_address).await;
+    machine.kill();
+    assert!(local_line("new-door-key\n").await.starts_with("Saved."));
+    let offline_address = local_line("address\n").await.trim_end().parse().unwrap();
+    saved(&online_address).await;
+    machine.start();
+    online(&socket).await;
+    saved(&offline_address).await;
+    assert!(
+        Client::connect(&address, &essorun_core::keys::SigningKey::random())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn approved_pairing_commands_and_copies_survive_a_daemon_restart() {
     let mut machine = Machine::new();
     let rules = machine.home().join("fake-codex-rules.json");
@@ -412,8 +483,8 @@ async fn approved_pairing_commands_and_copies_survive_a_daemon_restart() {
     let socket = machine.folder().join("private/daemon.sock");
     let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (_server, address) = address(folder.path()).await;
-    let mut device = Device::start(address, folder.path()).await;
-    let daemon = device.pair(&socket, address).await;
+    let mut device = Device::start(&address, folder.path()).await;
+    let daemon = device.pair(&socket, &address).await;
     let session = Id::random();
     let order = device.command(
         &daemon,
@@ -513,8 +584,8 @@ async fn a_device_can_start_a_job_answer_its_question_and_cancel() {
     let socket = machine.folder().join("private/daemon.sock");
     let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (_server, address) = address(folder.path()).await;
-    let mut device = Device::start(address, folder.path()).await;
-    let daemon = device.pair(&socket, address).await;
+    let mut device = Device::start(&address, folder.path()).await;
+    let daemon = device.pair(&socket, &address).await;
     let job = super::jobs::job("ask may I work\nwait 60000");
     let id = job.id.clone();
     assert!(matches!(
@@ -607,4 +678,92 @@ async fn a_device_can_start_a_job_answer_its_question_and_cancel() {
         };
         assert!(reason.to_string().contains("locked session copy"));
     }
+}
+
+#[tokio::test]
+async fn a_legacy_address_keeps_the_pairing_and_says_the_machine_is_offline() {
+    let mut machine = Machine::running();
+    let socket = machine.folder().join("private/daemon.sock");
+    let path = machine.folder().join("private/daemon.db");
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
+    let (_server, address) = address(folder.path()).await;
+    let mut device = Device::start(&address, folder.path()).await;
+    device.pair(&socket, &address).await;
+    machine.kill();
+    let legacy = address.without_keys().to_string();
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute("UPDATE remote_pairing SET server = ?1", [&legacy])
+            .unwrap();
+    }
+    machine.start();
+    let status = timeout(WAIT, async {
+        loop {
+            let status = local(&socket, json!("status")).await;
+            if status["status"]["warnings"]
+                .to_string()
+                .contains("full server line")
+            {
+                break status;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let shown = status["status"]["warnings"].to_string();
+    assert!(shown.contains("A later version"), "{shown}");
+    assert!(shown.contains("pairing and history"), "{shown}");
+    assert_eq!(status["status"]["server"]["connected"], false);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let saved: String = db
+        .query_row("SELECT server FROM remote_pairing", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(saved, legacy);
+}
+
+#[tokio::test]
+async fn a_stale_line_is_explained_in_pair_and_daemon_status() {
+    let mut machine = Machine::running();
+    let socket = machine.folder().join("private/daemon.sock");
+    let path = machine.folder().join("private/daemon.db");
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
+    let other = tempfile::tempdir_in("/tmp").unwrap();
+    let (_server, address) = address(folder.path()).await;
+    let (_other, target) = self::address(other.path()).await;
+    let pin = target.require_keys().unwrap().0;
+    let stale = target.with_keys(pin, essorun_core::address::DoorKey::random());
+    let reply = local(&socket, json!({"pair-start": {"server": &stale}}))
+        .await
+        .to_string();
+    assert!(reply.contains("The server refused this login"), "{reply}");
+    assert!(reply.contains("essorun-server address"), "{reply}");
+    assert!(!reply.contains("https://"), "{reply}");
+
+    let mut device = Device::start(&address, folder.path()).await;
+    device.pair(&socket, &address).await;
+    machine.kill();
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE remote_pairing SET server = ?1",
+            [stale.to_secret_text().as_str()],
+        )
+        .unwrap();
+    }
+    machine.start();
+    let warning = timeout(WAIT, async {
+        loop {
+            let status = local(&socket, json!("status")).await;
+            let warning = status["status"]["warnings"].to_string();
+            if warning.contains("The server refused this login") {
+                break warning;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(warning.contains("essorun-server address"), "{warning}");
+    assert!(!warning.contains("https://"), "{warning}");
 }

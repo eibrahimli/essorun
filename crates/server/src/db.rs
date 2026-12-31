@@ -7,8 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use essorun_connection::{Problem, limits as wire, put_part};
+use essorun_connection::{Problem, door::DoorUpdate, limits as wire, put_part, tls};
 use essorun_core::{
+    address::DoorKey,
     api::Moment,
     entry::{Kind, SealedEntry},
     envelope::SessionEnvelope,
@@ -16,6 +17,7 @@ use essorun_core::{
     members::ServerState,
 };
 use rusqlite::{Connection, Error, ErrorCode, OptionalExtension, Transaction, params};
+use zeroize::Zeroizing;
 
 use crate::limits;
 
@@ -66,6 +68,14 @@ const STEPS: &[&str] = &[
     "
     CREATE TABLE phone_refreshes (signer BLOB NOT NULL, used_at INTEGER NOT NULL) STRICT;
     CREATE INDEX phone_refreshes_by_time ON phone_refreshes(used_at);
+    ",
+    "
+    CREATE TABLE locked_connection (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        private_key BLOB NOT NULL,
+        door_key BLOB NOT NULL CHECK (length(door_key) = 16),
+        revision INTEGER NOT NULL CHECK (revision > 0)
+    ) STRICT;
     ",
 ];
 
@@ -162,6 +172,7 @@ impl Db {
             folder: folder.into(),
         };
         this.prepare_reserve();
+        this.private_key()?;
         Ok(this)
     }
 
@@ -181,6 +192,68 @@ impl Db {
             .query_row("SELECT restoring FROM settings", [], |row| row.get(0))
             .map_err(io_error)?;
         Ok((state, restoring))
+    }
+
+    pub fn private_key(&self) -> io::Result<Zeroizing<Vec<u8>>> {
+        let saved = self
+            .db
+            .query_row(
+                "SELECT private_key FROM locked_connection WHERE singleton = 1",
+                [],
+                |row| row.get::<_, Vec<u8>>(0).map(Zeroizing::new),
+            )
+            .optional()
+            .map_err(io_error)?;
+        if let Some(key) = saved {
+            return Ok(key);
+        }
+        // Both keys become usable only after one SQLite commit. The server
+        // holds the folder lock for this entire initialization.
+        let key = tls::generate_private_key()?;
+        let door = DoorKey::random().to_secret_bytes();
+        self.db
+            .execute(
+                "INSERT INTO locked_connection VALUES (1, ?1, ?2, 1)",
+                params![key.as_slice(), door.as_slice()],
+            )
+            .map_err(io_error)?;
+        Ok(key)
+    }
+
+    pub fn door(&self) -> io::Result<DoorUpdate> {
+        self.db
+            .query_row(
+                "SELECT revision, door_key FROM locked_connection WHERE singleton = 1",
+                [],
+                |row| {
+                    let revision: i64 = row.get(0)?;
+                    let key: [u8; 16] = row.get(1)?;
+                    Ok(DoorUpdate {
+                        revision: revision as u64,
+                        key: DoorKey::from_bytes(key),
+                    })
+                },
+            )
+            .map_err(io_error)
+    }
+
+    pub fn rotate_door(&self) -> io::Result<DoorUpdate> {
+        let key = DoorKey::random();
+        let bytes = key.to_secret_bytes();
+        let transaction = self.db.unchecked_transaction().map_err(io_error)?;
+        let revision: i64 = transaction
+            .query_row(
+                "UPDATE locked_connection SET door_key = ?1, revision = revision + 1
+             WHERE singleton = 1 RETURNING revision",
+                [bytes.as_slice()],
+                |row| row.get(0),
+            )
+            .map_err(io_error)?;
+        transaction.commit().map_err(io_error)?;
+        Ok(DoorUpdate {
+            revision: revision as u64,
+            key,
+        })
     }
 
     #[allow(clippy::useless_conversion)]

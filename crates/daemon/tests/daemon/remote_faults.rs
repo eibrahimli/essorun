@@ -5,7 +5,7 @@ use std::sync::{
 
 use tokio::{
     io::{AsyncReadExt, ReadHalf, WriteHalf},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -37,11 +37,12 @@ struct Faults {
 }
 
 impl Relay {
-    pub async fn new(server: SocketAddr) -> Self {
+    pub async fn new(folder: &Path, server: SocketAddr) -> Self {
         let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listen.local_addr().unwrap();
         let faults = Arc::new(Faults::default());
         let all = faults.clone();
+        let folder = folder.to_owned();
         let task = tokio::spawn(async move {
             let mut peers = JoinSet::new();
             loop {
@@ -52,8 +53,9 @@ impl Relay {
                             continue;
                         }
                         let faults = all.clone();
+                        let folder = folder.clone();
                         peers.spawn(async move {
-                            let Ok(server) = TcpStream::connect(server).await else { return };
+                            let _ = essorun_server::test_frames::relay(&folder, client, server, async move |client, server| {
                             let (from_client, to_client) = tokio::io::split(client);
                             let (from_server, to_server) = tokio::io::split(server);
                             let to_client = tokio::sync::Mutex::new(to_client);
@@ -62,6 +64,7 @@ impl Relay {
                                 _ = from_machine(from_client, to_server, &to_client, &faults, &lose_ack) => {},
                                 _ = from_server_to(&to_client, from_server, &faults, &lose_ack) => {},
                             }
+                            }).await;
                         });
                     }
                     _ = peers.join_next(), if !peers.is_empty() => {}
@@ -152,7 +155,7 @@ impl Drop for Relay {
     }
 }
 
-async fn frame_of(read: &mut ReadHalf<TcpStream>) -> std::io::Result<Vec<u8>> {
+async fn frame_of(read: &mut ReadHalf<UnixStream>) -> std::io::Result<Vec<u8>> {
     let mut frame = vec![0; 4];
     read.read_exact(&mut frame).await?;
     let size = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
@@ -171,9 +174,9 @@ impl Faults {
 }
 
 async fn from_machine(
-    mut read: ReadHalf<TcpStream>,
-    mut write: WriteHalf<TcpStream>,
-    back: &tokio::sync::Mutex<WriteHalf<TcpStream>>,
+    mut read: ReadHalf<UnixStream>,
+    mut write: WriteHalf<UnixStream>,
+    back: &tokio::sync::Mutex<WriteHalf<UnixStream>>,
     faults: &Faults,
     lose_ack: &AtomicBool,
 ) -> std::io::Result<()> {
@@ -206,7 +209,7 @@ async fn from_machine(
 
 // A finite reply fixture, even when the daemon misses its limit.
 async fn oversized_page(
-    back: &tokio::sync::Mutex<WriteHalf<TcpStream>>,
+    back: &tokio::sync::Mutex<WriteHalf<UnixStream>>,
     request: &[u8],
 ) -> std::io::Result<()> {
     let cursor = &request[5..];
@@ -234,8 +237,8 @@ async fn oversized_page(
 }
 
 async fn from_server_to(
-    write: &tokio::sync::Mutex<WriteHalf<TcpStream>>,
-    mut read: ReadHalf<TcpStream>,
+    write: &tokio::sync::Mutex<WriteHalf<UnixStream>>,
+    mut read: ReadHalf<UnixStream>,
     faults: &Faults,
     lose_ack: &AtomicBool,
 ) -> std::io::Result<()> {
@@ -269,14 +272,14 @@ async fn from_server_to(
 async fn breaks_before_dispatch_and_before_reply_preserve_at_most_once() {
     let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (_server, address) = address(folder.path()).await;
-    let relay = Relay::new(address).await;
+    let relay = Relay::new(folder.path(), address.socket().unwrap()).await;
     let mut machine = Machine::with_real_workspaces(false);
     machine.settings["remote_proxy"] = json!(relay.address);
     machine.start();
     machine.add_project();
     let socket = machine.folder().join("private/daemon.sock");
-    let mut device = Device::start(address, folder.path()).await;
-    let daemon = device.pair(&socket, address).await;
+    let mut device = Device::start(&address, folder.path()).await;
+    let daemon = device.pair(&socket, &address).await;
 
     let order = device.command(
         &daemon,
@@ -322,14 +325,14 @@ async fn breaks_before_dispatch_and_before_reply_preserve_at_most_once() {
 async fn kills_at_command_receipt_and_dispatch_do_not_replay() {
     let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (mut server, address) = address(folder.path()).await;
-    let relay = Relay::new(address).await;
+    let relay = Relay::new(folder.path(), address.socket().unwrap()).await;
     let mut machine = Machine::with_real_workspaces(false);
     machine.settings["remote_proxy"] = json!(relay.address);
     machine.start();
     machine.add_project();
     let socket = machine.folder().join("private/daemon.sock");
-    let mut device = Device::start(address, folder.path()).await;
-    let daemon = device.pair(&socket, address).await;
+    let mut device = Device::start(&address, folder.path()).await;
+    let daemon = device.pair(&socket, &address).await;
     for (point, runs) in [
         ("remote/command-saved", false),
         ("remote/request-done", true),
@@ -372,8 +375,8 @@ async fn kills_at_command_receipt_and_dispatch_do_not_replay() {
         let _ = device.dispatch(&order).await;
         relay.cut_happened().await;
         drop(server);
-        (server, _) = server_on(folder.path(), Some(address)).await;
-        device.reconnect(address).await;
+        (server, _) = server_on(folder.path(), Some(address.socket().unwrap())).await;
+        device.reconnect(&address).await;
         online(&socket).await;
         match (cut, device.send(&order).await) {
             (Kind::ForwardCommand, Reply::Session(_)) => {}
@@ -399,17 +402,17 @@ async fn kills_at_command_receipt_and_dispatch_do_not_replay() {
 async fn a_removed_device_gets_no_answer_and_cannot_relay_an_old_command() {
     let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (_server, address) = address(folder.path()).await;
-    let relay = Relay::new(address).await;
+    let relay = Relay::new(folder.path(), address.socket().unwrap()).await;
     let mut machine = Machine::with_real_workspaces(false);
     machine.settings["remote_proxy"] = json!(relay.address);
     machine.start();
     machine.add_project();
     let socket = machine.folder().join("private/daemon.sock");
-    let mut device = Device::start(address, folder.path()).await;
-    let daemon = device.pair(&socket, address).await;
+    let mut device = Device::start(&address, folder.path()).await;
+    let daemon = device.pair(&socket, &address).await;
     let phone = person(MemberKind::Phone);
     device.change(Edit::Add(&phone.1)).await;
-    let mut peer = Client::connect(address, &phone.0.signing).await.unwrap();
+    let mut peer = Client::connect(&address, &phone.0.signing).await.unwrap();
     let order = |now, request| Order {
         id: Id::random(),
         from: phone.0.id().signer,
@@ -532,8 +535,8 @@ async fn an_older_backup_replays_deletions_and_a_fork_stays_blocked() {
     let backup = tempfile::tempdir_in("/tmp").unwrap();
     let (server, address) = address(folder.path()).await;
     let socket = machine.folder().join("private/daemon.sock");
-    let mut device = Device::start(address, folder.path()).await;
-    let daemon = device.pair(&socket, address).await;
+    let mut device = Device::start(&address, folder.path()).await;
+    let daemon = device.pair(&socket, &address).await;
     let id = machine.start_session(PRIVATE_TEXT);
     machine.wait_for(&id, SessionState::Ready);
     timeout(WAIT, async {
@@ -560,30 +563,30 @@ async fn an_older_backup_replays_deletions_and_a_fork_stays_blocked() {
         Reply::Done | Reply::DeletedExceptAgentCopy
     ));
 
-    let (server, _) = server_on(folder.path(), Some(address)).await;
-    device.reconnect(address).await;
+    let (server, _) = server_on(folder.path(), Some(address.socket().unwrap())).await;
+    device.reconnect(&address).await;
     wait_until_deleted(&mut device, &daemon, &id).await;
     drop(server);
-    let (old_server, _) = server_on(backup.path(), Some(address)).await;
-    device.reconnect(address).await;
+    let (old_server, _) = server_on(backup.path(), Some(address.socket().unwrap())).await;
+    device.reconnect(&address).await;
     wait_until_deleted(&mut device, &daemon, &id).await;
     drop(old_server);
 
-    let (server, _) = server_on(folder.path(), Some(address)).await;
-    device.reconnect(address).await;
+    let (server, _) = server_on(folder.path(), Some(address.socket().unwrap())).await;
+    device.reconnect(&address).await;
     device.change(Edit::Add(&person(MemberKind::Phone).1)).await;
     device.ready(&daemon).await;
     drop(server);
 
-    let (old, _) = server_on(backup.path(), Some(address)).await;
-    device.reconnect(address).await;
+    let (old, _) = server_on(backup.path(), Some(address.socket().unwrap())).await;
+    device.reconnect(&address).await;
     warning(&socket, "older than").await;
     device.list = old_list;
     device.saved = ServerState::from_bytes(&old_saved).unwrap();
     device.change(Edit::Add(&person(MemberKind::Phone).1)).await;
     warning(&socket, "does not follow").await;
     drop(old);
-    let (_server, _) = server_on(folder.path(), Some(address)).await;
+    let (_server, _) = server_on(folder.path(), Some(address.socket().unwrap())).await;
     let mut machine = machine;
     machine.kill();
     machine.start();
@@ -627,14 +630,14 @@ async fn warning(socket: &Path, words: &str) {
 async fn breaks_between_envelope_history_state_and_deletion_reconcile() {
     let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (server, address) = address(folder.path()).await;
-    let relay = Relay::new(address).await;
+    let relay = Relay::new(folder.path(), address.socket().unwrap()).await;
     let mut machine = Machine::with_real_workspaces(false);
     machine.settings["remote_proxy"] = json!(relay.address);
     machine.start();
     machine.add_project();
     let socket = machine.folder().join("private/daemon.sock");
-    let mut device = Device::start(address, folder.path()).await;
-    let daemon = device.pair(&socket, address).await;
+    let mut device = Device::start(&address, folder.path()).await;
+    let daemon = device.pair(&socket, &address).await;
 
     relay.cut_at(Kind::Envelope);
     let id = machine.start_session(PRIVATE_TEXT);
@@ -644,8 +647,8 @@ async fn breaks_between_envelope_history_state_and_deletion_reconcile() {
     relay.cut_happened().await;
     drop(server);
     relay.cut_at(Kind::Entry);
-    let (server, _) = server_on(folder.path(), Some(address)).await;
-    device.reconnect(address).await;
+    let (server, _) = server_on(folder.path(), Some(address.socket().unwrap())).await;
+    device.reconnect(&address).await;
     relay.cut_happened().await;
     machine.kill();
     machine.start();
@@ -675,7 +678,7 @@ async fn breaks_between_envelope_history_state_and_deletion_reconcile() {
     ));
     relay.cut_happened().await;
     drop(server);
-    let (_server, _) = server_on(folder.path(), Some(address)).await;
-    device.reconnect(address).await;
+    let (_server, _) = server_on(folder.path(), Some(address.socket().unwrap())).await;
+    device.reconnect(&address).await;
     wait_until_deleted(&mut device, &daemon, &id).await;
 }

@@ -1,6 +1,7 @@
 //! Owns the live roles and transitions. No socket operation waits in this lock.
 
 mod admission;
+mod first;
 mod requests;
 
 use std::{
@@ -10,7 +11,11 @@ use std::{
     time::Duration,
 };
 
-use essorun_connection::{Frame, Kind, Problem, Role, State, limits as wire, login};
+use essorun_connection::{
+    Frame, Kind, Problem, Role, State,
+    door::{self, DoorUpdate},
+    limits as wire, login,
+};
 use essorun_core::{
     devices::Kind as MemberKind,
     id::Id,
@@ -22,9 +27,14 @@ use tokio::{
     time::Instant,
 };
 
-use self::admission::{Admission, Pool, Socket, address_group, canonical_address, place};
+use self::admission::{
+    Admission, Pool, Socket, address_group, canonical_address, network_group, place, wide_group,
+};
 
-use crate::{db::Db, limits, peers::Outbox};
+use crate::{db::Db, limits, locked::UsedDoors, peers::Outbox};
+
+pub(crate) use first::FirstPlace;
+use first::Lane;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Access {
@@ -150,6 +160,10 @@ pub(crate) struct Service {
     sockets: HashMap<u64, Socket>,
     peers: HashMap<u64, Peer>,
     admission: Admission,
+    door: watch::Sender<DoorUpdate>,
+    used_doors: UsedDoors,
+    first: [Lane; 2],
+    no_door_rate: [limits::Bucket; 2],
     word_try: Option<Instant>,
     let_in_try: Option<Instant>,
     pairs: HashMap<Id, Pair>,
@@ -161,6 +175,7 @@ pub(crate) struct Service {
 impl Service {
     pub fn load(db: Db) -> io::Result<Self> {
         let (members, restoring) = db.load()?;
+        let (door, _) = watch::channel(db.door()?);
         Ok(Self {
             db,
             members,
@@ -169,6 +184,10 @@ impl Service {
             sockets: HashMap::new(),
             peers: HashMap::new(),
             admission: Admission::new(),
+            door,
+            used_doors: UsedDoors::default(),
+            first: [Lane::default(), Lane::default()],
+            no_door_rate: [limits::Bucket::new(), limits::Bucket::new()],
             word_try: None,
             let_in_try: None,
             pairs: HashMap::new(),
@@ -183,15 +202,172 @@ impl Service {
         self.serial
     }
 
+    pub fn door_updates(&self) -> watch::Receiver<DoorUpdate> {
+        self.door.subscribe()
+    }
+
+    pub fn rotate_door(&mut self) -> io::Result<()> {
+        let door = self.db.rotate_door()?;
+        self.used_doors = UsedDoors::default();
+        // Retire places granted by the old key, including handshakes that
+        // have yet to prove a device key. Authenticated members can stay.
+        let stale: Vec<_> = self
+            .sockets
+            .iter()
+            .filter_map(|(&id, socket)| {
+                (socket.door && !self.peers.get(&id).is_some_and(|peer| peer.access.known()))
+                    .then_some(id)
+            })
+            .collect();
+        for id in stale {
+            self.disconnect(id);
+        }
+        self.door.send_replace(door);
+        Ok(())
+    }
+
+    pub fn begin_hello(&mut self, source: IpAddr) -> Option<FirstPlace> {
+        let address = canonical_address(source);
+        let group = address_group(address);
+        let now = Instant::now();
+        let recent = self.admission.is_recent_address(address, now);
+        let per_group =
+            if self.first.iter().map(|lane| lane.len).sum::<usize>() < limits::FIRST_TOTAL / 2 {
+                limits::FIRST_PER_GROUP
+            } else {
+                limits::FIRST_PER_GROUP_BUSY
+            };
+        for (allowed, reserved, group, capacity, per_group) in [
+            (
+                recent,
+                true,
+                address,
+                limits::FIRST_RECENT,
+                limits::FIRST_RECENT_PER_GROUP,
+            ),
+            (true, false, group, limits::FIRST_MESSAGES, per_group),
+        ] {
+            if allowed
+                && self.first[usize::from(reserved)]
+                    .below_share(group, reserved, per_group, capacity)
+                && (reserved || self.admission.open_group(group, now).is_some())
+            {
+                let id = self.next();
+                let (place, evicted) =
+                    self.first[usize::from(reserved)].insert(group, id, reserved, capacity);
+                self.admission.counts.pushed_out += u64::from(evicted);
+                return Some(place);
+            }
+        }
+        self.admission.counts.refused += 1;
+        None
+    }
+
+    pub fn end_hello(&mut self, place: &FirstPlace) -> bool {
+        self.first[usize::from(place.reserved)].end(place)
+    }
+
+    pub fn refused_hello(&mut self) {
+        self.admission.counts.refused += 1;
+    }
+
+    pub fn accept_hello(
+        &mut self,
+        address: IpAddr,
+        name: Option<&str>,
+        reserved_first: bool,
+    ) -> Option<(u64, watch::Receiver<()>, bool)> {
+        let group = address_group(address);
+        let quota = wide_group(group);
+        let good = door::seconds().is_ok_and(|seconds| {
+            self.used_doors
+                .check(name, &self.door.borrow().key, seconds, quota)
+        });
+        self.admission.counts.no_door += u64::from(!good);
+        self.accept_with_door(address, good, reserved_first)
+            .map(|(id, close)| (id, close, good))
+    }
+
+    #[cfg(test)]
     pub fn accept(&mut self, address: IpAddr) -> Option<(u64, watch::Receiver<()>)> {
-        let admitted = self.admit(canonical_address(address), Instant::now());
+        let place = self.begin_hello(address)?;
+        self.end_hello(&place);
+        self.accept_with_door(address, true, place.reserved)
+    }
+
+    fn accept_with_door(
+        &mut self,
+        address: IpAddr,
+        door: bool,
+        reserved_first: bool,
+    ) -> Option<(u64, watch::Receiver<()>)> {
+        let address = canonical_address(address);
+        let now = Instant::now();
+        let admitted = if door {
+            self.admit(address, now, reserved_first)
+        } else {
+            self.admit_no_door(address, now)
+        };
         if admitted.is_none() {
             self.admission.counts.refused += 1;
         }
         admitted
     }
 
-    fn admit(&mut self, address: IpAddr, now: Instant) -> Option<(u64, watch::Receiver<()>)> {
+    fn admit_no_door(
+        &mut self,
+        address: IpAddr,
+        now: Instant,
+    ) -> Option<(u64, watch::Receiver<()>)> {
+        let group = address_group(address);
+        let shared = network_group(group);
+        let recent = self.admission.is_recent_address(address, now);
+        for (allowed, reserved, place_group, rate) in [
+            (recent, true, address, limits::NO_DOOR_RECENT_OPENS),
+            (true, false, shared, limits::NO_DOOR_OPENS),
+        ] {
+            let lane = usize::from(reserved);
+            if !allowed || !self.no_door_rate[lane].can_take(now, rate) {
+                continue;
+            }
+            let pool = Pool::NoDoor(reserved);
+            // Keep the last two credits for groups with no tentative socket.
+            // Otherwise a steady flood can spend each refill before a cold login.
+            if !reserved
+                && !self.no_door_rate[lane].can_take_leaving(now, rate, 2)
+                && self
+                    .sockets
+                    .values()
+                    .any(|socket| socket.pool == pool && socket.place_group() == place_group)
+            {
+                continue;
+            }
+            let Some(victim) = self.place(place_group, pool, None, now) else {
+                continue;
+            };
+            if !reserved
+                && self
+                    .admission
+                    .open_no_door(wide_group(group), now)
+                    .is_none()
+            {
+                continue;
+            }
+            self.no_door_rate[lane].take(now, rate).ok()?;
+            if let Some(old) = victim {
+                self.displace(old);
+            }
+            return Some(self.remember_socket(address, group, pool, now, false));
+        }
+        None
+    }
+
+    fn admit(
+        &mut self,
+        address: IpAddr,
+        now: Instant,
+        reserved_first: bool,
+    ) -> Option<(u64, watch::Receiver<()>)> {
         let group = address_group(address);
         let reserved = self
             .admission
@@ -204,16 +380,32 @@ impl Service {
             self.admission.open_reserved(signer, now)?;
             (Pool::Recent(signer), victim)
         } else {
-            if !self.admission.shared_available(group, now) {
+            if !self.admission.shared_available(now) {
                 return None;
             }
             let victim = self.place(group, Pool::Stranger, None, now)?;
-            self.admission.open_shared(group, now)?;
+            // A remembered first-message place skips the group charge.
+            // Pay it once if the connection falls back to a shared login.
+            if reserved_first {
+                self.admission.open_group(group, now)?;
+            }
+            self.admission.open_shared(now)?;
             (Pool::Stranger, victim)
         };
         if let Some(old) = victim {
             self.displace(old);
         }
+        Some(self.remember_socket(address, group, pool, now, true))
+    }
+
+    fn remember_socket(
+        &mut self,
+        address: IpAddr,
+        group: IpAddr,
+        pool: Pool,
+        now: Instant,
+        door: bool,
+    ) -> (u64, watch::Receiver<()>) {
         let peer = self.next();
         let (close, receiver) = watch::channel(());
         self.sockets.insert(
@@ -223,10 +415,11 @@ impl Service {
                 group,
                 pool,
                 since: now,
+                door,
                 _close: close,
             },
         );
-        Some((peer, receiver))
+        (peer, receiver)
     }
 
     fn place(
@@ -260,8 +453,15 @@ impl Service {
     /// The claimed key decides the delay only. A proof must verify before the
     /// caller can take a signed-in place or refresh a remembered address.
     pub fn proof_delay(&mut self, peer: u64, claimed: Option<Signer>) -> Option<Duration> {
-        let group = self.sockets.get(&peer)?.group;
+        let socket = self.sockets.get(&peer)?;
+        let group = socket.group;
         let now = Instant::now();
+        if !socket.door {
+            return claimed
+                .map(|signer| Access::from(self.members.as_ref(), signer))
+                .filter(|access| access.known() || *access == Access::Removed)
+                .map(|_| Duration::ZERO);
+        }
         if claimed.is_some_and(|signer| Access::from(self.members.as_ref(), signer).known()) {
             return Some(self.admission.known_delay(group, now));
         }
@@ -269,7 +469,7 @@ impl Service {
     }
 
     pub fn failed_proof(&mut self, id: u64) {
-        if let Some(socket) = self.sockets.get(&id) {
+        if let Some(socket) = self.sockets.get(&id).filter(|socket| socket.door) {
             self.admission.failed_proof(socket.group, Instant::now());
         }
     }
@@ -296,6 +496,18 @@ impl Service {
         Some(limits::WORDS_PAUSE)
     }
 
+    pub fn login_problem(&self, signer: Signer, problem: Problem) -> Option<Problem> {
+        let access = Access::from(self.members.as_ref(), signer);
+        match access {
+            Access::Device(_) | Access::Machine(_) | Access::Words => Some(match problem {
+                Problem::DiskFull | Problem::Storage | Problem::Closed => problem,
+                _ => Problem::Busy,
+            }),
+            Access::Removed => Some(Problem::Removed),
+            _ => None,
+        }
+    }
+
     pub fn refused_login(&mut self, id: u64) {
         if self.sockets.contains_key(&id) {
             self.admission.counts.refused += 1;
@@ -309,6 +521,13 @@ impl Service {
         let pool = socket.pool;
         let now = Instant::now();
         let access = Access::from(self.members.as_ref(), signer);
+        if !socket.door && !access.known() {
+            return Err(if access == Access::Removed {
+                Problem::Removed
+            } else {
+                Problem::Forbidden
+            });
+        }
         let rank = match access {
             Access::Device(_) => {
                 let kind =
@@ -335,7 +554,7 @@ impl Service {
             }
         }
         let displaced = if count >= share {
-            Some(oldest.ok_or(if needs_silence {
+            Some(oldest.ok_or(if rank.is_some() {
                 Problem::Busy
             } else {
                 Problem::Closed
@@ -350,7 +569,7 @@ impl Service {
         {
             Some(
                 self.known_victim(signer, count + 1, rank, now)
-                    .ok_or(Problem::Closed)?,
+                    .ok_or(Problem::Busy)?,
             )
         } else {
             None
@@ -505,20 +724,14 @@ impl Service {
                     .any(|member| member.id == route.machine)
             })
         });
-        let mut last = HashMap::<_, Vec<_>>::new();
-        let mut live = Vec::new();
-        for (device, token) in ended {
-            if revoked.contains(&device) {
-                last.entry(device).or_default().push(token);
-            } else {
-                live.push((device, token));
-            }
-        }
+        // A revoked peer sees the connection close. The remaining peers can
+        // still receive notices about their own commands.
+        let live = ended
+            .into_iter()
+            .filter(|(device, _)| !revoked.contains(device))
+            .collect();
         let mut offline = Vec::new();
         for id in revoked {
-            if let Some(tokens) = last.remove(&id) {
-                self.peers[&id].out.finish_routes(tokens);
-            }
             if let Some(peer) = self.peers.get_mut(&id)
                 && let Access::Machine(machine) = &peer.access
                 && peer.confirmed.take().is_some()

@@ -18,7 +18,7 @@ use essorun_core::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream, UnixStream},
+    net::{TcpListener, UnixStream},
     task::{JoinHandle, JoinSet},
 };
 
@@ -34,7 +34,7 @@ pub(super) struct Fixture {
     list: DeviceList,
     pub(super) writer: Client,
     keys: DeviceKeys,
-    address: SocketAddr,
+    address: essorun_core::address::ServerAddress,
     _folders: tempfile::TempDir,
     server: JoinHandle<std::io::Result<()>>,
 }
@@ -64,10 +64,12 @@ impl Fixture {
         admin.get_mut().write_all(b"first-start\n").await.unwrap();
         let mut line = String::new();
         admin.read_line(&mut line).await.unwrap();
+        line.clear();
+        admin.read_line(&mut line).await.unwrap();
         assert!(line.starts_with("Waiting"));
         let mut owner = Computer::open(folders.path().join("computer")).unwrap();
         let draft = owner
-            .prepare_start(address, Name::new("Reader").unwrap(), StartMode::First)
+            .prepare_start(&address, Name::new("Reader").unwrap(), StartMode::First)
             .await
             .unwrap();
         let words = draft.words();
@@ -102,7 +104,7 @@ impl Fixture {
         .unwrap();
         let list = owner.read_current().await.unwrap().list;
         let remote = owner.machine("Builder").await.unwrap();
-        let mut writer = Client::connect(address, &keys.signing).await.unwrap();
+        let mut writer = Client::connect(&address, &keys.signing).await.unwrap();
         wire::write(
             &mut writer,
             Frame::new(Kind::Confirm, list.confirm(&machine.id, &keys.signing)),
@@ -203,6 +205,7 @@ impl Drop for Fixture {
 }
 
 async fn relay(
+    folder: std::path::PathBuf,
     address: SocketAddr,
     delay: Duration,
     drop_entry: Option<u64>,
@@ -222,13 +225,16 @@ async fn relay(
                         refusals -= 1;
                         continue;
                     }
+                    let folder = folder.clone();
                     peers.spawn(async move {
+                        let _ = essorun_server::test_frames::relay(&folder, client, address, async move |client, server| {
                         let (from_client, to_client) = client.into_split();
-                        let (from_server, to_server) = TcpStream::connect(address).await.unwrap().into_split();
+                        let (from_server, to_server) = server.into_split();
                         tokio::select! {
                             _ = forward(from_client, to_server, delay, None) => {},
                             _ = forward(from_server, to_client, delay, drop_entry) => {},
                         }
+                        }).await;
                     });
                 }
                 _ = peers.join_next(), if !peers.is_empty() => {},
@@ -239,8 +245,8 @@ async fn relay(
 }
 
 async fn forward(
-    read: tokio::net::tcp::OwnedReadHalf,
-    mut to: tokio::net::tcp::OwnedWriteHalf,
+    read: tokio::net::unix::OwnedReadHalf,
+    mut to: tokio::net::unix::OwnedWriteHalf,
     delay: Duration,
     drop_entry: Option<u64>,
 ) {
@@ -282,7 +288,14 @@ async fn inventory_latency() {
     for _ in 1..200 {
         fixture.session("Other", 0).await;
     }
-    let (relay, task) = relay(fixture.address, Duration::from_millis(60), None, 0).await;
+    let (relay, task) = relay(
+        fixture._folders.path().join("server"),
+        fixture.address.socket().unwrap(),
+        Duration::from_millis(60),
+        None,
+        0,
+    )
+    .await;
     wire::TEST_RELAY
         .scope(relay, async {
             let started = Instant::now();
@@ -304,6 +317,51 @@ async fn inventory_latency() {
 }
 
 #[tokio::test]
+async fn a_full_line_upgrades_an_old_saved_address_without_repairing() {
+    let fixture = Fixture::start().await;
+    let folder = fixture._folders.path().join("computer");
+    let mut computer = Computer::open(folder).unwrap();
+    let mut old = computer.vault.state.clone();
+    let profile = old.active.as_mut().unwrap();
+    let id = profile.id.clone();
+    let signer = profile.keys().unwrap().id().signer;
+    profile.address = profile.address.without_keys();
+    profile.door_revision = 0;
+    computer.vault.save(old).unwrap();
+
+    assert!(matches!(
+        computer.members().await,
+        Err(super::ComputerError::KeysRequired(_))
+    ));
+    assert_eq!(computer.address(), Some(&fixture.address.without_keys()));
+    let review = computer.review_address(&fixture.address).await.unwrap();
+    assert!(review.same_list());
+    computer.accept_address(review).unwrap();
+    let current = computer.read_current().await.unwrap();
+    assert_eq!(current.id, id);
+    assert_eq!(current.keys.id().signer, signer);
+    assert_eq!(computer.address(), Some(&fixture.address));
+}
+
+#[tokio::test]
+async fn a_fresh_login_updates_the_door_after_its_saved_revision_is_rolled_back() {
+    let fixture = Fixture::start().await;
+    let mut computer = Computer::open(fixture._folders.path().join("computer")).unwrap();
+    let mut saved = computer.vault.state.clone();
+    let profile = saved.active.as_mut().unwrap();
+    let (pin, _) = profile.address.require_keys().unwrap();
+    profile.address = profile
+        .address
+        .clone()
+        .with_keys(*pin, essorun_core::address::DoorKey::random());
+    profile.door_revision += 1;
+    computer.vault.save(saved).unwrap();
+
+    computer.read_current().await.unwrap();
+    assert_eq!(computer.address(), Some(&fixture.address));
+}
+
+#[tokio::test]
 async fn one_bad_state_does_not_hide_other_sessions() {
     let mut fixture = Fixture::start().await;
     let good = fixture.session("Verified", 0).await;
@@ -319,7 +377,14 @@ async fn one_bad_state_does_not_hide_other_sessions() {
 async fn a_gap_preserves_the_entries_on_both_sides() {
     let mut fixture = Fixture::start().await;
     let session = fixture.session("With a gap", 3).await;
-    let (relay, task) = relay(fixture.address, Duration::ZERO, Some(2), 0).await;
+    let (relay, task) = relay(
+        fixture._folders.path().join("server"),
+        fixture.address.socket().unwrap(),
+        Duration::ZERO,
+        Some(2),
+        0,
+    )
+    .await;
     let copy = wire::TEST_RELAY
         .scope(relay, fixture.remote.read(&session, 0, 3))
         .await
@@ -344,7 +409,14 @@ async fn unavailable_server_is_reconnected_before_one_command_is_sent() {
     };
 
     let mut fixture = Fixture::start().await;
-    let (relay, task) = relay(fixture.address, Duration::ZERO, None, 2).await;
+    let (relay, task) = relay(
+        fixture._folders.path().join("server"),
+        fixture.address.socket().unwrap(),
+        Duration::ZERO,
+        None,
+        2,
+    )
+    .await;
     let session = Id::random();
     let request = Request::Cancel { session };
     let mut events = Vec::new();
@@ -411,9 +483,12 @@ async fn missing_lookup_keeps_a_message_for_one_later_delivery() {
     let mut fixture = Fixture::start().await;
     let mut computer = fixture.remote.computer().unwrap();
     let mut state = computer.vault.state.clone();
-    state.active.as_mut().unwrap().address = format!("relay.example:{}", fixture.address.port())
-        .parse()
-        .unwrap();
+    let (pin, door) = fixture.address.require_keys().unwrap();
+    let socket = fixture.address.socket().unwrap();
+    state.active.as_mut().unwrap().address = format!("relay.example:{}", socket.port())
+        .parse::<essorun_core::address::ServerAddress>()
+        .unwrap()
+        .with_keys(*pin, door.clone());
     computer.vault.save(state).unwrap();
     let id = Id::random();
     let request = Request::Say {
@@ -435,7 +510,7 @@ async fn missing_lookup_keeps_a_message_for_one_later_delivery() {
     // The fake lookup now points to the fixture's numeric endpoint.
     let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
         tokio::join!(
-            wire::TEST_LOOKUP.scope(Some(fixture.address), remote.retry(&id)),
+            wire::TEST_LOOKUP.scope(Some(socket), remote.retry(&id)),
             async {
                 let frame = loop {
                     let frame = fixture.writer.receive().await.unwrap();
@@ -565,7 +640,7 @@ async fn the_lifetime_ends_waiting_only_if_the_machine_connection_changed() {
                             .unwrap();
                     } else {
                         let other = DeviceKeys::random();
-                        let unused = Client::connect(fixture.address, &other.signing)
+                        let unused = Client::connect(&fixture.address, &other.signing)
                             .await
                             .unwrap();
                         drop(std::mem::replace(&mut fixture.writer, unused));
@@ -586,6 +661,121 @@ async fn the_lifetime_ends_waiting_only_if_the_machine_connection_changed() {
             Some(reply) => assert_eq!(result.unwrap(), reply),
         }
     }
+}
+
+#[tokio::test]
+async fn history_command_and_follower_survive_a_refused_login() {
+    let mut fixture = Fixture::start().await;
+    let session = fixture.session("Wanted", 1).await;
+    let mut computer = fixture.remote.computer().unwrap();
+    let keys = computer
+        .vault
+        .state
+        .active
+        .as_ref()
+        .unwrap()
+        .keys()
+        .unwrap();
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        held.push(
+            Client::connect_retry(&fixture.address, &keys.signing, 5)
+                .await
+                .unwrap(),
+        );
+    }
+    let error = Client::connect(&fixture.address, &keys.signing)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), essorun_connection::Problem::Busy.text());
+    assert_eq!(
+        computer.history_machine("Builder").await.unwrap().id(),
+        fixture.remote.id()
+    );
+
+    let mut feed = fixture.remote.follow(&session, 0).await.unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), feed.next_event())
+            .await
+            .unwrap(),
+        Some(Ok(super::RemoteEvent::Reconnecting(None)))
+    ));
+    let command = fixture.remote.connect_before_sending(&mut computer);
+    tokio::pin!(command);
+    tokio::select! {
+        result = &mut command => panic!("command stopped waiting: {:?}", result.err()),
+        _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+    }
+    // A follower needs two connections. Free one more for the command.
+    held.truncate(29);
+    let read = async {
+        let copy = feed.next().await.expect("the follower ended").unwrap();
+        assert_eq!(copy.history.session.id, session);
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(command, read)
+    })
+    .await
+    .unwrap();
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
+#[tokio::test]
+async fn a_refused_login_keeps_saved_history_and_explains_the_retry_once() {
+    let mut fixture = Fixture::start().await;
+    let session = fixture.session("Wanted", 1).await;
+    let folder = fixture._folders.path().join("other");
+    let other = essorun_server::Server::bind(essorun_server::Config::for_tests(&folder))
+        .await
+        .unwrap();
+    let address = other.address().unwrap();
+    let pin = address.require_keys().unwrap().0;
+    let task = tokio::spawn(other.run());
+    let mut computer = fixture.remote.computer().unwrap();
+    let mut next = computer.vault.state.clone();
+    next.active.as_mut().unwrap().address =
+        address.with_keys(pin, essorun_core::address::DoorKey::random());
+    computer.vault.save(next).unwrap();
+    assert!(matches!(
+        computer.members().await,
+        Err(super::ComputerError::LoginRefused(_))
+    ));
+    assert_eq!(
+        computer.history_machine("Builder").await.unwrap().id(),
+        fixture.remote.id()
+    );
+
+    let mut follow = fixture.remote.follow(&session, 0).await.unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), follow.next_event())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let super::RemoteEvent::Reconnecting(Some(reason)) = event else {
+        panic!("expected a reason for retrying, got {event:?}");
+    };
+    assert_eq!(reason, essorun_connection::Error::LoginRefused.to_string());
+    let quiet = tokio::time::timeout(Duration::from_secs(8), follow.next_event());
+    tokio::select! {
+        biased;
+        event = quiet => panic!("the follower reported again or stopped: {event:?}"),
+        () = async {
+            loop {
+                use tokio::io::AsyncReadExt;
+                let mut local = UnixStream::connect(folder.join("server.sock")).await.unwrap();
+                local.write_all(b"status\n").await.unwrap();
+                let mut status = String::new();
+                local.read_to_string(&mut status).await.unwrap();
+                // Two direct logins above, then three attempts by the follower.
+                if status.contains("Without a valid door token: 5") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        } => {}
+    }
+    task.abort();
 }
 
 #[tokio::test]

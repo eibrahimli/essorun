@@ -418,6 +418,11 @@ impl RemoteMachine {
                 }
                 loop {
                     let frame = current.peer.receive().await.map_err(before)?;
+                    if frame.kind == Kind::DoorKey {
+                        computer
+                            .save_door(&current.id, &current.peer)
+                            .map_err(before)?;
+                    }
                     if self.copy_changed(&frame, session)? {
                         break;
                     }
@@ -616,7 +621,7 @@ impl RemoteMachine {
 #[derive(Debug)]
 pub enum RemoteEvent {
     Copy(Box<SessionCopy>),
-    Reconnecting,
+    Reconnecting(Option<String>),
     Reconnected,
 }
 
@@ -633,13 +638,32 @@ impl Following {
     async fn run(mut self, send: Feed) {
         let mut retry = essorun_connection::Backoff::default();
         let mut reconnecting = false;
+        let mut explained_refusal = false;
         loop {
             match self.connected(&send, &mut retry, &mut reconnecting).await {
                 Ok(()) => return,
                 Err(Error::NotSent(
-                    Failure::Offline(_) | Failure::NoAnswer(_) | Failure::Lookup(_),
+                    failure @ (Failure::Offline(_) | Failure::NoAnswer(_) | Failure::Lookup(_)),
                 )) => {
-                    if !reconnecting && send.send(Ok(RemoteEvent::Reconnecting)).await.is_err() {
+                    let reason = match &failure {
+                        Failure::Offline(cause)
+                            if !explained_refusal
+                                && matches!(
+                                    cause.get_ref().and_then(|error| error.downcast_ref()),
+                                    Some(essorun_connection::Error::LoginRefused)
+                                ) =>
+                        {
+                            Some(cause.to_string())
+                        }
+                        _ => None,
+                    };
+                    explained_refusal |= reason.is_some();
+                    if (!reconnecting || reason.is_some())
+                        && send
+                            .send(Ok(RemoteEvent::Reconnecting(reason)))
+                            .await
+                            .is_err()
+                    {
                         return;
                     }
                     reconnecting = true;
@@ -696,15 +720,31 @@ impl Following {
             if !more {
                 while !change.ready() {
                     tokio::select! {
-                        frame = news.receive() => self.news(&frame.map_err(before)?, &mut change)?,
+                        frame = news.receive() => {
+                            let frame = frame.map_err(before)?;
+                            if frame.kind == Kind::DoorKey {
+                                self.computer.save_door(&read.id, &news).map_err(before)?;
+                            }
+                            self.news(&frame, &mut change)?;
+                        }
                         // Keep the idle read connection answering heartbeats too.
-                        frame = read.peer.receive() => { frame.map_err(before)?; },
+                        frame = read.peer.receive() => {
+                            if frame.map_err(before)?.kind == Kind::DoorKey {
+                                self.computer.save_door(&read.id, &read.peer).map_err(before)?;
+                            }
+                        }
                     }
                 }
             }
             for _ in 0..limits::CLIENT_NEWS {
                 match tokio::time::timeout(std::time::Duration::ZERO, news.receive()).await {
-                    Ok(frame) => self.news(&frame.map_err(before)?, &mut change)?,
+                    Ok(frame) => {
+                        let frame = frame.map_err(before)?;
+                        if frame.kind == Kind::DoorKey {
+                            self.computer.save_door(&read.id, &news).map_err(before)?;
+                        }
+                        self.news(&frame, &mut change)?;
+                    }
                     Err(_) => break,
                 }
             }
@@ -772,7 +812,7 @@ impl RemoteFollow {
         loop {
             match self.next_event().await? {
                 Ok(RemoteEvent::Copy(copy)) => return Some(Ok(*copy)),
-                Ok(RemoteEvent::Reconnecting | RemoteEvent::Reconnected) => {}
+                Ok(RemoteEvent::Reconnecting(_) | RemoteEvent::Reconnected) => {}
                 Err(error) => return Some(Err(error)),
             }
         }

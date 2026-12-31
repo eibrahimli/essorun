@@ -8,11 +8,28 @@ use std::{
     thread::JoinHandle,
 };
 
+use essorun_core::address::{DoorKey, ServerAddress, ServerKey};
 use serde_json::{Value, json};
 
 use crate::machine::Machine;
 
-const PAIR: &[&str] = &["pair", "--server", "10.0.0.1:7000", "--name", "Office Mac"];
+fn pair_in_terminal(machine: &Machine, typed: &str) -> (bool, String) {
+    let address = "10.0.0.1:7000"
+        .parse::<ServerAddress>()
+        .unwrap()
+        .with_keys(ServerKey::from_bytes([1; 16]), DoorKey::random());
+    in_terminal(
+        machine,
+        &[
+            "pair",
+            "--server",
+            &address.to_secret_text(),
+            "--name",
+            "Office Mac",
+        ],
+        typed,
+    )
+}
 
 /// Gives these replies, one after the other, and returns the requests.
 fn daemon(machine: &Machine, replies: Vec<Value>) -> JoinHandle<Vec<Value>> {
@@ -71,7 +88,7 @@ fn a_yes_that_failed_can_be_said_again() {
     replies.push(json!({"pairing-review": {"deletions": 0}}));
     replies.push(json!("done"));
     let daemon = daemon(&machine, replies);
-    let (worked, shown) = in_terminal(&machine, PAIR, "yes\nyes\n");
+    let (worked, shown) = pair_in_terminal(&machine, "yes\nyes\n");
     assert!(worked, "{shown}");
     for text in [
         "the-code",
@@ -98,7 +115,7 @@ fn pairing_reviews_deletions_before_replacing_the_keys() {
     replies.push(json!({"pairing-review": {"deletions": 2}}));
     replies.push(json!("done"));
     let daemon = daemon(&machine, replies);
-    let (worked, shown) = in_terminal(&machine, PAIR, "yes\nyes\nyes\n");
+    let (worked, shown) = pair_in_terminal(&machine, "yes\nyes\nyes\n");
     assert!(worked, "{shown}");
     assert!(shown.contains("2 session copy deletions have not reached the server."));
     let asked = daemon.join().unwrap();
@@ -110,7 +127,7 @@ fn pairing_reviews_deletions_before_replacing_the_keys() {
 fn a_no_says_that_the_other_device_knows_this_machine() {
     let machine = Machine::new();
     let daemon = daemon(&machine, started());
-    let (worked, shown) = in_terminal(&machine, PAIR, "no\n");
+    let (worked, shown) = pair_in_terminal(&machine, "no\n");
     assert!(!worked);
     assert!(shown.contains("remove it there with a computer"), "{shown}");
     assert_eq!(daemon.join().unwrap().len(), 2);
@@ -123,7 +140,7 @@ fn pairing_again_asks_before_showing_the_new_code() {
     replies[0]["pair-offer"]["replacing"] = json!("10.0.0.2:7000");
     replies.truncate(1);
     let daemon = daemon(&machine, replies);
-    let (worked, shown) = in_terminal(&machine, PAIR, "no\n");
+    let (worked, shown) = pair_in_terminal(&machine, "no\n");
     assert!(!worked);
     let question = shown.find("Replace this pairing").expect(&shown);
     assert!(shown.find("10.0.0.2:7000").unwrap() < question);

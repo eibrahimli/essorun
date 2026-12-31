@@ -9,13 +9,15 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
+        mpsc::{self, Receiver},
     },
     time::{Duration, Instant},
 };
 
-use essorun_connection::{Frame, Kind, Reader, Role, State, write};
+use essorun_connection::{Frame, Kind, Reader, State, write};
+use essorun_core::address::ServerAddress;
 use nix::poll::{PollFd, PollFlags, poll};
 
 use crate::machine::{Machine, eventually};
@@ -45,15 +47,10 @@ fn server_process() {
             } else {
                 config
             };
-            let config = if let Ok(relay) = std::env::var("ESSORUN_COMPUTER_TEST_RELAY") {
-                config.through_test_relay(relay.parse().unwrap())
-            } else {
-                config
-            };
             let server = essorun_server::Server::bind(config).await.unwrap();
             std::fs::write(
                 folder.join("address"),
-                server.address().unwrap().to_string(),
+                server.address().unwrap().to_secret_text().as_bytes(),
             )
             .unwrap();
             server.run().await.unwrap();
@@ -73,29 +70,14 @@ struct Relay {
     address: SocketAddr,
     loss: Arc<AtomicU8>,
     gate: Arc<AtomicU8>,
-    upstream: Arc<OnceLock<SocketAddr>>,
     offers: Arc<Mutex<Vec<Vec<u8>>>>,
     wire: Arc<Mutex<Vec<Vec<u8>>>>,
     _runtime: tokio::runtime::Runtime,
 }
 
 impl Relay {
-    fn start(server: SocketAddr) -> Self {
-        let relay = Self::waiting();
-        relay.upstream.set(server).unwrap();
-        relay
-    }
-
-    fn waiting() -> Self {
-        Self::waiting_with_words_delay(Duration::ZERO)
-    }
-
-    fn waiting_with_words_delay(words_delay: Duration) -> Self {
-        use tokio::{
-            net::{TcpListener, TcpStream},
-            sync::Mutex as AsyncMutex,
-            task::JoinSet,
-        };
+    fn start(folder: &Path, backend: SocketAddr) -> Self {
+        use tokio::{net::TcpListener, sync::Mutex as AsyncMutex, task::JoinSet};
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -107,11 +89,11 @@ impl Relay {
         let address = listen.local_addr().unwrap();
         let loss = Arc::new(AtomicU8::new(0));
         let gate = Arc::new(AtomicU8::new(0));
-        let upstream = Arc::new(OnceLock::new());
         let offers = Arc::new(Mutex::new(Vec::new()));
         let wire = Arc::new(Mutex::new(Vec::new()));
         let (fault, capture) = (loss.clone(), wire.clone());
-        let (target, selected) = (upstream.clone(), gate.clone());
+        let selected = gate.clone();
+        let folder = folder.to_owned();
         let seen_offers = offers.clone();
         runtime.spawn(async move {
             let mut peers = JoinSet::new();
@@ -119,12 +101,12 @@ impl Relay {
                 tokio::select! {
                     accepted = listen.accept() => {
                         let (client, _) = accepted.unwrap();
-                        let server = *target.get().unwrap();
+                        let folder = folder.clone();
                         let (fault, capture) = (fault.clone(), capture.clone());
                         let selected = selected.clone();
                         let seen_offers = seen_offers.clone();
                         peers.spawn(async move {
-                            let Ok(server) = TcpStream::connect(server).await else { return };
+                            let _ = essorun_server::test_frames::relay(&folder, client, backend, async move |client, server| {
                             let (from_machine, to_machine) = client.into_split();
                             let (from_server, mut to_server) = server.into_split();
                             let to_machine = AsyncMutex::new(to_machine);
@@ -135,7 +117,10 @@ impl Relay {
                                     while let Ok(frame) = from_machine.read(State::Member).await {
                                         capture.lock().unwrap().push(frame.body.clone());
                                         if frame.kind == Kind::Offer { seen_offers.lock().unwrap().push(frame.body.clone()); }
-                                        if selected.compare_exchange(frame.kind as u8, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() { gated.store(true, Ordering::SeqCst); }
+                                        if selected.compare_exchange(frame.kind as u8, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                                            if frame.kind == Kind::Inventory { break; }
+                                            gated.store(true, Ordering::SeqCst);
+                                        }
                                         if frame.kind == Kind::Answer && fault.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
                                             // The daemon finished, but its answer never reaches the requester.
                                             if write(&mut *to_machine.lock().await, &Frame::empty(Kind::Ok)).await.is_err() { break; }
@@ -149,9 +134,6 @@ impl Relay {
                                     let mut from_server = Reader::new(from_server);
                                     while let Ok(frame) = from_server.read(State::Member).await {
                                         capture.lock().unwrap().push(frame.body.clone());
-                                        if !words_delay.is_zero() && frame.kind == Kind::Identity && frame.body == [Role::Words as u8] {
-                                            tokio::time::sleep(words_delay).await;
-                                        }
                                         if frame.kind.is_reply() && gated.swap(false, Ordering::SeqCst) {
                                             assert_eq!(frame.kind, Kind::Ok);
                                             selected.store(u8::MAX, Ordering::SeqCst);
@@ -161,6 +143,7 @@ impl Relay {
                                     }
                                 } => {},
                             }
+                            }).await;
                         });
                     }
                     _ = peers.join_next(), if !peers.is_empty() => {}
@@ -171,7 +154,6 @@ impl Relay {
             address,
             loss,
             gate,
-            upstream,
             offers,
             wire,
             _runtime: runtime,
@@ -208,15 +190,6 @@ fn contains_text(bytes: &[u8], text: &str) -> bool {
 }
 
 fn server(folder: &Path, listen: Option<&str>, restore: bool) -> (Process, String) {
-    server_with_relay(folder, listen, restore, None)
-}
-
-fn server_with_relay(
-    folder: &Path,
-    listen: Option<&str>,
-    restore: bool,
-    relay: Option<SocketAddr>,
-) -> (Process, String) {
     match std::fs::remove_file(folder.join("address")) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -228,29 +201,72 @@ fn server_with_relay(
         .env("ESSORUN_COMPUTER_TEST_SERVER", folder)
         .env_remove("ESSORUN_COMPUTER_TEST_ADDRESS")
         .env_remove("ESSORUN_COMPUTER_TEST_BACKUP")
-        .env_remove("ESSORUN_COMPUTER_TEST_RELAY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(address) = listen {
-        command.env("ESSORUN_COMPUTER_TEST_ADDRESS", address);
+        command.env("ESSORUN_COMPUTER_TEST_ADDRESS", target(address).to_string());
     }
     if restore {
         command.env("ESSORUN_COMPUTER_TEST_BACKUP", "1");
     }
-    if let Some(relay) = relay {
-        command.env("ESSORUN_COMPUTER_TEST_RELAY", relay.to_string());
-    }
     let child = Process(command.spawn().unwrap());
-    let address: SocketAddr = eventually("the server address", || {
+    let address: ServerAddress = eventually("the server address", || {
         std::fs::read_to_string(folder.join("address"))
             .ok()?
             .parse()
             .ok()
     });
-    (child, address.to_string())
+    (child, address.to_secret_text().to_string())
 }
 
+fn target(address: &str) -> SocketAddr {
+    address.parse::<ServerAddress>().unwrap().socket().unwrap()
+}
+
+fn with_endpoint(address: &str, endpoint: &str) -> String {
+    let saved: ServerAddress = address.parse().unwrap();
+    let (pin, door) = saved.require_keys().unwrap();
+    endpoint
+        .parse::<ServerAddress>()
+        .unwrap()
+        .with_keys(*pin, door.clone())
+        .to_secret_text()
+        .to_string()
+}
+
+struct PortForward {
+    address: SocketAddr,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl PortForward {
+    fn start(backend: SocketAddr) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        runtime.spawn(async move {
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    if let Ok(mut server) = tokio::net::TcpStream::connect(backend).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    }
+                });
+            }
+        });
+        Self {
+            address,
+            _runtime: runtime,
+        }
+    }
+}
 fn stopped_backup(folder: &Path, backup: &Path) {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
@@ -268,24 +284,70 @@ fn stopped_backup(folder: &Path, backup: &Path) {
 struct Terminal {
     tool: Process,
     pty: File,
-    shown: String,
+    slave: File,
+    output: Receiver<Vec<u8>>,
+    exited: Arc<AtomicBool>,
+    shown: Vec<u8>,
 }
 
 impl Terminal {
     fn run(machine: &Machine, args: &[&str]) -> Self {
+        Self::spawn(machine.command(args))
+    }
+
+    fn spawn(mut command: Command) -> Self {
         let pty = nix::pty::openpty(None, None).unwrap();
-        let slave = File::from(pty.slave);
-        let tool = machine
-            .command(args)
+        // Keep close-on-exec copies so unrelated fixture processes do not hold the PTY.
+        let master = File::from(pty.master).try_clone().unwrap();
+        let slave = File::from(pty.slave).try_clone().unwrap();
+        let child = command
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
-            .stderr(slave)
+            .stderr(slave.try_clone().unwrap())
             .spawn()
             .unwrap();
+        drop(command);
+
+        let (send, output) = mpsc::channel();
+        let exited = Arc::new(AtomicBool::new(false));
+        let (mut reader, done) = (master.try_clone().unwrap(), exited.clone());
+        std::thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            loop {
+                // Drain the screen even while the test waits on something else.
+                // Poll so an idle terminal can also stop when the test drops it.
+                let wait = if done.load(Ordering::Relaxed) {
+                    0u16
+                } else {
+                    50
+                };
+                let mut fd = [PollFd::new(reader.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut fd, wait) {
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Ok(0) if wait != 0 => continue,
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                match reader.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(used) => {
+                        if send.send(bytes[..used].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
         Self {
-            tool: Process(tool),
-            pty: File::from(pty.master),
-            shown: String::new(),
+            tool: Process(child),
+            pty: master,
+            // macOS may discard unread output when the last slave closes.
+            slave,
+            output,
+            exited,
+            shown: Vec::new(),
         }
     }
 
@@ -296,23 +358,26 @@ impl Terminal {
     fn through(&mut self, marker: &str) -> String {
         let end = Instant::now() + Duration::from_secs(22);
         loop {
-            if let Some(at) = self.shown.find(marker) {
+            if let Some(at) = self
+                .shown
+                .windows(marker.len())
+                .position(|part| part == marker.as_bytes())
+            {
                 let tail = self.shown.split_off(at + marker.len());
-                return std::mem::replace(&mut self.shown, tail);
+                return String::from_utf8_lossy(&std::mem::replace(&mut self.shown, tail))
+                    .into_owned();
             }
             assert!(Instant::now() < end, "did not show {marker}");
-            let mut fd = [PollFd::new(self.pty.as_fd(), PollFlags::POLLIN)];
-            let ready = match poll(&mut fd, 250_u16) {
-                Err(nix::errno::Errno::EINTR) => 0,
-                result => result.unwrap(),
-            };
-            if ready > 0 {
-                let mut bytes = [0; 1024];
-                let used = self.pty.read(&mut bytes).unwrap_or_default();
-                assert_ne!(used, 0, "ended before {marker}: {}", self.shown);
-                self.shown
-                    .push_str(&String::from_utf8_lossy(&bytes[..used]));
-            }
+            let bytes = self
+                .output
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "waiting for {marker}: {error}: {}",
+                        String::from_utf8_lossy(&self.shown)
+                    )
+                });
+            self.shown.extend(bytes);
         }
     }
 
@@ -321,11 +386,54 @@ impl Terminal {
     }
 
     fn finished(&mut self, worked: bool) {
+        let status = eventually("the tool exits", || self.tool.0.try_wait().unwrap());
+        self.read_after_exit();
         assert_eq!(
-            eventually("the tool exits", || self.tool.0.try_wait().unwrap()).success(),
-            worked
+            status.success(),
+            worked,
+            "{}",
+            String::from_utf8_lossy(&self.shown),
         );
     }
+
+    fn read_after_exit(&mut self) {
+        self.exited.store(true, Ordering::Relaxed);
+        let end = Instant::now() + Duration::from_secs(1);
+        while let Ok(bytes) = self
+            .output
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+        {
+            self.shown.extend(bytes);
+        }
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.exited.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn a_tool_can_exit_after_more_output_than_the_terminal_can_hold() {
+    let mut command = Command::new("sh");
+    command.args(["-c", "printf '%262144s\\n' 'all output read'"]);
+    let mut terminal = Terminal::spawn(command);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = terminal.tool.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the tool stalled writing to the terminal"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success());
+    terminal.read_after_exit();
+    assert_eq!(terminal.through("all output read").len(), 262144);
 }
 
 fn server_line(local: &mut BufReader<UnixStream>) -> String {
@@ -341,6 +449,16 @@ fn admin(folder: &Path, command: &str) -> BufReader<UnixStream> {
         .unwrap();
     let mut local = BufReader::new(socket);
     writeln!(local.get_mut(), "{command}").unwrap();
+    if command == "first-start" {
+        assert!(
+            server_line(&mut local)
+                .trim_end()
+                .parse::<ServerAddress>()
+                .unwrap()
+                .keys()
+                .is_some()
+        );
+    }
     assert!(server_line(&mut local).contains("Waiting for a device"));
     local
 }
@@ -372,11 +490,13 @@ fn approve(tool: &mut Terminal, local: &mut BufReader<UnixStream>) {
 }
 
 fn pair_machine(computer: &Machine, runner: &Machine, address: &str) {
-    let mut pairing = Terminal::run(
-        runner,
-        &["pair", "--server", address, "--name", "Build machine"],
-    );
-    pairing.through("Enter this code on your connected device.\r\n");
+    let mut pairing = Terminal::run(runner, &["pair", "--name", "Build machine"]);
+    pairing.through("Paste the server line: ");
+    let (prefix, door) = address.rsplit_once('/').unwrap();
+    let (left, right) = door.split_at(door.len() / 2);
+    pairing.send(&format!("{prefix}/{left} {right}"));
+    let shown = pairing.through("Enter this code on your connected device.\r\n");
+    assert!(!shown.contains(address));
     let code = pairing.line();
     pairing.through("Compare these words before adding the machine.\r\n");
     let before = pairing.line();
@@ -423,7 +543,18 @@ fn pair_computer(owner: &Machine, joining: &mut Terminal) {
 }
 
 #[test]
-fn keyed_server_lines_are_refused_without_showing_the_keys() {
+fn devices_on_an_unset_computer_suggests_setup() {
+    let computer = Machine::computer();
+    let reason = computer.essorun(&["devices"]).bad();
+    assert!(
+        reason.contains("Set up this computer first with essorun setup"),
+        "{reason}"
+    );
+    assert!(!reason.contains("--server"), "{reason}");
+}
+
+#[test]
+fn old_or_malformed_server_lines_are_refused_without_showing_the_keys() {
     use essorun_core::address::{DoorKey, ServerAddress, ServerKey};
 
     let machine = Machine::running();
@@ -435,7 +566,7 @@ fn keyed_server_lines_are_refused_without_showing_the_keys() {
     let door = line.rsplit_once('/').unwrap().1;
     let malformed = format!("{}/extra", line.as_str());
     for (given, message) in [
-        (line.as_str(), "does not support server addresses with keys"),
+        ("localhost:7443", "essorun-server address"),
         (malformed.as_str(), "server key and a door key"),
     ] {
         for command in ["setup", "pair"] {
@@ -525,7 +656,7 @@ fn a_right_server_line_keeps_the_real_errors() {
     ] {
         let error = machine.essorun(args).bad();
         assert!(error.contains(real), "{error}");
-        assert!(!error.contains("Give the server line"), "{error}");
+        assert!(!error.contains("Paste the full server line"), "{error}");
         assert_no_group(&line, &error);
     }
     let error = machine
@@ -607,7 +738,9 @@ fn broken_lines_in_a_wrong_place_show_no_key_group() {
             "{}",
             ran.error
         );
-        assert!(ran.error.contains("Give the server line after --server"));
+        assert!(ran.error.contains(
+            "Paste the full server line when essorun setup or essorun pair asks for it."
+        ));
         assert_no_group(&line, &ran.out);
         assert_no_group(&line, &ran.error);
     }
@@ -626,6 +759,37 @@ fn broken_lines_in_a_wrong_place_show_no_key_group() {
     assert_no_group(&line, &String::from_utf8_lossy(&output.stdout));
 }
 
+#[test]
+fn setup_and_pair_hide_text_after_double_dash() {
+    let machine = Machine::computer();
+    for command in ["setup", "pair"] {
+        let error = machine.essorun(&[command, "--", "-PrivateFragment"]).bad();
+        assert!(error.contains("does not take a value here"), "{error}");
+        assert!(!error.contains("PrivateFragment"));
+    }
+}
+
+#[test]
+fn a_non_utf8_executable_name_still_hides_misplaced_fragments() {
+    use std::{
+        ffi::OsStr,
+        os::unix::{ffi::OsStrExt, process::CommandExt},
+    };
+
+    let machine = Machine::computer();
+    for command in ["setup", "pair"] {
+        let output = machine
+            .command(&[command, "PrivateFragment"])
+            .arg0(OsStr::from_bytes(b"essorun-\xff"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("does not take a value here"), "{error}");
+        assert!(!error.contains("PrivateFragment"));
+    }
+}
+
 /// The text of a message is not in the error, and a name can look like a key.
 #[test]
 fn errors_that_the_user_needs_are_not_replaced() {
@@ -634,7 +798,7 @@ fn errors_that_the_user_needs_are_not_replaced() {
     for text in [&format!("read {long}"), &keyed_line()] {
         let error = machine.essorun(&["say", "0123", text]).bad();
         assert!(error.starts_with("Essorun is not running"), "{error}");
-        assert!(!error.contains("Give the server line"), "{error}");
+        assert!(!error.contains("Paste the full server line"), "{error}");
         let error = machine.essorun(&["say", "0123", text, "--quue"]).bad();
         assert!(error.contains("unexpected argument '--quue'"), "{error}");
     }
@@ -703,8 +867,8 @@ fn a_remote_message_is_saved_when_the_server_name_cannot_be_found() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
     let (_server, address) = server(&folder, None, false);
-    let port = address.parse::<SocketAddr>().unwrap().port();
-    let named = format!("relay.invalid:{port}");
+    let port = target(&address).port();
+    let named = with_endpoint(&address, &format!("relay.invalid:{port}"));
     let runner = Machine::running();
     let mut local = admin(&folder, "first-start");
     let mut setup = Terminal::run(&owner, &["setup", "--server", &named]);
@@ -737,6 +901,38 @@ fn a_remote_message_is_saved_when_the_server_name_cannot_be_found() {
     runner.settled(&session);
     let sent = runner.messages();
     assert_eq!(sent.iter().filter(|message| *message == text).count(), 1);
+}
+
+#[test]
+fn remote_text_messages_are_saved_when_inventory_cannot_be_read() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (server, address) = server(&folder, None, false);
+    let relay = Relay::start(&folder, target(&address));
+    let through = with_endpoint(&address, &relay.address.to_string());
+    let owner = Machine::computer();
+    let runner = Machine::running();
+    let mut local = admin(&folder, "first-start");
+    let mut setup = Terminal::run(&owner, &["setup", "--server", &through]);
+    save_words(&mut setup);
+    approve(&mut setup, &mut local);
+    pair_machine(&owner, &runner, &address);
+    let session = runner.session("say ready");
+    runner.settled(&session);
+    let remote = ["--machine", "Build machine"];
+    let say = |text| owner.essorun(&[&remote[..], &["say", &session, text]].concat());
+    let saved = || owner.json(&[&remote[..], &["retry-saved"]].concat());
+
+    relay.withhold(Kind::Inventory);
+    let text = "written when the inventory did not answer";
+    say(text).good();
+    assert!(runner.settled(&session).contains(text));
+
+    drop(relay);
+    drop(server);
+    let offline = say("written while offline").bad();
+    assert!(offline.contains("The saved ID is"), "{offline}");
+    assert_eq!(saved().as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -807,10 +1003,9 @@ fn misplaced_server_lines_with_mistyped_key_lengths_are_hidden() {
             assert!(!ran.worked);
             assert!(ran.error.contains(reason), "{}", ran.error);
             if args[0] == "where" {
-                assert!(
-                    ran.error
-                        .ends_with("Give the server line after --server.\n")
-                );
+                assert!(ran.error.ends_with(
+                    "Paste the full server line when essorun setup or essorun pair asks for it.\n"
+                ));
             }
             assert_no_group(&line, &ran.out);
             assert_no_group(&line, &ran.error);
@@ -823,8 +1018,8 @@ fn setup_pair_and_list_by_server_name() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
     let (_server, address) = server(&folder, None, false);
-    let port = address.parse::<SocketAddr>().unwrap().port();
-    let address = format!("localhost:{port}");
+    let port = target(&address).port();
+    let address = with_endpoint(&address, &format!("localhost:{port}"));
     let owner = Machine::computer();
     let runner = Machine::running();
     let mut local = admin(&folder, "first-start");
@@ -939,7 +1134,7 @@ fn a_saved_late_answer_runs_once_and_a_second_computer_sees_it() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
     let (_server, address) = server(&folder, None, false);
-    let relay = Relay::start(address.parse().unwrap());
+    let relay = Relay::start(&folder, target(&address));
     let owner = Machine::computer();
     let guest = Machine::computer();
     let mut runner = Machine::new();
@@ -1165,7 +1360,7 @@ fn check_lost_answers(rounds: std::ops::Range<u8>) {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
     let (_server, address) = server(&folder, None, false);
-    let relay = Relay::start(address.parse().unwrap());
+    let relay = Relay::start(&folder, target(&address));
     let computer = Machine::computer();
     let mut runner = Machine::new();
     runner.start_through(relay.address);
@@ -1354,16 +1549,15 @@ fn first_start_pair_remove_and_get_back_in() {
     let folder = root.path().join("server");
     let (running, address) = server(&folder, None, false);
     let computer = Machine::computer();
-    let proxy = Relay::start(address.parse().unwrap());
+    let proxy = Relay::start(&folder, target(&address));
     let mut runner = Machine::new();
     runner.start_through(proxy.address);
     runner.essorun(&["project", "add", "my-app"]).good();
     let other = Machine::computer();
     let mut local = admin(&folder, "first-start");
-    let mut first = Terminal::run(
-        &computer,
-        &["setup", "--server", &address, "--name", "Office"],
-    );
+    let mut first = Terminal::run(&computer, &["setup", "--name", "Office"]);
+    first.through("Paste the server line: ");
+    first.send(&address);
     let old = save_words(&mut first);
     approve(&mut first, &mut local);
 
@@ -1397,8 +1591,8 @@ fn first_start_pair_remove_and_get_back_in() {
     );
     eventually("the daemon wrote the first file piece", || {
         if let Some(status) = upload.tool.0.try_wait().unwrap() {
-            let mut shown = String::new();
-            let _ = upload.pty.read_to_string(&mut shown);
+            upload.read_after_exit();
+            let shown = String::from_utf8_lossy(&upload.shown);
             panic!("the upload exited before its answer was dropped ({status}): {shown}");
         }
         (proxy.loss.load(Ordering::SeqCst) == 2).then_some(())
@@ -1868,7 +2062,7 @@ fn first_start_pair_remove_and_get_back_in() {
     assert!(new != old && new != rotated);
     approve(&mut recovery, &mut local);
     let reason = computer.essorun(&["devices"]).bad();
-    let join_advice = "If you made a new start on another computer, pair this one again with essorun setup --server <address> --join.";
+    let join_advice = "If you made a new start on another computer, pair this one again with essorun setup --join.";
     assert!(reason.contains(join_advice), "{reason}");
     assert!(recovered.essorun(&["devices"]).good().contains("Recovered"));
     let former = recovered.essorun(&["machines"]).good();
@@ -1947,11 +2141,9 @@ fn first_start_pair_remove_and_get_back_in() {
 fn recovery_by_name_reads_a_lost_machine_from_its_previous_list() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
-    // Add network delay to the real server's pause for the recovery login.
-    let relay = Relay::waiting_with_words_delay(Duration::from_millis(500));
-    let (_server, backend) = server_with_relay(&folder, None, false, Some(relay.address));
-    relay.upstream.set(backend.parse().unwrap()).unwrap();
-    let address = relay.address.to_string();
+    let (_server, backend) = server(&folder, None, false);
+    let relay = PortForward::start(target(&backend));
+    let address = with_endpoint(&backend, &relay.address.to_string());
     let computer = Machine::computer();
     let runner = Machine::running();
     let mut local = admin(&folder, "first-start");
@@ -1973,7 +2165,7 @@ fn recovery_by_name_reads_a_lost_machine_from_its_previous_list() {
     drop((runner, computer));
     let recovered = Machine::computer();
     let mut local = admin(&folder, "new-start");
-    let address = format!("localhost:{}", relay.address.port());
+    let address = with_endpoint(&backend, &format!("localhost:{}", relay.address.port()));
     let mut setup = Terminal::run(&recovered, &["setup", "--server", &address, "--with-words"]);
     setup.through("Enter your 24 recovery words. ");
     setup.send(&words);
@@ -2072,9 +2264,7 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
     let mut older = Terminal::run(&computer, &["setup", "--server", &address, "--with-words"]);
     older.through("Enter your 24 recovery words. ");
     older.send(&old);
-    older.through(
-        "This computer has a newer signed list. Use essorun setup --server <address> --new-start.",
-    );
+    older.through("This computer has a newer signed list. Use essorun setup --new-start to keep the newer keys.");
     older.finished(false);
     drop((local, running));
     let (_running, _) = server(&backup, Some(&address), true);
@@ -2116,8 +2306,8 @@ fn moving_address_requires_agreement_and_keeps_the_old_profile_until_success() {
 
     let (_running, moved) = server(&folder, None, false);
     assert_ne!(address, moved);
-    let port = moved.parse::<SocketAddr>().unwrap().port();
-    let moved = format!("localhost:{port}");
+    let port = target(&moved).port();
+    let moved = with_endpoint(&moved, &format!("localhost:{port}"));
     let mut move_address = Terminal::run(&computer, &["setup", "--server", &moved]);
     move_address
         .through("The server shows your signed list. Use this address? Type yes to continue. ");
@@ -2128,6 +2318,21 @@ fn moving_address_requires_agreement_and_keeps_the_old_profile_until_success() {
 
     let other = root.path().join("other");
     let (_other, other_address) = server(&other, None, false);
+    let mut again = Terminal::run(
+        &computer,
+        &["setup", "--server", &other_address, "--new-start"],
+    );
+    let old: ServerAddress = moved.parse().unwrap();
+    let new: ServerAddress = other_address.parse().unwrap();
+    let prompt = format!(
+        "This computer will leave {old} and start again at {new} with its saved keys. Type yes to continue."
+    );
+    let shown = again.through(&prompt);
+    assert!(!shown.contains(&moved) && !shown.contains(&other_address));
+    again.send("no");
+    again.finished(false);
+    assert!(computer.essorun(&["devices"]).good().contains("Office"));
+
     let args = [
         "setup",
         "--server",
@@ -2142,6 +2347,38 @@ fn moving_address_requires_agreement_and_keeps_the_old_profile_until_success() {
         "Run sudo essorun-server --folder <path> first-start on the server and try again.",
     );
     begun.finished(false);
+    assert!(computer.essorun(&["devices"]).good().contains("Office"));
+}
+
+#[test]
+fn a_changed_server_key_at_the_same_endpoint_requires_agreement() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (running, old) = server(&folder, None, false);
+    let computer = Machine::computer();
+    let mut local = admin(&folder, "first-start");
+    let mut initial = Terminal::run(&computer, &["setup", "--server", &old, "--name", "Office"]);
+    save_words(&mut initial);
+    approve(&mut initial, &mut local);
+    drop(running);
+
+    let (other, new) = server(&root.path().join("other"), Some(&old), false);
+    let endpoint: ServerAddress = new.parse().unwrap();
+    assert_eq!(target(&old), target(&new));
+    assert_ne!(old, new);
+    let mut again = Terminal::run(&computer, &["setup", "--server", &new, "--new-start"]);
+    let shown = again.through("Type yes to continue. ");
+    assert!(
+        shown.contains(&format!(
+            "The server at {endpoint} has a different key now."
+        )),
+        "{shown}"
+    );
+    assert!(!shown.contains(&old) && !shown.contains(&new));
+    again.send("no");
+    again.finished(false);
+    drop(other);
+    let (_running, _) = server(&folder, Some(&old), false);
     assert!(computer.essorun(&["devices"]).good().contains("Office"));
 }
 
@@ -2194,10 +2431,9 @@ fn a_saved_first_start_can_be_forgotten_after_another_computer_wins() {
 fn killed_membership_tool_keeps_the_same_offer_and_changes() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
-    let relay = Relay::waiting();
-    let (_server, backend) = server_with_relay(&folder, None, false, Some(relay.address));
-    relay.upstream.set(backend.parse().unwrap()).unwrap();
-    let address = relay.address.to_string();
+    let (_server, backend) = server(&folder, None, false);
+    let relay = Relay::start(&folder, target(&backend));
+    let address = with_endpoint(&backend, &relay.address.to_string());
     let owner = Machine::computer();
     let guest = Machine::computer();
     let mut local = admin(&folder, "first-start");
@@ -2302,11 +2538,161 @@ fn killed_membership_tool_keeps_the_same_offer_and_changes() {
 }
 
 #[test]
+fn setup_and_pair_prompt_for_a_server_line() {
+    let machine = Machine::new();
+    for command in ["setup", "pair"] {
+        let mut tool = Terminal::run(&machine, &[command]);
+        tool.through("Paste the server line:");
+        tool.send("localhost:7443");
+        tool.through("essorun-server address");
+        tool.finished(false);
+    }
+}
+
+#[test]
+fn a_wrapped_secret_does_not_leave_input_for_the_shell() {
+    for command in ["pair", "setup"] {
+        let machine = Machine::computer();
+        let (mut terminal, slave) = terminal_with_slave(&machine, &[command]);
+        terminal.through("Paste the server line: ");
+        terminal
+            .pty
+            .write_all(b"127.0.0.1:7443/Bad\nexample-door-fragment\n")
+            .unwrap();
+        terminal.finished(false);
+        let mut probe = [PollFd::new(slave.as_fd(), PollFlags::POLLIN)];
+        assert_eq!(
+            poll(&mut probe, 0u16).unwrap(),
+            0,
+            "{command} left a fragment in the terminal"
+        );
+    }
+}
+
+#[test]
+fn a_bad_server_key_has_separate_paste_instructions() {
+    let machine = Machine::computer();
+    let mut terminal = Terminal::run(&machine, &["setup"]);
+    terminal.through("Paste the server line: ");
+    terminal.send("127.0.0.1:7443/Bad/Bad");
+    let shown = terminal.through("Paste the full server line on one line.");
+    assert!(
+        shown.contains("Check the 28 letters and numbers of the server key. Paste the full server line on one line."),
+        "{shown}"
+    );
+    terminal.finished(false);
+}
+
+#[test]
+fn a_late_server_line_fragment_is_discarded_before_echo_returns() {
+    'commands: for command in ["pair", "setup"] {
+        let machine = Machine::computer();
+        for _ in 0..20 {
+            let (mut terminal, slave) = terminal_with_slave(&machine, &[command]);
+            terminal.through("Paste the server line: ");
+            let started = Instant::now();
+            terminal.pty.write_all(b"127.0.0.1:7443/Bad\n").unwrap();
+            terminal.through("\n");
+            std::thread::sleep(Duration::from_millis(50));
+            terminal.pty.write_all(b"example-late-fragment").unwrap();
+            let elapsed = started.elapsed();
+            terminal.finished(false);
+            if elapsed > Duration::from_millis(90) {
+                // This fragment may have arrived after the terminal was restored.
+                continue;
+            }
+
+            terminal.pty.write_all(b"\n").unwrap();
+            let mut probe = [PollFd::new(slave.as_fd(), PollFlags::POLLIN)];
+            assert_ne!(poll(&mut probe, 1000u16).unwrap(), 0);
+            let mut line = [0; 128];
+            let length = nix::unistd::read(&slave, &mut line).unwrap();
+            assert_eq!(
+                &line[..length],
+                b"\n",
+                "{command} left a fragment in the terminal"
+            );
+            continue 'commands;
+        }
+        panic!("{command}: no late fragment was written within 90 ms in 20 attempts");
+    }
+}
+
+#[test]
+fn resuming_hidden_input_after_suspend_asks_to_paste_again() {
+    use nix::{
+        sys::{
+            signal::{Signal, kill},
+            wait::{WaitPidFlag, WaitStatus, waitpid},
+        },
+        unistd::Pid,
+    };
+
+    let machine = Machine::computer();
+    let (mut terminal, _slave) = terminal_with_slave(&machine, &["setup"]);
+    terminal.through("Paste the server line: ");
+    terminal.pty.write_all(b"example unfinished input").unwrap();
+    let pid = Pid::from_raw(terminal.tool.0.id().cast_signed());
+    kill(pid, Signal::SIGTSTP).unwrap();
+    eventually("the prompt is suspended", || {
+        matches!(
+            waitpid(pid, Some(WaitPidFlag::WUNTRACED | WaitPidFlag::WNOHANG)).unwrap(),
+            WaitStatus::Stopped(_, Signal::SIGTSTP)
+        )
+        .then_some(())
+    });
+    kill(pid, Signal::SIGCONT).unwrap();
+    terminal.through("The hidden input was cleared. Please enter it again.");
+    terminal.send("localhost:7443");
+    terminal.through("essorun-server address");
+    terminal.finished(false);
+}
+
+#[test]
+fn ctrl_c_discards_an_unfinished_paste_of_recovery_words() {
+    let machine = Machine::computer();
+    let address = "127.0.0.1:7443"
+        .parse::<ServerAddress>()
+        .unwrap()
+        .with_keys(
+            essorun_core::address::ServerKey::from_bytes([1; 16]),
+            essorun_core::address::DoorKey::from_bytes([2; 16]),
+        );
+    let line = address.to_secret_text();
+    let (mut terminal, slave) =
+        terminal_with_slave(&machine, &["setup", "--server", &line, "--with-words"]);
+    terminal.through("Enter your 24 recovery words. ");
+    terminal.pty.write_all(b"example unfinished words").unwrap();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(terminal.tool.0.id().cast_signed()),
+        nix::sys::signal::Signal::SIGINT,
+    )
+    .unwrap();
+    terminal.finished(false);
+    terminal.pty.write_all(b"\n").unwrap();
+    let mut probe = [PollFd::new(slave.as_fd(), PollFlags::POLLIN)];
+    assert_ne!(poll(&mut probe, 1000u16).unwrap(), 0);
+    let mut line = [0; 128];
+    let length = nix::unistd::read(&slave, &mut line).unwrap();
+    assert_eq!(&line[..length], b"\n");
+}
+
+fn terminal_with_slave(machine: &Machine, args: &[&str]) -> (Terminal, File) {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = machine.command(args);
+    command.process_group(0);
+    let terminal = Terminal::spawn(command);
+    let slave = terminal.slave.try_clone().unwrap();
+    (terminal, slave)
+}
+
+#[test]
 fn a_lost_take_back_reply_is_recovered_after_the_machine_restarts() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
     let (_server, address) = server(&folder, None, false);
-    let relay = Relay::start(address.parse().unwrap());
+    let relay = Relay::start(&folder, target(&address));
     let computer = Machine::computer();
     let mut runner = Machine::new();
     runner.start_through(relay.address);

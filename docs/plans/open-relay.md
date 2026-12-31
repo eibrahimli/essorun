@@ -29,10 +29,10 @@ This replaces [decision 0008](../decisions/0008-private-server.md).
 **On the Mac, once**
 
 5. Paste the full line, including the door key. Until the Mac app has its setup screens (step M8), use the terminal.
-   `essorun setup --server '<line with server key and door key>' --code '<start code>'`
+   `essorun setup --code '<start code>'`
 6. Save the 24 words, type three of them, compare the six words with the server, and type `yes` there.
 
-**For each further machine:** `essorun pair --server <line>`, as today. `sudo essorun-server address` shows the line again.
+**For each further machine:** Run `essorun pair` and paste the line when asked. `sudo essorun-server address` shows the line again.
 
 **For the phone, later:** install the app and scan the QR code on the Mac. The code holds the full line, including the server key and the door key.
 
@@ -78,7 +78,7 @@ The last column assumes the server key is safe. See [the risk of a stolen key](#
 
 | What a stranger could try | What stops it today | What we add |
 | --- | --- | --- |
-| Find the server with a scan | Private address | It is found. It says nothing before the locked connection stands |
+| Find the server with a scan | Private address | It can be found. The old upgrade greeting is sent only to private source addresses |
 | Listen, or stand in between | The private network | TLS 1.3, and the server's key in the address |
 | Pose as the server with a key from a stolen backup while standing in between | The private network. There is no server key in backups today | [Replace the stolen key](#replacing-a-stolen-server-key). Until devices take the new key, the false server could see who connects, delete copies and block a machine. Session text stays locked |
 | Guess a pairing code | 128 random bits, and only a connected device may ask | Nothing needed |
@@ -89,7 +89,7 @@ The last column assumes the server key is safe. See [the risk of a stolen key](#
 | Fill all places with connections | 16 for strangers, 4 for each address | More places, a longest time, and places kept for addresses from which a known device came lately |
 | Do this with many IPv6 addresses | Nothing | A whole IPv6 network (/64) counts as one address |
 | Do this with a removed phone | Nothing. **It can lock everybody out** | A removed device counts as a stranger. Each device has a small number of places |
-| Fill all places from 16 or more networks | Nothing | A [door key](#the-door-key) keeps out callers who only found the port |
+| Fill all places from 16 or more networks | Nothing | A [door key](#the-door-key) keeps out callers who only found the port. First-message places and the small login pool can still fill without the key |
 | Talk to the server without being asked | A stranger may offer a pairing at any time | A stranger gets nothing, unless a connected device opened a pairing or the administrator opened a start |
 | Fill the 16 places for pairing | 4 for each address | Many more places. The address with the most loses one first |
 | Send very slowly, or send pings for ever | 10 seconds for the login only | A longest time for each message and each stranger |
@@ -128,7 +128,7 @@ After restoring a database, keep network access closed until the administrator h
 
 **What an address touches today:** `setup`, `pair`, `--join`, saved computer profiles and daemon pairings, status, messages and login. Old addresses have neither key. Keep them working in pull request 3. Once the locked connection is required, ask for the new line before connecting.
 
-**Library:** `rustls`. Its first outside review was in [2020](https://cure53.de/pentest-report_rustls.pdf) and found only small things. It gets security repairs several times a year, so updates matter. It is a new library, so decision [0032](../decisions/0032-encryption-library.md) gets an addition. To check in pull request 4: a bare server key without a certificate, the size of the program, and the build on the Mac and Android.
+**Library:** `rustls`. Its first outside review was in [2020](https://cure53.de/pentest-report_rustls.pdf) and found only small things. It gets security repairs several times a year, so updates matter. See [Security](../security.md#were-the-libraries-checked-by-others) for the library and its provider. To check in pull request 4: a bare server key without a certificate, the size of the program, and the build on the Mac and Android.
 
 ### Options
 
@@ -226,8 +226,11 @@ So keep the private network installed for at least two weeks.
 | 1. Decision and plan | This page |
 | 2. Limits | Built in pull request 34. A flood from 16 or more networks can still keep out a device that was not connected lately. See the [door key](#the-door-key) |
 | 3. Addresses | Names and IPv6 work on the private network. The stores can keep a full line with keys. Connections with keys need step 4 |
-| 4 to 8 | Not started |
+| 4. Locked connection | Built in pull request 42. Machines that were paired before need step 5 to take the new line, so install both together |
+| 5 to 8 | Not started |
 
 ## Not checked
 
-Pull request 4 checks login time, memory and the Android build. Pull request 8 tests flood resistance. Office networks and iPhone are still untested.
+Measured for step 4 with a release build on a small Linux server, over the local connection, in three runs. One login took 3 to 16 ms on the server and 5 to 23 ms on the device. The server used about 4.2 MB of memory without devices and 5.9 MB with 64 idle ones. The numbers and the sizes of the programs are in pull request 42.
+
+The Android build is still unchecked. A login over a real or slow network was not measured. Pull request 8 tests flood resistance. Office networks and iPhone are still untested.

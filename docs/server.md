@@ -34,7 +34,7 @@ those parts are written over.
 
 ## Server names
 
-A server name on a private network means you trust that network's name lookup to direct your device to the server. The signed list still protects the content.
+The full server line lets your device check the server's key, even if the name lookup changes.
 
 Inside one running program, such as the daemon, connections to the same server
 share a lookup that is still running. If a lookup succeeds after its caller
@@ -62,18 +62,20 @@ contact the running server through a socket in that folder.
 | Command | What it does |
 | --- | --- |
 | `essorun-server run --listen <address:port>` | Listens at one private IPv4 address or one private IPv6 address in brackets. |
-| `essorun-server first-start` | Lets you review and approve the first device for an empty server. |
+| `essorun-server first-start` | Prints the full server line and lets you review and approve the first device for an empty server. |
+| `essorun-server address [host:port]` | Prints the full server line for the host and port you give. With no argument it uses the listening address. |
+| `essorun-server new-door-key` | Changes the door key and closes stranger connections that used the old one. Paired devices and machines receive the new key on their locked connection or at their next login. |
 | `essorun-server new-start` | Lets you review and approve a new list of devices. It keeps the locked session copies. |
 | `essorun-server restore` | Closes access after you bring back a database backup. Connect the computer with the latest list first. Check the list before you agree to open the server. |
-| `essorun-server status` | Shows whether the server is ready, empty or closed for restore. Shows refused and pushed out connections since the server started. |
+| `essorun-server status` | Shows whether the server is ready, empty or closed for restore. Counts refused and pushed-out connections and first messages without a usable door token. |
 
 ## Connection limits
 
 A computer can use 32 connections, a phone 16, and a machine one. A terminal
 that follows a remote session uses two. At its own limit, a computer or phone
 can replace a connection after about 50 seconds of silence. If all its
-connections are live, the new login is refused. A machine always
-replaces its one connection. When the known places are full, a new login can
+connections are live, a verified login gets a busy reply and can try again.
+A machine always replaces its one connection. When the known places are full, a new login can
 replace the oldest available connection of the signer with the most places.
 If the newcomer's next connection would bring it up to that signer's current
 share, a computer has priority over a machine, and a machine over a phone.
@@ -86,13 +88,36 @@ starts in the shared pool. Devices that use the same IPv4 address can compete
 for the same login places. A restart forgets all addresses. The server remembers
 each address again when a known device or machine signs in from it.
 
-The shared pool counts private IPv6 addresses separately, including unique
+The full server line includes the [door key](security.md#the-connection-to-the-server).
+The server checks its proof in the first TLS message before doing key
+exchange or signing. Connections with a valid proof can use the shared
+places. Paired devices also have 48 shared login places for reconnecting
+after a key change. A computer that was off during the change can use the
+new line if those places are full. A machine may need to be paired again
+until a later version can move its pairing to the new line. A removed device
+keeps the door key it received. Change it with `essorun-server new-door-key`
+after a theft.
+
+After two seconds of silence the server sends an upgrade greeting only to
+clients with private source addresses. A TLS first message has up to five
+seconds to finish. There are up to 512 places, including 16 for remembered
+addresses. A newcomer below its group's limit can take the oldest place from
+the busiest network in its lane. For global IPv6 the server chooses the
+busiest /48, then the busiest /64 in it. A /56 can use up to a quarter of
+its lane. Private IPv6 addresses count separately. A private /64 can use
+up to 128 shared first-message places. The small login pool for stale or
+missing door keys counts global IPv6 places by /48 and limits each /56 to
+four attempts per second. Across groups it opens up to 64 per second. It keeps
+two credits for groups with no waiting login.
+
+The shared login pool for callers with a valid token counts private IPv6 addresses separately, including unique
 local and link-local addresses. One private IPv6 /64 can use up to 12 of the
 16 shared places. Global IPv6 addresses count by /64. An IPv4 address
 written inside IPv6 counts as IPv4. A crowded group can lose a place to a
 newcomer, even during the short time normally allowed for signing in. A flood
-from many addresses can keep out devices whose addresses the server does not
-remember. Jobs keep running.
+can still fill the network or keep a client from signing in, especially when
+the flood and the client share an address. In a simulation, 1,000 unrelated IPv4 addresses at 4,000 attempts per
+second kept out newcomers even though none had a door key.
 
 Connections and messages have rate limits. An unfinished message has a time
 limit based on its size. Strangers can stay for up to three minutes on their
@@ -111,8 +136,9 @@ minute. These counts contain no addresses or keys.
    `essorun-server --folder <path> run --listen <address:port>`.
 2. In a second terminal on the server, run
    `sudo essorun-server --folder <path> first-start`. Use the same folder.
-3. On the computer, run `essorun setup --server <address:port>` with a
-   [host name or IP address](command-line.md#connect-this-machine-to-a-server).
+3. On the computer, run `essorun setup` and paste the full server line.
+   If your computer reaches a different host or port, get its full line
+   with `essorun-server address <host:port>`.
    Save the 24 recovery words, then type the three words it asks for.
 4. Compare the six words on the computer and the server. If all six match,
    type `yes` in the server terminal. If they differ, type `no` and start
@@ -126,7 +152,8 @@ minute. These counts contain no addresses or keys.
 
 A new start always [needs the password of the administrator](decisions/0075-a-new-start-needs-the-password.md).
 So run the server as a system user of its own, whose folder nobody else can
-open. Then `first-start`, `new-start` and `restore` work only with `sudo`.
+open. Then local commands such as `first-start`, `address` and
+`new-door-key` work only for the server user or with `sudo`.
 
 Look whether your user can use `sudo` without a password. Run
 `sudo -k`, and then `sudo -n true`. It has to say that a password is needed.
@@ -137,7 +164,10 @@ also an agent in [YOLO](security.md#yolo).
 
 Use SQLite's `.backup` command while the server is running. For example, open
 `server.db` with `sqlite3` and enter `.backup server-backup.db`. Keep the backup
-in a private folder.
+in a private folder. The backup brings back both the server key and the door
+key. Use `essorun-server address` to get its full line. A backup from before
+locked connections gets a new server key when it starts. Every device needs
+the new line, and machines need to be paired again until step 5 of the relay plan.
 
 If you run an older server version, stop the server before making a backup.
 
@@ -152,8 +182,11 @@ For an older database, start with `run --restore` to keep access closed.
 The server's `restore` command waits for a device to supply a signed list.
 The command-line tool can reopen the server with a new start. If you have
 the computer with the latest list, run `sudo essorun-server --folder <path> new-start`
-on the server and `essorun setup --server <address:port> --new-start` on that
-computer. Compare the six words before you agree, then pair your other
+on the server and `essorun setup --new-start` on that computer. Paste the
+line from the restored server and approve the address if asked. This uses
+the computer's saved list even if the server key or door key changed. If
+you start again at a different server, the prompt names the old and new
+addresses. Compare the six words before you agree, then pair your other
 devices and machines again.
 
 ### When you have only the 24 words
@@ -165,10 +198,11 @@ devices and machines again.
 2. In another terminal on the server machine, run
    `sudo essorun-server --folder <path> new-start`. While it waits, a device can
    read the saved list with the 24 words that match it.
-3. Run `essorun setup --server <address:port> --with-words` on the computer.
-   Enter the 24 words from the time of the backup. Save and check the new 24
-   words the tool gives you. If this computer has a newer signed list than
-   the backup, use `--new-start` on this computer so it keeps the newer keys.
+3. Run `essorun setup --with-words` on the computer and paste the restored
+   server's line. Enter the 24 words from the time of the backup. Save and
+   check the new 24 words the tool gives you. If this computer has a newer
+   signed list or made another start since the backup, use `--new-start`
+   on this computer so the next devices can receive the newer keys too.
 4. Compare the six words shown on the device and in the server terminal.
    If they match, type `yes` in the server terminal. The server opens when it
    saves the new list. If you type `no` or the ten minutes pass, it stays closed.

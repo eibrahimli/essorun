@@ -46,16 +46,63 @@ fn joined(members: &Members, person: &Person) -> DeviceList {
         .list
 }
 
-struct Raw {
-    read: Reader<tokio::net::tcp::OwnedReadHalf>,
-    send: tokio::net::tcp::OwnedWriteHalf,
+type Locked = tokio_rustls::client::TlsStream<TcpStream>;
+
+pub(super) struct Raw {
+    pub read: Reader<tokio::io::ReadHalf<Locked>>,
+    pub send: tokio::io::WriteHalf<Locked>,
 }
 
-async fn raw(stream: TcpStream, address: SocketAddr, key: &SigningKey) -> Raw {
-    let (read, mut send) = stream.into_split();
+pub(super) async fn lock_stream(
+    stream: TcpStream,
+    address: &ServerAddress,
+) -> std::io::Result<Locked> {
+    let (pin, door) = address.require_keys().unwrap();
+    let token = essorun_connection::door::new_token(door).unwrap();
+    lock_named(stream, *pin, token).await
+}
+
+pub(super) async fn lock_named(
+    stream: TcpStream,
+    pin: essorun_core::address::ServerKey,
+    token: String,
+) -> std::io::Result<Locked> {
+    tokio_rustls::TlsConnector::from(essorun_connection::tls::client_config(pin).unwrap())
+        .connect(
+            rustls::pki_types::ServerName::try_from(token).unwrap(),
+            stream,
+        )
+        .await
+}
+
+pub(super) async fn lock(address: &ServerAddress) -> std::io::Result<Locked> {
+    lock_stream(
+        TcpStream::connect(address.socket().unwrap()).await?,
+        address,
+    )
+    .await
+}
+
+pub(super) async fn raw(stream: TcpStream, address: &ServerAddress, key: &SigningKey) -> Raw {
+    let stream = lock_stream(stream, address).await.unwrap();
+    let session = stream.get_ref().1;
+    let public = session.peer_certificates().unwrap()[0].as_ref().to_vec();
+    let exporter = session
+        .export_keying_material([0; 32], essorun_connection::tls::EXPORTER, None)
+        .unwrap();
+    let binding = login::Binding {
+        public_key: &public,
+        exporter,
+    };
+    let (read, mut send) = tokio::io::split(stream);
     let mut read = Reader::new(read);
     let hello = read.read(State::Small).await.unwrap();
-    let proof = login::prove(key, hello.body[2..].try_into().unwrap(), 1, address);
+    let proof = login::prove(
+        key,
+        hello.body[2..].try_into().unwrap(),
+        login::VERSION,
+        &binding,
+    );
     let body = [&hello.body[..2], &proof].concat();
     write(&mut send, &Frame::new(Kind::Proof, body))
         .await
@@ -65,10 +112,10 @@ async fn raw(stream: TcpStream, address: SocketAddr, key: &SigningKey) -> Raw {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) async fn from_address(last: u8, address: SocketAddr) -> std::io::Result<TcpStream> {
+pub(super) async fn from_address(last: u8, address: &ServerAddress) -> std::io::Result<TcpStream> {
     let socket = TcpSocket::new_v4()?;
     socket.bind(SocketAddr::from(([127, 0, 0, last], 0)))?;
-    socket.connect(address).await
+    socket.connect(address.socket().unwrap()).await
 }
 
 pub(super) struct Setup {
@@ -82,7 +129,7 @@ pub(super) async fn setup() -> Setup {
     let folder = private_folder();
     let running = Running::start(folder.path()).await;
     let members = Members::start(folder.path(), &running).await;
-    let owner = members.owner.connect(running.address).await;
+    let owner = members.owner.connect(&running.address).await;
     Setup {
         folder,
         running,
@@ -107,7 +154,7 @@ pub(super) fn sealed(
 pub(super) async fn with_machine(s: &mut Setup) -> (Person, Client, Id, SessionKey) {
     let machine = Person::new(MemberKind::Machine);
     s.members.add(&mut s.owner, &machine).await;
-    let mut writer = s.members.ready(&machine, s.running.address).await;
+    let mut writer = s.members.ready(&machine, &s.running.address).await;
     let session = Id::random();
     let key = SessionKey::new(&s.members.list, &session, &machine.keys.signing).unwrap();
     ok(&mut writer, Kind::Envelope, key.envelope().to_bytes()).await;
@@ -120,7 +167,7 @@ async fn phone_can_repair_recovery_data_but_not_fill_the_chain() {
     let phone = Person::new(MemberKind::Phone);
     s.members.add(&mut s.owner, &phone).await;
     let mut list = joined(&s.members, &phone);
-    let mut peer = phone.connect(s.running.address).await;
+    let mut peer = phone.connect(&s.running.address).await;
     for _ in 0..3 {
         let change = list.change(&phone.keys.signing, Edit::Refresh).unwrap();
         ok(&mut peer, Kind::Change, change.to_bytes()).await;
@@ -138,7 +185,7 @@ async fn phone_can_repair_recovery_data_but_not_fill_the_chain() {
     s.running.task.abort();
     assert!(matches!((&mut s.running.task).await, Err(error) if error.is_cancelled()));
     let running = Running::start(s.folder.path()).await;
-    let mut peer = phone.connect(running.address).await;
+    let mut peer = phone.connect(&running.address).await;
     problem(
         &mut peer,
         Kind::Change,
@@ -155,7 +202,7 @@ async fn large_private_parts_leave_a_readable_final_link() {
     s.members.add(&mut s.owner, &phone).await;
     let mut list = joined(&s.members, &phone);
     let mut saved = s.members.saved.clone();
-    let mut peer = phone.connect(s.running.address).await;
+    let mut peer = phone.connect(&s.running.address).await;
     for _ in 0..3 {
         let new = Person::new(MemberKind::Machine);
         let change = list
@@ -219,7 +266,7 @@ fn first_link(person: &Person) -> Change {
 
 async fn proposal(
     person: &Person,
-    address: SocketAddr,
+    address: &ServerAddress,
 ) -> tokio::task::JoinHandle<Result<Frame, essorun_connection::Error>> {
     let mut peer = person.connect(address).await;
     ok(&mut peer, Kind::Begin, []).await;
@@ -233,7 +280,7 @@ async fn declined_signer_cannot_take_the_same_terminal_again() {
     let mut local = admin(s.folder.path(), "new-start").await;
     assert!(line(&mut local).await.contains("Waiting"));
     let first = Person::new(MemberKind::Computer);
-    let asked = proposal(&first, s.running.address).await;
+    let asked = proposal(&first, &s.running.address).await;
     assert!(line(&mut local).await.contains("Compare"));
     assert!(line(&mut local).await.starts_with("Type "));
     local.get_mut().write_all(b"no\n").await.unwrap();
@@ -242,10 +289,10 @@ async fn declined_signer_cannot_take_the_same_terminal_again() {
         asked.await.unwrap().unwrap(),
         Frame::problem(Problem::Forbidden)
     );
-    let mut retry = first.connect(s.running.address).await;
+    let mut retry = first.connect(&s.running.address).await;
     problem(&mut retry, Kind::Begin, [], Problem::Forbidden).await;
     let next = Person::new(MemberKind::Computer);
-    let asked = proposal(&next, s.running.address).await;
+    let asked = proposal(&next, &s.running.address).await;
     assert!(line(&mut local).await.contains("Compare"));
     assert!(line(&mut local).await.starts_with("Type "));
     local.get_mut().write_all(b"yes\n").await.unwrap();
@@ -258,7 +305,7 @@ async fn a_visible_proposal_freezes_membership_edits() {
     let mut s = setup().await;
     let mut local = admin(s.folder.path(), "new-start").await;
     assert!(line(&mut local).await.contains("Waiting"));
-    let asked = proposal(&Person::new(MemberKind::Computer), s.running.address).await;
+    let asked = proposal(&Person::new(MemberKind::Computer), &s.running.address).await;
     assert!(line(&mut local).await.contains("Compare"));
     assert!(line(&mut local).await.starts_with("Type "));
     let refresh = s
@@ -281,10 +328,7 @@ async fn a_visible_proposal_freezes_membership_edits() {
 #[tokio::test]
 async fn an_invalid_proof_does_not_spend_the_words_window() {
     let s = setup().await;
-    let (read, mut send) = TcpStream::connect(s.running.address)
-        .await
-        .unwrap()
-        .into_split();
+    let (read, mut send) = tokio::io::split(lock(&s.running.address).await.unwrap());
     let mut read = Reader::new(read);
     let hello = read.read(State::Small).await.unwrap();
     let signer = s.members.words.public().signer.to_bytes();
@@ -293,15 +337,15 @@ async fn an_invalid_proof_does_not_spend_the_words_window() {
         .await
         .unwrap();
     assert!(read.read(State::Small).await.is_err());
-    let first = Client::connect(s.running.address, &s.members.words.signing())
+    let first = Client::connect(&s.running.address, &s.members.words.signing())
         .await
         .unwrap();
     assert_eq!(first.role(), essorun_connection::Role::Words);
-    assert!(
-        Client::connect(s.running.address, &s.members.words.signing())
-            .await
-            .is_err()
-    );
+    let error = Client::connect(&s.running.address, &s.members.words.signing())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), Problem::Busy.text());
 }
 
 #[tokio::test]
@@ -313,7 +357,7 @@ async fn failed_proofs_slow_the_claimed_owner_without_locking_out_the_owner() {
     let service = server.service.clone();
     let address = server.address().unwrap();
     let running = Running {
-        address,
+        address: address.clone(),
         task: tokio::spawn(server.run()),
     };
     let members = Members::start(folder.path(), &running).await;
@@ -322,7 +366,7 @@ async fn failed_proofs_slow_the_claimed_owner_without_locking_out_the_owner() {
     let pause = || {
         tokio::time::pause();
         let mut service = service.lock().unwrap();
-        let (id, _) = service.accept(address.ip()).unwrap();
+        let (id, _) = service.accept(address.socket().unwrap().ip()).unwrap();
         let delay = service.proof_delay(id, Some(owner));
         service.disconnect(id);
         tokio::time::resume();
@@ -330,7 +374,7 @@ async fn failed_proofs_slow_the_claimed_owner_without_locking_out_the_owner() {
     };
     assert_eq!(pause(), Some(Duration::ZERO));
     for failed in 1..=2 {
-        let (read, mut send) = TcpStream::connect(address).await.unwrap().into_split();
+        let (read, mut send) = tokio::io::split(lock(&address).await.unwrap());
         let mut read = Reader::new(read);
         let hello = read.read(State::Small).await.unwrap();
         let proof = [&hello.body[..2], &owner.to_bytes(), &[0; 64]].concat();
@@ -341,7 +385,7 @@ async fn failed_proofs_slow_the_claimed_owner_without_locking_out_the_owner() {
         assert_eq!(pause(), Some(crate::limits::STRANGER_PAUSE * failed));
     }
     assert_eq!(
-        members.owner.connect(address).await.role(),
+        members.owner.connect(&address).await.role(),
         essorun_connection::Role::Device
     );
 }
@@ -439,13 +483,13 @@ async fn a_silent_crowd_leaves_room_for_a_known_device() {
     let mut silent = Vec::new();
     for number in 0..64 {
         silent.push(
-            from_address(2 + number / 8, s.running.address)
+            from_address(2 + number / 8, &s.running.address)
                 .await
                 .unwrap(),
         );
     }
     assert_eq!(
-        s.members.owner.connect(s.running.address).await.role(),
+        s.members.owner.connect(&s.running.address).await.role(),
         essorun_connection::Role::Device
     );
 }
@@ -498,7 +542,7 @@ pub(super) fn say(members: &Members, machine: &Person, text: String) -> Vec<u8> 
 async fn routes_are_limited_across_connections_of_one_signer() {
     let mut s = setup().await;
     let (machine, mut writer, _, _) = with_machine(&mut s).await;
-    let mut second = s.members.owner.connect(s.running.address).await;
+    let mut second = s.members.owner.connect(&s.running.address).await;
     let body = say(&s.members, &machine, "hello".into());
     for _ in 0..crate::limits::COMMANDS_PER_DEVICE {
         ok(&mut s.owner, Kind::Command, body.clone()).await;
@@ -543,8 +587,10 @@ fn the_live_database_uses_full_synchronous_writes() {
 async fn machine_must_confirm_the_current_link_and_present_copies_cannot_be_forgotten() {
     let mut s = setup().await;
     let (machine, _confirmed, session, _) = with_machine(&mut s).await;
-    let stream = TcpStream::connect(s.running.address).await.unwrap();
-    let mut unconfirmed = raw(stream, s.running.address, &machine.keys.signing).await;
+    let stream = TcpStream::connect(s.running.address.socket().unwrap())
+        .await
+        .unwrap();
+    let mut unconfirmed = raw(stream, &s.running.address, &machine.keys.signing).await;
     while unconfirmed.read.read(State::Member).await.unwrap().kind != Kind::InventoryPage {}
     problem(
         &mut s.owner,
@@ -584,7 +630,7 @@ async fn machine_must_confirm_the_current_link_and_present_copies_cannot_be_forg
 async fn strangers_are_eventually_blocked_but_the_owner_can_still_connect() {
     let s = setup().await;
     let key = SigningKey::random();
-    let ip = s.running.address;
+    let ip = &s.running.address;
     // The first setup already spent one try from this address.
     for _ in 1..crate::limits::STRANGER_TRIES {
         assert_eq!(
@@ -627,7 +673,7 @@ async fn a_signer_has_a_share_of_membership_changes() {
     let list = joined(&s.members, &phone);
     let refresh = list.change(&phone.keys.signing, Edit::Refresh).unwrap();
     ok(
-        &mut phone.connect(s.running.address).await,
+        &mut phone.connect(&s.running.address).await,
         Kind::Change,
         refresh.to_bytes(),
     )
@@ -645,11 +691,11 @@ async fn admission_and_a_replaced_machine_cut_old_connections() {
     }
     let mut s = setup().await;
     let (machine, mut writer, _, _) = with_machine(&mut s).await;
-    let _next = machine.connect(s.running.address).await;
+    let _next = machine.connect(&s.running.address).await;
     closed(&mut writer).await;
     let guest = Person::new(MemberKind::Computer);
-    let mut guest_peer = guest.connect(s.running.address).await;
-    let mut words = Client::connect(s.running.address, &s.members.words.signing())
+    let mut guest_peer = guest.connect(&s.running.address).await;
+    let mut words = Client::connect(&s.running.address, &s.members.words.signing())
         .await
         .unwrap();
     let invite = s
@@ -660,7 +706,7 @@ async fn admission_and_a_replaced_machine_cut_old_connections() {
     ok(&mut words, Kind::LetIn, invite).await;
     closed(&mut guest_peer).await;
     assert_eq!(
-        guest.connect(s.running.address).await.role(),
+        guest.connect(&s.running.address).await.role(),
         essorun_connection::Role::LetIn
     );
 }
@@ -672,17 +718,17 @@ async fn a_loopback_pairing_slot_has_one_owner_and_one_answering_device() {
     let mut s = setup().await;
     let other = Person::new(MemberKind::Computer);
     s.members.add(&mut s.owner, &other).await;
-    let mut other = other.connect(s.running.address).await;
+    let mut other = other.connect(&s.running.address).await;
     for number in 0..5 {
         let person = Person::new(MemberKind::Phone);
         let code = PairingCode::random();
         let slot = code.slot().as_str().as_bytes().to_vec();
         let key = &person.keys.signing;
         // One machine has many loopback addresses, and they count as one.
-        let stream = from_address(2 + number as u8, s.running.address)
+        let stream = from_address(2 + number as u8, &s.running.address)
             .await
             .unwrap();
-        let mut peer = Client::authenticate(stream, s.running.address, key)
+        let mut peer = Client::authenticate(stream, &s.running.address, key)
             .await
             .unwrap();
         let offer = person.known.offer(&code).unwrap();
@@ -719,7 +765,7 @@ async fn restore_requires_the_signer_and_explicit_phone_consent() {
     let mut local = admin(s.folder.path(), "restore").await;
     assert!(line(&mut local).await.contains("Waiting"));
     let mut guest = Person::new(MemberKind::Computer)
-        .connect(s.running.address)
+        .connect(&s.running.address)
         .await;
     ok(&mut guest, Kind::Begin, []).await;
     let response = ask(&mut guest, Kind::Links, 0u64.to_be_bytes()).await;
@@ -738,7 +784,7 @@ async fn restore_requires_the_signer_and_explicit_phone_consent() {
         .list
         .change(&s.members.owner.keys.signing, Edit::Refresh)
         .unwrap();
-    let mut caller = phone.connect(s.running.address).await;
+    let mut caller = phone.connect(&s.running.address).await;
     ok(&mut caller, Kind::Begin, []).await;
     tokio::time::timeout(Duration::from_secs(2), async {
         problem(
@@ -769,7 +815,7 @@ async fn restore_requires_the_signer_and_explicit_phone_consent() {
     );
 
     // The computer can proceed in the same terminal.
-    let mut caller = s.members.owner.connect(s.running.address).await;
+    let mut caller = s.members.owner.connect(&s.running.address).await;
     ok(&mut caller, Kind::Begin, []).await;
     s.members.follow(&refresh);
     let asked = tokio::spawn(async move {
@@ -785,7 +831,7 @@ async fn restore_requires_the_signer_and_explicit_phone_consent() {
 
     let mut local = admin(s.folder.path(), "restore").await;
     assert!(line(&mut local).await.contains("Waiting"));
-    let mut caller = phone.connect(s.running.address).await;
+    let mut caller = phone.connect(&s.running.address).await;
     ok(&mut caller, Kind::Begin, []).await;
     let change = joined(&s.members, &phone)
         .change(&phone.keys.signing, Edit::Refresh)
@@ -862,7 +908,7 @@ async fn local_listener_survives_an_unwritable_log_and_tcp_accept_recovers() {
             .stderr(stderr)
             .spawn()
             .unwrap();
-        let mut child = ChildServer(child, ([127, 0, 0, 1], 0).into());
+        let mut child = ChildServer(child, SocketAddr::from(([127, 0, 0, 1], 0)).into());
         let address = wait_for_file(&folder.join("address")).await;
         child.1 = std::str::from_utf8(&address).unwrap().parse().unwrap();
         child
@@ -880,15 +926,13 @@ async fn local_listener_survives_an_unwritable_log_and_tcp_accept_recovers() {
     .await;
     let mut held = Vec::new();
     for _ in 0..crate::limits::COMPUTER_CONNECTIONS {
-        match tokio::time::timeout(
-            Duration::from_millis(350),
-            Client::connect(limited.1, &s.members.owner.keys.signing),
-        )
-        .await
-        {
-            Ok(Ok(peer)) => held.push(peer),
-            _ => break,
-        }
+        let mut stream = TcpStream::connect(limited.1.socket().unwrap())
+            .await
+            .unwrap();
+        // Keep the accepted file open while the server waits for a ClientHello.
+        // This fixture tests accept recovery, independently of TLS login time.
+        stream.write_all(&[22]).await.unwrap();
+        held.push(stream);
     }
     tokio::time::timeout(Duration::from_secs(3), async {
         while !fs::read_to_string(&log_file)
@@ -902,7 +946,7 @@ async fn local_listener_survives_an_unwritable_log_and_tcp_accept_recovers() {
     .unwrap();
     drop(held);
     assert_eq!(
-        Client::connect_retry(limited.1, &s.members.owner.keys.signing, 1)
+        Client::connect_retry(&limited.1, &s.members.owner.keys.signing, 4)
             .await
             .unwrap()
             .role(),
@@ -944,7 +988,7 @@ async fn a_phone_cannot_forget_a_former_copy() {
     ]
     .concat();
     problem(
-        &mut phone.connect(s.running.address).await,
+        &mut phone.connect(&s.running.address).await,
         Kind::Forget,
         place.clone(),
         Problem::Forbidden,
@@ -960,8 +1004,8 @@ async fn relays_and_envelopes_stay_with_the_named_machine() {
     let other = Person::new(MemberKind::Machine);
     s.members.add(&mut s.owner, &machine).await;
     s.members.add(&mut s.owner, &other).await;
-    let mut writer = s.members.ready(&machine, s.running.address).await;
-    let mut wrong = s.members.ready(&other, s.running.address).await;
+    let mut writer = s.members.ready(&machine, &s.running.address).await;
+    let mut wrong = s.members.ready(&other, &s.running.address).await;
     let key = SessionKey::new(&s.members.list, &Id::random(), &machine.keys.signing).unwrap();
     let mut envelope = key.envelope().to_bytes();
     envelope[17..33].copy_from_slice(other.known.id.as_str().as_bytes());
@@ -1019,7 +1063,7 @@ async fn a_first_link_must_belong_to_the_device_on_the_line() {
     assert!(line(&mut local).await.contains("Waiting"));
     let applicant = Person::new(MemberKind::Computer);
     let another = Person::new(MemberKind::Computer);
-    let mut peer = applicant.connect(s.running.address).await;
+    let mut peer = applicant.connect(&s.running.address).await;
     ok(&mut peer, Kind::Begin, []).await;
     tokio::time::timeout(Duration::from_secs(2), async {
         problem(

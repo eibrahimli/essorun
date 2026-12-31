@@ -1,7 +1,7 @@
 //! The commands and their options. The comments are the help for the user.
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
 
@@ -58,24 +58,19 @@ impl TypedValueParser for PrivateNameParser {
 
 /// Setup and pair take no positional values. Keep their option diagnostics,
 /// but leave out the values, which may be pieces of a pasted server line.
-pub fn private_argument_error(
-    error: &mut clap::Error,
-    executable: Option<&OsStr>,
-) -> Option<String> {
+pub fn private_argument_error(error: &mut clap::Error, args: &[OsString]) -> Option<String> {
     let Some(ContextValue::StyledStr(usage)) = error.get(ContextKind::Usage) else {
         return None;
     };
     let usage = usage.to_string();
-    let program = executable
-        .and_then(|path| Path::new(path).file_name())
-        .and_then(OsStr::to_str)
-        .unwrap_or("essorun");
-    let command = usage
-        .strip_prefix("Usage: ")?
-        .strip_prefix(program)?
-        .strip_prefix(' ')?
-        .split_whitespace()
-        .next()?;
+    let usage = usage.strip_prefix("Usage: ")?;
+    let program = args.first().and_then(|path| Path::new(path).file_name());
+    // Clap leaves the executable off a subcommand's usage if its name is not UTF-8.
+    let usage = match program.and_then(OsStr::to_str) {
+        Some(program) => usage.strip_prefix(program)?.strip_prefix(' ')?,
+        None => usage,
+    };
+    let command = usage.split_whitespace().next()?;
     if !matches!(command, "setup" | "pair") {
         return None;
     }
@@ -84,8 +79,15 @@ pub fn private_argument_error(
         let Some(ContextValue::String(argument)) = error.get(ContextKind::InvalidArg) else {
             return None;
         };
+        let positional = args
+            .iter()
+            .skip(1)
+            .skip_while(|arg| arg.as_os_str() != "--")
+            .skip(1)
+            .any(|arg| arg.as_os_str() == argument.as_str());
         let option = argument.split('=').next().unwrap_or_default();
-        if !option.starts_with('-')
+        if positional
+            || !option.starts_with('-')
             || !option.bytes().any(|letter| letter.is_ascii_alphabetic())
             || !option
                 .bytes()
@@ -262,8 +264,9 @@ pub enum Command {
     ForgetPending,
     /// Pair this machine with a server and compare the six words
     Pair {
-        #[arg(long, value_name = "ADDRESS:PORT", value_parser = ServerAddressParser)]
-        server: ServerAddress,
+        /// Full server line. Without it, paste the line when asked
+        #[arg(long, value_name = "SERVER_LINE", value_parser = ServerAddressParser)]
+        server: Option<ServerAddress>,
         /// How your devices show this machine. Without it, its host name counts
         #[arg(long, value_parser = PrivateNameParser)]
         name: Option<Name>,
@@ -281,8 +284,9 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct Setup {
-    #[arg(long, value_name = "ADDRESS:PORT", value_parser = ServerAddressParser)]
-    pub server: ServerAddress,
+    /// Full server line. Without it, paste the line when asked
+    #[arg(long, value_name = "SERVER_LINE", value_parser = ServerAddressParser)]
+    pub server: Option<ServerAddress>,
     /// How your devices show this computer. The host name is used by default
     #[arg(long, value_parser = PrivateNameParser)]
     pub name: Option<Name>,

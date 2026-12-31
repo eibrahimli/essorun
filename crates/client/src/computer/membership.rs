@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use essorun_connection::{Client, Fields, Frame, Kind, Page, Role};
 use essorun_core::{
     CannotLock, Refused,
+    address::ServerAddress,
     devices::{Agreement, DeviceList, Edit, Kind as MemberKind},
     id::Id,
     keys::{DeviceKeys, Signer},
@@ -86,41 +87,89 @@ pub(super) struct Current {
     pub recovery_uses: Vec<essorun_core::members::LetIn>,
 }
 
+enum Follow {
+    Login { mutation: bool },
+    Connected,
+}
+
 impl Computer {
     pub(super) async fn current(&mut self) -> Result<Current, Error> {
-        self.follow_membership(true).await
+        self.follow_membership(None, true).await
     }
 
     pub(super) async fn read_current(&mut self) -> Result<Current, Error> {
         self.vault.reload()?;
-        self.follow_membership(false).await
+        self.follow_membership(None, false).await
     }
 
-    async fn follow_membership(&mut self, mutation: bool) -> Result<Current, Error> {
+    pub(super) async fn current_at(&mut self, address: &ServerAddress) -> Result<Current, Error> {
+        self.follow_membership(Some(address), true).await
+    }
+
+    async fn follow_membership(
+        &mut self,
+        address: Option<&ServerAddress>,
+        mutation: bool,
+    ) -> Result<Current, Error> {
         let profile = self.vault.state.active.as_ref().ok_or(Error::NotSetUp)?;
         if profile.blocked {
             return Err(Error::DifferentList);
         }
-        let peer = wire::connect(&profile.address, &profile.keys()?.signing).await?;
-        self.follow_on(peer, mutation).await
+        let peer = wire::connect(
+            address.unwrap_or(&profile.address),
+            &profile.keys()?.signing,
+        )
+        .await?;
+        self.follow_on(peer, Follow::Login { mutation }).await
     }
 
     pub(super) async fn refresh_current(&mut self, current: Current) -> Result<Current, Error> {
         self.vault.reload()?;
         let active = self.vault.state.active.as_ref().ok_or(Error::NotSetUp)?;
-        if active.id != current.id {
+        if active.id != current.id
+            || active
+                .address
+                .keys()
+                .is_none_or(|(pin, _)| *pin != current.peer.server_key())
+        {
             return Err(Error::StaleReview);
         }
         let previous = current.list.members().to_bytes();
         let after = current.list.number().saturating_sub(1);
-        let refreshed = self.follow_on(current.peer, false).await?;
+        let refreshed = self.follow_on(current.peer, Follow::Connected).await?;
         if refreshed.list.links(after).first() != Some(&previous) {
             return Err(Error::DifferentList);
         }
         Ok(refreshed)
     }
 
-    async fn follow_on(&mut self, mut peer: Client, mutation: bool) -> Result<Current, Error> {
+    pub(super) fn save_door(&mut self, id: &Id, peer: &Client) -> Result<(), Error> {
+        let Some(door) = peer.door_update() else {
+            return Ok(());
+        };
+        self.vault.reload()?;
+        let mut next = self.vault.state.clone();
+        let profile = next
+            .active
+            .as_mut()
+            .filter(|profile| {
+                &profile.id == id
+                    && profile
+                        .address
+                        .keys()
+                        .is_some_and(|(pin, _)| *pin == peer.server_key())
+            })
+            .ok_or(Error::StaleReview)?;
+        if door.revision > profile.door_revision {
+            profile.address = door.apply(&profile.address)?;
+            profile.door_revision = door.revision;
+            self.vault.observe(next)?;
+        }
+        Ok(())
+    }
+
+    async fn follow_on(&mut self, mut peer: Client, follow: Follow) -> Result<Current, Error> {
+        let mutation = matches!(follow, Follow::Login { mutation: true });
         let profile = self.vault.state.active.as_ref().ok_or(Error::NotSetUp)?;
         if profile.blocked {
             return Err(Error::DifferentList);
@@ -152,12 +201,34 @@ impl Computer {
             Err(error) => return Err(error.into()),
         };
         let changed = followed.list != list;
-        if changed {
+        let door = peer.door_update().filter(|door| {
+            if followed.removed_by.is_some() {
+                return false;
+            }
+            match follow {
+                // A restored server can have an earlier door revision. Take
+                // the fresh answer after checking the signed list. The vault
+                // revision still protects concurrent local changes.
+                Follow::Login { .. } => {
+                    door.revision != profile.door_revision
+                        || profile
+                            .address
+                            .keys()
+                            .is_some_and(|(_, key)| *key != door.key)
+                }
+                Follow::Connected => door.revision > profile.door_revision,
+            }
+        });
+        if changed || door.is_some() {
             let mut next = self.vault.state.clone();
-            next.active
-                .as_mut()
-                .expect("active profile")
-                .set_list(&followed.list);
+            let profile = next.active.as_mut().expect("active profile");
+            if changed {
+                profile.set_list(&followed.list);
+            }
+            if let Some(door) = door {
+                profile.address = door.apply(&profile.address)?;
+                profile.door_revision = door.revision;
+            }
             if mutation {
                 self.vault.save(next)?;
             } else {
@@ -707,8 +778,9 @@ fn notice(record: &essorun_core::members::LetIn) -> (Id, [u8; 32], u64) {
 mod tests {
     use super::*;
     use essorun_connection::{Reader, State, write};
+    use essorun_core::address::ServerAddress;
     use essorun_server::{Config, Server};
-    use std::{fs::Permissions, net::SocketAddr, os::unix::fs::PermissionsExt};
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt, path::Path};
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::{TcpListener, TcpStream, UnixStream},
@@ -717,7 +789,8 @@ mod tests {
     // Dial a relay but sign for the real server. Cut immediately before a
     // request, or after the real server has handled it and sent a reply.
     async fn cut(
-        address: SocketAddr,
+        folder: &Path,
+        address: &ServerAddress,
         signing: &essorun_core::keys::SigningKey,
         before: Option<Kind>,
     ) -> Client {
@@ -725,9 +798,11 @@ mod tests {
             .await
             .unwrap();
         let relay_address = relay.local_addr().unwrap();
+        let backend = address.socket().unwrap();
+        let folder = folder.to_owned();
         tokio::spawn(async move {
             let (client, _) = relay.accept().await.unwrap();
-            let server = TcpStream::connect(address).await.unwrap();
+            let _ = essorun_server::test_frames::relay(&folder, client, backend, async move |client, server| {
             let (from_client, mut to_client) = client.into_split();
             let (from_server, mut to_server) = server.into_split();
             let mut from_client = Reader::new(from_client);
@@ -752,6 +827,7 @@ mod tests {
                     }
                 } => {},
             }
+            }).await;
         });
         let stream = TcpStream::connect(relay_address).await.unwrap();
         Client::authenticate(stream, address, signing)
@@ -819,12 +895,14 @@ mod tests {
         admin.get_mut().write_all(b"first-start\n").await.unwrap();
         let mut line = String::new();
         admin.read_line(&mut line).await.unwrap();
+        line.clear();
+        admin.read_line(&mut line).await.unwrap();
         assert!(line.starts_with("Waiting for a device"));
         let owner_folder = root.path().join("owner");
         let mut owner = Computer::open(&owner_folder).unwrap();
         let draft = owner
             .prepare_start(
-                address,
+                &address,
                 Name::new("Owner").unwrap(),
                 super::super::StartMode::First,
             )
@@ -864,7 +942,7 @@ mod tests {
 
         let mut guest = Computer::open(root.path().join("guest")).unwrap();
         let code = guest
-            .offer_computer(address, Name::new("Guest").unwrap())
+            .offer_computer(&address, Name::new("Guest").unwrap())
             .await
             .unwrap();
         let offer = owner
@@ -924,7 +1002,7 @@ mod tests {
             purpose: purpose.clone(),
         });
         owner.vault.save(next).unwrap();
-        current.peer = cut(address, &current.keys.signing, None).await;
+        current.peer = cut(&folder, &address, &current.keys.signing, None).await;
         let sent = wire::write(
             &mut current.peer,
             Frame::new(Kind::Change, change.to_bytes()),
@@ -935,7 +1013,7 @@ mod tests {
 
         let mut current = owner.current().await.unwrap();
         assert_eq!(change.status(&current.list), ChangeStatus::Accepted);
-        current.peer = cut(address, &current.keys.signing, None).await;
+        current.peer = cut(&folder, &address, &current.keys.signing, None).await;
         let lost = owner.finish_edit(current, &change, purpose).await.unwrap();
         let EditOutcome::WelcomeUncertain { words, .. } = lost else {
             panic!("the welcome reply was dropped");
@@ -945,7 +1023,7 @@ mod tests {
 
         running.abort();
         let _ = running.await;
-        let server = Server::bind(Config::for_tests_on(&folder, address))
+        let server = Server::bind(Config::for_tests_on(&folder, address.socket().unwrap()))
             .await
             .unwrap();
         let running = tokio::spawn(server.run());
@@ -969,7 +1047,7 @@ mod tests {
             .change(&current.keys.signing, Edit::NewWords(&words))
             .unwrap();
         let rotated = change.link().number();
-        current.peer = cut(address, &current.keys.signing, None).await;
+        current.peer = cut(&folder, &address, &current.keys.signing, None).await;
         assert!(matches!(
             owner.submit(current, change, Purpose::Words).await.unwrap(),
             EditOutcome::NewWords
@@ -982,7 +1060,7 @@ mod tests {
         assert_eq!(owner.members().await.unwrap().number, rotated);
 
         let mut joined = guest.current().await.unwrap();
-        joined.peer = cut(address, &joined.keys.signing, None).await;
+        joined.peer = cut(&folder, &address, &joined.keys.signing, None).await;
         let confirm = joined.list.confirm(&joined.id, &joined.keys.signing);
         assert!(matches!(
             wire::write(&mut joined.peer, Frame::new(Kind::Confirm, confirm)).await,
@@ -1009,7 +1087,7 @@ mod tests {
                 },
             )
             .unwrap();
-        current.peer = cut(address, &current.keys.signing, Some(Kind::Change)).await;
+        current.peer = cut(&folder, &address, &current.keys.signing, Some(Kind::Change)).await;
         let removed = owner
             .submit(
                 current,

@@ -5,10 +5,28 @@ use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
 
 use super::*;
 
-fn peer(listener: TcpListener, role: Role, delay: Duration) -> JoinHandle<()> {
+fn server_address(port: u16) -> (ServerAddress, tokio_rustls::TlsAcceptor) {
+    let (config, public) = tls::server_config(&tls::generate_private_key().unwrap()).unwrap();
+    let endpoint: ServerAddress = format!("relay.example:{port}").parse().unwrap();
+    (
+        endpoint.with_keys(tls::fingerprint(&public), DoorKey::random()),
+        config.into(),
+    )
+}
+
+fn peer(
+    listener: TcpListener,
+    tls: tokio_rustls::TlsAcceptor,
+    role: Role,
+    delay: Duration,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let called = stream.local_addr().unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = tls.accept(stream).await.unwrap();
+        let session = stream.get_ref().1;
+        let export = session
+            .export_keying_material([0; 32], tls::EXPORTER, None)
+            .unwrap();
         let challenge = [7; 32];
         let hello = [&login::VERSION.to_be_bytes()[..], &challenge].concat();
         write(&mut stream, &Frame::new(Kind::Challenge, hello))
@@ -16,9 +34,22 @@ fn peer(listener: TcpListener, role: Role, delay: Duration) -> JoinHandle<()> {
             .unwrap();
         let proof = Reader::new(&mut stream).read(State::Small).await.unwrap();
         assert_eq!(proof.kind, Kind::Proof);
-        login::check(&proof.body[2..], &challenge, login::VERSION, called).unwrap();
+        // The real server integration checks the proof with both binding fields.
+        // Here the challenge proves the client completed the TLS handshake.
+        assert_eq!(proof.body.len(), 98);
+        assert_ne!(export, [0; 32]);
         sleep(delay).await;
-        write(&mut stream, &Frame::new(Kind::Identity, vec![role as u8]))
+        let mut identity = vec![role as u8];
+        if matches!(role, Role::Machine | Role::Device) {
+            identity.extend(
+                DoorUpdate {
+                    revision: 1,
+                    key: DoorKey::random(),
+                }
+                .to_bytes(),
+            );
+        }
+        write(&mut stream, &Frame::new(Kind::Identity, identity))
             .await
             .unwrap();
     })
@@ -29,8 +60,8 @@ async fn a_slow_tcp_result_can_connect_after_another_is_refused() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let good = listener.local_addr().unwrap();
     let refused = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, good.port()));
-    let peer = peer(listener, Role::Machine, Duration::ZERO);
-    let address = format!("relay.example:{}", good.port()).parse().unwrap();
+    let (address, tls) = server_address(good.port());
+    let peer = peer(listener, tls, Role::Machine, Duration::ZERO);
     let key = SigningKey::random();
     let client = TEST_TCP
         .scope(
@@ -51,7 +82,7 @@ async fn an_address_that_cannot_be_used_here_does_not_hide_a_silent_one() {
 
     let ipv4 = SocketAddr::from(([192, 0, 2, 1], 443));
     let ipv6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 443));
-    let address = "relay.example:443".parse().unwrap();
+    let (address, _) = server_address(443);
     let key = SigningKey::random();
     let silent = (Duration::from_secs(60), None);
     let fails = |kind| (Duration::ZERO, Some(kind));
@@ -93,7 +124,7 @@ async fn an_address_that_cannot_be_used_here_does_not_hide_a_silent_one() {
 #[tokio::test(start_paused = true)]
 async fn a_lookup_answer_after_five_and_a_half_seconds_reaches_tcp() {
     let called = SocketAddr::from(([127, 0, 0, 1], 443));
-    let address = "relay.example:443".parse().unwrap();
+    let (address, _) = server_address(443);
     let key = SigningKey::random();
     let refused = io::ErrorKind::ConnectionRefused;
     let result = TEST_TCP
@@ -259,8 +290,8 @@ async fn a_delayed_login_works_with_a_single_number_or_with_an_alternative() {
         if alternatives {
             candidates.push(other.local_addr().unwrap());
         }
-        let peer = peer(listener, Role::Words, Duration::from_millis(1500));
-        let address = format!("relay.example:{}", called.port()).parse().unwrap();
+        let (address, tls) = server_address(called.port());
+        let peer = peer(listener, tls, Role::Words, Duration::from_millis(1500));
         let key = SigningKey::random();
         let client = Client::connect_with(&address, &key, None, async |_, _| Ok(candidates))
             .await
@@ -271,7 +302,7 @@ async fn a_delayed_login_works_with_a_single_number_or_with_an_alternative() {
 }
 
 #[tokio::test]
-async fn tries_ipv4_after_a_silent_ipv6_peer_and_signs_the_address_it_calls() {
+async fn tries_ipv4_after_a_silent_ipv6_peer() {
     let ipv4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let good = ipv4.local_addr().unwrap();
     let ipv6 = TcpListener::bind(("::1", good.port())).await.unwrap();
@@ -280,8 +311,8 @@ async fn tries_ipv4_after_a_silent_ipv6_peer_and_signs_the_address_it_calls() {
         let (_stream, _) = ipv6.accept().await.unwrap();
         std::future::pending::<()>().await;
     });
-    let peer = peer(ipv4, Role::Machine, Duration::from_millis(1500));
-    let address = format!("relay.example:{}", good.port()).parse().unwrap();
+    let (address, tls) = server_address(good.port());
+    let peer = peer(ipv4, tls, Role::Machine, Duration::from_millis(1500));
     let key = SigningKey::random();
     let client = timeout(
         limits::LOGIN,
@@ -314,8 +345,10 @@ async fn a_version_answer_ends_the_search_before_the_next_candidate() {
         let called = first.local_addr().unwrap();
         let other = TcpListener::bind(("::1", called.port())).await.unwrap();
         let candidates = vec![called, other.local_addr().unwrap()];
+        let (address, tls) = server_address(called.port());
         let peer = tokio::spawn(async move {
-            let (mut stream, _) = first.accept().await.unwrap();
+            let (stream, _) = first.accept().await.unwrap();
+            let mut stream = tls.accept(stream).await.unwrap();
             let hello = [&version.to_be_bytes()[..], &[7; 32]].concat();
             write(&mut stream, &Frame::new(Kind::Challenge, hello))
                 .await
@@ -326,7 +359,6 @@ async fn a_version_answer_ends_the_search_before_the_next_candidate() {
                 write(&mut stream, &Frame::problem(problem)).await.unwrap();
             }
         });
-        let address = format!("relay.example:{}", called.port()).parse().unwrap();
         let key = SigningKey::random();
         let result = Client::connect_with(&address, &key, None, async |_, _| Ok(candidates)).await;
         if version < login::VERSION || reply == Some(Problem::OlderServer) {
@@ -344,12 +376,81 @@ async fn a_version_answer_ends_the_search_before_the_next_candidate() {
 }
 
 #[tokio::test]
+async fn a_locked_login_refusal_ends_the_address_search() {
+    for problem in [None, Some(Problem::Busy), Some(Problem::Removed)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = listener.local_addr().unwrap();
+        let other = TcpListener::bind(("::1", first.port())).await.unwrap();
+        let candidates = vec![first, other.local_addr().unwrap()];
+        let (address, tls) = server_address(first.port());
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tls.accept(stream).await.unwrap();
+            let hello = [&login::VERSION.to_be_bytes()[..], &[7; 32]].concat();
+            write(&mut stream, &Frame::new(Kind::Challenge, hello))
+                .await
+                .unwrap();
+            let proof = Reader::new(&mut stream).read(State::Small).await.unwrap();
+            assert_eq!(proof.kind, Kind::Proof);
+            if let Some(problem) = problem {
+                write(&mut stream, &Frame::problem(problem)).await.unwrap();
+            }
+        });
+        let key = SigningKey::random();
+        let result = Client::connect_with(&address, &key, None, async |_, _| Ok(candidates)).await;
+        assert!(matches!(
+            (problem, result),
+            (None, Err(Error::LoginRefused))
+                | (Some(Problem::Busy), Err(Error::LoginProblem(Problem::Busy)))
+                | (Some(Problem::Removed), Err(Error::RemovalNotice))
+        ));
+        peer.await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), other.accept())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cleartext_version_one_server_gets_an_upgrade_message() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = ServerAddress::from(listener.local_addr().unwrap())
+        .with_keys(ServerKey::from_bytes([7; 16]), DoorKey::random());
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut hello = vec![0; 34];
+        hello[..2].copy_from_slice(&1_u16.to_be_bytes());
+        write(&mut stream, &Frame::new(Kind::Challenge, hello))
+            .await
+            .unwrap();
+        // Leave the socket open while the client reads the greeting. Closing
+        // with its TLS first message unread can reset the connection.
+        let drained = timeout(
+            Duration::from_secs(3),
+            tokio::io::copy(&mut stream, &mut tokio::io::sink()),
+        )
+        .await
+        .expect("the client closes after the old greeting");
+        if let Err(error) = drained {
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        }
+    });
+    assert!(matches!(
+        Client::connect(address, &SigningKey::random()).await,
+        Err(Error::OlderServer)
+    ));
+    peer.await.unwrap();
+}
+
+#[tokio::test]
 async fn looks_up_the_same_name_again_after_a_failure_and_a_change_of_ip() {
     let ipv4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let first = ipv4.local_addr().unwrap();
     let ipv6 = TcpListener::bind(("::1", first.port())).await.unwrap();
     let second = ipv6.local_addr().unwrap();
-    let address = format!("relay.example:{}", first.port()).parse().unwrap();
+    let (address, tls) = server_address(first.port());
     let key = SigningKey::random();
     let mut answers = [
         Err(io::Error::from(io::ErrorKind::NotFound)),
@@ -364,8 +465,8 @@ async fn looks_up_the_same_name_again_after_a_failure_and_a_change_of_ip() {
     };
     let missing = Client::connect_with(&address, &key, None, &mut resolve).await;
     assert!(matches!(missing, Err(Error::Lookup { .. })));
-    let first_peer = peer(ipv4, Role::Device, Duration::ZERO);
-    let second_peer = peer(ipv6, Role::Machine, Duration::ZERO);
+    let first_peer = peer(ipv4, tls.clone(), Role::Device, Duration::ZERO);
+    let second_peer = peer(ipv6, tls, Role::Machine, Duration::ZERO);
     for role in [Role::Device, Role::Machine] {
         let client = Client::connect_with(&address, &key, None, &mut resolve)
             .await
@@ -377,19 +478,21 @@ async fn looks_up_the_same_name_again_after_a_failure_and_a_change_of_ip() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn lookup_has_a_deadline_and_keyed_lines_never_start_it() {
+async fn lookup_has_a_deadline_and_an_old_line_never_starts_it() {
     let address = "relay.example:443".parse::<ServerAddress>().unwrap();
     let key = SigningKey::random();
     let started = Instant::now();
-    let result = Client::connect_with(&address, &key, None, async |_, _| {
+    let keyed = address
+        .clone()
+        .with_keys(ServerKey::from_bytes([7; 16]), DoorKey::from_bytes([8; 16]));
+    let result = Client::connect_with(&keyed, &key, None, async |_, _| {
         std::future::pending::<io::Result<Vec<SocketAddr>>>().await
     })
     .await;
     assert!(matches!(result, Err(Error::Lookup { .. })));
     assert!(started.elapsed() <= limits::LOGIN);
 
-    let address = address.with_keys(ServerKey::from_bytes([7; 16]), DoorKey::from_bytes([8; 16]));
     let result =
         Client::connect_with(&address, &key, None, async |_, _| panic!("started lookup")).await;
-    assert!(matches!(result, Err(Error::KeysUnsupported(_))));
+    assert!(matches!(result, Err(Error::KeysRequired(_))));
 }

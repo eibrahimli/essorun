@@ -90,9 +90,11 @@ pub async fn run(arguments: Arguments) -> Result<()> {
         } => {
             let (session, info) = match tool.find(&session).await {
                 Ok(info) => (info.id.clone(), Some(info)),
-                Err(error @ Trouble::Reading(Error::NotSent(Failure::Lookup(_))))
-                    if files.is_empty() =>
-                {
+                Err(
+                    error @ Trouble::Reading(Error::NotSent(
+                        Failure::Lookup(_) | Failure::Offline(_) | Failure::NoAnswer(_),
+                    )),
+                ) if files.is_empty() => {
                     // A full ID also identifies a text-only message when the inventory is down.
                     (Id::try_from(session).map_err(|_| error)?, None)
                 }
@@ -916,8 +918,8 @@ impl Tool {
         Ok(())
     }
 
-    async fn pair(&self, server: ServerAddress, name: Option<Name>) -> Result<()> {
-        server.require_plain().map_err(Trouble::text)?;
+    async fn pair(&self, server: Option<ServerAddress>, name: Option<Name>) -> Result<()> {
+        let server = crate::computer::server_line(server)?;
         if !can_confirm() {
             return Err(Trouble::text(
                 "pairing needs a terminal so you can compare and confirm the words",

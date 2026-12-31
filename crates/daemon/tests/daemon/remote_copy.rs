@@ -11,8 +11,8 @@ async fn re_pair_copies_two_hundred_sessions_and_ten_thousand_entries() {
     let (first, baseline) = turns(&machine, "unpaired").await;
     let folder = tempfile::tempdir_in("/tmp").unwrap();
     let (_server, address) = address(folder.path()).await;
-    let mut device = Device::start(address, folder.path()).await;
-    let former = device.pair(&socket, address).await;
+    let mut device = Device::start(&address, folder.path()).await;
+    let former = device.pair(&socket, &address).await;
     wait_state(&mut device, &former, &first, &socket).await;
     assert_eq!(local(&socket, json!("unpair")).await, "done");
     assert!(machine.stop().0.success());
@@ -21,7 +21,7 @@ async fn re_pair_copies_two_hundred_sessions_and_ten_thousand_entries() {
     machine.start();
 
     let began = Instant::now();
-    let latest = device.pair(&socket, address).await;
+    let latest = device.pair(&socket, &address).await;
     assert_ne!(former, latest);
     let (_, copying) = turns(&machine, "copying").await;
     let mut info = wait_state(&mut device, &latest, &ids[0], &socket).await;

@@ -30,31 +30,28 @@ use std::{ffi::OsString, process::ExitCode};
 
 use clap::Parser;
 
-const SERVER_LINE_HINT: &str = "Give the server line after --server.";
+const SERVER_LINE_HINT: &str =
+    "Paste the full server line when essorun setup or essorun pair asks for it.";
 
 #[doc(hidden)]
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    let mut args = args.into_iter();
-    let executable = args.next();
-    let arguments =
-        match arguments::Arguments::try_parse_from(executable.iter().cloned().chain(args)) {
-            Ok(arguments) => arguments,
-            Err(mut error) => {
-                // This is also the way of `--help`.
-                if error.use_stderr() {
-                    if let Some(message) =
-                        arguments::private_argument_error(&mut error, executable.as_deref())
-                    {
-                        screen::error(&message);
-                    } else {
-                        print_error(clean::text(&error.render().to_string()).trim_end());
-                    }
+    let args: Vec<_> = args.into_iter().collect();
+    let arguments = match arguments::Arguments::try_parse_from(&args) {
+        Ok(arguments) => arguments,
+        Err(mut error) => {
+            // This is also the way of `--help`.
+            if error.use_stderr() {
+                if let Some(message) = arguments::private_argument_error(&mut error, &args) {
+                    screen::error(&message);
                 } else {
-                    screen::piece(&clean::text(&error.render().to_string()));
+                    print_error(clean::text(&error.render().to_string()).trim_end());
                 }
-                return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
+            } else {
+                screen::piece(&clean::text(&error.render().to_string()));
             }
-        };
+            return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
+        }
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();

@@ -23,8 +23,15 @@ pub(super) async fn connect(
         if let Some((name, _)) = address.host_name()
             && let Ok(answer) = TEST_LOOKUP.try_with(|answer| *answer)
         {
+            let (pin, door) = address.require_keys()?;
             return match answer {
-                Some(socket) => Client::connect(socket, signing).await,
+                Some(socket) => {
+                    Client::connect(
+                        ServerAddress::from(socket).with_keys(*pin, door.clone()),
+                        signing,
+                    )
+                    .await
+                }
                 None => Err(essorun_connection::Error::Lookup { name: name.into() }),
             };
         }

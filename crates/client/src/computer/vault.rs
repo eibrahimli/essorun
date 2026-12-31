@@ -38,6 +38,8 @@ pub(super) struct State {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Profile {
     pub address: ServerAddress,
+    #[serde(default)]
+    pub door_revision: u64,
     pub id: Id,
     pub keys: Vec<u8>,
     pub list: Vec<u8>,
@@ -53,6 +55,7 @@ impl Profile {
     pub fn new(address: ServerAddress, id: Id, keys: &DeviceKeys, list: &DeviceList) -> Self {
         Self {
             address,
+            door_revision: 0,
             id,
             keys: keys.to_secret_bytes().to_vec(),
             list: list.to_secret_bytes().to_vec(),
@@ -69,6 +72,17 @@ impl Profile {
 
     pub fn list(&self) -> Result<DeviceList, Error> {
         Ok(DeviceList::from_own_database(&self.list)?)
+    }
+
+    pub(super) fn take_login_door(
+        &mut self,
+        peer: &essorun_connection::Client,
+    ) -> Result<(), Error> {
+        if let Some(door) = peer.door_update() {
+            self.address = door.apply(&self.address)?;
+            self.door_revision = door.revision;
+        }
+        Ok(())
     }
 
     pub fn set_list(&mut self, list: &DeviceList) {

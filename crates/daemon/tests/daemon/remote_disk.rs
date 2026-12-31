@@ -58,8 +58,8 @@ async fn full_disk_in_child() {
     let folder = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     let (_server, address) = address(folder.path()).await;
     let socket = machine.folder().join("private/daemon.sock");
-    let mut device = Device::start(address, folder.path()).await;
-    let daemon = device.pair(&socket, address).await;
+    let mut device = Device::start(&address, folder.path()).await;
+    let daemon = device.pair(&socket, &address).await;
 
     let filler = folder.path().join("filler");
     let mut fill = std::fs::File::create(&filler).unwrap();

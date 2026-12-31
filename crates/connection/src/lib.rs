@@ -50,10 +50,12 @@
 //! MachineChanged gives one machine ID and a byte for its new online status.
 
 mod client;
+pub mod door;
 pub mod limits;
 pub mod login;
 mod news;
 mod resolve;
+pub mod tls;
 
 use std::io;
 
@@ -66,7 +68,8 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("The connection ended: {0}")]
+    // Rustls errors and transport diagnostics can contain library URLs.
+    #[error("The connection ended: {}", .0.kind())]
     Io(#[from] io::Error),
     #[error("The message does not fit the protocol.")]
     Invalid,
@@ -75,7 +78,17 @@ pub enum Error {
     #[error("Could not look up the server name {name}.")]
     Lookup { name: String },
     #[error(transparent)]
-    KeysUnsupported(#[from] essorun_core::address::KeysUnsupported),
+    KeysRequired(#[from] essorun_core::address::KeysRequired),
+    #[error("The server key does not match the saved server line.")]
+    ServerKeyMismatch,
+    #[error(
+        "The server refused this login. The server line may be old or a clock may be wrong. Get the line again with essorun-server address and check the date on both devices."
+    )]
+    LoginRefused,
+    #[error("{}", .0.text())]
+    LoginProblem(Problem),
+    #[error("The server says this device was removed. Check the signed list on another device.")]
+    RemovalNotice,
     #[error("The server did not reply in time. The outcome is not known.")]
     OutcomeUnknown,
     #[error("Too many places changed while waiting for the server.")]
@@ -86,6 +99,19 @@ pub enum Error {
     OlderServer,
     #[error("The client program is older than this server.")]
     OlderClient,
+}
+
+impl Error {
+    pub fn retryable_login(&self) -> bool {
+        matches!(
+            self,
+            Self::Io(_)
+                | Self::Timeout
+                | Self::Lookup { .. }
+                | Self::LoginRefused
+                | Self::LoginProblem(Problem::Busy)
+        )
+    }
 }
 
 macro_rules! numbers {
@@ -117,7 +143,7 @@ numbers!(Kind {
     Envelope = 27, Entry = 28, Delete = 29, Forget = 30,
     Inventory = 31, Envelopes = 32, Entries = 33, SessionState = 34,
     MembersChanged = 35, CopyChanged = 36, MachineChanged = 37, InventoryPage = 38, OnlineMachines = 39,
-    EntryBatch = 40, Presence = 41, BeginStart = 42,
+    EntryBatch = 40, Presence = 41, BeginStart = 42, DoorKey = 43,
 });
 
 numbers!(Role {
@@ -128,7 +154,7 @@ numbers!(Problem {
     Forbidden = 1, Invalid = 2, Busy = 3, MachineOff = 4, ListChanged = 5,
     DiskFull = 6, Gap = 7, Missing = 8, Deleted = 9, Closed = 10,
     OlderServer = 11, OlderClient = 12, Storage = 13, OlderState = 14,
-    MembershipFull = 15, PhoneRefreshLimit = 16,
+    MembershipFull = 15, PhoneRefreshLimit = 16, Removed = 17,
 });
 
 impl Problem {
@@ -148,6 +174,7 @@ impl Problem {
             Self::OlderClient => "The client program is older than this server.",
             Self::Storage => "The server could not save the change.",
             Self::OlderState => "The server already has a newer state.",
+            Self::Removed => "The server says this device was removed.",
             Self::MembershipFull => {
                 "The membership history is full. Make a new start from a computer."
             }
@@ -164,7 +191,9 @@ impl Kind {
         match self {
             Challenge => 34,
             Proof => 98,
-            Identity | Error | BeginStart => 1,
+            Identity => 25,
+            Error | BeginStart => 1,
+            DoorKey => 24,
             Ping | Pong | Begin | Confirmations | Presence => 0,
             Ok | TakeOffer | TakeWelcome | Delete => 16,
             Links | WordsState => 8,
@@ -199,6 +228,7 @@ impl Kind {
                 | Self::MachineChanged
                 | Self::InventoryPage
                 | Self::OnlineMachines
+                | Self::DoorKey
         )
     }
 }
@@ -428,6 +458,9 @@ async fn write_part(
         }
         *used += count;
     }
+    timeout(limits::PROGRESS, stream.flush())
+        .await
+        .map_err(|_| Error::Timeout)??;
     Ok(())
 }
 

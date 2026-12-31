@@ -142,14 +142,17 @@ impl Computer {
         name: Name,
     ) -> Result<ComputerOffer, Error> {
         let address = address.into();
-        address.require_plain()?;
+        address.require_keys()?;
         let _mutation = self.vault.mutation()?;
-        if !self.joining().is_some_and(|(saved, _)| saved == &address) {
+        if !self
+            .joining()
+            .is_some_and(|(saved, _)| saved.same_server(&address))
+        {
             self.check_address(&address)?;
         }
         let saved = match &self.vault.state.pending {
             Some(Pending::Join(join)) => {
-                let matches = address == join.candidate.address && name == join.name;
+                let matches = address.same_server(&join.candidate.address) && name == join.name;
                 let expired = join.expired();
                 if matches && (!expired || join.welcome.is_some()) {
                     Some(join.clone())
@@ -165,7 +168,14 @@ impl Computer {
             }
         };
         let mut join = match saved {
-            Some(join) => join,
+            Some(mut join) => {
+                if join.candidate.address != address {
+                    join.candidate.address = address;
+                    join.candidate.door_revision = 0;
+                    self.save_join(join.clone())?;
+                }
+                join
+            }
             None => {
                 let keys = DeviceKeys::random();
                 let id = Id::random();
@@ -178,6 +188,7 @@ impl Computer {
                 };
                 let draft = Join {
                     candidate: Profile {
+                        door_revision: 0,
                         id,
                         address,
                         keys: keys.to_secret_bytes().to_vec(),
@@ -276,7 +287,7 @@ impl Computer {
             .state
             .active
             .as_ref()
-            .filter(|profile| profile.address == candidate.address)
+            .filter(|profile| profile.address.same_server(&candidate.address))
             .map(Profile::list)
             .transpose()?;
         let followed = welcome
@@ -288,6 +299,7 @@ impl Computer {
         }
         let mut new = candidate.clone();
         new.set_list(&followed.list);
+        new.take_login_door(&peer)?;
         new.confirming_join = true;
         let confirmation = followed.list.confirm(&new.id, &keys.signing);
         self.activate(new)?;
@@ -301,7 +313,7 @@ impl Computer {
             .state
             .active
             .as_ref()
-            .is_some_and(|profile| &profile.address == address && profile.confirming_join)
+            .is_some_and(|profile| profile.address.same_server(address) && profile.confirming_join)
     }
 
     pub async fn resume_join_confirmation(&mut self, address: &ServerAddress) -> Result<(), Error> {
@@ -309,10 +321,19 @@ impl Computer {
         if !self.confirming_join(address) {
             return Err(Error::StaleReview);
         }
-        let mut current = self.current().await?;
+        let mut current = self.current_at(address).await?;
         let confirmation = current.list.confirm(&current.id, &current.keys.signing);
         self.finish_join_confirmation(&mut current.peer, confirmation)
-            .await
+            .await?;
+        let mut next = self.vault.state.clone();
+        let profile = next.active.as_mut().ok_or(Error::NotSetUp)?;
+        let old = profile.address.clone();
+        profile.address = address.clone();
+        profile.take_login_door(&current.peer)?;
+        if profile.address != old {
+            self.vault.save(next)?;
+        }
+        Ok(())
     }
 
     /// The caller agreed to drop the saved confirmation. The pairing stays.

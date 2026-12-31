@@ -290,6 +290,30 @@ impl DeviceList {
         self.members().number()
     }
 
+    /// Keep a computer's private history alongside a list recovered with words.
+    /// The recovered chain and its current recovery letter stay authoritative.
+    pub fn keep_local_history(&mut self, saved: &Self) {
+        if let (Some(private), Some(old)) = (&mut self.private, &saved.private) {
+            for (name, key) in &old.keys {
+                private.keys.entry(*name).or_insert_with(|| key.clone());
+            }
+            for (hash, name) in &old.names {
+                private.names.entry(*hash).or_insert_with(|| name.clone());
+            }
+        }
+    }
+
+    /// Would a start from this chain pass on every main key saved locally?
+    pub fn keeps_start_history(&self, saved: &Self) -> bool {
+        let Some(old) = &saved.private else {
+            return true;
+        };
+        let mut past = self.chain.past().clone();
+        past.keys.push(self.main().name());
+        let keys = past.shared().keys;
+        old.keys.keys().all(|key| keys.contains(key))
+    }
+
     pub fn main(&self) -> MainPublic {
         self.members().main()
     }
