@@ -299,12 +299,19 @@ when you restore the database.
 
 If you run an older server version, stop the server before making a backup.
 
+To bring a backup back, stop the server first. Then move `server.db`,
+`server.db-wal` and `server.db-shm` out of the folder together, and only then put
+the backup there as `server.db`. The last two are often still there after a stop.
+An old `server.db-wal` beside a restored database **brings back the newer list and
+can damage the database**.
+
 For the planned public relay, see [what a stolen backup can
 expose](plans/open-relay.md#threats).
 
-If you copy files by hand, shut the server down cleanly first. Keep `server.db` and any
-`server.db-wal` file from the same stopped server together. The WAL holds recent
-writes that may still be missing from the database file.
+If you copy files by hand, stop the server first. Keep `server.db` and any
+`server.db-wal` file from the same stopped server together, also when you bring
+them back. The WAL holds recent writes that may still be missing from the database
+file.
 
 If the database and marker disagree, the server opens only its local socket.
 Bring back the matching database, or run `new-server-key` locally and give
@@ -321,12 +328,35 @@ you approve the list. If the marker also blocks the network, resolve the key
 first and get the line with `essorun-server address`. If the server is already
 running, `restore` closes access and waits for a signed list to review.
 
-If you [installed](#install) the server, stop the service before you replace the
-database. The files must belong to the user `essorun-server`. Then run
-`sudo -u essorun-server essorun-server run --restore --listen <address:port>`
-once, with a port from 1024. When it says that it listens, or that network
-access is closed, end it with Ctrl+C. Then start the service. Access stays closed
-until you approve the list.
+If you [installed](#install) the server, bring a backup back like this:
+
+1. Stop the service and move the old database away. It is fine if one of the last
+   two files is missing.
+
+   ```
+   sudo systemctl stop essorun-server
+   sudo mkdir -m 700 /root/essorun-old
+   sudo mv /var/lib/essorun-server/server.db /root/essorun-old/
+   sudo mv /var/lib/essorun-server/server.db-wal /root/essorun-old/
+   sudo mv /var/lib/essorun-server/server.db-shm /root/essorun-old/
+   ```
+
+2. Put the backup there for the user of the server:
+
+   ```
+   sudo install -o essorun-server -g essorun-server -m 600 <backup> /var/lib/essorun-server/server.db
+   ```
+
+3. Close the access. Use a port from 1024 here:
+
+   ```
+   sudo -u essorun-server essorun-server run --restore --listen <address:port>
+   ```
+
+   When it says that it listens, or that network access is closed, end it with
+   Ctrl+C.
+4. Run `sudo systemctl start essorun-server`. Access stays closed until you approve
+   the list.
 
 The command-line tool can reopen the server with a new start. If you have
 the computer with the latest list, run `sudo essorun-server new-start`
@@ -339,9 +369,10 @@ devices and machines again.
 
 ### When you have only the 24 words
 
-1. After bringing back a backup, run
-   `essorun-server run --restore --listen <address:port>` as the
-   [user of the server](#backups).
+1. If you [installed](#install) the server, bring the backup back with the
+   [four steps above](#backups), so that the service runs again. For another
+   server, run `essorun-server run --restore --listen <address:port>` after
+   bringing back the backup, and leave it running.
    If the key marker blocks the network, run `new-server-key` locally first.
    If you ran `restore` by mistake on a working server, leave the server
    running. End any waiting `restore` command before the next step.
