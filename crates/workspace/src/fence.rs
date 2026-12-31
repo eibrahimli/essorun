@@ -12,6 +12,7 @@ mod family;
 mod linux;
 mod mac;
 mod output;
+mod query;
 
 use std::{
     ffi::{OsStr, OsString},
@@ -99,6 +100,8 @@ const TRIES: u32 = 3;
 
 /// How long we wait until Linux has cleaned up programs that were killed.
 const CLEANING_UP: Duration = Duration::from_secs(10);
+const LAST_REPORT: Duration = Duration::from_secs(1);
+const REAP_FIRST: Duration = Duration::from_secs(1);
 
 /// Logins of programs, in the home folder. No command may read them. Some are
 /// folders in which a program puts its sockets.
@@ -251,13 +254,16 @@ impl Plan {
     }
 
     /// Only a command that may write in the workspace is alone in it.
-    async fn mark(&self, alone: bool) -> Result<family::Mark> {
+    async fn mark(&self, alone: bool) -> Result<Option<family::Mark>> {
+        if !cfg!(target_os = "macos") {
+            return Ok(None);
+        }
         let temp = self.writable[0].clone();
         let mut folders = vec![temp.clone()];
         if alone {
             folders.push(self.workspace.clone());
         }
-        blocking(move || Ok(family::Mark::new(&temp, folders)?)).await
+        blocking(move || Ok(Some(family::Mark::new(&temp, folders)?))).await
     }
 
     /// Hidden places outside of the open folders, and those inside of them. The
@@ -309,7 +315,7 @@ impl Fence {
         let mut problem = String::new();
         let mut stop = pin!(stop);
         for _ in 0..TRIES {
-            match self.attempt(inside, end, stop.as_mut()).await? {
+            match self.attempt(inside, end, stop.as_mut(), Plan::mark).await? {
                 Ok(outcome) => return Ok(outcome),
                 Err(why) => problem = why,
             }
@@ -323,6 +329,7 @@ impl Fence {
         inside: &Inside,
         end: Instant,
         mut stop: Pin<&mut (dyn Future<Output = ()> + Send)>,
+        make_mark: impl for<'a> AsyncFnOnce(&'a Plan, bool) -> Result<Option<family::Mark>>,
     ) -> Result<Result<Outcome, String>> {
         let may_write = inside.may_write;
         let plan = self.plan(may_write)?;
@@ -332,10 +339,15 @@ impl Fence {
             .chain([inside.program.clone().into_os_string()])
             .chain(inside.args.iter().cloned())
             .collect();
-        // Linux ends all programs of the fence by itself.
-        let mark = match cfg!(target_os = "macos") {
-            true => Some(plan.mark(may_write).await?),
-            false => None,
+        // The first list on the Mac can take longer than the stop request.
+        // If we stop here, the blocking task drops any mark it ends up making.
+        let mark = tokio::select! {
+            biased;
+            () = &mut stop => return Ok(Ok(Outcome {
+                ended: Ended::TooLate,
+                output: String::new(),
+            })),
+            mark = make_mark(&plan, may_write) => mark?,
         };
         let is_linux = mark.is_none();
         let Start {
@@ -652,7 +664,10 @@ impl First {
                     linux::stop(pid);
                 }
                 let _ = child.start_kill();
-                while matches!(child.try_wait(), Ok(None)) {
+                let end = std::time::Instant::now() + REAP_FIRST;
+                // Tokio reaps the child after drop if the system is still
+                // taking it down when this wait ends.
+                while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < end {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 drop(held);
@@ -695,12 +710,19 @@ impl Everything {
     /// Returns when nothing runs any more. Reads the rest of the report, which
     /// also says which program is the first one inside of bubblewrap.
     async fn stop(&mut self, report: &mut Report, reported: &mut Vec<u8>) {
+        let report_limit = if cfg!(target_os = "macos") {
+            LAST_REPORT
+        } else {
+            CLEANING_UP
+        };
         if let Some(family) = self.family.take() {
             family.stop().await;
         }
         let _ = self.first.kill().await;
-        let _ = timeout(CLEANING_UP, report.read_to_end(reported)).await;
-        if let Some(first) = linux::first_program(reported) {
+        let _ = timeout(report_limit, report.read_to_end(reported)).await;
+        if cfg!(target_os = "linux")
+            && let Some(first) = linux::first_program(reported)
+        {
             // Linux ends the first program only after all others in the fence.
             let end = Instant::now() + CLEANING_UP;
             while linux::runs(first) && Instant::now() < end {
@@ -713,4 +735,76 @@ impl Everything {
 /// Finds a program without looking in relative folders, which an agent could fill.
 fn fence_program(name: &str, missing: &str) -> Result<PathBuf> {
     program(name).ok_or_else(|| Error::NoFence(missing.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_answers_while_the_first_list_is_still_running() {
+        let folder = tempfile::tempdir().unwrap();
+        let fence = Fence {
+            workspace: folder.path().into(),
+            temp: folder.path().into(),
+            cache: None,
+            hidden: Vec::new(),
+            internet: false,
+            own_sockets: false,
+            longest: Duration::from_secs(30),
+        };
+        let inside = Inside {
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            may_write: true,
+            output: None,
+            background: false,
+        };
+        let (stop, asked) = oneshot::channel();
+        let (began, started) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (made, file) = oneshot::channel();
+        let mut asked = pin!(async { asked.await.unwrap() });
+        let mut attempt = pin!(fence.attempt(
+            &inside,
+            Instant::now() + fence.longest,
+            asked.as_mut(),
+            async move |plan, _| {
+                let temp = plan.writable[0].clone();
+                blocking(move || {
+                    began.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let mark = family::Mark::new(&temp, Vec::new())?;
+                    made.send(mark.file.clone()).unwrap();
+                    Ok(Some(mark))
+                })
+                .await
+            },
+        ));
+        tokio::select! {
+            result = &mut attempt => panic!("the attempt ended early: {result:?}"),
+            result = started => result.unwrap(),
+        }
+        stop.send(()).unwrap();
+        let outcome = timeout(Duration::from_secs(1), &mut attempt).await;
+        release.send(()).unwrap();
+        let path = timeout(Duration::from_secs(4), file)
+            .await
+            .unwrap()
+            .unwrap();
+        let outcome = outcome
+            .expect("stop waited for the first list")
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.ended, Ended::TooLate);
+        assert!(outcome.output.is_empty());
+        timeout(Duration::from_secs(1), async {
+            while path.exists() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the mark file was left behind");
+    }
 }

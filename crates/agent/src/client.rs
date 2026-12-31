@@ -451,8 +451,9 @@ impl Agent {
 
     /// Lists the connector and every program that belongs to it. Without a
     /// control group ([`Agent::is_caged`] is false), call it now and then while
-    /// the agent works, so that [`Agent::stop`] finds them all.
-    pub fn programs(&mut self) -> Vec<i32> {
+    /// the agent works, so that [`Agent::stop`] finds them all. `None` means
+    /// that the system gave no answer.
+    pub fn programs(&mut self) -> Option<Vec<i32>> {
         self.running.look()
     }
 

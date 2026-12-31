@@ -268,7 +268,16 @@ async fn end_leftovers(hub: &Hub) -> Result<(), Error> {
         sessions: hub.database.read(|store| store.session_ids()).await?,
     };
     let left = tokio::task::spawn_blocking(move || leftovers::end(&last)).await;
-    let left = left.unwrap_or_default();
+    // Nobody knows what runs. So the saved programs stay for the next start.
+    let Some(left) = left.ok().flatten() else {
+        log::line("the system did not say which programs of the last daemon still run");
+        hub.warn(
+            "The system did not say which programs run. Some from before the last start may still \
+             run."
+                .into(),
+        );
+        return Ok(());
+    };
     if left.is_empty() {
         hub.database.change(|store| store.forget_programs()).await?;
     } else {

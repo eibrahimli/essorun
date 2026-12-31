@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use essorun_agent::process;
+use essorun_agent::process::{self, Process};
 use essorun_core::id::Id;
 use essorun_store::daemon::Program;
 use nix::{
@@ -35,6 +35,9 @@ use nix::{
 
 /// How long programs may take to end by themselves.
 const PATIENCE: Duration = Duration::from_secs(2);
+
+/// How long we ask again when the system does not say which programs run.
+const LONGEST_SILENCE: Duration = Duration::from_secs(10);
 
 /// What is known about the last daemon. On a Mac, only the programs help.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -61,20 +64,30 @@ pub fn this_boot() -> String {
     name.unwrap_or_default().trim().to_owned()
 }
 
-/// Ends all programs of the last daemon, and returns those that still run. It
-/// waits, so call it from a thread that may wait.
-pub fn end(last: &Last) -> Vec<Program> {
+/// Ends all programs of the last daemon, and returns those that still run.
+/// `None` means that the system did not say what runs. It waits, so call it
+/// from a thread that may wait.
+pub fn end(last: &Last) -> Option<Vec<Program>> {
+    end_with(last, LONGEST_SILENCE, process::list)
+}
+
+/// Tests replace `list`.
+fn end_with(
+    last: &Last,
+    silence: Duration,
+    list: impl Fn() -> Option<Vec<Process>>,
+) -> Option<Vec<Program>> {
+    let find = || Some(find(last, &wait_for(silence, &list)?));
     for signal in [Signal::SIGTERM, Signal::SIGKILL] {
         let end = Instant::now() + PATIENCE;
         let mut told: Vec<Program> = Vec::new();
         loop {
-            let left = find(last);
+            let left = find()?;
             if left.is_empty() {
-                return left;
+                return Some(left);
             }
-            if Instant::now() >= end {
-                break;
-            }
+            // Only after the signal, because the answer can take long.
+            let is_over = Instant::now() >= end;
             for program in left {
                 // One of them may have started another one in the meantime.
                 if !told.contains(&program) {
@@ -82,15 +95,30 @@ pub fn end(last: &Last) -> Vec<Program> {
                     told.push(program);
                 }
             }
+            if is_over {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-    find(last)
+    find()
 }
 
-fn find(last: &Last) -> Vec<Program> {
+/// Asks again until there is an answer, but not for ever.
+fn wait_for<T>(silence: Duration, ask: impl Fn() -> Option<T>) -> Option<T> {
+    let end = Instant::now() + silence;
+    loop {
+        let answer = ask();
+        if answer.is_some() || Instant::now() >= end {
+            return answer;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn find(last: &Last, all: &[Process]) -> Vec<Program> {
     let me = std::process::id().cast_signed();
-    let running = process::list().into_iter().map(|one| Program {
+    let running = all.iter().map(|one| Program {
         pid: one.pid,
         started: one.started,
     });
@@ -145,6 +173,72 @@ mod tests {
         assert!(check(&git(&id)));
         assert!(!check(&git(&Id::random())), "the session of another daemon");
         assert!(!check("/essorun/temp-2/x") && !check("/tmp") && !check(""));
+    }
+
+    /// A program that an earlier daemon could have left.
+    struct Old(std::process::Child);
+
+    impl Old {
+        fn start() -> Self {
+            let mut sleep = std::process::Command::new("/bin/sleep");
+            Self(sleep.arg("300").spawn().unwrap())
+        }
+
+        fn as_last(&self) -> Last {
+            let pid = self.0.id().cast_signed();
+            let all = process::list().unwrap();
+            let started = all.iter().find(|one| one.pid == pid).unwrap().started;
+            Last {
+                programs: vec![Program { pid, started }],
+                temp: "/essorun/temp".into(),
+                sessions: Vec::new(),
+            }
+        }
+
+        fn runs(&mut self) -> bool {
+            self.0.try_wait().unwrap().is_none()
+        }
+    }
+
+    impl Drop for Old {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn without_an_answer_nobody_says_that_all_have_ended() {
+        let mut old = Old::start();
+        let left = end_with(&old.as_last(), Duration::from_millis(100), || None);
+        assert_eq!(left, None);
+        assert!(old.runs(), "the test proves something");
+    }
+
+    #[test]
+    fn a_missing_answer_is_asked_for_again() {
+        let mut old = Old::start();
+        let asked = std::cell::Cell::new(0);
+        let list = || {
+            asked.set(asked.get() + 1);
+            // Every second answer is missing.
+            (asked.get() % 2 == 0).then(process::list)?
+        };
+        let left = end_with(&old.as_last(), Duration::from_secs(5), list);
+        assert_eq!(left, Some(Vec::new()));
+        assert!(!old.runs());
+    }
+
+    #[test]
+    fn a_program_is_ended_also_when_each_answer_takes_long() {
+        let mut old = Old::start();
+        let list = || {
+            std::thread::sleep(PATIENCE + Duration::from_millis(100));
+            process::list()
+        };
+        let left = end_with(&old.as_last(), Duration::from_secs(5), list);
+        assert_eq!(left, Some(Vec::new()));
+        assert!(!old.runs());
     }
 
     #[test]
