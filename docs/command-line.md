@@ -24,6 +24,8 @@ On Linux, services of a user end with the last login, unless the system may keep
 
 To update, build again, copy both programs again, and run `essorun daemon install` again. It refuses while an agent is open.
 
+If your saved server address has no keys yet, finish or forget a saved `add`, `remove` or `new-words` before you update to this version: run the same command again, or `essorun forget-pending`. After the update it cannot be finished any more, only forgotten. [What to check before you forget one](#replace-the-words-or-get-back-in).
+
 `essorun status` says what is missing, for example an agent that is not signed in.
 
 **Ubuntu 24.04:** the system blocks sandboxes until bubblewrap gets a profile. Then `essorun status` says "this system does not let it work". The fix is on the [Claude Code page](https://code.claude.com/docs/en/sandbox-troubleshooting) and works for both agents.
