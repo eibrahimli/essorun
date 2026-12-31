@@ -75,7 +75,7 @@ jobs:
           rustup default "$RUST"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.part }}
+          key: ${{ matrix.part && format('mac-{0}', strategy.job-index) || '' }}
       # Once for each system is enough.
       - name: Format
         if: ${{ !matrix.tests }}

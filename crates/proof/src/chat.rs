@@ -113,6 +113,10 @@ async fn chat(
         println!("Still running: {:?}", report.left_running);
         return result.and(Ok(false));
     }
+    if report.no_answer {
+        println!("The system did not say whether programs still run.");
+        return result.and(Ok(false));
+    }
     result
 }
 
@@ -367,7 +371,10 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("interrupted"));
         place.assert_no_folder();
         let child = child().unwrap();
-        let left = process::list().iter().any(|process| process.pid == child);
+        let left = process::list()
+            .unwrap()
+            .iter()
+            .any(|process| process.pid == child);
         assert!(!left, "a command of the agent was left running");
     }
 }

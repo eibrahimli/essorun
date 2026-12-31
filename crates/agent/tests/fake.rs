@@ -95,7 +95,8 @@ async fn turn_with(
 }
 
 fn alive(pid: i32) -> bool {
-    process::list().iter().any(|process| process.pid == pid)
+    let all = process::list().unwrap();
+    all.iter().any(|process| process.pid == pid)
 }
 
 #[tokio::test]

@@ -3,7 +3,6 @@
 
 use std::{os::unix::fs::PermissionsExt, time::Duration};
 
-use essorun_agent::process;
 use essorun_core::{
     api::{Item, Problem, Reply, Request, SessionState},
     id::Id,
@@ -11,7 +10,7 @@ use essorun_core::{
 
 use serde_json::json;
 
-use crate::machine::{Machine, eventually, git};
+use crate::machine::{Machine, alive, eventually, git};
 
 /// What must have happened after the daemon died and was started again.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -499,7 +498,7 @@ fn killed_while_git_makes_the_workspace() {
     let filter: i32 = eventually("Git works", || {
         std::fs::read_to_string(&started).ok()?.trim().parse().ok()
     });
-    let runs = || process::list().iter().any(|one| one.pid == filter);
+    let runs = || alive(filter);
     machine.wait_until_saved(filter);
     machine.kill();
     assert!(runs(), "the test proves something");
