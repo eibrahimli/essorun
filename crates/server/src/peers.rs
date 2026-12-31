@@ -332,15 +332,7 @@ async fn talk_locked(
         let signer = login::check(proof, &challenge, version, binding).inspect_err(|_| {
             guard.service.lock().unwrap().failed_proof(guard.peer);
         })?;
-        let pause = guard
-            .service
-            .lock()
-            .unwrap()
-            .verified_delay(guard.peer, signer);
-        let attached = if let Some(pause) = pause {
-            if !pause.is_zero() {
-                sleep(pause).await;
-            }
+        let attached = {
             let (out, inbox) = Outbox::new();
             let mut service = guard.service.lock().unwrap();
             let attached = if checking {
@@ -349,11 +341,13 @@ async fn talk_locked(
                 service.attach(guard.peer, signer, out)
             };
             attached.map(|access| {
+                service.bind_start(
+                    guard.peer,
+                    login::StartBinding::new(signer, &challenge, binding),
+                );
                 let door = access.known().then(|| service.door_updates());
                 (access, inbox, door, checking)
             })
-        } else {
-            Err(Problem::Busy)
         };
         match attached {
             Ok(attached) => Ok(attached),

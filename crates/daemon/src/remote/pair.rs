@@ -34,6 +34,7 @@ pub(super) struct Attempt {
     keys: DeviceKeys,
     known: Known,
     code: PairingCode,
+    offer: Vec<u8>,
     until: Instant,
     /// The locked welcome, once it is here. It stays until the pairing is saved.
     welcome: Mutex<Option<Vec<u8>>>,
@@ -106,13 +107,11 @@ impl Remote {
             name,
         };
         let code = PairingCode::random();
-        let mut client = super::connect(&server, &keys.signing).await?;
+        let offer = known.offer(&code)?;
+        let client = super::connect(&server, &keys.signing).await?;
         if client.role() != Role::Unknown {
             return Err(Error::Text("the server already knows the new pairing keys"));
         }
-        let mut bytes = code.slot().as_str().as_bytes().to_vec();
-        bytes.extend(known.offer(&code)?);
-        ask(&mut client, Frame::new(Kind::Offer, bytes), Kind::Ok).await?;
         let ticket = Id::random();
         let reply = Reply::PairOffer {
             ticket: ticket.clone(),
@@ -126,6 +125,7 @@ impl Remote {
             keys,
             known,
             code,
+            offer,
             until: Instant::now() + Duration::from_millis(COUNTS_FOR as u64),
             welcome: Mutex::default(),
         }));
@@ -225,7 +225,25 @@ impl Attempt {
                 Some(peer) => peer,
                 None => match super::connect(&self.server, &self.keys.signing).await {
                     Ok(peer) if peer.role() == Role::Removed => return Err(Refused::Removed.into()),
-                    Ok(peer) => client.insert(peer),
+                    Ok(mut peer) => {
+                        if peer.role() == Role::Unknown
+                            && let Err(error) = peer
+                                .offer_when_open(slot.as_str().as_bytes(), &self.offer)
+                                .await
+                        {
+                            if matches!(
+                                error,
+                                essorun_connection::Error::Io(_)
+                                    | essorun_connection::Error::Timeout
+                                    | essorun_connection::Error::OutcomeUnknown
+                            ) {
+                                sleep(backoff.next_delay()).await;
+                                continue;
+                            }
+                            return Err(error.into());
+                        }
+                        client.insert(peer)
+                    }
                     Err(error) if error.retryable_login() => {
                         sleep(backoff.next_delay()).await;
                         continue;

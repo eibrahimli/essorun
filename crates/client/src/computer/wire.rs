@@ -91,6 +91,20 @@ pub(super) async fn begin(client: &mut Client, first: bool) -> Result<(), Error>
     }
 }
 
+pub(super) async fn prove_start(
+    client: &mut Client,
+    code: &essorun_core::pairing::StartCode,
+    first: bool,
+) -> Result<(), Error> {
+    let frame = client.start_proof(code);
+    match ask(client, frame, Kind::Ok).await {
+        Ok(body) if body.is_empty() => Ok(()),
+        Err(Error::Server(Problem::Forbidden)) => Err(Error::ApprovalNeeded { first }),
+        Ok(_) => Err(Error::Protocol),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn approval_words(change: &essorun_core::members::Change) -> String {
     login::approval_words(change.link().to_bytes())
 }

@@ -62,13 +62,13 @@ contact the running server through a socket in that folder.
 | Command | What it does |
 | --- | --- |
 | `essorun-server run --listen <address:port>` | Listens at one private IPv4 address or one private IPv6 address in brackets. |
-| `essorun-server first-start` | Prints the full server line and lets you review and approve the first device for an empty server. |
+| `essorun-server first-start` | Prints the full server line and a start code. Lets you review and approve the first device for an empty server. |
 | `essorun-server address [host:port]` | Prints the full server line for the host and port you give. With no argument it uses the listening address. |
 | `essorun-server new-door-key` | Changes the door key and closes stranger connections that used the old one. Paired devices and machines receive the new key on their locked connection or at their next login. |
 | `essorun-server new-server-key` | Replaces the server key and the door key after you type `yes`. Prints the new full line. |
-| `essorun-server new-start` | Lets you review and approve a new list of devices. It keeps the locked session copies. |
-| `essorun-server restore` | Closes access after you bring back a database backup. Connect the computer with the latest list first. Check the list before you agree to open the server. |
-| `essorun-server status` | Shows whether the server is ready, empty or closed for restore. Counts refused and pushed-out connections and first messages without a usable door token. |
+| `essorun-server new-start` | Prints a start code and lets you review and approve a new list of devices. It keeps the locked session copies. |
+| `essorun-server restore` | Closes access after you bring back a database backup and prints a start code. Connect the computer with the latest list first. Check the list before you agree to open the server. |
+| `essorun-server status` | Shows whether the server is ready, empty or closed for restore. Counts refused and pushed-out connections, first messages without a usable door token, and refused start proofs. |
 
 ## Connection limits
 
@@ -122,10 +122,11 @@ second kept out newcomers even though none had a door key.
 
 Connections and messages have rate limits. An unfinished message has a time
 limit based on its size. Strangers can stay for up to three minutes on their
-own. A pairing offer, a start proposal, or a staged restore can extend that
-time through its waiting period. When pairing places fill up, the busiest
-group with an unanswered offer loses its oldest unanswered one. A device
-that has taken an offer keeps its place.
+own. A start proposal, a staged restore or an accepted pairing offer can
+extend that time. A new machine or computer waits on a stranger connection.
+It can send an offer when a connected device opens its slot. The device
+waits a few seconds for the offer. If it leaves before then, the slot closes.
+Other waiting strangers cannot take an open slot or push out its invited connection.
 
 The server log reports refused and pushed out connections at most once a
 minute. These counts contain no addresses or keys.
@@ -137,7 +138,8 @@ minute. These counts contain no addresses or keys.
    `essorun-server --folder <path> run --listen <address:port>`.
 2. In a second terminal on the server, run
    `sudo essorun-server --folder <path> first-start`. Use the same folder.
-3. On the computer, run `essorun setup` and paste the full server line.
+3. On the computer, run `essorun setup`. Paste the full server line and then
+   the start code when asked.
    If your computer reaches a different host or port, get its full line
    with `essorun-server address <host:port>`.
    Save the 24 recovery words, then type the three words it asks for.
@@ -160,6 +162,17 @@ Look whether your user can use `sudo` without a password. Run
 `sudo -k`, and then `sudo -n true`. It has to say that a password is needed.
 When it says nothing, every program of your user can become the administrator,
 also an agent in [YOLO](security.md#yolo).
+
+### Start codes
+
+Each approval has a fresh start code. Share it privately from the server
+terminal. It expires after ten minutes or when that approval ends. Changing
+the door key or the server key also ends the approval. Setup keeps the code in memory and
+asks for it again if you restart setup and need to send the proposal again.
+The server stores only a count of refused proofs in its status.
+
+Update the server and its clients together. Older clients receive an upgrade
+message.
 
 ## Replace the server key
 
@@ -208,7 +221,7 @@ running, `restore` closes access and waits for a signed list to review.
 The command-line tool can reopen the server with a new start. If you have
 the computer with the latest list, run `sudo essorun-server --folder <path> new-start`
 on the server and `essorun setup --new-start` on that computer. Paste the
-line from the restored server and approve the address if asked. This uses
+line and the start code from the restored server. Approve the address if asked. This uses
 the computer's saved list even if the server key or door key changed. If
 you start again at a different server, the prompt names the old and new
 addresses. Compare the six words before you agree, then pair your other
@@ -222,10 +235,10 @@ devices and machines again.
    If you ran `restore` by mistake on a working server, leave the server
    running. End any waiting `restore` command before the next step.
 2. In another terminal on the server machine, run
-   `sudo essorun-server --folder <path> new-start`. While it waits, a device can
-   read the saved list with the 24 words that match it.
+   `sudo essorun-server --folder <path> new-start`. The start code allows a
+   device with the matching 24 words to read the saved list during this approval.
 3. Run `essorun setup --with-words` on the computer and paste the restored
-   server's line. Enter the 24 words from the time of the backup. Save and
+   server's line. Enter the start code, then the 24 words from the time of the backup. Save and
    check the new 24 words the tool gives you. If this computer has a newer
    signed list or made another start since the backup, use `--new-start`
    on this computer so the next devices can receive the newer keys too.

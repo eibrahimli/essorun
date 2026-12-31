@@ -1,5 +1,5 @@
 use std::{
-    io::{self, BufRead, Write},
+    io::{self, BufRead, IsTerminal, Write},
     net::SocketAddr,
     os::unix::net::UnixStream,
     path::PathBuf,
@@ -57,6 +57,15 @@ fn run(args: Args) -> io::Result<()> {
     let folder = args
         .folder
         .ok_or_else(|| io::Error::other("Give the server folder with --folder."))?;
+    if matches!(
+        args.command,
+        Command::FirstStart | Command::NewStart | Command::Restore
+    ) && !(io::stdin().is_terminal() && io::stdout().is_terminal())
+    {
+        return Err(io::Error::other(
+            "Run this command in an interactive terminal.",
+        ));
+    }
     let mut address = false;
     let command = match args.command {
         Command::Run { listen, restore } => {

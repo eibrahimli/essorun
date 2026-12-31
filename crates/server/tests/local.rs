@@ -63,20 +63,35 @@ fn the_program_exits_with_an_error_when_a_local_request_is_refused() {
         let (mut client, _) = socket.accept().unwrap();
         let mut line = String::new();
         BufReader::new(&client).read_line(&mut line).unwrap();
-        assert_eq!(line, "restore\n");
-        writeln!(client, "Use first-start on an empty server.").unwrap();
+        assert_eq!(line, "address\n");
+        writeln!(client, "The server has no address.").unwrap();
     });
     let outcome = Command::new(env!("CARGO_BIN_EXE_essorun-server"))
         .arg("--folder")
         .arg(area.path())
-        .arg("restore")
+        .arg("address")
         .output()
         .unwrap();
     responder.join().unwrap();
     assert!(!outcome.status.success());
-    assert!(String::from_utf8_lossy(&outcome.stdout).contains("Use first-start"));
+    assert!(String::from_utf8_lossy(&outcome.stdout).contains("The server has no address"));
 }
 
+#[test]
+fn start_commands_require_an_interactive_terminal() {
+    let area = private_folder();
+    for mode in ["first-start", "new-start", "restore"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_essorun-server"))
+            .arg("--folder")
+            .arg(area.path())
+            .arg(mode)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("interactive terminal"));
+    }
+}
 #[tokio::test]
 async fn replacing_the_server_key_requires_yes_and_prints_the_current_line() {
     let area = private_folder();

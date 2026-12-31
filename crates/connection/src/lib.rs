@@ -5,8 +5,10 @@
 //! has a four-byte length followed by its bytes. Core objects travel as bytes.
 
 //! Login is Challenge (version, 32 random bytes), Proof (version, signer,
-//! signature), and Identity (role). Ping, Pong, and Begin have empty bodies.
-//! After Begin, use Start with a first change, or CatchUp with parts containing
+//! signature), and Identity (role). A key for recovery gets the stranger role.
+//! StartProof carries a 32-byte HMAC bound to the TLS login, signer and server key.
+//! It grants access for one active approval. Ping, Pong and Begin have empty bodies.
+//! After proving the code and sending Begin, use Start with a first change, or CatchUp with parts containing
 //! links and RestoreChange with a final change. BeginStart takes one byte
 //! (0 for first-start and 1 for new-start) and requires that approval mode.
 //! The local terminal decides.
@@ -23,14 +25,18 @@
 //! Links takes a link number. Data contains a more flag, parts for the letter,
 //! copy, and packed recovery-use records, then parts for the links. Only the
 //! last page has private parts. Advance by the number of links read. An unknown
-//! restore applicant gets only the head number and hash from Links. WordsState
-//! takes an offset; Data contains a more flag and raw ServerState bytes.
+//! restore applicant with a proven start gets only the head number and hash from Links.
+//! WordsState takes an offset; Data contains a more flag and raw ServerState bytes.
+//! Recovery reads and LetIn also require a proven start.
 //! Change, LetIn, Confirm, Envelope and Entry take their core encodings.
 //! EntryBatch takes consecutive entries of one session and key, as parts.
 //! Confirmations gives a Page of signed confirmations.
 //!
-//! Offer and PairWelcome put the pairing slot ID before the sealed message.
-//! TakeOffer and TakeWelcome take only the slot ID and give the sealed bytes.
+//! PairWait takes only the slot ID and gets Ok when a connected device opens it
+//! with TakeOffer. A waiting peer then sends Offer with the slot ID and sealed
+//! bytes. TakeOffer returns those bytes or times out. If the server already has
+//! this signer's offer, PairWait gives empty Data. PairWelcome puts the slot ID
+//! before the sealed welcome. TakeWelcome takes the slot ID and gives the welcome.
 //!
 //! A machine's Inventory takes an optional session cursor. A device puts the
 //! machine ID before that cursor. Each inventory row is a session ID, the last
@@ -146,6 +152,7 @@ numbers!(Kind {
     Inventory = 31, Envelopes = 32, Entries = 33, SessionState = 34,
     MembersChanged = 35, CopyChanged = 36, MachineChanged = 37, InventoryPage = 38, OnlineMachines = 39,
     EntryBatch = 40, Presence = 41, BeginStart = 42, DoorKey = 43, CheckMachine = 44,
+    StartProof = 45, PairWait = 46,
 });
 
 numbers!(Role {
@@ -197,7 +204,8 @@ impl Kind {
             Error | BeginStart => 1,
             DoorKey => 24,
             Ping | Pong | Begin | Confirmations | Presence => 0,
-            Ok | TakeOffer | TakeWelcome | Delete => 16,
+            Ok | TakeOffer | TakeWelcome | PairWait | Delete => 16,
+            StartProof => 32,
             Links | WordsState => 8,
             LetIn | Confirm | Envelope => limits::SMALL - 1,
             Offer | PairWelcome => limits::PAIR,

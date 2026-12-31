@@ -347,7 +347,7 @@ async fn sixty_four_groups_without_the_door_cannot_use_shared_login_places() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn untrusted_roles_share_attempt_limits_but_keep_their_roles() {
+async fn untrusted_roles_share_attempt_limits_and_recovery_roles_are_hidden() {
     let (_folder, mut service, [_, _, _, removed, guest, words], ..) = setup();
     let address = group(1);
     for (index, signer) in [removed, guest, words].into_iter().enumerate() {
@@ -358,7 +358,7 @@ async fn untrusted_roles_share_attempt_limits_but_keep_their_roles() {
         );
         let (out, _reply) = Outbox::recorded();
         let role = service.attach(peer, signer, out).unwrap().role();
-        assert_eq!(role, [Role::Removed, Role::LetIn, Role::Words][index]);
+        assert_eq!(role, [Role::Removed, Role::Unknown, Role::Unknown][index]);
         service.disconnect(peer);
     }
 }
@@ -512,48 +512,6 @@ async fn connection_bursts_are_bounded_by_group_and_in_total() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_pairing_pool_replaces_the_oldest_unanswered_offer_of_the_busiest_group() {
-    let (_folder, mut service, [owner, ..], ..) = setup();
-    let (sparse, sparse_offer) = offer();
-    let (taken, taken_offer) = offer();
-    let (old, old_offer) = offer();
-    let (young, young_offer) = offer();
-    for (address, body) in [
-        (group(1), sparse_offer),
-        (group(2), taken_offer),
-        (group(2), old_offer),
-        (group(2), young_offer),
-    ] {
-        service
-            .offer(SigningKey::random().signer(), address, body)
-            .unwrap();
-        tokio::time::advance(Duration::from_millis(1)).await;
-    }
-    let (id, _) = service.accept(group(3)).unwrap();
-    let (out, mut reply) = Outbox::recorded();
-    service.attach(id, owner, out).unwrap();
-    assert!(service.handle(
-        id,
-        Frame::new(Kind::TakeOffer, taken.as_str().as_bytes().to_vec())
-    ));
-    assert_eq!(reply().unwrap().kind, Kind::Data);
-    for host in 4..limits::PAIRS as u16 {
-        service
-            .offer(SigningKey::random().signer(), group(host), offer().1)
-            .unwrap();
-    }
-    assert!(service.pairs.len() >= 64);
-    assert_eq!(service.pairs.len(), limits::PAIRS);
-    service
-        .offer(SigningKey::random().signer(), group(900), offer().1)
-        .unwrap();
-    assert!(!service.pairs.contains_key(&old));
-    for keep in [sparse, taken, young] {
-        assert!(service.pairs.contains_key(&keep));
-    }
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_flood_does_not_keep_the_owner_or_machine_out_or_stop_pairing() {
     let (_folder, mut service, [owner, machine, _, removed, ..], owner_keys, owner_list) = setup();
     let login = |service: &mut Service, address, signer| {
@@ -583,8 +541,14 @@ async fn a_flood_does_not_keep_the_owner_or_machine_out_or_stop_pairing() {
                     SigningKey::random().signer()
                 };
                 if service.proof_delay(id, Some(key)).is_some() {
-                    let (out, _) = Outbox::recorded();
-                    let _ = service.attach(id, key, out);
+                    let (out, _reply) = Outbox::recorded();
+                    if service.attach(id, key, out) == Ok(Access::Unknown) {
+                        let (slot, _) = offer();
+                        assert!(service.handle(
+                            id,
+                            Frame::new(Kind::PairWait, slot.as_str().as_bytes().into())
+                        ));
+                    }
                 }
             }
         }
@@ -616,11 +580,6 @@ async fn a_flood_does_not_keep_the_owner_or_machine_out_or_stop_pairing() {
         Ok(Access::Machine(_))
     ));
 
-    for host in 400..400 + limits::PAIRS as u16 {
-        service
-            .offer(SigningKey::random().signer(), group(host), offer().1)
-            .unwrap();
-    }
     tokio::time::advance(Duration::from_secs(2)).await;
     let (_, newcomer) = member(MemberKind::Computer);
     let code = PairingCode::random();
@@ -628,13 +587,16 @@ async fn a_flood_does_not_keep_the_owner_or_machine_out_or_stop_pairing() {
     let slot_bytes = slot.as_str().as_bytes();
     let their_offer = newcomer.offer(&code).unwrap();
     let (join, _, mut join_reply, _) = login(&mut service, group(5), newcomer.device.signer);
+    assert!(service.handle(join, Frame::new(Kind::PairWait, slot_bytes.to_vec())));
+    assert!(join_reply().is_none());
+    assert!(service.handle(owner_id, Frame::new(Kind::TakeOffer, slot_bytes.to_vec())));
+    assert_eq!(join_reply(), Some(Frame::empty(Kind::Ok)));
+    flood(&mut service, 600..700);
     assert!(service.handle(
         join,
         Frame::new(Kind::Offer, [slot_bytes, &their_offer].concat())
     ));
     assert_eq!(join_reply(), Some(Frame::empty(Kind::Ok)));
-    flood(&mut service, 600..700);
-    assert!(service.handle(owner_id, Frame::new(Kind::TakeOffer, slot_bytes.to_vec())));
     assert_eq!(owner_reply(), Some(Frame::new(Kind::Data, their_offer)));
 
     let change = owner_list
@@ -678,12 +640,16 @@ async fn time_limits_keep_pairing_and_proposals_but_stop_idle_strangers() {
         service.attach(id, signer, out).unwrap();
         (id, close, reply)
     };
-    let (_, owner_socket, _) = add(&mut service, 1, owner);
+    let (owner_peer, owner_socket, _owner_reply) = add(&mut service, 1, owner);
     let (removed_id, removed_socket, _) = add(&mut service, 2, removed);
     let (_, let_in_socket, _) = add(&mut service, 3, guest);
     let (_, words_socket, _) = add(&mut service, 4, words);
     let (offerer, _, mut offer_reply) = add(&mut service, 5, SigningKey::random().signer());
     let (slot, body) = offer();
+    let slot_bytes = slot.as_str().as_bytes();
+    assert!(service.handle(owner_peer, Frame::new(Kind::TakeOffer, slot_bytes.into())));
+    assert!(service.handle(offerer, Frame::new(Kind::PairWait, slot_bytes.into())));
+    assert_eq!(offer_reply(), Some(Frame::empty(Kind::Ok)));
     assert!(service.handle(offerer, Frame::new(Kind::Offer, body)));
     assert_eq!(offer_reply(), Some(Frame::empty(Kind::Ok)));
 
@@ -733,7 +699,7 @@ async fn status_counts_refused_and_displaced_connections() {
     assert!(service.accept(group(100)).is_some());
     assert_eq!(
         service.status(),
-        "Empty. Waiting for the first start.\nRefused connections: 1. Pushed out connections: 1. Without a valid door token: 0.\n"
+        "Empty. Waiting for the first start.\nRefused connections: 1. Pushed out connections: 1. Without a valid door token: 0.\nRefused start proofs: 0.\n"
     );
 }
 
@@ -759,23 +725,6 @@ async fn connection_reports_use_deltas_at_most_once_a_minute() {
             .status()
             .contains("Refused connections: 4. Pushed out connections: 7.")
     );
-}
-
-#[test]
-fn a_full_pool_of_answered_offers_keeps_every_place() {
-    let (_folder, mut service, [owner, ..], ..) = setup();
-    for host in 1..=limits::PAIRS as u16 {
-        let (slot, body) = offer();
-        service
-            .offer(SigningKey::random().signer(), group(host), body)
-            .unwrap();
-        service.pairs.get_mut(&slot).unwrap().device = Some(owner);
-    }
-    assert_eq!(
-        service.offer(SigningKey::random().signer(), group(900), offer().1),
-        Err(Problem::Busy)
-    );
-    assert_eq!(service.pairs.len(), limits::PAIRS);
 }
 
 #[tokio::test(start_paused = true)]
@@ -812,12 +761,11 @@ async fn recovery_and_a_removed_device_can_sign_in_after_eight_shared_attempts()
         assert!(service.proof_delay(id, None).is_some());
         service.disconnect(id);
     }
-    for (signer, role) in [(words, Role::Words), (removed, Role::Removed)] {
+    for (signer, role) in [(words, Role::Unknown), (removed, Role::Removed)] {
         let (id, _) = service.accept(address).unwrap();
         let pause = service.proof_delay(id, Some(signer)).unwrap();
         assert!(pause <= limits::STRANGER_MAX_PAUSE);
-        let verified = service.verified_delay(id, signer).unwrap();
-        assert!(pause + verified < limits::LOGIN_GRACE);
+        assert!(pause < limits::LOGIN_GRACE);
         let (out, _reply) = Outbox::recorded();
         assert_eq!(service.attach(id, signer, out).unwrap().role(), role);
         service.disconnect(id);
@@ -1027,9 +975,11 @@ mod login_and_admission {
             attempted(service, address, new.device.signer).unwrap();
         assert_eq!(access, Access::Unknown);
         let offer = new.offer(&code).unwrap();
+        assert!(service.handle(owner, Frame::new(Kind::TakeOffer, slot.to_vec())));
+        assert!(service.handle(id, Frame::new(Kind::PairWait, slot.to_vec())));
+        assert_eq!(new_reply(), Some(Frame::empty(Kind::Ok)));
         assert!(service.handle(id, Frame::new(Kind::Offer, [slot, &offer].concat())));
         assert_eq!(new_reply(), Some(Frame::empty(Kind::Ok)));
-        assert!(service.handle(owner, Frame::new(Kind::TakeOffer, slot.to_vec())));
         assert_eq!(reply(), Some(Frame::new(Kind::Data, offer)));
         let change = list.change(&keys.signing, Edit::Add(&new)).unwrap();
         assert!(service.handle(owner, Frame::new(Kind::Change, change.to_bytes())));
@@ -1191,8 +1141,12 @@ mod login_and_admission {
                                 Access::Machine(_) => assert_eq!(index, 1),
                                 Access::Unknown => {
                                     assert_eq!(index, 2);
-                                    assert!(service.handle(id, Frame::new(Kind::Offer, offer().1)));
-                                    assert_eq!(reply(), Some(Frame::empty(Kind::Ok)));
+                                    let (slot, _) = offer();
+                                    assert!(service.handle(
+                                        id,
+                                        Frame::new(Kind::PairWait, slot.as_str().as_bytes().into())
+                                    ));
+                                    assert!(reply().is_none());
                                 }
                                 _ => panic!("unexpected role {access:?}"),
                             }
@@ -1510,6 +1464,8 @@ mod login_and_admission {
         let (id, close, mut reply, role) =
             attempted(&mut service, group(1), new.device.signer).unwrap();
         assert_eq!(role, Access::Unknown);
+        super::super::start_tests::prove_current(&mut service, id);
+        assert_eq!(reply(), Some(Frame::empty(Kind::Ok)));
         assert!(service.handle(id, Frame::empty(Kind::Begin)));
         assert_eq!(reply(), Some(Frame::empty(Kind::Ok)));
         for (index, link) in [change.link(), second.link()].into_iter().enumerate() {

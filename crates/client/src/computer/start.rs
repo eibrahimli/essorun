@@ -6,6 +6,7 @@ use essorun_core::{
     keys::DeviceKeys,
     members::Change,
     name::Name,
+    pairing::StartCode,
     recovery::RecoveryKey,
 };
 use zeroize::Zeroizing;
@@ -69,6 +70,7 @@ pub struct StartDraft {
     saved_history_preferred: bool,
     review: Review,
     proposer: essorun_connection::Client,
+    code: StartCode,
 }
 
 impl StartDraft {
@@ -119,6 +121,7 @@ impl StartDraft {
             approval_words,
             review: self.review,
             proposer: self.proposer,
+            code: self.code,
         })
     }
 }
@@ -130,6 +133,7 @@ pub struct CheckedStart {
     approval_words: String,
     review: Review,
     proposer: essorun_connection::Client,
+    code: StartCode,
 }
 
 impl CheckedStart {
@@ -150,6 +154,7 @@ impl Computer {
         address: impl Into<ServerAddress>,
         name: Name,
         mode: StartMode<'_>,
+        code: &StartCode,
     ) -> Result<StartDraft, Error> {
         let address = address.into();
         address.require_keys()?;
@@ -173,6 +178,7 @@ impl Computer {
         }
         let keys = DeviceKeys::random();
         let mut proposer = wire::connect(&address, &keys.signing).await?;
+        wire::prove_start(&mut proposer, code, matches!(mode, StartMode::First)).await?;
         wire::begin(&mut proposer, matches!(mode, StartMode::First)).await?;
         let mut saved_keys_shared = true;
         let old = match mode {
@@ -184,14 +190,16 @@ impl Computer {
             StartMode::WithWords(text) => {
                 let words = RecoveryKey::from_words(text)?;
                 let mut peer = wire::connect(&address, &words.signing()).await?;
-                if peer.role() != Role::Words {
-                    return Err(if active.is_some() {
+                wire::prove_start(&mut peer, code, false).await?;
+                let saved = wire::words_state(&mut peer).await.map_err(|error| {
+                    if !matches!(error, Error::Server(essorun_connection::Problem::Forbidden)) {
+                        error
+                    } else if active.is_some() {
                         Error::WrongSavedRecovery
                     } else {
                         Error::WrongRecovery
-                    });
-                }
-                let saved = wire::words_state(&mut peer).await?;
+                    }
+                })?;
                 let local = active.map(Profile::list).transpose()?;
                 if let Some(local) = &local {
                     let head = saved.head();
@@ -226,6 +234,7 @@ impl Computer {
             saved_history_preferred: !saved_keys_shared,
             review: self.vault.review()?,
             proposer,
+            code: code.clone(),
         })
     }
 
@@ -281,8 +290,10 @@ impl Computer {
             // being written down. No proposal has been sent yet.
             peer =
                 wire::connect(&start.candidate.address, &start.candidate.keys()?.signing).await?;
+            wire::prove_start(&mut peer, &start.code, start.first).await?;
             wire::begin(&mut peer, start.first).await?;
         }
+        drop(start.code);
         let mut next = self.vault.state.clone();
         next.pending = Some(Pending::Start {
             candidate: start.candidate,
@@ -339,7 +350,7 @@ impl Computer {
 
     /// Explicitly submit the saved, already checked proposal after a lost reply.
     /// The caller should show the same six words again before calling this.
-    pub async fn resume_start(&mut self) -> Result<(), Error> {
+    pub async fn resume_start(&mut self, code: &StartCode) -> Result<(), Error> {
         let _mutation = self.vault.mutation()?;
         if self.check_saved_start().await? {
             return Ok(());
@@ -354,6 +365,7 @@ impl Computer {
         };
         let change = decode_change(change)?;
         let mut peer = wire::connect(&candidate.address, &candidate.keys()?.signing).await?;
+        wire::prove_start(&mut peer, code, *first).await?;
         wire::begin(&mut peer, *first).await?;
         self.send_start(peer, change).await
     }
@@ -410,6 +422,14 @@ impl Computer {
         &mut self,
         address: impl Into<ServerAddress>,
     ) -> Result<AddressReview, Error> {
+        self.review_address_for_setup(address, None).await
+    }
+
+    pub async fn review_address_for_setup(
+        &mut self,
+        address: impl Into<ServerAddress>,
+        code: Option<&StartCode>,
+    ) -> Result<AddressReview, Error> {
         let address = address.into();
         address.require_keys()?;
         self.vault.reload()?;
@@ -427,8 +447,9 @@ impl Computer {
                 let from = list.number().saturating_sub(1);
                 let links = match Links::read(&mut peer, from).await {
                     Err(Error::Server(essorun_connection::Problem::Closed))
-                        if peer.role() == Role::Device =>
+                        if peer.role() == Role::Device && code.is_some() =>
                     {
+                        wire::prove_start(&mut peer, code.unwrap(), false).await?;
                         wire::begin(&mut peer, false).await?;
                         Links::read(&mut peer, from).await?
                     }

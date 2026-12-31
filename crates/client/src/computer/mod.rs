@@ -72,7 +72,7 @@ pub enum Error {
     AlreadySetUp,
     #[error("this computer has saved settings for a different server address")]
     OtherServer,
-    #[error("run sudo essorun-server --folder <path> {} on the server and try again", if *first { "first-start" } else { "new-start" })]
+    #[error("the start code was refused. Get the code from sudo essorun-server --folder <path> {} and try again", if *first { "first-start" } else { "new-start" })]
     ApprovalNeeded { first: bool },
     #[error("the three recovery words did not match")]
     WrongCheck,
@@ -150,7 +150,9 @@ pub enum Error {
     AmbiguousMember,
     #[error(transparent)]
     PairingCode(#[from] Mistyped),
-    #[error("no pending pairing matched that code. Check the code or start pairing again")]
+    #[error(
+        "no machine or computer with that code is waiting. Check the code or start pairing again"
+    )]
     PairingEnded,
     #[error(
         "the pairing expired. This computer may still be in the list. Check the list on the computer that was adding it"

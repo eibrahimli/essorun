@@ -2,6 +2,7 @@
 
 mod admission;
 mod first;
+mod pairing;
 mod requests;
 
 use std::{
@@ -23,6 +24,7 @@ use essorun_core::{
     id::Id,
     keys::Signer,
     members::{Role as CoreRole, ServerState},
+    pairing::StartCode,
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -42,6 +44,7 @@ use crate::{
 
 pub(crate) use first::FirstPlace;
 use first::Lane;
+use pairing::Pair;
 
 pub(crate) const KEY_MISMATCH: &str = "The database has a different server key from the saved marker. Network access is closed. Run essorun-server new-server-key here or bring back the matching database.\n";
 
@@ -72,6 +75,13 @@ impl Access {
     }
 
     fn from(state: Option<&ServerState>, signer: Signer) -> Self {
+        match Self::with_recovery(state, signer) {
+            Self::Words | Self::LetIn => Self::Unknown,
+            access => access,
+        }
+    }
+
+    fn with_recovery(state: Option<&ServerState>, signer: Signer) -> Self {
         match state.and_then(|state| state.role(signer)) {
             None => Self::Unknown,
             Some(CoreRole::Device(id)) => Self::Device(id.clone()),
@@ -106,20 +116,12 @@ struct Peer {
     rank: Option<Rank>,
     checking_address: bool,
     out: Outbox,
-    setup: Option<u64>,
+    start_binding: Option<login::StartBinding>,
+    setup: Option<(u64, Access)>,
+    waiting_for_pair: Option<Id>,
     since: Instant,
     last_read: Instant,
     confirmed: Option<[u8; 32]>,
-}
-
-struct Pair {
-    placed: u64,
-    owner: Signer,
-    device: Option<Signer>,
-    until: Instant,
-    offer: Vec<u8>,
-    welcome: Option<Vec<u8>>,
-    address: IpAddr,
 }
 
 struct Route {
@@ -153,6 +155,7 @@ type ApprovalMessages = (u64, mpsc::Receiver<String>, watch::Receiver<()>);
 
 struct Approval {
     ticket: u64,
+    code: StartCode,
     mode: StartMode,
     show: mpsc::Sender<String>,
     proposal: Option<Proposal>,
@@ -175,8 +178,8 @@ pub(crate) struct Service {
     used_doors: UsedDoors,
     first: [Lane; 2],
     no_door_rate: [limits::Bucket; 2],
-    word_try: Option<Instant>,
     let_in_try: Option<Instant>,
+    refused_starts: u64,
     pairs: HashMap<Id, Pair>,
     routes: HashMap<[u8; 16], Route>,
     changes: VecDeque<(Instant, Signer)>,
@@ -200,8 +203,8 @@ impl Service {
             used_doors: UsedDoors::default(),
             first: [Lane::default(), Lane::default()],
             no_door_rate: [limits::Bucket::new(), limits::Bucket::new()],
-            word_try: None,
             let_in_try: None,
+            refused_starts: 0,
             pairs: HashMap::new(),
             routes: HashMap::new(),
             changes: VecDeque::new(),
@@ -253,6 +256,9 @@ impl Service {
 
     pub fn rotate_door(&mut self) -> io::Result<()> {
         let door = self.db.rotate_door()?;
+        if let Some(ticket) = self.approval.as_ref().map(|approval| approval.ticket) {
+            self.cancel_approval(ticket);
+        }
         self.used_doors = UsedDoors::default();
         // Retire places granted by the old key, including handshakes that
         // have yet to prove a device key. Authenticated members can stay.
@@ -478,7 +484,15 @@ impl Service {
             &self.sockets,
             group,
             pool,
-            |id| self.approval_holds(id, now).is_some(),
+            |id| {
+                self.approval_holds(id, now).is_some()
+                    || self
+                        .peers
+                        .get(&id)
+                        .and_then(|peer| peer.waiting_for_pair.as_ref())
+                        .and_then(|slot| self.pairs.get(slot))
+                        .is_some_and(|pair| pair.invited(id, now))
+            },
             replacing,
             now,
             |id| self.peers.contains_key(&id),
@@ -525,26 +539,36 @@ impl Service {
         }
     }
 
-    pub fn verified_delay(&mut self, id: u64, signer: Signer) -> Option<Duration> {
-        self.sockets.get(&id)?;
-        if Access::from(self.members.as_ref(), signer) != Access::Words {
-            return Some(Duration::ZERO);
-        }
-        let now = Instant::now();
-        if self
-            .word_try
-            .is_some_and(|last| now.duration_since(last) < limits::WORDS_WINDOW)
+    pub fn bind_start(&mut self, id: u64, binding: login::StartBinding) {
+        self.peers.get_mut(&id).unwrap().start_binding = Some(binding);
+    }
+
+    fn prove_start(&mut self, id: u64, proof: &[u8]) -> Result<(), Problem> {
+        let peer = self.peers.get_mut(&id).unwrap();
+        let approval = self.approval.as_ref().filter(|approval| {
+            !peer.checking_address
+                && Instant::now() < approval.until
+                && !approval.show.is_closed()
+                && !approval.declined.contains(&peer.signer)
+        });
+        if let Some(binding) = &peer.start_binding
+            && binding.accepts(approval.map(|approval| &approval.code), proof)
+            && let Some(approval) = approval
         {
-            return None;
+            peer.setup = Some((
+                approval.ticket,
+                Access::with_recovery(self.members.as_ref(), peer.signer),
+            ));
+            return Ok(());
         }
-        self.word_try = Some(now);
-        Some(limits::WORDS_PAUSE)
+        self.refused_starts += 1;
+        Err(Problem::Forbidden)
     }
 
     pub fn login_problem(&self, signer: Signer, problem: Problem) -> Option<Problem> {
         let access = Access::from(self.members.as_ref(), signer);
         match access {
-            Access::Device(_) | Access::Machine(_) | Access::Words => Some(match problem {
+            Access::Device(_) | Access::Machine(_) => Some(match problem {
                 Problem::DiskFull | Problem::Storage | Problem::Closed => problem,
                 _ => Problem::Busy,
             }),
@@ -592,7 +616,9 @@ impl Service {
                 rank: None,
                 checking_address: true,
                 out,
+                start_binding: None,
                 setup: None,
+                waiting_for_pair: None,
                 since: now,
                 last_read: now,
                 confirmed: None,
@@ -696,17 +722,15 @@ impl Service {
                 rank,
                 checking_address: false,
                 out,
+                start_binding: None,
                 setup: None,
+                waiting_for_pair: None,
                 since: now,
                 last_read: now,
                 confirmed: None,
             },
         );
-        if matches!(
-            access,
-            Access::Device(_) | Access::Machine(_) | Access::LetIn
-        ) && !self.restoring
-        {
+        if access.known() && !self.restoring {
             self.peers[&id].out.mark(self.head_news())?;
         }
         if matches!(access, Access::Device(_)) && !self.restoring {
@@ -765,6 +789,7 @@ impl Service {
         let Some(peer) = self.peers.remove(&id) else {
             return;
         };
+        self.pair_disconnected(id, peer.waiting_for_pair);
         if peer.rank.is_some() {
             let still_open = self
                 .peers
@@ -803,8 +828,9 @@ impl Service {
             .peers
             .iter()
             .filter_map(|(&id, peer)| {
-                (all || peer.access != Access::from(self.members.as_ref(), peer.signer))
-                    .then_some(id)
+                ((all && (peer.access != Access::Unknown || peer.setup.is_some()))
+                    || peer.access != Access::from(self.members.as_ref(), peer.signer))
+                .then_some(id)
             })
             .collect();
         let ended = take_routes(&mut self.routes, |route| {
@@ -886,6 +912,12 @@ impl Service {
 
     pub fn maintain(&mut self) -> Result<bool, Problem> {
         let now = Instant::now();
+        self.expire_pairs(now);
+        if let Some(approval) = &self.approval
+            && now >= approval.until
+        {
+            self.cancel_approval(approval.ticket);
+        }
         let expired: Vec<_> = self
             .peers
             .iter()
@@ -907,7 +939,7 @@ impl Service {
         let pair = self
             .pairs
             .values()
-            .find(|pair| pair.owner == peer.signer)
+            .find(|pair| pair.belongs_to(peer.signer))
             .map(|pair| pair.until.min(short + limits::PAIR_LIFE));
         let approval = self.approval_holds(id, Instant::now());
         pair.into_iter().chain(approval).fold(short, Instant::max)
@@ -929,9 +961,7 @@ impl Service {
     }
 
     fn members_news(&mut self) {
-        self.broadcast(self.head_news(), |role| {
-            matches!(role, Access::Device(_) | Access::Machine(_) | Access::LetIn)
-        });
+        self.broadcast(self.head_news(), |role| role.known());
     }
 
     fn machine_news(&mut self, machine: &Id, online: bool) {
@@ -943,25 +973,34 @@ impl Service {
     fn copy_news(&mut self, machine: &Id, session: &Id) {
         let body = [machine.as_str().as_bytes(), session.as_str().as_bytes()].concat();
         self.broadcast(Frame::new(Kind::CopyChanged, body), |role| {
-            matches!(role, Access::Device(_) | Access::LetIn)
+            matches!(role, Access::Device(_))
         });
     }
 
     pub fn read_state(&self, id: u64) -> Option<State> {
         let peer = self.peers.get(&id)?;
+        let setup = self.has_setup(peer);
+        if let Some((_, access @ (Access::Words | Access::LetIn))) = &peer.setup
+            && (!setup || *access != Access::with_recovery(self.members.as_ref(), peer.signer))
+        {
+            return None;
+        }
         Some(match peer.access {
             Access::Device(_) | Access::Machine(_) if !self.restoring && !peer.checking_address => {
                 State::Member
             }
-            _ if self.has_setup(peer) => State::Setup,
+            _ if setup => State::Setup,
             _ => State::Small,
         })
     }
 
     fn has_setup(&self, peer: &Peer) -> bool {
         self.approval.as_ref().is_some_and(|approval| {
-            peer.setup == Some(approval.ticket)
+            peer.setup
+                .as_ref()
+                .is_some_and(|(ticket, _)| *ticket == approval.ticket)
                 && !approval.declined.contains(&peer.signer)
+                && !approval.show.is_closed()
                 && Instant::now() < approval.until
         })
     }
@@ -981,6 +1020,7 @@ impl Service {
         };
         use std::fmt::Write as _;
         let _ = writeln!(status, "{}", self.admission.counts);
+        let _ = writeln!(status, "Refused start proofs: {}.", self.refused_starts);
         status
     }
 
@@ -998,14 +1038,17 @@ impl Service {
                 .close_for_restore()
                 .map_err(|_| "The server could not save restore mode.\n")?;
             self.restoring = true;
+            self.pairs.clear();
             self.fence(true);
             crate::log(format_args!("Server closed for restore."));
         }
         let ticket = self.next();
+        let code = StartCode::random();
         let (show, receive) = mpsc::channel(1);
         let (turned_away, notices) = watch::channel(());
         self.approval = Some(Approval {
             ticket,
+            code,
             mode,
             show,
             proposal: None,
@@ -1017,6 +1060,13 @@ impl Service {
         Ok((ticket, receive, notices))
     }
 
+    pub fn start_code(&self, ticket: u64) -> Option<zeroize::Zeroizing<String>> {
+        self.approval
+            .as_ref()
+            .filter(|approval| approval.ticket == ticket && Instant::now() < approval.until)
+            .map(|approval| approval.code.to_secret_text())
+    }
+
     pub fn cancel_approval(&mut self, ticket: u64) {
         if self
             .approval
@@ -1026,6 +1076,13 @@ impl Service {
             let approval = self.approval.take().unwrap();
             if let Some(proposal) = approval.proposal {
                 self.send(proposal.peer, Frame::problem(Problem::Closed));
+            }
+            for peer in self.peers.values_mut() {
+                if matches!(&peer.setup, Some((granted, access)) if *granted == ticket
+                    && !matches!(access, Access::Words | Access::LetIn))
+                {
+                    peer.setup = None;
+                }
             }
         }
     }
@@ -1052,7 +1109,7 @@ impl Service {
         };
         if consent != positive {
             if self.restoring && approval.mode == StartMode::New {
-                self.approval = None;
+                self.cancel_approval(ticket);
                 self.send(proposal.peer, Frame::problem(Problem::Forbidden));
                 return ("Declined. The server is still closed for restore.\n", false);
             }
@@ -1070,9 +1127,9 @@ impl Service {
         }
         self.approval = None;
         self.members = Some(proposal.state);
+        self.pairs.clear();
         self.fence(true);
         self.restoring = false;
-        self.pairs.clear();
         self.changes.clear();
         crate::log(format_args!("Approved list saved."));
         ("Saved. The device can reconnect.\n", false)
@@ -1086,8 +1143,15 @@ impl Service {
     ) -> Result<(), Problem> {
         let signer = self.peers.get(&peer).ok_or(Problem::Closed)?.signer;
         let approval = self.approval.as_mut().ok_or(Problem::Forbidden)?;
-        if approval.proposal.is_some() {
-            return Err(Problem::Busy);
+        if let Some(proposal) = &mut approval.proposal {
+            if self.peers.contains_key(&proposal.peer)
+                || proposal.signer != signer
+                || proposal.state.head().name() != state.head().name()
+            {
+                return Err(Problem::Busy);
+            }
+            proposal.peer = peer;
+            return Ok(());
         }
         let phone = kind == MemberKind::Phone;
         let words = login::approval_words(state.head().to_bytes());
@@ -1164,12 +1228,8 @@ mod tests {
         service.members = Some(ServerState::start(&change.to_bytes()).unwrap());
         let (proof, kept) = service.accept([127, 0, 0, 2].into()).unwrap();
         let signer = words.public().signer;
-        assert_eq!(
-            service.verified_delay(proof, signer),
-            Some(limits::WORDS_PAUSE)
-        );
         let (out, _reply) = Outbox::recorded();
-        assert_eq!(service.attach(proof, signer, out).unwrap(), Access::Words);
+        assert_eq!(service.attach(proof, signer, out).unwrap(), Access::Unknown);
 
         for host in 3..=5 {
             assert!(service.accept([127, 0, 0, host].into()).is_some());
@@ -1287,30 +1347,28 @@ mod tests {
         let (out, mut reply) = Outbox::recorded();
         assert_eq!(
             service.attach(peer, words.public().signer, out).unwrap(),
-            Access::Words
+            Access::Unknown
         );
         assert!(service.open_approval(StartMode::First).is_err());
         let (ticket, _prompts, _notices) = service.open_approval(StartMode::New).unwrap();
-        let signer = words.public().signer;
-        assert_eq!(
-            service.verified_delay(peer, signer),
-            Some(limits::WORDS_PAUSE)
-        );
-        let (another, _socket) = service.accept([127, 0, 0, 1].into()).unwrap();
-        assert_eq!(service.verified_delay(another, signer), None);
         let page = |offset: u64| Frame::new(Kind::WordsState, offset.to_be_bytes().into());
+        start_tests::prove_current(&mut service, peer);
+        assert_eq!(reply(), Some(Frame::empty(Kind::Ok)));
         assert!(service.handle(peer, page(0)));
         assert_eq!(reply().unwrap().kind, Kind::Data);
         service.cancel_approval(ticket);
-        assert!(service.handle(peer, page(1)));
-        assert_eq!(reply(), Some(Frame::problem(Problem::Closed)));
+        assert!(!service.handle(peer, page(1)));
 
+        let (peer, _socket) = service.accept([127, 0, 0, 1].into()).unwrap();
+        let (out, mut reply) = Outbox::recorded();
+        service.attach(peer, words.public().signer, out).unwrap();
         let (_ticket, _prompts, _notices) = service.open_approval(StartMode::New).unwrap();
+        start_tests::prove_current(&mut service, peer);
+        assert_eq!(reply(), Some(Frame::empty(Kind::Ok)));
         assert!(service.handle(peer, page(0)));
         assert_eq!(reply().unwrap().kind, Kind::Data);
         service.approval.as_mut().unwrap().until = Instant::now();
-        assert!(service.handle(peer, page(1)));
-        assert_eq!(reply(), Some(Frame::problem(Problem::Closed)));
+        assert!(!service.handle(peer, page(1)));
     }
 
     #[test]
@@ -1343,3 +1401,5 @@ mod tests {
 
 #[cfg(test)]
 mod limit_tests;
+#[cfg(test)]
+mod start_tests;

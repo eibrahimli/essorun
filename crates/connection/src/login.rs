@@ -1,15 +1,18 @@
 //! Proof of who is calling, bound to the TLS session and the server's full key.
 
 use bip39::Language;
+use essorun_core::pairing::StartCode;
 use essorun_core::{
     keys::{Signer, SigningKey},
     sign::{Label, Signature},
 };
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use crate::{Error, Fields, Kind};
 
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 const LABEL: Label = Label::new("essorun/server-login/2");
 
 pub struct Binding<'a> {
@@ -31,6 +34,37 @@ fn signed(challenge: &[u8; 32], version: u16, binding: &Binding<'_>) -> Vec<u8> 
     out.extend_from_slice(binding.public_key);
     out.extend_from_slice(&binding.exporter);
     out
+}
+
+/// Binds a start proof to the already verified login on this TLS stream.
+pub struct StartBinding([u8; 32]);
+
+impl StartBinding {
+    pub fn new(signer: Signer, challenge: &[u8; 32], binding: &Binding<'_>) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(signer.to_bytes());
+        hash.update(signed(challenge, VERSION, binding));
+        Self(hash.finalize().into())
+    }
+
+    fn tag(&self, key: &[u8]) -> [u8; 32] {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+        mac.update(b"essorun/start-proof/1\0");
+        mac.update(&self.0);
+        mac.finalize().into_bytes().into()
+    }
+
+    pub fn prove(&self, code: &StartCode) -> [u8; 32] {
+        self.tag(code.to_secret_bytes().as_slice())
+    }
+
+    pub fn accepts(&self, code: Option<&StartCode>, proof: &[u8]) -> bool {
+        let tag = match code {
+            Some(code) => self.prove(code),
+            None => self.tag(&[0; 16]),
+        };
+        bool::from(tag.as_slice().ct_eq(proof)) && code.is_some()
+    }
 }
 
 pub fn prove(

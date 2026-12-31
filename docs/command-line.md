@@ -120,6 +120,7 @@ Add `--forget` to review and remove that old text.
    that computer. Paste the full server line when asked.
 2. On a connected computer, run `essorun add machine <code>` or
    `essorun add computer <code>` with the code shown on the other screen.
+   This opens the slot for the new machine or computer. Keep both terminals open.
 3. Check the name and compare the six words on both screens. If they match,
    type `yes` on the computer that is adding it.
 4. Compare the next six words on both screens. If they match, type `yes`
@@ -140,16 +141,16 @@ removal, the tool shows the machines that still need to confirm the new list.
 Run `essorun new-words` to replace the recovery words. Save the new words and
 answer three checks. Wait for the tool to say the new words are in use.
 
-To get back in with your words, open `new-start` on the server and run
+To get back in with your words, run `sudo essorun-server new-start` on the server and run
 `essorun setup --with-words` on your computer. Paste the full server line.
-Enter the old words, save and check the new words, and compare the six words
+Paste the start code when prompted. Enter the old words, save and check the new words, and compare the six words
 before approving at the server. If you have the computer with the latest
 saved list, you can use `--new-start` in place of `--with-words`.
 After a new start, [pair your other devices and machines again](#add-a-machine-or-computer).
 
 If setup ends while the server is deciding, run the same command again.
-It checks the saved proposal. If the server does not show it, the tool
-can send the same proposal after you agree.
+It checks the saved proposal. If it still needs to send the proposal, the
+tool asks for your agreement and for the start code again.
 
 Run `essorun forget-pending` when a saved setup, pairing or list change
 cannot finish. Check the signed list on a connected computer before

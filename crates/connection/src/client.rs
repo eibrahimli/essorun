@@ -9,6 +9,7 @@ use essorun_core::{
     address::{DoorKey, ServerAddress, ServerKey},
     keys::SigningKey,
     members::Change,
+    pairing::StartCode,
     recovery::RecoveryKey,
 };
 use tokio::{
@@ -45,6 +46,7 @@ pub struct Client {
     write: Option<WriteHalf<tls::ClientStream>>,
     role: Role,
     server_key: ServerKey,
+    start_binding: login::StartBinding,
     door: Option<DoorUpdate>,
     door_changed: bool,
     state: State,
@@ -319,6 +321,7 @@ impl Client {
             write: Some(send),
             role,
             server_key: pin,
+            start_binding: login::StartBinding::new(key.signer(), &random, &binding),
             door,
             door_changed: false,
             state: match role {
@@ -356,6 +359,32 @@ impl Client {
 
     pub fn role(&self) -> Role {
         self.role
+    }
+
+    pub fn start_proof(&self, code: &StartCode) -> Frame {
+        Frame::new(Kind::StartProof, self.start_binding.prove(code).into())
+    }
+
+    /// Ask to send an offer only when the connected device opens this slot.
+    pub async fn offer_when_open(&mut self, slot: &[u8], offer: &[u8]) -> Result<(), Error> {
+        let reply = self.ask(Frame::new(Kind::PairWait, slot.into())).await?;
+        match (reply.kind, reply.body.as_slice()) {
+            (Kind::Data, []) => Ok(()),
+            (Kind::Ok, []) => {
+                let reply = self
+                    .ask(Frame::new(Kind::Offer, [slot, offer].concat()))
+                    .await?;
+                match (reply.kind, reply.body.as_slice()) {
+                    (Kind::Ok, []) => Ok(()),
+                    (Kind::Error, [problem]) => {
+                        Err(Error::LoginProblem(Problem::try_from(*problem)?))
+                    }
+                    _ => Err(Error::Invalid),
+                }
+            }
+            (Kind::Error, [problem]) => Err(Error::LoginProblem(Problem::try_from(*problem)?)),
+            _ => Err(Error::Invalid),
+        }
     }
 
     pub fn door_update(&self) -> Option<&DoorUpdate> {
@@ -473,8 +502,10 @@ impl Client {
             }
         };
         self.waiting = false;
-        if matches!(frame.kind, Kind::Begin | Kind::BeginStart)
-            && reply.kind == Kind::Ok
+        if matches!(
+            frame.kind,
+            Kind::StartProof | Kind::Begin | Kind::BeginStart
+        ) && reply.kind == Kind::Ok
             && matches!(self.state, State::Small)
         {
             self.state = State::Setup;
@@ -493,7 +524,7 @@ impl Client {
             return Ok(reply);
         }
         let wait = match frame.kind {
-            Kind::Start | Kind::RestoreChange => limits::APPROVAL_REPLY,
+            Kind::Start | Kind::RestoreChange | Kind::PairWait => limits::APPROVAL_REPLY,
             _ => limits::REPLY,
         };
         self.reply(Instant::now() + wait).await

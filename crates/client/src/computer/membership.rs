@@ -908,6 +908,12 @@ mod tests {
         admin.read_line(&mut line).await.unwrap();
         line.clear();
         admin.read_line(&mut line).await.unwrap();
+        let code = essorun_core::pairing::StartCode::from_text(
+            line.trim().strip_prefix("Start code: ").unwrap(),
+        )
+        .unwrap();
+        line.clear();
+        admin.read_line(&mut line).await.unwrap();
         assert!(line.starts_with("Waiting for a device"));
         let owner_folder = root.path().join("owner");
         let mut owner = Computer::open(&owner_folder).unwrap();
@@ -916,6 +922,7 @@ mod tests {
                 &address,
                 Name::new("Owner").unwrap(),
                 super::super::StartMode::First,
+                &code,
             )
             .await
             .unwrap();
@@ -956,10 +963,11 @@ mod tests {
             .offer_computer(&address, Name::new("Guest").unwrap())
             .await
             .unwrap();
-        let offer = owner
-            .read_offer(&code.code, MemberKind::Computer)
-            .await
-            .unwrap();
+        let mut waiting = Box::pin(guest.wait_for_computer());
+        let offer = tokio::select! {
+            offer = owner.read_offer(&code.code, MemberKind::Computer) => offer.unwrap(),
+            _ = &mut waiting => panic!("the wait ended before there was an offer"),
+        };
         let mut reader = Computer::open(&owner_folder).unwrap();
         let machine = Id::random();
         let session = Id::random();
@@ -1029,7 +1037,7 @@ mod tests {
         let EditOutcome::WelcomeUncertain { words, .. } = lost else {
             panic!("the welcome reply was dropped");
         };
-        let welcome = guest.wait_for_computer().await.unwrap();
+        let welcome = waiting.await.unwrap();
         assert_eq!(welcome.words(), words);
 
         running.abort();
