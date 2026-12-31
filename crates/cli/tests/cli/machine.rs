@@ -64,6 +64,9 @@ pub struct Machine {
     /// Its name has a space, as the usual folder of Essorun on a Mac.
     home: PathBuf,
     daemon: Option<Child>,
+    /// The only server name that the tool can find, when there is one.
+    #[cfg(target_os = "linux")]
+    pub known_name: Option<&'static str>,
 }
 
 impl Machine {
@@ -97,6 +100,8 @@ impl Machine {
             _folder: folder,
             home,
             daemon: None,
+            #[cfg(target_os = "linux")]
+            known_name: None,
         }
     }
 
@@ -211,7 +216,26 @@ impl Machine {
             command.arg(keychain.path());
             return command;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(name) = self.known_name {
+            return self.tool_that_knows(name);
+        }
         Command::new(env!("CARGO_BIN_EXE_essorun"))
+    }
+
+    /// The real program with other files for the lookup of names. It asks no DNS
+    /// server, and only `name` is found.
+    #[cfg(target_os = "linux")]
+    fn tool_that_knows(&self, name: &str) -> Command {
+        let (hosts, order) = (self.home().join("hosts"), self.home().join("order"));
+        std::fs::write(&hosts, format!("127.0.0.1 localhost {name}\n")).unwrap();
+        std::fs::write(&order, "hosts: files\n").unwrap();
+        let mut command = Command::new("bwrap");
+        command.args(["--dev-bind", "/", "/", "--ro-bind"]);
+        command.arg(hosts).args(["/etc/hosts", "--ro-bind"]);
+        command.arg(order).arg("/etc/nsswitch.conf");
+        command.args(["--", env!("CARGO_BIN_EXE_essorun")]);
+        command
     }
 
     /// Runs the tool in the home folder, without anything to type.

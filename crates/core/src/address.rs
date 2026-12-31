@@ -82,16 +82,9 @@ pub enum ParseError {
 pub struct KeysRequired;
 
 impl ServerAddress {
-    /// Old numeric records can still be read even if they contain port zero.
+    /// Old numeric records use all the socket forms accepted by previous versions.
     pub fn from_saved(line: &str) -> Result<Self, ParseError> {
-        let parsed = line.parse();
-        if matches!(parsed, Err(ParseError::Port))
-            && let Ok(socket) = line.parse::<SocketAddr>()
-            && socket.port() == 0
-        {
-            return Ok(Self::from(socket));
-        }
-        parsed
+        Self::read(line, true)
     }
 
     pub fn socket(&self) -> Option<SocketAddr> {
@@ -198,10 +191,16 @@ impl fmt::Debug for ServerAddress {
 impl FromStr for ServerAddress {
     type Err = ParseError;
 
+    fn from_str(line: &str) -> Result<Self, Self::Err> {
+        Self::read(line, false)
+    }
+}
+
+impl ServerAddress {
     // (name | IPv4 | '[' IPv6 ['%' numeric-link-local-scope] ']')
     // [':' port] ['/' server-key '/' door-key]. A missing port defaults to
     // 443 when both keys are present and is an error otherwise.
-    fn from_str(line: &str) -> Result<Self, Self::Err> {
+    fn read(line: &str, saved: bool) -> Result<Self, ParseError> {
         if line.len() > 384 {
             return Err(ParseError::Length);
         }
@@ -212,6 +211,26 @@ impl FromStr for ServerAddress {
             (Some(server), Some(door), None) => Some((server, door)),
             _ => return Err(ParseError::Keys),
         };
+        let endpoint = if saved && let Ok(socket) = address.parse::<SocketAddr>() {
+            Endpoint::Socket(socket)
+        } else {
+            Self::read_endpoint(address, keys.is_some())?
+        };
+        let mut address = Self {
+            endpoint,
+            keys: None,
+        };
+        if let Some((server, door)) = keys {
+            let server = CodeKind::Server
+                .read(server)
+                .map_err(|_| ParseError::ServerKey)?;
+            let door = CodeKind::Door.read(door).map_err(|_| ParseError::DoorKey)?;
+            address = address.with_keys(ServerKey(*server), DoorKey(door));
+        }
+        Ok(address)
+    }
+
+    fn read_endpoint(address: &str, keyed: bool) -> Result<Endpoint, ParseError> {
         let (host, port, ipv6) = if let Some(ipv6) = address.strip_prefix('[') {
             let (host, tail) = ipv6.split_once(']').ok_or(ParseError::Host)?;
             let port = if tail.is_empty() {
@@ -236,10 +255,10 @@ impl FromStr for ServerAddress {
                 .filter(|port| *port != 0)
                 .ok_or(ParseError::Port)?,
             Some(_) => return Err(ParseError::Port),
-            None if keys.is_some() => 443,
+            None if keyed => 443,
             None => return Err(ParseError::MissingPort),
         };
-        let endpoint = if ipv6 {
+        Ok(if ipv6 {
             Endpoint::Socket(read_ipv6(host, port)?)
         } else {
             match host.parse::<Ipv4Addr>() {
@@ -250,19 +269,7 @@ impl FromStr for ServerAddress {
                 },
                 Err(_) => return Err(ParseError::Host),
             }
-        };
-        let mut address = Self {
-            endpoint,
-            keys: None,
-        };
-        if let Some((server, door)) = keys {
-            let server = CodeKind::Server
-                .read(server)
-                .map_err(|_| ParseError::ServerKey)?;
-            let door = CodeKind::Door.read(door).map_err(|_| ParseError::DoorKey)?;
-            address = address.with_keys(ServerKey(*server), DoorKey(door));
-        }
-        Ok(address)
+        })
     }
 }
 

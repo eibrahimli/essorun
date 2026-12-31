@@ -124,7 +124,7 @@ The builder suggests that the administrator replace the private key from the ser
 
 After restoring a database, keep network access closed until the administrator has set the current key from a trusted source or made a fresh one. An older backup may have a replaced key or no key at all. If the key changes, devices need the new line.
 
-**Names and IPv6.** An address may be a name, an IPv4 number or an IPv6 number in brackets. The name is looked up at each connect. All its numbers are tried, each for a short time, so that a broken IPv6 does not block a good IPv4. When the VPS gets a new number, a name needs no change on the devices.
+**Names and IPv6.** An address may be a name, an IPv4 number or an IPv6 number in brackets. See [how Essorun looks up names and tries their addresses](../server.md#server-names). When the VPS gets a new number, a name needs no change on the devices.
 
 **What an address touches today:** `setup`, `pair`, `--join`, saved computer profiles and daemon pairings, status, messages and login. Old addresses have neither key. Keep them working in pull request 3. Once the locked connection is required, ask for the new line before connecting.
 

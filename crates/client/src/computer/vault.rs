@@ -517,26 +517,27 @@ fn saved_profiles_and_pending_starts_keep_server_addresses() {
     use essorun_core::address::{DoorKey, ServerAddress, ServerKey};
 
     let legacy = serde_json::json!({
-        "address": "[fd00::1]:7443",
+        "address": "[fd00::1%5]:7443",
         "id": Id::random(),
         "keys": [], "list": [], "shown": [0, 0], "blocked": false,
     });
     let mut profile: Profile = serde_json::from_value(legacy.clone()).unwrap();
     assert_eq!(
         profile.address,
-        "[fd00::1]:7443".parse::<ServerAddress>().unwrap()
+        ServerAddress::from("[fd00::1%5]:7443".parse::<std::net::SocketAddr>().unwrap())
     );
     assert_eq!(
         serde_json::to_value(&profile).unwrap()["address"],
         legacy["address"]
     );
-    profile.address = "relay.example:443"
-        .parse::<ServerAddress>()
-        .unwrap()
+    let old_address = profile.address.clone();
+    let active = profile.clone();
+    profile.address = old_address
+        .clone()
         .with_keys(ServerKey::from_bytes([7; 16]), DoorKey::from_bytes([8; 16]));
     let address = profile.address.clone();
     let state = State {
-        active: Some(profile.clone()),
+        active: Some(active),
         pending: Some(Pending::Start {
             candidate: profile,
             change: vec![],
@@ -555,7 +556,7 @@ fn saved_profiles_and_pending_starts_keep_server_addresses() {
     vault.save(state).unwrap();
     drop(vault);
     let loaded = Vault::open(folder.path()).unwrap().state;
-    assert_eq!(loaded.active.unwrap().address, address);
+    assert_eq!(loaded.active.unwrap().address, old_address);
     let Some(Pending::Start { candidate, .. }) = loaded.pending else {
         panic!("lost pending start")
     };

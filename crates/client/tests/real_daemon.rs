@@ -194,6 +194,7 @@ async fn round_trip(line: &Line, project: PathBuf, agent: &Path) {
     assert!(follow.next().await.unwrap().unwrap().entries.is_empty());
     assert!(matches!(
         line.ask(&Request::Say {
+            queue: false,
             id: Id::random(),
             session: id.clone(),
             text: "say second".into(),

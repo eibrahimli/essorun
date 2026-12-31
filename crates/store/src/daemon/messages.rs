@@ -6,22 +6,20 @@
 //!    └──► dropped                    the user does not want it any more
 //! ```
 //!
-//! [`DaemonStore::take_message`] is the only way to get the text of a message
-//! out of the database. It writes `sending` on the disk first, and it only
-//! takes messages that are `waiting`. So no text can be taken twice, whatever
-//! happens afterwards. The one way back to `waiting` is
-//! [`DaemonStore::give_back`], for the case that the text certainly never left
-//! the daemon.
+//! [`DaemonStore::take_message`] is the only way to get a message for the agent.
+//! It writes `sending` first and only takes messages that are `waiting`.
+//! [`DaemonStore::give_back`] puts a message back only when it certainly never
+//! left the daemon. A queued message keeps its history entry if it is taken again.
 
 use essorun_core::{
-    api::{Item, Moment, RunState, SessionState},
+    api::{Item, Moment, QueuedFile, RunState, SessionState},
     id::Id,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    Attached, Change, DaemonStore, RunChange, Safety, attachments, from_number, history, is_active,
-    key, known_key, late_answers, runs, save_state, state, to_id,
+    Attached, Change, DaemonStore, RunChange, Safety, attachments, from_json, from_number, history,
+    is_active, key, known_key, late_answers, queue, runs, save_state, state, to_id,
 };
 use crate::{Error, Result};
 
@@ -38,6 +36,7 @@ pub struct Message {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
     pub id: Id,
+    pub queued: bool,
     session: Id,
     /// The number of the last entry before the answer.
     after: i64,
@@ -57,6 +56,10 @@ pub enum Said {
     New,
     /// The same request came before. There is nothing to do.
     Again,
+    Queued {
+        paused: bool,
+    },
+    QueueFull,
     Busy,
     /// There is another message with this id, or in another session.
     IdInUse,
@@ -82,18 +85,8 @@ impl DaemonStore {
             let Some(key) = key(db, session)? else {
                 return Ok(Said::NoSession);
             };
-            if let Some((owner, old_text)) = find(db, id)? {
-                let old_files = attachments::for_message(db, id)?;
-                return Ok(
-                    if owner == key
-                        && old_text == text
-                        && old_files.iter().map(|one| &one.id).eq(files)
-                    {
-                        Said::Again
-                    } else {
-                        Said::IdInUse
-                    },
-                );
+            if let Some(again) = repeated(db, key, id, text, files, false)? {
+                return Ok(again);
             }
             let late = late_answers::pending(db, key)?;
             if !late && is_active(state(db, key)?) {
@@ -127,6 +120,7 @@ impl DaemonStore {
                 at,
             )?;
             save_state(db, key, &next, at)?;
+            queue::clear_empty_pause(db, key)?;
             Ok(Said::New)
         })
     }
@@ -136,17 +130,21 @@ impl DaemonStore {
     ///
     /// When there is none that could be sent, an interrupted run goes on: with the
     /// step after the work, with its task, or with `text`, a message of our own.
-    /// What the user wrote goes first and alone. It can be a question about this
-    /// run, and the work of a run that goes on is published.
+    /// Ordinary messages go first. They can be questions about the run.
+    /// The work of a run that goes on is published before its queue can be sent.
     pub fn go_on(&mut self, session: &Id, next: &Change, text: &str, at: Moment) -> Result<Said> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
             if late_answers::pending(db, key)? {
                 return Ok(Said::NeedsAnswer);
             }
-            if ready(db, key)?.is_empty() && !runs::go_on(db, key, text, at)? {
+            if ready(db, key)?.is_empty()
+                && !queue::eligible(db, key)?
+                && !runs::go_on(db, key, text, at)?
+            {
                 return Ok(Said::NothingWaits);
             }
+            queue::set_paused(db, key, false)?;
             db.execute("UPDATE sessions SET archived = 0 WHERE key = ?", [key])?;
             // A run that has just taken a later step stays in it.
             save_state(db, key, next, at)?;
@@ -168,24 +166,47 @@ impl DaemonStore {
             let which = which_are_ready(db, key)?;
             let sql = format!(
                 "UPDATE messages SET state = 'sending' WHERE state = 'waiting' AND number =
-                    (SELECT min(number) FROM messages
-                        WHERE session = ?1 AND state = 'waiting' AND {which})
-                 RETURNING id, text"
+                    (SELECT number FROM messages
+                        WHERE session = ?1 AND state = 'waiting' AND ({which}) AND {QUEUE_CAN_SEND}
+                        ORDER BY {SEND_ORDER} LIMIT 1)
+                 RETURNING id, text, queued_at IS NOT NULL,
+                    queued_at IS NOT NULL AND NOT queued_in_history"
             );
             let taken = db.query_row(&sql, [key], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, bool>(3)?,
+                ))
             });
             let taken = taken.optional()?;
-            let Some((id, text)) = taken else {
+            let Some((id, text, queued, needs_history)) = taken else {
                 return Ok(None);
             };
+            let id = to_id(id)?;
+            let files = attachments::for_message(db, &id)?;
+            if needs_history {
+                history::append(
+                    db,
+                    key,
+                    &[Item::User {
+                        text: text.clone(),
+                        files: files.iter().map(|one| one.info.clone()).collect(),
+                    }],
+                    at,
+                )?;
+                db.execute(
+                    "UPDATE messages SET queued_in_history = 1 WHERE id = ?",
+                    [id.as_str()],
+                )?;
+            }
             save_state(db, key, &Change::to(SessionState::Working), at)?;
             let sql = "SELECT newest FROM sessions WHERE key = ?";
             let after = db.query_row(sql, [key], |row| row.get(0))?;
-            let id = to_id(id)?;
-            let files = attachments::for_message(db, &id)?;
             let receipt = Receipt {
                 id,
+                queued,
                 session: session.clone(),
                 after,
             };
@@ -237,22 +258,42 @@ impl DaemonStore {
         })
     }
 
-    /// The user does not want the waiting messages any more: those that could be
-    /// sent now, or else all. Says how many there were.
-    pub fn drop_waiting(&mut self, session: &Id, next: &Change, at: Moment) -> Result<usize> {
+    /// Drops waiting messages and saves the notice. A repeated Stop can leave
+    /// the queue alone and still drop ordinary waiting messages.
+    pub fn drop_waiting(
+        &mut self,
+        session: &Id,
+        next: &Change,
+        at: Moment,
+        keep_queue: bool,
+    ) -> Result<usize> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
-            let which = match ready(db, key)?.is_empty() {
-                true => ALL,
-                false => which_are_ready(db, key)?,
+            let ready = which_are_ready(db, key)?;
+            let which = if ready_ordinary(db, key)?.is_empty() {
+                ALL
+            } else {
+                ready
+            };
+            let which = if keep_queue {
+                format!("queued_at IS NULL AND ({which})")
+            } else {
+                format!("queued_at IS NOT NULL OR ({which})")
             };
             let sql = format!(
                 "UPDATE messages SET state = 'dropped'
-                 WHERE session = ?1 AND state = 'waiting' AND {which}"
+                 WHERE session = ?1 AND state = 'waiting' AND ({which})
+                 RETURNING CASE WHEN queued_at IS NOT NULL AND NOT queued_in_history THEN id END"
             );
-            let dropped = db.execute(&sql, [key])?;
+            let mut drop = db.prepare(&sql)?;
+            let dropped = drop
+                .query_map([key], |row| row.get::<_, Option<String>>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for id in dropped.iter().flatten() {
+                queue::remember_cancelled(db, &to_id(id.clone())?, at)?;
+            }
             save_state(db, key, next, at)?;
-            Ok(dropped)
+            Ok(dropped.len())
         })
     }
 
@@ -275,7 +316,8 @@ impl DaemonStore {
                 OR item GLOB '{"question"*'))
             AND coalesce((SELECT NOT own FROM messages
                 WHERE session = ?1 AND state = 'waiting' AND"#;
-        let sql = format!("{sql} {which} ORDER BY number LIMIT 1), 0)");
+        let sql =
+            format!("{sql} ({which}) AND {QUEUE_CAN_SEND} ORDER BY {SEND_ORDER} LIMIT 1), 0)");
         Ok(self.db.query_row(&sql, [key], |row| row.get(0))?)
     }
 
@@ -286,10 +328,28 @@ impl DaemonStore {
         key.map_or(Ok(Vec::new()), |key| waiting(&self.db, key, ALL))
     }
 
-    /// The same, but only what the user wrote, and not the task of a run.
+    pub fn ordinary_waiting(&self, session: &Id) -> Result<Vec<String>> {
+        key(&self.db, session)?.map_or(Ok(Vec::new()), |key| {
+            waiting(&self.db, key, "queued_at IS NULL")
+        })
+    }
+
+    /// The ordinary messages written by the user, for the existing recovery notices.
     pub fn waiting_from_user(&self, session: &Id) -> Result<Vec<String>> {
         let key = key(&self.db, session)?;
         key.map_or(Ok(Vec::new()), |key| from_user_waits(&self.db, key))
+    }
+
+    /// The user messages to name when Cancel drops them.
+    pub fn droppable_from_user(&self, session: &Id) -> Result<Vec<String>> {
+        key(&self.db, session)?.map_or(Ok(Vec::new()), |key| waiting(&self.db, key, FROM_USER))
+    }
+
+    pub fn ready_normal_messages(&self, session: &Id) -> Result<Vec<String>> {
+        let Some(key) = key(&self.db, session)? else {
+            return Ok(Vec::new());
+        };
+        ready_ordinary(&self.db, key)
     }
 
     /// The same, but only what goes to the agent now.
@@ -307,18 +367,25 @@ impl DaemonStore {
     }
 }
 
+/// Ordinary messages and Essorun's own retries go first. A normal Say
+/// cannot unpause the queue, so it only starts the ordinary-message path.
+const QUEUE_CAN_SEND: &str = "(queued_at IS NULL OR NOT
+    (SELECT queue_paused FROM sessions WHERE key = ?1))";
+const SEND_ORDER: &str = "queued_at IS NOT NULL, number";
+
 /// These say which waiting messages count, for the session `?1`.
 const ALL: &str = "TRUE";
 /// The task of a run has the id of its session.
 const FROM_USER: &str = "NOT own AND NOT (id = (SELECT id FROM sessions WHERE key = ?1) \
      AND EXISTS (SELECT 1 FROM runs WHERE session = ?1))";
 // own = 2 is a retry Essorun wrote for a late answer, including in a talk.
-const FOR_TALK: &str = "(own = 2 OR (NOT own AND id <> (SELECT id FROM sessions WHERE key = ?1)))";
-const OF_THE_RUN: &str = "(own OR id = (SELECT id FROM sessions WHERE key = ?1))";
+const FOR_TALK: &str = "queued_at IS NULL AND (own = 2 OR
+    (NOT own AND id <> (SELECT id FROM sessions WHERE key = ?1)))";
+pub(super) const OF_THE_RUN: &str =
+    "queued_at IS NULL AND (own OR id = (SELECT id FROM sessions WHERE key = ?1))";
 
-/// A talk and the work of a run never mix, because the work is published. What the
-/// user wrote waits as long as the run works. While the run waits for the user, it is
-/// the other way round, and the task waits.
+/// A run sends its own messages while it works. While it waits for Continue, it
+/// can send ordinary talk. Queued talk waits until the run ends.
 fn which_are_ready(db: &Connection, key: i64) -> Result<&'static str> {
     Ok(match runs::state_of(db, key)? {
         Some(RunState::Interrupted) => FOR_TALK,
@@ -328,39 +395,94 @@ fn which_are_ready(db: &Connection, key: i64) -> Result<&'static str> {
 }
 
 pub(super) fn from_user_waits(db: &Connection, key: i64) -> Result<Vec<String>> {
-    waiting(db, key, FROM_USER)
+    descriptions(
+        db,
+        key,
+        "waiting",
+        &format!("queued_at IS NULL AND ({FROM_USER})"),
+    )
 }
 
 pub(super) fn ready(db: &Connection, key: i64) -> Result<Vec<String>> {
-    waiting(db, key, which_are_ready(db, key)?)
+    descriptions(
+        db,
+        key,
+        "waiting",
+        &format!("({}) AND {QUEUE_CAN_SEND}", which_are_ready(db, key)?),
+    )
+}
+
+pub(super) fn ready_ordinary(db: &Connection, key: i64) -> Result<Vec<String>> {
+    descriptions(
+        db,
+        key,
+        "waiting",
+        &format!("queued_at IS NULL AND ({})", which_are_ready(db, key)?),
+    )
 }
 
 fn waiting(db: &Connection, key: i64, which: &'static str) -> Result<Vec<String>> {
     descriptions(db, key, "waiting", which)
 }
 
-/// The session to which a message belongs, and its text.
-fn find(db: &Connection, message: &Id) -> Result<Option<(i64, String)>> {
-    let sql = "SELECT session, text FROM messages WHERE id = ?";
-    let found = db.query_row(sql, [message.as_str()], |row| {
-        Ok((row.get(0)?, row.get(1)?))
-    });
-    Ok(found.optional()?)
+/// The first accepted Say decides whether this id belongs to the queue.
+pub(super) fn repeated(
+    db: &Connection,
+    key: i64,
+    id: &Id,
+    text: &str,
+    files: &[Id],
+    opted_in: bool,
+) -> Result<Option<Said>> {
+    let sql = "SELECT session, text, queued_at IS NOT NULL AND state = 'waiting',
+               removed_at IS NOT NULL, removed_files FROM messages WHERE id = ?";
+    let row = db
+        .query_row(sql, [id.as_str()], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, bool>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .optional()?;
+    let Some((owner, old_text, queued, removed, removed_files)) = row else {
+        return Ok(None);
+    };
+    if owner != key || (!(removed && removed_files.is_none()) && old_text != text) {
+        return Ok(Some(Said::IdInUse));
+    }
+    let same_files = match removed_files {
+        Some(saved) => from_json::<Vec<QueuedFile>>(&saved)?
+            .iter()
+            .map(|one| &one.id)
+            .eq(files),
+        None if removed => true, // The retained id is all that remains after expiry.
+        None => attachments::for_message(db, id)?
+            .iter()
+            .map(|one| &one.id)
+            .eq(files),
+    };
+    Ok(Some(if !same_files {
+        Said::IdInUse
+    } else if queued && opted_in {
+        Said::Queued {
+            paused: queue::paused(db, key)?,
+        }
+    } else {
+        Said::Again
+    }))
 }
 
 pub(super) fn beginnings(db: &Connection, key: i64, state: &str) -> Result<Vec<String>> {
     descriptions(db, key, state, ALL)
 }
 
-fn descriptions(
-    db: &Connection,
-    key: i64,
-    state: &str,
-    which: &'static str,
-) -> Result<Vec<String>> {
+fn descriptions(db: &Connection, key: i64, state: &str, which: &str) -> Result<Vec<String>> {
     let sql = format!(
         "SELECT id, substr(text, 1, 1000) FROM messages
-         WHERE session = ?1 AND state = ?2 AND {which} ORDER BY number"
+         WHERE session = ?1 AND state = ?2 AND {which} ORDER BY {SEND_ORDER}"
     );
     let mut all = db.prepare_cached(&sql)?;
     let rows = all.query_map(params![key, state], |row| {

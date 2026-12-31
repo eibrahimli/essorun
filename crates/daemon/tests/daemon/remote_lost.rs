@@ -708,6 +708,7 @@ async fn nothing_of_a_finished_command_stays_on_the_machine() {
     let mut unknown = s.machine.new_session(PRIVATE_TEXT);
     unknown.project = "unknown-violet-project".into();
     let say = Request::Say {
+        queue: false,
         id: Id::random(),
         session: Id::random(),
         text: PRIVATE_TEXT.into(),

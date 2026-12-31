@@ -74,7 +74,10 @@ impl Computer {
     ) -> Result<RemoteMachine, ComputerError> {
         let (list, id) = match self.read_current().await {
             Ok(Current { list, id, .. }) => (list, id),
-            Err(error) if offline_login(&error) || matches!(error, ComputerError::NoAnswer(_)) => {
+            Err(error)
+                if offline_login(&error)
+                    || matches!(error, ComputerError::NoAnswer(_) | ComputerError::Lookup(_)) =>
+            {
                 let profile = self.vault.state.active.as_ref().ok_or(error)?;
                 (profile.list()?, profile.id.clone())
             }
@@ -251,7 +254,7 @@ impl RemoteMachine {
             to: self.machine.clone(),
             sent: Moment::now(),
             lifetime_seconds: LIFETIME,
-            request: request.clone(),
+            request: saved.request(request).clone(),
         };
         let locked = order
             .lock(&current.keys.signing, &current.list)

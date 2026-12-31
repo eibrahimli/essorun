@@ -199,7 +199,7 @@ impl Session {
             });
             self.run = run.filter(|run| !run.info.state.is_over());
             let Some(run) = self.run.clone() else {
-                if is_run {
+                if is_run && !self.look_up(|store, id| store.queue_is_ready(id)).await? {
                     return Ok(());
                 }
                 return self.send_waiting(reopens).await;

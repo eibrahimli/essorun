@@ -1,8 +1,15 @@
 //! The commands and their options. The comments are the help for the user.
 
-use std::{ffi::OsStr, path::PathBuf};
+use std::{
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+};
 
-use clap::{Args, Parser, Subcommand, builder::TypedValueParser, error::ErrorKind};
+use clap::{
+    Args, Parser, Subcommand,
+    builder::TypedValueParser,
+    error::{ContextKind, ContextValue, ErrorKind},
+};
 use essorun_core::{address::ServerAddress, id::Id, name::Name};
 
 #[derive(Clone)]
@@ -26,6 +33,87 @@ impl TypedValueParser for ServerAddressParser {
             .parse::<ServerAddress>()
             .map_err(|error| invalid(error.to_string()))
     }
+}
+
+#[derive(Clone)]
+struct PrivateNameParser;
+
+impl TypedValueParser for PrivateNameParser {
+    type Value = Name;
+
+    fn parse_ref(
+        &self,
+        command: &clap::Command,
+        _: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        let invalid =
+            |message| clap::Error::raw(ErrorKind::ValueValidation, message).with_cmd(command);
+        let text = value
+            .to_str()
+            .ok_or_else(|| invalid("give the name as text".to_owned()))?;
+        Name::new(text).map_err(|error| invalid(format!("invalid value for --name: {error}")))
+    }
+}
+
+/// Setup and pair take no positional values. Keep their option diagnostics,
+/// but leave out the values, which may be pieces of a pasted server line.
+pub fn private_argument_error(error: &mut clap::Error, args: &[OsString]) -> Option<String> {
+    let Some(ContextValue::StyledStr(usage)) = error.get(ContextKind::Usage) else {
+        return None;
+    };
+    let usage = usage.to_string();
+    let usage = usage.strip_prefix("Usage: ")?;
+    let program = args.first().and_then(|path| Path::new(path).file_name());
+    // Clap leaves the executable off a subcommand's usage if its name is not UTF-8.
+    let usage = match program.and_then(OsStr::to_str) {
+        Some(program) => usage.strip_prefix(program)?.strip_prefix(' ')?,
+        None => usage,
+    };
+    let command = usage.split_whitespace().next()?;
+    if !matches!(command, "setup" | "pair") {
+        return None;
+    }
+
+    if error.kind() == ErrorKind::UnknownArgument {
+        let Some(ContextValue::String(argument)) = error.get(ContextKind::InvalidArg) else {
+            return None;
+        };
+        let positional = args
+            .iter()
+            .skip(1)
+            .skip_while(|arg| arg.as_os_str() != "--")
+            .skip(1)
+            .any(|arg| arg.as_os_str() == argument.as_str());
+        let option = argument.split('=').next().unwrap_or_default();
+        if positional
+            || !option.starts_with('-')
+            || !option.bytes().any(|letter| letter.is_ascii_alphabetic())
+            || !option
+                .bytes()
+                .all(|letter| letter == b'-' || letter.is_ascii_alphabetic())
+        {
+            return Some(format!(
+                "error: {command} does not take a value here. {}",
+                super::SERVER_LINE_HINT
+            ));
+        }
+        if option != argument {
+            let option = option.to_owned();
+            error.insert(ContextKind::InvalidArg, ContextValue::String(option));
+            error.remove(ContextKind::Suggested);
+        }
+    }
+    if let Some(ContextValue::String(value)) = error.get(ContextKind::InvalidValue)
+        && !value.is_empty()
+    {
+        error.insert(
+            ContextKind::InvalidValue,
+            ContextValue::String("...".into()),
+        );
+        error.remove(ContextKind::SuggestedValue);
+    }
+    None
 }
 
 /// Runs coding agents on this machine and lets you talk to them.
@@ -85,12 +173,24 @@ pub enum Command {
     Say {
         session: String,
         message: String,
+        /// Save the message to send when the agent is done
+        #[arg(long)]
+        queue: bool,
         /// Attach a file. You can use this more than once
         #[arg(long = "file", value_name = "PATH")]
         files: Vec<PathBuf>,
         /// Send a message again that was cut off, with the id that was shown then.
         /// It arrives only once
         #[arg(long, value_name = "ID", value_parser = id)]
+        repeat: Option<Id>,
+    },
+    /// See waiting messages, or take one back to edit it
+    Queue {
+        session: String,
+        #[arg(long, value_name = "ID")]
+        take_back: Option<String>,
+        /// Repeat a take-back using the same request ID
+        #[arg(long, value_name = "ID", value_parser = id, requires = "take_back")]
         repeat: Option<Id>,
     },
     /// Send the messages that still wait, for example after a failure, or let the run
@@ -164,10 +264,11 @@ pub enum Command {
     ForgetPending,
     /// Pair this machine with a server and compare the six words
     Pair {
-        #[arg(long, value_name = "ADDRESS:PORT", value_parser = ServerAddressParser)]
+        /// Full server line. Without it, paste the line when asked
+        #[arg(long, value_name = "SERVER_LINE", value_parser = ServerAddressParser)]
         server: Option<ServerAddress>,
         /// How your devices show this machine. Without it, its host name counts
-        #[arg(long, value_parser = |text: &str| Name::new(text))]
+        #[arg(long, value_parser = PrivateNameParser)]
         name: Option<Name>,
     },
     /// Forget the pairing on this machine. A computer still has to remove the
@@ -183,10 +284,11 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct Setup {
-    #[arg(long, value_name = "ADDRESS:PORT", value_parser = ServerAddressParser)]
+    /// Full server line. Without it, paste the line when asked
+    #[arg(long, value_name = "SERVER_LINE", value_parser = ServerAddressParser)]
     pub server: Option<ServerAddress>,
     /// How your devices show this computer. The host name is used by default
-    #[arg(long, value_parser = |text: &str| Name::new(text))]
+    #[arg(long, value_parser = PrivateNameParser)]
     pub name: Option<Name>,
     /// Type the old recovery words and make a new start
     #[arg(long, conflicts_with_all = ["join", "new_start"])]

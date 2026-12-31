@@ -152,6 +152,7 @@ impl Fixture {
             self.send(&key, EntryKind::Entry, number, &entry).await;
         }
         let info = SessionInfo {
+            queue: Default::default(),
             id: if wrong_place {
                 Id::random()
             } else {
@@ -473,6 +474,94 @@ async fn unavailable_server_is_reconnected_before_one_command_is_sent() {
 }
 
 #[tokio::test]
+async fn missing_lookup_keeps_a_message_for_one_later_delivery() {
+    use essorun_core::{
+        api::{Reply, Request},
+        command::{Answer, LockedCommand, SeenInMemory},
+    };
+
+    let mut fixture = Fixture::start().await;
+    let mut computer = fixture.remote.computer().unwrap();
+    let mut state = computer.vault.state.clone();
+    let (pin, door) = fixture.address.require_keys().unwrap();
+    let socket = fixture.address.socket().unwrap();
+    state.active.as_mut().unwrap().address = format!("relay.example:{}", socket.port())
+        .parse::<essorun_core::address::ServerAddress>()
+        .unwrap()
+        .with_keys(*pin, door.clone());
+    computer.vault.save(state).unwrap();
+    let id = Id::random();
+    let request = Request::Say {
+        id: id.clone(),
+        session: Id::random(),
+        text: "saved during lookup".into(),
+        files: Vec::new(),
+        queue: false,
+    };
+    let remote = wire::TEST_LOOKUP
+        .scope(None, async {
+            let remote = computer.machine("Builder").await.unwrap();
+            let result = remote.ask_with_progress(&request, |_| {}).await;
+            assert!(matches!(result, Err(Error::NotSent(Failure::Lookup(_)))));
+            assert_eq!(remote.pending(&id).unwrap(), std::slice::from_ref(&request));
+            remote
+        })
+        .await;
+    // The fake lookup now points to the fixture's numeric endpoint.
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            wire::TEST_LOOKUP.scope(Some(socket), remote.retry(&id)),
+            async {
+                let frame = loop {
+                    let frame = fixture.writer.receive().await.unwrap();
+                    if frame.kind == Kind::ForwardCommand {
+                        break frame;
+                    }
+                };
+                let command = LockedCommand::from_bytes(&frame.body[16..])
+                    .unwrap()
+                    .open(
+                        &fixture.keys,
+                        remote.id(),
+                        &fixture.list,
+                        Moment::now(),
+                        &mut SeenInMemory::default(),
+                    )
+                    .unwrap();
+                assert_eq!(command.request, request);
+                let answer = Answer {
+                    command: command.id,
+                    reply: Reply::Done,
+                }
+                .lock(&fixture.keys.signing, &fixture.list, command.from)
+                .unwrap()
+                .to_bytes();
+                wire::write(
+                    &mut fixture.writer,
+                    Frame::new(
+                        Kind::Answer,
+                        [&frame.body[..16], answer.as_slice()].concat(),
+                    ),
+                )
+                .await
+                .unwrap();
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), Reply::Done);
+    assert!(remote.pending(&id).unwrap().is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), async {
+            while fixture.writer.receive().await.unwrap().kind != Kind::ForwardCommand {}
+        })
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
 async fn recovery_words_are_reported_unused_if_the_server_cannot_be_reached() {
     use essorun_core::recovery::RecoveryKey;
     let fixture = Fixture::start().await;
@@ -687,4 +776,41 @@ async fn a_refused_login_keeps_saved_history_and_explains_the_retry_once() {
         } => {}
     }
     task.abort();
+}
+
+#[tokio::test]
+async fn a_saved_say_keeps_its_original_queue_flag_on_retry() {
+    use essorun_core::api::{Reply, Request};
+
+    let fixture = Fixture::start().await;
+    let id = Id::random();
+    let mut request = Request::Say {
+        id: id.clone(),
+        session: Id::random(),
+        text: "follow-up".into(),
+        files: Vec::new(),
+        queue: true,
+    };
+    fixture.remote.prepare(&request).unwrap();
+    let original = request.clone();
+    let Request::Say { queue, .. } = &mut request else {
+        unreachable!();
+    };
+    *queue = false;
+    let computer = fixture.remote.computer().unwrap();
+    let saved = fixture
+        .remote
+        .save_request(&computer, &request, false)
+        .unwrap();
+    assert!(saved.matches_reply(&Reply::Queued {
+        id: id.clone(),
+        paused: false
+    }));
+    drop(saved);
+    assert_eq!(fixture.remote.pending(&id).unwrap(), [original]);
+    let Request::Say { text, .. } = &mut request else {
+        unreachable!();
+    };
+    text.push('!');
+    assert!(fixture.remote.prepare(&request).is_err());
 }

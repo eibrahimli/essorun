@@ -401,7 +401,10 @@ fn a_dropped_message_is_never_sent() {
     let mut place = Place::new();
     let id = place.start("one");
     let next = Change::because(SessionState::Ready, "You stopped it.");
-    assert_eq!(place.store.drop_waiting(&id, &next, at(2)).unwrap(), 1);
+    assert_eq!(
+        place.store.drop_waiting(&id, &next, at(2), false).unwrap(),
+        1
+    );
     assert!(place.store.take_message(&id, at(3)).unwrap().is_none());
     assert!(place.open_again().resume.is_empty());
     assert_eq!(place.state(&id), SessionState::Ready);

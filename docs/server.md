@@ -9,9 +9,6 @@ The server keeps the signed list of devices, their confirmations, and locked
 keys. It can see which machine wrote a copy and how large it is. It cannot
 read the text or the names inside. See [Security](security.md).
 
-Essorun looks up a server name again on each connection. The full server line
-lets the device check the server's key even if the name lookup changes.
-
 Pair a daemon with [`essorun pair`](command-line.md#connect-this-machine-to-a-server).
 The daemon keeps running if the server goes away. On reconnect it checks the
 signed device list before accepting commands. It compares copies and sends the
@@ -34,6 +31,20 @@ all of it.
 
 A deleted locked copy can stay in unused parts of the database file until
 those parts are written over.
+
+## Server names
+
+The full server line lets your device check the server's key, even if the name lookup changes.
+
+Inside one running program, such as the daemon, connections to the same server
+share a lookup that is still running. If a lookup succeeds after its caller
+stopped waiting, that program can use the answer for its next connection, once
+and within 30 seconds. Otherwise it looks the name up again. Each `essorun`
+command is a new program, so it always starts with a lookup of its own.
+
+Each connection has ten seconds for the lookup and login together. It tries
+IPv6 and IPv4 in turn. If a TCP attempt times out, it can try that address
+again within the same ten seconds.
 
 ## Device list history
 

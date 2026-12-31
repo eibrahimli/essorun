@@ -68,10 +68,12 @@ impl Uploads {
     pub async fn expire(&self, hub: &Hub, now: Option<Moment>) -> Result<()> {
         let _reservations = self.reservations.lock().await;
         let active = self.active();
+        let removed_now = now.unwrap_or_else(|| hub.clock.now());
         let old = hub
             .database
             .change(move |store| {
                 store.expire_uploads(now, &active)?;
+                store.expire_removed_messages(removed_now)?;
                 store.discarded_uploads()
             })
             .await?;

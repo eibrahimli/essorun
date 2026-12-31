@@ -340,6 +340,7 @@ fn killed_while_the_user_talks_about_a_stopped_run() {
         jobs.machine.wait_until_answers();
         let request = if talks {
             Request::Say {
+                queue: false,
                 files: Vec::new(),
                 id: Id::random(),
                 session: session.clone(),
@@ -711,6 +712,7 @@ fn whatever_the_user_does_nothing_comes_twice() {
                 let text = format!("say private-{round}-");
                 said.insert(text.clone());
                 Some(Request::Say {
+                    queue: false,
                     files: Vec::new(),
                     id: Id::random(),
                     session,

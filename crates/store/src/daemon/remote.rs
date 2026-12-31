@@ -103,7 +103,7 @@ fn old_numeric_and_new_keyed_server_addresses_survive_the_daemon_store() {
     let list = DeviceList::started(&change, None, &keys, &view)
         .unwrap()
         .list;
-    let old_text = "[fd00::1]:0";
+    let old_text = "[fd00::1%5]:7443";
     store
         .db
         .execute(
@@ -128,9 +128,9 @@ fn old_numeric_and_new_keyed_server_addresses_survive_the_daemon_store() {
         .unwrap();
     assert_eq!(saved, old_text);
 
-    pairing.server = "relay.example:443"
-        .parse::<ServerAddress>()
-        .unwrap()
+    pairing.server = pairing
+        .server
+        .clone()
         .with_keys(ServerKey::from_bytes([7; 16]), DoorKey::from_bytes([8; 16]));
     assert!(store.set_pairing_reviewed(Some(&pairing), 0).unwrap());
     drop(store);

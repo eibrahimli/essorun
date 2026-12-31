@@ -265,6 +265,7 @@ impl Daemon {
                 session,
                 text,
                 files,
+                queue,
             } => {
                 if let Some(refused) = check_message(&text, !files.is_empty()) {
                     return refused;
@@ -273,9 +274,33 @@ impl Daemon {
                     id,
                     text,
                     files,
+                    queue,
                     reply,
                 })
                 .await
+            }
+            Request::Queue { session, after } => {
+                let id = session.clone();
+                match self
+                    .hub
+                    .database
+                    .read(move |store| {
+                        store.read_together(|store| store.queue(&id, after.as_ref()))
+                    })
+                    .await
+                {
+                    Ok(Some(queue)) => Reply::Queue(queue),
+                    Ok(None) => no_session(&session),
+                    Err(error) => other(error),
+                }
+            }
+            Request::TakeBack {
+                id,
+                session,
+                message,
+            } => {
+                self.ask_session(&session, |reply| Command::TakeBack { id, message, reply })
+                    .await
             }
             Request::Answer {
                 session,
