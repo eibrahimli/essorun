@@ -7,8 +7,16 @@ use std::{
     time::Duration,
 };
 
-use essorun_connection::{Client, Error, Kind, Reader, State, door, tls};
-use essorun_core::{address::ServerAddress, keys::SigningKey};
+use essorun_connection::{Client, Error, Frame, Kind, Reader, Role, State, door, login, tls};
+use essorun_core::{
+    address::ServerAddress,
+    devices::{DeviceList, Kind as MemberKind, Known},
+    id::Id,
+    keys::{DeviceKeys, SigningKey},
+    name::Name,
+    pairing::StartCode,
+    recovery::RecoveryKey,
+};
 use essorun_server::{Config, Server};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -92,6 +100,78 @@ fn start_commands_require_an_interactive_terminal() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("interactive terminal"));
     }
 }
+
+#[tokio::test]
+async fn first_start_shows_a_code_in_the_terminal_and_saves_after_yes() {
+    let area = private_folder();
+    let server = Server::bind(Config::for_tests(area.path())).await.unwrap();
+    let address = server.address().unwrap();
+    let task = tokio::spawn(server.run());
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let mut screen = fs::File::from(pty.master);
+    let slave = || Stdio::from(pty.slave.try_clone().unwrap());
+    let mut tool = Command::new(env!("CARGO_BIN_EXE_essorun-server"))
+        .arg("--folder")
+        .arg(area.path())
+        .arg("first-start")
+        .stdin(slave())
+        .stdout(slave())
+        .stderr(slave())
+        .spawn()
+        .unwrap();
+    let (send, mut lines) = tokio::sync::mpsc::unbounded_channel();
+    let reader = BufReader::new(screen.try_clone().unwrap());
+    // The thread ends when this test drops both ends of the terminal.
+    std::thread::spawn(move || {
+        for line in reader.lines().map_while(Result::ok) {
+            let _ = send.send(line);
+        }
+    });
+    let mut through = async |start: &str| {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let line = lines.recv().await.unwrap();
+                if let Some(rest) = line.strip_prefix(start) {
+                    return rest.trim().to_owned();
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the terminal did not show {start}"))
+    };
+
+    let code = StartCode::from_text(&through("Start code: ").await).unwrap();
+    let keys = DeviceKeys::random();
+    let owner = Known {
+        id: Id::random(),
+        device: keys.id(),
+        kind: MemberKind::Computer,
+        name: Name::new("Owner").unwrap(),
+    };
+    let first = DeviceList::start(&owner, &keys.signing, &RecoveryKey::random()).unwrap();
+    let mut client = Client::connect(address.clone(), &keys.signing)
+        .await
+        .unwrap();
+    for frame in [client.start_proof(&code), Frame::empty(Kind::Begin)] {
+        assert_eq!(client.ask(frame).await.unwrap(), Frame::empty(Kind::Ok));
+    }
+    let asked = client.ask(Frame::new(Kind::Start, first.to_bytes()));
+    let answered = async {
+        let words = login::approval_words(first.link().to_bytes());
+        assert!(through("Computer asks.").await.contains(&words));
+        through("Type yes").await;
+        screen.write_all(b"yes\n").unwrap();
+        through("Saved.").await;
+    };
+    // The saved list ends this connection. The next login has the new role.
+    assert!(tokio::join!(asked, answered).0.is_err());
+    let client = Client::connect(address, &keys.signing).await.unwrap();
+    assert_eq!(client.role(), Role::Device);
+    let status = tokio::task::spawn_blocking(move || tool.wait()).await;
+    assert!(status.unwrap().unwrap().success());
+    task.abort();
+}
+
 #[tokio::test]
 async fn replacing_the_server_key_requires_yes_and_prints_the_current_line() {
     let area = private_folder();

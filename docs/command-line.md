@@ -143,7 +143,7 @@ removal, the tool shows the machines that still need to confirm the new list.
 Run `essorun new-words` to replace the recovery words. Save the new words and
 answer three checks. Wait for the tool to say the new words are in use.
 
-To get back in with your words, run `sudo essorun-server new-start` on the server and run
+To get back in with your words, run `sudo essorun-server --folder <path> new-start` on the server and run
 `essorun setup --with-words` on your computer. Paste the full server line.
 Paste the start code when prompted. Enter the old words, save and check the new words, and compare the six words
 before approving at the server. If you have the computer with the latest

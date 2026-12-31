@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use essorun_connection::{Backoff, Client, Frame, Kind, Problem, Role};
+use essorun_connection::{Backoff, Client, Frame, Kind, Problem, Role, limits};
 use essorun_core::{
     Refused,
     address::ServerAddress,
@@ -406,16 +406,22 @@ async fn read_welcome(join: &Join, code: &PairingCode) -> Result<Vec<u8>, Error>
     let keys: DeviceKeys = join.candidate.keys()?;
     let slot = slot(code);
     let mut client: Option<Client> = None;
-    let mut backoff = Backoff::default();
+    let mut backoff = Backoff::for_pairing();
     loop {
         let peer = match client.as_mut() {
             Some(peer) => peer,
             None => match wire::connect(&join.candidate.address, &keys.signing).await {
                 Ok(peer) if peer.role() == Role::Removed => return Err(Error::Removed),
                 Ok(mut peer) => {
+                    let since = Instant::now();
                     if peer.role() == Role::Unknown
                         && let Err(error) = peer.offer_when_open(&slot, &join.offer).await
                     {
+                        // Quick cuts keep the longer pause. One address has only
+                        // a few logins a minute.
+                        if since.elapsed() >= limits::PAIR_RETRY {
+                            backoff = Backoff::for_pairing();
+                        }
                         let error = Error::from(error);
                         if matches!(error, Error::NoAnswer(_)) {
                             sleep(backoff.next_delay()).await;
@@ -444,7 +450,7 @@ async fn read_welcome(join: &Join, code: &PairingCode) -> Result<Vec<u8>, Error>
         )
         .await
         {
-            Err(Error::Server(Problem::Missing)) => backoff = Backoff::default(),
+            Err(Error::Server(Problem::Missing)) => backoff = Backoff::for_pairing(),
             Err(Error::NoAnswer(_)) => {
                 // A role change fences an unknown login. Reconnect for reads only.
                 client = None;

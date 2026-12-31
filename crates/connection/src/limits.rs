@@ -41,8 +41,11 @@ pub const APPROVAL: Duration = Duration::from_secs(10 * 60);
 pub const REPLY: Duration = Duration::from_secs(60);
 /// Give the terminal time to close an expired approval and report the result.
 pub const APPROVAL_REPLY: Duration = Duration::from_secs(10 * 60 + 10);
-/// How long a connected device waits for the new device's offer.
-pub const PAIR_OPEN: Duration = Duration::from_secs(5);
+/// The longest pause of a new device before it connects again to wait for its pairing.
+pub const PAIR_RETRY: Duration = Duration::from_secs(5);
+/// How long a connected device waits for the new device's offer. The new device
+/// may need its longest pause and a slow login to come back.
+pub const PAIR_OPEN: Duration = Duration::from_secs(15);
 /// Allow a machine to reconnect and answer an earlier request.
 pub const ROUTE_LIFE: Duration = Duration::from_secs(10 * 60);
 /// Bound how many different places can wait for a reader to catch up.

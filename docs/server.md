@@ -124,9 +124,14 @@ Connections and messages have rate limits. An unfinished message has a time
 limit based on its size. Strangers can stay for up to three minutes on their
 own. A start proposal, a staged restore or an accepted pairing offer can
 extend that time. A new machine or computer waits on a stranger connection.
+If that connection breaks, it tries again after at most five seconds.
 It can send an offer when a connected device opens its slot. The device
-waits a few seconds for the offer. If it leaves before then, the slot closes.
+waits up to 15 seconds for the offer. If it leaves before then, the slot closes.
 Other waiting strangers cannot take an open slot or push out its invited connection.
+
+Up to three stranger connections that proved the start code keep their places.
+Signing in with the same key or the same recovery words does not end such a
+connection. A new proof of the start code from that key does.
 
 The server log reports refused and pushed out connections at most once a
 minute. These counts contain no addresses or keys.

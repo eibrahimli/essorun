@@ -622,10 +622,12 @@ async fn a_disconnected_pairing_wait_stops_until_reopened() {
 
     let code = PairingCode::from_text(offer["code"].as_str().unwrap()).unwrap();
     let slot = code.slot().as_str().as_bytes().to_vec();
-    assert_eq!(
-        frame(&mut s.device.client, Kind::TakeOffer, slot.clone()).await,
-        Frame::problem(Problem::Missing)
-    );
+    let nobody = s
+        .device
+        .client
+        .ask(Frame::new(Kind::TakeOffer, slot.clone()));
+    let nobody = timeout(essorun_connection::limits::PAIR_OPEN + WAIT, nobody).await;
+    assert_eq!(nobody.unwrap().unwrap(), Frame::problem(Problem::Missing));
     let socket = s.socket.clone();
     let checked = tokio::spawn(async move { local(&socket, wait).await });
     let reply = frame(&mut s.device.client, Kind::TakeOffer, slot.clone()).await;

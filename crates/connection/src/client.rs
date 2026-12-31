@@ -620,25 +620,39 @@ fn remember(
     Ok(())
 }
 
-pub struct Backoff(Duration);
+pub struct Backoff {
+    next: Duration,
+    last: Duration,
+}
 
 impl Default for Backoff {
     fn default() -> Self {
-        Self(limits::RETRY_FIRST)
+        Self {
+            next: limits::RETRY_FIRST,
+            last: limits::RETRY_LAST,
+        }
     }
 }
 
 impl Backoff {
+    /// The connected device waits only a short time for a new device.
+    pub fn for_pairing() -> Self {
+        Self {
+            last: limits::PAIR_RETRY,
+            ..Self::default()
+        }
+    }
+
     pub fn next_delay(&mut self) -> Duration {
-        let interval = self.0;
-        self.0 = (self.0 * 2).min(limits::RETRY_LAST);
+        let interval = self.next;
+        self.next = (interval * 2).min(self.last);
         let mut random = [0; 1];
         let _ = getrandom::fill(&mut random);
         let jitter = interval * u32::from(random[0]) / 1024;
-        if interval == limits::RETRY_LAST {
+        if interval == self.last {
             interval - jitter
         } else {
-            (interval + jitter).min(limits::RETRY_LAST)
+            (interval + jitter).min(self.last)
         }
     }
 }

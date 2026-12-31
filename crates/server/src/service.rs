@@ -480,12 +480,14 @@ impl Service {
         replacing: Option<u64>,
         now: Instant,
     ) -> Option<Option<u64>> {
+        let proven = self.proven_strangers();
         place(
             &self.sockets,
             group,
             pool,
             |id| {
                 self.approval_holds(id, now).is_some()
+                    || proven.contains(&id)
                     || self
                         .peers
                         .get(&id)
@@ -497,6 +499,20 @@ impl Service {
             now,
             |id| self.peers.contains_key(&id),
         )
+    }
+
+    /// Strangers that proved the start code and keep their places. The oldest
+    /// few are enough for setup. A holder of the code cannot take every place.
+    fn proven_strangers(&self) -> Vec<u64> {
+        let mut proven: Vec<_> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.rank.is_none() && self.has_setup(peer))
+            .map(|(&id, _)| id)
+            .collect();
+        proven.sort_unstable();
+        proven.truncate(limits::PROVEN_STRANGERS);
+        proven
     }
 
     fn approval_holds(&self, id: u64, now: Instant) -> Option<Instant> {
@@ -559,6 +575,22 @@ impl Service {
                 approval.ticket,
                 Access::with_recovery(self.members.as_ref(), peer.signer),
             ));
+            // Only a proof ends an earlier proven connection of the same key.
+            // A proposal stays on the screen until this one sends it again.
+            if peer.rank.is_none() {
+                let signer = peer.signer;
+                let earlier: Vec<_> = self
+                    .peers
+                    .iter()
+                    .filter(|&(&other, peer)| {
+                        other != id && peer.signer == signer && self.has_setup(peer)
+                    })
+                    .map(|(&other, _)| other)
+                    .collect();
+                for other in earlier {
+                    self.displace(other);
+                }
+            }
             return Ok(());
         }
         self.refused_starts += 1;
@@ -662,6 +694,9 @@ impl Service {
             .peers
             .iter()
             .filter(|(_, peer)| peer.signer == signer && !peer.checking_address)
+            // A login proves the key only. The recovery words can be with
+            // somebody else, so it leaves a connection that proved the code.
+            .filter(|(_, peer)| rank.is_some() || !self.has_setup(peer))
         {
             count += 1;
             if (!needs_silence || now.duration_since(peer.last_read) >= limits::REPLACE_AFTER)

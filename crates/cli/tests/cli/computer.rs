@@ -3243,3 +3243,27 @@ fn a_lost_take_back_reply_is_recovered_after_the_machine_restarts() {
     );
     assert_eq!(command(&["retry-saved"]), serde_json::json!([]));
 }
+
+#[test]
+fn setup_looks_at_the_saved_settings_before_it_asks_for_a_code() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (_running, address) = server(&folder, None, false);
+    let computer = Machine::computer();
+    let args = ["setup", "--server", &address, "--name", "Office"];
+    let (mut local, start_code) = admin(&folder, "first-start");
+    let mut first = Terminal::run(&computer, &args);
+    enter_start_code(&mut first, &start_code);
+    save_words(&mut first);
+    approve(&mut first, &mut local);
+
+    let empty = Machine::computer();
+    for (machine, mode, answer) in [
+        (&computer, None, "This computer is already set up."),
+        (&empty, Some("--new-start"), "Set up this computer first"),
+    ] {
+        let mut again = Terminal::run(machine, &[&args[..], mode.as_slice()].concat());
+        assert!(!again.through(answer).contains("start code"));
+        again.finished(false);
+    }
+}

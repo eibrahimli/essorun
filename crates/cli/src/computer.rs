@@ -204,6 +204,12 @@ pub async fn setup(args: Setup) -> Result<()> {
     }
 
     let code = if args.new_start || args.with_words {
+        let mode = if args.new_start {
+            StartMode::Again
+        } else {
+            StartMode::WithWords("")
+        };
+        computer.check_start_mode(&server, &mode)?;
         Some(start_code()?)
     } else {
         None
@@ -306,7 +312,10 @@ pub async fn setup(args: Setup) -> Result<()> {
 
     let code = match code {
         Some(code) => code,
-        None => start_code()?,
+        None => {
+            computer.check_start_mode(&server, &StartMode::First)?;
+            start_code()?
+        }
     };
     let hidden = Mode::hidden().map_err(Trouble::text)?;
     let old = if args.with_words {

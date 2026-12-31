@@ -37,6 +37,21 @@ impl Pair {
     }
 }
 
+#[cfg(test)]
+impl Pair {
+    pub(super) fn taken(device: Signer, until: Instant) -> Self {
+        Self {
+            device,
+            until,
+            exchange: Exchange::Offered {
+                owner: device,
+                offer: Vec::new(),
+                welcome: None,
+            },
+        }
+    }
+}
+
 impl Service {
     pub(super) fn open_pair(&mut self, peer: u64, body: &[u8]) -> Result<Option<Frame>, Problem> {
         let slot = only_id(body)?;

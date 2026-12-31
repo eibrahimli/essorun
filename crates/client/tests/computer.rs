@@ -875,3 +875,187 @@ async fn a_start_interrupted_by_rotation_can_use_the_new_line() {
     assert_eq!(computer.address(), Some(&refreshed));
     running.abort();
 }
+
+#[tokio::test]
+async fn wrong_words_are_named_on_an_open_and_on_a_closed_server() {
+    #[cfg(target_os = "macos")]
+    let (_keychain, _scope) = isolated_keychain();
+    let server_folder = tempdir().unwrap();
+    let folders = [tempdir().unwrap(), tempdir().unwrap()];
+    let [mut owner, mut fresh] = folders
+        .each_ref()
+        .map(|folder| Computer::open(folder.path()).unwrap());
+    let name = Name::new("Office").unwrap();
+    let server = Server::bind(Config::for_tests(server_folder.path()))
+        .await
+        .unwrap();
+    let address = server.address().unwrap();
+    let socket = server.socket_address().unwrap();
+    let mut running = tokio::spawn(server.run());
+    let (mut terminal, code) = admin(server_folder.path(), "first-start\n").await;
+    let draft = owner
+        .prepare_start(&address, name.clone(), StartMode::First, &code)
+        .await
+        .unwrap();
+    approve_start(&mut owner, &mut terminal, draft).await;
+    let other = essorun_core::recovery::RecoveryKey::random().to_secret_words();
+    for closed in [false, true] {
+        if closed {
+            running.abort();
+            let _ = running.await;
+            let config = Config::for_tests_on(server_folder.path(), socket).restoring();
+            running = tokio::spawn(Server::bind(config).await.unwrap().run());
+        }
+        let (_terminal, code) = admin(server_folder.path(), "new-start\n").await;
+        let words = || StartMode::WithWords(&other);
+        let result = fresh
+            .prepare_start(&address, name.clone(), words(), &code)
+            .await;
+        let error = result.err().unwrap();
+        assert!(matches!(error, Error::WrongRecovery), "{closed}: {error}");
+        let result = owner
+            .prepare_start(&address, name.clone(), words(), &code)
+            .await;
+        let error = result.err().unwrap();
+        assert!(
+            matches!(error, Error::WrongSavedRecovery),
+            "{closed}: {error}"
+        );
+    }
+    running.abort();
+}
+
+#[tokio::test]
+async fn a_stopped_setup_resumes_in_the_same_approval() {
+    resume_in_the_same_approval(false).await;
+}
+
+#[tokio::test]
+async fn setup_resumes_while_the_server_still_holds_the_lost_connection() {
+    resume_in_the_same_approval(true).await;
+}
+
+/// With a silent loss the server does not hear that the first connection is gone.
+async fn resume_in_the_same_approval(silent: bool) {
+    use tokio::{io::copy_bidirectional, net::TcpStream};
+    #[cfg(target_os = "macos")]
+    let (_keychain, _scope) = isolated_keychain();
+    let server_folder = tempdir().unwrap();
+    let folder = tempdir().unwrap();
+    let server = Server::bind(Config::for_tests(server_folder.path()))
+        .await
+        .unwrap();
+    let backend = server.socket_address().unwrap();
+    let address = server.address().unwrap();
+    let (pin, door) = address.require_keys().unwrap();
+    let running = tokio::spawn(server.run());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = ServerAddress::from(listener.local_addr().unwrap()).with_keys(*pin, door.clone());
+    let (lose, lost) = tokio::sync::watch::channel(false);
+    let proxy = tokio::spawn(async move {
+        let mut kept = Vec::new();
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = TcpStream::connect(backend).await.unwrap();
+            let mut lost = lost.clone();
+            let later = *lost.borrow_and_update();
+            kept.push(tokio::spawn(async move {
+                tokio::select! {
+                    _ = copy_bidirectional(&mut client, &mut server) => {}
+                    _ = lost.changed(), if !later => std::future::pending().await,
+                }
+            }));
+        }
+    });
+
+    let mut computer = Computer::open(folder.path()).unwrap();
+    let (mut terminal, code) = admin(server_folder.path(), "first-start\n").await;
+    let name = Name::new("Office").unwrap();
+    let draft = computer
+        .prepare_start(&address, name, StartMode::First, &code)
+        .await
+        .unwrap();
+    let words = draft.words();
+    let answers = draft
+        .positions()
+        .map(|pos| words.split_whitespace().nth(pos - 1).unwrap());
+    let start = draft.check(answers).unwrap();
+    tokio::select! {
+        _ = computer.start(start) => panic!("nobody answered yet"),
+        _ = async {
+            line(&mut terminal).await;
+            assert!(line(&mut terminal).await.starts_with("Type yes"));
+            if silent {
+                lose.send_replace(true);
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        } => {}
+    }
+    drop(computer);
+
+    let mut computer = Computer::open(folder.path()).unwrap();
+    assert!(!computer.check_start().await.unwrap());
+    let (resumed, saved) = tokio::join!(computer.resume_start(&code), async {
+        // The terminal shows nothing new when the proposal comes again.
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        terminal.get_mut().write_all(b"yes\n").await.unwrap();
+        line(&mut terminal).await
+    });
+    resumed.unwrap();
+    assert!(saved.starts_with("Saved."));
+    proxy.abort();
+    running.abort();
+}
+
+#[tokio::test]
+async fn a_waiting_computer_comes_back_before_the_device_gives_up() {
+    use essorun_connection::{Frame, Kind, Reader, State, limits, login, tls, write};
+    #[cfg(target_os = "macos")]
+    let (_keychain, _scope) = isolated_keychain();
+    let folder = tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (config, public) = tls::server_config(&tls::generate_private_key().unwrap()).unwrap();
+    let address = ServerAddress::from(listener.local_addr().unwrap())
+        .with_keys(tls::fingerprint(&public), DoorKey::random());
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let waits = tokio::spawn(async move {
+        let mut waits = Vec::new();
+        while waits.len() < 5 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = acceptor.accept(stream).await.unwrap();
+            let (read, mut send) = tokio::io::split(stream);
+            let mut read = Reader::new(read);
+            let mut hello = login::VERSION.to_be_bytes().to_vec();
+            hello.extend([7; 32]);
+            for frame in [
+                Frame::new(Kind::Challenge, hello),
+                Frame::new(Kind::Identity, vec![0]),
+            ] {
+                write(&mut send, &frame).await.unwrap();
+                if frame.kind == Kind::Challenge {
+                    read.read(State::Small).await.unwrap();
+                }
+            }
+            // The first connection only checks the address. Cut each later wait.
+            if let Ok(frame) = read.read(State::Small).await {
+                assert_eq!(frame.kind, Kind::PairWait);
+                waits.push(std::time::Instant::now());
+            }
+        }
+        waits
+    });
+    let mut computer = Computer::open(folder.path()).unwrap();
+    let name = Name::new("Office").unwrap();
+    computer.offer_computer(&address, name).await.unwrap();
+    let waits = tokio::select! {
+        waits = waits => waits.unwrap(),
+        _ = computer.wait_for_computer() => panic!("the wait ended"),
+    };
+    for pair in waits.windows(2) {
+        let pause = pair[1] - pair[0];
+        assert!(
+            pause < limits::PAIR_RETRY + std::time::Duration::from_secs(1),
+            "{pause:?}"
+        );
+    }
+}

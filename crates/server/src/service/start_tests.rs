@@ -1,7 +1,8 @@
 use super::*;
 use essorun_core::{
     devices::{DeviceList, Known},
-    keys::DeviceKeys,
+    keys::{DeviceKeys, SigningKey},
+    members::Change,
     name::Name,
     pairing::{PairingCode, StartCode},
     recovery::RecoveryKey,
@@ -37,7 +38,15 @@ fn attach(
     service: &mut Service,
     signer: Signer,
 ) -> (u64, Access, impl FnMut() -> Option<Frame> + use<>) {
-    let (peer, _) = service.accept([127, 0, 0, 1].into()).unwrap();
+    attach_from(service, [127, 0, 0, 1], signer)
+}
+
+fn attach_from(
+    service: &mut Service,
+    address: [u8; 4],
+    signer: Signer,
+) -> (u64, Access, impl FnMut() -> Option<Frame> + use<>) {
+    let (peer, _) = service.accept(address.into()).unwrap();
     let (out, reply) = Outbox::recorded();
     let access = service.attach(peer, signer, out).unwrap();
     (peer, access, reply)
@@ -377,4 +386,192 @@ fn an_unsolicited_pairing_offer_has_no_reply_or_saved_offer() {
         Frame::new(Kind::TakeOffer, slot.as_str().as_bytes().into())
     ));
     assert!(reply().is_none());
+}
+
+fn first_change(keys: &DeviceKeys) -> Change {
+    let owner = Known {
+        id: Id::random(),
+        device: keys.id(),
+        kind: MemberKind::Computer,
+        name: Name::new("Owner").unwrap(),
+    };
+    DeviceList::start(&owner, &keys.signing, &RecoveryKey::random()).unwrap()
+}
+
+#[test]
+fn only_a_new_proof_takes_over_from_a_proposer_that_went_silent() {
+    let (_folder, mut service, keys, _, _) = fixture();
+    let signer = keys.signing.signer();
+    let (ticket, mut prompts, _notices) = service.open_approval(StartMode::First).unwrap();
+    let change = first_change(&keys);
+    let start = |change: &Change| Frame::new(Kind::Start, change.to_bytes());
+    let (silent, _, _silent_reply) = attach(&mut service, signer);
+    prove_current(&mut service, silent);
+    assert!(service.handle(silent, start(&change)));
+    assert!(prompts.try_recv().is_ok());
+
+    // The same key signs in again. That alone, and a wrong proof, change nothing.
+    let (peer, access, mut reply) = attach(&mut service, signer);
+    assert_eq!(access, Access::Unknown);
+    assert!(service.handle(peer, Frame::new(Kind::StartProof, vec![0; 32])));
+    assert_eq!(reply(), Some(Frame::problem(Problem::Forbidden)));
+    assert!(service.handle(peer, start(&change)));
+    assert_eq!(reply(), Some(Frame::problem(Problem::Forbidden)));
+    assert!(service.peers.contains_key(&silent));
+
+    prove_current(&mut service, peer);
+    assert_eq!(reply(), Some(Frame::empty(Kind::Ok)));
+    assert!(!service.peers.contains_key(&silent));
+    // Another list, or another key with the code, cannot use the words on the screen.
+    assert!(service.handle(peer, start(&first_change(&keys))));
+    assert_eq!(reply(), Some(Frame::problem(Problem::Busy)));
+    let other = DeviceKeys::random();
+    let (guest, _, mut guest_reply) = attach(&mut service, other.signing.signer());
+    prove_current(&mut service, guest);
+    assert_eq!(guest_reply(), Some(Frame::empty(Kind::Ok)));
+    assert!(service.handle(guest, start(&first_change(&other))));
+    assert_eq!(guest_reply(), Some(Frame::problem(Problem::Busy)));
+    assert!(service.peers.contains_key(&peer));
+
+    assert!(service.handle(peer, start(&change)));
+    assert!(reply().is_none() && prompts.try_recv().is_err());
+    assert!(service.approve(ticket, b"yes").0.starts_with("Saved."));
+    assert_eq!(service.head(), Some(change.link().name().to_bytes()));
+    assert_eq!(service.approve(ticket, b"yes").0, "The approval ended.\n");
+}
+
+#[test]
+fn the_words_without_the_code_cannot_cut_the_connection_that_proved_it() {
+    let (_folder, mut service, _, words, state) = fixture();
+    service.members = Some(state);
+    let _local = service.open_approval(StartMode::New).unwrap();
+    let signer = words.public().signer;
+    let (proven, _, _reply) = attach(&mut service, signer);
+    prove_current(&mut service, proven);
+    let mut before = 0;
+    for host in 1..=3 {
+        let (finder, access, _reply) = attach_from(&mut service, [10, 0, 0, host], signer);
+        assert_eq!(access, Access::Unknown);
+        // The finder still has one place for all its logins.
+        assert!(!service.peers.contains_key(&before));
+        assert!(service.peers.contains_key(&proven));
+        before = finder;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn strangers_cannot_push_out_a_proven_start_and_the_code_does_not_take_every_place() {
+    let (_folder, mut service, keys, _, _) = fixture();
+    let _local = service.open_approval(StartMode::First).unwrap();
+    let mut replies = Vec::new();
+    let mut prove = |service: &mut Service, address, signer| {
+        let (peer, _, reply) = attach_from(service, address, signer);
+        prove_current(service, peer);
+        replies.push(reply);
+        peer
+    };
+    let home = [10, 0, 0, 1];
+    let first = prove(&mut service, home, keys.signing.signer());
+    // The same address keeps a place for a newcomer, also with more proven keys.
+    for _ in 0..limits::UNKNOWN_PER_ADDRESS {
+        tokio::time::advance(limits::LOGIN_GRACE).await;
+        prove(&mut service, home, SigningKey::random().signer());
+    }
+    let mut last = 0;
+    for host in 1..=3 * limits::UNKNOWN as u8 {
+        tokio::time::advance(limits::LOGIN_GRACE).await;
+        last = prove(
+            &mut service,
+            [10, 0, host, 1],
+            SigningKey::random().signer(),
+        );
+    }
+    assert!(service.peers.contains_key(&first));
+    assert!(service.peers.contains_key(&last));
+    let kept = service.peers.keys().filter(|&&id| id < last).count();
+    assert_eq!(kept, limits::UNKNOWN - 1);
+    // Everybody who came late can still be replaced, with or without the code.
+    let protected = service.proven_strangers();
+    assert_eq!(protected.len(), limits::PROVEN_STRANGERS);
+    assert!(protected.contains(&first) && !protected.contains(&last));
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_device_opens_eight_slots_and_all_devices_together_128() {
+    let (_folder, mut service, keys, _, state) = fixture();
+    service.members = Some(state);
+    let (owner, _, mut reply) = attach(&mut service, keys.signing.signer());
+    let open = || Frame::new(Kind::TakeOffer, Id::random().as_str().as_bytes().into());
+    for _ in 0..limits::PAIRS_PER_DEVICE {
+        assert!(service.handle(owner, open()));
+        assert!(reply().is_none());
+    }
+    assert!(service.handle(owner, open()));
+    assert_eq!(reply(), Some(Frame::problem(Problem::Busy)));
+    tokio::time::advance(wire::PAIR_OPEN).await;
+    service.maintain().unwrap();
+    for _ in 0..limits::PAIRS_PER_DEVICE {
+        assert_eq!(reply(), Some(Frame::problem(Problem::Missing)));
+    }
+    assert!(service.pairs.is_empty());
+
+    for _ in 0..limits::PAIRS {
+        service.pairs.insert(
+            Id::random(),
+            Pair::taken(
+                SigningKey::random().signer(),
+                Instant::now() + limits::PAIR_LIFE,
+            ),
+        );
+    }
+    assert!(service.handle(owner, open()));
+    assert_eq!(reply(), Some(Frame::problem(Problem::Busy)));
+    assert_eq!(service.pairs.len(), limits::PAIRS);
+    tokio::time::advance(limits::PAIR_LIFE).await;
+    assert!(service.handle(owner, open()));
+    assert!(reply().is_none());
+    assert_eq!(service.pairs.len(), 1);
+    service.disconnect(owner);
+    assert!(service.pairs.is_empty());
+}
+
+#[test]
+fn a_signer_with_a_taken_offer_is_refused_in_a_second_slot() {
+    let (_folder, mut service, keys, _, state) = fixture();
+    service.members = Some(state);
+    let (owner, _, _reply) = attach(&mut service, keys.signing.signer());
+    let signer = SigningKey::random().signer();
+    for answer in [Frame::empty(Kind::Ok), Frame::problem(Problem::Busy)] {
+        let slot = Id::random().as_str().as_bytes().to_vec();
+        let (peer, _, mut reply) = attach(&mut service, signer);
+        assert!(service.handle(owner, Frame::new(Kind::TakeOffer, slot.clone())));
+        assert!(service.handle(peer, Frame::new(Kind::PairWait, slot.clone())));
+        assert_eq!(reply(), Some(Frame::empty(Kind::Ok)));
+        let offer = [&slot[..], &[1; 42]].concat();
+        assert!(service.handle(peer, Frame::new(Kind::Offer, offer)));
+        assert_eq!(reply(), Some(answer));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_address_can_wait_for_a_pairing_through_repeated_cuts() {
+    let (_folder, mut service, _, _, state) = fixture();
+    service.members = Some(state);
+    let signer = SigningKey::random().signer();
+    let mut backoff = essorun_connection::Backoff::for_pairing();
+    let start = Instant::now();
+    while start.elapsed() < limits::PAIR_LIFE {
+        let (peer, _) = service.accept([10, 0, 0, 1].into()).unwrap();
+        let pause = service
+            .proof_delay(peer, Some(signer))
+            .expect("a login try");
+        tokio::time::advance(pause).await;
+        let (out, _reply) = Outbox::recorded();
+        service.attach(peer, signer, out).unwrap();
+        service.disconnect(peer);
+        let pause = backoff.next_delay();
+        assert!(pause <= wire::PAIR_RETRY);
+        assert!(pause + wire::LOGIN <= wire::PAIR_OPEN);
+        tokio::time::advance(pause).await;
+    }
 }

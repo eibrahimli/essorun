@@ -149,6 +149,27 @@ pub struct WaitingStart {
 }
 
 impl Computer {
+    /// What the saved settings already say about a start, without the server.
+    /// Ask before the user looks for a start code.
+    pub fn check_start_mode(
+        &self,
+        address: &ServerAddress,
+        mode: &StartMode<'_>,
+    ) -> Result<(), Error> {
+        let active = self.address();
+        // Agreeing to another address also drops a join that nobody used.
+        if active.is_none_or(|old| old == address) || !self.disposable_join() {
+            self.check_no_pending()?;
+        }
+        match mode {
+            StartMode::First if active.is_some_and(|old| old.same_server(address)) => {
+                Err(Error::AlreadySetUp)
+            }
+            StartMode::Again if active.is_none() => Err(Error::NotSetUp),
+            _ => Ok(()),
+        }
+    }
+
     pub async fn prepare_start(
         &mut self,
         address: impl Into<ServerAddress>,
@@ -167,15 +188,8 @@ impl Computer {
             self.check_no_pending()?;
         }
         self.check_address(&address)?;
+        self.check_start_mode(&address, &mode)?;
         let active = self.vault.state.active.as_ref();
-        if matches!(mode, StartMode::First)
-            && active.is_some_and(|profile| profile.address.same_server(&address))
-        {
-            return Err(Error::AlreadySetUp);
-        }
-        if matches!(mode, StartMode::Again) && active.is_none() {
-            return Err(Error::NotSetUp);
-        }
         let keys = DeviceKeys::random();
         let mut proposer = wire::connect(&address, &keys.signing).await?;
         wire::prove_start(&mut proposer, code, matches!(mode, StartMode::First)).await?;
@@ -192,7 +206,15 @@ impl Computer {
                 let mut peer = wire::connect(&address, &words.signing()).await?;
                 wire::prove_start(&mut peer, code, false).await?;
                 let saved = wire::words_state(&mut peer).await.map_err(|error| {
-                    if !matches!(error, Error::Server(essorun_connection::Problem::Forbidden)) {
+                    // This new start is open and proven, so a refusal is about
+                    // the key. A server closed for restore says so with Closed.
+                    if !matches!(
+                        error,
+                        Error::Server(
+                            essorun_connection::Problem::Forbidden
+                                | essorun_connection::Problem::Closed
+                        )
+                    ) {
                         error
                     } else if active.is_some() {
                         Error::WrongSavedRecovery

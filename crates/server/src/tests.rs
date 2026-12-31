@@ -970,6 +970,10 @@ async fn roles_cannot_use_each_others_requests() {
             .name(),
         members.list.members().name()
     );
+    let mut guest = invited.connect(&running.address).await;
+    prove(&mut guest, &code).await;
+    let list = ask(&mut guest, Kind::Links, 0u64.to_be_bytes()).await;
+    assert_eq!(list.kind, Kind::Data);
     let mut machine = daemon.connect(&running.address).await;
     let another_id = Id::random();
     let place = [
@@ -985,6 +989,7 @@ async fn roles_cannot_use_each_others_requests() {
             vec![
                 Kind::WordsState,
                 Kind::LetIn,
+                Kind::Offer,
                 Kind::Answer,
                 Kind::Envelope,
                 Kind::Entry,
@@ -999,6 +1004,7 @@ async fn roles_cannot_use_each_others_requests() {
                 Kind::LetIn,
                 Kind::Change,
                 Kind::Confirmations,
+                Kind::Offer,
                 Kind::TakeOffer,
                 Kind::PairWelcome,
                 Kind::Command,
@@ -1013,6 +1019,7 @@ async fn roles_cannot_use_each_others_requests() {
                 Kind::Change,
                 Kind::Confirm,
                 Kind::Confirmations,
+                Kind::Offer,
                 Kind::TakeOffer,
                 Kind::PairWelcome,
                 Kind::TakeWelcome,
@@ -1029,14 +1036,14 @@ async fn roles_cannot_use_each_others_requests() {
             ],
         ),
         (
-            invited.connect(&running.address).await,
+            guest,
             Role::Unknown,
             vec![
-                Kind::Links,
                 Kind::WordsState,
                 Kind::LetIn,
                 Kind::Change,
                 Kind::Confirm,
+                Kind::Offer,
                 Kind::TakeOffer,
                 Kind::PairWelcome,
                 Kind::TakeWelcome,
@@ -1057,6 +1064,7 @@ async fn roles_cannot_use_each_others_requests() {
                 Kind::Change,
                 Kind::Confirm,
                 Kind::Confirmations,
+                Kind::Offer,
                 Kind::TakeOffer,
                 Kind::PairWelcome,
                 Kind::TakeWelcome,

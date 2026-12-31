@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use essorun_connection::{Backoff, Frame, Kind, Problem, Role};
+use essorun_connection::{Backoff, Frame, Kind, Problem, Role, limits};
 use essorun_core::{
     Refused,
     address::ServerAddress,
@@ -219,18 +219,24 @@ impl Attempt {
     async fn welcome(&self) -> Result<(Vec<u8>, UnconfirmedWelcome), Error> {
         let slot = self.code.slot();
         let mut client = None;
-        let mut backoff = Backoff::default();
+        let mut backoff = Backoff::for_pairing();
         loop {
             let peer = match client.as_mut() {
                 Some(peer) => peer,
                 None => match super::connect(&self.server, &self.keys.signing).await {
                     Ok(peer) if peer.role() == Role::Removed => return Err(Refused::Removed.into()),
                     Ok(mut peer) => {
+                        let since = Instant::now();
                         if peer.role() == Role::Unknown
                             && let Err(error) = peer
                                 .offer_when_open(slot.as_str().as_bytes(), &self.offer)
                                 .await
                         {
+                            // Quick cuts keep the longer pause. One address has
+                            // only a few logins a minute.
+                            if since.elapsed() >= limits::PAIR_RETRY {
+                                backoff = Backoff::for_pairing();
+                            }
                             if matches!(
                                 error,
                                 essorun_connection::Error::Io(_)
@@ -259,7 +265,7 @@ impl Attempt {
                     let welcome = self.open(&bytes)?;
                     return Ok((bytes, welcome));
                 }
-                Err(Error::Server(Problem::Missing)) => backoff = Backoff::default(),
+                Err(Error::Server(Problem::Missing)) => backoff = Backoff::for_pairing(),
                 // The server cuts the offer connection when its role changes.
                 Err(Error::Wire(
                     essorun_connection::Error::Io(_) | essorun_connection::Error::Timeout,
