@@ -231,4 +231,6 @@ So keep the private network installed for at least two weeks.
 
 ## Not checked
 
-Pull request 4 checks login time, memory and the Android build. Pull request 8 tests flood resistance. Office networks and iPhone are still untested.
+Measured for step 4 with a release build on a small Linux server, over the local connection, in three runs. One login took 3 to 16 ms on the server and 5 to 23 ms on the device. The server used about 4.2 MB of memory without devices and 5.9 MB with 64 idle ones. The numbers and the sizes of the programs are in pull request 42.
+
+The Android build is still unchecked. A login over a real or slow network was not measured. Pull request 8 tests flood resistance. Office networks and iPhone are still untested.
