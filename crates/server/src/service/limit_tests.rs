@@ -97,14 +97,15 @@ fn first_hello_socket_budget_leaves_room_for_the_database() {
         + limits::NO_DOOR
         + limits::NO_DOOR_RECENT
         + limits::KNOWN_CONNECTIONS;
-    // Two listeners and one socket being accepted before it gets a place.
+    // The remote listeners, the local one, and one socket being accepted before it gets a place.
     assert_eq!(
         tcp + limits::CLOSING_CONNECTIONS,
         limits::REMOTE_CONNECTIONS
     );
-    let sockets = limits::REMOTE_CONNECTIONS + limits::ADMIN_CONNECTIONS + 2 + 1;
+    let sockets =
+        limits::REMOTE_CONNECTIONS + limits::ADMIN_CONNECTIONS + limits::LISTENERS + 1 + 1;
     assert!(first <= 512, "{first} first-message places");
-    assert_eq!(sockets, 691);
+    assert_eq!(sockets, 694);
 }
 
 #[tokio::test(start_paused = true)]

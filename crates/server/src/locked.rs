@@ -200,7 +200,7 @@ mod tests {
         let (server, _) = listen.accept().await.unwrap();
         let task = tokio::spawn(hello(
             server,
-            crate::allowed("203.0.113.1".parse().unwrap(), false),
+            crate::address::is_private("203.0.113.1".parse().unwrap(), false),
         ));
         let mut reply = Vec::new();
         client.read_to_end(&mut reply).await.unwrap();

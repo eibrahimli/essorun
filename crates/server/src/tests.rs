@@ -314,7 +314,7 @@ async fn a_stranger_gets_no_data_and_the_program_refuses_public_and_wildcard_add
     let folder = private_folder();
     for host in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0", "127.0.0.1:0"] {
         assert!(
-            Server::bind(Config::new(folder.path(), host.parse().unwrap()))
+            Server::bind(Config::new(folder.path(), vec![host.parse().unwrap()]))
                 .await
                 .err()
                 .unwrap()
@@ -1933,9 +1933,7 @@ async fn readable_content_is_absent_from_wire_database_side_files_and_log() {
     let child = ChildServer::start(folder.path(), "").await;
     let address = &child.1;
     let backend = address.socket().unwrap();
-    let proxy = TcpListener::bind(Config::for_tests(folder.path()).listen)
-        .await
-        .unwrap();
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_address = proxy.local_addr().unwrap();
     let (pin, door) = address.require_keys().unwrap();
     let forwarded = ServerAddress::from(proxy_address).with_keys(*pin, door.clone());
@@ -2444,6 +2442,8 @@ async fn recover_during_new_start(from_backup: bool) {
     );
     assert!(read(3).is_none());
 }
+
+mod listeners;
 
 mod repairs;
 

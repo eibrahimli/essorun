@@ -85,6 +85,64 @@ fn the_program_exits_with_an_error_when_a_local_request_is_refused() {
     assert!(String::from_utf8_lossy(&outcome.stdout).contains("The server has no address"));
 }
 
+fn server_tool(words: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_essorun-server"))
+        .args(words)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn install_can_print_the_service_and_refuses_what_it_cannot_do() {
+    let area = private_folder();
+    let folder = area.path().to_str().unwrap();
+    let printed = server_tool(&["install", "--print", "--listen", "10.0.0.1:443"]);
+    assert!(printed.status.success());
+    let unit = String::from_utf8(printed.stdout).unwrap();
+    assert!(unit.starts_with("# Written by \"essorun-server install\"."));
+    assert!(unit.contains("run --listen 10.0.0.1:443\n"), "{unit}");
+
+    for (words, part) in [
+        (&["install", "--listen", "10.0.0.1:443"][..], "interactive"),
+        (
+            &["install", "--print", "--listen", "1.1.1.1:443"],
+            "--public",
+        ),
+        (
+            &["install", "--print", "--public", "--listen", "1.1.1.1:443"],
+            "not enabled yet",
+        ),
+        (
+            &["--folder", folder, "install", "--listen", "10.0.0.1:443"],
+            "Leave out --folder",
+        ),
+        (
+            &[
+                "--folder",
+                folder,
+                "run",
+                "--public",
+                "--listen",
+                "1.1.1.1:443",
+            ],
+            "not enabled yet",
+        ),
+        (
+            &["install", "--listen", "10.0.0.1:443\nUser=root"],
+            "invalid",
+        ),
+        (&["install", "--print"], "--listen"),
+    ] {
+        let output = server_tool(words);
+        assert!(!output.status.success(), "{words:?}");
+        assert!(output.stdout.is_empty(), "{words:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(part), "{words:?}: {error}");
+    }
+    assert_eq!(fs::read_dir(area.path()).unwrap().count(), 0);
+}
+
 #[test]
 fn start_commands_require_an_interactive_terminal() {
     let area = private_folder();

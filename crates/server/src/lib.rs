@@ -1,8 +1,11 @@
 //! A private-network server for locked Essorun messages.
 
+mod address;
 mod admin;
 mod db;
+pub mod install;
 mod limits;
+mod listeners;
 mod locked;
 mod peers;
 mod service;
@@ -13,7 +16,7 @@ pub mod test_frames;
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Write},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -22,31 +25,41 @@ use std::{
 use essorun_core::address::ServerAddress;
 use nix::fcntl::{Flock, FlockArg};
 use tokio::{
-    net::{TcpListener, TcpSocket, UnixListener},
+    net::UnixListener,
     task::{JoinError, JoinSet},
     time::{Instant, sleep_until},
 };
 
 use crate::{
     db::Db,
+    listeners::Listeners,
     service::{KEY_MISMATCH, Service},
 };
 
 pub struct Config {
     folder: PathBuf,
-    listen: SocketAddr,
+    listen: Vec<SocketAddr>,
+    public: bool,
     loopback: bool,
     restore: bool,
 }
 
 impl Config {
-    pub fn new(folder: &Path, listen: SocketAddr) -> Self {
+    /// The server names the first address when it is asked for its own.
+    pub fn new(folder: &Path, listen: Vec<SocketAddr>) -> Self {
         Self {
             folder: folder.into(),
             listen,
+            public: false,
             loopback: false,
             restore: false,
         }
+    }
+
+    /// Allow public addresses, in a version that has them enabled.
+    pub fn public(mut self) -> Self {
+        self.public = true;
+        self
     }
 
     /// Keep a restored database closed from the first connection onward.
@@ -65,18 +78,14 @@ impl Config {
     #[doc(hidden)]
     pub fn for_tests_on(folder: &Path, listen: SocketAddr) -> Self {
         Self {
-            folder: folder.into(),
-            listen,
             loopback: true,
-            restore: false,
+            ..Self::new(folder, vec![listen])
         }
     }
 }
 
 pub struct Server {
-    listen: SocketAddr,
-    tcp: Option<TcpListener>,
-    waiting: Option<TcpSocket>,
+    listeners: Listeners,
     local: UnixListener,
     service: Shared,
     #[cfg(feature = "test-frames")]
@@ -89,30 +98,23 @@ type Shared = Arc<Mutex<Service>>;
 
 impl Server {
     pub async fn bind(config: Config) -> io::Result<Self> {
-        if !allowed(config.listen.ip(), config.loopback) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Listen on a private network address. Public, loopback and all-address listeners are refused.",
-            ));
-        }
-        let socket = if config.listen.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-        socket.set_reuseaddr(true)?;
-        socket.bind(config.listen).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                "Could not listen on the private network address.",
-            )
-        })?;
-        let listen = socket.local_addr()?;
+        let listen = address::checked(&config.listen, config.public, config.loopback)?;
+        // A reserved port accepts no connection until a current identity has
+        // been committed. Local recovery works in the meantime.
+        let mut listeners = Listeners::reserve(&listen)?;
         let folder = config.folder;
         match DirBuilder::new().mode(0o700).create(&folder) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "Could not make the server folder {}. {error}",
+                        folder.display()
+                    ),
+                ));
+            }
         }
         let data = fs::symlink_metadata(&folder)?;
         if !data.is_dir() || data.permissions().mode() & 0o077 != 0 {
@@ -134,13 +136,9 @@ impl Server {
                 .map_err(|problem| io::Error::other(problem.text()))?;
         }
         let identity = db.load_identity()?;
-        // A bound socket reserves the port for local recovery. It accepts no
-        // connection until a current identity has been committed.
-        let (tcp, waiting) = if identity.is_some() {
-            (Some(socket.listen(1024)?), None)
-        } else {
-            (None, Some(socket))
-        };
+        if identity.is_some() {
+            listeners = listeners.open()?;
+        }
         let mut service = Service::load(db)?;
         service.use_identity(identity);
         let service = Arc::new(Mutex::new(service));
@@ -157,9 +155,7 @@ impl Server {
         let socket = SocketFile(path);
         fs::set_permissions(&socket.0, fs::Permissions::from_mode(0o600))?;
         Ok(Self {
-            listen,
-            tcp,
-            waiting,
+            listeners,
             local,
             service,
             #[cfg(feature = "test-frames")]
@@ -170,22 +166,19 @@ impl Server {
     }
 
     pub fn socket_address(&self) -> io::Result<SocketAddr> {
-        Ok(self.listen)
+        Ok(self.listeners.first())
     }
 
     pub fn address(&self) -> io::Result<ServerAddress> {
         self.service
             .lock()
             .map_err(|_| stopped())?
-            .address(self.listen.into())
+            .address(self.listeners.first().into())
             .ok_or_else(|| io::Error::other(KEY_MISMATCH.trim_end()))
     }
 
     pub async fn run(mut self) -> io::Result<()> {
-        let listen = self.socket_address()?;
-        if self.tcp.is_some() {
-            log(format_args!("Server listening."));
-        } else {
+        if !self.listeners.has_key() {
             log(format_args!("{}", KEY_MISMATCH.trim_end()));
         }
         let mut identities = self
@@ -195,15 +188,14 @@ impl Server {
             .identity_updates();
         let mut tcp = JoinSet::new();
         let mut local = JoinSet::new();
-        let mut next_tcp = Instant::now();
-        let mut next_local = next_tcp;
-        let mut clean_up = next_tcp;
+        let mut next_local = Instant::now();
+        let mut clean_up = next_local;
         loop {
+            let room = remote_room(&tcp);
             tokio::select! {
-                result = identities.changed(), if self.waiting.is_some() => {
+                result = identities.changed(), if !self.listeners.has_key() => {
                     result.map_err(io::Error::other)?;
-                    self.tcp = Some(self.waiting.take().unwrap().listen(1024)?);
-                    log(format_args!("Server listening."));
+                    self.listeners.key_is_there();
                 }
                 Some(result) = tcp.join_next(), if !tcp.is_empty() => worker_result(result)?,
                 Some(result) = local.join_next(), if !local.is_empty() => worker_result(result)?,
@@ -219,16 +211,7 @@ impl Server {
                     };
                     clean_up = Instant::now() + pause;
                 }
-                accepted = async { sleep_until(next_tcp).await; self.tcp.as_ref().unwrap().accept().await },
-                    if self.tcp.is_some() && remote_room(&tcp) => {
-                    let (stream, address) = match accepted {
-                        Ok(connection) => connection,
-                        Err(error) => {
-                            log(format_args!("TCP accept failed. {error}. Retrying."));
-                            next_tcp = Instant::now() + limits::ACCEPT_PAUSE;
-                            continue;
-                        }
-                    };
+                (listen, stream, address) = self.listeners.accept(room) => {
                     let service = self.service.clone();
                     let hello = {
                         let mut service = service.lock().map_err(|_| stopped())?;
@@ -239,7 +222,7 @@ impl Server {
                     if let Some((hello, identity)) = hello {
                         let place = peers::HelloPlace::new(service, hello);
                         tcp.spawn(peers::serve(
-                            stream, address, place, allowed(address.ip(), listen.ip().is_loopback()), identity.tls.clone(), identity.public_key.clone(),
+                            stream, address, place, address::is_private(address.ip(), listen.ip().is_loopback()), identity.tls.clone(), identity.public_key.clone(),
                             #[cfg(feature = "test-frames")]
                             self.test_frames.clone(),
                         ));
@@ -248,7 +231,7 @@ impl Server {
                 accepted = async { sleep_until(next_local).await; self.local.accept().await } => {
                     match accepted {
                         Ok((stream, _)) if local.len() < limits::ADMIN_CONNECTIONS => {
-                            local.spawn(admin::serve(self.service.clone(), stream, listen));
+                            local.spawn(admin::serve(self.service.clone(), stream, self.listeners.list()));
                         }
                         Ok(_) => {}
                         Err(error) => {
@@ -289,21 +272,6 @@ struct SocketFile(PathBuf);
 impl Drop for SocketFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
-    }
-}
-
-fn allowed(ip: IpAddr, loopback: bool) -> bool {
-    if loopback && ip.is_loopback() {
-        return true;
-    }
-    match ip {
-        IpAddr::V4(ip) => {
-            ip.is_private() || {
-                let [first, second, ..] = ip.octets();
-                first == 100 && (64..128).contains(&second)
-            }
-        }
-        IpAddr::V6(ip) => ip.is_unique_local(),
     }
 }
 

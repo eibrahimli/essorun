@@ -167,10 +167,10 @@ Project names, machine names, file names and all text are locked.
 
 | Attack | Protection |
 | --- | --- |
-| A stranger looks for the server on the internet | Today the server refuses to listen on a public address. See [when public addresses become possible](plans/open-relay.md#pull-requests-in-order) |
+| A stranger looks for the server on the internet | Today the server refuses to listen on a public address, also with `--public`. See [when public addresses become possible](plans/open-relay.md#pull-requests-in-order) |
 | A stranger tries to log in | Devices prove who they are by signing in. The full server line alone gives a stranger no access to the list or copies. A start needs a start code. A pairing needs a slot opened by a connected device |
 | Someone tries again and again | The [connection limits](server.md#connection-limits) slow down or refuse repeated attempts. Removed devices and logins with the recovery words or recovery access use the stranger places |
-| Someone breaks into the server program | Session text stays locked. The server cannot sign commands or reach your projects or the daemon's keys. See [what a stolen server key allows](#if-somebody-steals-the-server-key) |
+| Someone breaks into the server program | Session text stays locked. The server cannot sign commands or reach your projects or the daemon's keys. The [service](server.md#what-the-service-may-do) has its own user and few rights, so it reaches little else on the machine. See [what a stolen server key allows](#if-somebody-steals-the-server-key) |
 | Someone overloads the server | Your devices may lose the connection for a while. Jobs still run |
 | An old version has a known weakness | Essorun does not yet sign server updates or show update notices. See the [proposal](plans/open-relay.md#answers) |
 
@@ -263,6 +263,6 @@ The way in which Essorun puts them together was not reviewed by an outside exper
 3. A new phone gets back in through each of the three ways, and the VPS way shows only the sessions of that VPS.
 4. A removed phone cannot read new messages. It cannot send commands to a machine that has confirmed the removal.
 5. A notification contains no private text.
-6. The server refuses to start on a public address.
+6. The server refuses to start on a public address, with and without `--public`.
 7. A device that was never added is refused, and repeated attempts are blocked.
 8. A phone with a changed app cannot remove a device or machine, add a computer, or change the main key or what the 24 words open. The server, the other devices and the machines all refuse it.
