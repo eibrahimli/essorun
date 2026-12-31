@@ -8,6 +8,75 @@ use super::{
 };
 
 #[test]
+fn a_reader_process_leaves_the_restarted_servers_wal_in_place() {
+    let folder = private_folder();
+    drop(crate::Db::open(folder.path()).unwrap());
+    let mut db = crate::Db::open(folder.path()).unwrap();
+
+    let wal = folder.path().join("server.db-wal");
+    assert!(wal.exists());
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::third_review::read_server_database",
+            "--ignored",
+        ])
+        .env("ESSORUN_TEST_SERVER_DB", folder.path().join("server.db"))
+        .output()
+        .unwrap();
+    let wal_kept = wal.exists();
+
+    db.close_for_restore().unwrap();
+    drop(db);
+    let db = crate::Db::open(folder.path()).unwrap();
+    let restoring = db.load().unwrap().1;
+    assert!(
+        wal_kept && restoring,
+        "WAL kept: {wal_kept}, change saved: {restoring}"
+    );
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "runs in a second process"]
+fn read_server_database() {
+    use nix::{
+        fcntl::{FcntlArg, fcntl},
+        libc,
+    };
+
+    let path = std::env::var_os("ESSORUN_TEST_SERVER_DB").unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let restoring: bool = db
+        .query_row("SELECT restoring FROM settings", [], |row| row.get(0))
+        .unwrap();
+    assert!(!restoring);
+    drop(db);
+
+    // Newer SQLite also checks locks on the SHM file before removing the WAL.
+    // Check that the server still holds its lock on the database itself.
+    let file = fs::File::open(path).unwrap();
+    let mut lock = libc::flock {
+        l_type: libc::F_WRLCK as _,
+        l_whence: libc::SEEK_SET as _,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    fcntl(&file, FcntlArg::F_GETLK(&mut lock)).unwrap();
+    assert_eq!(
+        i64::from(lock.l_type),
+        i64::from(libc::F_RDLCK),
+        "server lost its SQLite lock"
+    );
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn a_full_disk_still_takes_several_changes_of_the_list() {
     in_small_disk("100000000", "tests::third_review::members_fixture");
@@ -139,7 +208,7 @@ async fn a_batch_follows_the_rules_for_deletions_and_for_a_large_wal() {
         .unwrap();
     let large = sealed(&s.members, &machine, &key, 1, &vec![7; 1024 * 1024]);
     let numbers = 3..=2 + crate::limits::COPY_WAL_LIMIT / (1024 * 1024);
-    crate::Db::open(s.folder.path())
+    crate::Db::connect(s.folder.path())
         .unwrap()
         .page_fixture(
             &machine.known.id,

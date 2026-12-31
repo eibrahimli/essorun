@@ -139,6 +139,8 @@ Use SQLite's `.backup` command while the server is running. For example, open
 `server.db` with `sqlite3` and enter `.backup server-backup.db`. Keep the backup
 in a private folder.
 
+If you run an older server version, stop the server before making a backup.
+
 For the planned public relay, see [what a stolen backup can
 expose](plans/open-relay.md#threats).
 
