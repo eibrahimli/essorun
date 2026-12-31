@@ -221,8 +221,8 @@ impl Attempt {
         let mut client = None;
         let mut backoff = Backoff::for_pairing();
         loop {
-            let peer = match client.as_mut() {
-                Some(peer) => peer,
+            let (peer, since) = match client.as_mut() {
+                Some(connection) => connection,
                 None => match super::connect(&self.server, &self.keys.signing).await {
                     Ok(peer) if peer.role() == Role::Removed => return Err(Refused::Removed.into()),
                     Ok(mut peer) => {
@@ -248,7 +248,7 @@ impl Attempt {
                             }
                             return Err(error.into());
                         }
-                        client.insert(peer)
+                        client.insert((peer, since))
                     }
                     Err(error) if error.retryable_login() => {
                         sleep(backoff.next_delay()).await;
@@ -265,7 +265,11 @@ impl Attempt {
                     let welcome = self.open(&bytes)?;
                     return Ok((bytes, welcome));
                 }
-                Err(Error::Server(Problem::Missing)) => backoff = Backoff::for_pairing(),
+                Err(Error::Server(Problem::Missing)) => {
+                    if since.elapsed() >= limits::PAIR_RETRY {
+                        backoff = Backoff::for_pairing();
+                    }
+                }
                 // The server cuts the offer connection when its role changes.
                 Err(Error::Wire(
                     essorun_connection::Error::Io(_) | essorun_connection::Error::Timeout,

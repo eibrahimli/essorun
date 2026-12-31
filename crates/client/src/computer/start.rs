@@ -161,6 +161,14 @@ impl Computer {
         if active.is_none_or(|old| old == address) || !self.disposable_join() {
             self.check_no_pending()?;
         }
+        Self::check_start_profile(active, address, mode)
+    }
+
+    fn check_start_profile(
+        active: Option<&ServerAddress>,
+        address: &ServerAddress,
+        mode: &StartMode<'_>,
+    ) -> Result<(), Error> {
         match mode {
             StartMode::First if active.is_some_and(|old| old.same_server(address)) => {
                 Err(Error::AlreadySetUp)
@@ -188,7 +196,7 @@ impl Computer {
             self.check_no_pending()?;
         }
         self.check_address(&address)?;
-        self.check_start_mode(&address, &mode)?;
+        Self::check_start_profile(self.address(), &address, &mode)?;
         let active = self.vault.state.active.as_ref();
         let keys = DeviceKeys::random();
         let mut proposer = wire::connect(&address, &keys.signing).await?;
