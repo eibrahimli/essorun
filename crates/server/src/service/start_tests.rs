@@ -286,16 +286,32 @@ fn a_stranger_gets_the_same_replies_across_server_states() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn pairing_waits_in_either_order_and_reopens_after_a_waiter_disconnects() {
+async fn machine_pairing_waits_in_either_order_and_closes_with_the_opener() {
+    pairing_waits_in_either_order(MemberKind::Machine).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn computer_pairing_waits_in_either_order_and_closes_with_the_opener() {
+    pairing_waits_in_either_order(MemberKind::Computer).await;
+}
+
+async fn pairing_waits_in_either_order(kind: MemberKind) {
     let (_folder, mut service, keys, _, state) = fixture();
     service.members = Some(state);
     let (owner, _, mut received) = attach(&mut service, keys.signing.signer());
-    let signer = DeviceKeys::random().signing.signer();
-    let slot = || Id::random().as_str().as_bytes().to_vec();
-    let wrong = slot();
+    let applicant = Known {
+        id: Id::random(),
+        device: DeviceKeys::random().id(),
+        kind,
+        name: Name::new("Applicant").unwrap(),
+    };
+    let signer = applicant.device.signer;
+    let code = PairingCode::random();
+    let slot = |code: &PairingCode| code.slot().as_str().as_bytes().to_vec();
+    let wrong = slot(&PairingCode::random());
     let (wrong_peer, _, mut wrong_reply) = attach(&mut service, signer);
     assert!(service.handle(wrong_peer, Frame::new(Kind::PairWait, wrong)));
-    let opened = slot();
+    let opened = slot(&code);
     assert!(service.handle(owner, Frame::new(Kind::TakeOffer, opened.clone())));
     assert!(received().is_none());
     assert!(wrong_reply().is_none());
@@ -308,25 +324,27 @@ async fn pairing_waits_in_either_order_and_reopens_after_a_waiter_disconnects() 
     let (again, _, mut again_reply) = attach(&mut service, signer);
     assert!(service.handle(again, wait()));
     assert_eq!(again_reply(), Some(Frame::empty(Kind::Ok)));
-    let bytes = [1; 42];
+    let bytes = applicant.offer(&code).unwrap();
     assert!(service.handle(
         again,
         Frame::new(Kind::Offer, [&opened[..], &bytes].concat())
     ));
-    assert_eq!(received(), Some(Frame::new(Kind::Data, bytes.into())));
+    assert_eq!(received(), Some(Frame::new(Kind::Data, bytes.clone())));
     assert_eq!(again_reply(), Some(Frame::empty(Kind::Ok)));
     service.disconnect(again);
-    let next = slot();
-    let (waiting, _, mut waiting_reply) =
-        attach(&mut service, DeviceKeys::random().signing.signer());
+    let next_code = PairingCode::random();
+    let next = slot(&next_code);
+    let (waiting, _, mut waiting_reply) = attach(&mut service, signer);
+    let bytes = applicant.offer(&next_code).unwrap();
     assert!(service.handle(waiting, Frame::new(Kind::PairWait, next.clone())));
     assert!(waiting_reply().is_none());
     assert!(service.handle(owner, Frame::new(Kind::TakeOffer, next.clone())));
     assert_eq!(waiting_reply(), Some(Frame::empty(Kind::Ok)));
     service.disconnect(owner);
     assert!(!service.peers.contains_key(&waiting));
-    let (waiting, _, mut waiting_reply) =
-        attach(&mut service, DeviceKeys::random().signing.signer());
+    let (waiting, _, mut waiting_reply) = attach(&mut service, signer);
+    assert!(service.handle(waiting, Frame::new(Kind::PairWait, next.clone())));
+    assert!(waiting_reply().is_none());
     assert!(service.handle(
         waiting,
         Frame::new(Kind::Offer, [&next[..], &bytes].concat())
@@ -334,7 +352,7 @@ async fn pairing_waits_in_either_order_and_reopens_after_a_waiter_disconnects() 
     assert!(waiting_reply().is_none());
     assert_eq!(service.pairs.len(), 1);
     let (owner, _, mut received) = attach(&mut service, keys.signing.signer());
-    let nobody = slot();
+    let nobody = slot(&PairingCode::random());
     assert!(service.handle(owner, Frame::new(Kind::TakeOffer, nobody)));
     assert!(received().is_none());
     tokio::time::advance(wire::PAIR_OPEN).await;

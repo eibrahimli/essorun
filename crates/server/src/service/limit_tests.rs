@@ -512,7 +512,16 @@ async fn connection_bursts_are_bounded_by_group_and_in_total() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_flood_does_not_keep_the_owner_or_machine_out_or_stop_pairing() {
+async fn a_flood_does_not_keep_the_owner_or_machine_out_or_stop_computer_pairing() {
+    pairing_during_a_flood(MemberKind::Computer).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flood_does_not_keep_the_owner_or_machine_out_or_stop_machine_pairing() {
+    pairing_during_a_flood(MemberKind::Machine).await;
+}
+
+async fn pairing_during_a_flood(kind: MemberKind) {
     let (_folder, mut service, [owner, machine, _, removed, ..], owner_keys, owner_list) = setup();
     let login = |service: &mut Service, address, signer| {
         let (id, close) = service.accept(address).unwrap();
@@ -581,17 +590,43 @@ async fn a_flood_does_not_keep_the_owner_or_machine_out_or_stop_pairing() {
     ));
 
     tokio::time::advance(Duration::from_secs(2)).await;
-    let (_, newcomer) = member(MemberKind::Computer);
+    let (_, newcomer) = member(kind);
     let code = PairingCode::random();
     let slot = code.slot();
     let slot_bytes = slot.as_str().as_bytes();
     let their_offer = newcomer.offer(&code).unwrap();
-    let (join, _, mut join_reply, _) = login(&mut service, group(5), newcomer.device.signer);
+    let (join, join_socket, mut join_reply, _) =
+        login(&mut service, group(5), newcomer.device.signer);
     assert!(service.handle(join, Frame::new(Kind::PairWait, slot_bytes.to_vec())));
     assert!(join_reply().is_none());
     assert!(service.handle(owner_id, Frame::new(Kind::TakeOffer, slot_bytes.to_vec())));
     assert_eq!(join_reply(), Some(Frame::empty(Kind::Ok)));
-    flood(&mut service, 600..700);
+    // Let the login grace end so the invitation itself has to protect this peer.
+    tokio::time::advance(limits::LOGIN_GRACE).await;
+    for host in 600..700 {
+        let Some((peer, _)) = service.accept(group(host)) else {
+            continue;
+        };
+        let (out, mut reply) = Outbox::recorded();
+        service
+            .attach(peer, SigningKey::random().signer(), out)
+            .unwrap();
+        let (other, _) = offer();
+        assert!(service.handle(
+            peer,
+            Frame::new(Kind::PairWait, other.as_str().as_bytes().into())
+        ));
+        assert!(reply().is_none());
+    }
+    assert_eq!(
+        service
+            .peers
+            .values()
+            .filter(|peer| peer.waiting_for_pair.is_some())
+            .count(),
+        limits::UNKNOWN
+    );
+    assert!(join_socket.has_changed().is_ok());
     assert!(service.handle(
         join,
         Frame::new(Kind::Offer, [slot_bytes, &their_offer].concat())
@@ -622,7 +657,12 @@ async fn a_flood_does_not_keep_the_owner_or_machine_out_or_stop_pairing() {
 
     tokio::time::advance(limits::LOGIN_GRACE).await;
     let (joined, _, mut joined_reply, role) = login(&mut service, group(5), newcomer.device.signer);
-    assert_eq!(role, Access::Device(newcomer.id));
+    let expected = if kind == MemberKind::Machine {
+        Access::Machine(newcomer.id)
+    } else {
+        Access::Device(newcomer.id)
+    };
+    assert_eq!(role, expected);
     assert!(service.handle(joined, Frame::new(Kind::TakeWelcome, slot_bytes.to_vec())));
     assert_eq!(joined_reply(), Some(Frame::new(Kind::Data, welcome)));
     assert!(service.peers.contains_key(&moved));

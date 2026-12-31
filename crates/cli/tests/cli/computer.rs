@@ -72,6 +72,8 @@ struct Relay {
     gate: Arc<AtomicU8>,
     welcome_fault: Arc<AtomicU8>,
     offers: Arc<Mutex<Vec<Vec<u8>>>>,
+    pair_waits: Arc<Mutex<Vec<Vec<u8>>>>,
+    cut_pair_wait: Arc<AtomicBool>,
     wire: Arc<Mutex<Vec<Vec<u8>>>>,
     _runtime: tokio::runtime::Runtime,
 }
@@ -92,12 +94,15 @@ impl Relay {
         let gate = Arc::new(AtomicU8::new(0));
         let welcome_fault = Arc::new(AtomicU8::new(0));
         let offers = Arc::new(Mutex::new(Vec::new()));
+        let pair_waits = Arc::new(Mutex::new(Vec::new()));
+        let cut_pair_wait = Arc::new(AtomicBool::new(false));
         let wire = Arc::new(Mutex::new(Vec::new()));
         let (fault, capture) = (loss.clone(), wire.clone());
         let selected = gate.clone();
         let drop_welcome = welcome_fault.clone();
         let folder = folder.to_owned();
         let seen_offers = offers.clone();
+        let (seen_waits, cut_wait) = (pair_waits.clone(), cut_pair_wait.clone());
         runtime.spawn(async move {
             let mut peers = JoinSet::new();
             loop {
@@ -113,6 +118,7 @@ impl Relay {
                         let selected = selected.clone();
                         let seen_offers = seen_offers.clone();
                         let drop_welcome = drop_welcome.clone();
+                        let (seen_waits, cut_wait) = (seen_waits.clone(), cut_wait.clone());
                         peers.spawn(async move {
                             let _ = essorun_server::test_frames::relay(&folder, client, backend, async move |client, server| {
                             let (from_machine, to_machine) = client.into_split();
@@ -140,6 +146,10 @@ impl Relay {
                                         } else {
                                             if frame.kind == Kind::Answer { let _ = fault.compare_exchange(3, 1, Ordering::SeqCst, Ordering::SeqCst); }
                                             if write(&mut to_server, &frame).await.is_err() { break; }
+                                        }
+                                        if frame.kind == Kind::PairWait {
+                                            seen_waits.lock().unwrap().push(frame.body);
+                                            if cut_wait.swap(false, Ordering::SeqCst) { break; }
                                         }
                                     }
                                 } => {},
@@ -169,6 +179,8 @@ impl Relay {
             gate,
             welcome_fault,
             offers,
+            pair_waits,
+            cut_pair_wait,
             wire,
             _runtime: runtime,
         }
@@ -192,6 +204,14 @@ impl Relay {
             .unwrap()
             .iter()
             .any(|frame| contains_text(frame, text))
+    }
+
+    fn rejoined_pair_wait(&self) {
+        eventually("the applicant reconnects and waits again", || {
+            let waits = self.pair_waits.lock().unwrap();
+            (waits.len() >= 2).then(|| assert_eq!(waits[0], waits[1]))
+        });
+        assert!(self.offers.lock().unwrap().is_empty());
     }
 }
 
@@ -533,6 +553,15 @@ fn approve(tool: &mut Terminal, local: &mut BufReader<UnixStream>) {
 }
 
 fn pair_machine(computer: &Machine, runner: &Machine, address: &str) {
+    pair_machine_after(computer, runner, address, || {});
+}
+
+fn pair_machine_after(
+    computer: &Machine,
+    runner: &Machine,
+    address: &str,
+    before_add: impl FnOnce(),
+) {
     let mut pairing = Terminal::run(runner, &["pair", "--name", "Build machine"]);
     pairing.through("Paste the server line: ");
     let (prefix, door) = address.rsplit_once('/').unwrap();
@@ -543,6 +572,7 @@ fn pair_machine(computer: &Machine, runner: &Machine, address: &str) {
     let code = pairing.line();
     pairing.through("Compare these words before adding the machine.\r\n");
     let before = pairing.line();
+    before_add();
     let mut adding = Terminal::run(computer, &["add", "machine", &code]);
     assert!(adding.through("Type yes to add it. ").contains(&before));
     adding.send("yes");
@@ -568,10 +598,15 @@ fn pair_machine(computer: &Machine, runner: &Machine, address: &str) {
 }
 
 fn pair_computer(owner: &Machine, joining: &mut Terminal) {
+    pair_computer_after(owner, joining, || {});
+}
+
+fn pair_computer_after(owner: &Machine, joining: &mut Terminal, before_add: impl FnOnce()) {
     joining.through("Enter this code on your connected computer.\r\n");
     let code = joining.line();
     joining.through("Compare these words before adding this computer.\r\n");
     let before = joining.line();
+    before_add();
     let mut adding = Terminal::run(owner, &["add", "computer", &code]);
     assert!(adding.through("Type yes to add it. ").contains(&before));
     adding.send("yes");
@@ -585,7 +620,7 @@ fn pair_computer(owner: &Machine, joining: &mut Terminal) {
     joining.finished(true);
 }
 
-fn pairing_through_one_refusal(folder: &Path) -> (Process, Machine, Relay, String) {
+fn pairing_through_relay(folder: &Path) -> (Process, Machine, Relay, String) {
     let (server, address) = server(folder, None, false);
     let owner = Machine::computer();
     let (mut local, start_code) = admin(folder, "first-start");
@@ -596,14 +631,14 @@ fn pairing_through_one_refusal(folder: &Path) -> (Process, Machine, Relay, Strin
 
     let relay = Relay::start(folder, target(&address));
     let through = with_endpoint(&address, &relay.address.to_string());
-    relay.welcome_fault.store(1, Ordering::SeqCst);
     (server, owner, relay, through)
 }
 
 #[test]
 fn a_machine_retries_a_refused_reconnect_without_another_pairing_offer() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
-    let (_server, owner, relay, through) = pairing_through_one_refusal(&root.path().join("server"));
+    let (_server, owner, relay, through) = pairing_through_relay(&root.path().join("server"));
+    relay.welcome_fault.store(1, Ordering::SeqCst);
     let runner = Machine::running();
     pair_machine(&owner, &runner, &through);
     assert_eq!(relay.welcome_fault.load(Ordering::SeqCst), 3);
@@ -613,13 +648,51 @@ fn a_machine_retries_a_refused_reconnect_without_another_pairing_offer() {
 #[test]
 fn a_computer_retries_a_refused_reconnect_without_another_pairing_offer() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
-    let (_server, owner, relay, through) = pairing_through_one_refusal(&root.path().join("server"));
+    let (_server, owner, relay, through) = pairing_through_relay(&root.path().join("server"));
+    relay.welcome_fault.store(1, Ordering::SeqCst);
     let guest = Machine::computer();
     let mut joining = Terminal::run(&guest, &["setup", "--server", &through, "--join"]);
     pair_computer(&owner, &mut joining);
     assert_eq!(relay.welcome_fault.load(Ordering::SeqCst), 3);
     assert_eq!(relay.offers.lock().unwrap().len(), 1);
     guest.essorun(&["devices"]).good();
+}
+
+#[test]
+fn a_waiting_machine_reconnects_and_rejects_a_wrong_code() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let (_server, owner, relay, through) = pairing_through_relay(&root.path().join("server"));
+    relay.cut_pair_wait.store(true, Ordering::SeqCst);
+    let runner = Machine::running();
+    pair_machine_after(&owner, &runner, &through, || {
+        relay.rejoined_pair_wait();
+        wrong_pairing_code(&owner, "machine");
+        assert!(relay.offers.lock().unwrap().is_empty());
+    });
+    assert_eq!(relay.offers.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_waiting_computer_reconnects_and_rejects_a_wrong_code() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let (_server, owner, relay, through) = pairing_through_relay(&root.path().join("server"));
+    relay.cut_pair_wait.store(true, Ordering::SeqCst);
+    let guest = Machine::computer();
+    let mut joining = Terminal::run(&guest, &["setup", "--server", &through, "--join"]);
+    pair_computer_after(&owner, &mut joining, || {
+        relay.rejoined_pair_wait();
+        wrong_pairing_code(&owner, "computer");
+        assert!(relay.offers.lock().unwrap().is_empty());
+    });
+    assert_eq!(relay.offers.lock().unwrap().len(), 1);
+    guest.essorun(&["devices"]).good();
+}
+
+fn wrong_pairing_code(owner: &Machine, kind: &str) {
+    let wrong = essorun_core::pairing::PairingCode::random().to_secret_text();
+    let mut adding = Terminal::run(owner, &["add", kind, &wrong]);
+    adding.through("No machine or computer with that code is waiting.");
+    adding.finished(false);
 }
 
 #[test]

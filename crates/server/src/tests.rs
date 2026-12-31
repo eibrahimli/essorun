@@ -339,6 +339,83 @@ async fn a_stranger_gets_no_data_and_the_program_refuses_public_and_wildcard_add
     let _ = task.await;
 }
 
+#[tokio::test]
+async fn stranger_login_and_replies_match_before_during_and_after_approvals() {
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let stranger = SigningKey::random();
+    let mut peer = Client::connect(&running.address, &stranger).await.unwrap();
+    let wrong = StartCode::random();
+    let slot = Id::random();
+    let states = async |peer: &mut Client| {
+        assert_eq!(peer.role(), essorun_connection::Role::Unknown);
+        let proof = peer.start_proof(&wrong);
+        let mut replies = Vec::new();
+        for request in [
+            proof,
+            Frame::new(Kind::BeginStart, vec![0]),
+            Frame::empty(Kind::Begin),
+            Frame::empty(Kind::Start),
+            Frame::empty(Kind::CatchUp),
+            Frame::empty(Kind::RestoreChange),
+            Frame::new(Kind::Links, 0u64.to_be_bytes().into()),
+            Frame::new(Kind::WordsState, 0u64.to_be_bytes().into()),
+            Frame::new(Kind::TakeWelcome, slot.as_str().as_bytes().into()),
+        ] {
+            replies.push(peer.ask(request).await.unwrap());
+        }
+        replies
+    };
+    let empty = states(&mut peer).await;
+    assert_eq!(empty, vec![Frame::problem(Problem::Forbidden); 9]);
+    let (mut local, _) = approval(folder.path(), "first-start").await;
+    assert_eq!(states(&mut peer).await, empty);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), line(&mut local))
+            .await
+            .is_err()
+    );
+    local.get_mut().shutdown().await.unwrap();
+    assert_eq!(line(&mut local).await, "");
+    drop(local);
+
+    let members = Members::start(folder.path(), &running).await;
+    assert_eq!(states(&mut peer).await, empty);
+    peer = Client::connect(&running.address, &stranger).await.unwrap();
+    assert_eq!(states(&mut peer).await, empty);
+    let (local, _) = approval(folder.path(), "new-start").await;
+    assert_eq!(states(&mut peer).await, empty);
+    drop(local);
+
+    let mut owner = members.owner.connect(&running.address).await;
+    let waiting = Person::new(MemberKind::Machine);
+    let mut applicant = waiting.connect(&running.address).await;
+    let pair_slot = Id::random();
+    let slot_bytes = pair_slot.as_str().as_bytes().to_vec();
+    let opened = tokio::spawn(async move { ask(&mut owner, Kind::TakeOffer, slot_bytes).await });
+    ok(
+        &mut applicant,
+        Kind::PairWait,
+        pair_slot.as_str().as_bytes(),
+    )
+    .await;
+    assert_eq!(states(&mut peer).await, empty);
+    problem(
+        &mut peer,
+        Kind::TakeWelcome,
+        pair_slot.as_str().as_bytes(),
+        Problem::Forbidden,
+    )
+    .await;
+    drop(applicant);
+    assert_eq!(opened.await.unwrap(), Frame::problem(Problem::Missing));
+
+    let (_local, _) = approval(folder.path(), "restore").await;
+    assert_eq!(states(&mut peer).await, empty);
+    peer = Client::connect(&running.address, &stranger).await.unwrap();
+    assert_eq!(states(&mut peer).await, empty);
+}
+
 use std::{path::Path, time::Duration};
 
 use essorun_connection::{Page, Problem, login};
@@ -2306,6 +2383,15 @@ async fn recover_during_new_start(from_backup: bool) {
     let mut new_recovery = Client::connect(&reopened.1, &new_words.signing())
         .await
         .unwrap();
+    problem(
+        &mut new_recovery,
+        Kind::WordsState,
+        0u64.to_be_bytes(),
+        Problem::Forbidden,
+    )
+    .await;
+    let (_local, code) = approval(folder, "new-start").await;
+    prove(&mut new_recovery, &code).await;
     let saved = words_state(&mut new_recovery).await;
     assert_eq!(
         saved.role(old_owner),
