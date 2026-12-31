@@ -5,7 +5,7 @@
 //! - `open` and `story`: show and follow a session. `question`: its questions.
 //! - `typing`: reads what the user types into a terminal.
 //! - `screen` and `clean`: the only way to the terminal, which makes every text
-//!   safe.
+//!   safe. `keys`: keeps server keys out of the errors.
 //! - `jobs`: the commands for work that starts by itself.
 //! - `connectors`: installs what Essorun needs to talk to the agents.
 //! - `service`: starts the daemon together with the machine.
@@ -17,6 +17,7 @@ mod commands;
 mod computer;
 mod connectors;
 mod jobs;
+mod keys;
 mod line;
 mod open;
 mod question;
@@ -29,17 +30,24 @@ use std::{ffi::OsString, process::ExitCode};
 
 use clap::Parser;
 
+const SERVER_LINE_HINT: &str =
+    "Paste the full server line when essorun setup or essorun pair asks for it.";
+
 #[doc(hidden)]
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    let arguments = match arguments::Arguments::try_parse_from(args) {
+    let args: Vec<_> = args.into_iter().collect();
+    let arguments = match arguments::Arguments::try_parse_from(&args) {
         Ok(arguments) => arguments,
-        Err(error) => {
-            // This is also the way of `--help`. It can repeat what was typed.
-            let text = error.render().to_string();
+        Err(mut error) => {
+            // This is also the way of `--help`.
             if error.use_stderr() {
-                screen::error(text.trim_end());
+                if let Some(message) = arguments::private_argument_error(&mut error, &args) {
+                    screen::error(&message);
+                } else {
+                    print_error(clean::text(&error.render().to_string()).trim_end());
+                }
             } else {
-                screen::piece(&text);
+                screen::piece(&clean::text(&error.render().to_string()));
             }
             return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
         }
@@ -48,21 +56,25 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         .enable_all()
         .build();
     let ended = match runtime {
-        Ok(runtime) => {
-            let result = runtime.block_on(commands::run(arguments));
-            // A timed-out host lookup may still be running in the system resolver.
-            runtime.shutdown_background();
-            result
-        }
+        Ok(runtime) => runtime.block_on(commands::run(arguments)),
         Err(error) => Err(line::Trouble::text(error)),
     };
     // A thread may still wait for the terminal, so nothing waits for it here.
     match ended {
         Ok(()) => ExitCode::SUCCESS,
         Err(trouble) => {
-            screen::error(&sentence(&trouble.to_string()));
+            print_error(&clean::text(&sentence(&trouble.to_string())));
             ExitCode::FAILURE
         }
+    }
+}
+
+fn print_error(text: &str) {
+    if let Some(hidden) = keys::hide(text) {
+        screen::error(&hidden);
+        screen::error(SERVER_LINE_HINT);
+    } else {
+        screen::error(text);
     }
 }
 

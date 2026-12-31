@@ -250,3 +250,14 @@ async fn a_database_copied_without_its_marker_gets_fresh_keys() {
     task.abort();
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn an_unreadable_key_marker_is_named() {
+    let folder = private_folder();
+    fs::write(folder.path().join("server-key.db"), "not a database").unwrap();
+    let result = Server::bind(Config::for_tests(folder.path())).await;
+    let error = result
+        .err()
+        .expect("an unreadable key marker must fail startup");
+    assert!(error.to_string().contains("server-key.db"), "{error}");
+}

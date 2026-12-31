@@ -13,14 +13,17 @@ use tokio::{
 
 use super::{
     Remote, offline,
-    wire::{Error, Links},
+    wire::{Error, Links, Peer},
 };
 use crate::{database::Database, point};
 
 const CHANGED: &str =
     "The machine's pairing changed while you were moving it. Run essorun move again.";
 const DIFFERENT: &str = "The server has a different signed device list. Pair this machine again.";
-const OLDER: &str = "The server has an older signed device list. Pair this machine again.";
+const OLDER: &str = concat!(
+    "The server has an older signed device list. Connect the computer with the latest list first, ",
+    "or make a new start from it with essorun setup --new-start."
+);
 const REMOVED: &str = "This machine is out of the signed device list. Pair this machine again.";
 
 pub(super) struct Candidate {
@@ -85,7 +88,7 @@ impl Remote {
         }
         let links = timeout(
             essorun_connection::limits::LOGIN,
-            Links::read(&mut check, expected.list.number()),
+            Links::read(&mut Peer::new(&mut check, None), expected.list.number()),
         )
         .await
         .map_err(|_| essorun_connection::Error::Timeout)??;
@@ -128,8 +131,8 @@ impl Remote {
             return false;
         };
         let status = offline(&server);
-        // The connection loop saves at its own boundary. A failed save can
-        // keep using the old socket, and no work from it can race this write.
+        // The connection loop saves at its own boundary, so no work from the
+        // old socket can race this write. A failed save leaves the old address.
         point("remote/move-before-save");
         let saved = db
             .change(move |store| {

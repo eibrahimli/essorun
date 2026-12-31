@@ -152,6 +152,7 @@ impl Fixture {
             self.send(&key, EntryKind::Entry, number, &entry).await;
         }
         let info = SessionInfo {
+            queue: Default::default(),
             id: if wrong_place {
                 Id::random()
             } else {
@@ -511,6 +512,94 @@ async fn unavailable_server_is_reconnected_before_one_command_is_sent() {
 }
 
 #[tokio::test]
+async fn missing_lookup_keeps_a_message_for_one_later_delivery() {
+    use essorun_core::{
+        api::{Reply, Request},
+        command::{Answer, LockedCommand, SeenInMemory},
+    };
+
+    let mut fixture = Fixture::start().await;
+    let mut computer = fixture.remote.computer().unwrap();
+    let mut state = computer.vault.state.clone();
+    let (pin, door) = fixture.address.require_keys().unwrap();
+    let socket = fixture.address.socket().unwrap();
+    state.active.as_mut().unwrap().address = format!("relay.example:{}", socket.port())
+        .parse::<essorun_core::address::ServerAddress>()
+        .unwrap()
+        .with_keys(*pin, door.clone());
+    computer.vault.save(state).unwrap();
+    let id = Id::random();
+    let request = Request::Say {
+        id: id.clone(),
+        session: Id::random(),
+        text: "saved during lookup".into(),
+        files: Vec::new(),
+        queue: false,
+    };
+    let remote = wire::TEST_LOOKUP
+        .scope(None, async {
+            let remote = computer.machine("Builder").await.unwrap();
+            let result = remote.ask_with_progress(&request, |_| {}).await;
+            assert!(matches!(result, Err(Error::NotSent(Failure::Lookup(_)))));
+            assert_eq!(remote.pending(&id).unwrap(), std::slice::from_ref(&request));
+            remote
+        })
+        .await;
+    // The fake lookup now points to the fixture's numeric endpoint.
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            wire::TEST_LOOKUP.scope(Some(socket), remote.retry(&id)),
+            async {
+                let frame = loop {
+                    let frame = fixture.writer.receive().await.unwrap();
+                    if frame.kind == Kind::ForwardCommand {
+                        break frame;
+                    }
+                };
+                let command = LockedCommand::from_bytes(&frame.body[16..])
+                    .unwrap()
+                    .open(
+                        &fixture.keys,
+                        remote.id(),
+                        &fixture.list,
+                        Moment::now(),
+                        &mut SeenInMemory::default(),
+                    )
+                    .unwrap();
+                assert_eq!(command.request, request);
+                let answer = Answer {
+                    command: command.id,
+                    reply: Reply::Done,
+                }
+                .lock(&fixture.keys.signing, &fixture.list, command.from)
+                .unwrap()
+                .to_bytes();
+                wire::write(
+                    &mut fixture.writer,
+                    Frame::new(
+                        Kind::Answer,
+                        [&frame.body[..16], answer.as_slice()].concat(),
+                    ),
+                )
+                .await
+                .unwrap();
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), Reply::Done);
+    assert!(remote.pending(&id).unwrap().is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), async {
+            while fixture.writer.receive().await.unwrap().kind != Kind::ForwardCommand {}
+        })
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
 async fn recovery_words_are_reported_unused_if_the_server_cannot_be_reached() {
     use essorun_core::recovery::RecoveryKey;
     let fixture = Fixture::start().await;
@@ -613,7 +702,7 @@ async fn the_lifetime_ends_waiting_only_if_the_machine_connection_changed() {
 }
 
 #[tokio::test]
-async fn review_two_history_command_and_follower_survive_a_refused_login() {
+async fn history_command_and_follower_survive_a_refused_login() {
     let mut fixture = Fixture::start().await;
     let session = fixture.session("Wanted", 1).await;
     let mut computer = fixture.remote.computer().unwrap();
@@ -648,7 +737,7 @@ async fn review_two_history_command_and_follower_survive_a_refused_login() {
         tokio::time::timeout(Duration::from_secs(5), feed.next_event())
             .await
             .unwrap(),
-        Some(Ok(super::RemoteEvent::Reconnecting))
+        Some(Ok(super::RemoteEvent::Reconnecting(None)))
     ));
     let command = fixture.remote.connect_before_sending(&mut computer);
     tokio::pin!(command);
@@ -671,13 +760,13 @@ async fn review_two_history_command_and_follower_survive_a_refused_login() {
 }
 
 #[tokio::test]
-async fn review_two_history_can_use_the_saved_list_after_an_old_line_is_refused() {
-    let fixture = Fixture::start().await;
-    let other = essorun_server::Server::bind(essorun_server::Config::for_tests(
-        &fixture._folders.path().join("other"),
-    ))
-    .await
-    .unwrap();
+async fn a_refused_login_keeps_saved_history_and_explains_the_retry_once() {
+    let mut fixture = Fixture::start().await;
+    let session = fixture.session("Wanted", 1).await;
+    let folder = fixture._folders.path().join("other");
+    let other = essorun_server::Server::bind(essorun_server::Config::for_tests(&folder))
+        .await
+        .unwrap();
     let address = other.address().unwrap();
     let pin = address.require_keys().unwrap().0;
     let task = tokio::spawn(other.run());
@@ -694,5 +783,72 @@ async fn review_two_history_can_use_the_saved_list_after_an_old_line_is_refused(
         computer.history_machine("Builder").await.unwrap().id(),
         fixture.remote.id()
     );
+
+    let mut follow = fixture.remote.follow(&session, 0).await.unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), follow.next_event())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let super::RemoteEvent::Reconnecting(Some(reason)) = event else {
+        panic!("expected a reason for retrying, got {event:?}");
+    };
+    assert_eq!(reason, essorun_connection::Error::LoginRefused.to_string());
+    let quiet = tokio::time::timeout(Duration::from_secs(8), follow.next_event());
+    tokio::select! {
+        biased;
+        event = quiet => panic!("the follower reported again or stopped: {event:?}"),
+        () = async {
+            loop {
+                use tokio::io::AsyncReadExt;
+                let mut local = UnixStream::connect(folder.join("server.sock")).await.unwrap();
+                local.write_all(b"status\n").await.unwrap();
+                let mut status = String::new();
+                local.read_to_string(&mut status).await.unwrap();
+                // Two direct logins above, then three attempts by the follower.
+                if status.contains("Without a valid door token: 5") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        } => {}
+    }
     task.abort();
+}
+
+#[tokio::test]
+async fn a_saved_say_keeps_its_original_queue_flag_on_retry() {
+    use essorun_core::api::{Reply, Request};
+
+    let fixture = Fixture::start().await;
+    let id = Id::random();
+    let mut request = Request::Say {
+        id: id.clone(),
+        session: Id::random(),
+        text: "follow-up".into(),
+        files: Vec::new(),
+        queue: true,
+    };
+    fixture.remote.prepare(&request).unwrap();
+    let original = request.clone();
+    let Request::Say { queue, .. } = &mut request else {
+        unreachable!();
+    };
+    *queue = false;
+    let computer = fixture.remote.computer().unwrap();
+    let saved = fixture
+        .remote
+        .save_request(&computer, &request, false)
+        .unwrap();
+    assert!(saved.matches_reply(&Reply::Queued {
+        id: id.clone(),
+        paused: false
+    }));
+    drop(saved);
+    assert_eq!(fixture.remote.pending(&id).unwrap(), [original]);
+    let Request::Say { text, .. } = &mut request else {
+        unreachable!();
+    };
+    text.push('!');
+    assert!(fixture.remote.prepare(&request).is_err());
 }

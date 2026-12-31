@@ -191,7 +191,7 @@ mod tests {
     use tokio::{io::AsyncWriteExt, net::TcpListener, time::sleep};
 
     #[tokio::test]
-    async fn review_a_silent_public_source_gets_no_greeting() {
+    async fn a_silent_public_source_gets_no_greeting() {
         use tokio::io::AsyncReadExt;
         let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(listen.local_addr().unwrap())

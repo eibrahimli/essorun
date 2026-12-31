@@ -247,6 +247,7 @@ fn command() -> Command {
         sent: Moment(1_800_000_000_000),
         lifetime_seconds: 600,
         request: Request::Say {
+            queue: false,
             files: Vec::new(),
             id: id("say0000000000001"),
             session: session(),

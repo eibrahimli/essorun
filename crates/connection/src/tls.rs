@@ -272,7 +272,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
-    async fn review_a_second_tls_handshake_still_proves_the_key() {
+    async fn a_second_tls_handshake_still_proves_the_key() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -318,7 +318,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn review_two_client_disables_resumption_even_if_the_server_offers_it() {
+    async fn client_disables_resumption_even_if_the_server_offers_it() {
         use rustls::HandshakeKind;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

@@ -9,9 +9,6 @@ The server keeps the signed list of devices, their confirmations, and locked
 keys. It can see which machine wrote a copy and how large it is. It cannot
 read the text or the names inside. See [Security](security.md).
 
-Essorun looks up a server name again on each connection. The full server line
-lets the device check the server's key even if the name lookup changes.
-
 Pair a daemon with [`essorun pair`](command-line.md#connect-this-machine-to-a-server).
 The daemon keeps running if the server goes away. On reconnect it checks the
 signed device list before accepting commands. It compares copies and sends the
@@ -34,6 +31,20 @@ all of it.
 
 A deleted locked copy can stay in unused parts of the database file until
 those parts are written over.
+
+## Server names
+
+The full server line lets your device check the server's key, even if the name lookup changes.
+
+Inside one running program, such as the daemon, connections to the same server
+share a lookup that is still running. If a lookup succeeds after its caller
+stopped waiting, that program can use the answer for its next connection, once
+and within 30 seconds. Otherwise it looks the name up again. Each `essorun`
+command is a new program, so it always starts with a lookup of its own.
+
+Each connection has ten seconds for the lookup and login together. It tries
+IPv6 and IPv4 in turn. If a TCP attempt times out, it can try that address
+again within the same ten seconds.
 
 ## Device list history
 
@@ -96,9 +107,9 @@ the busiest network in its lane. For global IPv6 the server chooses the
 busiest /48, then the busiest /64 in it. A /56 can use up to a quarter of
 its lane. Private IPv6 addresses count separately. A private /64 can use
 up to 128 shared first-message places. The small login pool for stale or
-missing door keys counts global IPv6 by /56 and limits each group to
-four attempts per second. Across groups it opens up to 64 per second. It keeps two
-credits in that budget for groups with no waiting login.
+missing door keys counts global IPv6 places by /48 and limits each /56 to
+four attempts per second. Across groups it opens up to 64 per second. It keeps
+two credits for groups with no waiting login.
 
 The shared login pool for callers with a valid token counts private IPv6 addresses separately, including unique
 local and link-local addresses. One private IPv6 /64 can use up to 12 of the
@@ -142,8 +153,8 @@ minute. These counts contain no addresses or keys.
 
 A new start always [needs the password of the administrator](decisions/0075-a-new-start-needs-the-password.md).
 So run the server as a system user of its own, whose folder nobody else can
-open. Then local commands such as `first-start`, `address` and
-`new-server-key` work only for the server user or with `sudo`.
+open. Then local commands such as `first-start`, `address`, `new-door-key`
+and `new-server-key` work only for the server user or with `sudo`.
 
 Look whether your user can use `sudo` without a password. Run
 `sudo -k`, and then `sudo -n true`. It has to say that a password is needed.
@@ -164,11 +175,15 @@ device. On a daemon machine run `essorun move`. On a computer you can also use
 ## Backups
 
 Use SQLite's `.backup` command while the server is running. For example, open
-`server.db` with `sqlite3` and enter `.backup server-backup.db`. Keep the backup
-in a private folder. The backup brings back both the server key and the door
+`server.db` with `sqlite3`, enter `.backup server-backup.db`, then exit
+`sqlite3` with `.quit`. Keep the backup in a private folder.
+The backup brings back both the server key and the door
 key from the date of the backup. `server-key.db` beside the live database
 holds only the short form of the current public key. Leave that marker in place
 when you restore the database.
+
+For the planned public relay, see [what a stolen backup can
+expose](plans/open-relay.md#threats).
 
 If you copy files by hand, shut the server down cleanly first. Keep `server.db` and any
 `server.db-wal` file from the same stopped server together. The WAL holds recent
@@ -178,6 +193,7 @@ If the database and marker disagree, the server opens only its local socket.
 Bring back the matching database, or run `new-server-key` locally and give
 devices the fresh line. A server with no marker makes fresh keys, including on
 the first start of this version and after a database-only copy to a new folder.
+If the server already has devices, it logs why they need the new line.
 
 A restore of the whole folder can also bring back the old marker. The server
 cannot detect that rollback. Devices that took the new line refuse the old key.

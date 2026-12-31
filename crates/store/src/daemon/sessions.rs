@@ -51,7 +51,9 @@ const COLUMNS: &str = "id, project, agent, title, state, archived, created, chan
      workspace, newest, settings, start_commit, conversation, \
      EXISTS (SELECT 1 FROM messages WHERE session = sessions.key \
         AND state IN ('sending', 'done', 'unknown')), \
-     deleting, (SELECT id FROM runs WHERE session = sessions.key), new_worktree, project_settings";
+     deleting, (SELECT id FROM runs WHERE session = sessions.key), new_worktree, project_settings,
+     (SELECT count(*) FROM messages WHERE session = sessions.key
+        AND queued_at IS NOT NULL AND state = 'waiting'), queue_paused, queue_version";
 
 /// SQLite and our own words can both be wrong, so there are two kinds of errors.
 fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
@@ -65,6 +67,11 @@ fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
     let run: Option<String> = row.get(16)?;
     let new_worktree = row.get(17)?;
     let project_settings: String = row.get(18)?;
+    let queue = essorun_core::api::QueueSummary {
+        waiting: row.get(19)?,
+        paused: row.get(20)?,
+        version: to_number(row.get(21)?),
+    };
     let build = || {
         Ok(Details {
             info: SessionInfo {
@@ -82,6 +89,7 @@ fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
                 run: run.map(to_id).transpose()?,
                 newest: to_number(newest),
                 settings: from_json(&settings)?,
+                queue,
             },
             project: from_json(&project_settings)?,
             start_commit,

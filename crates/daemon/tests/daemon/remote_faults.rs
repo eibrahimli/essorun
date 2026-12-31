@@ -726,10 +726,22 @@ async fn move_refuses_other_older_and_removed_lists_without_leaving_the_current_
     device.ready(&daemon).await;
     let current = local(&socket, json!("move-source")).await;
     let source = &current["move-source"]["source"];
-    for (destination, reason) in [
-        (other_address, "different signed device list"),
-        (older_address, "older signed device list"),
-        (removed_address, "out of the signed device list"),
+    for (destination, reason, advice) in [
+        (
+            other_address,
+            "different signed device list",
+            "Pair this machine again",
+        ),
+        (
+            older_address,
+            "older signed device list",
+            "Connect the computer with the latest list first",
+        ),
+        (
+            removed_address,
+            "out of the signed device list",
+            "Pair this machine again",
+        ),
     ] {
         assert!(address.same_server(&destination));
         let response = local(
@@ -739,7 +751,7 @@ async fn move_refuses_other_older_and_removed_lists_without_leaving_the_current_
         .await
         .to_string();
         assert!(
-            response.contains(reason) && response.contains("Pair this machine again"),
+            response.contains(reason) && response.contains(advice),
             "{response}"
         );
         let status = local(&socket, json!("status")).await;

@@ -1,6 +1,7 @@
 use essorun_connection::{Client, Error as WireError, Fields, Frame, Kind, Problem};
 use essorun_core::{Refused, members::ServerView};
 use essorun_store::Error as StoreError;
+use tokio::sync::Notify;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
@@ -16,6 +17,8 @@ pub(super) enum Error {
     Server(Problem),
     #[error("{0}")]
     Text(&'static str),
+    #[error("The server move is ready.")]
+    MoveReady,
 }
 
 impl Error {
@@ -36,7 +39,7 @@ impl Error {
     /// Nothing else can work on this connection either.
     pub fn ends_connection(&self) -> bool {
         match self {
-            Self::Wire(_) => true,
+            Self::Wire(_) | Self::MoveReady => true,
             Self::Server(problem) => matches!(
                 problem,
                 Problem::Closed
@@ -59,6 +62,32 @@ pub(super) async fn ask(client: &mut Client, frame: Frame, want: Kind) -> Result
     }
 }
 
+pub(super) struct Peer<'a> {
+    pub client: &'a mut Client,
+    move_ready: Option<&'a Notify>,
+}
+
+impl<'a> Peer<'a> {
+    pub fn new(client: &'a mut Client, move_ready: Option<&'a Notify>) -> Self {
+        Self { client, move_ready }
+    }
+
+    pub async fn ask(&mut self, frame: Frame, want: Kind) -> Result<Vec<u8>, Error> {
+        let answer = ask(self.client, frame, want);
+        if let Some(move_ready) = self.move_ready {
+            // End the wire request as if the socket broke. The caller still
+            // finishes its local work and drains commands before moving.
+            tokio::select! {
+                biased;
+                _ = move_ready.notified() => Err(Error::MoveReady),
+                result = answer => result,
+            }
+        } else {
+            answer.await
+        }
+    }
+}
+
 pub(super) struct Links(Vec<Vec<u8>>);
 
 const LINK_BYTES: usize = essorun_connection::limits::MEMBERSHIP_READ_BYTES;
@@ -74,16 +103,16 @@ impl Links {
         }
     }
 
-    pub async fn read(client: &mut Client, mut after: u64) -> Result<Self, Error> {
+    pub async fn read(peer: &mut Peer<'_>, mut after: u64) -> Result<Self, Error> {
         let mut links = Vec::new();
         let mut left = LINK_BYTES;
         loop {
-            let bytes = ask(
-                client,
-                Frame::new(Kind::Links, after.to_be_bytes().into()),
-                Kind::Data,
-            )
-            .await?;
+            let bytes = peer
+                .ask(
+                    Frame::new(Kind::Links, after.to_be_bytes().into()),
+                    Kind::Data,
+                )
+                .await?;
             left = left
                 .checked_sub(bytes.len())
                 .ok_or(Error::Text(TOO_MANY_LINKS))?;

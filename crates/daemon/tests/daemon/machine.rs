@@ -355,6 +355,7 @@ impl Machine {
 
     pub fn try_to_say(&self, session: &Id, text: &str) -> Reply {
         self.ask(Request::Say {
+            queue: false,
             files: Vec::new(),
             id: Id::random(),
             session: session.clone(),

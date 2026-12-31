@@ -33,7 +33,7 @@ use crate::{
 };
 
 use copies::Copies;
-use wire::{Error, Links, ask};
+use wire::{Error, Links, Peer};
 
 const MOST_WORKING: usize = 32;
 const WAITING_COMMAND_BYTES: usize = 2 * limits::COMMAND;
@@ -195,6 +195,12 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
             }
             Err(error) => Err(error.into()),
         };
+        if matches!(result, Err(Error::MoveReady)) {
+            // The wire request already consumed the notification. Save the
+            // candidate at the top of the loop without waiting for a retry.
+            backoff = Backoff::default();
+            continue;
+        }
         if let Err(error) = result {
             let warning = if matches!(
                 error,
@@ -231,9 +237,10 @@ async fn connected(
     if !matches!(client.role(), Role::Machine | Role::Removed) {
         return Err(Error::Text(UNKNOWN));
     }
-    follow(daemon, client, pairing, true).await?;
-    save_door(daemon, client, pairing, true).await?;
-    let mut copies = Copies::new(daemon, client, &pairing.machine).await?;
+    let mut peer = Peer::new(client, Some(&daemon.remote.move_ready));
+    follow(daemon, &mut peer, pairing, true).await?;
+    save_door(daemon, peer.client, pairing, true).await?;
+    let mut copies = Copies::new(daemon, &mut peer, &pairing.machine).await?;
     loop {
         let counts = |machine: &Id, until| *machine == pairing.machine && until > Instant::now();
         work.arrived.retain(|one| counts(&one.machine, one.until));
@@ -247,12 +254,12 @@ async fn connected(
                     return Ok(());
                 }
             }
-            event = client.receive(), if work.waiting() < MOST_WORKING => {
+            event = peer.client.receive(), if work.waiting() < MOST_WORKING => {
                 let event = event?;
                 match event.kind {
                     Kind::MembersChanged => {
                         // The server also announces the same list on login.
-                        if follow(daemon, client, pairing, true).await? {
+                        if follow(daemon, &mut peer, pairing, true).await? {
                             *backoff = Backoff::default();
                         }
                     }
@@ -262,12 +269,12 @@ async fn connected(
                         }
                     }
                     Kind::InventoryPage => {},
-                    Kind::DoorKey => save_door(daemon, client, pairing, false).await?,
+                    Kind::DoorKey => save_door(daemon, peer.client, pairing, false).await?,
                     _ => return Err(essorun_connection::Error::Invalid.into()),
                 }
             },
             _ = std::future::ready(()), if !work.arrived.is_empty() => {
-                follow(daemon, client, pairing, false).await?;
+                follow(daemon, &mut peer, pairing, false).await?;
                 if let Some(command) = work.arrived.front() {
                     let (route, bytes) = (command.route, command.bytes.clone());
                     work.accept(daemon, pairing, route, &bytes).await?;
@@ -280,15 +287,15 @@ async fn connected(
                 }
             }
             _ = std::future::ready(()), if !work.ready.is_empty() => {
-                follow(daemon, client, pairing, false).await?;
+                follow(daemon, &mut peer, pairing, false).await?;
                 if let Some(answer) = work.ready.front() {
-                    answer.send(daemon, client, pairing).await?;
+                    answer.send(daemon, &mut peer, pairing).await?;
                     work.ready.pop_front();
                     *backoff = Backoff::default();
                 }
             }
             _ = copies.due(&daemon.hub.news) => {
-                if copies.step(daemon, client, pairing).await? {
+                if copies.step(daemon, &mut peer, pairing).await? {
                     *backoff = Backoff::default();
                 }
                 daemon.remote.set_status(&daemon.hub.database, Some(ServerStatus {
@@ -303,11 +310,11 @@ async fn connected(
 
 async fn follow(
     daemon: &Daemon,
-    client: &mut Client,
+    peer: &mut Peer<'_>,
     pairing: &mut Pairing,
     confirm: bool,
 ) -> Result<bool, Error> {
-    let links = Links::read(client, pairing.list.number()).await?;
+    let links = Links::read(peer, pairing.list.number()).await?;
     let followed = pairing.list.follow(&pairing.keys, &links.view(), None);
     let list = match followed {
         Ok(followed) if followed.removed_by.is_none() => followed.list,
@@ -344,7 +351,8 @@ async fn follow(
         let signed = pairing
             .list
             .confirm(&pairing.machine, &pairing.keys.signing);
-        ask(client, Frame::new(Kind::Confirm, signed), Kind::Ok).await?;
+        peer.ask(Frame::new(Kind::Confirm, signed), Kind::Ok)
+            .await?;
     }
     Ok(moved)
 }
@@ -618,7 +626,7 @@ impl Ready {
     async fn send(
         &self,
         daemon: &Daemon,
-        client: &mut Client,
+        peer: &mut Peer<'_>,
         pairing: &Pairing,
     ) -> Result<(), Error> {
         if !pairing
@@ -651,7 +659,7 @@ impl Ready {
         };
         let mut body = self.route.to_vec();
         body.extend(answer.to_bytes());
-        match ask(client, Frame::new(Kind::Answer, body), Kind::Ok).await {
+        match peer.ask(Frame::new(Kind::Answer, body), Kind::Ok).await {
             Ok(_) => {
                 if carries_status {
                     daemon.remote.lost_commands_shown(&daemon.hub).await;

@@ -56,6 +56,231 @@ fn peer(
 }
 
 #[tokio::test]
+async fn a_slow_tcp_result_can_connect_after_another_is_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let good = listener.local_addr().unwrap();
+    let refused = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, good.port()));
+    let (address, tls) = server_address(good.port());
+    let peer = peer(listener, tls, Role::Machine, Duration::ZERO);
+    let key = SigningKey::random();
+    let client = TEST_TCP
+        .scope(
+            vec![(good, Duration::from_millis(1200), None)],
+            Client::connect_with(&address, &key, None, async |_, _| Ok(vec![good, refused])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(client.role(), Role::Machine);
+    peer.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_address_that_cannot_be_used_here_does_not_hide_a_silent_one() {
+    use io::ErrorKind::{
+        AddrNotAvailable, ConnectionRefused, HostUnreachable, NetworkUnreachable, TimedOut,
+    };
+
+    let ipv4 = SocketAddr::from(([192, 0, 2, 1], 443));
+    let ipv6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 443));
+    let (address, _) = server_address(443);
+    let key = SigningKey::random();
+    let silent = (Duration::from_secs(60), None);
+    let fails = |kind| (Duration::ZERO, Some(kind));
+    // `TimedOut` stands for the error of a silent server.
+    for (first, second, shown) in [
+        (silent, fails(NetworkUnreachable), TimedOut),
+        (fails(NetworkUnreachable), silent, TimedOut),
+        (silent, fails(HostUnreachable), TimedOut),
+        (silent, fails(AddrNotAvailable), TimedOut),
+        (silent, fails(ConnectionRefused), ConnectionRefused),
+        (fails(ConnectionRefused), silent, ConnectionRefused),
+        (
+            fails(ConnectionRefused),
+            fails(NetworkUnreachable),
+            ConnectionRefused,
+        ),
+        (
+            fails(NetworkUnreachable),
+            fails(NetworkUnreachable),
+            NetworkUnreachable,
+        ),
+    ] {
+        let dials = vec![(ipv4, first.0, first.1), (ipv6, second.0, second.1)];
+        let result = TEST_TCP
+            .scope(
+                dials,
+                Client::connect_with(&address, &key, None, async |_, _| Ok(vec![ipv4, ipv6])),
+            )
+            .await;
+        let kind = match result {
+            Err(Error::Timeout) => TimedOut,
+            Err(Error::Io(error)) => error.kind(),
+            _ => panic!("no server was there"),
+        };
+        assert_eq!(kind, shown, "{first:?} {second:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lookup_answer_after_five_and_a_half_seconds_reaches_tcp() {
+    let called = SocketAddr::from(([127, 0, 0, 1], 443));
+    let (address, _) = server_address(443);
+    let key = SigningKey::random();
+    let refused = io::ErrorKind::ConnectionRefused;
+    let result = TEST_TCP
+        .scope(
+            vec![(called, Duration::ZERO, Some(refused))],
+            Client::connect_with(&address, &key, None, async |_, _| {
+                sleep(Duration::from_millis(5500)).await;
+                Ok(vec![called])
+            }),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Io(error)) if error.kind() == refused));
+}
+
+#[test]
+fn hanging_lookups_share_a_worker_and_leave_eight_blocking_threads_free() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(8)
+        .build()
+        .unwrap();
+    let gate = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicUsize::new(0));
+    let resolver = crate::resolve::Resolver::default();
+    let (starts, free) = runtime.block_on(async {
+        let fresh = |host| {
+            let (gate, started) = (gate.clone(), started.clone());
+            let resolver = resolver.clone();
+            async move {
+                resolver
+                    .lookup(host, 443, move |_, _| {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        let end = std::time::Instant::now() + Duration::from_secs(30);
+                        while !gate.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Ok(vec![SocketAddr::from(([127, 0, 0, 1], 443))])
+                    })
+                    .await
+            }
+        };
+        let mut lookups = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            lookups.spawn(fresh("relay.example"));
+        }
+        timeout(Duration::from_secs(5), async {
+            while started.load(Ordering::SeqCst) == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut work = tokio::task::JoinSet::new();
+        let (ready, mut reports) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = tokio::sync::watch::channel(false);
+        for _ in 0..8 {
+            let (ready, mut released) = (ready.clone(), released.clone());
+            work.spawn_blocking(move || {
+                let _ = ready.send(());
+                while !*released.borrow_and_update() {
+                    if released.has_changed().is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+        }
+        drop(ready);
+        let free = timeout(Duration::from_secs(5), async {
+            for _ in 0..8 {
+                reports.recv().await.unwrap();
+            }
+        })
+        .await
+        .is_ok();
+        release.send_replace(true);
+        let starts = started.load(Ordering::SeqCst);
+        lookups.spawn(fresh("second.example"));
+        timeout(Duration::from_secs(5), async {
+            while started.load(Ordering::SeqCst) < 2 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fresh("third.example").await.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        lookups.abort_all();
+        (starts, free)
+    });
+    // The test releases its fake worker. No runtime shutdown has to wait for DNS.
+    gate.store(true, Ordering::SeqCst);
+    runtime.shutdown_background();
+    assert_eq!(starts, 1);
+    assert!(free);
+}
+
+#[tokio::test]
+async fn a_late_lookup_is_used_once_then_the_changed_answer_is_seen() {
+    let resolver = crate::resolve::Resolver::default();
+    let first = SocketAddr::from(([127, 0, 0, 1], 7443));
+    let changed = SocketAddr::from(([127, 0, 0, 2], 7443));
+    let (release, wait) = std::sync::mpsc::channel();
+    let (started, listening) = tokio::sync::oneshot::channel();
+    let pending = resolver.lookup("relay.example", 7443, move |_, _| {
+        let _ = started.send(());
+        wait.recv().unwrap();
+        Ok(vec![first])
+    });
+    {
+        tokio::pin!(pending);
+        tokio::select! {
+            _ = &mut pending => panic!("lookup ended before the answer"),
+            ready = listening => ready.unwrap(),
+        }
+    }
+    release.send(()).unwrap();
+    assert_eq!(
+        resolver
+            .lookup("relay.example", 7443, |_, _| panic!("late answer was lost"))
+            .await
+            .unwrap(),
+        [first]
+    );
+    assert_eq!(
+        resolver
+            .lookup("relay.example", 7443, move |_, _| Ok(vec![changed]))
+            .await
+            .unwrap(),
+        [changed]
+    );
+    assert!(
+        resolver
+            .lookup("relay.example", 7443, |_, _| Err(io::Error::from(
+                io::ErrorKind::NotFound
+            )))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        resolver
+            .lookup("relay.example", 7443, move |_, _| Ok(vec![first]))
+            .await
+            .unwrap(),
+        [first]
+    );
+}
+
+#[tokio::test]
 async fn a_delayed_login_works_with_a_single_number_or_with_an_alternative() {
     for alternatives in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -141,6 +366,44 @@ async fn a_version_answer_ends_the_search_before_the_next_candidate() {
         } else {
             assert!(matches!(result, Err(Error::OlderClient)));
         }
+        peer.await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), other.accept())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_locked_login_refusal_ends_the_address_search() {
+    for problem in [None, Some(Problem::Busy), Some(Problem::Removed)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = listener.local_addr().unwrap();
+        let other = TcpListener::bind(("::1", first.port())).await.unwrap();
+        let candidates = vec![first, other.local_addr().unwrap()];
+        let (address, tls) = server_address(first.port());
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tls.accept(stream).await.unwrap();
+            let hello = [&login::VERSION.to_be_bytes()[..], &[7; 32]].concat();
+            write(&mut stream, &Frame::new(Kind::Challenge, hello))
+                .await
+                .unwrap();
+            let proof = Reader::new(&mut stream).read(State::Small).await.unwrap();
+            assert_eq!(proof.kind, Kind::Proof);
+            if let Some(problem) = problem {
+                write(&mut stream, &Frame::problem(problem)).await.unwrap();
+            }
+        });
+        let key = SigningKey::random();
+        let result = Client::connect_with(&address, &key, None, async |_, _| Ok(candidates)).await;
+        assert!(matches!(
+            (problem, result),
+            (None, Err(Error::LoginRefused))
+                | (Some(Problem::Busy), Err(Error::LoginProblem(Problem::Busy)))
+                | (Some(Problem::Removed), Err(Error::RemovalNotice))
+        ));
         peer.await.unwrap();
         assert!(
             timeout(Duration::from_millis(50), other.accept())

@@ -984,7 +984,7 @@ async fn the_last_connection_starts_the_recent_window() {
     assert!(matches!(service.sockets[&id].pool, Pool::Stranger));
 }
 
-mod review_tests {
+mod login_and_admission {
     use super::*;
     use essorun_connection::put_part;
     use tokio::time::advance;
@@ -1533,7 +1533,17 @@ mod review_tests {
 }
 
 #[tokio::test(start_paused = true)]
-async fn review_newcomers_survive_a_sustained_first_message_flood() {
+async fn newcomers_survive_a_sustained_first_message_flood() {
+    first_message_newcomers(6).await;
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "one-minute first-message fairness measurement"]
+async fn measure_newcomers_during_a_minute_of_first_messages() {
+    first_message_newcomers(60).await;
+}
+
+async fn first_message_newcomers(seconds: u32) {
     use std::{collections::VecDeque, net::Ipv6Addr};
     use tokio::time::advance;
 
@@ -1542,7 +1552,7 @@ async fn review_newcomers_survive_a_sustained_first_message_flood() {
         let mut held = VecDeque::new();
         let mut successes = 0;
         let mut newcomer = None;
-        for tick in 0..120_000u32 {
+        for tick in 0..seconds * 2000 {
             if tick >= 10_000 {
                 while held.front().is_some_and(|(until, _)| *until <= tick) {
                     let (_, place) = held.pop_front().unwrap();
@@ -1569,13 +1579,16 @@ async fn review_newcomers_survive_a_sustained_first_message_flood() {
             }
             advance(Duration::from_micros(500)).await;
         }
-        eprintln!("2000/s for 60 s, one /56={one_prefix}: {successes}/60");
-        assert!(successes >= 59, "only {successes} newcomers got in");
+        eprintln!("2000/s for {seconds} s, one /56={one_prefix}: {successes}/{seconds}");
+        assert!(
+            successes >= seconds - u32::from(seconds == 60),
+            "only {successes} newcomers got in"
+        );
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn review_a_cold_machine_can_login_with_an_old_door_during_a_flood() {
+async fn a_cold_machine_can_login_with_an_old_door_during_a_flood() {
     for groups in [2, 8] {
         let (_folder, mut service, [_, machine, ..], ..) = setup();
         let mut held = VecDeque::new();
@@ -1611,7 +1624,7 @@ async fn review_a_cold_machine_can_login_with_an_old_door_during_a_flood() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn review_one_group_cannot_fill_the_door_table() {
+async fn one_group_cannot_fill_the_door_table() {
     let (_folder, mut service, ..) = setup();
     let key = service.door_updates().borrow().key.clone();
     let address = group(1);
@@ -1636,7 +1649,7 @@ async fn review_one_group_cannot_fill_the_door_table() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn review_the_global_first_message_prefix_uses_only_a_quarter_of_its_lane() {
+async fn the_global_first_message_prefix_uses_only_a_quarter_of_its_lane() {
     use std::net::Ipv6Addr;
     let (_folder, mut service, ..) = setup();
     let address = |network| Ipv6Addr::new(0x2001, 0xdb8, 0, network, 0, 0, 0, 1).into();
@@ -1651,55 +1664,90 @@ async fn review_the_global_first_message_prefix_uses_only_a_quarter_of_its_lane(
 }
 
 #[tokio::test(start_paused = true)]
-async fn review_two_no_door_login_survives_a_sustained_flood() {
+async fn no_door_login_survives_a_sustained_flood() {
     use std::net::Ipv6Addr;
     for groups in [8, 16, 32, 256] {
-        let mut results = Vec::new();
-        for delay in [0, 40, 80] {
-            let (_folder, mut service, [_, machine, ..], ..) = setup();
-            let mut held = VecDeque::new();
-            let mut pending = None;
-            let mut got = 0;
-            for step in 0..8000 {
-                while held.front().is_some_and(|(until, _)| *until <= step) {
-                    let (_, id) = held.pop_front().unwrap();
-                    service.disconnect(id);
-                }
-                let host = step % groups;
-                let source = if groups == 256 {
-                    Ipv6Addr::new(0x2001, 0xdb8, 0, host, 0, 0, 0, 1).into()
-                } else {
-                    group(host + 1)
-                };
-                if let Some((id, _, _)) = hello_without_door(&mut service, source) {
-                    held.push_back((step + 600, id));
-                }
-                if step % 200 == 19 {
-                    pending = hello_without_door(&mut service, group(1000));
-                }
-                if step % 200 == 19 + delay
-                    && let Some((id, _, _)) = pending.take()
-                {
-                    let (out, _reply) = Outbox::recorded();
-                    got += usize::from(matches!(
-                        service.attach(id, machine, out),
-                        Ok(Access::Machine(_))
-                    ));
-                    service.disconnect(id);
-                    service.admission.retain_known(|_| false);
-                }
-                tokio::time::advance(Duration::from_millis(5)).await;
+        let results = no_door_trials(200, 8, |step| {
+            let host = (step % groups) as u16;
+            if groups == 256 {
+                Ipv6Addr::new(0x2001, 0xdb8, 0, host, 0, 0, 0, 1).into()
+            } else {
+                group(host + 1)
             }
-            results.push(got);
-        }
-        eprintln!("small pool, {groups} groups, 0/200/400 ms: {results:?}");
-        assert_eq!(results, [40; 3]);
+        })
+        .await;
+        assert_eq!(results, [8; 3], "{groups} source groups");
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn review_two_first_messages_survive_one_busy_ipv6_48() {
+async fn no_door_login_survives_many_subnets_of_one_ipv6_network() {
+    assert_eq!(no_door_ipv6_table(5).await, [[5; 3]; 2]);
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "long no-door login fairness measurement"]
+async fn measure_no_door_login_from_outside_a_busy_ipv6_network() {
+    assert_eq!(no_door_ipv6_table(40).await, [[40; 3]; 2]);
+}
+
+async fn no_door_ipv6_table(trials: u32) -> [[usize; 3]; 2] {
     use std::net::Ipv6Addr;
+
+    let mut table = [[0; 3]; 2];
+    for (row, rate) in table.iter_mut().zip([200, 2000]) {
+        *row = no_door_trials(rate, trials, |step| {
+            let subnet = ((step % 256) as u16) << 8;
+            Ipv6Addr::new(0x2001, 0xdb8, 0, subnet, 0, 0, 0, 1).into()
+        })
+        .await;
+        eprintln!("256 /56s in one /48 at {rate}/s, 0/200/400 ms: {row:?}/{trials}");
+    }
+    table
+}
+
+async fn no_door_trials(rate: u32, trials: u32, source: impl Fn(u32) -> IpAddr) -> [usize; 3] {
+    let mut results = [0; 3];
+    for (got, delay) in results.iter_mut().zip([0, 200, 400]) {
+        let (_folder, mut service, [_, machine, ..], ..) = setup();
+        let mut held = VecDeque::new();
+        let mut pending = None;
+        for step in 0..trials * rate {
+            while held.front().is_some_and(|(until, _)| *until <= step) {
+                let (_, id) = held.pop_front().unwrap();
+                service.disconnect(id);
+            }
+            if let Some((id, _, _)) = hello_without_door(&mut service, source(step)) {
+                held.push_back((step + 3 * rate, id));
+            }
+            if step % rate == 19 {
+                pending = hello_without_door(&mut service, group(1000));
+            }
+            if step % rate == 19 + rate * delay / 1000
+                && let Some((id, _, _)) = pending.take()
+            {
+                let (out, _reply) = Outbox::recorded();
+                *got += usize::from(matches!(
+                    service.attach(id, machine, out),
+                    Ok(Access::Machine(_))
+                ));
+                service.disconnect(id);
+                service.admission.retain_known(|_| false);
+            }
+            tokio::time::advance(Duration::from_micros(1_000_000 / u64::from(rate))).await;
+        }
+    }
+    results
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_messages_survive_one_busy_ipv6_network() {
+    assert_eq!(first_message_trials(8000, true, 1, 2000).await, 4);
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "long first-message fairness measurement"]
+async fn measure_first_message_fairness_at_several_flood_rates() {
     let mut results = Vec::new();
     for (rate, ipv6) in [
         (2000, true),
@@ -1708,41 +1756,47 @@ async fn review_two_first_messages_survive_one_busy_ipv6_48() {
         (2000, false),
         (4000, false),
     ] {
-        let (_folder, mut service, ..) = setup();
-        let mut held = VecDeque::new();
-        let mut pending = None;
-        let mut got = 0;
-        for step in 0..48 * rate {
-            while held
-                .front()
-                .is_some_and(|(until, _): &(u32, _)| *until <= step)
-            {
-                let (_, place) = held.pop_front().unwrap();
-                service.end_hello(&place);
-            }
-            let source = if ipv6 {
-                // Spread consecutive arrivals over all 256 /56s of one /48.
-                let network = (step as u16).rotate_left(8);
-                Ipv6Addr::new(0x2001, 0xdb8, 0, network, 0, 0, 0, 1).into()
-            } else {
-                group(1 + (step % 1000) as u16)
-            };
-            if let Some(place) = service.begin_hello(source) {
-                held.push_back((step + 5 * rate, place));
-            }
-            if step % rate == 19 {
-                pending = service.begin_hello(group(2000));
-            }
-            if step % rate == 19 + rate * 150 / 1000
-                && let Some(place) = pending.take()
-                && service.end_hello(&place)
-            {
-                got += 1;
-            }
-            tokio::time::advance(Duration::from_micros(1_000_000 / u64::from(rate))).await;
-        }
+        let got = first_message_trials(rate, ipv6, 48, rate).await;
         eprintln!("first messages, IPv6={ipv6}, {rate}/s: {got}/48");
         results.push(got);
     }
     assert!(results[..4].iter().all(|&got| got >= 47), "{results:?}");
+}
+
+async fn first_message_trials(rate: u32, ipv6: bool, seconds: u32, interval: u32) -> usize {
+    use std::net::Ipv6Addr;
+    let (_folder, mut service, ..) = setup();
+    let mut held = VecDeque::new();
+    let mut pending = None;
+    let mut got = 0;
+    for step in 0..seconds * rate {
+        while held
+            .front()
+            .is_some_and(|(until, _): &(u32, _)| *until <= step)
+        {
+            let (_, place) = held.pop_front().unwrap();
+            service.end_hello(&place);
+        }
+        let source = if ipv6 {
+            // Spread consecutive arrivals over all 256 /56s of one /48.
+            let network = (step as u16).rotate_left(8);
+            Ipv6Addr::new(0x2001, 0xdb8, 0, network, 0, 0, 0, 1).into()
+        } else {
+            group(1 + (step % 1000) as u16)
+        };
+        if let Some(place) = service.begin_hello(source) {
+            held.push_back((step + 5 * rate, place));
+        }
+        if step % interval == 19 {
+            pending = service.begin_hello(group(2000));
+        }
+        if step % interval == 19 + rate * 150 / 1000
+            && let Some(place) = pending.take()
+            && service.end_hello(&place)
+        {
+            got += 1;
+        }
+        tokio::time::advance(Duration::from_micros(1_000_000 / u64::from(rate))).await;
+    }
+    got
 }

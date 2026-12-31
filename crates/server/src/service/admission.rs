@@ -54,6 +54,12 @@ pub(super) fn wide_group(group: IpAddr) -> IpAddr {
     global_prefix(group).map_or(group, IpAddr::V6)
 }
 
+pub(super) fn network_group(group: IpAddr) -> IpAddr {
+    global_prefix(group).map_or(group, |ip| {
+        Ipv6Addr::from(u128::from(ip) & (u128::MAX << 80)).into()
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pool {
     Stranger,
@@ -87,7 +93,7 @@ impl Socket {
     pub(super) fn place_group(&self) -> IpAddr {
         match self.pool {
             Pool::Recent(_) | Pool::NoDoor(true) => self.address,
-            Pool::NoDoor(false) => wide_group(self.group),
+            Pool::NoDoor(false) => network_group(self.group),
             _ => self.group,
         }
     }
@@ -522,7 +528,7 @@ mod tests {
 #[cfg(test)]
 #[test]
 #[ignore = "release measurement of a full address table"]
-fn review_two_address_churn_cost() {
+fn measure_address_churn_with_a_full_table() {
     let now = Instant::now();
     let mut admission = Admission::new();
     let started = std::time::Instant::now();

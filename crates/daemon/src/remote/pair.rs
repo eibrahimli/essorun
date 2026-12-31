@@ -19,7 +19,7 @@ use tokio::{
 
 use super::{
     Remote,
-    wire::{Error, Links, ask},
+    wire::{Error, Links, Peer, ask},
 };
 use crate::{daemon::other, database::Database};
 
@@ -171,7 +171,7 @@ impl Remote {
             attempt.open(bytes)?.user_agreed()
         };
         let mut client = super::connect(&attempt.server, &attempt.keys.signing).await?;
-        let links = Links::read(&mut client, 0).await?;
+        let links = Links::read(&mut Peer::new(&mut client, None), 0).await?;
         let list = welcome.join(&attempt.keys, &links.view(), None)?.list;
         let mut pending = self.pending.lock().await;
         if !pending

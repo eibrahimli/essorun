@@ -493,28 +493,69 @@ async fn approve_start(
 }
 
 #[tokio::test]
-async fn review_new_start_uses_the_saved_list_after_a_backup_and_door_change() {
+async fn new_start_uses_the_saved_list_after_a_backup_and_door_change() {
     recover_backup(false, AfterBackup::NewStart).await;
 }
 
 #[tokio::test]
-async fn review_new_start_uses_the_saved_list_with_a_pre_tls_backup() {
+async fn new_start_uses_the_saved_list_with_a_pre_tls_backup() {
     recover_backup(true, AfterBackup::NewStart).await;
 }
 
 #[tokio::test]
-async fn review_a_computer_added_after_the_backup_can_start_again() {
+async fn a_computer_added_after_the_backup_can_start_again() {
     recover_backup(false, AfterBackup::AddedComputer).await;
 }
 
 #[tokio::test]
-async fn review_words_do_not_replace_a_newer_local_list() {
+async fn words_do_not_replace_a_newer_local_list() {
     recover_backup(false, AfterBackup::Words).await;
 }
 
 #[tokio::test]
-async fn review_two_words_from_an_older_chain_leave_keys_behind() {
+async fn words_from_an_older_chain_leave_keys_behind() {
     recover_backup(false, AfterBackup::EarlierChain).await;
+}
+
+#[tokio::test]
+async fn newer_words_keep_the_older_saved_main_key_without_advice() {
+    #[cfg(target_os = "macos")]
+    let (_keychain, _scope) = isolated_keychain();
+    let server_folder = tempdir().unwrap();
+    let old_folder = tempdir().unwrap();
+    let new_folder = tempdir().unwrap();
+    let server = Server::bind(Config::for_tests(server_folder.path()))
+        .await
+        .unwrap();
+    let address = server.address().unwrap();
+    let running = tokio::spawn(server.run());
+    let name = Name::new("Office").unwrap();
+    let mut old = Computer::open(old_folder.path()).unwrap();
+    let mut new = Computer::open(new_folder.path()).unwrap();
+
+    let mut terminal = admin(server_folder.path(), "first-start\n").await;
+    let draft = old
+        .prepare_start(&address, name.clone(), StartMode::First)
+        .await
+        .unwrap();
+    approve_start(&mut old, &mut terminal, draft).await;
+    add_computer(&mut old, &mut new, &address).await;
+
+    let mut terminal = admin(server_folder.path(), "new-start\n").await;
+    let draft = new
+        .prepare_start(&address, name.clone(), StartMode::Again)
+        .await
+        .unwrap();
+    let newer_words = approve_start(&mut new, &mut terminal, draft).await;
+
+    let _terminal = admin(server_folder.path(), "new-start\n").await;
+    let draft = old
+        .prepare_start(&address, name, StartMode::WithWords(&newer_words))
+        .await
+        .unwrap();
+    assert!(draft.source_complete());
+    assert!(!draft.saved_history_preferred());
+    running.abort();
 }
 
 #[derive(Clone, Copy)]
@@ -670,7 +711,7 @@ async fn recover_backup(legacy: bool, after: AfterBackup) {
 }
 
 #[tokio::test]
-async fn review_pairing_keeps_its_offer_when_the_door_key_changes() {
+async fn pairing_keeps_its_offer_when_the_door_key_changes() {
     #[cfg(target_os = "macos")]
     let (_keychain, _scope) = isolated_keychain();
     use essorun_core::devices::Kind;
@@ -711,7 +752,7 @@ async fn review_pairing_keeps_its_offer_when_the_door_key_changes() {
 }
 
 #[tokio::test]
-async fn review_a_start_interrupted_by_rotation_can_use_the_new_line() {
+async fn a_start_interrupted_by_rotation_can_use_the_new_line() {
     #[cfg(target_os = "macos")]
     let (_keychain, _scope) = isolated_keychain();
 

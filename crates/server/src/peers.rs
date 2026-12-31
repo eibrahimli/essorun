@@ -588,7 +588,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn review_two_talk_buffers_at_most_one_application_record() {
+    async fn talk_buffers_at_most_one_application_record() {
         use std::io::Write;
         use tokio::net::TcpListener;
 
@@ -747,7 +747,7 @@ mod rate_tests {
     }
 
     #[tokio::test]
-    async fn review_the_writer_is_fenced_after_membership_removal() {
+    async fn the_writer_is_fenced_after_membership_removal() {
         use essorun_core::devices::Edit;
         let folder = tempfile::tempdir().unwrap();
         let owner = DeviceKeys::random();

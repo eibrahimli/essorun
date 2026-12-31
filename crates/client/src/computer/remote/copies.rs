@@ -621,7 +621,7 @@ impl RemoteMachine {
 #[derive(Debug)]
 pub enum RemoteEvent {
     Copy(Box<SessionCopy>),
-    Reconnecting,
+    Reconnecting(Option<String>),
     Reconnected,
 }
 
@@ -638,13 +638,32 @@ impl Following {
     async fn run(mut self, send: Feed) {
         let mut retry = essorun_connection::Backoff::default();
         let mut reconnecting = false;
+        let mut explained_refusal = false;
         loop {
             match self.connected(&send, &mut retry, &mut reconnecting).await {
                 Ok(()) => return,
                 Err(Error::NotSent(
-                    Failure::Offline(_) | Failure::NoAnswer(_) | Failure::Lookup(_),
+                    failure @ (Failure::Offline(_) | Failure::NoAnswer(_) | Failure::Lookup(_)),
                 )) => {
-                    if !reconnecting && send.send(Ok(RemoteEvent::Reconnecting)).await.is_err() {
+                    let reason = match &failure {
+                        Failure::Offline(cause)
+                            if !explained_refusal
+                                && matches!(
+                                    cause.get_ref().and_then(|error| error.downcast_ref()),
+                                    Some(essorun_connection::Error::LoginRefused)
+                                ) =>
+                        {
+                            Some(cause.to_string())
+                        }
+                        _ => None,
+                    };
+                    explained_refusal |= reason.is_some();
+                    if (!reconnecting || reason.is_some())
+                        && send
+                            .send(Ok(RemoteEvent::Reconnecting(reason)))
+                            .await
+                            .is_err()
+                    {
                         return;
                     }
                     reconnecting = true;
@@ -797,7 +816,7 @@ impl RemoteFollow {
         loop {
             match self.next_event().await? {
                 Ok(RemoteEvent::Copy(copy)) => return Some(Ok(*copy)),
-                Ok(RemoteEvent::Reconnecting | RemoteEvent::Reconnected) => {}
+                Ok(RemoteEvent::Reconnecting(_) | RemoteEvent::Reconnected) => {}
                 Err(error) => return Some(Err(error)),
             }
         }

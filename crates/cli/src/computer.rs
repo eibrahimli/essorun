@@ -113,16 +113,16 @@ pub(crate) async fn move_to(line: &Line, supplied: Option<ServerAddress>) -> Res
             }
             Err(error) => {
                 screen::error(&format!("The computer profile did not move. {error}"));
-                if matches!(
-                    error,
-                    Error::Removed
-                        | Error::RemovalNotice(_)
-                        | Error::DifferentList
-                        | Error::Refused(Refused::Older)
-                ) {
-                    screen::error(
-                        "Pair this computer again with essorun setup --server '<line>' --join.",
-                    );
+                match error {
+                    Error::Refused(Refused::Older) => screen::error(
+                        "Connect the computer with the latest list first, or make a new start from it with essorun setup --new-start.",
+                    ),
+                    Error::Removed | Error::RemovalNotice(_) | Error::DifferentList => {
+                        screen::error(
+                            "Pair this computer again with essorun setup --server '<line>' --join.",
+                        )
+                    }
+                    _ => {}
                 }
                 incomplete = true;
             }
@@ -159,7 +159,8 @@ pub async fn setup(args: Setup) -> Result<()> {
     if args.join && computer.confirming_join(&server) {
         if let Err(error) = computer.resume_join_confirmation(&server).await {
             return Err(Trouble::text(format!(
-                "{error}. To forget the saved confirmation, run essorun forget-pending"
+                "{} To forget the saved confirmation, run essorun forget-pending.",
+                crate::sentence(&error.to_string())
             )));
         }
         screen::line("This computer is paired.");
@@ -211,9 +212,15 @@ pub async fn setup(args: Setup) -> Result<()> {
         let same_list = review.same_list();
         let restarting = args.new_start || args.with_words;
         let prompt = if restarting && !old.same_server(&server) {
-            format!(
-                "This computer will leave {old} and start again at {server} with its saved keys. Type yes to continue. "
-            )
+            if old.without_keys() == server.without_keys() {
+                format!(
+                    "The server at {server} has a different key now. Use this computer's saved keys to start again? Type yes to continue. "
+                )
+            } else {
+                format!(
+                    "This computer will leave {old} and start again at {server} with its saved keys. Type yes to continue. "
+                )
+            }
         } else if same_list && review.older() {
             "This server shows an older copy of your signed list. Keep your saved list and use this address? Type yes to continue. ".into()
         } else if same_list {
@@ -766,8 +773,11 @@ pub(crate) fn server_line(supplied: Option<ServerAddress>) -> Result<ServerAddre
             } else {
                 line
             };
-            line.parse().map_err(|error| {
-                Trouble::text(format!("{error} Paste the full server line on one line."))
+            line.parse::<ServerAddress>().map_err(|error| {
+                Trouble::text(format!(
+                    "{} Paste the full server line on one line.",
+                    crate::sentence(&error.to_string())
+                ))
             })?
         }
     };

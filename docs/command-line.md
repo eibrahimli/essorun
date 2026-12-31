@@ -96,6 +96,9 @@ with `list` and `open` to read them, including after getting back in with
 recovery words. If a new pairing uses the same name, use the old ID.
 
 Use `--file` on a remote `start` or `say` as you would on this machine.
+If the server cannot be reached or its session list does not answer, `say`
+can still save a text message when given the full session ID. A shortened ID
+or a message with files needs the server's session list.
 Essorun keeps the text and files of a saved request in its private folder.
 If it gives you a saved ID, use `essorun --machine <name> retry-saved <id>`
 to send that same request. Check the session or job first if Essorun says
@@ -169,7 +172,9 @@ and type `yes`.
 
 The machine checks the server key and the signed device list before saving
 the line. A successful move keeps the pairing, history and waiting copies.
-If the list is different or older, or the machine was removed, pair it again.
+If the list is different or the machine was removed, pair it again.
+If the server has an older list, connect the computer with the latest list
+first, or make a new start from that computer with `essorun setup --new-start`.
 This command also works for an old saved address that had no keys.
 
 If a computer profile is saved in the same Essorun folder, `move` checks and
@@ -228,6 +233,9 @@ essorun open 4f7a
 | You want to | Command |
 | --- | --- |
 | Send another message | `essorun say 4f7a "Add a test too"` |
+| Let a message wait while the agent works | `essorun say 4f7a --queue "Add a test too"` |
+| See the queue | `essorun queue 4f7a` |
+| Take a message back | `essorun queue 4f7a --take-back s3q1tw` |
 | Answer question 12 with choice 1 | `essorun answer 4f7a 12 1` |
 | Stop what the agent does now | `essorun cancel 4f7a` |
 | Send the messages that still wait | `essorun continue 4f7a` |
@@ -236,10 +244,22 @@ essorun open 4f7a
 | Remove a session for good | `essorun delete 4f7a` |
 
 - `open` shows the number of each question, so that you never answer one that you did not read.
-- While the agent works, it takes no new message. Wait for its answer, or stop it with `cancel`.
+- While the agent works, use `say --queue` to save a follow-up. A plain `say` is refused while the agent is busy.
 - Sometimes a message could not be sent, for example because the agent did not start. Then it waits, and the conversation says so. It goes to the agent before your next message. `continue` sends it at once, and `cancel` drops it.
 - `rename` changes the name shown in Essorun. The Git branch and folder keep their names.
 - `delete` removes the conversation and tries to remove the agent's copy. In a separate worktree it also removes the folder and branch, after checking for unmerged work. Use `--anyway` to confirm that loss. For a session in the project's folder, the folder, branch and changes stay in place. [Codex can keep old text](open-questions.md) in unused parts of its database files for a while.
+
+### Messages that wait in a queue
+
+Essorun refuses a new queued message when 50 are already waiting. The daemon sends one at a time after a good turn. If the agent is already at rest and the queue is open, it sends the message right away. The history shows each queued message when the daemon first takes it for sending. A message that comes back into the queue stays visible in the history.
+
+A stop, failure, or abnormal end pauses the queue. The queue also pauses if a turn ends with a permission request that could not be saved. A restart pauses queues with waiting messages and keeps interrupted runs paused. A plain `say`, a late Yes, or a job retry clears an empty pause when it starts new work, unless the run is interrupted. A queued `say` at rest still waits if the queue is paused.
+
+Use `continue` to unpause a queue with waiting messages. For a stopped job, Continue goes on with the run. Queued messages wait until the entire run finishes, including checks and publishing. After a run fails, Continue sends the queue as a conversation. Use `job retry` to repeat the run.
+
+`cancel` at rest removes the queued messages for good and names their beginnings in the history. A second `cancel` leaves the queue in place while the stop is being saved and for two seconds after it is saved. Use `queue --take-back` to get a single waiting message back before removing the queue.
+
+`queue --take-back` prints the text and the names of its files. Send it again with `say --queue` to place it at the end. Use `--file` to attach the files again. Both forms of `queue` accept `--json`. On another computer, use `--machine`. If a take-back reply is lost, `retry-saved` with its saved ID can recover the text and file list for one day.
 
 ### Answer after the agent has finished
 
@@ -247,8 +267,8 @@ If the agent finishes its turn with a question open, the session still shows **N
 
 - You can answer on another computer with `--machine`. If the result is uncertain, use the saved ID with `retry-saved`. The session history shows the recorded choice.
 - If you allow it, Essorun asks the agent to try the work again if it still needs to. If the agent asks for the same permission during that reply, Essorun gives your answer once. The history shows the message and the automatic answer. If Essorun restarts after saving the retry message, any questions in that reply go to you.
-- If you refuse it, Essorun saves the answer without starting the agent. When several questions wait, you can answer them in any order. Essorun sends one message after the last answer if you allowed anything.
-- A new message closes the questions as unanswered and goes to the agent. `cancel` also closes them. `continue` leaves them open and asks you to answer. Archiving hides the session and keeps its questions. Deleting the session removes them with the history.
+- If you refuse it, Essorun saves the answer. When several questions wait, you can answer them in any order. After the last answer, Essorun sends a retry if you allowed anything, then the open queue can go on.
+- A plain `say` closes the questions as unanswered and goes to the agent. A queued message waits. `cancel` also closes them. `continue` leaves them open and asks you to answer. Archiving hides the session and keeps its questions. Deleting the session removes them with the history.
 
 ### Attach pictures and files
 
@@ -261,7 +281,7 @@ Use `--file` once for each attachment. From an open conversation, run `essorun s
 
 A message can carry up to 10 files and 20 MB in total. PNG, JPEG, WebP and GIF pictures can have up to 3.5 MB each, 14 MB together and 2000 pixels on the longer side. The command-line tool checks every file before uploading and leaves resizing to you. If you use `--repeat`, give the same files in the same order.
 
-The history shows each attachment's name, kind and size. Essorun keeps the files until you delete the session. An agent that accepts pictures gets them directly. For other attachments, the agent gets a link to a read-only file outside the workspace.
+The history shows each attachment's name, kind and size. Essorun keeps files sent to the agent until you delete the session. When Cancel drops a queued message that never entered the history, Essorun removes its stored text and any unused files after a day. An agent that accepts pictures gets them directly. For other attachments, the agent gets a link to a read-only file outside the workspace.
 
 ## Plan a job
 
@@ -279,7 +299,7 @@ essorun runs nightly
 - **`--check`** runs the check command of the project when the agent is done. It runs in the workspace, so it can pass because of a file that is not in the commit. When it fails, the agent tries to repair its work. After three failed checks the run has failed, and its work is still committed.
 - When the agent changed nothing, there is no check, no commit and no pull request.
 - The agent can ask you something, as in every session. Then the run waits for your answer.
-- A run with a late question waits before it checks, commits or opens a pull request. After a late Yes, the agent goes on in the same run. If all the late answers are No, the run takes its next step. A new message or `cancel` stops the run until you use `continue`.
+- A run with a late question waits before it checks, commits or opens a pull request. After a late Yes, the agent goes on in the same run. If all the late answers are No, the run takes its next step. A plain `say` or `cancel` stops the run until you use `continue`. A queued message waits for the whole run.
 
 | You want to | Command |
 | --- | --- |

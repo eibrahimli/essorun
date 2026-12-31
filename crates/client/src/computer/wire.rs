@@ -11,12 +11,30 @@ const MEMBERS_BYTES: usize = 32 * 1024 * 1024;
 
 #[cfg(test)]
 tokio::task_local! { pub(super) static TEST_RELAY: std::net::SocketAddr; }
+#[cfg(test)]
+tokio::task_local! { pub(super) static TEST_LOOKUP: Option<std::net::SocketAddr>; }
 
 pub(super) async fn connect(
     address: &ServerAddress,
     signing: &SigningKey,
 ) -> Result<Client, Error> {
     async {
+        #[cfg(test)]
+        if let Some((name, _)) = address.host_name()
+            && let Ok(answer) = TEST_LOOKUP.try_with(|answer| *answer)
+        {
+            let (pin, door) = address.require_keys()?;
+            return match answer {
+                Some(socket) => {
+                    Client::connect(
+                        ServerAddress::from(socket).with_keys(*pin, door.clone()),
+                        signing,
+                    )
+                    .await
+                }
+                None => Err(essorun_connection::Error::Lookup { name: name.into() }),
+            };
+        }
         #[cfg(test)]
         if let Ok(relay) = TEST_RELAY.try_with(|relay| *relay) {
             return Client::connect_through(address, relay, signing).await;

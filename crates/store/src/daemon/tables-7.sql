@@ -1,0 +1,1 @@
+ALTER TABLE remote_pairing ADD COLUMN door_revision INTEGER NOT NULL DEFAULT 0;

@@ -54,6 +54,7 @@ pub mod door;
 pub mod limits;
 pub mod login;
 mod news;
+mod resolve;
 pub mod tls;
 
 use std::io;

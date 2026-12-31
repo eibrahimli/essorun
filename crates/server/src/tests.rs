@@ -1131,6 +1131,7 @@ async fn a_slow_machine_does_not_hold_up_other_clients_and_is_fenced_on_removal(
             sent: Moment::now(),
             lifetime_seconds: 600,
             request: Request::Say {
+                queue: false,
                 files: Vec::new(),
                 id: Id::random(),
                 session: Id::random(),
@@ -1382,6 +1383,56 @@ fn snapshot(old: &Path, new: &Path) {
     let from = rusqlite::Connection::open(old.join("server.db")).unwrap();
     from.execute("VACUUM INTO ?1", [new.join("server.db").to_str().unwrap()])
         .unwrap();
+}
+
+#[tokio::test]
+async fn fresh_keys_are_announced_only_if_the_server_already_has_devices() {
+    let empty = private_folder();
+    let _empty = ChildServer::start(empty.path(), "").await;
+    let log = |folder: &Path| fs::read_to_string(folder.join("fixture.log")).unwrap();
+    assert!(!log(empty.path()).contains("devices need the new server line"));
+
+    let mut setup = repairs::setup().await;
+    setup.running.task.abort();
+    let _ = (&mut setup.running.task).await;
+    let restored = private_folder();
+    snapshot(setup.folder.path(), restored.path());
+    let child = ChildServer::start(restored.path(), "").await;
+    assert!(!child.1.same_server(&setup.running.address));
+    let logs = log(restored.path());
+    assert_eq!(
+        logs.lines()
+            .filter(|line| line.contains("server-key.db")
+                && line.contains("devices need the new server line"))
+            .count(),
+        1,
+        "{logs}"
+    );
+}
+
+#[tokio::test]
+async fn an_open_sqlite_writer_is_named_when_key_replacement_is_refused() {
+    let area = private_folder();
+    let child = ChildServer::start(area.path(), "").await;
+    // The local command runs in the server process, while this SQLite
+    // connection holds the write lock in the test process.
+    let blocker = rusqlite::Connection::open(area.path().join("server.db")).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut local = admin(area.path(), "new-server-key").await;
+    assert!(line(&mut local).await.contains("Every device and machine"));
+    assert!(line(&mut local).await.starts_with("Type yes"));
+    local.get_mut().write_all(b"yes\n").await.unwrap();
+    let response = line(&mut local).await;
+    assert!(
+        response.contains("sqlite3") && response.contains("server.db"),
+        "{response}"
+    );
+    blocker.execute_batch("ROLLBACK").unwrap();
+    assert!(
+        Client::connect(child.1.clone(), &SigningKey::random())
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -1833,6 +1884,7 @@ async fn readable_content_is_absent_from_wire_database_side_files_and_log() {
         sent: Moment::now(),
         lifetime_seconds: 600,
         request: Request::Say {
+            queue: false,
             files: Vec::new(),
             id: Id::random(),
             session: session.clone(),
@@ -2275,7 +2327,7 @@ mod second_review;
 mod third_review;
 
 #[tokio::test]
-async fn review_a_stale_line_gets_a_login_refusal_and_a_status_count() {
+async fn a_stale_line_gets_a_login_refusal_and_a_status_count() {
     let folder = private_folder();
     let running = Running::start(folder.path()).await;
     let (pin, _) = running.address.require_keys().unwrap();
@@ -2300,7 +2352,7 @@ async fn review_a_stale_line_gets_a_login_refusal_and_a_status_count() {
 }
 
 #[tokio::test]
-async fn review_a_repeated_token_takes_the_no_door_path_on_real_connections() {
+async fn a_repeated_token_takes_the_no_door_path_on_real_connections() {
     use essorun_connection::{Reader, State, login};
     let folder = private_folder();
     let running = Running::start(folder.path()).await;
@@ -2341,7 +2393,7 @@ async fn review_a_repeated_token_takes_the_no_door_path_on_real_connections() {
 }
 
 #[tokio::test]
-async fn review_an_unfinished_large_hello_is_cut_at_the_byte_limit() {
+async fn an_unfinished_large_hello_is_cut_at_the_byte_limit() {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
@@ -2364,7 +2416,7 @@ async fn review_an_unfinished_large_hello_is_cut_at_the_byte_limit() {
 }
 
 #[tokio::test]
-async fn review_a_no_door_handshake_cannot_hold_an_unanswered_login() {
+async fn a_no_door_handshake_cannot_hold_an_unanswered_login() {
     use essorun_connection::{Reader, State};
     let folder = private_folder();
     let running = Running::start(folder.path()).await;
@@ -2386,7 +2438,7 @@ async fn review_a_no_door_handshake_cannot_hold_an_unanswered_login() {
 }
 
 #[tokio::test]
-async fn review_the_task_cap_includes_sockets_that_are_still_closing() {
+async fn the_task_cap_includes_sockets_that_are_still_closing() {
     use tokio::{
         net::{TcpListener, TcpStream},
         sync::watch,

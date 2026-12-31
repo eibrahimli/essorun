@@ -3,8 +3,9 @@
 //!
 //! # A normal session
 //!
-//! A message that was being sent becomes `unknown`, and the user decides. A
-//! message that still waits is sent now.
+//! A message that was being sent becomes `unknown`, and the user decides. An
+//! ordinary message that still waits is sent now. Each queue with waiting
+//! messages is paused.
 //!
 //! # A run of a job
 //!
@@ -13,10 +14,10 @@
 //!
 //! | On the disk | What the new daemon does |
 //! | --- | --- |
-//! | the message still waits | The agent never got it. The run begins again, or is skipped when it would be more than 10 minutes late |
+//! | the task still waits | The agent never got it. The run begins again, or is skipped when it would be more than 10 minutes late. A session with messages from the user is kept |
 //! | a message was being sent, also when a question was open | It becomes `unknown`. The agent gets a new message in the same conversation, which asks it to look at what is done and to finish |
 //! | the same with a message that the user wrote | It becomes `unknown`, and the user decides |
-//! | a later message still waits | It is sent now |
+//! | a later ordinary message still waits | It follows the usual recovery rules |
 //! | checking, committing or pushing | The step is done again. Committing and pushing look first whether it was already done |
 //!
 //! After three starts in a row without any progress, the run waits for the user:
@@ -33,8 +34,8 @@ use super::{
     Change, DaemonStore, RunChange, Safety, from_word,
     history::{append, close_questions},
     is_active,
-    messages::{beginnings, from_user_waits, ready},
-    runs, save_state, to_id,
+    messages::{beginnings, from_user_waits, ready_ordinary},
+    queue, runs, save_state, to_id,
 };
 use crate::Result;
 
@@ -156,13 +157,17 @@ impl DaemonStore {
                     }
                 } else if let Some(unknown) = forget_sending(db, key)? {
                     let run = runs::waits_for_user(db, key)?.then_some(&id);
-                    let text = reason(&unknown, &ready(db, key)?, run);
+                    let text = reason(&unknown, &ready_ordinary(db, key)?, run);
                     let next = Change::because(SessionState::Interrupted, text);
                     save_state(db, key, &next, at)?;
                 } else if is_active(state) {
-                    let text = RESUMED.into();
-                    append(db, key, &[Item::Notice { text }], at)?;
-                    recovery.resume.push(id);
+                    if ready_ordinary(db, key)?.is_empty() {
+                        save_state(db, key, &Change::to(SessionState::Ready), at)?;
+                    } else {
+                        let text = RESUMED.into();
+                        append(db, key, &[Item::Notice { text }], at)?;
+                        recovery.resume.push(id);
+                    }
                 }
             }
             let sql = "SELECT sessions.id FROM runs JOIN sessions ON sessions.key = runs.session
@@ -173,6 +178,7 @@ impl DaemonStore {
             while let Some(row) = paused.next()? {
                 recovery.reopen_work.push(to_id(row.get(0)?)?);
             }
+            queue::recover_pauses(db)?;
             Ok(recovery)
         })
     }
@@ -267,8 +273,7 @@ fn recover_run(
         note(RUN_GOES_ON)?;
         Next::GoOn
     } else if !run.wanted && is_too_late(run.since, at) {
-        skip(db, key, at)?;
-        return Ok(Next::Remove);
+        return skip(db, key, id, at);
     } else {
         note(RUN_BEGINS)?;
         Next::GoOn
@@ -335,12 +340,30 @@ fn stop_at_step(
     save_state(db, key, &next.with_run(step), at)
 }
 
-/// The run stays in the list without its session.
-fn skip(db: &Connection, key: i64, at: Moment) -> Result<()> {
+/// Keep the session if it has received messages of the user.
+fn skip(db: &Connection, key: i64, id: &Id, at: Moment) -> Result<Next> {
     let step = RunChange::because(RunState::Skipped, TOO_LATE);
+    let has_messages = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE session = ?1 AND id <> ?2 AND NOT own)",
+        params![key, id.as_str()],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if has_messages {
+        db.execute(
+            "UPDATE messages SET state = 'dropped' WHERE id = ? AND state = 'waiting'",
+            [id.as_str()],
+        )?;
+        let next = Change::because(
+            SessionState::Ready,
+            format!("The run was skipped. {TOO_LATE}"),
+        )
+        .with_run(step);
+        save_state(db, key, &next, at)?;
+        return Ok(Next::Wait);
+    }
     runs::change(db, key, &step, at)?;
     let sql = "UPDATE runs SET session = NULL, settings = NULL WHERE session = ?";
     db.execute(sql, [key])?;
     db.execute("UPDATE sessions SET deleting = 2 WHERE key = ?", [key])?;
-    Ok(())
+    Ok(Next::Remove)
 }

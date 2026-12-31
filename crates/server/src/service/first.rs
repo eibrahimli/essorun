@@ -6,7 +6,7 @@ use std::{
 
 use tokio::sync::watch;
 
-use super::admission::{global_prefix, local_prefix};
+use super::admission::{global_prefix, local_prefix, network_group};
 
 pub(crate) struct FirstPlace {
     pub gone: watch::Receiver<()>,
@@ -42,12 +42,6 @@ pub(super) struct Lane {
     pub len: usize,
 }
 
-fn network(group: IpAddr) -> IpAddr {
-    global_prefix(group).map_or(group, |ip| {
-        Ipv6Addr::from(u128::from(ip) & (u128::MAX << 80)).into()
-    })
-}
-
 fn prefix(group: IpAddr, reserved: bool) -> Option<Ipv6Addr> {
     global_prefix(group).or_else(|| if reserved { None } else { local_prefix(group) })
 }
@@ -67,7 +61,7 @@ impl Lane {
         capacity: usize,
     ) -> bool {
         self.networks
-            .get(&network(group))
+            .get(&network_group(group))
             .and_then(|net| net.groups.get(&group))
             .map_or(0, BTreeMap::len)
             < per_group
@@ -93,7 +87,7 @@ impl Lane {
             let &(_, (_, oldest, from), _) = self.oldest.first().expect("full first-message lane");
             self.remove(from, oldest, reserved);
         }
-        let key = network(group);
+        let key = network_group(group);
         let net = self.networks.entry(key).or_default();
         if let Some(rank) = net.rank(key) {
             self.oldest.remove(&rank);
@@ -127,7 +121,7 @@ impl Lane {
     }
 
     fn remove(&mut self, group: IpAddr, id: u64, reserved: bool) -> bool {
-        let key = network(group);
+        let key = network_group(group);
         let Some(net) = self.networks.get_mut(&key) else {
             return false;
         };
@@ -169,7 +163,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn review_two_a_busy_ipv6_network_loses_its_own_oldest_place() {
+    fn a_busy_ipv6_network_loses_its_own_oldest_place() {
         let mut lane = Lane::default();
         let mut hold = |ip: &str, id| lane.insert(ip.parse().unwrap(), id, false, 4).0;
         let old_ipv4 = hold("192.0.2.1", 1);

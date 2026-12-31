@@ -30,7 +30,7 @@ use tokio::{
 };
 
 use self::admission::{
-    Admission, Pool, Socket, address_group, canonical_address, place, wide_group,
+    Admission, Pool, Socket, address_group, canonical_address, network_group, place, wide_group,
 };
 
 use crate::{
@@ -365,7 +365,7 @@ impl Service {
         now: Instant,
     ) -> Option<(u64, watch::Receiver<()>)> {
         let group = address_group(address);
-        let shared = wide_group(group);
+        let shared = network_group(group);
         let recent = self.admission.is_recent_address(address, now);
         for (allowed, reserved, place_group, rate) in [
             (recent, true, address, limits::NO_DOOR_RECENT_OPENS),
@@ -390,7 +390,12 @@ impl Service {
             let Some(victim) = self.place(place_group, pool, None, now) else {
                 continue;
             };
-            if !reserved && self.admission.open_no_door(shared, now).is_none() {
+            if !reserved
+                && self
+                    .admission
+                    .open_no_door(wide_group(group), now)
+                    .is_none()
+            {
                 continue;
             }
             self.no_door_rate[lane].take(now, rate).ok()?;
