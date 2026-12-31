@@ -326,9 +326,16 @@ impl Session {
 
 /// Measures everything once.
 fn look(sessions: &mut [Session]) -> Memory {
+    // This runs only on Linux, where the list does not come from a program that
+    // could hang.
     let families: Vec<(i32, Vec<i32>)> = sessions
         .iter_mut()
-        .map(|session| (session.agent.pid(), session.agent.programs()))
+        .map(|session| {
+            (
+                session.agent.pid(),
+                session.agent.programs().unwrap_or_default(),
+            )
+        })
         .collect();
     Memory::add_up(std::process::id().cast_signed(), &families, reading::read)
 }
@@ -527,7 +534,7 @@ Share                     10.0 %            20.0 %
                     String::from_utf8_lossy(&read("cmdline")).contains(state)
                         || folder.starts_with(self.home.path())
                 };
-                let all = process::list();
+                let all = process::list().unwrap();
                 all.iter().filter(|process| ours(process.pid)).count()
             }
 

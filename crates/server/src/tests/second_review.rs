@@ -339,7 +339,7 @@ async fn a_pinned_reader_cannot_spend_the_membership_reserve() {
     ok(&mut writer, Kind::Entry, first.clone()).await;
     // Seed the intervening pages without locking and checking the same size
     // of entry fourteen times. The reader keeps those writes in the WAL.
-    crate::Db::open(dir.path())
+    crate::Db::connect(dir.path())
         .unwrap()
         .page_fixture(
             &machine.known.id,

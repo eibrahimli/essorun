@@ -182,6 +182,8 @@ key from the date of the backup. `server-key.db` beside the live database
 holds only the short form of the current public key. Leave that marker in place
 when you restore the database.
 
+If you run an older server version, stop the server before making a backup.
+
 For the planned public relay, see [what a stolen backup can
 expose](plans/open-relay.md#threats).
 

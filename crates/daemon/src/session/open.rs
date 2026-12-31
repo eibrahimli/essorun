@@ -96,26 +96,28 @@ impl Live {
     }
 
     /// Looks what the agent has started, and says so when it is not the same as
-    /// before.
+    /// before. Without an answer from the system, nothing changes.
     pub fn look(&mut self) -> Option<Vec<Program>> {
-        let numbers = self.agent.programs();
+        let numbers = self.agent.programs()?;
         let known = |pid: &i32| self.programs.iter().any(|one| one.pid == *pid);
         if numbers.len() == self.programs.len() && numbers.iter().all(known) {
             return None;
         }
-        self.programs = with_start_times(&numbers);
+        self.programs = with_start_times(&numbers)?;
         Some(self.programs.clone())
     }
 }
 
-fn with_start_times(numbers: &[i32]) -> Vec<Program> {
-    let all = process::list().into_iter();
-    all.filter(|one| numbers.contains(&one.pid))
+/// `None` means that the system gave no answer.
+fn with_start_times(numbers: &[i32]) -> Option<Vec<Program>> {
+    let all = process::list()?.into_iter();
+    let programs = all
+        .filter(|one| numbers.contains(&one.pid))
         .map(|one| Program {
             pid: one.pid,
             started: one.started,
-        })
-        .collect()
+        });
+    Some(programs.collect())
 }
 
 /// Starts the agent and opens the conversation, or continues it. The errors are
@@ -171,8 +173,11 @@ pub async fn agent(hub: Arc<Hub>, git: Git, details: Details) -> Result<Live, St
         rules,
     };
     let (mut agent, mut events) = Agent::start(&command, options).await.map_err(text)?;
-    let programs = with_start_times(&agent.programs());
-    hub.remember_programs(&info.id, programs.clone()).await;
+    let numbers = agent.programs();
+    let programs = numbers.and_then(|numbers| with_start_times(&numbers));
+    if let Some(programs) = &programs {
+        hub.remember_programs(&info.id, programs.clone()).await;
+    }
     point("agent-started");
     log::session(&info.id, "the agent is open");
     match conversation(&hub, &details, &mut agent, &mut events).await {
@@ -181,7 +186,7 @@ pub async fn agent(hub: Arc<Hub>, git: Git, details: Details) -> Result<Live, St
             events,
             settings: opened.settings,
             set: BTreeMap::new(),
-            programs,
+            programs: programs.unwrap_or_default(),
             began_again,
             _workspace: workspace,
         }),
@@ -379,15 +384,24 @@ pub async fn open_saved_project(
 }
 
 /// Forgets the programs of an agent that was stopped. The user is told when
-/// something could not be ended.
+/// something could not be ended, or when nobody knows. Then the saved programs
+/// stay.
 pub async fn note_the_end(hub: &Hub, id: &Id, report: &StopReport) {
     log::session(id, "the agent is closed");
+    if report.no_answer {
+        hub.warn(
+            "The system did not say whether all programs of an agent have ended. Some may still run."
+                .into(),
+        );
+        return;
+    }
     if report.left_running.is_empty() {
         hub.remember_programs(id, Vec::new()).await;
         return;
     }
-    hub.remember_programs(id, with_start_times(&report.left_running))
-        .await;
+    if let Some(programs) = with_start_times(&report.left_running) {
+        hub.remember_programs(id, programs).await;
+    }
     hub.warn(format!(
         "Programs of an agent could not be ended. Their numbers are {:?}.",
         report.left_running

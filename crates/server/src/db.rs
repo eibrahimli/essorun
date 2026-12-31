@@ -147,7 +147,14 @@ impl Db {
         }
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        let mut db = Connection::open(path).map_err(io_error)?;
+        // Closing this file after SQLite opens it would drop SQLite's POSIX locks.
+        drop(file);
+        Self::connect(folder)
+    }
+
+    // Test fixtures can connect to an already open database without a raw file handle.
+    pub(super) fn connect(folder: &Path) -> io::Result<Self> {
+        let mut db = Connection::open(folder.join("server.db")).map_err(io_error)?;
         db.busy_timeout(limits::DB_WAIT).map_err(io_error)?;
         let version: i64 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))

@@ -224,7 +224,12 @@ impl Visit<'_> {
         if let Err(error) = result {
             conversation.trouble = Some(error.to_string());
         }
-        conversation.left_running = agent.stop().await.left_running.len();
+        let report = agent.stop().await;
+        conversation.left_running = report.left_running.len();
+        if report.no_answer {
+            let text = "the system did not say whether programs still run";
+            conversation.trouble.get_or_insert_with(|| text.into());
+        }
         while let Ok(event) = events.try_recv() {
             conversation.seen.hear(event);
         }

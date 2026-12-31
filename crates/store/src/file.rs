@@ -1,8 +1,10 @@
 //! Opening a database file and bringing its tables to the newest version.
 
-use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, path::Path, time::Duration};
+use std::{
+    fs::OpenOptions, io, os::unix::fs::OpenOptionsExt, path::Path, sync::Mutex, time::Duration,
+};
 
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use crate::{Error, Result};
 
@@ -25,14 +27,7 @@ pub enum Safety {
 /// Opens or creates the file. Only the user can read it. `steps` are the SQL
 /// commands that lead from one version of the tables to the next one.
 pub fn open(file: &Path, steps: &[&str]) -> Result<Connection> {
-    // SQLite gives its two extra files the same rights as this one.
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(file)
-        .map_err(Error::Open)?;
-    let mut db = Connection::open(file)?;
+    let mut db = connect(file, true)?;
     db.busy_timeout(PATIENCE)?;
     upgrade_possible(&db, steps)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
@@ -50,10 +45,32 @@ pub fn open(file: &Path, steps: &[&str]) -> Result<Connection> {
 
 /// A second connection that can only read. The file must exist already.
 pub fn open_to_read(file: &Path) -> Result<Connection> {
-    let db = Connection::open(file)?;
+    let db = connect(file, false)?;
     db.busy_timeout(PATIENCE)?;
     db.pragma_update(None, "query_only", true)?;
     Ok(db)
+}
+
+fn connect(file: &Path, create: bool) -> Result<Connection> {
+    // Finish creating and closing the file before another connection in this process opens it.
+    static CREATING: Mutex<()> = Mutex::new(());
+    let _creating = CREATING.lock().expect("database creation lock");
+    if create {
+        // SQLite copies these permissions to its extra files. Opening an existing
+        // file here could drop POSIX locks held by another connection in this process.
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(file)
+        {
+            Ok(file) => drop(file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(Error::Open(error)),
+        }
+    }
+    let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE;
+    Ok(Connection::open_with_flags(file, flags)?)
 }
 
 fn version(db: &Connection) -> Result<usize> {
@@ -101,6 +118,62 @@ mod tests {
     use super::*;
 
     const FIRST: &str = "CREATE TABLE one (a TEXT) STRICT; INSERT INTO one VALUES ('kept');";
+
+    #[test]
+    fn a_second_writer_keeps_the_first_writers_lock() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("test.db");
+        let _first = open(&file, &[FIRST]).unwrap();
+        drop(open(&file, &[FIRST]).unwrap());
+
+        let wal = folder.path().join("test.db-wal");
+        assert!(wal.exists());
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "file::tests::read_store_database", "--ignored"])
+            .env("ESSORUN_TEST_STORE_DB", &file)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(wal.exists(), "the reader removed the WAL");
+    }
+
+    #[test]
+    #[ignore = "runs in a second process"]
+    fn read_store_database() {
+        use nix::{
+            fcntl::{FcntlArg, fcntl},
+            libc,
+        };
+
+        let path = std::env::var_os("ESSORUN_TEST_STORE_DB").unwrap();
+        let db = Connection::open(&path).unwrap();
+        let value: String = db
+            .query_row("SELECT a FROM one", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, "kept");
+        drop(db);
+
+        // Check the database lock itself even when SQLite can fall back to SHM locks.
+        let file = std::fs::File::open(path).unwrap();
+        let mut lock = libc::flock {
+            l_type: libc::F_WRLCK as _,
+            l_whence: libc::SEEK_SET as _,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        fcntl(&file, FcntlArg::F_GETLK(&mut lock)).unwrap();
+        assert_eq!(
+            i64::from(lock.l_type),
+            i64::from(libc::F_RDLCK),
+            "first writer lost its SQLite lock"
+        );
+    }
 
     #[test]
     fn an_older_database_gets_only_the_missing_steps() {
