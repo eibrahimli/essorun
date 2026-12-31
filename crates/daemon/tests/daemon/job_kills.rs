@@ -452,16 +452,16 @@ fn a_stopped_check_leaves_nothing_running() {
     // Nothing else runs so long: a shell and two times "sleep".
     let daemon = jobs.machine.pid();
     let check = eventually("the check runs", || {
-        let first = process::family(daemon);
+        let first = process::family(daemon)?;
         std::thread::sleep(Duration::from_millis(500));
-        let mut stay = process::family(daemon);
+        let mut stay = process::family(daemon)?;
         stay.retain(|one| one.pid != daemon && first.contains(one));
         (stay.len() >= 3).then_some(stay)
     });
     jobs.cancel(&session);
     jobs.wait_for(&job, RunState::Interrupted);
     eventually("the check has ended", || {
-        let now = process::list();
+        let now = process::list()?;
         let gone = check.iter().all(|one| !now.contains(one));
         (gone && jobs.machine.programs().is_empty()).then_some(())
     });

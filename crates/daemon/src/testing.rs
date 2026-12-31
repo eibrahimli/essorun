@@ -28,7 +28,11 @@ use nix::{
     unistd::Pid,
 };
 use serde::Deserialize;
-use tokio::sync::{Mutex, oneshot};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::{Mutex, oneshot},
+    time::{Instant, timeout},
+};
 
 use crate::{
     agents::Agents,
@@ -177,6 +181,42 @@ impl Agents for FakeAgents {
     }
 }
 
+/// How long the programs of a stopped command may take to end.
+const LONGEST_STOP: Duration = Duration::from_secs(10);
+
+async fn read_all(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+    let mut all = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut all).await?;
+    }
+    Ok(all)
+}
+
+/// Repeats the signal until `output` has ended. On the Mac, a program that the
+/// shell is just starting can miss one signal. It lives on in the group and
+/// holds the output open.
+async fn stop_group(
+    group: Option<Pid>,
+    output: impl Future,
+    longest: Duration,
+) -> std::io::Result<()> {
+    let end = Instant::now() + longest;
+    let mut output = std::pin::pin!(output);
+    loop {
+        if let Some(group) = group {
+            let _ = killpg(group, Signal::SIGKILL);
+        }
+        let pause = Duration::from_millis(20);
+        if timeout(pause, &mut output).await.is_ok() {
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            let text = "some programs of the command could not be stopped";
+            return Err(std::io::Error::other(text));
+        }
+    }
+}
+
 /// Simple Git worktrees. Nothing here is safe against a bad agent: that is the
 /// work of `essorun_workspace`.
 pub struct PlainWorkspaces;
@@ -304,37 +344,118 @@ impl Workspaces for PlainWorkspaces {
                 .stderr(Stdio::piped())
                 .process_group(0)
                 .kill_on_drop(true);
-            let child = shell.spawn()?;
+            let mut child = shell.spawn()?;
             let group = child.id().map(|pid| Pid::from_raw(pid.cast_signed()));
-            let output = child.wait_with_output();
+            let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+            // The shell is collected last. Until then the number of its group
+            // belongs to nobody else, also when only a program outside of the
+            // group still holds the output.
+            let output = async {
+                let (stdout, stderr) = tokio::try_join!(read_all(stdout), read_all(stderr))?;
+                let status = child.wait().await?;
+                std::io::Result::Ok((status, [stdout, stderr].concat()))
+            };
             let mut output = std::pin::pin!(output);
             let now = tokio::select! {
                 done = &mut output => Some(done?),
                 () = tokio::time::sleep(fence.longest) => None,
                 () = stop_when_asked(stop) => None,
             };
-            if let Some(group) = group {
-                let _ = killpg(group, Signal::SIGKILL);
-            }
-            let Some(output_now) = now else {
-                let _ = output.await;
+            let Some((status, output)) = now else {
+                stop_group(group, output, LONGEST_STOP).await?;
                 return Ok(Outcome {
                     ended: Ended::TooLate,
                     output: String::new(),
                 });
             };
-            let output = output_now;
-            let ended = if output.status.success() {
+            if let Some(group) = group {
+                let _ = killpg(group, Signal::SIGKILL);
+            }
+            let ended = if status.success() {
                 Ended::Well
             } else {
-                let code = output.status.code();
+                let code = status.code();
                 Ended::Badly { code }
             };
-            let output = [output.stdout, output.stderr].concat();
             Ok(Outcome {
                 ended,
                 output: String::from_utf8_lossy(&output).into_owned(),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs a command that makes the file `started`, and stops it this long
+    /// after the file is there. Says how long the stop took.
+    async fn run_and_stop(command: &str, after: Duration) -> (Result<Outcome, String>, Duration) {
+        let folder = tempfile::tempdir().unwrap();
+        let fence = Fence {
+            workspace: folder.path().into(),
+            temp: folder.path().into(),
+            cache: None,
+            hidden: Vec::new(),
+            internet: false,
+            own_sockets: false,
+            longest: Duration::from_secs(60),
+        };
+        let file = folder.path().join("started");
+        let (stop, stopped) = oneshot::channel();
+        // A thread, because the clock of tokio counts only whole milliseconds.
+        let stopping = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !file.exists() && Instant::now() < end {
+                std::thread::sleep(Duration::from_micros(20));
+            }
+            assert!(file.exists(), "the command did not start");
+            std::thread::sleep(after);
+            let now = Instant::now();
+            let _ = stop.send(());
+            now
+        });
+        let outcome = PlainWorkspaces.run(&fence, command, Some(stopped)).await;
+        let took = stopping.join().unwrap().elapsed();
+        (outcome.map_err(|error| error.to_string()), took)
+    }
+
+    /// On the Mac, a program that the shell is just starting can miss the signal
+    /// to its group. Linux may never show this.
+    #[tokio::test]
+    async fn a_stop_never_waits_for_a_program_that_was_just_starting() {
+        for round in 0..100 {
+            let after = Duration::from_micros(10 * round);
+            let (outcome, took) = run_and_stop("echo stopped > started; sleep 4", after).await;
+            assert_eq!(outcome.unwrap().ended, Ended::TooLate);
+            assert!(took < Duration::from_secs(2), "stop {round} took {took:?}");
+        }
+    }
+
+    /// The same on Linux, made on purpose: this program leaves the group, waits
+    /// until the shell got its signal, and only then comes back.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_program_that_missed_the_first_signal_is_stopped_too() {
+        let late = r#"perl -e '
+            my $group = getppid();
+            setpgrp(0, 0);
+            open(my $file, ">", "started");
+            select(undef, undef, undef, 0.01) while getppid() == $group;
+            setpgrp(0, $group);
+            sleep 4;
+        '; true"#;
+        let (outcome, took) = run_and_stop(late, Duration::ZERO).await;
+        assert_eq!(outcome.unwrap().ended, Ended::TooLate);
+        assert!(took < Duration::from_secs(2), "the stop took {took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_does_not_work_is_an_error_after_a_while() {
+        let never = std::future::pending::<()>();
+        let stopping = stop_group(None, never, Duration::from_millis(50));
+        let ended = timeout(Duration::from_secs(2), stopping).await;
+        assert!(ended.expect("it does not wait for ever").is_err());
     }
 }

@@ -29,6 +29,10 @@ use tokio::{
 
 use crate::{AgentCommand, Error, Result, clean_environment};
 
+#[cfg(not(target_os = "linux"))]
+#[path = "../../workspace/src/fence/query.rs"]
+mod query;
+
 const MARK: &str = "ESSORUN_AGENT";
 
 /// A word that no other start has.
@@ -56,13 +60,25 @@ pub struct Process {
     pub started: u64,
 }
 
-/// Lists all programs on this machine that we may see.
-pub fn list() -> Vec<Process> {
+/// Lists all programs on this machine that we may see. `None` means that the
+/// system gave no answer. It never means that nothing runs.
+pub fn list() -> Option<Vec<Process>> {
+    #[cfg(debug_assertions)]
+    if is_silent() {
+        return None;
+    }
     system::list()
 }
 
+/// Stands in for a `ps` that gives no answer: while the file with this name
+/// exists. Only tests set the variable, and a release build does not know it.
+#[cfg(debug_assertions)]
+fn is_silent() -> bool {
+    std::env::var_os("ESSORUN_SILENT_PS").is_some_and(|file| std::path::Path::new(&file).exists())
+}
+
 fn started(pid: i32) -> Option<u64> {
-    started_in(&list(), pid)
+    started_in(&list()?, pid)
 }
 
 fn started_in(all: &[Process], pid: i32) -> Option<u64> {
@@ -72,8 +88,9 @@ fn started_in(all: &[Process], pid: i32) -> Option<u64> {
 
 /// `root` and everything that it started, directly or not. Programs in the
 /// group of `root` count too, also when their own parent is already gone.
-pub fn family(root: i32) -> Vec<Process> {
-    family_in(&list(), root)
+/// `None` means the same as for [`list`].
+pub fn family(root: i32) -> Option<Vec<Process>> {
+    Some(family_in(&list()?, root))
 }
 
 fn family_in(all: &[Process], root: i32) -> Vec<Process> {
@@ -100,6 +117,8 @@ fn family_in(all: &[Process], root: i32) -> Vec<Process> {
 pub struct StopReport {
     /// Normally empty.
     pub left_running: Vec<i32>,
+    /// The system did not say what still runs, so `left_running` says nothing.
+    pub no_answer: bool,
     /// True when the program did not end by itself after we closed its input.
     pub forced: bool,
 }
@@ -209,29 +228,34 @@ impl Running {
             .unwrap_or_default()
     }
 
-    /// Remembers what runs now, so that it can be stopped later, and says what it is.
-    pub fn look(&mut self) -> Vec<i32> {
+    /// Remembers what runs now, so that it can be stopped later, and says what it
+    /// is. `None` means the same as for [`list`].
+    pub fn look(&mut self) -> Option<Vec<i32>> {
         if let Some(cage) = &self.cage {
-            return cage.members();
+            return Some(cage.members());
         }
-        let all = list();
-        let leader = started_in(&all, self.pid);
+        let all = list()?;
+        self.remember(&all);
+        Some(self.alive_in(&all).map(|process| process.pid).collect())
+    }
+
+    fn remember(&mut self, all: &[Process]) {
+        let leader = started_in(all, self.pid);
         // The list could not be read at the start. As long as we did not collect
         // the exit status, nobody else can have this number.
         if self.started.is_none() && self.child.id().is_some() {
             self.started = leader;
         }
         if leader.is_none_or(|now| Some(now) == self.started) {
-            for process in family_in(&all, self.pid) {
+            for process in family_in(all, self.pid) {
                 self.seen.insert(process.pid, process.started);
             }
         }
-        self.alive_in(&all).map(|process| process.pid).collect()
     }
 
-    fn alive(&self) -> Vec<Process> {
-        let all = list();
-        self.alive_in(&all).copied().collect()
+    fn alive(&self) -> Option<Vec<Process>> {
+        let all = list()?;
+        Some(self.alive_in(&all).copied().collect())
     }
 
     fn alive_in<'a>(&'a self, all: &'a [Process]) -> impl Iterator<Item = &'a Process> {
@@ -271,12 +295,16 @@ impl Running {
             sleep(Duration::from_millis(5).min(end.saturating_duration_since(Instant::now())))
                 .await;
         }
-        if !self.alive().is_empty() {
+        if !self.wait_until_gone(Duration::ZERO).await {
             self.signal(Signal::SIGKILL);
             self.wait_until_gone(Duration::from_secs(1)).await;
         }
-        report.left_running = self.alive().iter().map(|process| process.pid).collect();
-        self.stopped = report.left_running.is_empty();
+        if let Some(alive) = self.alive() {
+            report.left_running = alive.iter().map(|process| process.pid).collect();
+            self.stopped = alive.is_empty();
+        } else {
+            report.no_answer = true;
+        }
         report
     }
 
@@ -304,9 +332,13 @@ impl Running {
                 leader_runs = false;
                 end = end.min(Instant::now() + ALONE);
             }
-            self.look();
-            if self.alive().is_empty() {
-                return true;
+            if let Some(all) = list() {
+                if self.cage.is_none() {
+                    self.remember(&all);
+                }
+                if self.alive_in(&all).next().is_none() {
+                    return true;
+                }
             }
             if Instant::now() >= end {
                 return false;
@@ -316,8 +348,13 @@ impl Running {
     }
 
     fn signal(&self, signal: Signal) {
-        for process in self.alive() {
-            let _ = kill(Pid::from_raw(process.pid), signal);
+        if let Some(alive) = self.alive() {
+            for process in alive {
+                let _ = kill(Pid::from_raw(process.pid), signal);
+            }
+        } else if let Some(pid) = self.child.id() {
+            // Until it is reaped only this child can have the number.
+            let _ = kill(Pid::from_raw(pid.cast_signed()), signal);
         }
         if let (Signal::SIGKILL, Some(cage)) = (signal, &self.cage) {
             cage.kill();
@@ -485,15 +522,15 @@ mod system {
         })
     }
 
-    pub fn list() -> Vec<Process> {
-        let Ok(folder) = std::fs::read_dir("/proc") else {
-            return Vec::new();
-        };
-        folder
-            .flatten()
-            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
-            .filter_map(read)
-            .collect()
+    pub fn list() -> Option<Vec<Process>> {
+        let folder = std::fs::read_dir("/proc").ok()?;
+        Some(
+            folder
+                .flatten()
+                .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+                .filter_map(read)
+                .collect(),
+        )
     }
 
     /// The programs of this user that have `mark` in their environment. The
@@ -525,7 +562,10 @@ mod system {
                 .split(|byte| *byte == 0)
                 .any(|one| one == mark.as_bytes())
         };
-        (list().into_iter().filter(marked).collect(), pending)
+        let Some(all) = list() else {
+            return (Vec::new(), true);
+        };
+        (all.into_iter().filter(marked).collect(), pending)
     }
 
     pub(super) fn waiting_for_environment(stat: &str) -> bool {
@@ -575,39 +615,46 @@ mod system {
 
 #[cfg(not(target_os = "linux"))]
 mod system {
-    use super::Process;
-    use std::hash::{DefaultHasher, Hash, Hasher};
+    use super::{
+        Process,
+        query::{LONGEST, output},
+    };
+    use std::{
+        hash::{DefaultHasher, Hash, Hasher},
+        time::Instant,
+    };
 
-    pub fn list() -> Vec<Process> {
-        let output = std::process::Command::new("/bin/ps")
-            .args(["-axo", "pid=,ppid=,pgid=,stat=,lstart="])
-            .env("LC_ALL", "C")
-            .output();
-        let Ok(output) = output else {
-            return Vec::new();
-        };
-        let text = String::from_utf8_lossy(&output.stdout);
-        text.lines().filter_map(parse).collect()
+    pub fn list() -> Option<Vec<Process>> {
+        let text = output(
+            "/bin/ps",
+            &["-axo", "pid=,ppid=,pgid=,stat=,lstart="],
+            Instant::now() + LONGEST,
+        )?;
+        let all: Vec<_> = text.lines().filter_map(parse).collect();
+        (!all.is_empty()).then_some(all)
     }
 
     /// The programs of this user that have `mark` in their environment. The Mac
     /// does not show the environment of its own programs, such as `/bin/sh`.
     pub fn with_mark(mark: &str) -> (Vec<Process>, bool) {
-        let output = std::process::Command::new("/bin/ps")
-            .args(["-xEww", "-o", "pid=,command="])
-            .output();
-        let Ok(output) = output else {
-            return (Vec::new(), false);
+        let Some(text) = output(
+            "/bin/ps",
+            &["-xEww", "-o", "pid=,command="],
+            Instant::now() + LONGEST,
+        ) else {
+            return (Vec::new(), true);
         };
-        let text = String::from_utf8_lossy(&output.stdout);
         let marked: Vec<i32> = text
             .lines()
             .filter(|line| line.split(' ').any(|word| word == mark))
             .filter_map(|line| line.split_whitespace().next()?.parse().ok())
             .collect();
-        let all = list().into_iter();
+        let Some(all) = list() else {
+            return (Vec::new(), true);
+        };
         (
-            all.filter(|process| marked.contains(&process.pid))
+            all.into_iter()
+                .filter(|process| marked.contains(&process.pid))
                 .collect(),
             false,
         )
@@ -665,7 +712,7 @@ mod tests {
     #[test]
     fn we_can_see_ourselves() {
         let me = std::process::id() as i32;
-        assert!(list().iter().any(|process| process.pid == me));
+        assert!(list().unwrap().iter().any(|process| process.pid == me));
     }
 
     #[test]
@@ -701,12 +748,13 @@ mod tests {
             running.child.wait().await.unwrap();
             let orphan = std::fs::read_to_string(temp.path().join("pid")).unwrap();
             let orphan: i32 = orphan.trim().parse().unwrap();
-            let started = started_in(&list(), orphan).unwrap();
+            let started = started_in(&list().unwrap(), orphan).unwrap();
             if attempt == 0 {
                 // Make sure the first two looks miss the mark, even on a fast
                 // machine. The other starts race with the real exec.
                 tokio::time::timeout(Duration::from_secs(2), async {
                     while !list()
+                        .unwrap()
                         .iter()
                         .any(|process| process.pid == orphan && process.group == orphan)
                     {
@@ -719,7 +767,7 @@ mod tests {
             }
             let report = running.stop(Duration::ZERO).await;
             system::DURING_EXEC.set((0, 0));
-            let left = started_in(&list(), orphan) == Some(started);
+            let left = started_in(&list().unwrap(), orphan) == Some(started);
             if left {
                 let _ = kill(Pid::from_raw(orphan), Signal::SIGKILL);
             }
@@ -746,7 +794,7 @@ mod tests {
         (running.cage, running.started) = (None, None);
         let leader = running.pid();
         let find = || {
-            let all = list().into_iter();
+            let all = list().unwrap().into_iter();
             all.filter(|one| one.parent == leader && one.group == one.pid)
                 .map(|one| one.pid)
                 .next()
@@ -762,7 +810,10 @@ mod tests {
         let other = found.expect("the other program starts");
         let report = running.stop(Duration::from_millis(100)).await;
         assert!(report.left_running.is_empty());
-        let left = list().into_iter().find(|process| process.pid == other);
+        let left = list()
+            .unwrap()
+            .into_iter()
+            .find(|process| process.pid == other);
         if left.is_some() {
             let _ = kill(Pid::from_raw(other), Signal::SIGKILL);
         }
