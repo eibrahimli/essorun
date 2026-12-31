@@ -492,9 +492,15 @@ async fn stored_copy_is_ordered_durable_bounded_and_can_be_deleted() {
     )
     .await;
     for name in ["server.db", "server.db-wal", "server.db-shm"] {
-        let bytes = std::fs::read(folder.path().join(name)).unwrap();
+        // Read from a separate process to keep the running server's locks.
+        let output = Process::new("cat")
+            .arg(folder.path().join(name))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}");
         assert!(
-            !bytes
+            !output
+                .stdout
                 .windows(TEXT.len())
                 .any(|part| part == TEXT.as_bytes())
         );

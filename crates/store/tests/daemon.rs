@@ -723,8 +723,16 @@ fn a_deleted_text_is_not_in_the_files_any_more() {
         let files = std::fs::read_dir(place.folder.path()).unwrap();
         let files = files.map(|entry| entry.unwrap().path());
         let has = |file: &PathBuf| {
-            let bytes = std::fs::read(file).unwrap();
-            bytes.windows(12).any(|part| part == b"private-word")
+            // Read from a separate process to keep the store's locks.
+            let output = std::process::Command::new("cat")
+                .arg(file)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{file:?}");
+            output
+                .stdout
+                .windows(12)
+                .any(|part| part == b"private-word")
         };
         files.filter(has).collect::<Vec<_>>()
     };
@@ -767,9 +775,14 @@ fn log_size(place: &Place) -> u64 {
 /// this many bytes came to the disk.
 fn after_a_power_cut(place: &Place, bytes: u64) -> (tempfile::TempDir, DaemonStore) {
     let folder = tempfile::tempdir().unwrap();
-    for name in ["daemon.db", "daemon.db-wal"] {
-        std::fs::copy(place.folder.path().join(name), folder.path().join(name)).unwrap();
-    }
+    // Copy from a separate process to keep the original store's locks.
+    let copied = std::process::Command::new("cp")
+        .current_dir(place.folder.path())
+        .args(["daemon.db", "daemon.db-wal"])
+        .arg(folder.path())
+        .status()
+        .unwrap();
+    assert!(copied.success());
     let log = std::fs::OpenOptions::new()
         .write(true)
         .open(folder.path().join("daemon.db-wal"))
