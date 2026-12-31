@@ -11,6 +11,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
+        mpsc::{self, Receiver},
     },
     time::{Duration, Instant},
 };
@@ -297,24 +298,70 @@ fn stopped_backup(folder: &Path, backup: &Path) {
 struct Terminal {
     tool: Process,
     pty: File,
-    shown: String,
+    slave: File,
+    output: Receiver<Vec<u8>>,
+    exited: Arc<AtomicBool>,
+    shown: Vec<u8>,
 }
 
 impl Terminal {
     fn run(machine: &Machine, args: &[&str]) -> Self {
+        Self::spawn(machine.command(args))
+    }
+
+    fn spawn(mut command: Command) -> Self {
         let pty = nix::pty::openpty(None, None).unwrap();
-        let slave = File::from(pty.slave);
-        let tool = machine
-            .command(args)
+        // Keep close-on-exec copies so unrelated fixture processes do not hold the PTY.
+        let master = File::from(pty.master).try_clone().unwrap();
+        let slave = File::from(pty.slave).try_clone().unwrap();
+        let child = command
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
-            .stderr(slave)
+            .stderr(slave.try_clone().unwrap())
             .spawn()
             .unwrap();
+        drop(command);
+
+        let (send, output) = mpsc::channel();
+        let exited = Arc::new(AtomicBool::new(false));
+        let (mut reader, done) = (master.try_clone().unwrap(), exited.clone());
+        std::thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            loop {
+                // Drain the screen even while the test waits on something else.
+                // Poll so an idle terminal can also stop when the test drops it.
+                let wait = if done.load(Ordering::Relaxed) {
+                    0u16
+                } else {
+                    50
+                };
+                let mut fd = [PollFd::new(reader.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut fd, wait) {
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Ok(0) if wait != 0 => continue,
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                match reader.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(used) => {
+                        if send.send(bytes[..used].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
         Self {
-            tool: Process(tool),
-            pty: File::from(pty.master),
-            shown: String::new(),
+            tool: Process(child),
+            pty: master,
+            // macOS may discard unread output when the last slave closes.
+            slave,
+            output,
+            exited,
+            shown: Vec::new(),
         }
     }
 
@@ -329,23 +376,26 @@ impl Terminal {
     fn through_within(&mut self, marker: &str, wait: Duration) -> String {
         let end = Instant::now() + wait;
         loop {
-            if let Some(at) = self.shown.find(marker) {
+            if let Some(at) = self
+                .shown
+                .windows(marker.len())
+                .position(|part| part == marker.as_bytes())
+            {
                 let tail = self.shown.split_off(at + marker.len());
-                return std::mem::replace(&mut self.shown, tail);
+                return String::from_utf8_lossy(&std::mem::replace(&mut self.shown, tail))
+                    .into_owned();
             }
             assert!(Instant::now() < end, "did not show {marker}");
-            let mut fd = [PollFd::new(self.pty.as_fd(), PollFlags::POLLIN)];
-            let ready = match poll(&mut fd, 250_u16) {
-                Err(nix::errno::Errno::EINTR) => 0,
-                result => result.unwrap(),
-            };
-            if ready > 0 {
-                let mut bytes = [0; 1024];
-                let used = self.pty.read(&mut bytes).unwrap_or_default();
-                assert_ne!(used, 0, "ended before {marker}: {}", self.shown);
-                self.shown
-                    .push_str(&String::from_utf8_lossy(&bytes[..used]));
-            }
+            let bytes = self
+                .output
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "waiting for {marker}: {error}: {}",
+                        String::from_utf8_lossy(&self.shown)
+                    )
+                });
+            self.shown.extend(bytes);
         }
     }
 
@@ -354,11 +404,54 @@ impl Terminal {
     }
 
     fn finished(&mut self, worked: bool) {
+        let status = eventually("the tool exits", || self.tool.0.try_wait().unwrap());
+        self.read_after_exit();
         assert_eq!(
-            eventually("the tool exits", || self.tool.0.try_wait().unwrap()).success(),
-            worked
+            status.success(),
+            worked,
+            "{}",
+            String::from_utf8_lossy(&self.shown),
         );
     }
+
+    fn read_after_exit(&mut self) {
+        self.exited.store(true, Ordering::Relaxed);
+        let end = Instant::now() + Duration::from_secs(1);
+        while let Ok(bytes) = self
+            .output
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+        {
+            self.shown.extend(bytes);
+        }
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.exited.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn a_tool_can_exit_after_more_output_than_the_terminal_can_hold() {
+    let mut command = Command::new("sh");
+    command.args(["-c", "printf '%262144s\\n' 'all output read'"]);
+    let mut terminal = Terminal::spawn(command);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = terminal.tool.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the tool stalled writing to the terminal"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success());
+    terminal.read_after_exit();
+    assert_eq!(terminal.through("all output read").len(), 262144);
 }
 
 fn server_line(local: &mut BufReader<UnixStream>) -> String {
@@ -1555,8 +1648,8 @@ fn first_start_pair_remove_and_get_back_in() {
     );
     eventually("the daemon wrote the first file piece", || {
         if let Some(status) = upload.tool.0.try_wait().unwrap() {
-            let mut shown = String::new();
-            let _ = upload.pty.read_to_string(&mut shown);
+            upload.read_after_exit();
+            let shown = String::from_utf8_lossy(&upload.shown);
             panic!("the upload exited before its answer was dropped ({status}): {shown}");
         }
         (proxy.loss.load(Ordering::SeqCst) == 2).then_some(())
@@ -2791,26 +2884,36 @@ fn a_bad_server_key_has_separate_paste_instructions() {
 
 #[test]
 fn a_late_server_line_fragment_is_discarded_before_echo_returns() {
-    for command in ["pair", "setup"] {
+    'commands: for command in ["pair", "setup"] {
         let machine = Machine::computer();
-        let (mut terminal, slave) = terminal_with_slave(&machine, &[command]);
-        terminal.through("Paste the server line: ");
-        terminal.pty.write_all(b"127.0.0.1:7443/Bad\n").unwrap();
-        terminal.through("\n");
-        std::thread::sleep(Duration::from_millis(65));
-        terminal.pty.write_all(b"example-late-fragment").unwrap();
-        terminal.finished(false);
+        for _ in 0..20 {
+            let (mut terminal, slave) = terminal_with_slave(&machine, &[command]);
+            terminal.through("Paste the server line: ");
+            let started = Instant::now();
+            terminal.pty.write_all(b"127.0.0.1:7443/Bad\n").unwrap();
+            terminal.through("\n");
+            std::thread::sleep(Duration::from_millis(50));
+            terminal.pty.write_all(b"example-late-fragment").unwrap();
+            let elapsed = started.elapsed();
+            terminal.finished(false);
+            if elapsed > Duration::from_millis(90) {
+                // This fragment may have arrived after the terminal was restored.
+                continue;
+            }
 
-        terminal.pty.write_all(b"\n").unwrap();
-        let mut probe = [PollFd::new(slave.as_fd(), PollFlags::POLLIN)];
-        assert_ne!(poll(&mut probe, 1000u16).unwrap(), 0);
-        let mut line = [0; 128];
-        let length = nix::unistd::read(&slave, &mut line).unwrap();
-        assert_eq!(
-            &line[..length],
-            b"\n",
-            "{command} left a fragment in the terminal"
-        );
+            terminal.pty.write_all(b"\n").unwrap();
+            let mut probe = [PollFd::new(slave.as_fd(), PollFlags::POLLIN)];
+            assert_ne!(poll(&mut probe, 1000u16).unwrap(), 0);
+            let mut line = [0; 128];
+            let length = nix::unistd::read(&slave, &mut line).unwrap();
+            assert_eq!(
+                &line[..length],
+                b"\n",
+                "{command} left a fragment in the terminal"
+            );
+            continue 'commands;
+        }
+        panic!("{command}: no late fragment was written within 90 ms in 20 attempts");
     }
 }
 
@@ -2876,24 +2979,11 @@ fn ctrl_c_discards_an_unfinished_paste_of_recovery_words() {
 fn terminal_with_slave(machine: &Machine, args: &[&str]) -> (Terminal, File) {
     use std::os::unix::process::CommandExt;
 
-    let pty = nix::pty::openpty(None, None).unwrap();
-    let slave = File::from(pty.slave);
-    let child = machine
-        .command(args)
-        .process_group(0)
-        .stdin(slave.try_clone().unwrap())
-        .stdout(slave.try_clone().unwrap())
-        .stderr(slave.try_clone().unwrap())
-        .spawn()
-        .unwrap();
-    (
-        Terminal {
-            tool: Process(child),
-            pty: File::from(pty.master),
-            shown: String::new(),
-        },
-        slave,
-    )
+    let mut command = machine.command(args);
+    command.process_group(0);
+    let terminal = Terminal::spawn(command);
+    let slave = terminal.slave.try_clone().unwrap();
+    (terminal, slave)
 }
 
 #[test]
