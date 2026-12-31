@@ -5,6 +5,7 @@ use std::{
     fs::{self, File, OpenOptions, Permissions},
     io::{self, BufRead, Read, Write},
     net::SocketAddr,
+    num::NonZeroU32,
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream,
@@ -30,6 +31,17 @@ const OTHER_UNITS: [&str; 4] = [
     "/usr/local/lib/systemd/system",
     "/usr/lib/systemd/system",
     "/lib/systemd/system",
+];
+/// The rest of the system unit search path in systemd.unit(5).
+const OTHER_DROP_INS: [&str; 8] = [
+    "/etc/systemd/system.control",
+    "/run/systemd/system.control",
+    "/run/systemd/transient",
+    "/run/systemd/generator.early",
+    "/etc/systemd/system.attached",
+    "/run/systemd/system.attached",
+    "/run/systemd/generator",
+    "/run/systemd/generator.late",
 ];
 /// The first line of our own unit. Do not change it: older units have it too.
 const MARK: &str = "# Written by \"essorun-server install\". It is written again the next time.";
@@ -321,6 +333,12 @@ impl Installer<'_> {
             }
             Some(_) => return Err(io::Error::other(format!("{FOLDER} is not a folder."))),
         };
+        for folder in [UNITS].into_iter().chain(OTHER_UNITS).chain(OTHER_DROP_INS) {
+            let path = format!("{folder}/{SERVICE}.d");
+            if entry(&self.at(&path))?.is_some() {
+                return Err(io::Error::other(format!("There is a drop-in at {path}.")));
+            }
+        }
         for folder in OTHER_UNITS {
             let path = format!("{folder}/{SERVICE}");
             if entry(&self.at(&path))?.is_some() {
@@ -449,20 +467,48 @@ impl Installer<'_> {
 
     fn wait_for_answer(&mut self) -> io::Result<String> {
         let until = Instant::now() + self.wait;
-        loop {
+        let socket = self.at(FOLDER).join("server.sock");
+        let stable = Duration::from_secs(1);
+        while Instant::now() < until {
             // Another program may have the folder open while the service fails.
-            if let Ok(status) = ask_status(&self.at(FOLDER).join("server.sock"))
-                && self.systemctl(&["is-active", "--quiet", SERVICE]).is_ok()
+            if let Ok(status) = ask_status(&socket)
+                && Instant::now() < until
+                && let Some(pid) = self.active_pid()
             {
-                return Ok(status);
+                if until.saturating_duration_since(Instant::now()) <= stable {
+                    break;
+                }
+                thread::sleep(stable);
+                if Instant::now() < until
+                    && self.active_pid() == Some(pid)
+                    && Instant::now() < until
+                {
+                    return Ok(status);
+                }
             }
-            if Instant::now() >= until {
-                return Err(io::Error::other(format!(
-                    "The server did not answer. Read its log with: sudo journalctl -u {USER}"
-                )));
-            }
-            thread::sleep(Duration::from_millis(200));
+            thread::sleep(
+                Duration::from_millis(200).min(until.saturating_duration_since(Instant::now())),
+            );
         }
+        Err(io::Error::other(format!(
+            "The server did not answer. Read its log with: sudo journalctl -u {USER}"
+        )))
+    }
+
+    fn active_pid(&mut self) -> Option<NonZeroU32> {
+        self.systemctl(&["is-active", "--quiet", SERVICE]).ok()?;
+        let output = self
+            .system
+            .call(SYSTEMCTL, &["show", "-p", "MainPID", "--value", SERVICE])
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        std::str::from_utf8(&output.stdout)
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
     }
 }
 

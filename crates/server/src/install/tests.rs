@@ -17,6 +17,7 @@ const RELOAD: &str = "/usr/bin/systemctl daemon-reload";
 const ENABLE: &str = "/usr/bin/systemctl enable essorun-server.service";
 const RESTART: &str = "/usr/bin/systemctl restart essorun-server.service";
 const ACTIVE: &str = "/usr/bin/systemctl is-active --quiet essorun-server.service";
+const MAIN_PID: &str = "/usr/bin/systemctl show -p MainPID --value essorun-server.service";
 
 /// A machine in a temporary folder. It writes down every command.
 struct Machine {
@@ -26,7 +27,12 @@ struct Machine {
     user: Option<String>,
     /// The command that fails.
     broken: Option<&'static str>,
+    active_once: bool,
+    first_pid: Option<&'static str>,
+    pid: &'static str,
+    pid_checks: Vec<Instant>,
     status: &'static str,
+    wait: Duration,
 }
 
 fn answer(code: i32, out: &str, err: &str) -> io::Result<Output> {
@@ -57,7 +63,17 @@ impl System for Machine {
                 self.serve();
                 answer(0, "", "")
             }
-            RELOAD | ENABLE | ACTIVE => answer(0, "", ""),
+            ACTIVE => {
+                if self.active_once {
+                    self.broken = Some(ACTIVE);
+                }
+                answer(0, "", "")
+            }
+            MAIN_PID => {
+                self.pid_checks.push(Instant::now());
+                answer(0, self.first_pid.take().unwrap_or(self.pid), "")
+            }
+            RELOAD | ENABLE => answer(0, "", ""),
             _ => panic!("an unknown command: {call}"),
         }
     }
@@ -75,7 +91,12 @@ impl Machine {
             calls: Vec::new(),
             user: None,
             broken: None,
+            active_once: false,
+            first_pid: None,
+            pid: "4242\n",
+            pid_checks: Vec::new(),
             status: "Empty. Waiting for the first start.\n",
+            wait: Duration::from_secs(3),
         }
     }
 
@@ -123,12 +144,13 @@ impl Machine {
         let running = self.path(running);
         let administrator = self.own_number();
         let mut output = Vec::new();
+        let wait = self.wait;
         let result = Installer {
             root: &root,
             running: &running,
             administrator,
             system: self,
-            wait: Duration::from_millis(500),
+            wait,
         }
         .install(plan, &mut typed.as_bytes(), &mut output);
         (String::from_utf8(output).unwrap(), result)
@@ -173,13 +195,19 @@ fn plan(addresses: &[&str]) -> Plan {
 #[test]
 fn a_new_machine_gets_the_user_the_program_and_the_service() {
     let mut machine = Machine::new();
+    for folder in ["service.d", "essorun-.service.d"] {
+        fs::create_dir(machine.path("etc/systemd/system").join(folder)).unwrap();
+    }
     let plan = plan(&["10.0.0.1:443", "[fd00::1]:8443"]);
     let (shown, result) = machine.install(&plan, "yes\n");
     result.unwrap();
     assert_eq!(
         machine.calls,
-        [ASK_USER, MAKE_USER, RELOAD, ENABLE, RESTART, ACTIVE]
+        [
+            ASK_USER, MAKE_USER, RELOAD, ENABLE, RESTART, ACTIVE, MAIN_PID, ACTIVE, MAIN_PID
+        ]
     );
+    assert!(machine.pid_checks[1] - machine.pid_checks[0] >= Duration::from_secs(1));
     let installed = fs::read(machine.path(INSTALLED)).unwrap();
     assert_eq!(installed, b"the new program");
     assert_eq!(machine.mode(INSTALLED), 0o755);
@@ -200,8 +228,8 @@ fn a_new_machine_gets_the_user_the_program_and_the_service() {
         assert!(shown.contains(part), "{part} is missing in: {shown}");
     }
     // Nothing is left beside the two files.
-    for folder in ["usr/local/bin", "etc/systemd/system"] {
-        assert_eq!(fs::read_dir(machine.path(folder)).unwrap().count(), 1);
+    for (folder, count) in [("usr/local/bin", 1), ("etc/systemd/system", 3)] {
+        assert_eq!(fs::read_dir(machine.path(folder)).unwrap().count(), count);
     }
 }
 
@@ -217,7 +245,12 @@ fn a_second_time_updates_its_own_files_and_keeps_the_folder() {
     let second = plan(&["10.0.0.2:8443"]);
     let (shown, result) = machine.install(&second, "yes\n");
     result.unwrap();
-    assert_eq!(machine.calls, [ASK_USER, RELOAD, ENABLE, RESTART, ACTIVE]);
+    assert_eq!(
+        machine.calls,
+        [
+            ASK_USER, RELOAD, ENABLE, RESTART, ACTIVE, MAIN_PID, ACTIVE, MAIN_PID
+        ]
+    );
     assert_eq!(
         fs::read(machine.path(INSTALLED)).unwrap(),
         b"a newer program"
@@ -314,6 +347,82 @@ fn something_foreign_is_named_and_nothing_changes() {
 }
 
 #[test]
+fn service_drop_ins_are_named_and_nothing_changes() {
+    for folder in [
+        "etc/systemd/system",
+        "run/systemd/system",
+        "usr/local/lib/systemd/system",
+        "usr/lib/systemd/system",
+        "lib/systemd/system",
+        "etc/systemd/system.control",
+        "run/systemd/system.control",
+        "run/systemd/transient",
+        "run/systemd/generator.early",
+        "etc/systemd/system.attached",
+        "run/systemd/system.attached",
+        "run/systemd/generator",
+        "run/systemd/generator.late",
+    ] {
+        let mut machine = Machine::new();
+        let path = format!("{folder}/{SERVICE}.d");
+        fs::create_dir_all(machine.path(&path)).unwrap();
+        let before = machine.everything();
+
+        let (shown, result) = machine.install(&plan(&["10.0.0.1:443"]), "yes\n");
+        let error = result.expect_err(&path).to_string();
+        assert!(error.contains(&format!("/{path}")), "{error}");
+        assert!(error.ends_with("Nothing was changed."), "{error}");
+        assert_eq!(shown, "");
+        assert_eq!(machine.calls, [ASK_USER]);
+        assert!(machine.everything() == before);
+    }
+}
+
+#[test]
+fn a_service_that_stops_is_not_accepted() {
+    let mut machine = Machine::new();
+    machine.active_once = true;
+    machine.wait = Duration::from_millis(1500);
+    let (_, result) = machine.install(&plan(&["10.0.0.1:443"]), "yes\n");
+    assert!(result.unwrap_err().to_string().contains("journalctl"));
+    assert!(
+        machine
+            .calls
+            .windows(3)
+            .any(|calls| calls == [ACTIVE, MAIN_PID, ACTIVE])
+    );
+}
+
+#[test]
+fn a_service_with_a_changed_pid_is_not_accepted() {
+    let mut machine = Machine::new();
+    machine.first_pid = Some("1234\n");
+    machine.wait = Duration::from_millis(1500);
+    let (_, result) = machine.install(&plan(&["10.0.0.1:443"]), "yes\n");
+    assert!(result.unwrap_err().to_string().contains("journalctl"));
+    assert!(machine.pid_checks.len() >= 2);
+}
+
+#[test]
+fn a_service_with_pid_zero_is_not_accepted() {
+    let mut machine = Machine::new();
+    machine.pid = "0\n";
+    machine.wait = Duration::from_millis(1500);
+    let (_, result) = machine.install(&plan(&["10.0.0.1:443"]), "yes\n");
+    assert!(result.unwrap_err().to_string().contains("journalctl"));
+    assert!(!machine.pid_checks.is_empty());
+}
+
+#[test]
+fn the_stability_check_has_to_fit_in_the_wait() {
+    let mut machine = Machine::new();
+    machine.wait = Duration::from_millis(500);
+    let (_, result) = machine.install(&plan(&["10.0.0.1:443"]), "yes\n");
+    assert!(result.unwrap_err().to_string().contains("journalctl"));
+    assert_eq!(machine.pid_checks.len(), 1);
+}
+
+#[test]
 fn without_a_clear_yes_nothing_changes() {
     for typed in ["", "\n", "no\n", "y\n", "Yes\n", "yes please\n"] {
         let mut machine = Machine::new();
@@ -377,6 +486,7 @@ fn after_a_failure_the_next_run_finishes_the_work() {
     for (spoil, repair, part, done) in cases {
         let mut machine = Machine::new();
         spoil(&mut machine);
+        machine.wait = Duration::from_millis(500);
         let (shown, result) = machine.install(&plan, "yes\n");
         let error = result.unwrap_err().to_string();
         assert!(error.contains(part), "{error}");
@@ -387,6 +497,7 @@ fn after_a_failure_the_next_run_finishes_the_work() {
         assert_eq!(rest.matches("- ").count(), 7 - done, "{shown}");
 
         repair(&mut machine);
+        machine.wait = Duration::from_secs(3);
         let (_, result) = machine.install(&plan, "yes\n");
         result.unwrap();
         assert_eq!(machine.calls.contains(&MAKE_USER.to_owned()), done == 0);

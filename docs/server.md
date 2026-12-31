@@ -76,7 +76,8 @@ administrator can open this folder.
 and only for your private network.
 
 If there is a user, a folder or a service of that name which is not its own,
-`install` changes nothing and says what it found. If a step fails, it says what
+`install` changes nothing and says what it found. The same goes for extra settings
+for this service, such as the ones `systemctl edit` makes. If a step fails, it says what
 was done. Repair the cause and run the same command again. It deletes no data.
 
 `essorun-server install --print --listen <address:port>` only prints the
