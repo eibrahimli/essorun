@@ -501,16 +501,17 @@ impl Service {
         )
     }
 
-    /// Strangers that proved the start code and keep their places. The oldest
-    /// few are enough for setup. A holder of the code cannot take every place.
+    /// Count shown and staged proposals first, then protect the oldest proofs.
+    /// A proposal already holds its place and uses part of the proof allowance.
     fn proven_strangers(&self) -> Vec<u64> {
+        let now = Instant::now();
         let mut proven: Vec<_> = self
             .peers
             .iter()
             .filter(|(_, peer)| peer.rank.is_none() && self.has_setup(peer))
             .map(|(&id, _)| id)
             .collect();
-        proven.sort_unstable();
+        proven.sort_unstable_by_key(|&id| (self.approval_holds(id, now).is_none(), id));
         proven.truncate(limits::PROVEN_STRANGERS);
         proven
     }

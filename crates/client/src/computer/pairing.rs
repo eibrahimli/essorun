@@ -405,11 +405,11 @@ impl Join {
 async fn read_welcome(join: &Join, code: &PairingCode) -> Result<Vec<u8>, Error> {
     let keys: DeviceKeys = join.candidate.keys()?;
     let slot = slot(code);
-    let mut client: Option<Client> = None;
+    let mut client = None;
     let mut backoff = Backoff::for_pairing();
     loop {
-        let peer = match client.as_mut() {
-            Some(peer) => peer,
+        let (peer, since) = match client.as_mut() {
+            Some(connection) => connection,
             None => match wire::connect(&join.candidate.address, &keys.signing).await {
                 Ok(peer) if peer.role() == Role::Removed => return Err(Error::Removed),
                 Ok(mut peer) => {
@@ -429,7 +429,7 @@ async fn read_welcome(join: &Join, code: &PairingCode) -> Result<Vec<u8>, Error>
                         }
                         return Err(error);
                     }
-                    client.insert(peer)
+                    client.insert((peer, since))
                 }
                 Err(
                     Error::Offline(error)
@@ -450,7 +450,11 @@ async fn read_welcome(join: &Join, code: &PairingCode) -> Result<Vec<u8>, Error>
         )
         .await
         {
-            Err(Error::Server(Problem::Missing)) => backoff = Backoff::for_pairing(),
+            Err(Error::Server(Problem::Missing)) => {
+                if since.elapsed() >= limits::PAIR_RETRY {
+                    backoff = Backoff::for_pairing();
+                }
+            }
             Err(Error::NoAnswer(_)) => {
                 // A role change fences an unknown login. Reconnect for reads only.
                 client = None;

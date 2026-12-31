@@ -577,6 +577,56 @@ async fn words_from_an_older_chain_leave_keys_behind() {
 }
 
 #[tokio::test]
+async fn a_restart_on_the_same_line_can_pass_an_unused_pairing_after_review() {
+    #[cfg(target_os = "macos")]
+    let (_keychain, _scope) = isolated_keychain();
+    let server_folder = tempdir().unwrap();
+    let old_folder = tempdir().unwrap();
+    let new_folder = tempdir().unwrap();
+    let server = Server::bind(Config::for_tests(server_folder.path()))
+        .await
+        .unwrap();
+    let address = server.address().unwrap();
+    let running = tokio::spawn(server.run());
+    let name = Name::new("Office").unwrap();
+    let mut old = Computer::open(old_folder.path()).unwrap();
+    let mut new = Computer::open(new_folder.path()).unwrap();
+
+    let (mut terminal, code) = admin(server_folder.path(), "first-start\n").await;
+    let draft = old
+        .prepare_start(&address, name.clone(), StartMode::First, &code)
+        .await
+        .unwrap();
+    approve_start(&mut old, &mut terminal, draft).await;
+    add_computer(&mut old, &mut new, &address).await;
+    old.offer_computer(&address, name.clone()).await.unwrap();
+
+    let (mut terminal, code) = admin(server_folder.path(), "new-start\n").await;
+    let draft = new
+        .prepare_start(&address, name.clone(), StartMode::Again, &code)
+        .await
+        .unwrap();
+    approve_start(&mut new, &mut terminal, draft).await;
+
+    let (_terminal, code) = admin(server_folder.path(), "new-start\n").await;
+    assert!(matches!(
+        old.check_start_mode(&address, &StartMode::Again),
+        Err(Error::PendingStart)
+    ));
+    let review = old
+        .review_address_for_setup(&address, Some(&code))
+        .await
+        .unwrap();
+    assert!(!review.same_list());
+    assert_eq!(old.address(), Some(&address));
+    old.accept_address(review).unwrap();
+    old.prepare_start(&address, name, StartMode::Again, &code)
+        .await
+        .unwrap();
+    running.abort();
+}
+
+#[tokio::test]
 async fn newer_words_keep_the_older_saved_main_key_without_advice() {
     #[cfg(target_os = "macos")]
     let (_keychain, _scope) = isolated_keychain();
@@ -1058,4 +1108,85 @@ async fn a_waiting_computer_comes_back_before_the_device_gives_up() {
             "{pause:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_short_pairing_welcome_wait_keeps_the_retry_delay() {
+    #[cfg(target_os = "macos")]
+    let (_keychain, _scope) = isolated_keychain();
+    use essorun_connection::{
+        Frame, Kind, Problem, Reader, Role, State, limits, login, tls, write,
+    };
+    use tokio::{
+        net::TcpListener,
+        time::{Instant, timeout},
+    };
+
+    let folder = tempdir().unwrap();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let (config, public) = tls::server_config(&tls::generate_private_key().unwrap()).unwrap();
+    let address = ServerAddress::from(listener.local_addr().unwrap())
+        .with_keys(tls::fingerprint(&public), DoorKey::random());
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let fake = async {
+        let mut last_cut = Instant::now();
+        for attempt in 0..3 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = acceptor.accept(stream).await.unwrap();
+            let (read, mut send) = tokio::io::split(stream);
+            let mut reader = Reader::new(read);
+            let mut challenge = login::VERSION.to_be_bytes().to_vec();
+            challenge.extend(login::challenge().unwrap());
+            write(&mut send, &Frame::new(Kind::Challenge, challenge))
+                .await
+                .unwrap();
+            assert_eq!(reader.read(State::Small).await.unwrap().kind, Kind::Proof);
+            write(
+                &mut send,
+                &Frame::new(Kind::Identity, vec![Role::Unknown as u8]),
+            )
+            .await
+            .unwrap();
+            if attempt == 0 {
+                assert!(reader.read(State::Small).await.is_err());
+                continue;
+            }
+            assert_eq!(
+                reader.read(State::Small).await.unwrap().kind,
+                Kind::PairWait
+            );
+            write(&mut send, &Frame::empty(Kind::Data)).await.unwrap();
+            assert_eq!(
+                reader.read(State::Small).await.unwrap().kind,
+                Kind::TakeWelcome
+            );
+            write(&mut send, &Frame::problem(Problem::Missing))
+                .await
+                .unwrap();
+            // Wait for the next poll so the client has handled Missing.
+            assert_eq!(
+                reader.read(State::Small).await.unwrap().kind,
+                Kind::TakeWelcome
+            );
+            last_cut = Instant::now();
+            send.shutdown().await.unwrap();
+        }
+        let _next = listener.accept().await.unwrap();
+        last_cut.elapsed()
+    };
+    let mut computer = Computer::open(folder.path()).unwrap();
+    let pause = timeout(limits::PAIR_OPEN, async {
+        tokio::select! {
+            pause = fake => pause,
+            _ = async {
+                computer.offer_computer(&address, Name::new("Office").unwrap()).await.unwrap();
+                computer.wait_for_computer().await
+            } => panic!("the pairing wait ended before reconnecting"),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(pause >= limits::RETRY_FIRST * 2, "{pause:?}");
 }

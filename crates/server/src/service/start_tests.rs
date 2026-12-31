@@ -460,6 +460,39 @@ fn the_words_without_the_code_cannot_cut_the_connection_that_proved_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_shown_proposal_leaves_a_place_for_its_reconnecting_device() {
+    let (_folder, mut service, keys, _, _) = fixture();
+    let (ticket, mut prompts, _notices) = service.open_approval(StartMode::First).unwrap();
+    let mut earlier = Vec::new();
+    for _ in 0..limits::PROVEN_STRANGERS {
+        let (peer, _, reply) = attach(&mut service, SigningKey::random().signer());
+        prove_current(&mut service, peer);
+        earlier.push((peer, reply));
+    }
+
+    let signer = keys.signing.signer();
+    let change = first_change(&keys);
+    let proposal = || Frame::new(Kind::Start, change.to_bytes());
+    let (silent, _, _silent_reply) = attach(&mut service, signer);
+    prove_current(&mut service, silent);
+    assert!(service.handle(silent, proposal()));
+    assert!(prompts.try_recv().is_ok());
+    tokio::time::advance(limits::LOGIN_GRACE).await;
+
+    let (peer, _, _reply) = attach(&mut service, signer);
+    assert!(service.peers.contains_key(&silent));
+    assert!(!service.peers.contains_key(&earlier.last().unwrap().0));
+    assert!(service.peers.contains_key(&earlier[0].0));
+    prove_current(&mut service, peer);
+    assert!(service.handle(peer, proposal()));
+    assert!(prompts.try_recv().is_err());
+    assert_eq!(
+        service.approve(ticket, b"yes"),
+        ("Saved. The device can reconnect.\n", false)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn strangers_cannot_push_out_a_proven_start_and_the_code_does_not_take_every_place() {
     let (_folder, mut service, keys, _, _) = fixture();
     let _local = service.open_approval(StartMode::First).unwrap();
