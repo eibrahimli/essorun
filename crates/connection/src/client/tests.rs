@@ -425,6 +425,17 @@ async fn a_cleartext_version_one_server_gets_an_upgrade_message() {
         write(&mut stream, &Frame::new(Kind::Challenge, hello))
             .await
             .unwrap();
+        // Leave the socket open while the client reads the greeting. Closing
+        // with its TLS first message unread can reset the connection.
+        let drained = timeout(
+            Duration::from_secs(3),
+            tokio::io::copy(&mut stream, &mut tokio::io::sink()),
+        )
+        .await
+        .expect("the client closes after the old greeting");
+        if let Err(error) = drained {
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        }
     });
     assert!(matches!(
         Client::connect(address, &SigningKey::random()).await,
