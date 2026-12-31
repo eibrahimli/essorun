@@ -169,6 +169,8 @@ key. Use `essorun-server address` to get its full line. A backup from before
 locked connections gets a new server key when it starts. Every device needs
 the new line, and machines need to be paired again until step 5 of the relay plan.
 
+If you run an older server version, stop the server before making a backup.
+
 For the planned public relay, see [what a stolen backup can
 expose](plans/open-relay.md#threats).
 
