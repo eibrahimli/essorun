@@ -543,6 +543,17 @@ fn pair_computer(owner: &Machine, joining: &mut Terminal) {
 }
 
 #[test]
+fn devices_on_an_unset_computer_suggests_setup() {
+    let computer = Machine::computer();
+    let reason = computer.essorun(&["devices"]).bad();
+    assert!(
+        reason.contains("Set up this computer first with essorun setup"),
+        "{reason}"
+    );
+    assert!(!reason.contains("--server"), "{reason}");
+}
+
+#[test]
 fn old_or_malformed_server_lines_are_refused_without_showing_the_keys() {
     use essorun_core::address::{DoorKey, ServerAddress, ServerKey};
 
@@ -2051,7 +2062,7 @@ fn first_start_pair_remove_and_get_back_in() {
     assert!(new != old && new != rotated);
     approve(&mut recovery, &mut local);
     let reason = computer.essorun(&["devices"]).bad();
-    let join_advice = "If you made a new start on another computer, pair this one again with essorun setup --server <address> --join.";
+    let join_advice = "If you made a new start on another computer, pair this one again with essorun setup --join.";
     assert!(reason.contains(join_advice), "{reason}");
     assert!(recovered.essorun(&["devices"]).good().contains("Recovered"));
     let former = recovered.essorun(&["machines"]).good();
