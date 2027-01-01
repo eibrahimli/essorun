@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use essorun_connection::{Client, Frame, Kind, Problem, Role};
+use essorun_connection::{Backoff, Client, Frame, Kind, Problem, Role};
 use essorun_core::{
     Refused,
     address::ServerAddress,
@@ -189,6 +189,7 @@ impl Computer {
                 let draft = Join {
                     candidate: Profile {
                         door_revision: 0,
+                        address_generation: 0,
                         id,
                         address,
                         keys: keys.to_secret_bytes().to_vec(),
@@ -412,19 +413,33 @@ impl Join {
 
 async fn read_welcome(join: &Join, code: &PairingCode) -> Result<Vec<u8>, Error> {
     let keys: DeviceKeys = join.candidate.keys()?;
-    let mut peer = wire::connect(&join.candidate.address, &keys.signing).await?;
+    let mut client: Option<Client> = None;
+    let mut backoff = Backoff::default();
     loop {
-        match wire::ask(
-            &mut peer,
-            Frame::new(Kind::TakeWelcome, slot(code)),
-            Kind::Data,
-        )
-        .await
-        {
-            Err(Error::Server(Problem::Missing)) => {}
+        let peer = match client.as_mut() {
+            Some(peer) => peer,
+            None => match wire::connect(&join.candidate.address, &keys.signing).await {
+                Ok(peer) if peer.role() == Role::Removed => return Err(Error::Removed),
+                Ok(peer) => client.insert(peer),
+                Err(
+                    Error::Offline(error)
+                    | Error::Lookup(error)
+                    | Error::LoginRefused(error)
+                    | Error::LoginProblem(error),
+                ) if error.retryable_login() => {
+                    sleep(backoff.next_delay()).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        match wire::ask(peer, Frame::new(Kind::TakeWelcome, slot(code)), Kind::Data).await {
+            Err(Error::Server(Problem::Missing)) => backoff = Backoff::default(),
             Err(Error::NoAnswer(_)) => {
                 // A role change fences an unknown login. Reconnect for reads only.
-                peer = wire::connect(&join.candidate.address, &keys.signing).await?;
+                client = None;
+                sleep(backoff.next_delay()).await;
+                continue;
             }
             result => return result,
         }

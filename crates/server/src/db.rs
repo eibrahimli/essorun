@@ -3,7 +3,7 @@
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -19,7 +19,7 @@ use essorun_core::{
 use rusqlite::{Connection, Error, ErrorCode, OptionalExtension, Transaction, params};
 use zeroize::Zeroizing;
 
-use crate::limits;
+use crate::{limits, locked::Identity};
 
 const STEPS: &[&str] = &[
     "
@@ -88,6 +88,25 @@ fn io_error(error: Error) -> io::Error {
     io::Error::other(match error.sqlite_error_code() {
         Some(ErrorCode::DiskFull) => "The server disk is full.",
         _ => "The server could not open or upgrade its database.",
+    })
+}
+
+const KEY_CHANGE_BUSY: &str =
+    "Close sqlite3 or any other program using server.db or server-key.db, then try again.";
+
+fn key_change_error(error: Error) -> io::Error {
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+            io::Error::other(KEY_CHANGE_BUSY)
+        }
+        _ => io_error(error),
+    }
+}
+
+fn marker_error(error: Error) -> io::Error {
+    io::Error::other(match error.sqlite_error_code() {
+        Some(ErrorCode::DiskFull) => "The server disk is full. Could not write server-key.db.",
+        _ => "Could not read server-key.db, the server key marker.",
     })
 }
 
@@ -235,6 +254,139 @@ impl Db {
                 },
             )
             .map_err(io_error)
+    }
+
+    pub fn load_identity(&mut self) -> io::Result<Option<Identity>> {
+        let path = self.folder.join("server-key.db");
+        let unreadable = |error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!("Could not read server-key.db. {error}"),
+            )
+        };
+        let marker = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(unreadable)?;
+        if !marker.metadata().map_err(unreadable)?.is_file() {
+            return Err(io::Error::other(
+                "The server key marker server-key.db must be a regular file.",
+            ));
+        }
+        // Closing another descriptor after SQLite opens the file would release
+        // SQLite's process-wide locks on the marker as well.
+        drop(marker);
+        let path = path.canonicalize().map_err(unreadable)?;
+        self.db
+            .execute(
+                "ATTACH DATABASE CAST(?1 AS TEXT) AS server_key",
+                [path.as_os_str().as_bytes()],
+            )
+            .map_err(marker_error)?;
+        self.db
+            .execute_batch(
+                "PRAGMA server_key.journal_mode = DELETE;
+                 PRAGMA server_key.synchronous = EXTRA;
+                 CREATE TABLE IF NOT EXISTS server_key.marker (
+                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                     pin BLOB NOT NULL CHECK (length(pin) = 16)
+                 ) STRICT;",
+            )
+            .map_err(marker_error)?;
+        let pin: Option<[u8; 16]> = self
+            .db
+            .query_row("SELECT pin FROM server_key.marker", [], |row| row.get(0))
+            .optional()
+            .map_err(marker_error)?;
+        let Some(pin) = pin else {
+            // A database alone could be a backup of an already retired key.
+            let has_devices: bool = self
+                .db
+                .query_row("SELECT EXISTS (SELECT 1 FROM members)", [], |row| {
+                    row.get(0)
+                })
+                .map_err(io_error)?;
+            let (identity, _) = self.replace_identity()?;
+            if has_devices {
+                crate::log(format_args!(
+                    "The server made new keys because server-key.db had no saved key. All devices need the new server line from essorun-server address."
+                ));
+            }
+            return Ok(Some(identity));
+        };
+        let identity = Identity::from_private_key(&self.private_key()?)?;
+        Ok((identity.pin.to_bytes() == pin).then_some(identity))
+    }
+
+    pub fn replace_identity(&mut self) -> io::Result<(Identity, DoorUpdate)> {
+        let private = tls::generate_private_key()?;
+        let identity = Identity::from_private_key(&private)?;
+        let door = DoorUpdate {
+            revision: 1,
+            key: DoorKey::random(),
+        };
+        let bytes = door.key.to_secret_bytes();
+        // SQLite uses one commit for attached files in rollback journal mode.
+        // WAL would commit the marker and the keys independently after a crash.
+        let saved = (|| {
+            for statement in [
+                "PRAGMA main.journal_mode = DELETE",
+                "PRAGMA server_key.journal_mode = DELETE",
+            ] {
+                let mode: String = self
+                    .db
+                    .query_row(statement, [], |row| row.get(0))
+                    .map_err(key_change_error)?;
+                if mode != "delete" {
+                    return Err(io::Error::other(KEY_CHANGE_BUSY));
+                }
+            }
+            self.db
+                .pragma_update(None, "synchronous", "EXTRA")
+                .map_err(key_change_error)?;
+            let tx = self.db.transaction().map_err(key_change_error)?;
+            tx.execute(
+                "UPDATE main.locked_connection SET private_key = ?1, door_key = ?2, revision = 1
+                 WHERE singleton = 1",
+                params![private.as_slice(), bytes.as_slice()],
+            )
+            .map_err(key_change_error)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO server_key.marker VALUES (1, ?1)",
+                [identity.pin.to_bytes().as_slice()],
+            )
+            .map_err(key_change_error)?;
+            #[cfg(test)]
+            test_cut("server-key/before-commit");
+            tx.commit().map_err(|error| {
+                // Removing the shared journal commits both files. A later
+                // directory sync can still fail. Stop the workers and let
+                // SQLite recover before serving any identity again.
+                assert!(
+                    error.sqlite_error_code() != Some(ErrorCode::SystemIoFailure),
+                    "Server key commit encountered an I/O error. Restart to recover the database."
+                );
+                key_change_error(error)
+            })?;
+            #[cfg(test)]
+            test_cut("server-key/after-commit");
+            Ok::<(), io::Error>(())
+        })();
+        // Failure to switch journal modes after a commit cannot undo the keys.
+        if self
+            .db
+            .execute_batch("PRAGMA main.journal_mode = WAL; PRAGMA main.synchronous = FULL;")
+            .is_err()
+        {
+            crate::log(format_args!(
+                "Could not switch the server database back to WAL mode."
+            ));
+        }
+        saved?;
+        Ok((identity, door))
     }
 
     pub fn rotate_door(&self) -> io::Result<DoorUpdate> {

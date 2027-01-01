@@ -420,7 +420,7 @@ impl RemoteMachine {
                     let frame = current.peer.receive().await.map_err(before)?;
                     if frame.kind == Kind::DoorKey {
                         computer
-                            .save_door(&current.id, &current.peer)
+                            .save_door(&current.id, current.address_generation, &current.peer)
                             .map_err(before)?;
                     }
                     if self.copy_changed(&frame, session)? {
@@ -683,7 +683,9 @@ impl Following {
         retry: &mut essorun_connection::Backoff,
         reconnecting: &mut bool,
     ) -> Result<(), Error> {
-        let mut news = self.machine.connect(&mut self.computer).await?.peer;
+        let news = self.machine.connect(&mut self.computer).await?;
+        let news_generation = news.address_generation;
+        let mut news = news.peer;
         let mut read = self.machine.connect(&mut self.computer).await?;
         let mut online = self.machine.presence(&mut read).await?;
         loop {
@@ -723,14 +725,14 @@ impl Following {
                         frame = news.receive() => {
                             let frame = frame.map_err(before)?;
                             if frame.kind == Kind::DoorKey {
-                                self.computer.save_door(&read.id, &news).map_err(before)?;
+                                self.computer.save_door(&read.id, news_generation, &news).map_err(before)?;
                             }
                             self.news(&frame, &mut change)?;
                         }
                         // Keep the idle read connection answering heartbeats too.
                         frame = read.peer.receive() => {
                             if frame.map_err(before)?.kind == Kind::DoorKey {
-                                self.computer.save_door(&read.id, &read.peer).map_err(before)?;
+                                self.computer.save_door(&read.id, read.address_generation, &read.peer).map_err(before)?;
                             }
                         }
                     }
@@ -741,7 +743,9 @@ impl Following {
                     Ok(frame) => {
                         let frame = frame.map_err(before)?;
                         if frame.kind == Kind::DoorKey {
-                            self.computer.save_door(&read.id, &news).map_err(before)?;
+                            self.computer
+                                .save_door(&read.id, news_generation, &news)
+                                .map_err(before)?;
                         }
                         self.news(&frame, &mut change)?;
                     }

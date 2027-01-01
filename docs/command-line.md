@@ -165,9 +165,28 @@ list, confirm the new address to keep the computer's pairing.
 For a different server, the computer keeps its old keys until you finish
 setup there or pair with `--join`.
 
-A daemon with an old saved address keeps its pairing and history here.
-It stays offline until it is paired again or can move to the full server line
-in a later version. Moving that pairing is [step 5 of the relay plan](plans/open-relay.md#pull-requests-in-order).
+## Move to a new server line
+
+Run `essorun move` where the machine is paired. Paste the full line from the
+administrator's terminal. You can also give it as `essorun move '<line>'`.
+The prompt keeps the line out of shell history. Check the old and new addresses
+and type `yes`.
+
+The machine checks the server key and the signed device list before saving
+the line. A successful move keeps the pairing, history and waiting copies.
+If the list is different or the machine was removed, pair it again.
+If the server does not know the machine, there are two causes. After a new
+start on that server, pair the machine again. The other cause is a backup from
+before the machine was paired.
+If the server has an older list or came back from such a backup, run
+`sudo essorun-server --folder <path> new-start` on the server and
+`essorun setup --new-start` on the computer with the latest list. Then
+[pair your other devices and machines again](#add-a-machine-or-computer).
+This command also works for an old saved address that had no keys.
+
+If a computer profile is saved in the same Essorun folder, `move` checks and
+updates it too. If only one update works, the command says which one. Run
+`essorun move` again with the same line to finish the other update.
 
 ## Add a project
 

@@ -3,12 +3,13 @@ use std::{
     io,
     net::IpAddr,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 
 use essorun_connection::{Error, Frame, Kind, door, login, write};
-use essorun_core::address::DoorKey;
+use essorun_core::address::{DoorKey, ServerKey};
 use rustls::server::Acceptor;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -25,6 +26,24 @@ const USED_TAGS: usize = 8192;
 const USED_TAGS_PER_GROUP: usize = USED_TAGS / 8;
 // A proof may first be used at the early edge of its window.
 const KEEP_TAG_FOR: Duration = Duration::from_secs(2 * door::WINDOW as u64);
+
+pub(crate) struct Identity {
+    pub tls: Arc<rustls::ServerConfig>,
+    pub public_key: Arc<[u8]>,
+    pub pin: ServerKey,
+}
+
+impl Identity {
+    pub fn from_private_key(key: &[u8]) -> io::Result<Self> {
+        let (tls, public_key) = essorun_connection::tls::server_config(key)?;
+        let pin = essorun_connection::tls::fingerprint(&public_key);
+        Ok(Self {
+            tls,
+            public_key: public_key.into(),
+            pin,
+        })
+    }
+}
 
 pub(crate) async fn hello(
     stream: TcpStream,

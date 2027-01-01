@@ -1,14 +1,17 @@
 use std::{io, net::SocketAddr};
 
 use essorun_connection::limits::APPROVAL;
-use essorun_core::address::{ServerAddress, ServerKey};
+use essorun_core::address::ServerAddress;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
     time::{Instant, timeout, timeout_at},
 };
 
-use crate::{Shared, limits, service::StartMode};
+use crate::{
+    Shared, limits,
+    service::{KEY_MISMATCH, StartMode},
+};
 
 async fn line(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -25,32 +28,41 @@ async fn line(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
     ))
 }
 
-pub(crate) async fn serve(
-    service: Shared,
-    mut stream: UnixStream,
-    listen: SocketAddr,
-    pin: ServerKey,
-) {
+pub(crate) async fn serve(service: Shared, mut stream: UnixStream, listen: SocketAddr) {
     let Ok(Ok(command)) = timeout(essorun_connection::limits::LOGIN, line(&mut stream)).await
     else {
         return;
     };
     let mode = match command.as_slice() {
         b"status" => {
-            let status = service.lock().unwrap().status();
+            let status = {
+                let service = service.lock().unwrap();
+                if service.identity().is_some() {
+                    service.status()
+                } else {
+                    format!("Closed for key recovery.\n{KEY_MISMATCH}")
+                }
+            };
             let _ = stream.write_all(status.as_bytes()).await;
             return;
         }
         b"first-start" => StartMode::First,
         b"new-door-key" => {
-            let result = service.lock().unwrap().rotate_door();
-            let message = if result.is_ok() {
-                b"Saved. The door key changed. Run essorun-server address for the new line.\n"
-                    .as_slice()
-            } else {
-                b"Could not save the new door key.\n".as_slice()
+            let message = {
+                let mut service = service.lock().unwrap();
+                if service.identity().is_none() {
+                    KEY_MISMATCH
+                } else if service.rotate_door().is_ok() {
+                    "Saved. The door key changed. Run essorun-server address for the new line.\n"
+                } else {
+                    "Could not save the new door key.\n"
+                }
             };
-            let _ = stream.write_all(message).await;
+            let _ = stream.write_all(message.as_bytes()).await;
+            return;
+        }
+        b"new-server-key" => {
+            let _ = timeout(APPROVAL, rotate_identity(&service, &mut stream, listen)).await;
             return;
         }
         b"new-start" => StartMode::New,
@@ -67,7 +79,7 @@ pub(crate) async fn serve(
             if let Some(endpoint) = endpoint {
                 let _ = timeout(
                     ADDRESS_WRITE,
-                    write_address(&service, &mut stream, endpoint, pin),
+                    write_address(&service, &mut stream, endpoint),
                 )
                 .await;
             } else {
@@ -80,7 +92,14 @@ pub(crate) async fn serve(
             return;
         }
     };
-    let approval = service.lock().unwrap().open_approval(mode);
+    let approval = {
+        let mut service = service.lock().unwrap();
+        if service.identity().is_none() {
+            Err(KEY_MISMATCH)
+        } else {
+            service.open_approval(mode)
+        }
+    };
     let (ticket, receiver, notices) = match approval {
         Ok(approval) => approval,
         Err(message) => {
@@ -92,9 +111,9 @@ pub(crate) async fn serve(
     let deadline = Instant::now() + APPROVAL;
     let _ = timeout_at(deadline, async {
         if mode == StartMode::First {
-            write_address(&guard.service, &mut stream, listen.into(), pin).await?;
+            write_address(&guard.service, &mut stream, listen.into()).await?;
         }
-        review(&guard, &mut stream, receiver, notices).await
+        review(&guard, mode, &mut stream, receiver, notices).await
     })
     .await;
 }
@@ -105,24 +124,74 @@ async fn write_address(
     service: &Shared,
     stream: &mut UnixStream,
     endpoint: ServerAddress,
-    pin: ServerKey,
 ) -> io::Result<()> {
-    let updates = service.lock().unwrap().door_updates();
-    let address = endpoint.with_keys(pin, updates.borrow().key.clone());
+    let address = service.lock().unwrap().address(endpoint);
+    let Some(address) = address else {
+        return stream.write_all(KEY_MISMATCH.as_bytes()).await;
+    };
+    write_line(stream, address).await
+}
+
+async fn write_line(stream: &mut UnixStream, address: ServerAddress) -> io::Result<()> {
     let line = address.to_secret_text();
     stream.write_all(line.as_bytes()).await?;
     stream.write_all(b"\n").await
 }
 
+async fn rotate_identity(
+    service: &Shared,
+    stream: &mut UnixStream,
+    listen: SocketAddr,
+) -> io::Result<()> {
+    let before = service.lock().unwrap().identity().map(|one| one.pin);
+    stream.write_all(b"Every device and machine will be cut off until it gets the new server line. Share the new line privately from this terminal.\nType yes to replace the server key.\n").await?;
+    if line(stream).await? != b"yes" {
+        return stream.write_all(b"The server key was not changed.\n").await;
+    }
+    let updated = {
+        let mut service = service.lock().unwrap();
+        if service.identity().map(|one| one.pin) != before {
+            Err(io::Error::other(
+                "Another terminal already replaced the key. Run essorun-server address for the current line.",
+            ))
+        } else {
+            service
+                .rotate_identity()
+                .map(|()| service.address(listen.into()).unwrap())
+        }
+    };
+    let address = match updated {
+        Ok(address) => address,
+        Err(error) => {
+            return stream
+                .write_all(format!("Could not change the server key. {error}\n").as_bytes())
+                .await;
+        }
+    };
+    stream
+        .write_all(b"Saved. The server key and the door key changed.\n")
+        .await?;
+    write_line(stream, address).await
+}
+
 async fn review(
     guard: &ApprovalGuard,
+    mode: StartMode,
     stream: &mut UnixStream,
     mut receiver: tokio::sync::mpsc::Receiver<String>,
     mut notices: tokio::sync::watch::Receiver<()>,
 ) -> io::Result<()> {
-    stream
-        .write_all(b"Waiting for a device. Connect a computer first when restoring.\n")
-        .await?;
+    let waiting = match mode {
+        StartMode::First => "Waiting for a device.\n",
+        StartMode::New => {
+            "Waiting for a device. If the server came back from a backup, run essorun setup --new-start on the computer with the latest list.\n"
+        }
+        // The essorun tool sends nothing that this mode takes.
+        StartMode::Restore => {
+            "Waiting for a device. To open the server with the essorun tool, end this command and run new-start.\n"
+        }
+    };
+    stream.write_all(waiting.as_bytes()).await?;
     loop {
         let review = tokio::select! {
             result = receiver.recv() => result.ok_or(io::ErrorKind::BrokenPipe)?,

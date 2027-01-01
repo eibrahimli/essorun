@@ -19,16 +19,18 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use essorun_connection::tls;
-use essorun_core::address::{ServerAddress, ServerKey};
+use essorun_core::address::ServerAddress;
 use nix::fcntl::{Flock, FlockArg};
 use tokio::{
-    net::{TcpListener, UnixListener},
+    net::{TcpListener, TcpSocket, UnixListener},
     task::{JoinError, JoinSet},
     time::{Instant, sleep_until},
 };
 
-use crate::{db::Db, service::Service};
+use crate::{
+    db::Db,
+    service::{KEY_MISMATCH, Service},
+};
 
 pub struct Config {
     folder: PathBuf,
@@ -72,12 +74,11 @@ impl Config {
 }
 
 pub struct Server {
-    tcp: TcpListener,
+    listen: SocketAddr,
+    tcp: Option<TcpListener>,
+    waiting: Option<TcpSocket>,
     local: UnixListener,
     service: Shared,
-    tls: Arc<rustls::ServerConfig>,
-    public_key: Arc<[u8]>,
-    pin: ServerKey,
     #[cfg(feature = "test-frames")]
     test_frames: Option<Arc<Path>>,
     _socket: SocketFile,
@@ -94,12 +95,19 @@ impl Server {
                 "Listen on a private network address. Public, loopback and all-address listeners are refused.",
             ));
         }
-        let tcp = TcpListener::bind(config.listen).await.map_err(|error| {
+        let socket = if config.listen.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        socket.set_reuseaddr(true)?;
+        socket.bind(config.listen).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 "Could not listen on the private network address.",
             )
         })?;
+        let listen = socket.local_addr()?;
         let folder = config.folder;
         match DirBuilder::new().mode(0o700).create(&folder) {
             Ok(()) => {}
@@ -121,13 +129,21 @@ impl Server {
         let lock = Flock::lock(lock, FlockArg::LockExclusiveNonblock)
             .map_err(|_| io::Error::other("The server folder is already in use."))?;
         let mut db = Db::open(&folder)?;
-        let (tls, public_key) = tls::server_config(&db.private_key()?)?;
-        let pin = tls::fingerprint(&public_key);
         if config.restore {
             db.close_for_restore()
                 .map_err(|problem| io::Error::other(problem.text()))?;
         }
-        let service = Arc::new(Mutex::new(Service::load(db)?));
+        let identity = db.load_identity()?;
+        // A bound socket reserves the port for local recovery. It accepts no
+        // connection until a current identity has been committed.
+        let (tcp, waiting) = if identity.is_some() {
+            (Some(socket.listen(1024)?), None)
+        } else {
+            (None, Some(socket))
+        };
+        let mut service = Service::load(db)?;
+        service.use_identity(identity);
+        let service = Arc::new(Mutex::new(service));
         let path = folder.join("server.sock");
         if let Ok(metadata) = fs::symlink_metadata(&path) {
             if !metadata.file_type().is_socket() {
@@ -141,12 +157,11 @@ impl Server {
         let socket = SocketFile(path);
         fs::set_permissions(&socket.0, fs::Permissions::from_mode(0o600))?;
         Ok(Self {
+            listen,
             tcp,
+            waiting,
             local,
             service,
-            tls,
-            public_key: public_key.into(),
-            pin,
             #[cfg(feature = "test-frames")]
             test_frames: config.loopback.then(|| Arc::from(folder.as_path())),
             _socket: socket,
@@ -155,18 +170,29 @@ impl Server {
     }
 
     pub fn socket_address(&self) -> io::Result<SocketAddr> {
-        self.tcp.local_addr()
+        Ok(self.listen)
     }
 
     pub fn address(&self) -> io::Result<ServerAddress> {
-        let address = ServerAddress::from(self.socket_address()?);
-        let door = self.service.lock().map_err(|_| stopped())?.door_updates();
-        Ok(address.with_keys(self.pin, door.borrow().key.clone()))
+        self.service
+            .lock()
+            .map_err(|_| stopped())?
+            .address(self.listen.into())
+            .ok_or_else(|| io::Error::other(KEY_MISMATCH.trim_end()))
     }
 
-    pub async fn run(self) -> io::Result<()> {
+    pub async fn run(mut self) -> io::Result<()> {
         let listen = self.socket_address()?;
-        log(format_args!("Server listening."));
+        if self.tcp.is_some() {
+            log(format_args!("Server listening."));
+        } else {
+            log(format_args!("{}", KEY_MISMATCH.trim_end()));
+        }
+        let mut identities = self
+            .service
+            .lock()
+            .map_err(|_| stopped())?
+            .identity_updates();
         let mut tcp = JoinSet::new();
         let mut local = JoinSet::new();
         let mut next_tcp = Instant::now();
@@ -174,6 +200,11 @@ impl Server {
         let mut clean_up = next_tcp;
         loop {
             tokio::select! {
+                result = identities.changed(), if self.waiting.is_some() => {
+                    result.map_err(io::Error::other)?;
+                    self.tcp = Some(self.waiting.take().unwrap().listen(1024)?);
+                    log(format_args!("Server listening."));
+                }
                 Some(result) = tcp.join_next(), if !tcp.is_empty() => worker_result(result)?,
                 Some(result) = local.join_next(), if !local.is_empty() => worker_result(result)?,
                 _ = sleep_until(clean_up) => {
@@ -188,8 +219,8 @@ impl Server {
                     };
                     clean_up = Instant::now() + pause;
                 }
-                accepted = async { sleep_until(next_tcp).await; self.tcp.accept().await },
-                    if remote_room(&tcp) => {
+                accepted = async { sleep_until(next_tcp).await; self.tcp.as_ref().unwrap().accept().await },
+                    if self.tcp.is_some() && remote_room(&tcp) => {
                     let (stream, address) = match accepted {
                         Ok(connection) => connection,
                         Err(error) => {
@@ -199,11 +230,16 @@ impl Server {
                         }
                     };
                     let service = self.service.clone();
-                    let hello = service.lock().map_err(|_| stopped())?.begin_hello(address.ip());
-                    if let Some(hello) = hello {
+                    let hello = {
+                        let mut service = service.lock().map_err(|_| stopped())?;
+                        service.identity().and_then(|identity| {
+                            service.begin_hello(address.ip()).map(|place| (place, identity))
+                        })
+                    };
+                    if let Some((hello, identity)) = hello {
                         let place = peers::HelloPlace::new(service, hello);
                         tcp.spawn(peers::serve(
-                            stream, address, place, allowed(address.ip(), listen.ip().is_loopback()), self.tls.clone(), self.public_key.clone(),
+                            stream, address, place, allowed(address.ip(), listen.ip().is_loopback()), identity.tls.clone(), identity.public_key.clone(),
                             #[cfg(feature = "test-frames")]
                             self.test_frames.clone(),
                         ));
@@ -212,7 +248,7 @@ impl Server {
                 accepted = async { sleep_until(next_local).await; self.local.accept().await } => {
                     match accepted {
                         Ok((stream, _)) if local.len() < limits::ADMIN_CONNECTIONS => {
-                            local.spawn(admin::serve(self.service.clone(), stream, listen, self.pin));
+                            local.spawn(admin::serve(self.service.clone(), stream, listen));
                         }
                         Ok(_) => {}
                         Err(error) => {

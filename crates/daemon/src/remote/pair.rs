@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use essorun_connection::{Frame, Kind, Problem, Role};
+use essorun_connection::{Backoff, Frame, Kind, Problem, Role};
 use essorun_core::{
     Refused,
     address::ServerAddress,
@@ -19,7 +19,7 @@ use tokio::{
 
 use super::{
     Remote,
-    wire::{Error, Links, ask},
+    wire::{Error, Links, Peer, ask},
 };
 use crate::{daemon::other, database::Database};
 
@@ -68,6 +68,8 @@ impl Remote {
             }),
             LocalRequest::Unpair => self.unpair(db, 0).await,
             LocalRequest::UnpairReviewed { deletions } => self.unpair(db, deletions).await,
+            LocalRequest::MoveSource => self.move_source(db).await,
+            LocalRequest::Move { source, server } => self.move_to(db, source, server).await,
         }
     }
 
@@ -169,7 +171,7 @@ impl Remote {
             attempt.open(bytes)?.user_agreed()
         };
         let mut client = super::connect(&attempt.server, &attempt.keys.signing).await?;
-        let links = Links::read(&mut client, 0).await?;
+        let links = Links::read(&mut Peer::new(&mut client, None), 0).await?;
         let list = welcome.join(&attempt.keys, &links.view(), None)?.list;
         let mut pending = self.pending.lock().await;
         if !pending
@@ -186,6 +188,7 @@ impl Remote {
         };
         let pairing = Pairing {
             server,
+            door_revision: client.door_update().map_or(0, |door| door.revision),
             machine: attempt.known.id.clone(),
             keys: DeviceKeys::from_secret_bytes(&attempt.keys.to_secret_bytes())?,
             list,
@@ -216,10 +219,19 @@ impl Attempt {
     async fn welcome(&self) -> Result<(Vec<u8>, UnconfirmedWelcome), Error> {
         let slot = self.code.slot();
         let mut client = None;
+        let mut backoff = Backoff::default();
         loop {
             let peer = match client.as_mut() {
                 Some(peer) => peer,
-                None => client.insert(super::connect(&self.server, &self.keys.signing).await?),
+                None => match super::connect(&self.server, &self.keys.signing).await {
+                    Ok(peer) if peer.role() == Role::Removed => return Err(Refused::Removed.into()),
+                    Ok(peer) => client.insert(peer),
+                    Err(error) if error.retryable_login() => {
+                        sleep(backoff.next_delay()).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                },
             };
             let frame = Frame::new(Kind::TakeWelcome, slot.as_str().as_bytes().to_vec());
             // The server keeps this reply until the code expires. If the local
@@ -229,12 +241,14 @@ impl Attempt {
                     let welcome = self.open(&bytes)?;
                     return Ok((bytes, welcome));
                 }
-                Err(Error::Server(Problem::Missing)) => {}
+                Err(Error::Server(Problem::Missing)) => backoff = Backoff::default(),
                 // The server cuts the offer connection when its role changes.
                 Err(Error::Wire(
                     essorun_connection::Error::Io(_) | essorun_connection::Error::Timeout,
                 )) => {
                     client = None;
+                    sleep(backoff.next_delay()).await;
+                    continue;
                 }
                 Err(error) => return Err(error),
             }

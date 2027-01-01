@@ -271,6 +271,11 @@ pub enum Command {
         #[arg(long, value_parser = PrivateNameParser)]
         name: Option<Name>,
     },
+    /// Take a full server line and keep the saved pairings on this machine
+    Move {
+        #[arg(value_name = "SERVER_LINE", value_parser = ServerAddressParser)]
+        server: Option<ServerAddress>,
+    },
     /// Forget the pairing on this machine. A computer still has to remove the
     /// machine from the list of your devices
     Unpair,

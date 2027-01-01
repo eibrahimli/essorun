@@ -136,6 +136,15 @@ places lets a paired device sign in after a door key change. The door key
 alone gives no access to sessions, device identities or commands. Share the
 full line privately. The server's private key is in its database and backups.
 
+### If somebody steals the server key
+
+They can pose as the server to devices that still use that key. They can see
+who connects, hold messages back, or cause locked copies to be lost. They
+cannot read session text, sign commands for a device, or sign a change to the
+device list. [Replace the key](server.md#replace-the-server-key) and give devices
+the new line from the server's terminal. Devices that save the new line refuse
+the old key.
+
 ## What the server can still see
 
 The server sees the addresses on the private network and when devices and
@@ -156,7 +165,7 @@ Project names, machine names, file names and all text are locked.
 | A stranger looks for the server on the internet | Today the server refuses to listen on a public address. See [when public addresses become possible](plans/open-relay.md#pull-requests-in-order) |
 | A stranger tries to log in | Devices prove who they are by signing in. Strangers need the door key to pair or ask for setup |
 | Someone tries again and again | The [connection limits](server.md#connection-limits) slow down or refuse repeated attempts. Removed devices and logins with the recovery words or recovery access use the stranger places |
-| Someone breaks into the server program | Session text stays locked. The server cannot sign commands or reach your projects or the daemon's keys. See the [planned protection for the server's own key](plans/open-relay.md#replacing-a-stolen-server-key) |
+| Someone breaks into the server program | Session text stays locked. The server cannot sign commands or reach your projects or the daemon's keys. See [what a stolen server key allows](#if-somebody-steals-the-server-key) |
 | Someone overloads the server | Your devices may lose the connection for a while. Jobs still run |
 | An old version has a known weakness | Essorun does not yet sign server updates or show update notices. See the [proposal](plans/open-relay.md#answers) |
 

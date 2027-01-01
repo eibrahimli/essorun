@@ -32,6 +32,7 @@ struct Faults {
     closed: AtomicU8,
     lose_ack: AtomicU8,
     ack_lost: AtomicBool,
+    hold_door: AtomicU8,
     /// Everything that the machine sent.
     wire: Mutex<Vec<u8>>,
 }
@@ -251,6 +252,16 @@ async fn from_server_to(
             faults.ack_lost.store(true, Ordering::SeqCst);
             return Ok(());
         }
+        if frame[4] == Kind::DoorKey as u8
+            && faults
+                .hold_door
+                .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            while faults.hold_door.load(Ordering::SeqCst) == 2 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
         if faults.cuts(&frame) {
             return Ok(());
         }
@@ -319,6 +330,46 @@ async fn breaks_before_dispatch_and_before_reply_preserve_at_most_once() {
     assert!(!relay.contains(PRIVATE_TEXT));
     assert!(!relay.contains("my-app"));
     assert!(!relay.contains(machine.project().to_str().unwrap()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_on_either_side_of_a_move_commit_leaves_one_paired_address() {
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
+    let (_server, address) = address(folder.path()).await;
+    let relay = Relay::new(folder.path(), address.socket().unwrap()).await;
+    let (pin, door) = address.require_keys().unwrap();
+    let moved = ServerAddress::from(relay.address).with_keys(*pin, door.clone());
+    let mut machine = Machine::running();
+    let socket = machine.folder().join("private/daemon.sock");
+    let mut device = Device::start(&address, folder.path()).await;
+    let daemon = device.pair(&socket, &address).await;
+    for (point, expected) in [
+        ("remote/move-before-save", &address),
+        ("remote/move-during-save", &address),
+        ("remote/move-after-save", &moved),
+    ] {
+        machine.kill();
+        machine.start_and_die_at(point);
+        machine.wait_until_answers();
+        online(&socket).await;
+        let current = local(&socket, json!("move-source")).await;
+        let source = &current["move-source"]["source"];
+        let bytes =
+            serde_json::to_vec(&json!({"move": {"source": source, "server": &moved}})).unwrap();
+        let mut writer = UnixStream::connect(&socket).await.unwrap();
+        use tokio::io::AsyncWriteExt as _;
+        writer.write_all(&bytes).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        machine.wait_until_dead();
+        drop(writer);
+
+        machine.start();
+        online(&socket).await;
+        let status = local(&socket, json!("status")).await;
+        assert_eq!(status["status"]["server"]["address"], expected.to_string());
+        let current = local(&socket, json!("move-source")).await;
+        assert_eq!(current["move-source"]["source"]["machine"], daemon.as_str());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -529,6 +580,402 @@ async fn assert_no_answer(device: &mut Device, route: &[u8]) {
 }
 
 #[tokio::test]
+async fn a_late_door_update_from_before_a_move_cannot_replace_the_new_line() {
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
+    let backup = tempfile::tempdir_in("/tmp").unwrap();
+    let (server, address) = address(folder.path()).await;
+    let relay = Relay::new(folder.path(), address.socket().unwrap()).await;
+    let (pin, door) = address.require_keys().unwrap();
+    let through = ServerAddress::from(relay.address).with_keys(*pin, door.clone());
+    let machine = Machine::running();
+    let socket = machine.folder().join("private/daemon.sock");
+    let db = machine.folder().join("private/daemon.db");
+    let mut device = Device::start(&address, folder.path()).await;
+    device.pair(&socket, &through).await;
+    drop(server);
+    copy_stopped_server(folder.path(), backup.path());
+    let (_server, _) = server_on(folder.path(), address.socket()).await;
+    online(&socket).await;
+    let (restored, next) = server_on(backup.path(), None).await;
+
+    let rotate = async || {
+        use tokio::io::AsyncWriteExt as _;
+        let mut local = BufReader::new(
+            UnixStream::connect(folder.path().join("server.sock"))
+                .await
+                .unwrap(),
+        );
+        local.write_all(b"new-door-key\n").await.unwrap();
+        let mut reply = String::new();
+        timeout(WAIT, local.read_line(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.starts_with("Saved."));
+    };
+    let saved = || {
+        let db = rusqlite::Connection::open(&db).unwrap();
+        db.query_row(
+            "SELECT server, door_revision FROM remote_pairing",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?.parse::<ServerAddress>().unwrap(),
+                    row.get::<_, i64>(1)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    rotate().await;
+    timeout(WAIT, async {
+        while saved().1 != 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    relay.faults.hold_door.store(1, Ordering::SeqCst);
+    rotate().await;
+    timeout(WAIT, async {
+        while relay.faults.hold_door.load(Ordering::SeqCst) != 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let current = local(&socket, json!("move-source")).await;
+    let source = &current["move-source"]["source"];
+    assert_eq!(
+        local(
+            &socket,
+            json!({"move": {"source": source, "server": &next}})
+        )
+        .await,
+        json!("done")
+    );
+    relay.faults.hold_door.store(3, Ordering::SeqCst);
+    online(&socket).await;
+    assert_eq!(saved(), (next, 1));
+    drop(restored);
+}
+
+#[tokio::test]
+async fn move_refuses_other_older_and_removed_lists_without_leaving_the_current_server() {
+    let machine = Machine::running();
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
+    let other = tempfile::tempdir_in("/tmp").unwrap();
+    let older = tempfile::tempdir_in("/tmp").unwrap();
+    let removed = tempfile::tempdir_in("/tmp").unwrap();
+    let forked = tempfile::tempdir_in("/tmp").unwrap();
+    let wrong_key = tempfile::tempdir_in("/tmp").unwrap();
+    let (server, address) = address(folder.path()).await;
+    drop(server);
+    copy_stopped_server(folder.path(), other.path());
+    let (_other, other_address) = server_on(other.path(), None).await;
+    let _other_owner = Device::start(&other_address, other.path()).await;
+
+    let (server, _) = server_on(folder.path(), address.socket()).await;
+    let socket = machine.folder().join("private/daemon.sock");
+    let mut device = Device::start(&address, folder.path()).await;
+    let daemon = device.pair(&socket, &address).await;
+    drop(server);
+    copy_stopped_server(folder.path(), older.path());
+    copy_stopped_server(folder.path(), removed.path());
+    copy_stopped_server(folder.path(), forked.path());
+    for file in ["server.db", "server.db-wal"] {
+        let path = folder.path().join(file);
+        if path.exists() {
+            std::fs::copy(path, wrong_key.path().join(file)).unwrap();
+        }
+    }
+    let (_older, older_address) = server_on(older.path(), None).await;
+    let (_removed, removed_address) = server_on(removed.path(), None).await;
+    let (_forked, forked_address) = server_on(forked.path(), None).await;
+    let (_wrong_key, false_server) = server_on(wrong_key.path(), None).await;
+    assert!(!address.same_server(&false_server));
+    let expected_key = address.require_keys().unwrap().0;
+    let false_line = false_server
+        .clone()
+        .with_keys(expected_key, false_server.require_keys().unwrap().1.clone());
+
+    let before = device.list.clone();
+    let saved = device.saved.to_bytes();
+    let signer = before.present_signer(&daemon).unwrap();
+    device.reconnect(&removed_address).await;
+    device
+        .change(Edit::Remove {
+            signers: &[signer],
+            words: None,
+        })
+        .await;
+    // Here the list went on in another way than on the current server.
+    device.list = before.clone();
+    device.saved = ServerState::from_bytes(&saved).unwrap();
+    device.reconnect(&forked_address).await;
+    device.change(Edit::Add(&person(MemberKind::Phone).1)).await;
+    device.list = before;
+    device.saved = ServerState::from_bytes(&saved).unwrap();
+
+    let (_server, _) = server_on(folder.path(), address.socket()).await;
+    device.reconnect(&address).await;
+    device.ready(&daemon).await;
+    let current = local(&socket, json!("move-source")).await;
+    let source = &current["move-source"]["source"];
+    let refusal = local(
+        &socket,
+        json!({"move": {"source": source, "server": &false_line}}),
+    )
+    .await;
+    assert!(refusal.to_string().contains("key does not match"));
+    device.ready(&daemon).await;
+    device.change(Edit::Add(&person(MemberKind::Phone).1)).await;
+    device.ready(&daemon).await;
+    let current = local(&socket, json!("move-source")).await;
+    let source = &current["move-source"]["source"];
+    for (destination, reason, advice) in [
+        (
+            other_address,
+            "The server does not know this machine",
+            "If you made a new start there, pair this machine again",
+        ),
+        (
+            forked_address,
+            "different signed device list",
+            "Pair this machine again",
+        ),
+        (
+            older_address,
+            "older signed device list",
+            "essorun setup --new-start on the computer with the latest list",
+        ),
+        (
+            removed_address,
+            "out of the signed device list",
+            "Pair this machine again",
+        ),
+    ] {
+        assert!(address.same_server(&destination));
+        let response = local(
+            &socket,
+            json!({"move": {"source": source, "server": &destination}}),
+        )
+        .await
+        .to_string();
+        assert!(
+            response.contains(reason) && response.contains(advice),
+            "{response}"
+        );
+        let status = local(&socket, json!("status")).await;
+        assert_eq!(status["status"]["server"]["address"], address.to_string());
+        assert_eq!(status["status"]["server"]["connected"], true);
+        device.ready(&daemon).await;
+    }
+}
+
+/// The copy has a list of the same user, only from before this machine was in it.
+#[tokio::test]
+async fn move_to_a_copy_from_before_the_pairing_says_that_the_server_does_not_know_the_machine() {
+    let machine = Machine::running();
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
+    let backup = tempfile::tempdir_in("/tmp").unwrap();
+    let (server, address) = address(folder.path()).await;
+    let mut device = Device::start(&address, folder.path()).await;
+    drop(server);
+    copy_stopped_server(folder.path(), backup.path());
+
+    let (server, _) = server_on(folder.path(), address.socket()).await;
+    device.reconnect(&address).await;
+    let socket = machine.folder().join("private/daemon.sock");
+    let daemon = device.pair(&socket, &address).await;
+    device.ready(&daemon).await;
+    let (restored, older_address) = server_on(backup.path(), None).await;
+    assert!(address.same_server(&older_address));
+
+    let current = local(&socket, json!("move-source")).await;
+    let source = &current["move-source"]["source"];
+    let response = local(
+        &socket,
+        json!({"move": {"source": source, "server": &older_address}}),
+    )
+    .await
+    .to_string();
+    assert!(
+        !response.contains("different signed device list"),
+        "{response}"
+    );
+    for words in [
+        "The server does not know this machine",
+        "new start",
+        "older backup",
+        "essorun-server --folder <path> new-start",
+        "essorun setup --new-start",
+    ] {
+        assert!(response.contains(words), "{response}");
+    }
+    assert!(!response.contains("connect your computer first"));
+
+    assert_eq!(local(&socket, json!("move-source")).await, current);
+    let status = local(&socket, json!("status")).await;
+    assert_eq!(status["status"]["server"]["address"], address.to_string());
+    assert_eq!(status["status"]["server"]["connected"], true);
+    device.ready(&daemon).await;
+
+    // The status gives the same advice when the copy takes the place of the server.
+    drop((server, restored));
+    let (_restored, _) = server_on(backup.path(), address.socket()).await;
+    warning(&socket, "The server does not know this machine").await;
+    warning(&socket, "essorun setup --new-start").await;
+}
+
+#[tokio::test]
+async fn a_move_waiting_for_a_server_does_not_interrupt_work_or_allow_a_second_move() {
+    let machine = Machine::running();
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
+    let (_server, address) = address(folder.path()).await;
+    let socket = machine.folder().join("private/daemon.sock");
+    let mut device = Device::start(&address, folder.path()).await;
+    let daemon = device.pair(&socket, &address).await;
+    let current = local(&socket, json!("move-source")).await;
+    let source = &current["move-source"]["source"];
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (pin, door) = address.require_keys().unwrap();
+    let dead_end = ServerAddress::from(silent.local_addr().unwrap()).with_keys(*pin, door.clone());
+    let request = json!({"move": {"source": source, "server": &dead_end}});
+    let moving = tokio::spawn({
+        let socket = socket.clone();
+        async move {
+            local_with_timeout(&socket, request, essorun_connection::limits::LOGIN + WAIT).await
+        }
+    });
+    let (silent_socket, _) = timeout(WAIT, silent.accept()).await.unwrap().unwrap();
+    let status = local(&socket, json!("status")).await;
+    assert_eq!(status["status"]["server"]["connected"], true);
+    assert!(matches!(
+        device.order(&daemon, Request::Status).await,
+        Reply::Status(_)
+    ));
+    let second = local(
+        &socket,
+        json!({"move": {"source": source, "server": &address}}),
+    )
+    .await;
+    assert!(second.to_string().contains("Another server move"));
+    let refusal = moving.await.unwrap().to_string();
+    assert!(refusal.contains("timed out"), "{refusal}");
+    drop(silent_socket);
+    assert_eq!(local(&socket, json!("move-source")).await, current);
+}
+
+#[tokio::test]
+async fn move_to_an_older_copy_with_the_current_list_resends_the_missing_history() {
+    let machine = Machine::running();
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
+    let backup = tempfile::tempdir_in("/tmp").unwrap();
+    let (server, address) = address(folder.path()).await;
+    let relay = Relay::new(folder.path(), address.socket().unwrap()).await;
+    let (pin, door) = address.require_keys().unwrap();
+    let through = ServerAddress::from(relay.address).with_keys(*pin, door.clone());
+    let socket = machine.folder().join("private/daemon.sock");
+    let mut device = Device::start(&address, folder.path()).await;
+    let daemon = device.pair(&socket, &through).await;
+    let deleted = machine.start_session("A copy to delete during the move");
+    machine.wait_for(&deleted, SessionState::Ready);
+    timeout(WAIT, async {
+        while device.session_info(&daemon, &deleted).await.is_none() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(server);
+    copy_stopped_server(folder.path(), backup.path());
+
+    let (_server, _) = server_on(folder.path(), address.socket()).await;
+    device.reconnect(&address).await;
+    online(&socket).await;
+    relay.full_for(Some(Kind::Delete));
+    assert!(matches!(
+        machine.ask(Request::Delete {
+            session: deleted.clone(),
+            anyway: true
+        }),
+        Reply::Done | Reply::DeletedExceptAgentCopy
+    ));
+    timeout(WAIT, async {
+        while relay.count(Kind::Delete) == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let session = machine.start_session(PRIVATE_TEXT);
+    machine.wait_for(&session, SessionState::Ready);
+    timeout(WAIT, async {
+        loop {
+            if device
+                .session_info(&daemon, &session)
+                .await
+                .is_some_and(|info| info.state == SessionState::Ready)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let original = device.entries(&daemon, &session, 0).await;
+    assert!(!original.is_empty());
+
+    let (_backup_server, restored) = server_on(backup.path(), None).await;
+    device.reconnect(&restored).await;
+    assert!(device.session_info(&daemon, &session).await.is_none());
+    assert!(device.session_info(&daemon, &deleted).await.is_some());
+    let current = local(&socket, json!("move-source")).await;
+    let source = &current["move-source"]["source"];
+    assert_eq!(
+        local(
+            &socket,
+            json!({"move": {"source": source, "server": &restored}})
+        )
+        .await,
+        json!("done")
+    );
+    online(&socket).await;
+    timeout(WAIT, async {
+        loop {
+            if device
+                .session_info(&daemon, &session)
+                .await
+                .is_some_and(|info| info.state == SessionState::Ready)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(device.entries(&daemon, &session, 0).await, original);
+    wait_until_deleted(&mut device, &daemon, &deleted).await;
+    assert_eq!(
+        machine.messages(),
+        ["A copy to delete during the move", PRIVATE_TEXT]
+    );
+}
+
+fn copy_stopped_server(folder: &Path, backup: &Path) {
+    for name in ["server.db", "server.db-wal", "server-key.db"] {
+        let file = folder.join(name);
+        if file.exists() {
+            std::fs::copy(file, backup.join(name)).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_older_backup_replays_deletions_and_a_fork_stays_blocked() {
     let machine = Machine::running();
     let folder = tempfile::tempdir_in("/tmp").unwrap();
@@ -547,12 +994,7 @@ async fn an_older_backup_replays_deletions_and_a_fork_stays_blocked() {
     .await
     .unwrap();
     drop(server);
-    for name in ["server.db", "server.db-wal"] {
-        let file = folder.path().join(name);
-        if file.exists() {
-            std::fs::copy(file, backup.path().join(name)).unwrap();
-        }
-    }
+    copy_stopped_server(folder.path(), backup.path());
     let old_list = device.list.clone();
     let old_saved = device.saved.to_bytes();
     assert!(matches!(

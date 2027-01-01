@@ -491,7 +491,7 @@ impl Members {
         .unwrap()
         .list;
         let mut local = admin(folder, "first-start").await;
-        assert!(line(&mut local).await.contains("Waiting"));
+        assert_eq!(line(&mut local).await, "Waiting for a device.\n");
         let mut client = owner.connect(&server.address).await;
         ok(&mut client, Kind::Begin, []).await;
         let saved_words = RecoveryKey::from_secret_bytes(&words.to_secret_bytes());
@@ -1392,6 +1392,176 @@ fn snapshot(old: &Path, new: &Path) {
 }
 
 #[tokio::test]
+async fn fresh_keys_are_announced_only_if_the_server_already_has_devices() {
+    let empty = private_folder();
+    let _empty = ChildServer::start(empty.path(), "").await;
+    let log = |folder: &Path| fs::read_to_string(folder.join("fixture.log")).unwrap();
+    assert!(!log(empty.path()).contains("devices need the new server line"));
+
+    let mut setup = repairs::setup().await;
+    setup.running.task.abort();
+    let _ = (&mut setup.running.task).await;
+    let restored = private_folder();
+    snapshot(setup.folder.path(), restored.path());
+    let child = ChildServer::start(restored.path(), "").await;
+    assert!(!child.1.same_server(&setup.running.address));
+    let logs = log(restored.path());
+    assert_eq!(
+        logs.lines()
+            .filter(|line| line.contains("server-key.db")
+                && line.contains("devices need the new server line"))
+            .count(),
+        1,
+        "{logs}"
+    );
+}
+
+#[tokio::test]
+async fn an_open_sqlite_writer_is_named_when_key_replacement_is_refused() {
+    let area = private_folder();
+    let child = ChildServer::start(area.path(), "").await;
+    // The local command runs in the server process, while this SQLite
+    // connection holds the write lock in the test process.
+    let blocker = rusqlite::Connection::open(area.path().join("server.db")).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut local = admin(area.path(), "new-server-key").await;
+    assert!(line(&mut local).await.contains("Every device and machine"));
+    assert!(line(&mut local).await.starts_with("Type yes"));
+    local.get_mut().write_all(b"yes\n").await.unwrap();
+    let response = line(&mut local).await;
+    assert!(
+        response.contains("sqlite3") && response.contains("server.db"),
+        "{response}"
+    );
+    blocker.execute_batch("ROLLBACK").unwrap();
+    assert!(
+        Client::connect(child.1.clone(), &SigningKey::random())
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn key_replacement_ends_an_unfinished_transfer_and_pairing() {
+    use repairs::{raw, sealed, setup, with_machine};
+    use tokio::time::timeout;
+
+    let mut setup = setup().await;
+    let (machine, writer, session, key) = with_machine(&mut setup).await;
+    drop(writer);
+    let stream = tokio::net::TcpStream::connect(setup.running.address.socket().unwrap())
+        .await
+        .unwrap();
+    let mut partial = raw(stream, &setup.running.address, &machine.keys.signing).await;
+    let entry = sealed(&setup.members, &machine, &key, 1, TEXT.as_bytes());
+    let header = u32::try_from(entry.len() + 1).unwrap().to_be_bytes();
+    partial.send.write_all(&header).await.unwrap();
+    partial.send.write_all(&[Kind::Entry as u8]).await.unwrap();
+    partial
+        .send
+        .write_all(&entry[..entry.len() / 2])
+        .await
+        .unwrap();
+    partial.send.flush().await.unwrap();
+
+    let applicant = Person::new(MemberKind::Computer);
+    let code = PairingCode::random();
+    let slot = code.slot();
+    let slot = slot.as_str().as_bytes();
+    let offer = applicant.known.offer(&code).unwrap();
+    let mut joining = applicant.connect(&setup.running.address).await;
+    ok(&mut joining, Kind::Offer, [slot, &offer].concat()).await;
+
+    let mut local = admin(setup.folder.path(), "new-server-key").await;
+    assert!(line(&mut local).await.contains("Every device and machine"));
+    assert!(line(&mut local).await.starts_with("Type yes"));
+    local.get_mut().write_all(b"yes\n").await.unwrap();
+    assert!(line(&mut local).await.starts_with("Saved."));
+    let mut new_line = String::new();
+    timeout(Duration::from_secs(3), local.read_line(&mut new_line))
+        .await
+        .unwrap()
+        .unwrap();
+    let new_line = new_line.trim_end().parse::<ServerAddress>().unwrap();
+    timeout(Duration::from_secs(3), async {
+        while partial
+            .read
+            .read(essorun_connection::State::Member)
+            .await
+            .is_ok()
+        {}
+    })
+    .await
+    .unwrap();
+    assert!(
+        timeout(Duration::from_secs(3), joining.receive())
+            .await
+            .unwrap()
+            .is_err()
+    );
+
+    let mut owner = setup.members.owner.connect(&new_line).await;
+    problem(&mut owner, Kind::TakeOffer, slot, Problem::Missing).await;
+    let place = [
+        machine.known.id.as_str().as_bytes(),
+        session.as_str().as_bytes(),
+        &0_u64.to_be_bytes(),
+    ]
+    .concat();
+    let before = ask(&mut owner, Kind::Entries, place.clone()).await;
+    assert!(
+        Page::read(&before.body)
+            .unwrap()
+            .next_row()
+            .unwrap()
+            .is_none()
+    );
+    let mut writer = machine.connect(&new_line).await;
+    ok(
+        &mut writer,
+        Kind::Confirm,
+        setup
+            .members
+            .list
+            .confirm(&machine.known.id, &machine.keys.signing),
+    )
+    .await;
+    ok(&mut writer, Kind::Entry, entry.clone()).await;
+    let reply = ask(&mut owner, Kind::Entries, place).await;
+    let mut page = Page::read(&reply.body).unwrap();
+    assert_eq!(page.next_row().unwrap(), Some(entry.as_slice()));
+    assert!(page.next_row().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn killing_key_replacement_keeps_the_marker_and_both_keys_at_one_commit_point() {
+    for (cut, committed) in [
+        ("server-key/before-commit", false),
+        ("server-key/after-commit", true),
+    ] {
+        let area = private_folder();
+        let original = Server::bind(Config::for_tests(area.path())).await.unwrap();
+        let old = original.address().unwrap();
+        drop(original);
+        let child = ChildServer::start(area.path(), cut).await;
+        let mut local = admin(area.path(), "new-server-key").await;
+        assert!(line(&mut local).await.contains("Every device and machine"));
+        assert!(line(&mut local).await.starts_with("Type yes"));
+        local.get_mut().write_all(b"yes\n").await.unwrap();
+        assert_eq!(
+            wait_for_file(&area.path().join("cut")).await,
+            cut.as_bytes()
+        );
+        drop(child);
+        let restarted = Running::start(area.path()).await;
+        let (old_pin, old_door) = old.require_keys().unwrap();
+        let (new_pin, new_door) = restarted.address.require_keys().unwrap();
+        assert_eq!(old_pin != new_pin, committed);
+        assert_eq!(old_door != new_door, committed);
+    }
+}
+
+#[tokio::test]
 async fn killed_changes_and_entries_have_one_durable_commit_point() {
     let folder = private_folder();
     let running = Running::start(folder.path()).await;
@@ -2017,7 +2187,10 @@ async fn recover_during_new_start(from_backup: bool) {
         tokio::time::sleep(crate::limits::WORDS_WINDOW - crate::limits::WORDS_PAUSE).await;
     }
     let mut restore = admin(folder, "restore").await;
-    assert!(line(&mut restore).await.contains("Waiting"));
+    assert_eq!(
+        line(&mut restore).await,
+        "Waiting for a device. To open the server with the essorun tool, end this command and run new-start.\n"
+    );
     let mut recovery = Client::connect(&server.1, &words.signing()).await.unwrap();
     assert_eq!(recovery.role(), Role::Words);
     problem(
@@ -2039,6 +2212,7 @@ async fn recover_during_new_start(from_backup: bool) {
                 let mut local = admin(folder, "new-start").await;
                 let message = line(&mut local).await;
                 if message.contains("Waiting for a device") {
+                    assert!(message.contains("essorun setup --new-start"), "{message}");
                     break local;
                 }
                 assert!(message.contains("already waiting"), "{message}");

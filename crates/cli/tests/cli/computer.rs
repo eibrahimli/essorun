@@ -70,6 +70,7 @@ struct Relay {
     address: SocketAddr,
     loss: Arc<AtomicU8>,
     gate: Arc<AtomicU8>,
+    welcome_fault: Arc<AtomicU8>,
     offers: Arc<Mutex<Vec<Vec<u8>>>>,
     wire: Arc<Mutex<Vec<Vec<u8>>>>,
     _runtime: tokio::runtime::Runtime,
@@ -89,10 +90,12 @@ impl Relay {
         let address = listen.local_addr().unwrap();
         let loss = Arc::new(AtomicU8::new(0));
         let gate = Arc::new(AtomicU8::new(0));
+        let welcome_fault = Arc::new(AtomicU8::new(0));
         let offers = Arc::new(Mutex::new(Vec::new()));
         let wire = Arc::new(Mutex::new(Vec::new()));
         let (fault, capture) = (loss.clone(), wire.clone());
         let selected = gate.clone();
+        let drop_welcome = welcome_fault.clone();
         let folder = folder.to_owned();
         let seen_offers = offers.clone();
         runtime.spawn(async move {
@@ -101,10 +104,15 @@ impl Relay {
                 tokio::select! {
                     accepted = listen.accept() => {
                         let (client, _) = accepted.unwrap();
+                        if drop_welcome.compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                            // Refuse the first reconnect after the welcome poll is cut.
+                            continue;
+                        }
                         let folder = folder.clone();
                         let (fault, capture) = (fault.clone(), capture.clone());
                         let selected = selected.clone();
                         let seen_offers = seen_offers.clone();
+                        let drop_welcome = drop_welcome.clone();
                         peers.spawn(async move {
                             let _ = essorun_server::test_frames::relay(&folder, client, backend, async move |client, server| {
                             let (from_machine, to_machine) = client.into_split();
@@ -117,6 +125,11 @@ impl Relay {
                                     while let Ok(frame) = from_machine.read(State::Member).await {
                                         capture.lock().unwrap().push(frame.body.clone());
                                         if frame.kind == Kind::Offer { seen_offers.lock().unwrap().push(frame.body.clone()); }
+                                        if frame.kind == Kind::TakeWelcome
+                                            && drop_welcome.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+                                        {
+                                            break;
+                                        }
                                         if selected.compare_exchange(frame.kind as u8, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
                                             if frame.kind == Kind::Inventory { break; }
                                             gated.store(true, Ordering::SeqCst);
@@ -154,6 +167,7 @@ impl Relay {
             address,
             loss,
             gate,
+            welcome_fault,
             offers,
             wire,
             _runtime: runtime,
@@ -273,7 +287,7 @@ fn stopped_backup(folder: &Path, backup: &Path) {
         .mode(0o700)
         .create(backup)
         .unwrap();
-    for file in ["server.db", "server.db-wal"] {
+    for file in ["server.db", "server.db-wal", "server-key.db"] {
         let path = folder.join(file);
         if path.exists() {
             std::fs::copy(path, backup.join(file)).unwrap();
@@ -356,7 +370,11 @@ impl Terminal {
     }
 
     fn through(&mut self, marker: &str) -> String {
-        let end = Instant::now() + Duration::from_secs(22);
+        self.through_within(marker, Duration::from_secs(22))
+    }
+
+    fn through_within(&mut self, marker: &str, wait: Duration) -> String {
+        let end = Instant::now() + wait;
         loop {
             if let Some(at) = self
                 .shown
@@ -463,6 +481,20 @@ fn admin(folder: &Path, command: &str) -> BufReader<UnixStream> {
     local
 }
 
+fn new_server_line(folder: &Path) -> String {
+    let socket = UnixStream::connect(folder.join("server.sock")).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(22)))
+        .unwrap();
+    let mut local = BufReader::new(socket);
+    writeln!(local.get_mut(), "new-server-key").unwrap();
+    assert!(server_line(&mut local).contains("Every device and machine"));
+    assert!(server_line(&mut local).starts_with("Type yes"));
+    writeln!(local.get_mut(), "yes").unwrap();
+    assert!(server_line(&mut local).starts_with("Saved."));
+    server_line(&mut local).trim_end().to_owned()
+}
+
 fn save_words(tool: &mut Terminal) -> String {
     tool.through("Save these 24 recovery words.\r\n");
     let words = tool.line();
@@ -540,6 +572,42 @@ fn pair_computer(owner: &Machine, joining: &mut Terminal) {
     joining.through("Type yes to connect this computer. ");
     joining.send("yes");
     joining.finished(true);
+}
+
+fn pairing_through_one_refusal(folder: &Path) -> (Process, Machine, Relay, String) {
+    let (server, address) = server(folder, None, false);
+    let owner = Machine::computer();
+    let mut local = admin(folder, "first-start");
+    let mut setup = Terminal::run(&owner, &["setup", "--server", &address]);
+    save_words(&mut setup);
+    approve(&mut setup, &mut local);
+
+    let relay = Relay::start(folder, target(&address));
+    let through = with_endpoint(&address, &relay.address.to_string());
+    relay.welcome_fault.store(1, Ordering::SeqCst);
+    (server, owner, relay, through)
+}
+
+#[test]
+fn a_machine_retries_a_refused_reconnect_without_another_pairing_offer() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let (_server, owner, relay, through) = pairing_through_one_refusal(&root.path().join("server"));
+    let runner = Machine::running();
+    pair_machine(&owner, &runner, &through);
+    assert_eq!(relay.welcome_fault.load(Ordering::SeqCst), 3);
+    assert_eq!(relay.offers.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_computer_retries_a_refused_reconnect_without_another_pairing_offer() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let (_server, owner, relay, through) = pairing_through_one_refusal(&root.path().join("server"));
+    let guest = Machine::computer();
+    let mut joining = Terminal::run(&guest, &["setup", "--server", &through, "--join"]);
+    pair_computer(&owner, &mut joining);
+    assert_eq!(relay.welcome_fault.load(Ordering::SeqCst), 3);
+    assert_eq!(relay.offers.lock().unwrap().len(), 1);
+    guest.essorun(&["devices"]).good();
 }
 
 #[test]
@@ -2257,6 +2325,16 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
 
     let (running, _) = server(&backup, Some(&address), false);
     assert!(computer.essorun(&["devices"]).bad().contains("older list"));
+    let port = target(&address).port();
+    let same = with_endpoint(&address, &format!("localhost:{port}"));
+    let mut refused = Terminal::run(&computer, &["move", &same]);
+    refused.through("Type yes");
+    refused.send("yes");
+    refused.through("The computer profile did not move.");
+    refused.through(
+        "Run sudo essorun-server --folder <path> new-start on the server and essorun setup --new-start on the computer with the latest list.",
+    );
+    refused.finished(false);
     drop(running);
 
     let (running, _) = server(&backup, Some(&address), true);
@@ -2268,6 +2346,13 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
     older.finished(false);
     drop((local, running));
     let (_running, _) = server(&backup, Some(&address), true);
+    let new_line = new_server_line(&backup);
+    assert!(
+        !address
+            .parse::<ServerAddress>()
+            .unwrap()
+            .same_server(&new_line.parse().unwrap())
+    );
     let mut local = admin(&backup, "new-start");
     let recovered = Machine::computer();
     let mut recovery = Terminal::run(
@@ -2275,7 +2360,7 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
         &[
             "setup",
             "--server",
-            &address,
+            &new_line,
             "--with-words",
             "--name",
             "Recovered",
@@ -2348,6 +2433,241 @@ fn moving_address_requires_agreement_and_keeps_the_old_profile_until_success() {
     );
     begun.finished(false);
     assert!(computer.essorun(&["devices"]).good().contains("Office"));
+}
+
+#[test]
+fn move_requires_a_saved_pairing_or_computer_profile() {
+    let machine = Machine::running();
+    let address = "localhost:7443"
+        .parse::<ServerAddress>()
+        .unwrap()
+        .with_keys(
+            essorun_core::address::ServerKey::from_bytes([7; 16]),
+            essorun_core::address::DoorKey::from_bytes([8; 16]),
+        );
+    let line = address.to_secret_text();
+    let error = machine.essorun(&["move", &line]).bad();
+    assert!(
+        error.contains("pair") && !error.contains("unrecognized"),
+        "{error}"
+    );
+    assert!(!error.contains(line.rsplit_once('/').unwrap().1));
+}
+
+#[test]
+fn move_finishes_while_the_old_connection_waits_for_a_copy_reply() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (_running, address) = server(&folder, None, false);
+    let relay = Relay::start(&folder, target(&address));
+    let old = with_endpoint(&address, &relay.address.to_string());
+    let mut machine = Machine::computer();
+    machine.start();
+    machine.essorun(&["project", "add", "my-app"]).good();
+    let mut local = admin(&folder, "first-start");
+    let mut setup = Terminal::run(
+        &machine,
+        &["setup", "--server", &address, "--name", "Office"],
+    );
+    save_words(&mut setup);
+    approve(&mut setup, &mut local);
+    pair_machine(&machine, &machine, &old);
+    relay.withhold(Kind::EntryBatch);
+    let session = machine.session("ask continue after moving");
+    eventually("the old connection is waiting for its copy reply", || {
+        (relay.gate.load(Ordering::SeqCst) == u8::MAX).then_some(())
+    });
+
+    let mut command = Terminal::run(&machine, &["move", &address]);
+    command.through("Type yes");
+    command.send("yes");
+    command.through_within(
+        "The machine pairing uses the new server line.",
+        Duration::from_secs(5),
+    );
+    command.finished(true);
+    eventually("the history is available after moving", || {
+        let result = machine.essorun(&["--machine", "Build machine", "open", &session]);
+        (result.worked && result.out.contains("continue after moving")).then_some(())
+    });
+}
+
+#[test]
+fn move_there_and_back_keeps_both_profiles_and_session_history() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (running, address) = server(&folder, None, false);
+    let forward = PortForward::start(target(&address));
+    let moved = with_endpoint(&address, &forward.address.to_string());
+    let mut machine = Machine::computer();
+    machine.start();
+    machine.essorun(&["project", "add", "my-app"]).good();
+    let mut local = admin(&folder, "first-start");
+    let mut setup = Terminal::run(
+        &machine,
+        &["setup", "--server", &address, "--name", "Office"],
+    );
+    save_words(&mut setup);
+    approve(&mut setup, &mut local);
+    pair_machine(&machine, &machine, &address);
+
+    let prompt = "ask continue through both moves";
+    let question = ". The agent asks: continue through both moves";
+    let session = machine.session(prompt);
+    let remote_history =
+        |machine: &Machine| machine.essorun(&["--machine", "Build machine", "open", &session]);
+    let number = eventually("the pending question is in the server copy", || {
+        let history = remote_history(&machine);
+        history.worked.then_some(())?;
+        history.out.lines().find_map(|line| {
+            line.strip_prefix("? Question ")?
+                .strip_suffix(question)
+                .map(str::to_owned)
+        })
+    });
+
+    let another_key = moved.parse::<ServerAddress>().unwrap();
+    let (pin, door) = another_key.require_keys().unwrap();
+    let bad_pin = essorun_core::address::ServerKey::from_bytes([7; 16]);
+    assert!(*pin != bad_pin);
+    let wrong = another_key
+        .without_keys()
+        .with_keys(bad_pin, door.clone())
+        .to_secret_text();
+    let mut refused = Terminal::run(&machine, &["move", &wrong]);
+    let warning = refused.through("Type yes");
+    assert!(
+        warning.contains("key") && warning.contains("administrator"),
+        "{warning}"
+    );
+    assert!(!warning.contains(wrong.rsplit_once('/').unwrap().1));
+    refused.send("yes");
+    refused.through("key does not match");
+    refused.finished(false);
+    let status = machine.essorun(&["status"]).good();
+    assert!(status.contains(&format!("Server {} is connected.", target(&address))));
+    assert_eq!(remote_history(&machine).good().matches(question).count(), 1);
+
+    let writing_profile = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(machine.folder().join("private/computer.mutation"))
+        .unwrap();
+    writing_profile.try_lock().unwrap();
+    let mut partial = Terminal::run(&machine, &["move", &moved]);
+    partial.through("Type yes");
+    partial.send("yes");
+    partial.through("The machine pairing uses the new server line.");
+    partial.through("The computer profile did not move.");
+    partial.through("Run essorun move again to finish the move.");
+    partial.finished(false);
+    drop(writing_profile);
+
+    for (from, to, hidden) in [(&address, &moved, true), (&moved, &address, false)] {
+        let mut command = if hidden {
+            let mut command = Terminal::run(&machine, &["move"]);
+            command.through("Paste the server line: ");
+            command.send(to);
+            command
+        } else {
+            Terminal::run(&machine, &["move", to])
+        };
+        let shown = command.through("Type yes");
+        assert!(shown.contains(&target(from).to_string()), "{shown}");
+        assert!(shown.contains(&target(to).to_string()), "{shown}");
+        assert!(!shown.contains(to.rsplit_once('/').unwrap().1));
+        command.send("yes");
+        command.through("The machine pairing uses the new server line.");
+        command.through("The computer profile uses the new server line.");
+        command.finished(true);
+        eventually("the machine connects at the chosen address", || {
+            let status = machine.essorun(&["status"]).good();
+            status
+                .contains(&format!("Server {} is connected.", target(to)))
+                .then_some(())
+        });
+        assert_eq!(remote_history(&machine).good().matches(question).count(), 1);
+        #[cfg(target_os = "macos")]
+        let _keychain = machine.keychain_scope();
+        let computer = essorun_client::computer::Computer::open(machine.folder()).unwrap();
+        assert_eq!(
+            computer.address().and_then(ServerAddress::socket),
+            Some(target(to))
+        );
+    }
+    assert!(
+        machine
+            .essorun(&[
+                "--machine",
+                "Build machine",
+                "answer",
+                &session,
+                &number,
+                "1"
+            ])
+            .good()
+            .contains("You answered question")
+    );
+    eventually("the running session received the answer", || {
+        let history = remote_history(&machine);
+        (history.worked && history.out.contains("allowed")).then_some(())
+    });
+    assert_eq!(
+        machine
+            .messages()
+            .iter()
+            .filter(|message| message.contains(prompt))
+            .count(),
+        1
+    );
+    drop(forward);
+    assert!(machine.essorun(&["devices"]).good().contains("Office"));
+
+    machine.stop();
+    drop(running);
+    let backup = root.path().join("before-key-change");
+    stopped_backup(&folder, &backup);
+    let (running, _) = server(&folder, Some(&address), false);
+    let replaced = new_server_line(&folder);
+    machine.start();
+    eventually("the daemon explains the replaced key", || {
+        let status = machine.essorun(&["status"]).good();
+        (status.contains("could be an attack") && status.contains("essorun move")).then_some(())
+    });
+    let problem = machine.essorun(&["devices"]).bad();
+    assert!(
+        problem.contains("administrator's own terminal")
+            && problem.contains("essorun setup --server")
+    );
+    let mut command = Terminal::run(&machine, &["move", &replaced]);
+    let shown = command.through("Type yes");
+    assert!(shown.contains("another server key"));
+    assert!(!shown.contains(replaced.rsplit_once('/').unwrap().1));
+    command.send("yes");
+    command.through("The machine pairing uses the new server line.");
+    command.through("The computer profile uses the new server line.");
+    command.finished(true);
+    eventually("the saved pairing works with the new key", || {
+        let shown = machine.essorun(&["machines"]).good();
+        (shown.contains("Build machine") && shown.contains(" · online")).then_some(())
+    });
+    assert!(remote_history(&machine).good().contains("allowed"));
+
+    drop(running);
+    let (_old_server, _) = server(&backup, Some(&address), false);
+    assert!(
+        machine
+            .essorun(&["devices"])
+            .bad()
+            .contains("key does not match")
+    );
+    eventually(
+        "the daemon refuses the old key after saving the new one",
+        || {
+            let status = machine.essorun(&["status"]).good();
+            status.contains("key does not match").then_some(())
+        },
+    );
 }
 
 #[test]

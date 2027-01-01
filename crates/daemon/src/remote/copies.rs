@@ -11,7 +11,7 @@ use std::{
 };
 
 use essorun_connection::{
-    Client, Error as WireError, Fields, Frame, Kind, Page, Problem, limits, put_part,
+    Error as WireError, Fields, Frame, Kind, Page, Problem, limits, put_part,
 };
 use essorun_core::{
     api::{Entry, Item, SessionInfo},
@@ -24,7 +24,7 @@ use essorun_core::{
 use essorun_store::daemon::{CopyHead, Pairing};
 use tokio::time::{Instant, sleep_until};
 
-use super::wire::{Error, ask};
+use super::wire::{Error, Peer};
 use crate::{daemon::Daemon, news::News, point};
 
 /// Many small changes go together.
@@ -64,8 +64,8 @@ pub(super) struct Copies {
 }
 
 impl Copies {
-    pub async fn new(daemon: &Daemon, client: &mut Client, machine: &Id) -> Result<Self, Error> {
-        let server = inventory(client).await?;
+    pub async fn new(daemon: &Daemon, peer: &mut Peer<'_>, machine: &Id) -> Result<Self, Error> {
+        let server = inventory(peer).await?;
         let ids = server.keys().cloned().collect::<Vec<_>>();
         let machine = machine.clone();
         // An older backup of the server can bring a deleted session back.
@@ -129,7 +129,7 @@ impl Copies {
     pub async fn step(
         &mut self,
         daemon: &Daemon,
-        client: &mut Client,
+        peer: &mut Peer<'_>,
         pairing: &Pairing,
     ) -> Result<bool, Error> {
         let began = Instant::now();
@@ -138,7 +138,7 @@ impl Copies {
         let worked = if self.delete_pause <= began
             && let Some(id) = self.deletions.first().cloned()
         {
-            match self.delete(daemon, client, &pairing.machine, id).await {
+            match self.delete(daemon, peer, &pairing.machine, id).await {
                 Ok(()) => {
                     self.delete_problem = None;
                     true
@@ -153,7 +153,7 @@ impl Copies {
         } else if self.pause <= began
             && let Some(id) = self.take()
         {
-            self.copy_or_stop(daemon, client, pairing, id).await?
+            self.copy_or_stop(daemon, peer, pairing, id).await?
         } else {
             self.todo.is_empty() && self.deletions.is_empty() && self.warning().is_none()
         };
@@ -182,11 +182,11 @@ impl Copies {
     async fn copy_or_stop(
         &mut self,
         daemon: &Daemon,
-        client: &mut Client,
+        peer: &mut Peer<'_>,
         pairing: &Pairing,
         id: Id,
     ) -> Result<bool, Error> {
-        match self.copy(daemon, client, pairing, &id).await {
+        match self.copy(daemon, peer, pairing, &id).await {
             Ok(0) => {
                 self.missing.remove(&id);
                 self.problem = None;
@@ -202,7 +202,7 @@ impl Copies {
             Err(Error::Server(Problem::Gap | Problem::Missing))
                 if self.tried_gap.insert(id.clone()) =>
             {
-                self.server = inventory(client).await?;
+                self.server = inventory(peer).await?;
                 self.envelopes.clear();
                 self.full_look = Instant::now();
             }
@@ -298,12 +298,12 @@ impl Copies {
     async fn delete(
         &mut self,
         daemon: &Daemon,
-        client: &mut Client,
+        peer: &mut Peer<'_>,
         machine: &Id,
         id: Id,
     ) -> Result<(), Error> {
         let body = id.as_str().as_bytes().to_vec();
-        ask(client, Frame::new(Kind::Delete, body), Kind::Ok).await?;
+        peer.ask(Frame::new(Kind::Delete, body), Kind::Ok).await?;
         let (machine, deleted) = (machine.clone(), id.clone());
         daemon
             .hub
@@ -320,7 +320,7 @@ impl Copies {
     async fn copy(
         &mut self,
         daemon: &Daemon,
-        client: &mut Client,
+        peer: &mut Peer<'_>,
         pairing: &Pairing,
         id: &Id,
     ) -> Result<u64, Error> {
@@ -336,8 +336,7 @@ impl Copies {
         }
         let key = session_key(daemon, pairing, id).await?;
         if !self.envelopes.contains(&key.envelope().key) {
-            ask(
-                client,
+            peer.ask(
                 Frame::new(Kind::Envelope, key.envelope().to_bytes()),
                 Kind::Ok,
             )
@@ -378,7 +377,7 @@ impl Copies {
         .map_err(|_| Error::Text("The daemon could not prepare a session copy."))??;
         if let Some(batch) = batch {
             note(daemon, pairing, id, sent, 0).await?;
-            ask(client, batch, Kind::Ok).await?;
+            peer.ask(batch, Kind::Ok).await?;
             self.server.entry(id.clone()).or_default().entry = sent;
         }
         let Some(state) = state else {
@@ -386,7 +385,7 @@ impl Copies {
         };
         if before.state < number {
             note(daemon, pairing, id, 0, number).await?;
-            ask(client, state, Kind::Ok).await?;
+            peer.ask(state, Kind::Ok).await?;
             self.server.entry(id.clone()).or_default().state = number;
         }
         Ok(0)
@@ -505,16 +504,13 @@ fn state_bytes(mut info: SessionInfo) -> Result<Vec<u8>, Error> {
     Ok(plain)
 }
 
-async fn inventory(client: &mut Client) -> Result<BTreeMap<Id, CopyHead>, Error> {
+async fn inventory(peer: &mut Peer<'_>) -> Result<BTreeMap<Id, CopyHead>, Error> {
     let mut cursor = Vec::new();
     let mut all = BTreeMap::new();
     loop {
-        let data = ask(
-            client,
-            Frame::new(Kind::Inventory, cursor.clone()),
-            Kind::Data,
-        )
-        .await?;
+        let data = peer
+            .ask(Frame::new(Kind::Inventory, cursor.clone()), Kind::Data)
+            .await?;
         let mut page = Page::read(&data)?;
         let mut count = 0;
         while let Some(row) = page.next_row()? {

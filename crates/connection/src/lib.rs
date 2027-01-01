@@ -79,7 +79,9 @@ pub enum Error {
     Lookup { name: String },
     #[error(transparent)]
     KeysRequired(#[from] essorun_core::address::KeysRequired),
-    #[error("The server key does not match the saved server line.")]
+    #[error(
+        "The server key does not match the saved server line. This could be an attack or a replaced key. Get the new line from the administrator's own terminal."
+    )]
     ServerKeyMismatch,
     #[error(
         "The server refused this login. The server line may be old or a clock may be wrong. Get the line again with essorun-server address and check the date on both devices."
@@ -143,7 +145,7 @@ numbers!(Kind {
     Envelope = 27, Entry = 28, Delete = 29, Forget = 30,
     Inventory = 31, Envelopes = 32, Entries = 33, SessionState = 34,
     MembersChanged = 35, CopyChanged = 36, MachineChanged = 37, InventoryPage = 38, OnlineMachines = 39,
-    EntryBatch = 40, Presence = 41, BeginStart = 42, DoorKey = 43,
+    EntryBatch = 40, Presence = 41, BeginStart = 42, DoorKey = 43, CheckMachine = 44,
 });
 
 numbers!(Role {
@@ -190,7 +192,7 @@ impl Kind {
         use Kind::*;
         match self {
             Challenge => 34,
-            Proof => 98,
+            Proof | CheckMachine => 98,
             Identity => 25,
             Error | BeginStart => 1,
             DoorKey => 24,

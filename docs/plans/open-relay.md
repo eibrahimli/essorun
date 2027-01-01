@@ -227,10 +227,11 @@ So keep the private network installed for at least two weeks.
 | 2. Limits | Built in pull request 34. A flood from 16 or more networks can still keep out a device that was not connected lately. See the [door key](#the-door-key) |
 | 3. Addresses | Names and IPv6 work on the private network. The stores can keep a full line with keys. Connections with keys need step 4 |
 | 4. Locked connection | Built in pull request 42. Machines that were paired before need step 5 to take the new line, so install both together |
-| 5 to 8 | Not started |
+| 5. Move and replace keys | Built in pull request 43. See [move](../command-line.md#move-to-a-new-server-line) and [key replacement](../server.md#replace-the-server-key) |
+| 6 to 8 | Not started |
 
 ## Not checked
 
-Measured for step 4 with a release build on a small Linux server, over the local connection, in three runs. One login took 3 to 16 ms on the server and 5 to 23 ms on the device. The server used about 4.2 MB of memory without devices and 5.9 MB with 64 idle ones. The numbers and the sizes of the programs are in pull request 42.
+Measured for step 4 with a release build on a small Linux server, over the local connection, in three runs. One login took 3 to 16 ms on the server and 5 to 23 ms on the device. The server used about 4.3 MB of memory without devices and 6 MB with 64 idle ones. The numbers and the sizes of the programs are in pull request 42.
 
 The Android build is still unchecked. A login over a real or slow network was not measured. Pull request 8 tests flood resistance. Office networks and iPhone are still untested.

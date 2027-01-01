@@ -41,6 +41,7 @@ impl Blocked {
 
 pub struct Pairing {
     pub server: ServerAddress,
+    pub door_revision: u64,
     pub machine: Id,
     pub keys: DeviceKeys,
     pub list: DeviceList,
@@ -107,7 +108,8 @@ fn old_numeric_and_new_keyed_server_addresses_survive_the_daemon_store() {
     store
         .db
         .execute(
-            "INSERT INTO remote_pairing VALUES (1, ?, ?, ?, ?, NULL)",
+            "INSERT INTO remote_pairing (one, server, machine, keys, members, blocked)
+             VALUES (1, ?, ?, ?, ?, NULL)",
             params![
                 old_text,
                 known.id.as_str(),
@@ -133,9 +135,34 @@ fn old_numeric_and_new_keyed_server_addresses_survive_the_daemon_store() {
         .clone()
         .with_keys(ServerKey::from_bytes([7; 16]), DoorKey::from_bytes([8; 16]));
     assert!(store.set_pairing_reviewed(Some(&pairing), 0).unwrap());
+    let after_move = "relay.example:7443"
+        .parse::<ServerAddress>()
+        .unwrap()
+        .with_keys(ServerKey::from_bytes([7; 16]), DoorKey::from_bytes([9; 16]));
+    let late = pairing.server.clone().with_keys(
+        ServerKey::from_bytes([7; 16]),
+        DoorKey::from_bytes([10; 16]),
+    );
+    assert!(
+        store
+            .update_pairing_address(&pairing.machine, &pairing.server, 0, &pairing.server, 42)
+            .unwrap()
+    );
+    assert!(
+        store
+            .move_pairing(&pairing, &after_move, &pairing.list, || {})
+            .unwrap()
+    );
+    assert!(
+        !store
+            .update_pairing_address(&pairing.machine, &pairing.server, 42, &late, 43)
+            .unwrap()
+    );
     drop(store);
     let store = DaemonStore::open(&file).unwrap();
-    assert_eq!(store.pairing().unwrap().unwrap().server, pairing.server);
+    let moved = store.pairing().unwrap().unwrap();
+    assert_eq!(moved.server, after_move);
+    assert_eq!(moved.door_revision, 0);
 }
 
 impl DaemonStore {
@@ -150,7 +177,7 @@ impl DaemonStore {
 
     pub fn pairing(&self) -> Result<Option<Pairing>> {
         let row = self.db.query_row(
-            "SELECT server, machine, keys, members, blocked FROM remote_pairing",
+            "SELECT server, machine, keys, members, blocked, door_revision FROM remote_pairing",
             [],
             |row| {
                 let built = || {
@@ -170,6 +197,7 @@ impl DaemonStore {
                     };
                     Ok(Pairing {
                         server: read_address(row)?,
+                        door_revision: to_number(row.get(5)?),
                         machine: to_id(row.get(1)?)?,
                         keys,
                         list,
@@ -204,12 +232,13 @@ impl DaemonStore {
             )?;
             if let Some(pairing) = pairing {
                 db.execute(
-                    "INSERT INTO remote_pairing VALUES (1, ?, ?, ?, ?, NULL)",
+                    "INSERT INTO remote_pairing VALUES (1, ?, ?, ?, ?, NULL, ?)",
                     params![
                         pairing.server.to_secret_text().as_str(),
                         pairing.machine.as_str(),
                         pairing.keys.to_secret_bytes().as_slice(),
                         pairing.list.to_secret_bytes().as_slice(),
+                        from_number(pairing.door_revision),
                     ],
                 )?;
             }
@@ -244,18 +273,53 @@ impl DaemonStore {
         &mut self,
         machine: &Id,
         before: &ServerAddress,
+        before_revision: u64,
         after: &ServerAddress,
+        revision: u64,
     ) -> Result<bool> {
         let changed = self.change(Safety::OnDisk, |db| {
             let count = db.execute(
-                "UPDATE remote_pairing SET server = ?
-                 WHERE machine = ? AND blocked IS NULL AND server = ?",
+                "UPDATE remote_pairing SET server = ?1, door_revision = ?2
+                 WHERE machine = ?3 AND blocked IS NULL AND server = ?4 AND door_revision = ?5",
                 params![
                     after.to_secret_text().as_str(),
+                    from_number(revision),
                     machine.as_str(),
                     before.to_secret_text().as_str(),
+                    from_number(before_revision),
                 ],
             )?;
+            Ok(count == 1)
+        })?;
+        self.text_left |= changed;
+        Ok(changed)
+    }
+
+    pub fn move_pairing(
+        &mut self,
+        expected: &Pairing,
+        server: &ServerAddress,
+        list: &DeviceList,
+        before_commit: impl FnOnce(),
+    ) -> Result<bool> {
+        let changed = self.change(Safety::OnDisk, |db| {
+            // Update in place. Replacing the pairing would drop waiting deletes
+            // and the records of what this machine already sent.
+            let count = db.execute(
+                "UPDATE remote_pairing SET server = ?, members = ?, blocked = NULL, door_revision = 0
+                 WHERE machine = ? AND server = ? AND members = ? AND blocked IS ?",
+                params![
+                    server.to_secret_text().as_str(),
+                    list.to_secret_bytes().as_slice(),
+                    expected.machine.as_str(),
+                    expected.server.to_secret_text().as_str(),
+                    expected.list.to_secret_bytes().as_slice(),
+                    expected.blocked.map(Blocked::word),
+                ],
+            )?;
+            if count == 1 {
+                before_commit();
+            }
             Ok(count == 1)
         })?;
         self.text_left |= changed;

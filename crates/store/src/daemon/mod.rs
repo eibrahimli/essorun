@@ -59,13 +59,14 @@ pub use sessions::{Details, Planned, Started};
 
 /// Each step leads to the next version. A step that was once released is never
 /// changed.
-const STEPS: [&str; 6] = [
+const STEPS: [&str; 7] = [
     include_str!("tables-1.sql"),
     include_str!("tables-2.sql"),
     include_str!("tables-3.sql"),
     include_str!("tables-4.sql"),
     include_str!("tables-5.sql"),
     include_str!("tables-6.sql"),
+    include_str!("tables-7.sql"),
 ];
 
 /// The new state of a session, and why.
@@ -430,7 +431,7 @@ mod tests {
             old.execute_batch(FILLED).unwrap();
             drop(old);
             drop(file::open(&file, &STEPS[..version]).unwrap());
-            let new = file::open(&file, &STEPS[..5]).unwrap();
+            let new = file::open(&file, &STEPS).unwrap();
             let records = new
             .query_row(
                 "SELECT count(*) FROM sessions WHERE copy_sent_entry = 0 AND copy_sent_state = 0",
@@ -442,7 +443,7 @@ mod tests {
             assert_eq!(
                 new.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                     .unwrap(),
-                5
+                7
             );
             let settings: String = new
                 .query_row(
@@ -508,6 +509,59 @@ mod tests {
             store.queue(&session, None).unwrap().unwrap().messages[0].id,
             queued
         );
+    }
+
+    #[test]
+    fn step_seven_keeps_a_queued_message_from_version_six() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let old = file::open(&file, &STEPS[..3]).unwrap();
+        old.execute_batch(FILLED).unwrap();
+        drop(old);
+        let old = file::open(&file, &STEPS[..6]).unwrap();
+        old.execute_batch(
+            "INSERT INTO messages (id, session, text, state, queued_at)
+                 VALUES ('0000000000000004', 3, 'queued before upgrade', 'waiting', 10);
+             UPDATE sessions SET queue_paused = 1 WHERE key = 3;",
+        )
+        .unwrap();
+        let snapshot = |db: &rusqlite::Connection| {
+            db.query_row(
+                "SELECT m.number, m.text, m.state, m.queued_at,
+                        s.queue_paused, s.queue_version, s.copy_number
+                 FROM messages m JOIN sessions s ON s.key = m.session
+                 WHERE m.id = '0000000000000004'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        let queued = snapshot(&old);
+        drop(old);
+
+        let store = DaemonStore::open(&file).unwrap();
+        assert_eq!(
+            store
+                .db
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            7
+        );
+        assert_eq!(snapshot(&store.db), queued);
+        let session = to_id("0000000000000003".into()).unwrap();
+        let queue = store.queue(&session, None).unwrap().unwrap();
+        assert_eq!(queue.messages.len(), 1);
+        assert_eq!(queue.messages[0].id.as_str(), "0000000000000004");
     }
 
     #[test]

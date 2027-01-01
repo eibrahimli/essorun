@@ -96,7 +96,7 @@ pub enum Error {
     Protocol,
     #[error("{0}")]
     Version(#[source] essorun_connection::Error),
-    #[error("{0}")]
+    #[error("{0} Run essorun setup --server '<line>'.")]
     ServerIdentity(#[source] essorun_connection::Error),
     #[error(transparent)]
     LoginRefused(essorun_connection::Error),

@@ -41,6 +41,8 @@ enum Command {
     Address { endpoint: Option<String> },
     /// Change the door key.
     NewDoorKey,
+    /// Replace the server key and the door key.
+    NewServerKey,
 }
 
 fn main() -> std::process::ExitCode {
@@ -72,6 +74,7 @@ fn run(args: Args) -> io::Result<()> {
         Command::Restore => "restore".to_owned(),
         Command::Status => "status".to_owned(),
         Command::NewDoorKey => "new-door-key".to_owned(),
+        Command::NewServerKey => "new-server-key".to_owned(),
         Command::Address { endpoint } => {
             address = true;
             match endpoint {
@@ -103,9 +106,14 @@ fn run(args: Args) -> io::Result<()> {
                     .parse::<ServerAddress>()
                     .is_ok_and(|line| line.keys().is_some()))
             || (command == "status"
-                && ["Ready.", "Empty.", "Closed for restore."]
-                    .iter()
-                    .any(|prefix| line.starts_with(prefix)));
+                && [
+                    "Ready.",
+                    "Empty.",
+                    "Closed for restore.",
+                    "Closed for key recovery.",
+                ]
+                .iter()
+                .any(|prefix| line.starts_with(prefix)));
         print!("{}", *line);
         if line.starts_with("Type ") {
             let mut answer = String::new();

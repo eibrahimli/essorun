@@ -6,16 +6,151 @@ use essorun_client::computer::{
     CheckedRecovery, Computer, EditOutcome, Error, Member, PendingEdit, PendingOperation,
     RecoveryCheck, StartMode, computer_name,
 };
-use essorun_core::{address::ServerAddress, devices::Kind};
+use essorun_core::{
+    Refused,
+    address::ServerAddress,
+    api::{LocalRequest, Reply},
+    devices::Kind,
+};
 use zeroize::Zeroizing;
 
 use crate::{
     arguments::{AddMember, Setup},
     commands::{can_confirm, confirm},
-    line::{Result, Trouble},
+    line::{Line, Result, Trouble, base_folder},
     screen,
     typing::Mode,
 };
+
+pub(crate) async fn move_to(line: &Line, supplied: Option<ServerAddress>) -> Result<()> {
+    let server = server_line(supplied)?;
+    let folder = base_folder()?;
+    let mut incomplete = false;
+    let source = match line.local(&LocalRequest::MoveSource).await {
+        Ok(Reply::MoveSource { source }) => source,
+        Err(Trouble::NotRunning)
+            if !folder
+                .join("private/daemon.db")
+                .try_exists()
+                .map_err(Trouble::text)? =>
+        {
+            None
+        }
+        result => {
+            let error = result
+                .err()
+                .unwrap_or_else(|| Trouble::text("The daemon sent an unexpected reply."));
+            screen::error(&format!("The machine pairing could not be moved. {error}"));
+            incomplete = true;
+            None
+        }
+    };
+    let mut computer = match Computer::open(&folder) {
+        Ok(computer) if computer.address().is_some() => Some(computer),
+        Ok(_) => None,
+        Err(error) => {
+            screen::error(&format!(
+                "The computer profile could not be opened. {error}"
+            ));
+            incomplete = true;
+            None
+        }
+    };
+    if source.is_none() && computer.is_none() {
+        return Err(Trouble::text(
+            "There is no saved machine pairing or computer profile available to move.",
+        ));
+    }
+    require_terminal()?;
+    if let Some(source) = &source {
+        show_move("The machine pairing", &source.endpoint, source.pin, &server);
+    }
+    if let Some(old) = computer.as_ref().and_then(Computer::address) {
+        show_move(
+            "The computer profile",
+            old,
+            old.keys().map(|(pin, _)| pin.to_bytes()),
+            &server,
+        );
+    }
+    if !confirm("Type yes to continue. ") {
+        return Err(cancelled());
+    }
+
+    let mut saved = false;
+    if let Some(source) = source {
+        match line
+            .local(&LocalRequest::Move {
+                source,
+                server: server.clone(),
+            })
+            .await
+        {
+            Ok(Reply::Done) => {
+                screen::line("The machine pairing uses the new server line.");
+                saved = true;
+            }
+            result => {
+                let error = result
+                    .err()
+                    .unwrap_or_else(|| Trouble::text("The daemon sent an unexpected reply."));
+                screen::error(&format!("The machine pairing did not move. {error}"));
+                incomplete = true;
+            }
+        }
+    }
+    if let Some(computer) = computer.as_mut() {
+        let from = computer.address().cloned().unwrap();
+        let result = if from == server {
+            Ok(())
+        } else {
+            computer.move_to(&from, server).await
+        };
+        match result {
+            Ok(()) => {
+                screen::line("The computer profile uses the new server line.");
+                saved = true;
+            }
+            Err(error) => {
+                screen::error(&format!("The computer profile did not move. {error}"));
+                match error {
+                    Error::Refused(Refused::Older) => screen::error(
+                        "Run sudo essorun-server --folder <path> new-start on the server and essorun setup --new-start on the computer with the latest list. Then pair your other devices and machines again.",
+                    ),
+                    Error::Removed | Error::RemovalNotice(_) | Error::DifferentList => {
+                        screen::error(
+                            "Pair this computer again with essorun setup --server '<line>' --join.",
+                        )
+                    }
+                    _ => {}
+                }
+                incomplete = true;
+            }
+        }
+    }
+    if incomplete {
+        return Err(Trouble::text(if saved {
+            "Run essorun move again to finish the move."
+        } else {
+            "The move did not finish."
+        }));
+    }
+    Ok(())
+}
+
+fn show_move(label: &str, old: &ServerAddress, pin: Option<[u8; 16]>, new: &ServerAddress) {
+    screen::line(&format!("{label} will move from {old} to {new}."));
+    let new_pin = new.keys().map(|(pin, _)| pin.to_bytes());
+    if pin.is_none() {
+        screen::line(
+            "The old address had no server key. This line must come from the administrator's own terminal.",
+        );
+    } else if pin != new_pin {
+        screen::line(
+            "This line has another server key. It must come from the administrator's own terminal.",
+        );
+    }
+}
 
 pub async fn setup(args: Setup) -> Result<()> {
     let server = server_line(args.server)?;
@@ -96,6 +231,14 @@ pub async fn setup(args: Setup) -> Result<()> {
         } else {
             "This computer will lose its keys for the old server after setup or pairing on the new one. Type yes to continue. ".into()
         };
+        if same_list && !restarting {
+            show_move(
+                "The computer profile",
+                &old,
+                old.keys().map(|(pin, _)| pin.to_bytes()),
+                &server,
+            );
+        }
         if !confirm(&prompt) {
             return Err(cancelled());
         }
