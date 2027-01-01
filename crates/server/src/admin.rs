@@ -121,7 +121,7 @@ pub(crate) async fn serve(service: Shared, mut stream: UnixStream, listen: Socke
         stream.write_all(code.as_bytes()).await?;
         stream.write_all(b"\n").await?;
         drop(code);
-        review(&guard, &mut stream, receiver, notices).await
+        review(&guard, mode, &mut stream, receiver, notices).await
     })
     .await;
 }
@@ -184,13 +184,22 @@ async fn rotate_identity(
 
 async fn review(
     guard: &ApprovalGuard,
+    mode: StartMode,
     stream: &mut UnixStream,
     mut receiver: tokio::sync::mpsc::Receiver<String>,
     mut notices: tokio::sync::watch::Receiver<()>,
 ) -> io::Result<()> {
-    stream
-        .write_all(b"Waiting for a device. Connect a computer first when restoring.\n")
-        .await?;
+    let waiting = match mode {
+        StartMode::First => "Waiting for a device.\n",
+        StartMode::New => {
+            "Waiting for a device. If the server came back from a backup, run essorun setup --new-start on the computer with the latest list.\n"
+        }
+        // The essorun tool sends nothing that this mode takes.
+        StartMode::Restore => {
+            "Waiting for a device. To open the server with the essorun tool, end this command and run new-start.\n"
+        }
+    };
+    stream.write_all(waiting.as_bytes()).await?;
     loop {
         let review = tokio::select! {
             result = receiver.recv() => result.ok_or(io::ErrorKind::BrokenPipe)?,

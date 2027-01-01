@@ -530,7 +530,16 @@ use essorun_core::pairing::StartCode;
 async fn approval(folder: &Path, command: &str) -> (BufReader<UnixStream>, StartCode) {
     let mut local = admin(folder, command).await;
     let code = read_start_code(&line(&mut local).await).expect("start code");
-    assert!(line(&mut local).await.contains("Waiting"));
+    let waiting = match command {
+        "first-start" => "Waiting for a device.\n",
+        "new-start" => {
+            "Waiting for a device. If the server came back from a backup, run essorun setup --new-start on the computer with the latest list.\n"
+        }
+        _ => {
+            "Waiting for a device. To open the server with the essorun tool, end this command and run new-start.\n"
+        }
+    };
+    assert_eq!(line(&mut local).await, waiting);
     (local, code)
 }
 
@@ -2308,7 +2317,8 @@ async fn recover_during_new_start(from_backup: bool) {
                 let mut local = admin(folder, "new-start").await;
                 let message = line(&mut local).await;
                 if let Some(code) = read_start_code(&message) {
-                    assert!(line(&mut local).await.contains("Waiting"));
+                    let waiting = line(&mut local).await;
+                    assert!(waiting.contains("essorun setup --new-start"), "{waiting}");
                     break (local, code);
                 }
                 assert!(message.contains("already waiting"), "{message}");

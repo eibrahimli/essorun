@@ -67,7 +67,7 @@ contact the running server through a socket in that folder.
 | `essorun-server new-door-key` | Changes the door key and closes stranger connections that used the old one. Paired devices and machines receive the new key on their locked connection or at their next login. |
 | `essorun-server new-server-key` | Replaces the server key and the door key after you type `yes`. Prints the new full line. |
 | `essorun-server new-start` | Prints a start code and lets you review and approve a new list of devices. It keeps the locked session copies. |
-| `essorun-server restore` | Closes access after you bring back a database backup and prints a start code. Connect the computer with the latest list first. Check the list before you agree to open the server. |
+| `essorun-server restore` | Closes access after you bring back a database backup and prints a start code. To open the server again, end this command and make a [new start](#backups) with the computer that has the latest list. |
 | `essorun-server status` | Shows whether the server is ready, empty or closed for restore. Counts refused and pushed-out connections, first messages without a usable door token, and refused start proofs. |
 
 ## Connection limits
