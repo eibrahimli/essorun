@@ -230,10 +230,32 @@ So keep the private network installed for at least two weeks.
 | 5. Move and replace keys | Built in pull request 43. See [move](../command-line.md#move-to-a-new-server-line) and [key replacement](../server.md#replace-the-server-key) |
 | 6. Start code and pairing admission | Built in the pull request after 43 |
 | 7. `--public`, several addresses and `install` | Built in the pull request after number 6. See [install](../server.md#install). Public addresses stay refused |
-| 8. Test and enable public addresses | Not started |
+| 8. Test and enable public addresses | The [load test](#load-test) is done. The review of everything together and the last change are not started, so public addresses stay refused |
+
+## Load test
+
+`crates/server/tests/load.rs` runs the release program in a closed network of its own, with the limits of the service. Nothing in it can reach another machine. To run it on Linux with `bwrap`:
+
+```
+cargo build --locked --release -p essorun-server
+ESSORUN_LOAD_MINUTES=6 cargo test --locked -p essorun-server --test load -- --ignored --nocapture
+```
+
+Without `ESSORUN_LOAD_MINUTES` it takes one hour. Strangers from about a thousand networks connect and say nothing, send very slowly, send rubbish, log in with the full server line, or use a removed device. At the end they do all of it together. One hour on a small Linux server, with about 848,000 connections:
+
+| What | Result |
+| --- | --- |
+| The owner's open connection | Never broke. 3,721 of 3,721 requests were answered, the slowest in 0.4 seconds |
+| A new login from an address that was used lately | 252 of 252 worked, the slowest in 0.4 seconds |
+| A new login from a network that was never used, during the flood | 103 of 120 worked. The others had to try again |
+| Memory | 5 MB before, 19 MB at most. It was the same after 1, 6 and 60 minutes |
+| Open files | 577 at most, of 1,024 |
+| Log | 21 KB |
+
+The flood came from the same machine and used two processor cores. A flood that fills the line of the server was not tested, and only the provider can help against it. Keeping many devices busy during a flood was not tested either.
 
 ## Not checked
 
 Measured for step 4 with a release build on a small Linux server, over the local connection, in three runs. One login took 3 to 16 ms on the server and 5 to 23 ms on the device. The server used about 4.3 MB of memory without devices and 6 MB with 64 idle ones. The numbers and the sizes of the programs are in pull request 42.
 
-The Android build is still unchecked. A login over a real or slow network was not measured. Pull request 8 tests flood resistance. Office networks and iPhone are still untested.
+The Android build is still unchecked. A login over a real or slow network was not measured. Office networks and iPhone are still untested.
