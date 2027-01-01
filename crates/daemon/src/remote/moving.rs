@@ -12,7 +12,7 @@ use tokio::{
 };
 
 use super::{
-    Remote, offline,
+    Remote, UNKNOWN, offline,
     wire::{Error, Links, Peer},
 };
 use crate::{database::Database, point};
@@ -20,10 +20,9 @@ use crate::{database::Database, point};
 const CHANGED: &str =
     "The machine's pairing changed while you were moving it. Run essorun move again.";
 const DIFFERENT: &str = "The server has a different signed device list. Pair this machine again.";
-const OLDER: &str = concat!(
-    "The server has an older signed device list. Connect the computer with the latest list first, ",
-    "or make a new start from it with essorun setup --new-start."
-);
+const OLDER: &str = "The server has an older signed device list. Run \
+    sudo essorun-server --folder <path> new-start on the server and essorun setup --new-start on \
+    the computer with the latest list. Then pair your other devices and machines again.";
 const REMOVED: &str = "This machine is out of the signed device list. Pair this machine again.";
 
 pub(super) struct Candidate {
@@ -83,8 +82,10 @@ impl Remote {
             Err(essorun_connection::Error::RemovalNotice) => return Err(Error::Text(REMOVED)),
             result => result?,
         };
-        if check.role() != Role::Machine {
-            return Err(Error::Text(DIFFERENT));
+        match check.role() {
+            Role::Machine => {}
+            Role::Removed => return Err(Error::Text(REMOVED)),
+            _ => return Err(Error::Text(UNKNOWN)),
         }
         let links = timeout(
             essorun_connection::limits::LOGIN,

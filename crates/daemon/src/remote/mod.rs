@@ -37,9 +37,12 @@ use wire::{Error, Links, Peer};
 
 const MOST_WORKING: usize = 32;
 const WAITING_COMMAND_BYTES: usize = 2 * limits::COMMAND;
-/// After a new start, or when the server comes from a backup.
+/// After a new start, or when the server comes from a backup that is older than
+/// the pairing.
 const UNKNOWN: &str = "The server does not know this machine. If you made a new start there, pair \
-    this machine again. If the server came back from a backup, connect your computer first.";
+    this machine again. If the server came back from an older backup, run \
+    sudo essorun-server --folder <path> new-start on the server and essorun setup --new-start on \
+    the computer with the latest list. Then pair your other devices and machines again.";
 
 #[derive(Default)]
 pub(crate) struct Remote {

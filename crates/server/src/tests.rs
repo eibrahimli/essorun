@@ -491,7 +491,7 @@ impl Members {
         .unwrap()
         .list;
         let mut local = admin(folder, "first-start").await;
-        assert!(line(&mut local).await.contains("Waiting"));
+        assert_eq!(line(&mut local).await, "Waiting for a device.\n");
         let mut client = owner.connect(&server.address).await;
         ok(&mut client, Kind::Begin, []).await;
         let saved_words = RecoveryKey::from_secret_bytes(&words.to_secret_bytes());
@@ -2187,7 +2187,10 @@ async fn recover_during_new_start(from_backup: bool) {
         tokio::time::sleep(crate::limits::WORDS_WINDOW - crate::limits::WORDS_PAUSE).await;
     }
     let mut restore = admin(folder, "restore").await;
-    assert!(line(&mut restore).await.contains("Waiting"));
+    assert_eq!(
+        line(&mut restore).await,
+        "Waiting for a device. To open the server with the essorun tool, end this command and run new-start.\n"
+    );
     let mut recovery = Client::connect(&server.1, &words.signing()).await.unwrap();
     assert_eq!(recovery.role(), Role::Words);
     problem(
@@ -2209,6 +2212,7 @@ async fn recover_during_new_start(from_backup: bool) {
                 let mut local = admin(folder, "new-start").await;
                 let message = line(&mut local).await;
                 if message.contains("Waiting for a device") {
+                    assert!(message.contains("essorun setup --new-start"), "{message}");
                     break local;
                 }
                 assert!(message.contains("already waiting"), "{message}");

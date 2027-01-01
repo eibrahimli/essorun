@@ -175,8 +175,13 @@ and type `yes`.
 The machine checks the server key and the signed device list before saving
 the line. A successful move keeps the pairing, history and waiting copies.
 If the list is different or the machine was removed, pair it again.
-If the server has an older list, connect the computer with the latest list
-first, or make a new start from that computer with `essorun setup --new-start`.
+If the server does not know the machine, there are two causes. After a new
+start on that server, pair the machine again. The other cause is a backup from
+before the machine was paired.
+If the server has an older list or came back from such a backup, run
+`sudo essorun-server --folder <path> new-start` on the server and
+`essorun setup --new-start` on the computer with the latest list. Then
+[pair your other devices and machines again](#add-a-machine-or-computer).
 This command also works for an old saved address that had no keys.
 
 If a computer profile is saved in the same Essorun folder, `move` checks and

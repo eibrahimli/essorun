@@ -115,7 +115,7 @@ pub(crate) async fn move_to(line: &Line, supplied: Option<ServerAddress>) -> Res
                 screen::error(&format!("The computer profile did not move. {error}"));
                 match error {
                     Error::Refused(Refused::Older) => screen::error(
-                        "Connect the computer with the latest list first, or make a new start from it with essorun setup --new-start.",
+                        "Run sudo essorun-server --folder <path> new-start on the server and essorun setup --new-start on the computer with the latest list. Then pair your other devices and machines again.",
                     ),
                     Error::Removed | Error::RemovalNotice(_) | Error::DifferentList => {
                         screen::error(
