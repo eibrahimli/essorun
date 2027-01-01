@@ -228,8 +228,8 @@ So keep the private network installed for at least two weeks.
 | 3. Addresses | Names and IPv6 work on the private network. The stores can keep a full line with keys. Connections with keys need step 4 |
 | 4. Locked connection | Built in pull request 42. Machines that were paired before need step 5 to take the new line, so install both together |
 | 5. Move and replace keys | Built in pull request 43. See [move](../command-line.md#move-to-a-new-server-line) and [key replacement](../server.md#replace-the-server-key) |
-| 6. Start code and pairing admission | Built in the pull request after 43 |
-| 7. `--public`, several addresses and `install` | Built in the pull request after number 6. See [install](../server.md#install). Public addresses stay refused |
+| 6. Start code and pairing admission | Built in pull request 44. See [start codes](../server.md#start-codes) |
+| 7. `--public`, several addresses and `install` | Built in pull request 45. See [install](../server.md#install). Public addresses stay refused |
 | 8. Test and enable public addresses | The [load test](#load-test) is done. The review of everything together and the last change are not started, so public addresses stay refused |
 
 ## Load test
