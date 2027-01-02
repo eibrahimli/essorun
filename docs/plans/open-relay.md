@@ -230,7 +230,7 @@ So keep the private network installed for at least two weeks.
 | 5. Move and replace keys | Built in pull request 43. See [move](../command-line.md#move-to-a-new-server-line) and [key replacement](../server.md#replace-the-server-key) |
 | 6. Start code and pairing admission | Built in pull request 44. See [start codes](../server.md#start-codes) |
 | 7. `--public`, several addresses and `install` | Built in pull request 45. See [install](../server.md#install). Public addresses stay refused |
-| 8. Test and enable public addresses | The [load test](#load-test) is done. The review of everything together and the last change are not started, so public addresses stay refused |
+| 8. Test and enable public addresses | The [load test](#load-test) and the review of everything together are done. The review found four points to repair, and the [limits for large messages](../server.md) and shared login places now cover them. Next: at least three days of normal private use, and then the last change. Until then public addresses stay refused |
 
 ## Load test
 
