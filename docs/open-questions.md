@@ -10,6 +10,7 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - A session without a [worktree of its own](decisions/0057-new-worktree-checkbox.md) works next to the user's own changes. The [filters](decisions/0081-changed-files.md) select files. When the user and agent edit the same file, how can the app show only the lines the agent changed?
 - When the local main branch has commits that the remote one does not have, which one is the newest? Today a workspace starts from the local one, because nothing is missing in it. When both have their own commits, the remote one counts ([decision 0021](decisions/0021-newest-main-branch.md)).
 - How does the work of a normal session become a commit? A job [commits by itself](decisions/0016-job-results.md). In a normal session the user does it in the workspace for now. The [button can wait](decisions/0081-changed-files.md).
+- When the daemon ends in the middle of a job's check, the check starts again and sees the files that the first try left behind. A check that changes its own input can then fail although the work is good. The commit still holds only the work of the agent. Should Essorun put the agent's files back before the check starts again? The builder suggests yes, only after such an interruption.
 
 ## Safety
 
