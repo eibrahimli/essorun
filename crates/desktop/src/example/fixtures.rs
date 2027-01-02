@@ -982,7 +982,7 @@ fn jobs(mac: bool) -> Vec<Job> {
             },
             session: match run { 120 => Some(id(220)), 150 => Some(id(250)), _ => None },
             branch: (run == 120).then(|| "essorun/update-packages/2026-12-25-0400".into()),
-            commit: None, pushed: false, pull_request: None,
+            commit: None, pushed: false, pull_request: None, seen: false,
         }).collect();
         let seen = last_runs.iter().filter(|run| run.id != id(120) && run.id != id(150)).map(|run| run.id.clone()).collect();
         let time = |text: &str| text.to_owned().try_into().expect("a job time");
@@ -1001,7 +1001,7 @@ fn jobs(mac: bool) -> Vec<Job> {
                 } else { format!("{name}.") },
                 settings: BTreeMap::new(), schedule: Schedule { zone: "UTC".into(), repeat }, result: JobResult::Commit, check: true, permission: None,
             },
-            paused: next.is_none(), next, last_runs, active_run: None,
+            paused: next.is_none(), next, last_runs, active_run: None, unseen: Vec::new(), unseen_count: 0,
         } }
     }).collect()
 }

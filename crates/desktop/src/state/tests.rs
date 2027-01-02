@@ -553,6 +553,7 @@ fn unknown_seen_runs_only_show_when_the_user_is_needed() {
         commit: None,
         pushed: false,
         pull_request: None,
+        seen: false,
     });
     machine.jobs.insert(
         job.clone(),
@@ -580,6 +581,8 @@ fn unknown_seen_runs_only_show_when_the_user_is_needed() {
                 next: None,
                 last_runs: runs.into(),
                 active_run: None,
+                unseen: Vec::new(),
+                unseen_count: 0,
             },
         },
     );

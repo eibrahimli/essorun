@@ -307,6 +307,111 @@ fn only_the_newest_runs_come_with_the_job() {
     assert!(place.store.runs(&Id::random(), None, 6).unwrap().is_none());
 }
 
+/// The runs that wait for a look of the user, in the order of the list.
+fn unseen(place: &Place, job: &JobSettings) -> (Vec<Id>, u32) {
+    let info = place.job(job);
+    (
+        info.unseen.into_iter().map(|run| run.id).collect(),
+        info.unseen_count,
+    )
+}
+
+/// A run by hand that ends in this state.
+fn ended(place: &mut Place, job: &JobSettings, state: RunState) -> Id {
+    let id = Id::random();
+    assert!(matches!(place.run_now(&id, &job.id), RunNow::New(_)));
+    place.set(&id, &step(SessionState::Ready, RunChange::to(state)));
+    id
+}
+
+#[test]
+fn an_ended_run_is_unseen_until_the_user_has_seen_this_end() {
+    let (mut place, job) = Place::with_job("nightly");
+    let run = place.started(&job, at(15));
+    assert_eq!(unseen(&place, &job), (vec![], 0));
+    // It has not ended, so there is nothing to see yet.
+    assert!(!place.store.see_run(&run, at(20)).unwrap());
+
+    let mut failed = RunChange::because(RunState::Failed, "no network");
+    failed.again = Some(RunState::Committing);
+    place.set(&run, &step(SessionState::Ready, failed.clone()));
+    assert_eq!(unseen(&place, &job), (vec![run.clone()], 1));
+    assert!(!place.job(&job).unseen[0].seen);
+    for other in [at(19), at(21)] {
+        assert!(!place.store.see_run(&run, other).unwrap());
+    }
+    assert!(!place.store.see_run(&Id::random(), at(20)).unwrap());
+    assert_eq!(unseen(&place, &job).1, 1);
+
+    assert!(place.store.see_run(&run, at(20)).unwrap());
+    assert!(
+        !place.store.see_run(&run, at(20)).unwrap(),
+        "once is enough"
+    );
+    assert_eq!(unseen(&place, &job), (vec![], 0));
+    assert!(place.job(&job).last_runs[0].seen);
+    place.open_again(at(25));
+    assert!(place.job(&job).last_runs[0].seen);
+
+    // The user tries again, and it fails again.
+    let again = place.store.retry_run(&run, "again", at(30)).unwrap();
+    assert!(matches!(again, Retried::Yes(run) if !run.seen));
+    assert_eq!(unseen(&place, &job), (vec![], 0));
+    let end = step(SessionState::Ready, failed);
+    place.store.set_state(&run, &end, &[], at(31)).unwrap();
+    assert!(!place.store.see_run(&run, at(20)).unwrap(), "the old end");
+    assert_eq!(unseen(&place, &job), (vec![run.clone()], 1));
+    assert!(place.store.see_run(&run, at(31)).unwrap());
+    assert_eq!(unseen(&place, &job), (vec![], 0));
+}
+
+#[test]
+fn an_interrupted_run_stays_in_the_list_until_the_user_goes_on() {
+    let (mut place, job) = Place::with_job("nightly");
+    let run = place.started(&job, at(15));
+    place.set(&run, &Change::to(SessionState::Interrupted));
+    assert!(place.store.see_run(&run, at(20)).unwrap());
+    assert_eq!(unseen(&place, &job), (vec![run.clone()], 1));
+    assert!(place.job(&job).unseen[0].seen);
+
+    assert_eq!(place.go_on(&run), Said::New);
+    assert_eq!(unseen(&place, &job), (vec![], 0));
+    let info = place.job(&job);
+    assert!(!info.active_run.unwrap().seen);
+    place.set(
+        &run,
+        &step(SessionState::Ready, RunChange::to(RunState::Finished)),
+    );
+    assert_eq!(unseen(&place, &job), (vec![run], 1));
+}
+
+#[test]
+fn the_unseen_runs_are_limited_but_not_the_interrupted_ones() {
+    use RunState::{Failed, Finished, FinishedNotChecked, Interrupted, NothingChanged, Skipped};
+    let (mut place, job) = Place::with_job("nightly");
+    let mut stopped = Vec::new();
+    for _ in 0..22 {
+        stopped.insert(0, ended(&mut place, &job, Interrupted));
+    }
+    let mut others = Vec::new();
+    for state in [Failed, Finished, FinishedNotChecked].repeat(7) {
+        others.insert(0, ended(&mut place, &job, state));
+        ended(&mut place, &job, NothingChanged);
+        ended(&mut place, &job, Skipped);
+    }
+    let mut other = self::job("other");
+    other.id = Id::random();
+    place.store.add_job(&other, false, at(0)).unwrap();
+    ended(&mut place, &other, Failed);
+
+    let expected = [&stopped[..], &others[..20]].concat();
+    assert_eq!(unseen(&place, &job), (expected, 43));
+    assert!(place.store.see_run(&others[0], at(20)).unwrap());
+    let expected = [&stopped[..], &others[1..]].concat();
+    assert_eq!(unseen(&place, &job), (expected, 42));
+    assert_eq!(place.store.jobs().unwrap()[0].unseen_count, 42);
+}
+
 #[test]
 fn the_same_start_by_hand_counts_once() {
     let (mut place, job) = Place::with_job("nightly");

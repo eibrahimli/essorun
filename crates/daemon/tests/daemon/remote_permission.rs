@@ -211,6 +211,13 @@ async fn a_phone_gives_no_work_to_full_access_on_a_computer() {
     let info = place.machine.info(&careful);
     assert_eq!(info.permission, Some(Permission::Ask));
 
+    // A phone can say what the user has seen.
+    let see = Request::SeeRun {
+        run: full.clone(),
+        ended: Moment(1),
+    };
+    assert_eq!(place.phone_asks(see).await, Reply::Done);
+
     // A phone can always stop something or take freedom away.
     let paused = Request::PauseJob {
         job: nightly.id.clone(),

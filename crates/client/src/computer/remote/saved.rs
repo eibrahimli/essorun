@@ -58,7 +58,8 @@ pub fn request_class(request: &Request) -> RequestClass<'_> {
         | ChangeJob(_)
         | PauseJob { .. }
         | RemoveJob { .. }
-        | RetryRun { .. } => return RequestClass::Once,
+        | RetryRun { .. }
+        | SeeRun { .. } => return RequestClass::Once,
     };
     RequestClass::Saved { id, piece }
 }

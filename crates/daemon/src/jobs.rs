@@ -843,6 +843,18 @@ impl Daemon {
         }
     }
 
+    /// A run that is gone or has gone on needs no error: there is nothing to see.
+    pub(crate) async fn see_run(&self, run: Id, ended: Moment) -> Reply {
+        let seen = self
+            .hub
+            .database
+            .change(move |store| store.see_run(&run, ended));
+        match seen.await {
+            Ok(_) => Reply::Done,
+            Err(error) => other(error),
+        }
+    }
+
     /// Jobs that would wait too long, because the clock was far ahead for a
     /// moment and their next time was saved then. Nothing runs twice, but the
     /// user must know it.

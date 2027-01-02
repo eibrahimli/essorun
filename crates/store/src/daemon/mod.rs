@@ -59,7 +59,7 @@ pub use sessions::{Details, Planned, Started};
 
 /// Each step leads to the next version. A step that was once released is never
 /// changed.
-const STEPS: [&str; 8] = [
+const STEPS: [&str; 9] = [
     include_str!("tables-1.sql"),
     include_str!("tables-2.sql"),
     include_str!("tables-3.sql"),
@@ -68,6 +68,7 @@ const STEPS: [&str; 8] = [
     include_str!("tables-6.sql"),
     include_str!("tables-7.sql"),
     include_str!("tables-8.sql"),
+    include_str!("tables-9.sql"),
 ];
 
 /// The new state of a session, and why.
@@ -444,7 +445,7 @@ mod tests {
             assert_eq!(
                 new.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                     .unwrap(),
-                8
+                9
             );
             let settings: String = new
                 .query_row(
@@ -556,7 +557,7 @@ mod tests {
                 .db
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            8
+            9
         );
         // The state of a session now says its mode, so it gets a new number.
         let (number, text, state, at, paused, version, copy) = queued;
@@ -839,6 +840,45 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(kept, None, "the user never chose it");
+        }
+    }
+
+    #[test]
+    fn in_step_nine_the_user_has_seen_all_runs_that_ended_before() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let first = file::open(&file, &STEPS[..1]).unwrap();
+        first.execute_batch(FILLED).unwrap();
+        drop(first);
+        let old = file::open(&file, &STEPS[..8]).unwrap();
+        let job = r#"{"id":"000000000000000a","name":"nightly","project":"my-app",
+            "agent":"codex","message":"work",
+            "schedule":{"repeat":{"daily":{"time":"07:15"}},"zone":"Europe/Berlin"},
+            "result":"commit","check":false}"#;
+        old.execute(
+            "INSERT INTO jobs (id, name, project, settings)
+             VALUES ('000000000000000a', 'nightly', 'my-app', ?)",
+            [job],
+        )
+        .unwrap();
+        old.execute_batch(
+            "INSERT INTO runs (id, job, created, ended, state) VALUES
+                ('0000000000000011', '000000000000000a', 0, 1, 'finished'),
+                ('0000000000000012', '000000000000000a', 0, 1, 'interrupted'),
+                ('0000000000000013', '000000000000000a', 0, 1, 'failed'),
+                ('0000000000000014', '000000000000000a', 0, NULL, 'working');",
+        )
+        .unwrap();
+        drop(old);
+
+        for _ in 0..2 {
+            let store = DaemonStore::open(&file).unwrap();
+            let job = store.jobs().unwrap().remove(0);
+            let seen: Vec<bool> = job.last_runs.iter().map(|run| run.seen).collect();
+            assert_eq!(seen, [false, true, true, true]);
+            // Only the one that still waits for the user.
+            assert_eq!((job.unseen.len(), job.unseen_count), (1, 1));
+            assert_eq!(job.unseen[0].id.as_str(), "0000000000000012");
         }
     }
 

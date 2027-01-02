@@ -149,11 +149,19 @@ pub enum Retried {
 const COLUMNS: &str = "runs.id, job, planned, runs.created, ended, runs.state, reason, \
      sessions.id, sessions.branch, commit_id, pull_request, \
      runs.settings, outcome, again, failed_checks, worked, remote, base, repository, pushed, \
-     runs.session IS NOT NULL AND sessions.id IS NULL, retry_files";
+     runs.session IS NOT NULL AND sessions.id IS NULL, retry_files, seen";
 
 /// A session that is being deleted does not count any more.
 const TABLES: &str = "runs LEFT JOIN sessions \
      ON sessions.key = runs.session AND NOT sessions.deleting";
+
+/// The runs in [`JobInfo::unseen`](essorun_core::api::JobInfo::unseen). SQLite uses
+/// the index `runs_to_see` only when both say the same.
+const TO_SEE: &str = "(runs.state = 'interrupted' OR (seen = 0 \
+     AND runs.state IN ('failed', 'finished', 'finished-not-checked')))";
+
+/// The most of them that are not interrupted.
+const MOST_UNSEEN: u32 = 20;
 
 /// The same word that is used on the line to the devices.
 pub(super) fn to_word(state: RunState) -> Result<String> {
@@ -178,7 +186,7 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
         (row.get(15)?, row.get(16)?, row.get(17)?);
     let (repository, pushed): (Option<_>, u32) = (row.get(18)?, row.get(19)?);
     let deleting = row.get(20)?;
-    let retry_files = row.get(21)?;
+    let (retry_files, seen) = (row.get(21)?, row.get(22)?);
     let build = || {
         Ok(Run {
             info: RunInfo {
@@ -194,6 +202,7 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Run>> {
                 commit,
                 pull_request,
                 pushed: pushed == 2,
+                seen,
             },
             settings: settings.map(|text| from_json(&text)).transpose()?,
             outcome: outcome.map(|text| from_json(&text)).transpose()?,
@@ -270,6 +279,32 @@ pub(super) fn active(db: &Connection, job: &Id) -> Result<Option<RunInfo>> {
         .optional()?
         .transpose()?;
     Ok(found.map(|run| run.info))
+}
+
+/// The ended runs that the user should look at, and how many there are without
+/// the limit.
+pub(super) fn unseen(db: &Connection, job: &Id) -> Result<(Vec<RunInfo>, u32)> {
+    let sql = format!(
+        "SELECT count(*), count(*) FILTER (WHERE state = 'interrupted')
+         FROM runs WHERE job = ? AND {TO_SEE}"
+    );
+    let mut count = db.prepare_cached(&sql)?;
+    let (all, interrupted): (u32, u32) =
+        count.query_row([job.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    if all == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let mut list = db.prepare_cached(&list_unseen())?;
+    let list = list.query_map(params![job.as_str(), interrupted + MOST_UNSEEN], read)?;
+    let list: Result<_> = list.map(|run| Ok(run??.info)).collect();
+    Ok((list?, all))
+}
+
+fn list_unseen() -> String {
+    format!(
+        "SELECT {COLUMNS} FROM {TABLES} WHERE job = ? AND {TO_SEE}
+         ORDER BY runs.state = 'interrupted' DESC, runs.key DESC LIMIT ?"
+    )
 }
 
 /// Something still happens by itself in a run of this job, or it waits for an
@@ -351,7 +386,7 @@ pub(super) fn change(db: &Connection, session: i64, next: &RunChange, at: Moment
     let outcome = next.outcome.as_ref().map(to_json).transpose()?;
     let again = next.again.map(to_word).transpose()?;
     let ended = next.state.is_over().then_some(at.0);
-    let sql = "UPDATE runs SET state = ?2, reason = ?3, ended = ?4, again = ?5,
+    let sql = "UPDATE runs SET state = ?2, reason = ?3, ended = ?4, again = ?5, seen = 0,
             outcome = coalesce(?6, outcome), commit_id = coalesce(?7, commit_id),
             pull_request = coalesce(?8, pull_request), failed_checks = failed_checks + ?9,
             restarts = 0, stopping = CASE WHEN ?4 IS NULL THEN stopping ELSE 0 END,
@@ -493,6 +528,15 @@ impl DaemonStore {
         find(&self.db, run)
     }
 
+    /// The user has seen that the run ended at this moment. `false` when nothing
+    /// changed: it is seen already, or it has gone on since then.
+    pub fn see_run(&mut self, run: &Id, ended: Moment) -> Result<bool> {
+        self.change(Safety::Soon, |db| {
+            let sql = "UPDATE runs SET seen = 1 WHERE id = ? AND ended = ? AND seen = 0";
+            Ok(db.execute(sql, params![run.as_str(), ended.0])? > 0)
+        })
+    }
+
     /// Where the branch will go. A second try keeps the first target.
     pub fn set_target(&mut self, session: &Id, target: &Target) -> Result<()> {
         self.change(Safety::OnDisk, |db| {
@@ -591,5 +635,23 @@ impl DaemonStore {
             super::queue::clear_empty_pause(db, session)?;
             Ok(Retried::Yes(Box::new(known(db, run)?)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A job can have thousands of runs, and every news of a job reads this list.
+    #[test]
+    fn the_unseen_runs_come_from_their_index_in_the_right_order() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = DaemonStore::open(&folder.path().join("daemon.db")).unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", list_unseen());
+        let mut plan = store.db.prepare(&sql).unwrap();
+        let plan = plan.query_map(params!["job", 20], |row| row.get::<_, String>(3));
+        let plan: Vec<String> = plan.unwrap().map(Result::unwrap).collect();
+        assert!(plan[0].contains("USING INDEX runs_to_see"), "{plan:?}");
+        assert!(!plan.iter().any(|step| step.contains("B-TREE")), "{plan:?}");
     }
 }
