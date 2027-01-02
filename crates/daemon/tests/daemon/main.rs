@@ -14,6 +14,8 @@ mod machine;
 mod machine_news;
 mod message_queue;
 mod never_twice;
+mod new_agents;
+mod permission;
 mod private;
 mod pull_requests;
 mod remote;

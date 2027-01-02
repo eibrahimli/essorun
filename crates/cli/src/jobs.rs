@@ -6,6 +6,7 @@ use essorun_core::{
         RunState,
     },
     id::Id,
+    permission::Permission,
     schedule::{Clock, Day, Repeat, Schedule, shown},
 };
 
@@ -14,7 +15,7 @@ use crate::{
     clean,
     commands::{Tool, can_confirm, confirm, strange},
     line::{Result, Trouble},
-    screen,
+    permission, screen,
 };
 
 /// Time zones of this name mean that the machine does not know its own.
@@ -46,7 +47,9 @@ impl Tool {
                 JobResult::Commit
             },
             check: new.check,
+            permission: new.permission,
         };
+        permission::agree_for_job(job.mode(), new.anyway, self.json)?;
         let name = job.name.clone();
         let reply = match self.line.ask(&Request::AddJob(job)).await {
             Err(Trouble::Problem(Problem::Exists { what, name })) if what == "job" => {
@@ -165,6 +168,11 @@ impl Tool {
                 );
                 self.simply(request, &done).await
             }
+            JobCommand::Change {
+                job,
+                permission,
+                anyway,
+            } => self.change_mode(&job, permission, anyway).await,
             JobCommand::Pause { job } => self.pause(&job, true).await,
             JobCommand::Resume { job } => self.pause(&job, false).await,
             JobCommand::Remove {
@@ -246,6 +254,26 @@ impl Tool {
             ));
             show_removal(removal, delete_here, delete_pushed);
         }
+        Ok(())
+    }
+
+    async fn change_mode(&self, job: &str, permission: Permission, anyway: bool) -> Result<()> {
+        let mut job = self.find_job(job).await?.job;
+        job.permission = Some(permission);
+        permission::agree_for_job(permission, anyway, self.json)?;
+        let reply = self.line.ask(&Request::ChangeJob(job)).await?;
+        if self.json {
+            screen::json(&reply);
+            return Ok(());
+        }
+        let Reply::Job(info) = reply else {
+            return Err(strange());
+        };
+        screen::line(&format!(
+            "The permission mode of the job \"{}\" is now {}. It counts from its next run on.",
+            info.job.name,
+            permission::shown(info.job.mode())
+        ));
         Ok(())
     }
 
@@ -569,6 +597,7 @@ fn show_job(info: &JobInfo) {
             "Does:",
             format!("{} in {}, {}", job.agent, job.project, after.join(", ")),
         ),
+        ("Mode:", permission::shown(job.mode())),
         ("Task:", first_line(&job.message)),
     ] {
         screen::line(&format!("  {what} {}", clean::line(&text)));

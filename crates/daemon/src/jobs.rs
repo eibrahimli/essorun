@@ -41,7 +41,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::{
     daemon::{Daemon, check_message, not_found, other},
-    log, point,
+    log, permission, point,
     session::{Command, Needs, deletion_warning, open_project, saved_remote, stopping},
     words,
 };
@@ -195,6 +195,8 @@ impl Daemon {
             title: words::run_title(job),
             branch: words::run_branch(job, at),
             workspace: folders.workspace(run),
+            // The store knows who chose the mode of the job.
+            by_phone: false,
         }
     }
 
@@ -204,7 +206,7 @@ impl Daemon {
         let _ = self.session(run).send(Command::Go).await;
     }
 
-    pub(crate) async fn add_job(&self, job: JobSettings) -> Reply {
+    pub(crate) async fn add_job(&self, job: JobSettings, by_phone: bool) -> Reply {
         // The same request can come a second time, so look for that first.
         let id = job.id.clone();
         match self.hub.database.read(move |store| store.job(&id)).await {
@@ -223,7 +225,7 @@ impl Daemon {
         let added = self
             .hub
             .database
-            .change(move |store| store.add_job(&job, now))
+            .change(move |store| store.add_job(&job, by_phone, now))
             .await;
         self.hub.jobs_changed.notify_one();
         match added {
@@ -235,7 +237,7 @@ impl Daemon {
         }
     }
 
-    pub(crate) async fn change_job(&self, job: JobSettings) -> Reply {
+    pub(crate) async fn change_job(&self, mut job: JobSettings, by_phone: bool) -> Reply {
         let _job = self.lock_job(&job.id).await;
         let id = job.id.clone();
         let old = match self.hub.database.read(move |store| store.job(&id)).await {
@@ -243,6 +245,11 @@ impl Daemon {
             Ok(None) => return not_found("job", job.id.as_str()),
             Err(error) => return other(error),
         };
+        // Somebody who does not name the mode did not choose it again.
+        let chose = by_phone || job.permission.is_some() || job.agent != old.job.agent;
+        if job.permission.is_none() && job.agent == old.job.agent {
+            job.permission = old.job.permission;
+        }
         let now = self.hub.clock.now();
         // A job that runs once and is over can still get another message.
         if old.job.schedule != job.schedule
@@ -257,7 +264,7 @@ impl Daemon {
         let changed = self
             .hub
             .database
-            .change(move |store| store.change_job(&job, now))
+            .change(move |store| store.change_job(&job, chose.then_some(by_phone), now))
             .await;
         self.hub.jobs_changed.notify_one();
         match changed {
@@ -285,6 +292,9 @@ impl Daemon {
         }
         if AgentKind::from_id(&job.agent).is_none() {
             return Some(not_found("agent", &job.agent));
+        }
+        if let Err(problem) = permission::check(&job.agent, job.mode()) {
+            return Some(Reply::Problem(problem));
         }
         if job.settings.contains_key("mode") {
             return Some(other(essorun_agent::Error::ModeIsFixed));

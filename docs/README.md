@@ -14,6 +14,7 @@
 | [The server](server.md) | What does the server keep, and what commands does it have? |
 | [Results of step 1](results/step-1-proof.md) | How much memory do sessions use, and do agents stay in their workspace? |
 | [Results of step 6](results/step-6-trouble-test.md) | What happens when the daemon and Git end in the middle of work? |
+| [Results of step 7](results/step-7-agents-and-modes.md) | Which agents and permission modes were tried, and what is still open? |
 | [Results of the Mac app proof](results/mac-app-proof.md) | Can the Mac app be built with GPUI, how fast is it, and what is still open? |
 | [Open questions](open-questions.md) | What is not decided yet? |
 

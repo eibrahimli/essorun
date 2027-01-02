@@ -37,6 +37,7 @@ pub struct Machine {
     pub settings: Value,
     /// What the running daemon got.
     started_with: String,
+    pub no_agent_control_group: bool,
     daemon: Option<Child>,
 }
 
@@ -50,7 +51,8 @@ impl Machine {
         // The usual place on a Mac has a name that is too long for a socket. The
         // real sandbox hides `/tmp`, so it needs a folder somewhere else.
         let place = if real {
-            std::env::home_dir().unwrap()
+            std::env::var_os("ESSORUN_TEST_WORKSPACES")
+                .map_or_else(|| std::env::home_dir().unwrap(), PathBuf::from)
         } else {
             "/tmp".into()
         };
@@ -71,6 +73,7 @@ impl Machine {
             // The disk of the machine that tests must not decide about a test.
             settings: json!({ "plain_workspaces": !real, "limits": { "disk_percent": 0 } }),
             started_with: String::new(),
+            no_agent_control_group: false,
             daemon: None,
         };
         machine.set_agent(&[]);
@@ -218,6 +221,9 @@ impl Machine {
             .stderr(log)
             // As systemd and launchd start it.
             .process_group(0);
+        if self.no_agent_control_group {
+            command.env("ESSORUN_TEST_NO_AGENT_CGROUP", "1");
+        }
         command
     }
 
@@ -357,6 +363,7 @@ impl Machine {
             message: message.into(),
             new_worktree: true,
             settings: Default::default(),
+            permission: None,
         }
     }
 

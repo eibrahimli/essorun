@@ -262,6 +262,7 @@ fn the_new_session_buttons_leave_a_closed_unconfirmed_draft_in_the_list() {
         attempt: Some(Attempt::Start {
             machine: example::key(Scene::Login).machine,
             request: NewSession {
+                permission: None,
                 files: Vec::new(),
                 new_worktree: true,
                 id: Id::random(),
@@ -779,11 +780,13 @@ fn unavailable_choices_fall_back_to_the_first_usable_offer() {
 
     let agents = [
         AgentStatus {
+            permissions: Vec::new(),
             id: "codex".into(),
             name: "Codex".into(),
             problem: Some("Sign in first.".into()),
         },
         AgentStatus {
+            permissions: Vec::new(),
             id: "claude-code".into(),
             name: "Claude Code".into(),
             problem: None,

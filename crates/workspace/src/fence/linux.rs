@@ -24,8 +24,8 @@ use nix::{
 };
 use tokio::process::Command;
 
-use super::{Plan, Start, calls, fence_program};
-use crate::Result;
+use super::{Plan, Start, bubblewrap, calls, fence_program};
+use crate::{Error, Result};
 
 /// Line 1 comes as a socket, so it works in both directions. bubblewrap reads the
 /// filter from it (4) and reports on it (3), and later the first step does (5).
@@ -36,6 +36,7 @@ exec "$0" --args 0 --json-status-fd 3 --seccomp 4 -- "$@""#;
 
 const ALWAYS: &[&str] = &[
     "--unshare-user",
+    "--disable-userns",
     "--unshare-pid",
     "--unshare-ipc",
     "--unshare-uts",
@@ -67,11 +68,14 @@ const ALWAYS: &[&str] = &[
 /// These are replaced as a whole.
 const REPLACED: &[&str] = &["/tmp", "/run", "/var/tmp", "/dev", "/proc"];
 
-pub fn start(plan: &Plan, first_step: &[OsString]) -> Result<Start> {
+pub async fn start(plan: &Plan, first_step: &[OsString]) -> Result<Start> {
     let bwrap = fence_program(
         "bwrap",
         "bubblewrap is missing. Install the package \"bubblewrap\"",
     )?;
+    if let Some(reason) = bubblewrap::version_problem_async(bwrap.clone()).await {
+        return Err(Error::NoFence(reason));
+    }
     let mut command = Command::new("/bin/sh");
     command.args(["-c", START]).arg(bwrap);
     command.args(first_step).current_dir("/");

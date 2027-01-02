@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use essorun_agent::{AgentCommand, AgentKind, Installed, Result};
+use essorun_agent::{AgentCommand, AgentKind, Installed, Result, VersionWait};
 
 /// Finds and checks the agents. The tests have their own.
 pub trait Agents: Send + Sync {
@@ -25,13 +25,19 @@ pub trait Agents: Send + Sync {
 /// The agents that the user installed.
 pub struct InstalledAgents {
     connectors: PathBuf,
+    version_wait: VersionWait,
     good: Good,
 }
 
 impl InstalledAgents {
-    pub fn new(connectors: PathBuf) -> Self {
+    /// `version` is the longest time for a program to say its version.
+    pub fn new(connectors: PathBuf, version: Duration) -> Self {
         Self {
             connectors,
+            version_wait: VersionWait {
+                longest: version,
+                ..VersionWait::default()
+            },
             good: Good::default(),
         }
     }
@@ -68,7 +74,11 @@ impl Agents for InstalledAgents {
     fn problem(&self, kind: AgentKind) -> Option<String> {
         self.good
             .problem(kind, || match Installed::find(&self.connectors) {
-                Ok(installed) => installed.problem(kind),
+                Ok(installed) => Installed {
+                    version_wait: self.version_wait,
+                    ..installed
+                }
+                .problem(kind),
                 Err(error) => Some(error.to_string()),
             })
     }

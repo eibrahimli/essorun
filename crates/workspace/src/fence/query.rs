@@ -1,4 +1,4 @@
-//! Runs the process-list helpers used by the fence and by the agent.
+//! Runs helpers that must return an answer within a time limit.
 //!
 //! A helper can hang in the system itself. Then it does not even end when it is
 //! killed. Nobody waits for such a one: it is put aside and collected later.
@@ -7,11 +7,14 @@ use std::{
     io::{ErrorKind, Read},
     os::{
         fd::{AsFd, OwnedFd},
-        unix::{net::UnixStream, process::CommandExt},
+        unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::{Mutex, MutexGuard, PoisonError},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, sleep},
     time::{Duration, Instant},
 };
@@ -30,12 +33,46 @@ const LONGEST_KILL: Duration = Duration::from_millis(200);
 /// How often we look whether the helpers that were put aside have ended. Also
 /// the first pause before the same question is asked again.
 const PAUSE: Duration = Duration::from_secs(1);
+/// How often we look whether the answer is still wanted.
+const LOOK: Duration = Duration::from_millis(100);
+
+/// A file's number, size and change time. An installer can preserve the
+/// modification time, but the system sets the change time.
+pub type FileMark = (u64, u64, i64, i64);
+
+pub fn file_mark(file: &Path) -> Option<FileMark> {
+    let data = std::fs::metadata(file).ok()?;
+    Some((data.ino(), data.size(), data.ctime(), data.ctime_nsec()))
+}
 
 /// A lost or late answer gives no evidence about the programs. A completed
 /// lsof can return useful output even if some of the requested files are gone.
 pub fn output(program: impl AsRef<Path>, args: &[&str], end: Instant) -> Option<String> {
+    let mut command = Command::new(program.as_ref());
+    command.args(args).env("LC_ALL", "C");
+    static NEVER: AtomicBool = AtomicBool::new(false);
+    output_of(command, end, &NEVER)
+}
+
+/// As soon as `stopped` is true, nobody wants the answer any more. Then the helper
+/// is killed as at the end of its time.
+pub fn output_of(command: Command, end: Instant, stopped: &AtomicBool) -> Option<String> {
+    let (status, answer) = run(command, end, stopped)?;
+    matches!(status.code(), Some(0 | 1)).then_some(answer)
+}
+
+pub fn successful_output_of(
+    command: Command,
+    end: Instant,
+    stopped: &AtomicBool,
+) -> Option<String> {
+    let (status, answer) = run(command, end, stopped)?;
+    status.success().then_some(answer)
+}
+
+fn run(command: Command, end: Instant, stopped: &AtomicBool) -> Option<(ExitStatus, String)> {
     static HELPERS: Helpers = Helpers::new(has_ended);
-    HELPERS.output(program.as_ref(), args, end)
+    HELPERS.output_with_socket(command, end, stopped, UnixStream::pair)
 }
 
 /// Also collects it, so that no zombie is left.
@@ -76,42 +113,51 @@ impl Helpers {
         }
     }
 
+    #[cfg(test)]
     fn output(&'static self, program: &Path, args: &[&str], end: Instant) -> Option<String> {
-        self.output_with_socket(program, args, end, UnixStream::pair)
+        let mut command = Command::new(program);
+        command.args(args).env("LC_ALL", "C");
+        self.output_with_socket(command, end, &AtomicBool::new(false), UnixStream::pair)
+            .map(|(_, answer)| answer)
     }
 
     fn output_with_socket(
         &'static self,
-        program: &Path,
-        args: &[&str],
+        mut command: Command,
         end: Instant,
+        stopped: &AtomicBool,
         socket: impl FnOnce() -> std::io::Result<(UnixStream, UnixStream)>,
-    ) -> Option<String> {
-        let question = args.first().copied().unwrap_or_default();
-        if Instant::now() >= end || !self.may_ask(program, question) {
+    ) -> Option<(ExitStatus, String)> {
+        let program = PathBuf::from(command.get_program());
+        let question = command
+            .get_args()
+            .next()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let is_over = || Instant::now() >= end || stopped.load(Ordering::SeqCst);
+        if is_over() || !self.may_ask(&program, &question) {
             return None;
         }
         let (mut read, write) = socket().ok()?;
         read.set_nonblocking(true).ok()?;
-        let mut child = Command::new(program)
-            .args(args)
-            .env("LC_ALL", "C")
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::from(OwnedFd::from(write)))
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
             .ok()?;
+        drop(command);
 
         let mut answer = Vec::new();
         let mut bytes = [0; 32 * 1024];
         let mut eof = false;
-        while Instant::now() < end {
+        while !is_over() {
             if eof {
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        return matches!(status.code(), Some(0 | 1))
-                            .then(|| String::from_utf8_lossy(&answer).into_owned());
+                        return Some((status, String::from_utf8_lossy(&answer).into_owned()));
                     }
                     Ok(None) => {}
                     Err(_) => break,
@@ -124,7 +170,7 @@ impl Helpers {
                     Err(error) if error.kind() == ErrorKind::Interrupted => {}
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {
                         let mut fds = [PollFd::new(read.as_fd(), PollFlags::POLLIN)];
-                        let remaining = end.saturating_duration_since(Instant::now());
+                        let remaining = end.saturating_duration_since(Instant::now()).min(LOOK);
                         let timeout = PollTimeout::try_from(remaining).unwrap_or(PollTimeout::MAX);
                         // Read again on hangup too. The writer can close with
                         // data still in the socket.
@@ -138,7 +184,7 @@ impl Helpers {
             }
         }
 
-        // lsof can fork. The leader has not been reaped, so its group number
+        // The helper can fork. The leader has not been reaped, so its group number
         // still belongs to this query. Kill before closing the socket or waiting.
         let _ = killpg(Pid::from_raw(child.id().cast_signed()), Signal::SIGKILL);
         let _ = child.kill();
@@ -147,8 +193,8 @@ impl Helpers {
             if Instant::now() >= end {
                 self.put_aside(Stuck {
                     child,
-                    program: program.to_owned(),
-                    question: question.to_owned(),
+                    program,
+                    question,
                     since: Instant::now(),
                 });
                 break;
@@ -206,10 +252,7 @@ impl Helpers {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        sync::atomic::{AtomicBool, Ordering::SeqCst},
-    };
+    use std::{fs, sync::atomic::Ordering::SeqCst};
 
     use nix::sys::signal::kill;
 
@@ -229,21 +272,50 @@ mod tests {
         let writer =
             r#"$| = 1; for (1..256) { print "\0" x 4096; select undef, undef, undef, 0.0005 }"#;
         let start = Instant::now();
-        let answer = HELPERS.output_with_socket(
-            Path::new("/usr/bin/perl"),
-            &["-e", writer],
-            start + Duration::from_secs(2),
-            || {
-                let (read, write) = UnixStream::pair()?;
-                setsockopt(&write, SndBuf, &1024)?;
-                Ok((read, write))
-            },
-        );
+        let mut command = Command::new("/usr/bin/perl");
+        command.args(["-e", writer]);
+        let end = start + Duration::from_secs(2);
+        let answer = HELPERS.output_with_socket(command, end, &AtomicBool::new(false), || {
+            let (read, write) = UnixStream::pair()?;
+            setsockopt(&write, SndBuf, &1024)?;
+            Ok((read, write))
+        });
         let took = start.elapsed();
-        let answer = answer.unwrap_or_else(|| panic!("no answer after {took:?}"));
+        let (status, answer) = answer.unwrap_or_else(|| panic!("no answer after {took:?}"));
+        assert!(status.success());
         assert_eq!(answer.len(), 1024 * 1024);
         assert!(answer.bytes().all(|byte| byte == 0));
         assert!(took < Duration::from_millis(1500), "reading took {took:?}");
+    }
+
+    #[test]
+    fn a_helper_is_killed_when_nobody_wants_its_answer_any_more() {
+        static STOPPED: AtomicBool = AtomicBool::new(false);
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("pid");
+        let hang = || {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", HANG, "sh"]).arg(&file);
+            output_of(command, Instant::now() + 30 * PAUSE, &STOPPED)
+        };
+        let start = Instant::now();
+        thread::scope(|scope| {
+            let answer = scope.spawn(hang);
+            while fs::read_to_string(&file).unwrap_or_default().is_empty() {
+                assert!(start.elapsed() < 20 * PAUSE, "it was not started");
+                sleep(Duration::from_millis(5));
+            }
+            STOPPED.store(true, SeqCst);
+            assert_eq!(answer.join().unwrap(), None);
+        });
+        assert!(start.elapsed() < 25 * PAUSE);
+        let pid = fs::read_to_string(&file).unwrap();
+        let pid = Pid::from_raw(pid.trim().parse().unwrap());
+        assert_eq!(kill(pid, None), Err(Errno::ESRCH));
+        // And no other one is started.
+        fs::remove_file(&file).unwrap();
+        assert_eq!(hang(), None);
+        assert!(!file.exists());
     }
 
     /// Lets go of the helpers after some seconds, so that a test which waits for

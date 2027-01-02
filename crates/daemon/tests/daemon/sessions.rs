@@ -1040,7 +1040,14 @@ fn the_settings_of_an_agent_come_from_the_agent() {
     let Reply::Status(status) = machine.ask(Request::Status) else {
         panic!("no status")
     };
-    assert_eq!(status.agents.len(), 2);
+    assert_eq!(
+        status
+            .agents
+            .iter()
+            .map(|one| one.id.as_str())
+            .collect::<Vec<_>>(),
+        ["codex", "claude-code", "opencode", "antigravity", "gemini"]
+    );
     assert!(status.agents.iter().all(|agent| agent.problem.is_none()));
 }
 

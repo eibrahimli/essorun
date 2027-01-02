@@ -49,6 +49,7 @@ pub fn request_class(request: &Request) -> RequestClass<'_> {
         | Cancel { .. }
         | Continue { .. }
         | Set { .. }
+        | ChangePermission { .. }
         | Rename { .. }
         | Archive { .. }
         | Unarchive { .. }

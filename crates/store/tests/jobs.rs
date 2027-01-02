@@ -31,6 +31,7 @@ fn plan(id: &Id) -> impl Fn(&JobSettings, Moment) -> Planned {
         title: job.name.clone(),
         branch: format!("essorun/{}/{}", job.name, at.0),
         workspace: Path::new("/workspaces").join(id.as_str()),
+        by_phone: false,
     }
 }
 
@@ -63,6 +64,7 @@ fn job(name: &str) -> JobSettings {
         },
         result: JobResult::Commit,
         check: true,
+        permission: None,
     }
 }
 
@@ -92,7 +94,7 @@ impl Place {
     fn with_job(name: &str) -> (Self, JobSettings) {
         let mut place = Self::new();
         let job = job(name);
-        let added = place.store.add_job(&job, at(0)).unwrap();
+        let added = place.store.add_job(&job, false, at(0)).unwrap();
         assert!(matches!(added, Added::New(_)));
         (place, job)
     }
@@ -186,17 +188,17 @@ fn a_job_is_added_once_and_knows_its_next_time() {
     assert_eq!((&info.job, info.paused), (&job, false));
     assert_eq!((info.next, info.last_runs), (Some(at(15)), Vec::new()));
 
-    let again = place.store.add_job(&job, at(60)).unwrap();
+    let again = place.store.add_job(&job, false, at(60)).unwrap();
     assert!(matches!(again, Added::Exists(info) if info.next == Some(at(15))));
     let same_name = self::job("nightly");
     assert_eq!(
-        place.store.add_job(&same_name, at(0)).unwrap(),
+        place.store.add_job(&same_name, false, at(0)).unwrap(),
         Added::NameInUse
     );
     let mut elsewhere = self::job("other");
     elsewhere.project = "nothing".into();
     assert_eq!(
-        place.store.add_job(&elsewhere, at(0)).unwrap(),
+        place.store.add_job(&elsewhere, false, at(0)).unwrap(),
         Added::NoProject
     );
     assert_eq!(place.store.jobs().unwrap().len(), 1);
@@ -322,7 +324,7 @@ fn the_same_start_by_hand_counts_once() {
     // An id of something else.
     let mut other = self::job("other");
     other.id = Id::random();
-    place.store.add_job(&other, at(0)).unwrap();
+    place.store.add_job(&other, false, at(0)).unwrap();
     assert_eq!(place.run_now(&id, &other.id), RunNow::IdInUse);
     let session = NewSession {
         files: Vec::new(),
@@ -332,6 +334,7 @@ fn the_same_start_by_hand_counts_once() {
         message: "one".into(),
         new_worktree: true,
         settings: BTreeMap::new(),
+        permission: None,
     };
     let planned = plan(&session.id)(&job, at(0));
     let started = place.store.start(&session, &planned, at(0)).unwrap();
@@ -378,14 +381,20 @@ fn no_change_brings_a_planned_time_back() {
 
     let mut changed = job.clone();
     changed.message = "another".into();
-    let done = place.store.change_job(&changed, at(5)).unwrap();
+    let done = place
+        .store
+        .change_job(&changed, Some(false), at(5))
+        .unwrap();
     assert!(matches!(done, Changed::Done(info) if info.next == tomorrow));
 
     let Repeat::Daily { time } = &mut changed.schedule.repeat else {
         unreachable!()
     };
     *time = "07:10".parse().unwrap();
-    let done = place.store.change_job(&changed, at(5)).unwrap();
+    let done = place
+        .store
+        .change_job(&changed, Some(false), at(5))
+        .unwrap();
     let next = Some(Moment(at(10).0 + DAY));
     assert!(matches!(done, Changed::Done(info) if info.next == next));
 
@@ -403,14 +412,15 @@ fn a_change_does_not_touch_a_run_that_works() {
     changed.message = "another".into();
     // It is due now. Another message must not make it miss this time.
     let due = Moment(at(16).0 + DAY);
-    let done = place.store.change_job(&changed, due).unwrap();
+    let done = place.store.change_job(&changed, Some(false), due).unwrap();
     assert!(matches!(done, Changed::Done(info) if info.next == Some(Moment(at(15).0 + DAY))));
     assert_eq!(place.store.run(&run).unwrap().unwrap().settings, Some(job));
 
     let other = self::job("other");
-    place.store.add_job(&other, at(0)).unwrap();
+    place.store.add_job(&other, false, at(0)).unwrap();
     changed.name = "other".into();
-    let change = |place: &mut Place, job: &JobSettings| place.store.change_job(job, at(0));
+    let change =
+        |place: &mut Place, job: &JobSettings| place.store.change_job(job, Some(false), at(0));
     assert_eq!(change(&mut place, &changed).unwrap(), Changed::NameInUse);
     changed.id = Id::random();
     assert_eq!(change(&mut place, &changed).unwrap(), Changed::Missing);
@@ -426,7 +436,10 @@ fn a_removed_job_does_not_come_back() {
     assert!(place.store.remove_job(&job.id).unwrap(), "asked twice");
     assert!(!place.store.remove_job(&Id::random()).unwrap());
     assert!(place.store.jobs().unwrap().is_empty());
-    assert_eq!(place.store.add_job(&job, at(0)).unwrap(), Added::Removed);
+    assert_eq!(
+        place.store.add_job(&job, false, at(0)).unwrap(),
+        Added::Removed
+    );
     assert!(place.store.runs(&job.id, None, 5).unwrap().is_none());
 
     let kept = place.store.run(&run).unwrap().unwrap();
@@ -437,7 +450,7 @@ fn a_removed_job_does_not_come_back() {
     assert!(place.store.run(&run).unwrap().is_none());
     // The name is free again.
     let same_name = self::job("nightly");
-    let added = place.store.add_job(&same_name, at(0)).unwrap();
+    let added = place.store.add_job(&same_name, false, at(0)).unwrap();
     assert!(matches!(added, Added::New(_)));
 }
 
@@ -695,7 +708,7 @@ fn a_failed_commit_is_repeated_from_the_check() {
         let mut place = Place::new();
         let mut job = job("nightly");
         job.check = check;
-        place.store.add_job(&job, at(0)).unwrap();
+        place.store.add_job(&job, false, at(0)).unwrap();
         let run = place.started(&job, at(15));
         let mut committing = RunChange::to(RunState::Committing);
         committing.outcome = Some(Outcome {
@@ -922,17 +935,18 @@ fn an_interrupted_run_goes_on_when_the_user_wants_it() {
 fn a_branch_belongs_to_one_session() {
     let (mut place, job) = Place::with_job("nightly");
     let (first, other) = (place.started(&job, at(15)), self::job("other"));
-    place.store.add_job(&other, at(0)).unwrap();
+    place.store.add_job(&other, false, at(0)).unwrap();
     let second = place.started(&other, at(15));
     // Another job with the same name for Git, at the same time.
     let mut same = self::job("same");
     same.message = "third".into();
-    place.store.add_job(&same, at(0)).unwrap();
+    place.store.add_job(&same, false, at(0)).unwrap();
     let id = Id::random();
     let plan = |_: &JobSettings, _| Planned {
         title: "third".into(),
         branch: format!("essorun/other/{}", at(15).0),
         workspace: "/w".into(),
+        by_phone: false,
     };
     place.store.run_now(&id, &same.id, at(15), &plan).unwrap();
     let third = place.store.session(&id).unwrap().unwrap().branch;
@@ -1261,7 +1275,7 @@ fn a_waiting_talk_never_gets_into_a_run() {
     let mut place = Place::new();
     let mut job = job("nightly");
     job.check = true;
-    place.store.add_job(&job, at(0)).unwrap();
+    place.store.add_job(&job, false, at(0)).unwrap();
     let run = place.started(&job, at(15));
     let task = place.send(&run);
     let mut failed = RunChange::because(RunState::Failed, "it could not be committed");

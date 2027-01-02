@@ -3,7 +3,10 @@
 
 use std::{io::ErrorKind, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 
-use essorun_core::api::{LocalRequest, News, Problem, Reply, Request};
+use essorun_core::{
+    api::{LocalRequest, News, Problem, Reply, Request},
+    devices::Kind,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{
@@ -131,7 +134,8 @@ async fn talk(daemon: &Arc<Daemon>, stream: UnixStream) -> std::io::Result<()> {
                 .await;
             }
             // It is carried out also when the device hangs up now.
-            Ok(request) => daemon.handle(request).await,
+            // Whoever can use the socket works on this machine, so it is no phone.
+            Ok(request) => daemon.handle(Kind::Computer, request).await,
             // The text is not repeated, because it could be private.
             Err(_) => match local {
                 Some(Ok(request @ LocalRequest::PairWait { .. })) => {

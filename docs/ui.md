@@ -170,24 +170,24 @@ A permission mode says what the agent may do without asking. The user [chooses i
 | **Approve for me** | A check of the agent answers its questions in the user's place |
 | **Full access** | It never asks, and nothing keeps it inside its workspace |
 
-These are the agent's own modes behind each name. Which one belongs to which name is a [suggestion](open-questions.md#apps) until it is tested with each agent:
+Each agent uses these modes for the names in Essorun.
 
 | Agent | Ask for approval | Accept edits | Approve for me | Full access |
 | --- | --- | --- | --- | --- |
 | Codex | Workspace access | – | Auto review | Full access |
 | Claude Code | Manual | Accept edits | Auto | Bypass permissions |
 | OpenCode | Set by Essorun | – | – | Set by Essorun |
-| Antigravity CLI | Default | Accept edits | Auto | Only an option at the start |
+| Antigravity CLI | Default | Accept edits | — | Only an option at the start |
 | Gemini CLI | Default | Auto Edit | – | YOLO |
 
 - **Full access** is yellow. On the Mac, a short explanation appears when the mouse is over a name.
 - The mode is always visible in the conversation. A closed lock stands next to it, and an open lock next to **Full access**.
-- It can be changed during a conversation when the agent allows that. Antigravity CLI can use **Full access** only from the start of a session.
-- The app shows only what the agent offers on that machine. For example, **Approve for me** of Claude Code depends on the model and the account, and Claude Code refuses **Full access** when it runs as the administrator.
+- A change starts with the next message. The daemon closes the old agent and opens the same conversation in the new mode. Antigravity CLI gets **Full access** when its program starts.
+- Some modes depend on the machine or the model. Claude Code can leave **Approve for me** when a model cannot use it, and refuses **Full access** when it runs as the administrator.
 - Plan mode, which most of these agents have, is not in the menu for now.
 - The button for reasoning is there only when the model has levels to choose from.
 
-This list was checked on 25 December 2026. OpenCode and Antigravity CLI were asked directly. The modes of Codex and Claude Code come from the source code of their connectors. The modes of Gemini CLI come from its help and its source code, because it did not accept a personal account. No mode was tried in a real conversation yet. What **Full access** means for your machine is on the [security page](security.md#yolo), where it still has its older name YOLO.
+In short Linux trials, Claude Code and OpenCode asked before a command. Codex stayed in its sandbox during **Approve for me**. Antigravity CLI asked in **Ask for approval**. Its **Accept edits** and **Full access** were tried with a fake agent. OpenCode used a free model. Gemini CLI was tried only with a made-up model. See [what each trial showed](results/step-7-agents-and-modes.md#what-we-saw) and [what the agents can reach](security.md#limits-of-permission-modes).
 
 ## Which screens are drawn
 
@@ -196,9 +196,9 @@ There are 59 screens for the phone and 44 for the Mac. They still show the older
 | Group | Phone | Mac |
 | --- | --- | --- |
 | Main | Home, home with a long question, conversation, more choices, add a picture or file, a message with pictures and a file, a working agent, changed files, comment on a line, terminal, terminal with keyboard | Main window, more choices, a message with pictures and a file, two agents, four parts, drag a session to split, menu of a tab, changed files, terminal button of a chat, copy of a chat in a terminal, plain terminal below a chat |
-| New session | New session, choose a machine, an agent, a model and the reasoning, permission modes of each of the five agents, warning before YOLO, new session with YOLO | New session with the list of models and the reasoning, new session in the project's own folder, warning when another session works there, choose the permission mode, warning before YOLO, new session with Terminal, an agent in its own terminal, plain terminal |
+| New session | New session, choose a machine, an agent, a model and the reasoning, permission modes of each of the five agents, warning before Full access, new session with Full access | New session with the list of models and the reasoning, new session in the project's own folder, warning when another session works there, choose the permission mode, warning before Full access, new session with Terminal, an agent in its own terminal, plain terminal |
 | Projects | Projects, menu of a session, rename a session, delete a session, project settings | Project, project settings, menu of a session, rename a session |
-| Jobs | Jobs, one job, pause or delete a job, a failed run, new job, permission mode of a job, save a job with YOLO | Jobs, new job, save a job with YOLO |
+| Jobs | Jobs, one job, pause or delete a job, a failed run, new job, permission mode of a job, save a job with Full access | Jobs, new job, save a job with Full access |
 | First start | Welcome, recovery key, check the words, add a machine with the camera, add a machine with a typed code, machine added | Welcome, recovery key, check the words, add a machine, connect this Mac |
 | Getting back in | The three ways, type the 24 words | The three ways, type the 24 words |
 | Settings | Machines and settings, one machine, one device, add a device, recovery key, notifications, look | Machines, devices, add a phone, remove a device, recovery key, notifications, look |
