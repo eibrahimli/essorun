@@ -170,7 +170,7 @@ A permission mode says what the agent may do without asking. The user [chooses i
 | **Approve for me** | A check of the agent answers its questions in the user's place |
 | **Full access** | It never asks, and nothing keeps it inside its workspace |
 
-These are the agent's own modes behind each name. Which one belongs to which name is a [suggestion](open-questions.md#apps) until it is tested with each agent:
+Each agent uses these modes for the names in Essorun.
 
 | Agent | Ask for approval | Accept edits | Approve for me | Full access |
 | --- | --- | --- | --- | --- |
@@ -182,12 +182,12 @@ These are the agent's own modes behind each name. Which one belongs to which nam
 
 - **Full access** is yellow. On the Mac, a short explanation appears when the mouse is over a name.
 - The mode is always visible in the conversation. A closed lock stands next to it, and an open lock next to **Full access**.
-- It can be changed during a conversation when the agent allows that. Antigravity CLI can use **Full access** only from the start of a session.
-- The app shows only what the agent offers on that machine. For example, **Approve for me** of Claude Code depends on the model and the account, and Claude Code refuses **Full access** when it runs as the administrator.
+- A change starts with the next message. The daemon closes the old agent and opens the same conversation in the new mode. Antigravity CLI gets **Full access** when its program starts.
+- Some modes depend on the machine or the model. **Approve for me** in Antigravity CLI needs its own sandbox. Claude Code can leave **Approve for me** when a model cannot use it, and refuses **Full access** when it runs as the administrator.
 - Plan mode, which most of these agents have, is not in the menu for now.
 - The button for reasoning is there only when the model has levels to choose from.
 
-This list was checked on 25 December 2026. OpenCode and Antigravity CLI were asked directly. The modes of Codex and Claude Code come from the source code of their connectors. The modes of Gemini CLI come from its help and its source code, because it did not accept a personal account. No mode was tried in a real conversation yet. What **Full access** means for your machine is on the [security page](security.md#full-access).
+In short Linux trials, Claude Code and OpenCode asked before a command. Codex stayed in its sandbox during **Approve for me**. Antigravity CLI asked in **Ask for approval** and wrote a file in **Approve for me**. Its **Accept edits** and **Full access** were tried with a fake agent. OpenCode used a free model. Gemini CLI was tried only with a made-up model. See [what each trial showed](results/step-7-agents-and-modes.md#what-we-saw) and [what the agents can reach](security.md#limits-of-permission-modes).
 
 ## Which screens are drawn
 

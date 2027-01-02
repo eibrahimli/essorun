@@ -4,7 +4,7 @@ Until the apps exist, `essorun` is the way to use Essorun. This page shows the n
 
 ## Set it up
 
-You need Git, [Rust](https://rustup.rs) 1.99 or newer, Node.js 22 or newer, and Codex or Claude Code, already signed in. On Linux you also need `bubblewrap` and `socat`.
+You need Git, [Rust](https://rustup.rs) 1.99 or newer, and at least one of the agents below. You need Node.js 22 or newer to install the connectors. Gemini CLI also needs Node.js. On Linux, install `bubblewrap`, and install `socat` if you use Claude Code.
 
 ```
 cargo build --release -p essorun-cli -p essorun-daemon
@@ -26,9 +26,21 @@ To update, build again, copy both programs again, and run `essorun daemon instal
 
 If your saved server address has no keys yet, finish or forget a saved `add`, `remove` or `new-words` before you update to this version: run the same command again, or `essorun forget-pending`. After the update it cannot be finished any more, only forgotten. [What to check before you forget one](#replace-the-words-or-get-back-in).
 
-`essorun status` says what is missing, for example an agent that is not signed in.
+`essorun status` checks for the programs and their sandboxes. If an agent needs you to sign in, you may see that when a session starts.
 
-**Ubuntu 24.04:** the system blocks sandboxes until bubblewrap gets a profile. Then `essorun status` says "this system does not let it work". The fix is on the [Claude Code page](https://code.claude.com/docs/en/sandbox-troubleshooting) and works for both agents.
+**Ubuntu 24.04:** the system blocks sandboxes until bubblewrap gets a profile. Then `essorun status` says "this system does not let it work". See the [Claude Code page](https://code.claude.com/docs/en/sandbox-troubleshooting).
+
+### Install and sign in to an agent
+
+Install the agent's own command-line program on the machine that runs the daemon. Make sure the daemon can find the program on its `PATH`. Sign in as the same user who runs the daemon.
+
+| Agent | Program and minimum version | Sign-in | Guide |
+| --- | --- | --- | --- |
+| Codex | `codex` 0.179.0. Install the Essorun connector too | Run `codex login`. The connector uses the saved login | [Install](https://learn.chatgpt.com/docs/codex/cli), [sign in](https://learn.chatgpt.com/docs/auth) |
+| Claude Code | `claude` 2.1.327. Install the Essorun connector too | Sign in when Claude Code first opens. The connector uses the saved login | [Install and sign in](https://code.claude.com/docs/en/quickstart) |
+| OpenCode | `opencode` 2.6.7. Essorun uses its built-in connection | A free model worked without signing in. Essorun uses its own OpenCode database. How to sign in there is still open | [Install](https://opencode.ai/docs/) |
+| Antigravity CLI | `agy` 1.6.4. Essorun uses its built-in connection | Sign in to Antigravity CLI. Essorun needs its two saved login files. A login saved only in the system keyring is unavailable to the daemon | [Install](https://antigravity.google/docs/getting-started/?app=antigravity&tab=cli), [sign in](https://antigravity.google/docs/install/) |
+| Gemini CLI | `gemini` 0.74.1. Essorun uses its built-in connection | Essorun looks for saved Google sign-in or Gemini API key settings. These have yet to be checked with a real model | [Install](https://geminicli.com/docs/get-started/installation/), [sign in](https://geminicli.com/docs/get-started/authentication/) |
 
 ## Connect this machine to a server
 
@@ -279,7 +291,6 @@ essorun permission 4f7a ask
 - A change counts from the next message on. An agent that works now finishes its turn in the old mode. When the agent is at rest, Essorun closes it, and your next message opens it again in the new mode. The conversation goes on.
 - **Full access** is what some agents call YOLO. The agent never asks, and nothing keeps it inside its workspace. [Read first what this means](security.md#full-access). An open lock stands next to it in the lists.
 - On one of your computers, Full access starts only from a computer and never from a phone.
-- This version can start each agent only in the mode that counts without a choice. Every other mode is saved and shown, but the agent does not start with it yet, and the history says so.
 
 ### Messages that wait in a queue
 

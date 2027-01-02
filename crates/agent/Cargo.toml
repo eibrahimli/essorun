@@ -26,5 +26,6 @@ tokio-util.workspace = true
 
 [dev-dependencies]
 essorun-fake-agent.workspace = true
+nix = { workspace = true, features = ["socket"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }

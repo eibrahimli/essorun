@@ -29,10 +29,6 @@ use tokio::{
 
 use crate::{AgentCommand, Error, Result, clean_environment};
 
-#[cfg(not(target_os = "linux"))]
-#[path = "../../workspace/src/fence/query.rs"]
-mod query;
-
 const MARK: &str = "ESSORUN_AGENT";
 
 /// A word that no other start has.
@@ -648,10 +644,8 @@ mod system {
 
 #[cfg(not(target_os = "linux"))]
 mod system {
-    use super::{
-        Process,
-        query::{LONGEST, output},
-    };
+    use super::Process;
+    use crate::query::{LONGEST, output};
     use std::{
         hash::{DefaultHasher, Hash, Hasher},
         time::Instant,

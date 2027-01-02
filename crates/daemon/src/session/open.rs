@@ -8,13 +8,13 @@ use std::{
 };
 
 use essorun_agent::{
-    Agent, AgentCommand, AgentEvent, AgentKind, Error, OpenedSession, SessionLimits, Setting,
-    StartOptions, StopReport, process,
+    Agent, AgentEvent, AgentKind, Error, OpenedSession, SessionLimits, Setting, StartOptions,
+    StopReport, process,
 };
 use essorun_core::{
     api::{ProjectSettings, SessionInfo},
     id::Id,
-    permission::{Permission, usual},
+    permission::Permission,
 };
 use essorun_store::daemon::{Details, Program};
 use essorun_workspace::{Checkout, Project};
@@ -130,9 +130,10 @@ pub async fn agent(hub: Arc<Hub>, git: Git, details: Details) -> Result<Live, St
     let text = |error: Error| error.to_string();
     let kind = AgentKind::from_id(&info.agent).ok_or("Essorun does not know this agent")?;
     // An agent does not always notice itself that its sandbox does not work.
-    let mut command = hub.agent_for_session(kind).await?;
+    let command = hub.agent_for_session(kind).await?;
     let permission = mode_of(&hub, &details)?;
-    give_mode(&mut command, kind, permission)?;
+    #[cfg(debug_assertions)]
+    let command = crate::testing::with_mode(command, permission);
     let start = details.start_commit.as_deref().unwrap_or_default();
     // From the commit and not from the workspace, which an agent can change.
     let file = kind.rules_file();
@@ -167,6 +168,7 @@ pub async fn agent(hub: Arc<Hub>, git: Git, details: Details) -> Result<Live, St
     folders::make(&temp).map_err(|error| error.to_string())?;
     let options = StartOptions {
         kind,
+        permission,
         limits: SessionLimits {
             workspace: workspace.folder.clone(),
             temp,
@@ -216,30 +218,6 @@ fn mode_of(hub: &Hub, details: &Details) -> Result<Permission, String> {
         ));
     }
     Ok(permission)
-}
-
-/// The last step before `essorun_agent`, which still starts each agent only in
-/// its usual mode. Any other one is refused here, because an agent must never
-/// have other limits than the user sees. When `StartOptions` takes a
-/// [`Permission`], it gets this one, and this function goes.
-fn give_mode(
-    command: &mut AgentCommand,
-    kind: AgentKind,
-    permission: Permission,
-) -> Result<(), String> {
-    #[cfg(debug_assertions)]
-    if crate::testing::give_mode(command, permission) {
-        return Ok(());
-    }
-    let _ = command;
-    if permission == usual(kind.id()) {
-        return Ok(());
-    }
-    Err(format!(
-        "this version of Essorun cannot start {} with \"{}\" yet",
-        kind.name(),
-        permission.name()
-    ))
 }
 
 async fn reserve_workspace(

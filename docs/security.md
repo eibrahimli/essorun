@@ -241,6 +241,17 @@ On one of your computers, Full access [starts only from a computer](decisions/00
 - **Where it runs:** a machine is one of your computers when the command-line tool or the desktop app has its keys there. A Mac always counts as a computer. When the daemon cannot find out, the machine counts as a computer too.
 - **What a phone cannot do there:** start a session or save a job with Full access, or change one to it. It also cannot send a message, give an answer or start a run where Full access is already on. It can still read, stop and delete, and choose a mode with less freedom.
 - **When a machine becomes a computer later:** sessions and jobs that got Full access from a phone do not go on until you choose the mode again on a computer. An agent that works at that moment first finishes its turn.
+- A message that a phone put in the queue before a computer chose Full access is still sent, in Full access.
+
+## Limits of permission modes
+
+- Agents can read most files of the user, including files in `.ssh`.
+- Codex in **Approve for me** can let a checked command run outside its sandbox. Such a command could reach the daemon's keys.
+- Commands run by Antigravity CLI and Gemini CLI can use the internet. They can read that agent's login and the folder of their own session.
+- OpenCode itself can read its database, which holds its login and all its conversations. On Linux its commands run in a second sandbox and cannot see the database. On the Mac this second sandbox is absent. After a delete, old bytes may stay in the database log until they are overwritten. The copy of the rules from Essorun stays too.
+- In the sandbox, Antigravity CLI cannot use the project's `.agents` folder, and Gemini CLI cannot use the project's `.gemini` folder. Antigravity CLI was seen to start hooks and servers from that folder without asking. The test hook and server in `.gemini` did not start. Essorun covers that folder as a precaution. If a folder to be covered is a link, the agent refuses to start.
+
+These trials were on Linux. See the [step 7 results](results/step-7-agents-and-modes.md).
 
 ## Terminals
 

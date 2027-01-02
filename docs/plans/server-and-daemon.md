@@ -65,5 +65,5 @@ Each step has its own pull request, and each one builds on the one before it.
 | 4. Shared core | Built and reviewed ([what it protects](../security.md)). The server and the daemon use it from step 5 on |
 | 5. Server | Built in three pull requests. The last one connects the daemon and a computer with the server. The maintainer used a real Mac, a VPS and the server together: they saw the machine and its sessions, and gave work to Claude Code there. Open: `essorun restore`. The [server on the internet](open-relay.md) has its own plan |
 | 6. Trouble test | Not started |
-| 7. More agents and permission modes | Not started |
+| 7. More agents and permission modes | Built. Linux trials covered four agents with real models and Gemini CLI with a made-up model. Trials on a Mac and with a real Gemini model are still open. See the [results](../results/step-7-agents-and-modes.md) |
 | 8. Final check | Not started |

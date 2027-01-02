@@ -464,15 +464,15 @@ impl Daemon {
     }
 
     pub(crate) async fn environment(&self) -> Environment {
-        let mut agents = Vec::new();
-        for kind in AgentKind::ALL {
-            agents.push(AgentStatus {
+        let checks = AgentKind::ALL.map(|kind| async move {
+            AgentStatus {
                 id: kind.id().into(),
                 name: kind.name().into(),
                 problem: self.hub.check_agent(kind).await.err(),
                 permissions: offered(kind.id()).to_vec(),
-            });
-        }
+            }
+        });
+        let agents = futures::future::join_all(checks).await;
         let mut warnings: Vec<_> = self.hub.agents.warning().into_iter().collect();
         warnings.extend(self.hub.disk_warning());
         warnings.extend(self.clock_warnings().await);

@@ -24,7 +24,15 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - How do we keep room in the device list history? A stolen unlocked phone can add more phones. Each gets its own [repair limit](decisions/0084-a-phone-repairs-the-list-three-times-a-day.md), so together they can still fill the history. The builder suggests one space limit for changes from all phones, including additions. Keep room for a computer to remove devices. Check that normal pairing and repairs still work.
 - Can the daemon's keys be protected while an agent runs with [Full access](security.md#full-access)?
 - Can the daemon's keys be protected from an agent in [its own terminal](security.md#terminals)?
-- Do the walls of Essorun stay in every other [permission mode](ui.md#permission-modes)? Step 1 tested only one mode of Codex and one of Claude Code.
+- Do the walls of Essorun hold in every [permission mode](ui.md#permission-modes)? The [step 7 trials](results/step-7-agents-and-modes.md#what-we-saw) covered some modes on Linux.
+- May commands of Antigravity CLI and Gemini CLI use the internet in **Ask for approval**?
+- Should a phone be able to write to a session with **Full access** that a computer started? Today it cannot.
+- Should a session with **Full access** ask for confirmation before it starts, or is a warning enough?
+- Should a Mac always count as a computer for **Full access**, even when it has no computer keys?
+
+## Agents
+
+- Should a user sign in to OpenCode again in Essorun's folder, or should Essorun use the user's existing database with all its conversations?
 
 ## Relay
 

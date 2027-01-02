@@ -1,4 +1,4 @@
-//! Runs the process-list helpers used by the fence and by the agent.
+//! Runs helpers that must return an answer within a time limit.
 //!
 //! A helper can hang in the system itself. Then it does not even end when it is
 //! killed. Nobody waits for such a one: it is put aside and collected later.
@@ -34,8 +34,14 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// A lost or late answer gives no evidence about the programs. A completed
 /// lsof can return useful output even if some of the requested files are gone.
 pub fn output(program: impl AsRef<Path>, args: &[&str], end: Instant) -> Option<String> {
+    let mut command = Command::new(program.as_ref());
+    command.args(args).env("LC_ALL", "C");
+    output_of(command, end)
+}
+
+pub fn output_of(command: Command, end: Instant) -> Option<String> {
     static HELPERS: Helpers = Helpers::new(has_ended);
-    HELPERS.output(program.as_ref(), args, end)
+    HELPERS.output_with_socket(command, end, UnixStream::pair)
 }
 
 /// Also collects it, so that no zombie is left.
@@ -76,32 +82,39 @@ impl Helpers {
         }
     }
 
+    #[cfg(test)]
     fn output(&'static self, program: &Path, args: &[&str], end: Instant) -> Option<String> {
-        self.output_with_socket(program, args, end, UnixStream::pair)
+        let mut command = Command::new(program);
+        command.args(args).env("LC_ALL", "C");
+        self.output_with_socket(command, end, UnixStream::pair)
     }
 
     fn output_with_socket(
         &'static self,
-        program: &Path,
-        args: &[&str],
+        mut command: Command,
         end: Instant,
         socket: impl FnOnce() -> std::io::Result<(UnixStream, UnixStream)>,
     ) -> Option<String> {
-        let question = args.first().copied().unwrap_or_default();
-        if Instant::now() >= end || !self.may_ask(program, question) {
+        let program = PathBuf::from(command.get_program());
+        let question = command
+            .get_args()
+            .next()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if Instant::now() >= end || !self.may_ask(&program, &question) {
             return None;
         }
         let (mut read, write) = socket().ok()?;
         read.set_nonblocking(true).ok()?;
-        let mut child = Command::new(program)
-            .args(args)
-            .env("LC_ALL", "C")
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::from(OwnedFd::from(write)))
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
             .ok()?;
+        drop(command);
 
         let mut answer = Vec::new();
         let mut bytes = [0; 32 * 1024];
@@ -138,7 +151,7 @@ impl Helpers {
             }
         }
 
-        // lsof can fork. The leader has not been reaped, so its group number
+        // The helper can fork. The leader has not been reaped, so its group number
         // still belongs to this query. Kill before closing the socket or waiting.
         let _ = killpg(Pid::from_raw(child.id().cast_signed()), Signal::SIGKILL);
         let _ = child.kill();
@@ -147,8 +160,8 @@ impl Helpers {
             if Instant::now() >= end {
                 self.put_aside(Stuck {
                     child,
-                    program: program.to_owned(),
-                    question: question.to_owned(),
+                    program,
+                    question,
                     since: Instant::now(),
                 });
                 break;
@@ -229,16 +242,13 @@ mod tests {
         let writer =
             r#"$| = 1; for (1..256) { print "\0" x 4096; select undef, undef, undef, 0.0005 }"#;
         let start = Instant::now();
-        let answer = HELPERS.output_with_socket(
-            Path::new("/usr/bin/perl"),
-            &["-e", writer],
-            start + Duration::from_secs(2),
-            || {
-                let (read, write) = UnixStream::pair()?;
-                setsockopt(&write, SndBuf, &1024)?;
-                Ok((read, write))
-            },
-        );
+        let mut command = Command::new("/usr/bin/perl");
+        command.args(["-e", writer]);
+        let answer = HELPERS.output_with_socket(command, start + Duration::from_secs(2), || {
+            let (read, write) = UnixStream::pair()?;
+            setsockopt(&write, SndBuf, &1024)?;
+            Ok((read, write))
+        });
         let took = start.elapsed();
         let answer = answer.unwrap_or_else(|| panic!("no answer after {took:?}"));
         assert_eq!(answer.len(), 1024 * 1024);

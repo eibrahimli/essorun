@@ -170,23 +170,8 @@ fn an_agent_that_widens_its_limits_is_ended() {
 /// says so."
 #[test]
 fn an_agent_that_is_too_old_is_named() {
-    let mut machine = Machine::new();
-    machine.settings["agent"] = json!([]);
-    let programs = machine.programs_first();
-    std::fs::create_dir_all(&programs).unwrap();
-    let script = |name: &str, text: &str| {
-        let file = programs.join(name);
-        std::fs::write(&file, text).unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
-        std::fs::set_permissions(&file, mode).unwrap();
-    };
-    script("codex", "#!/bin/sh\necho codex-cli 0.100.0\n");
-    script("node", "#!/bin/sh\nexit 1\n");
-    let connector = machine
-        .folder()
-        .join("connectors/node_modules/@agentclientprotocol/codex-acp/dist");
-    std::fs::create_dir_all(&connector).unwrap();
-    std::fs::write(connector.join("index.js"), "").unwrap();
+    let mut machine = version_machine();
+    version_script(&machine, "codex", "echo codex-cli 0.100.0");
     machine.start();
     let Reply::Status(status) = machine.ask(Request::Status) else {
         panic!()
@@ -194,6 +179,72 @@ fn an_agent_that_is_too_old_is_named() {
     let codex = status.agents.iter().find(|one| one.id == "codex").unwrap();
     let problem = codex.problem.clone().unwrap_or_default();
     assert!(problem.contains("too old"), "{codex:?}");
+}
+
+fn version_machine() -> Machine {
+    let mut machine = Machine::new();
+    machine.settings["agent"] = json!([]);
+    std::fs::create_dir_all(machine.programs_first()).unwrap();
+    for program in ["node", "codex", "claude", "opencode", "agy", "gemini"] {
+        version_script(&machine, program, "exit 1");
+    }
+    let connector = machine
+        .folder()
+        .join("connectors/node_modules/@agentclientprotocol/codex-acp/dist");
+    std::fs::create_dir_all(&connector).unwrap();
+    std::fs::write(connector.join("index.js"), "").unwrap();
+    machine
+}
+
+fn version_script(machine: &Machine, program: &str, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let file = machine.programs_first().join(program);
+    std::fs::write(
+        &file,
+        format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 1\n{script}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(file, PermissionsExt::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_hanging_version_does_not_block_status_or_other_version_checks() {
+    let mut machine = version_machine();
+    let home = machine.home().display();
+    version_script(
+        &machine,
+        "codex",
+        &format!("cd '{home}'; echo $$ > hanging; exec /bin/sleep 20"),
+    );
+    version_script(
+        &machine,
+        "opencode",
+        &format!(
+            "cd '{home}'; while [ ! -s hanging ]; do /bin/sleep 0.02; done\n\
+             if kill -0 \"$(cat hanging)\" 2>/dev/null; then echo opencode 0.1.0; fi"
+        ),
+    );
+    machine.start();
+    let began = Instant::now();
+    let Reply::Status(status) = machine.ask(Request::Status) else {
+        panic!("no status")
+    };
+    assert!(began.elapsed() < Duration::from_secs(12));
+    let problem = |id| {
+        status
+            .agents
+            .iter()
+            .find(|one| one.id == id)
+            .unwrap()
+            .problem
+            .as_deref()
+            .unwrap()
+    };
+    assert!(problem("codex").contains("which version"));
+    // This fake only gives its version while the first program is still alive.
+    assert!(problem("opencode").contains("too old"), "{status:?}");
+    let pid = std::fs::read_to_string(machine.home().join("hanging")).unwrap();
+    assert!(!crate::machine::alive(pid.trim().parse().unwrap()));
 }
 
 /// Some agents run several tools at once, and each one can need permission.

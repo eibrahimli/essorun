@@ -2112,6 +2112,7 @@ dependencies = [
  "essorun-server",
  "essorun-store",
  "essorun-workspace",
+ "futures",
  "nix",
  "rusqlite",
  "serde",

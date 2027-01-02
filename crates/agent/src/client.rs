@@ -440,46 +440,8 @@ impl Agent {
         Ok(Some(settings))
     }
 
-    /// Changes what the agent may do without asking, between two messages. After
-    /// [`Error::NeedsNewStart`], [`Error::Busy`] and [`Error::NotOffered`] the
-    /// agent goes on as before. After every other error stop it, and also when you
-    /// did not wait for the answer, because nobody knows which mode it has.
-    pub async fn set_permission(&mut self, permission: Permission) -> Result<()> {
-        let id = self.session.clone().ok_or(Error::ConversationMissing)?;
-        let (from, old) = (self.permission, self.events.guard.mode());
-        if permission == from {
-            return Ok(());
-        }
-        let new = Mode::of(self.kind, permission, &self.limits);
-        let new = new.ok_or_else(|| no_permission(permission))?;
-        if mode::needs_new_start(self.kind, &self.limits, from, permission) {
-            return Err(Error::NeedsNewStart);
-        }
-        if !self.events.guard.begin() {
-            return Err(Error::Busy);
-        }
-        let is_wider = permission > from;
-        if is_wider {
-            self.events.guard.change(new);
-        }
-        self.permission = permission;
-        let done = self.set_mode(&id, new).await;
-        if done.is_ok() {
-            self.events.guard.change(new);
-            self.events.guard.start();
-        } else {
-            self.events.guard.change(old);
-            self.permission = from;
-        }
-        self.events.guard.end();
-        done.map(|_| ()).map_err(|error| match error {
-            Error::NotOffered { .. } => no_permission(permission),
-            error => error,
-        })
-    }
-
-    /// Chooses a model or another setting that the agent offers. The mode is
-    /// refused here, see [`Agent::set_permission`].
+    /// Chooses a model or another setting that the agent offers. A different
+    /// permission mode takes effect when the agent is opened again.
     pub async fn set(&self, setting: &str, value: &str) -> Result<Vec<Setting>> {
         let id = self.session.clone().ok_or(Error::ConversationMissing)?;
         if setting == "mode" || self.mode_setting.as_deref() == Some(setting) {
@@ -507,7 +469,7 @@ impl Agent {
         if self.permission == Permission::ApproveForMe
             && mode.is_some_and(|mode| mode.current != self.events.guard.mode().id)
         {
-            let name = mode::name(self.permission);
+            let name = self.permission.name();
             self.events.send(AgentEvent::Notice(format!(
                 "This model does not offer \"{name}\", so the agent asks you more often."
             )));
@@ -760,7 +722,7 @@ fn open_for_tests(command: &AgentCommand) -> Vec<PathBuf> {
 }
 
 fn no_permission(permission: Permission) -> Error {
-    not_offered("permission mode", mode::name(permission))
+    not_offered("permission mode", permission.name())
 }
 
 fn not_offered(what: &'static str, id: &str) -> Error {

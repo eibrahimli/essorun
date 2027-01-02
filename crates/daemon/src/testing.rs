@@ -182,14 +182,14 @@ impl Agents for FakeAgents {
 }
 
 /// The fake agent gets the chosen mode in a variable, so that a test can see what
-/// would reach a real one. `false` with real agents.
-pub fn give_mode(command: &mut AgentCommand, permission: Permission) -> bool {
+/// would reach a real one.
+pub fn with_mode(mut command: AgentCommand, permission: Permission) -> AgentCommand {
     let is_fake = settings().is_some_and(|settings| !settings.agent.is_empty());
     if is_fake {
         let word = permission.word().into();
         command.env.push(("ESSORUN_TEST_MODE".into(), word));
     }
-    is_fake
+    command
 }
 
 /// How long the programs of a stopped command may take to end.

@@ -162,37 +162,9 @@ fn the_usual_mode_is_never_a_wide_one() {
     }
 }
 
+/// A new start can use another mode and keep the conversation.
 #[tokio::test]
-async fn the_mode_can_change_between_two_messages() {
-    let place = Place::new();
-    for (kind, first, second, mode) in [
-        (Codex, Ask, ApproveForMe, "agent"),
-        (ClaudeCode, AcceptEdits, ApproveForMe, "auto"),
-        (Antigravity, Ask, AcceptEdits, "accept-edits"),
-    ] {
-        let (mut agent, mut events, opened) = open(&place, kind, first).await.unwrap();
-        agent.send("wait 300").await.unwrap();
-        let error = agent.set_permission(second).await.unwrap_err();
-        assert!(matches!(error, Error::Busy), "{error}");
-        turn(&mut events).await;
-
-        agent.set_permission(second).await.unwrap();
-        assert_eq!(agent.permission(), second);
-        assert_eq!(place.state_of(&opened.id)["mode"], mode);
-        // The new mode is not "wider than chosen" any more.
-        agent.send(&format!("mode {mode}\nsay two")).await.unwrap();
-        assert_eq!(turn(&mut events).await.0, "two");
-        // Back again. Now the same mode is too wide.
-        agent.set_permission(first).await.unwrap();
-        agent.send(&format!("mode {mode}\nwait 300")).await.unwrap();
-        assert!(killed(&mut events).await.contains("limits"), "{kind:?}");
-        agent.stop().await;
-    }
-}
-
-/// The sandbox belongs to the start, so these changes need a new one.
-#[tokio::test]
-async fn some_changes_need_a_new_start_and_keep_the_conversation() {
+async fn the_same_conversation_can_open_in_another_mode() {
     let place = Place::new();
     for (kind, first, second) in [
         (Codex, Ask, FullAccess),
@@ -205,14 +177,9 @@ async fn some_changes_need_a_new_start_and_keep_the_conversation() {
         (Gemini, Ask, AcceptEdits),
         (Gemini, AcceptEdits, FullAccess),
     ] {
-        let (mut agent, mut events, opened) = open(&place, kind, first).await.unwrap();
+        let (agent, mut events, opened) = open(&place, kind, first).await.unwrap();
         agent.send("remember papaya").await.unwrap();
         turn(&mut events).await;
-        let before = place.state_of(&opened.id)["mode"].clone();
-        let error = agent.set_permission(second).await.unwrap_err();
-        assert!(matches!(error, Error::NeedsNewStart), "{kind:?} {error}");
-        assert_eq!(agent.permission(), first);
-        assert_eq!(place.state_of(&opened.id)["mode"], before);
         agent.stop().await;
 
         let options = StartOptions {
@@ -353,12 +320,9 @@ async fn codex_keeps_its_protected_paths_in_every_mode() {
         let mut options = place.options(Codex);
         options.permission = permission;
         options.limits.read_only.push(git.clone());
-        let (mut agent, _events, opened) = start(&place, options, &[]).await.unwrap();
+        let (agent, _events, opened) = start(&place, options, &[]).await.unwrap();
         let mode = &place.state_of(&opened.id)["mode"];
         assert_eq!(mode, "permission-profile:essorun");
-        let other = if permission == Ask { ApproveForMe } else { Ask };
-        let error = agent.set_permission(other).await.unwrap_err();
-        assert!(matches!(error, Error::NeedsNewStart), "{error}");
         agent.stop().await;
     }
 }

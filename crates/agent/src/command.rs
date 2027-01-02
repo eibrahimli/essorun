@@ -4,7 +4,9 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     path::{Path, PathBuf},
+    process::Command,
     sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -167,6 +169,7 @@ fn oldest(kind: AgentKind) -> [u32; 3] {
 
 /// Antigravity CLI replaces itself in the background when it may.
 const NO_UPDATE: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
+const VERSION_LIMIT: Duration = Duration::from_secs(5);
 
 /// Finds the first text such as `0.180.0` in the answer to `--version`.
 fn read_version(text: &str) -> Option<[u32; 3]> {
@@ -196,15 +199,14 @@ fn version(kind: AgentKind, program: &Path) -> String {
     {
         return answer.clone();
     }
-    let answer = std::process::Command::new(program)
+    let mut command = Command::new(program);
+    command
         .arg("--version")
         .env_clear()
         .envs(clean_environment())
-        .env(NO_UPDATE, "true")
-        .stdin(std::process::Stdio::null())
-        .output();
-    let answer = answer.map(|output| output.stdout).unwrap_or_default();
-    let answer = String::from_utf8_lossy(&answer).into_owned();
+        .env(NO_UPDATE, "true");
+    let answer =
+        crate::query::output_of(command, Instant::now() + VERSION_LIMIT).unwrap_or_default();
     if let Some(mark) = mark
         && version_problem(kind, &answer).is_none()
     {

@@ -447,7 +447,15 @@ fn a_repeated_message_arrives_once() {
 fn agents_and_status_are_shown() {
     let machine = Machine::running();
     let agents = machine.essorun(&["agents"]).good();
-    assert!(agents.contains("Codex") && agents.contains("Claude Code"));
+    for name in [
+        "Codex",
+        "Claude Code",
+        "OpenCode",
+        "Antigravity CLI",
+        "Gemini CLI",
+    ] {
+        assert!(agents.contains(name), "{name} is missing from {agents}");
+    }
     assert!(
         agents.contains("large") && agents.contains("model"),
         "{agents}"

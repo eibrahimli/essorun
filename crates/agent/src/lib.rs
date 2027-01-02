@@ -18,6 +18,10 @@ mod fence;
 mod mode;
 mod own;
 pub mod process;
+// On Linux the agent only uses this helper for version checks.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[path = "../../workspace/src/fence/query.rs"]
+mod query;
 pub mod sandbox;
 mod session;
 

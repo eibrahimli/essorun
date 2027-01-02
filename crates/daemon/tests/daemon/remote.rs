@@ -41,6 +41,8 @@ mod faults;
 mod lost;
 #[path = "remote_measure.rs"]
 mod measure;
+#[path = "remote_new_agent.rs"]
+mod new_agent;
 #[path = "remote_permission.rs"]
 mod permission;
 

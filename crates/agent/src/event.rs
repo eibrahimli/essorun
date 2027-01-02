@@ -270,12 +270,6 @@ impl Guard {
         self.state().mode
     }
 
-    /// The user chose another mode. Call it before the agent hears of a wider
-    /// one, and after it took a narrower one.
-    pub fn change(&self, mode: Mode) {
-        self.state().mode = mode;
-    }
-
     fn state(&self) -> MutexGuard<'_, GuardState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }

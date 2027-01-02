@@ -1,6 +1,6 @@
 //! The permission modes, and which mode of each agent stands behind them.
 
-use essorun_core::permission::Permission;
+use essorun_core::permission::{self, Permission};
 
 use crate::{AgentKind, SessionLimits, session::CODEX_PROFILE};
 
@@ -8,10 +8,7 @@ impl AgentKind {
     /// The mode of a session for which nobody chose one. Codex and Claude Code
     /// had these before there was a choice.
     pub fn usual_permission(self) -> Permission {
-        match self {
-            Self::ClaudeCode => Permission::AcceptEdits,
-            _ => Permission::Ask,
-        }
+        permission::usual(self.id())
     }
 
     /// True for an agent whose own limits are not enough. It works in a folder
@@ -23,23 +20,6 @@ impl AgentKind {
         }
     }
 }
-
-/// The name that the user sees.
-pub(crate) fn name(permission: Permission) -> &'static str {
-    match permission {
-        Permission::Ask => "Ask for approval",
-        Permission::AcceptEdits => "Accept edits",
-        Permission::ApproveForMe => "Approve for me",
-        Permission::FullAccess => "Full access",
-    }
-}
-
-const ALL: [Permission; 4] = [
-    Permission::Ask,
-    Permission::AcceptEdits,
-    Permission::ApproveForMe,
-    Permission::FullAccess,
-];
 
 /// The modes of an agent that we know, from careful to free.
 fn known(kind: AgentKind) -> &'static [&'static str] {
@@ -137,28 +117,37 @@ pub(crate) fn offered(
             _ => reported.iter().any(|id| id == mode.id),
         }
     };
-    ALL.into_iter().filter(is_there).collect()
+    permission::offered(kind.id())
+        .iter()
+        .copied()
+        .filter(is_there)
+        .collect()
 }
 
-/// True when a running agent cannot go from one mode to the other, because the
-/// difference is in what it got at its start.
-pub(crate) fn needs_new_start(
-    kind: AgentKind,
-    limits: &SessionLimits,
-    from: Permission,
-    to: Permission,
-) -> bool {
-    let either = |permission| from == permission || to == permission;
-    // The sandbox, or that there is none.
-    either(Permission::FullAccess)
-        || match kind {
-            // Both modes have the same name then.
-            AgentKind::Codex => limits.protects_the_workspace(),
-            // Whether it asks for commands inside of the sandbox.
-            AgentKind::ClaudeCode => either(Permission::Ask),
-            AgentKind::OpenCode => true,
-            AgentKind::Antigravity => false,
-            // Whether it trusts the folder.
-            AgentKind::Gemini => true,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_agent_and_core_offer_the_same_modes_for_all_agents() {
+        let limits = SessionLimits {
+            workspace: "/project".into(),
+            temp: "/temp".into(),
+            read_only: Vec::new(),
+            attached: None,
+            hidden: Vec::new(),
+        };
+        for kind in AgentKind::ALL {
+            let supported: Vec<_> = Permission::ALL
+                .into_iter()
+                .filter(|&one| Mode::of(kind, one, &limits).is_some())
+                .collect();
+            assert_eq!(supported, permission::offered(kind.id()), "{kind:?}");
+            assert_eq!(
+                kind.usual_permission(),
+                permission::usual(kind.id()),
+                "{kind:?}"
+            );
         }
+    }
 }

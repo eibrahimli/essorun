@@ -16,7 +16,7 @@ use crate::{
 /// A machine whose agent notes its mode at each start, after this many seconds.
 pub fn machine_that_notes_modes(seconds: &str) -> Machine {
     let mut machine = Machine::new();
-    let file = machine.home().join("modes");
+    let file = machine.fake().join("modes");
     machine.set_agent_behind(&format!(
         "sleep {seconds}; echo \"$ESSORUN_TEST_MODE\" >> '{}'; exec \"$@\"",
         file.display()
@@ -26,7 +26,7 @@ pub fn machine_that_notes_modes(seconds: &str) -> Machine {
 
 /// The mode of each start of the agent, the first one first.
 pub fn modes(machine: &Machine) -> Vec<String> {
-    let text = std::fs::read_to_string(machine.home().join("modes")).unwrap_or_default();
+    let text = std::fs::read_to_string(machine.fake().join("modes")).unwrap_or_default();
     text.lines().map(Into::into).collect()
 }
 
@@ -37,7 +37,7 @@ pub fn change(session: &Id, permission: Permission) -> Request {
     }
 }
 
-fn has_changed(machine: &Machine, session: &Id, permission: Permission) {
+pub fn has_changed(machine: &Machine, session: &Id, permission: Permission) {
     let reply = machine.ask(change(session, permission));
     assert!(
         matches!(&reply, Reply::Session(info) if info.permission == Some(permission)),
