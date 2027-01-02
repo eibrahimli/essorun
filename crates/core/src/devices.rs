@@ -110,6 +110,10 @@ pub enum Kind {
     Phone = 3,
 }
 
+/// The file in which a computer keeps its keys, in the private folder of Essorun.
+/// A daemon that finds it there runs on one of the user's computers.
+pub const COMPUTER_KEYS: &str = "computer.locked";
+
 impl Kind {
     /// Devices get the main key, and give orders.
     pub fn is_device(self) -> bool {

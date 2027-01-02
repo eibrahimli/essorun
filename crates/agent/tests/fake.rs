@@ -6,98 +6,12 @@ use std::{
 };
 
 use essorun_agent::{
-    Agent, AgentCommand, AgentEvent, AgentKind, Error, PermissionAsk, SessionLimits, StartOptions,
-    ToolState, TurnEnd, process,
+    Agent, AgentCommand, AgentEvent, AgentKind, Error, PermissionAsk, ToolState, TurnEnd,
 };
-use tokio::{sync::mpsc::UnboundedReceiver, time::timeout};
+use place::{Place, alive, turn, turn_with};
+use tokio::time::timeout;
 
-struct Place {
-    state: tempfile::TempDir,
-    workspace: tempfile::TempDir,
-    temp: tempfile::TempDir,
-    outside: tempfile::TempDir,
-}
-
-impl Place {
-    fn new() -> Self {
-        Self {
-            state: tempfile::tempdir().unwrap(),
-            workspace: tempfile::tempdir().unwrap(),
-            temp: tempfile::tempdir().unwrap(),
-            outside: tempfile::tempdir().unwrap(),
-        }
-    }
-
-    /// A folder outside the workspace, with its real path.
-    fn folder(&self, name: &str) -> PathBuf {
-        let folder = self.outside.path().join(name);
-        std::fs::create_dir_all(&folder).unwrap();
-        folder.canonicalize().unwrap()
-    }
-
-    fn command(&self, extra: &[&str]) -> AgentCommand {
-        let mut args = vec!["--state".into(), self.state.path().into()];
-        args.extend(extra.iter().map(Into::into));
-        AgentCommand {
-            program: essorun_fake_agent::path(),
-            args,
-            env: Vec::new(),
-        }
-    }
-
-    fn options(&self, kind: AgentKind) -> StartOptions {
-        StartOptions {
-            kind,
-            limits: SessionLimits {
-                workspace: self.workspace.path().into(),
-                temp: self.temp.path().into(),
-                read_only: vec![self.folder("project.git")],
-                attached: None,
-                hidden: vec![self.folder("keys")],
-            },
-            state: self.folder("state"),
-            rules: Some("Be kind.".into()),
-        }
-    }
-
-    async fn start(&self, extra: &[&str]) -> (Agent, UnboundedReceiver<AgentEvent>) {
-        let options = self.options(AgentKind::Codex);
-        Agent::start(&self.command(extra), options).await.unwrap()
-    }
-
-    fn state_of(&self, session: &str) -> serde_json::Value {
-        let file = self.state.path().join(format!("{session}.json"));
-        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
-    }
-}
-
-/// Reads until the turn ends. Permission questions are refused.
-async fn turn(events: &mut UnboundedReceiver<AgentEvent>) -> (String, TurnEnd) {
-    turn_with(events, PermissionAsk::refuse).await
-}
-
-async fn turn_with(
-    events: &mut UnboundedReceiver<AgentEvent>,
-    answer: impl Fn(PermissionAsk),
-) -> (String, TurnEnd) {
-    let mut text = String::new();
-    loop {
-        let event = timeout(Duration::from_secs(20), events.recv()).await;
-        match event.expect("the agent answers").expect("the line is open") {
-            AgentEvent::Text(piece) => text.push_str(&piece),
-            AgentEvent::Notice(notice) => text.push_str(&format!("[{notice}]")),
-            AgentEvent::Permission(ask) => answer(ask),
-            AgentEvent::TurnEnded(end) => return (text, end),
-            AgentEvent::Gone => panic!("the agent is gone after: {text}"),
-            _ => {}
-        }
-    }
-}
-
-fn alive(pid: i32) -> bool {
-    let all = process::list().unwrap();
-    all.iter().any(|process| process.pid == pid)
-}
+mod place;
 
 #[tokio::test]
 async fn a_message_gets_its_answer_in_order() {
@@ -571,6 +485,8 @@ async fn the_agent_gets_only_the_clean_environment() {
         "CODEX_HOME",
         "CODEX_CONFIG",
         "INITIAL_AGENT_MODE",
+        // The command of this test has it, and no real one.
+        "ESSORUN_OPEN_FOLDER",
         // The shell of the fake agent adds these itself.
         "PWD",
         "OLDPWD",

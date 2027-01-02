@@ -15,7 +15,8 @@ use nix::{
 use tokio::{process::Command, time::timeout};
 
 use crate::{
-    Agent, AgentCommand, AgentKind, Error, Result, StartOptions, clean_environment, session::Home,
+    Agent, AgentCommand, AgentKind, Error, Result, StartOptions, clean_environment, own,
+    session::Home,
 };
 
 /// How long Codex may take. Normally it needs about two seconds.
@@ -28,12 +29,36 @@ const WHAT: &str = "delete the conversation";
 ///
 /// `true` means that nothing of it is left, also when nothing was there.
 /// `false` means that something stays.
+///
+/// OpenCode keeps all conversations in one database. We only know that it says
+/// yes. Old bytes can stay in the log file of that database until it writes
+/// over them, and so can the text of our rules.
 pub async fn delete_copy(command: &AgentCommand, options: StartOptions, id: &str) -> Result<bool> {
+    if options.kind.needs_fence() {
+        return with_its_folder(command, options, id).await;
+    }
     let program = command.env.iter().find(|(name, _)| name == "CODEX_PATH");
     match (options.kind, program) {
         (AgentKind::Codex, Some((_, program))) => codex(program, command, &options, id).await,
         _ => through_the_connector(command, options, id).await,
     }
+}
+
+/// The conversation is in a folder of its session, or at least what belongs to it.
+async fn with_its_folder(command: &AgentCommand, options: StartOptions, id: &str) -> Result<bool> {
+    let strange = || Error::Agent("the conversation has a strange name".into());
+    let (key, name) = own::split_id(id).ok_or_else(strange)?;
+    let (kind, state) = (options.kind, options.state.clone());
+    let deleted = match kind {
+        // All of its conversations are in one database.
+        AgentKind::OpenCode => through_the_connector(command, options, name).await?,
+        _ => true,
+    };
+    let key = key.to_owned();
+    let folder = move || own::delete(kind, &state, &key);
+    // When nobody can look, nobody can promise that it is gone.
+    let gone = tokio::task::spawn_blocking(folder).await.unwrap_or(false);
+    Ok(deleted && gone)
 }
 
 async fn through_the_connector(

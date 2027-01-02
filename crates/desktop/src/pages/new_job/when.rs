@@ -201,6 +201,7 @@ mod tests {
                 schedule,
                 result: JobResult::Commit,
                 check: false,
+                permission: None,
             },
             paused: false,
             last_runs: Vec::new(),

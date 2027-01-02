@@ -59,6 +59,9 @@ pub struct Hub {
     /// Rings when the next time of a job may have changed.
     pub jobs_changed: Notify,
     pub agents: Arc<dyn Agents>,
+    /// Each agent is checked by one thread at a time. A program that hangs would
+    /// otherwise take all threads, and everything else needs them too.
+    pub agent_checks: [Arc<tokio::sync::Mutex<()>>; AgentKind::ALL.len()],
     pub workspaces: Arc<dyn Workspaces>,
     /// For agents that work on messages.
     pub places: Arc<Places>,
@@ -113,7 +116,12 @@ impl Hub {
         let agents = self.agents.clone();
         // All of these folders have names of the same length.
         let temp = self.folders.temp(&Id::random());
-        let check = tokio::task::spawn_blocking(move || agents::check(&*agents, kind, &temp));
+        let alone = self.agent_checks[kind as usize].clone().lock_owned().await;
+        let check = tokio::task::spawn_blocking(move || {
+            // Also when nobody waits for the answer any more.
+            let _alone = alone;
+            agents::check(&*agents, kind, &temp)
+        });
         check
             .await
             .unwrap_or_else(|_| Err("the agent could not be checked".into()))

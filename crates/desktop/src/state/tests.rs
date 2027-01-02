@@ -105,6 +105,7 @@ fn row(
     SessionRow {
         session: Session {
             info: SessionInfo {
+                permission: None,
                 queue: Default::default(),
                 new_worktree: true,
                 id: key.id.clone(),
@@ -580,6 +581,7 @@ fn unknown_seen_runs_only_show_when_the_user_is_needed() {
                     },
                     result: JobResult::Commit,
                     check: false,
+                    permission: None,
                 },
                 paused: false,
                 next: None,
@@ -847,6 +849,7 @@ mod reviews {
                     draft,
                     app.machine.clone(),
                     NewSession {
+                        permission: None,
                         id: Id::random(),
                         project: "shop".into(),
                         agent: "codex".into(),

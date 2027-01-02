@@ -14,17 +14,31 @@ mod command;
 mod delete;
 mod error;
 mod event;
+mod fence;
+mod folder;
+mod mode;
+mod own;
 pub mod process;
+// The agent only uses part of this shared helper.
+#[allow(dead_code)]
+#[path = "../../workspace/src/fence/query.rs"]
+mod query;
 pub mod sandbox;
 mod session;
 
 pub use client::{Agent, AgentFeatures, PromptFile, StartOptions};
-pub use command::{AgentCommand, AgentKind, Installed, clean_environment};
+pub use command::{
+    AgentCommand, AgentKind, Installed, VersionWait, clean_environment, stop_version_checks,
+};
 pub use delete::delete_copy;
 pub use error::{Error, Result};
+pub use essorun_core::permission::Permission;
 pub use event::{
     AgentEvent, Choice, PermissionAsk, PermissionChoice, PermissionKind, Setting, ToolState,
     ToolStep, TurnEnd,
 };
+pub use fence::clean_covers;
+pub use folder::real_folder;
+pub use own::{clean_fenced_sessions, delete_fenced_session};
 pub use process::StopReport;
 pub use session::{OpenedSession, SessionLimits};

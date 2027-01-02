@@ -55,7 +55,7 @@ struct Visit {
 impl Visit {
     async fn prepare(hub: &Hub, kind: AgentKind) -> Result<Self, String> {
         let agents = hub.agents.clone();
-        // No message is sent, so nothing needs the sandbox.
+        // A short visit needs the program but skips the separate checks.
         let command = tokio::task::spawn_blocking(move || agents.command(kind)).await;
         let command = command.map_err(|error| error.to_string())?;
         let id = Id::random();
@@ -67,6 +67,7 @@ impl Visit {
             command: command.map_err(|error| error.to_string())?,
             options: StartOptions {
                 kind,
+                permission: kind.usual_permission(),
                 limits: SessionLimits {
                     workspace: workspace.clone(),
                     temp: temp.clone(),

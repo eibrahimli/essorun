@@ -70,6 +70,7 @@ fn a_job_from_the_first_day_to_the_last() {
             "  Last: it did not run yet",
             "  When: Mon, Tue, Wed, Thu, Fri at 07:15 (Europe/Berlin)",
             "  Does: codex in my-app, no check, commit",
+            "  Mode: Ask for approval",
             "  Task: write new hello…",
         ]
     );

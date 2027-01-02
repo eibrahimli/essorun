@@ -321,7 +321,7 @@ fn stopped_backup(folder: &Path, backup: &Path) {
     }
 }
 
-struct Terminal {
+pub struct Terminal {
     tool: Process,
     pty: File,
     slave: File,
@@ -331,7 +331,7 @@ struct Terminal {
 }
 
 impl Terminal {
-    fn run(machine: &Machine, args: &[&str]) -> Self {
+    pub fn run(machine: &Machine, args: &[&str]) -> Self {
         Self::spawn(machine.command(args))
     }
 
@@ -391,11 +391,11 @@ impl Terminal {
         }
     }
 
-    fn send(&mut self, text: &str) {
+    pub fn send(&mut self, text: &str) {
         writeln!(self.pty, "{text}").unwrap();
     }
 
-    fn through(&mut self, marker: &str) -> String {
+    pub fn through(&mut self, marker: &str) -> String {
         self.through_within(marker, Duration::from_secs(22))
     }
 
@@ -429,7 +429,7 @@ impl Terminal {
         self.through("\n").trim().to_owned()
     }
 
-    fn finished(&mut self, worked: bool) {
+    pub fn finished(&mut self, worked: bool) {
         let status = eventually("the tool exits", || self.tool.0.try_wait().unwrap());
         self.read_after_exit();
         assert_eq!(
@@ -1199,6 +1199,57 @@ fn setup_pair_and_list_by_server_name() {
         let listing = guest.essorun(&["--machine", "Build machine", "list"]);
         (listing.worked && listing.out.contains(&session[..6])).then_some(())
     });
+}
+
+/// From a computer through the server, and the answers say the mode.
+#[test]
+fn the_permission_mode_is_chosen_through_the_server() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (_server, address) = server(&folder, None, false);
+    let computer = Machine::computer();
+    let runner = Machine::running();
+    let (mut local, start_code) = admin(&folder, "first-start");
+    let mut setup = Terminal::run(&computer, &["setup", "--server", &address]);
+    enter_start_code(&mut setup, &start_code);
+    save_words(&mut setup);
+    approve(&mut setup, &mut local);
+    pair_machine(&computer, &runner, &address);
+    let there = |args: &[&str]| computer.essorun(&[&["--machine", "Build machine"], args].concat());
+
+    let new = ["--project", "my-app", "--agent", "codex", "--permission"];
+    let start = [&["start"], &new[..], &["full-access", "say hi"]].concat();
+    let started = there(&start);
+    assert!(started.error.contains("nothing keeps it inside"));
+    started.good();
+    let session = runner.json(&["list"])["sessions"][0].clone();
+    assert_eq!(session["permission"], "full-access");
+    let id = session["id"].as_str().unwrap();
+    let shows = |mode: &str| {
+        eventually("the server has the mode", || {
+            let list = there(&["list"]);
+            (list.worked && list.out.contains(mode)).then_some(())
+        });
+    };
+    shows("\u{1f513} Full access");
+    there(&["permission", id, "approve-for-me"]).good();
+    shows("Approve for me");
+    let refused = there(&["permission", id, "accept-edits"]).bad();
+    assert!(refused.contains("does not offer"), "{refused}");
+
+    let schedule = [
+        &["schedule", "--daily", "--time", "07:15", "--name", "night"],
+        &new[..],
+    ];
+    let schedule = [&schedule.concat()[..], &["full-access", "say hi"]].concat();
+    there(&schedule).bad();
+    assert!(there(&["jobs"]).good().contains("There are no jobs"));
+    there(&[&["schedule", "--anyway"], &schedule[1..]].concat()).good();
+    let jobs = there(&["jobs"]).good();
+    assert!(jobs.contains("  Mode: \u{1f513} Full access\n"), "{jobs}");
+    there(&["job", "change", "night", "--permission", "ask"]).good();
+    let jobs = runner.essorun(&["jobs"]).good();
+    assert!(jobs.contains("  Mode: Ask for approval\n"), "{jobs}");
 }
 
 #[test]

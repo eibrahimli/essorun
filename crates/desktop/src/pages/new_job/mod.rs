@@ -554,6 +554,7 @@ impl Plan<'_> {
             schedule: schedule.clone(),
             result: self.form.result(),
             check: false,
+            permission: None,
         });
         job.name = name;
         job.project = project.into();

@@ -9,11 +9,12 @@ use std::{
 
 use essorun_agent::{
     Agent, AgentEvent, AgentKind, Error, OpenedSession, SessionLimits, Setting, StartOptions,
-    StopReport, process,
+    StopReport, process, real_folder,
 };
 use essorun_core::{
     api::{ProjectSettings, SessionInfo},
     id::Id,
+    permission::Permission,
 };
 use essorun_store::daemon::{Details, Program};
 use essorun_workspace::{Checkout, Project};
@@ -23,7 +24,7 @@ use super::prepare::{Git, workspace_of};
 use crate::{
     folders,
     hub::{Hub, OpenWorkspace},
-    log, point,
+    log, permission, point,
 };
 
 /// An open agent with its conversation.
@@ -36,6 +37,8 @@ pub struct Live {
     set: BTreeMap<String, String>,
     /// Everything that the agent started, as far as we know.
     programs: Vec<Program>,
+    /// What the agent may do without asking, as long as it is open.
+    pub permission: Permission,
     /// The agent did not know the old conversation, so this is a new one.
     pub began_again: bool,
     /// Keeps new projects out of this workspace until the agent has stopped.
@@ -128,6 +131,9 @@ pub async fn agent(hub: Arc<Hub>, git: Git, details: Details) -> Result<Live, St
     let kind = AgentKind::from_id(&info.agent).ok_or("Essorun does not know this agent")?;
     // An agent does not always notice itself that its sandbox does not work.
     let command = hub.agent_for_session(kind).await?;
+    let permission = mode_of(&hub, &details)?;
+    #[cfg(debug_assertions)]
+    let command = crate::testing::with_mode(command, permission);
     let start = details.start_commit.as_deref().unwrap_or_default();
     // From the commit and not from the workspace, which an agent can change.
     let file = kind.rules_file();
@@ -162,6 +168,7 @@ pub async fn agent(hub: Arc<Hub>, git: Git, details: Details) -> Result<Live, St
     folders::make(&temp).map_err(|error| error.to_string())?;
     let options = StartOptions {
         kind,
+        permission,
         limits: SessionLimits {
             workspace: workspace.folder.clone(),
             temp,
@@ -186,6 +193,7 @@ pub async fn agent(hub: Arc<Hub>, git: Git, details: Details) -> Result<Live, St
             events,
             settings: opened.settings,
             set: BTreeMap::new(),
+            permission,
             programs: programs.unwrap_or_default(),
             began_again,
             _workspace: workspace,
@@ -198,6 +206,20 @@ pub async fn agent(hub: Arc<Hub>, git: Git, details: Details) -> Result<Live, St
     }
 }
 
+/// The mode that the user chose, or why the agent does not start with it.
+fn mode_of(hub: &Hub, details: &Details) -> Result<Permission, String> {
+    let info = &details.info;
+    let permission = info.permission.ok_or("nobody knows the permission mode")?;
+    permission::check(&info.agent, permission).map_err(|problem| problem.to_string())?;
+    if permission::is_choice_of_a_phone(&hub.folders, details) {
+        return Err(format!(
+            "a phone chose Full access. {}",
+            permission::NEEDS_COMPUTER
+        ));
+    }
+    Ok(permission)
+}
+
 async fn reserve_workspace(
     hub: &Hub,
     info: &SessionInfo,
@@ -205,10 +227,7 @@ async fn reserve_workspace(
 ) -> Result<Arc<OpenWorkspace>, String> {
     let workspace = Arc::new(OpenWorkspace {
         session: info.id.clone(),
-        folder: info
-            .workspace
-            .canonicalize()
-            .map_err(|error| error.to_string())?,
+        folder: real_folder(&info.workspace).map_err(|error| error.to_string())?,
         read_only,
     });
     let mut open = hub.open_workspaces.lock().await;

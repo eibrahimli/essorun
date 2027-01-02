@@ -140,6 +140,7 @@ impl Row {
             .collect();
         Story::new(
             SessionInfo {
+                permission: None,
                 queue: Default::default(),
                 new_worktree: true,
                 id: id(self.number),
@@ -1061,6 +1062,7 @@ fn job(number: u32, name: &str, repeat: Repeat, runs: Vec<DrawnRun>) -> ExampleJ
         },
         result: JobResult::Commit,
         check: true,
+        permission: None,
     };
     let mut job = ExampleJob::new(settings, now());
     let first = 110 + (number - 101) * 10;

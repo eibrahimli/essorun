@@ -14,7 +14,7 @@ The network and recovery steps here describe the current private server. See the
 - Somebody with your unlocked phone cannot remove your other devices. Two [ways around this](#protecting-the-server) are still open.
 - A notification never shows private text.
 - We use [well-known, reviewed encryption libraries](decisions/0032-encryption-library.md) and never invent our own encryption.
-- An agent cannot read the daemon's keys, although both run as the same user ([decision 0030](decisions/0030-daemon-runs-as-the-user.md)). [YOLO](#yolo) and [terminals](#terminals) are exceptions, and the other permission modes still [have to be tested](open-questions.md#safety).
+- An agent cannot read the daemon's keys, although both run as the same user ([decision 0030](decisions/0030-daemon-runs-as-the-user.md)). [Full access](#full-access) and [terminals](#terminals) are exceptions, and the other permission modes still [have to be tested](open-questions.md#safety).
 
 ## Keys
 
@@ -180,7 +180,7 @@ Project names, machine names, file names and all text are locked.
 
 - Every agent on a machine can read files you attached in other sessions on that machine.
 - Somebody with your unlocked phone can read everything, give orders to your machines, and add phones and machines, until you remove it.
-- An order from your unlocked phone may still go around its limit. YOLO on one of your computers [starts only from a computer](decisions/0074-yolo-on-a-computer.md). But a command that somebody allows from the phone may reach the keys of that computer, and they can remove your devices. Whether it can is an [open question](open-questions.md#safety). On the machine of the server, a new start [needs the administrator's password](decisions/0075-a-new-start-needs-the-password.md). When your user there can use `sudo` without a password, this does not help.
+- An order from your unlocked phone may still go around its limit. Full access on one of your computers [starts only from a computer](decisions/0074-yolo-on-a-computer.md). But a command that somebody allows from the phone may reach the keys of that computer, and they can remove your devices. Whether it can is an [open question](open-questions.md#safety). On the machine of the server, a new start [needs the administrator's password](decisions/0075-a-new-start-needs-the-password.md). When your user there can use `sudo` without a password, this does not help.
 - Somebody with your unlocked phone can [fill the history of the device list](open-questions.md#safety), so that you cannot add anything. See [what to do when it fills](server.md#device-list-history).
 - Somebody who controls the server **and** has a phone that you removed can still use a machine that has not heard of the removal. Essorun notices this only when the confirmation of that machine arrives.
 - The server can hold messages back. A new device cannot tell whether the newest ones are missing.
@@ -221,26 +221,47 @@ So use it only when all of this is fine for the project. Without `--pull-request
 
 Essorun itself sends only the one commit of the run, and only to the remote of the project. The text is what the agent said during the run. What you talk about with it later is not in it.
 
-## YOLO
+<a id="yolo"></a>
 
-YOLO is a [permission mode](ui.md#permission-modes) that the user can choose for a session or a job. The agent never asks, and nothing keeps it inside its workspace. It can do everything that the user can do on that machine:
+## Full access
+
+**Full access** is a [permission mode](ui.md#permission-modes) that the user can choose for a session or a job. Some agents call it YOLO. The agent never asks, and nothing keeps it inside its workspace. It can do everything that the user can do on that machine:
 
 - change or delete files in other projects,
 - use the internet,
 - read passwords and keys, also the keys of the daemon.
 
-Someone who gets the keys of the daemon can read the sessions of that machine, but not those of other machines. The main key is not on a VPS. On a computer with the desktop app, YOLO can also put the main key at risk.
+Someone who gets the keys of the daemon can read the sessions of that machine, but not those of other machines. The main key is not on a VPS. On a computer with the desktop app, Full access can also put the main key at risk.
 
-An agent can be tricked by a text that it reads, for example on a website. In YOLO, no question stops it then. So YOLO is safest on a machine that holds nothing important.
+An agent can be tricked by a text that it reads, for example on a website. With Full access, no question stops it then. So it is safest on a machine that holds nothing important.
 
-On one of your computers, YOLO [starts only from a computer](decisions/0074-yolo-on-a-computer.md), never from a phone. Essorun has no permission modes yet, so this is not built.
+On one of your computers, Full access [starts only from a computer](decisions/0074-yolo-on-a-computer.md), never from a phone. The daemon on that computer checks this:
+
+- **Who asks:** the signed list of your devices says whether a command comes from a phone or from a computer. A request on the machine itself counts as one from a computer.
+- **Where it runs:** a machine is one of your computers when the command-line tool or the desktop app has its keys there. A Mac always counts as a computer. When the daemon cannot find out, the machine counts as a computer too.
+- **What a phone [cannot do](decisions/0089-phone-and-full-access.md) there:** start a session or save a job with Full access, or change one to it. It also cannot send a message, give an answer or start a run where Full access is already on. It can still read, stop and delete, and choose a mode with less freedom.
+- **When a machine becomes a computer later:** sessions and jobs that got Full access from a phone do not go on until you choose the mode again on a computer. An agent that works at that moment first finishes its turn.
+- A message that a phone put in the queue before a computer chose Full access is still sent, in Full access.
+
+## Limits of permission modes
+
+- Agents can read most files of the user, including files in `.ssh`.
+- Codex in **Approve for me** can let a checked command run outside its sandbox. Such a command could reach the daemon's keys.
+- Commands run by Antigravity CLI and Gemini CLI can use the internet. They can read that agent's login and the folder of their own session. Gemini CLI and its commands can also change the user's OAuth token files that Gemini CLI needs to renew its login.
+- OpenCode itself can read its database, which holds its login and all its conversations. On Linux its commands run in a second sandbox and cannot see the database. The outer sandbox still lets OpenCode create the Linux user namespace needed to start the inner sandbox. The inner sandbox prevents commands from creating further user namespaces. On the Mac this second sandbox is absent. After a delete, old bytes may stay in the database log until they are overwritten. The copy of the rules from Essorun stays too.
+- OpenCode sessions share only this database. Each start of a session gets new folders for settings, plugins and programs, so nothing in them reaches another session. Essorun also switches off the automations that OpenCode keeps in the database, and OpenCode does not use saved permissions from there. What stays possible: a command that can change the database can write an internet address into it, and later sessions load settings from there. These settings can start programs without a question. On a Mac, every command of OpenCode can change the database. On Linux, only commands in **Full access** can.
+- An agent cannot lead Essorun to other files with a link in the place of its own folder or its workspace. Essorun does not follow such a link. The session then does not start, and the message names the folder.
+- In the sandbox, Antigravity CLI cannot use the project's `.agents` folder, and Gemini CLI cannot use the project's `.gemini` folder. Antigravity CLI was seen to start hooks and servers from that folder without asking. The test hook and server in `.gemini` did not start. Essorun covers that folder as a precaution. If a folder to be covered is a link, the agent refuses to start.
+- On Linux, Essorun's sandboxes for setup and check commands and these three agents need bubblewrap 0.8 or newer. A Unix datagram socket pair can still reach a datagram socket visible from inside a sandbox. The filter keeps socket pairs available for programs that use them to talk to their own children.
+
+These trials were on Linux. See the [step 7 results](results/step-7-agents-and-modes.md).
 
 ## Terminals
 
 The user can open a [terminal](decisions/0056-chat-or-terminal.md) in the Mac app. What is typed and shown there is private text, so it is locked like a message.
 
 - **A plain terminal** can do everything that the user can do on that machine, like a login over SSH. It can also read the keys of the daemon.
-- **An agent in its own terminal** starts in the [permission mode](ui.md#permission-modes) that the user chose. After that it follows its own settings, and Essorun cannot check them. Whether the daemon's keys can stay hidden from it is an [open question](open-questions.md#safety). Until that is answered, treat it like YOLO.
+- **An agent in its own terminal** starts in the [permission mode](ui.md#permission-modes) that the user chose. After that it follows its own settings, and Essorun cannot check them. Whether the daemon's keys can stay hidden from it is an [open question](open-questions.md#safety). Until that is answered, treat it like Full access.
 
 So whoever can use one of your connected computers can also use your machines. [Remove a lost device](#getting-back-in-after-losing-a-phone) quickly.
 

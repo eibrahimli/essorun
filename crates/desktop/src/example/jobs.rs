@@ -488,6 +488,7 @@ impl Machine {
         };
         let mut story = Story::new(
             SessionInfo {
+                permission: None,
                 queue: Default::default(),
                 new_worktree: true,
                 id: id.clone(),

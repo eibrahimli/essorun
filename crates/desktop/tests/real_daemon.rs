@@ -277,6 +277,7 @@ mod mac {
                     draft,
                     Local::id(),
                     NewSession {
+                        permission: None,
                         id: Id::random(),
                         project: "example".into(),
                         agent: "codex".into(),
@@ -392,6 +393,7 @@ mod mac {
                 },
                 result: JobResult::Commit,
                 check: false,
+                permission: None,
             };
             state.save_job(key.clone(), Local::id(), job, cx);
             key

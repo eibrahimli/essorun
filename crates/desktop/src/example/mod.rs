@@ -1100,6 +1100,7 @@ impl Machine {
                 agents: AGENTS
                     .iter()
                     .map(|(id, name)| AgentStatus {
+                        permissions: Vec::new(),
                         id: (*id).into(),
                         name: (*name).into(),
                         problem: None,
@@ -1514,6 +1515,7 @@ impl Machine {
         config.extend(request.settings);
         let mut story = Story::new(
             SessionInfo {
+                permission: None,
                 queue: Default::default(),
                 new_worktree: true,
                 id: request.id.clone(),
@@ -1805,6 +1807,7 @@ mod tests {
         );
         let start = |settings: &[(&str, &str)]| {
             let request = Request::Start(NewSession {
+                permission: None,
                 files: Vec::new(),
                 new_worktree: true,
                 id: Id::random(),

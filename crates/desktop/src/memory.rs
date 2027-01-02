@@ -783,6 +783,7 @@ mod tests {
             },
             result: JobResult::PullRequest,
             check: true,
+            permission: None,
         }
     }
 

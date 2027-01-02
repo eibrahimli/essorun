@@ -4,7 +4,7 @@ Until the apps exist, `essorun` is the way to use Essorun. This page shows the n
 
 ## Set it up
 
-You need Git, [Rust](https://rustup.rs) 1.99 or newer, Node.js 22 or newer, and Codex or Claude Code, already signed in. On Linux you also need `bubblewrap` and `socat`.
+You need Git, [Rust](https://rustup.rs) 1.99 or newer, and at least one of the agents below. You need Node.js 22 or newer to install the connectors. Gemini CLI also needs Node.js. On Linux, install `bubblewrap`, and install `socat` if you use Claude Code.
 
 ```
 cargo build --release -p essorun-cli -p essorun-daemon
@@ -26,9 +26,33 @@ To update, build again, copy both programs again, and run `essorun daemon instal
 
 If your saved server address has no keys yet, finish or forget a saved `add`, `remove` or `new-words` before you update to this version: run the same command again, or `essorun forget-pending`. After the update it cannot be finished any more, only forgotten. [What to check before you forget one](#replace-the-words-or-get-back-in).
 
-`essorun status` says what is missing, for example an agent that is not signed in.
+`essorun status` checks for the programs and their sandboxes. If an agent needs you to sign in, you may see that when a session starts.
 
-**Ubuntu 24.04:** the system blocks sandboxes until bubblewrap gets a profile. Then `essorun status` says "this system does not let it work". The fix is on the [Claude Code page](https://code.claude.com/docs/en/sandbox-troubleshooting) and works for both agents.
+**Ubuntu 24.04:** the system blocks sandboxes until bubblewrap gets a profile. Then `essorun status` says "this system does not let it work". See the [Claude Code page](https://code.claude.com/docs/en/sandbox-troubleshooting).
+
+### Install and sign in to an agent
+
+Install the agent's own command-line program on the machine that runs the daemon. Make sure the daemon can find the program on its `PATH`. Sign in as the same user who runs the daemon.
+
+| Agent | Program and minimum version | Sign-in | Guide |
+| --- | --- | --- | --- |
+| Codex | `codex` 0.179.0. Install the Essorun connector too | Run `codex login`. The connector uses the saved login | [Install](https://learn.chatgpt.com/docs/codex/cli), [sign in](https://learn.chatgpt.com/docs/auth) |
+| Claude Code | `claude` 2.1.327. Install the Essorun connector too | Sign in when Claude Code first opens. The connector uses the saved login | [Install and sign in](https://code.claude.com/docs/en/quickstart) |
+| OpenCode | `opencode` 2.6.7. Essorun uses its built-in connection | A free model worked without signing in. For all others, [sign in once more for Essorun](#sign-in-to-opencode) | [Install](https://opencode.ai/docs/) |
+| Antigravity CLI | `agy` 1.6.4. Essorun uses its built-in connection | Sign in to Antigravity CLI. Essorun needs its two saved login files. A login saved only in the system keyring is unavailable to the daemon | [Install](https://antigravity.google/docs/getting-started/?app=antigravity&tab=cli), [sign in](https://antigravity.google/docs/install/) |
+| Gemini CLI | `gemini` 0.74.1. Essorun uses its built-in connection | Essorun looks for saved Google sign-in or Gemini API key settings. These have yet to be checked with a real model | [Install](https://geminicli.com/docs/get-started/installation/), [sign in](https://geminicli.com/docs/get-started/authentication/) |
+
+#### Sign in to OpenCode
+
+OpenCode keeps its logins and all conversations in one database, so Essorun [uses one of its own](decisions/0087-opencode-own-sign-in.md). Run this once on the machine of the daemon, and choose your provider:
+
+```
+E="$HOME/.local/share/essorun/private/agents/fenced/opencode"
+mkdir -p -m 700 "$E"
+XDG_DATA_HOME="$E/data" XDG_CONFIG_HOME="$E/config" XDG_STATE_HOME="$E/state" XDG_CACHE_HOME="$E/cache" opencode auth login --standalone
+```
+
+On a Mac, the first line is `E="$HOME/Library/Application Support/Essorun/private/agents/fenced/opencode"`. With `auth list` in the place of `auth login` you see what is signed in. If the first try says "No authentication integrations are available", run the command again: OpenCode first has to load its list of providers.
 
 ## Connect this machine to a server
 
@@ -237,6 +261,7 @@ essorun open 4f7a
 - A text with several lines can be pasted into `open`. Press Enter to send it as one message. A few old terminals do not tell programs what is pasted. There it is sent at once, and a slow connection can split it.
 - A session can be named by the first letters of its id.
 - `essorun agents` lists the models and settings. Choose one with `--set`, for example `--set model=haiku`.
+- `--permission` chooses [what the agent may do without asking](#choose-what-an-agent-may-do).
 
 | You want to | Command |
 | --- | --- |
@@ -247,6 +272,7 @@ essorun open 4f7a
 | Answer question 12 with choice 1 | `essorun answer 4f7a 12 1` |
 | Stop what the agent does now | `essorun cancel 4f7a` |
 | Send the messages that still wait | `essorun continue 4f7a` |
+| Choose what the agent may do | `essorun permission 4f7a ask` |
 | Rename a session | `essorun rename 4f7a "Repair login"` |
 | Take a session out of the list | `essorun archive 4f7a` |
 | Remove a session for good | `essorun delete 4f7a` |
@@ -256,6 +282,27 @@ essorun open 4f7a
 - Sometimes a message could not be sent, for example because the agent did not start. Then it waits, and the conversation says so. It goes to the agent before your next message. `continue` sends it at once, and `cancel` drops it.
 - `rename` changes the name shown in Essorun. The Git branch and folder keep their names.
 - `delete` removes the conversation and tries to remove the agent's copy. In a separate worktree it also removes the folder and branch, after checking for unmerged work. Use `--anyway` to confirm that loss. For a session in the project's folder, the folder, branch and changes stay in place. [Codex can keep old text](open-questions.md) in unused parts of its database files for a while.
+
+### Choose what an agent may do
+
+Each session and each job has a [permission mode](ui.md#permission-modes). `essorun agents` shows the modes that each agent offers, and the one that counts when you choose none.
+
+| Mode | `--permission` |
+| --- | --- |
+| Ask for approval | `ask` |
+| Accept edits | `accept-edits` |
+| Approve for me | `approve-for-me` |
+| Full access | `full-access` |
+
+```
+essorun start --project my-app --agent codex --permission approve-for-me "Fix the login bug"
+essorun permission 4f7a ask
+```
+
+- `essorun list` and `essorun open` show the mode of a session.
+- A change counts from the next message on. An agent that works now finishes its turn in the old mode. When the agent is at rest, Essorun closes it, and your next message opens it again in the new mode. The conversation goes on.
+- **Full access** is what some agents call YOLO. The agent never asks, and nothing keeps it inside its workspace. [Read first what this means](security.md#full-access). An open lock stands next to it in the lists.
+- On one of your computers, Full access starts only from a computer and never from a phone.
 
 ### Messages that wait in a queue
 
@@ -306,6 +353,7 @@ essorun runs nightly
 - **`--pull-request`** needs [GitHub's program `gh`](https://cli.github.com), signed in on this machine with `gh auth login`. Essorun looks at this when you add the job. The run starts from the main branch of the remote, so commits that only this machine has are never in it. When the remote does not answer, it starts from the last version that Git has from there. It does not work when you fetch from one project and push to another one, such as your own copy, or to several at once. When you change the remote while a run works, nothing is pushed.
 - **`--check`** runs the check command of the project when the agent is done. It runs in the workspace, so it can pass because of a file that is not in the commit. When it fails, the agent tries to repair its work. After three failed checks the run has failed, and its work is still committed.
 - When the agent changed nothing, there is no check, no commit and no pull request.
+- **`--permission`** chooses [what the agent may do without asking](#choose-what-an-agent-may-do). Essorun warns before it saves a job with Full access, because the job runs while nobody is watching. In a terminal it asks you. Scripts and `--json` need `--anyway`. A run keeps the mode that the job had when the run started.
 - The agent can ask you something, as in every session. Then the run waits for your answer.
 - A run with a late question waits before it checks, commits or opens a pull request. After a late Yes, the agent goes on in the same run. If all the late answers are No, the run takes its next step. A plain `say` or `cancel` stops the run until you use `continue`. A queued message waits for the whole run.
 
@@ -314,6 +362,7 @@ essorun runs nightly
 | Start a run now | `essorun job run nightly` |
 | Start no new runs for a while | `essorun job pause nightly` |
 | Go on with it | `essorun job resume nightly` |
+| Choose what its next runs may do | `essorun job change nightly --permission ask` |
 | Retry the newest run, for example after all checks failed or when `gh` was not signed in | `essorun job retry nightly` |
 | Retry another run, also when its job is removed | `essorun job retry 4f7a` |
 | Stop a run that works | `essorun cancel 4f7a` |

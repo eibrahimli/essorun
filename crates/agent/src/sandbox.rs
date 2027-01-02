@@ -24,7 +24,10 @@ fn works(program: &str, args: &[&str]) -> bool {
 
 #[cfg(target_os = "linux")]
 mod system {
+    use essorun_workspace::fence::bubblewrap;
+
     use super::{AgentKind, works};
+    use crate::command::find_on;
 
     const OUTER: [&str; 9] = [
         "--ro-bind",
@@ -39,12 +42,44 @@ mod system {
     ];
 
     pub fn problem(kind: AgentKind) -> Option<String> {
-        if !works("bwrap", &["--version"]) {
+        if kind.needs_fence() {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let Ok(program) = find_on(&path, "bwrap") else {
+                return Some("bubblewrap is not installed".into());
+            };
+            if let Some(reason) = bubblewrap::version_problem(&program) {
+                return Some(reason);
+            }
+        } else if !works("bwrap", &["--version"]) {
             return Some("bubblewrap is not installed".into());
         }
-        let inside = |command: &[&str]| works("bwrap", &[&OUTER[..], command].concat());
+        let protection: &[&str] = if matches!(kind, AgentKind::Antigravity | AgentKind::Gemini) {
+            &["--disable-userns", "--"]
+        } else {
+            &["--"]
+        };
+        let inside = |command: &[&str]| works("bwrap", &[&OUTER[..], protection, command].concat());
         if !inside(&["true"]) {
             return Some("bubblewrap is installed, but this system does not let it work".into());
+        }
+        // Its commands get a second sandbox inside the first one.
+        let second = [
+            "bwrap",
+            "--ro-bind",
+            "/",
+            "/",
+            "--unshare-user",
+            "--unshare-net",
+            "--disable-userns",
+            "--",
+            "true",
+        ];
+        if kind == AgentKind::OpenCode && !inside(&second) {
+            return Some(
+                "bubblewrap works, but this system does not allow a sandbox inside \
+                 a sandbox, which Essorun needs for OpenCode"
+                    .into(),
+            );
         }
         if kind == AgentKind::ClaudeCode {
             if !works("socat", &["-V"]) {

@@ -33,6 +33,7 @@ fn settings(name: &str) -> JobSettings {
         },
         result: JobResult::Commit,
         check: false,
+        permission: None,
     }
 }
 

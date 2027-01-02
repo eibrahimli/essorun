@@ -801,6 +801,7 @@ fn starting_a_session_keeps_a_refused_draft_then_prepares_and_finishes() {
     let draft = DraftKey::NewSession(id.clone());
     let machine = example::key(Scene::Login).machine;
     let request = NewSession {
+        permission: None,
         files: Vec::new(),
         new_worktree: true,
         id: Id::random(),
@@ -868,6 +869,7 @@ fn an_unanswered_start_stays_held_when_an_automatic_try_is_refused() {
     });
     let draft = DraftKey::NewSession(id.clone());
     let request = NewSession {
+        permission: None,
         files: Vec::new(),
         new_worktree: true,
         id: Id::random(),

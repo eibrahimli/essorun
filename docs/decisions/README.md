@@ -50,6 +50,9 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0082](0082-a-server-on-the-internet.md) | Your own server can be reached from the internet | No other network program on any device. Not built yet |
 | [0083](0083-the-mac-key-without-a-question.md) | Essorun reads its key on the Mac without asking each time | A question at every command would be clicked away |
 | [0084](0084-a-phone-repairs-the-list-three-times-a-day.md) | A phone can repair the device list three times a day | The server limits repairs per phone key |
+| [0087](0087-opencode-own-sign-in.md) | OpenCode gets its own sign-in in Essorun | Its one database holds the login and all old conversations |
+| [0088](0088-internet-in-ask-for-approval.md) | Commands of Antigravity CLI and Gemini CLI may use the internet | The same as without Essorun |
+| [0089](0089-phone-and-full-access.md) | A phone cannot write to an agent with Full access on a computer | On a VPS it can |
 
 ## The apps
 
@@ -94,6 +97,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0080](0080-same-names-for-permission-modes.md) | The permission modes have the same names for every agent | Four names, and **Full access** is yellow |
 | [0081](0081-changed-files.md) | The file list moves with the width of the panel | Only **All changes** when the other filters lack information |
 | [0085](0085-messages-wait-in-a-queue.md) | Messages can wait in a queue | Take a waiting message back to edit or remove it |
+| [0090](0090-warning-before-full-access.md) | A session with Full access only shows a warning | A job still asks |
 
 ## Adding a decision
 
