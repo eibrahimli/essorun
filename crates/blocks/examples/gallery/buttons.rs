@@ -60,6 +60,22 @@ pub fn examples(_: &mut Window, cx: &mut App) -> Vec<Example> {
                 }
             },
         ),
+        Example::new("With icons", None, {
+            let press = press.clone();
+            move |_, _| {
+                let button = |id: &'static str, label, icon| {
+                    Button::new(id, label).icon(icon).on_click(press.clone())
+                };
+                div().flex().gap_2().children([
+                    button("pause", "Pause", Icon::Pause),
+                    button("edit", "Edit", Icon::Edit),
+                    button("run", "Run now", Icon::Play).main(),
+                    Button::new("more", "More actions")
+                        .icon_only(Icon::More)
+                        .on_click(press.clone()),
+                ])
+            }
+        }),
         Example::new("Small", Drawing::Screen("project", 1218, 308, 198, 24), {
             let press = press.clone();
             move |_, cx| {

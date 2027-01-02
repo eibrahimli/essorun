@@ -1,6 +1,7 @@
 //! What the form of a job looks like.
 
 use super::{ChoiceRow, JobFormPage, MENUS, Plan, Spot, when};
+use crate::dialogs::full_access::save_with_full_access;
 use crate::pages::{
     Page as _, machine_icon,
     new_session::{
@@ -15,15 +16,17 @@ use essorun_blocks::{
     command_box::{CommandBox, Kind},
     dialog::{Dialog, DialogButton, DialogOverlay, DialogWidth},
     look::{Colours, Icon, TextStyle, VisibleText, colours, text::Spacing},
-    menu::{Menu, MenuOverlay},
+    menu::{Menu, MenuOverlay, MenuRow},
     option::{OptionButton, option_group},
     switch::Switch,
 };
 use essorun_core::{
     api::JobResult,
+    permission::Permission,
     schedule::{Day, Wrong},
 };
 use essorun_desktop::{
+    job_words,
     memory::{JobDraftKey, Repeats},
     state::{MODEL, REASONING},
 };
@@ -52,6 +55,7 @@ const MENU_SPOTS: [Spot; MENUS] = [
     Spot::Agent,
     Spot::Model,
     Spot::Reasoning,
+    Spot::Permission,
 ];
 
 impl Render for ChoiceRow {
@@ -153,8 +157,56 @@ impl JobFormPage {
                         Icon::Effort,
                         no_models || choices.reasoning.is_none(),
                     )
+                }))
+                .children(plan.permission().map(|mode| {
+                    let free = mode == Permission::FullAccess;
+                    let menu = &self.menus[Spot::Permission as usize];
+                    let choice = Choice::new("job-permission", mode.name())
+                        .icon(if free { Icon::Unlock } else { Icon::Lock })
+                        .when(free, Choice::full_access)
+                        .open(menu.read(cx).is_open())
+                        .disabled(held || !connected)
+                        .on_click(toggle(menu));
+                    let anchor = menu.read(cx).anchor(choice).min_w_0().max_w_full();
+                    self.place(Spot::Permission, anchor).max_w_full()
                 })),
         )
+    }
+
+    fn permission_menu(&self, plan: &Plan, cx: &Context<Self>) -> Menu {
+        let menu = Menu::new("job-permission-menu", "Permission", px(264.));
+        let Some(agent) = plan.choices.agent else {
+            return menu;
+        };
+        let heading = format!("What {} may do without asking", agent.name);
+        let current = plan.permission();
+        let modes = agent.permissions.iter();
+        modes.fold(menu.heading(heading), |menu, &mode| {
+            let (page, agent) = (cx.weak_entity(), agent.id.clone());
+            let row = MenuRow::new(format!("job-mode-{}", mode.word()), mode.name())
+                .explanation(job_words::explain(mode))
+                .selected(current == Some(mode))
+                .when(mode == Permission::FullAccess, MenuRow::full_access)
+                .on_click(move |_, _, cx| {
+                    let agent = agent.clone();
+                    let _ = page.update(cx, |page, cx| page.choose_mode(agent, mode, cx));
+                });
+            menu.row(row)
+        })
+    }
+
+    fn name(&self, plan: &Plan, cx: &Context<Self>) -> Div {
+        let c = colours(cx);
+        let (note, colour) = match &plan.name_problem {
+            Some(problem) => (problem.as_str(), c.text),
+            None => (
+                "Empty: the name comes from the first sentence.",
+                c.text_faint,
+            ),
+        };
+        div()
+            .child(self.place(Spot::Name, self.name.clone()))
+            .child(spoken("job-name-note", note, colour, c).mt(px(12.)))
     }
 
     fn overlays(&self, plan: &Plan, cx: &Context<Self>) -> Vec<MenuOverlay> {
@@ -170,6 +222,7 @@ impl JobFormPage {
                         let menu = Menu::new("job-model-menu", "Model", px(264.));
                         offered(menu, choices, &[MODEL], cx)
                     }
+                    Spot::Permission => self.permission_menu(plan, cx),
                     _ => {
                         let menu = Menu::new("job-reasoning-menu", "Reasoning", px(264.));
                         offered(menu, choices, &[REASONING], cx)
@@ -370,14 +423,11 @@ impl JobFormPage {
         let c = colours(cx);
         let state = self.state.read(cx);
         let new = plan.job.is_none();
-        let mut words = match &plan.when {
+        let mut words: String = match &plan.when {
             Ok(when) => when::sentence(when, new, state.clock()),
             Err(Wrong::Over) => "It would never run.".into(),
             Err(_) => "Essorun does not know yet when it runs.".into(),
         };
-        if !plan.form.task.trim().is_empty() && plan.name().is_empty() {
-            words = "Begin the task with a word. It gives the job its name.".into();
-        }
         if plan.job.is_some_and(|job| job.info.active_run.is_some()) {
             words += " The run that is not over keeps the old settings.";
         }
@@ -420,7 +470,7 @@ impl JobFormPage {
                                 .main()
                                 .min_width(px(84.))
                                 .disabled(plan.request.is_none())
-                                .on_click(cx.listener(|page, _, _, cx| page.save(cx))),
+                                .on_click(cx.listener(|page, _, window, cx| page.save(window, cx))),
                         ),
                 )
                 .flex_none(),
@@ -452,18 +502,27 @@ impl JobFormPage {
     }
 
     fn save_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let menu = self.menus.iter().any(|menu| menu.read(cx).is_open());
-        if event.keystroke.key == "enter"
-            && event.keystroke.modifiers == Modifiers::command()
-            && !menu
-            && !self.discard.read(cx).is_open()
-        {
-            window.prevent_default();
-            cx.stop_propagation();
-            if !event.is_held {
-                self.save(cx);
-            }
+        if event.keystroke.key != "enter" || event.keystroke.modifiers != Modifiers::command() {
+            return;
         }
+        if self.menus.iter().any(|menu| menu.read(cx).is_open()) {
+            return;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        let asks = self.discard.read(cx).is_open() || self.full_access.read(cx).is_open();
+        if !event.is_held && !asks {
+            self.save(window, cx);
+        }
+    }
+
+    fn full_access_question(&self, plan: &Plan, cx: &Context<Self>) -> DialogOverlay {
+        let page = cx.weak_entity();
+        let agent = plan.choices.agent.map_or("The agent", |agent| &agent.name);
+        save_with_full_access(agent, plan.choices.machine, move |window, cx| {
+            let _ = page.update(cx, |page, cx| page.save_with_full_access(window, cx));
+        })
+        .overlay(&self.full_access)
     }
 }
 
@@ -546,13 +605,16 @@ impl Render for JobFormPage {
         let status = self.status(plan.as_ref(), state, cx);
         let status = status.map(|status| self.place(Spot::Status, status).pt(px(15.)));
         let overlays = plan.as_ref().map(|plan| self.overlays(plan, cx));
-        let body: Option<[AnyElement; 4]> = plan.as_ref().map(|plan| {
+        let body: Option<[AnyElement; 5]> = plan.as_ref().map(|plan| {
             [
                 self.place(Spot::Task, self.message.clone())
                     .mt(px(14.))
                     .into_any_element(),
-                section("When", 5., self.when(plan, cx), cx)
+                section("Name", 5., self.name(plan, cx), cx)
                     .mt(px(26.))
+                    .into_any_element(),
+                section("When", 5., self.when(plan, cx), cx)
+                    .pt(px(15.))
                     .into_any_element(),
                 section("Check", 3., self.check(plan, cx), cx)
                     .pt(px(15.))
@@ -563,6 +625,10 @@ impl Render for JobFormPage {
             ]
         });
         let end = plan.as_ref().map(|plan| self.end(plan, cx).pt(px(15.)));
+        let question = plan
+            .as_ref()
+            .filter(|_| self.full_access.read(cx).is_open())
+            .map(|plan| self.full_access_question(plan, cx));
         div()
             .key_context("JobForm")
             .capture_key_down(cx.listener(Self::save_key))
@@ -610,6 +676,7 @@ impl Render for JobFormPage {
                     ),
             )
             .children(overlays.into_iter().flatten())
+            .children(question)
             .when(self.discard.read(cx).is_open(), |page| {
                 page.child(self.question(cx))
             })

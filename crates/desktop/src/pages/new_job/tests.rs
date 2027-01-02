@@ -5,6 +5,7 @@ use crate::{
 use essorun_blocks::look::Theme;
 use essorun_core::{
     api::{JobResult, JobSettings, Problem, ProjectSettings},
+    permission::Permission,
     schedule::{Day, Repeat},
 };
 use essorun_desktop::{
@@ -123,6 +124,35 @@ fn can_save(app: &mut DesktopTest) -> bool {
         .update(|window, _| window.find("save-job").disabled() != Some(true))
 }
 
+/// Saves the job, and agrees when it has Full access.
+fn save(app: &mut DesktopTest) {
+    click(app, "save-job");
+    if shows(app, "save-full-access") {
+        agree(app);
+    }
+}
+
+/// A new window ignores clicks for a moment.
+fn agree(app: &mut DesktopTest) {
+    app.wait(Duration::from_millis(400));
+    click(app, "save-full-access");
+}
+
+fn shows(app: &mut DesktopTest, id: &'static str) -> bool {
+    app.hidden.update(|window, _| window.try_find(id).is_some())
+}
+
+/// The machine says which modes its agents offer, as another version of it can.
+fn offer(app: &mut DesktopTest, modes: &[Permission]) {
+    let machine = job(Planned::Packages).machine;
+    let mut status = app.snapshot(&machine).status;
+    for agent in &mut status.agents {
+        agent.permissions = modes.to_vec();
+    }
+    app.tell(&machine, Ok(News::Status(status)));
+    act(app, |_, _| {});
+}
+
 fn vps(app: &DesktopTest) -> &example::ExampleDaemon {
     app.example
         .machine(&job(Planned::Packages).machine)
@@ -158,17 +188,19 @@ fn the_form_is_where_the_drawing_has_it() {
             ("job-agent", 691.99, 210., 78.83, 24.),
             ("job-model", 774.82, 210., 122.25, 24.),
             ("job-reasoning", 900.61, 210., 68.67, 24.),
-            ("job-once", 682., 272., 51., 28.),
-            ("job-days", 817., 272., 49., 28.),
-            ("job-every", 870., 272., 55., 28.),
-            ("job-day-mon", 682., 312., 42., 28.),
-            ("job-day-sun", 970., 312., 42., 28.),
-            ("job-time", 1026., 312., 60., 28.),
-            ("job-check", 1132., 402., 40., 24.),
-            ("job-commit", 682., 480., 166., 28.),
-            ("job-pull-request", 852., 480., 89., 28.),
-            ("cancel-job", 1004., 572., 76., 28.),
-            ("save-job", 1088., 572., 84., 28.),
+            ("job-permission", 973.28, 210., 131., 24.),
+            ("job-name-field", 682., 272., 490., 28.),
+            ("job-once", 682., 364., 51., 28.),
+            ("job-days", 817., 364., 49., 28.),
+            ("job-every", 870., 364., 55., 28.),
+            ("job-day-mon", 682., 404., 42., 28.),
+            ("job-day-sun", 970., 404., 42., 28.),
+            ("job-time", 1026., 404., 60., 28.),
+            ("job-check", 1132., 494., 40., 24.),
+            ("job-commit", 682., 572., 166., 28.),
+            ("job-pull-request", 852., 572., 89., 28.),
+            ("cancel-job", 1004., 664., 76., 28.),
+            ("save-job", 1088., 664., 84., 28.),
         ] {
             let bounds = window.find(id).bounds();
             let wrong = |a: gpui_kit::Pixels, b: f32| (a - px(b)).abs() > px(1.5);
@@ -252,7 +284,7 @@ fn every_kind_of_time_is_saved_as_it_is_written() {
         label(&mut app, "job-next"),
         "The first run is on 31 Jan 2027 at 23:05."
     );
-    click(&mut app, "save-job");
+    save(&mut app);
     assert_eq!(
         saved(&mut app).schedule.repeat,
         Repeat::Once {
@@ -268,7 +300,7 @@ fn every_kind_of_time_is_saved_as_it_is_written() {
         label(&mut app, "job-next"),
         "The first run is tomorrow at 03:30."
     );
-    click(&mut app, "save-job");
+    save(&mut app);
     let time = "03:30".parse().unwrap();
     assert_eq!(saved(&mut app).schedule.repeat, Repeat::Daily { time });
 
@@ -277,7 +309,7 @@ fn every_kind_of_time_is_saved_as_it_is_written() {
     click(&mut app, "job-day-sun");
     click(&mut app, "job-day-mon");
     click(&mut app, "job-day-mon");
-    click(&mut app, "save-job");
+    save(&mut app);
     let days = vec![Day::Mon, Day::Tue, Day::Thu, Day::Fri, Day::Sun];
     let time = "07:15".parse().unwrap();
     assert_eq!(saved(&mut app).schedule.repeat, Repeat::Days { days, time });
@@ -289,7 +321,7 @@ fn every_kind_of_time_is_saved_as_it_is_written() {
         label(&mut app, "job-next"),
         "The first run is 3 hours after you save it."
     );
-    click(&mut app, "save-job");
+    save(&mut app);
     let start = example::now();
     assert!(matches!(
         saved(&mut app).schedule.repeat,
@@ -381,7 +413,7 @@ fn an_edit_keeps_what_the_form_does_not_show() {
     app.hidden.update(|window, cx| window.input(" Now.", cx));
     act(&mut app, |_, _| {});
     assert!(label(&mut app, "job-next").starts_with("The next run is "));
-    click(&mut app, "save-job");
+    save(&mut app);
     let after = saved(&mut app);
     assert!(after.message.ends_with(" Now."), "{}", after.message);
     let message = before.message.clone();
@@ -413,7 +445,7 @@ fn another_time_is_a_time_of_this_mac() {
         "In the time of America/New_York"
     );
     write(&mut app, "job-time", "05:00");
-    click(&mut app, "save-job");
+    save(&mut app);
     assert_eq!(saved(&mut app).schedule.zone, "UTC");
 }
 
@@ -428,7 +460,7 @@ fn hours_and_a_single_time_that_is_over_survive_an_edit() {
     );
     app.hidden.update(|window, cx| window.input(" Twice.", cx));
     act(&mut app, |_, _| {});
-    click(&mut app, "save-job");
+    save(&mut app);
     assert_eq!(saved(&mut app).schedule, before.schedule);
 
     let mut app = DesktopTest::open(Theme::Dark, WIDTH, HEIGHT, app::drawn_memory(), false);
@@ -441,7 +473,7 @@ fn hours_and_a_single_time_that_is_over_survive_an_edit() {
     app.hidden.update(|window, cx| window.input(" Again.", cx));
     act(&mut app, |_, _| {});
     assert!(can_save(&mut app));
-    click(&mut app, "save-job");
+    save(&mut app);
     assert_eq!(saved(&mut app).schedule, before.schedule);
 }
 
@@ -479,18 +511,18 @@ fn a_project_without_a_check_says_how_to_set_one() {
     click(&mut app, "job-check");
     click(&mut app, "job-pull-request");
     assert!(label(&mut app, "job-result-note").contains("VPS needs GitHub’s program gh"));
-    click(&mut app, "save-job");
+    save(&mut app);
     let job = saved(&mut app);
     assert!(!job.check);
     assert_eq!(job.result, JobResult::PullRequest);
 }
 
 #[test]
-fn a_refusal_keeps_the_form_and_a_used_name_is_explained() {
-    let (key, mut app) = open("Update packages. All of them.");
+fn a_refusal_keeps_the_form() {
+    let (key, mut app) = open(TASK);
     vps(&app).fail_next_job(Ask::Add, Fault::Refuse);
     let before = form(&mut app, &key);
-    click(&mut app, "save-job");
+    save(&mut app);
     assert_eq!(
         status(&mut app),
         (
@@ -499,22 +531,8 @@ fn a_refusal_keeps_the_form_and_a_used_name_is_explained() {
         )
     );
     assert_eq!(form(&mut app, &key), before);
-    click(&mut app, "save-job");
-    let (title, words) = status(&mut app);
-    assert_eq!(title, "Not saved");
-    assert!(
-        words.contains("already a job with the name “Update packages”")
-            && words.contains("begin the task with other words"),
-        "{words}"
-    );
-    click(&mut app, "job-task");
-    app.hidden.update(|window, cx| {
-        window.press("cmd-up", cx);
-        window.input("Please ", cx);
-    });
-    act(&mut app, |_, _| {});
-    click(&mut app, "save-job");
-    assert_eq!(saved(&mut app).name, "Please Update packages");
+    save(&mut app);
+    assert_eq!(saved(&mut app).message, TASK);
 }
 
 #[test]
@@ -523,7 +541,7 @@ fn a_lost_answer_holds_the_form_and_the_next_try_is_the_same_job() {
     let jobs = |app: &mut DesktopTest| read(app, |state| state.jobs().len());
     let before = jobs(&mut app);
     vps(&app).fail_next_job(Ask::Add, Fault::NoAnswer);
-    click(&mut app, "save-job");
+    save(&mut app);
     assert_eq!(status(&mut app).0, "Saving the job…");
     assert!(!can_save(&mut app));
     // The app tries again for some seconds, and no try reaches the jobs.
@@ -560,7 +578,7 @@ fn a_lost_answer_holds_the_form_and_the_next_try_is_the_same_job() {
         let attempt = state.job_draft(&key).unwrap().attempt.as_ref();
         attempt.unwrap().job.clone()
     });
-    click(&mut app, "save-job");
+    save(&mut app);
     app.wait(Duration::from_secs(1));
     act(&mut app, |_, _| {});
     assert_eq!(saved(&mut app), sent);
@@ -587,7 +605,7 @@ fn travelling(task: &str) -> (std::sync::Arc<std::sync::Mutex<&'static str>>, De
 fn a_job_gets_the_zone_in_which_the_mac_is_now() {
     let (place, mut app) = travelling(TASK);
     *place.lock().unwrap() = "Asia/Baku";
-    click(&mut app, "save-job");
+    save(&mut app);
     assert_eq!(saved(&mut app).schedule.zone, "Asia/Baku");
 
     // A form that opens later, and one that is open while the Mac wakes up.
@@ -683,7 +701,7 @@ fn an_unconfirmed_change_is_called_a_change() {
     let (_, mut app) = edit(Planned::Packages);
     write(&mut app, "job-time", "05:00");
     vps(&app).fail_next_job(Ask::Change, Fault::NoAnswer);
-    click(&mut app, "save-job");
+    save(&mut app);
     app.wait(Duration::from_secs(1));
     act(&mut app, |_, _| {});
     let (title, words) = status(&mut app);
@@ -737,7 +755,7 @@ fn an_edit_works_while_its_agent_is_not_signed_in() {
         assert_eq!(window.find("job-model").label(), Some("gpt-6.3-astra"));
     });
     write(&mut app, "job-time", "05:00");
-    click(&mut app, "save-job");
+    save(&mut app);
     let after = saved(&mut app);
     assert_eq!(after.settings, before.settings);
     assert_ne!(after.schedule, before.schedule);
@@ -772,7 +790,7 @@ fn a_change_on_another_device_waits_for_the_user() {
             let time = window.find("job-time");
             assert_eq!(time.value(), Some(form.when.time.as_str()));
         });
-        click(&mut app, "save-job");
+        save(&mut app);
         assert_eq!(saved(&mut app).check, !take);
     }
 }
@@ -983,6 +1001,323 @@ fn long_names_and_a_long_check_stay_inside_a_narrow_part() {
     });
 }
 
+#[test]
+fn a_new_job_begins_in_the_usual_mode_of_its_agent() {
+    let (_, mut app) = open(TASK);
+    assert_eq!(label(&mut app, "job-permission"), "Ask for approval");
+    click(&mut app, "job-permission");
+    app.hidden.update(|window, _| {
+        let ask = window.find("job-mode-ask");
+        assert_eq!(ask.description(), Some("It asks before risky steps"));
+        assert!(window.try_find("job-mode-approve-for-me").is_some());
+        assert!(window.try_find("job-mode-full-access").is_some());
+        // Codex has no such mode.
+        assert!(window.try_find("job-mode-accept-edits").is_none());
+    });
+    press(&mut app, "escape");
+    click(&mut app, "save-job");
+    assert_eq!(saved(&mut app).permission, Some(Permission::Ask));
+}
+
+#[test]
+fn another_agent_gets_its_own_mode_and_never_full_access_from_the_one_before() {
+    let (key, mut app) = open(TASK);
+    click(&mut app, "job-permission");
+    click(&mut app, "job-mode-full-access");
+    assert_eq!(label(&mut app, "job-permission"), "Full access");
+    click(&mut app, "job-agent");
+    click(&mut app, "new-agent-claude-code");
+    app.advance(example::VISIT);
+    act(&mut app, |_, _| {});
+    assert_eq!(label(&mut app, "job-permission"), "Accept edits");
+    click(&mut app, "save-job");
+    assert!(!shows(&mut app, "save-full-access"));
+    let job = saved(&mut app);
+    assert_eq!(job.agent, "claude-code");
+    assert_eq!(job.permission, Some(Permission::AcceptEdits));
+    read(&mut app, |state| assert!(state.job_draft(&key).is_none()));
+}
+
+#[test]
+fn a_mode_that_is_not_offered_here_is_neither_shown_nor_sent() {
+    let (_, mut app) = open(TASK);
+    click(&mut app, "job-permission");
+    click(&mut app, "job-mode-approve-for-me");
+    offer(&mut app, &[Permission::Ask, Permission::FullAccess]);
+    assert_eq!(label(&mut app, "job-permission"), "Ask for approval");
+    let (_, words) = status(&mut app);
+    assert!(
+        words.contains("The previous permission mode is no longer offered here."),
+        "{words}"
+    );
+    click(&mut app, "save-job");
+    assert_eq!(saved(&mut app).permission, Some(Permission::Ask));
+
+    // An older daemon knows no modes.
+    let (_, mut app) = open(TASK);
+    offer(&mut app, &[]);
+    assert!(!shows(&mut app, "job-permission"));
+    click(&mut app, "save-job");
+    assert_eq!(saved(&mut app).permission, None);
+}
+
+#[test]
+fn an_edit_keeps_the_mode_and_never_raises_it() {
+    for mode in [None, Some(Permission::ApproveForMe)] {
+        let (_, mut app) = edit(Planned::Tests);
+        vps(&app).change_job(&job(Planned::Tests).id, |job| job.permission = mode);
+        act(&mut app, |_, _| {});
+        let shown = mode.unwrap_or(Permission::Ask).name();
+        assert_eq!(label(&mut app, "job-permission"), shown);
+        write(&mut app, "job-time", "05:00");
+        click(&mut app, "save-job");
+        assert_eq!(saved(&mut app).permission, mode);
+    }
+    // The usual mode, chosen by hand, is a choice.
+    let (_, mut app) = edit(Planned::Tests);
+    vps(&app).change_job(&job(Planned::Tests).id, |job| job.permission = None);
+    act(&mut app, |_, _| {});
+    click(&mut app, "job-permission");
+    click(&mut app, "job-mode-ask");
+    click(&mut app, "save-job");
+    assert_eq!(saved(&mut app).permission, Some(Permission::Ask));
+}
+
+#[test]
+fn full_access_is_saved_only_after_a_yes() {
+    let (_, mut app) = open(TASK);
+    click(&mut app, "job-permission");
+    click(&mut app, "job-mode-full-access");
+    press(&mut app, "cmd-enter");
+    assert!(shows(&mut app, "save-with-full-access"));
+    let words = texts(&mut app);
+    for part in [
+        "Codex will do everything without asking, every time this job runs.",
+        "on VPS, also Essorun’s own.",
+    ] {
+        assert!(words.contains(part), "{part}: {words}");
+    }
+    // Neither the same key nor a held one goes through the window.
+    press(&mut app, "cmd-enter");
+    hold(&mut app, "cmd-enter");
+    app.wait(Duration::from_secs(1));
+    press(&mut app, "cmd-enter");
+    hold(&mut app, "cmd-enter");
+    hold(&mut app, "enter");
+    assert_eq!(vps(&app).asked(Ask::Add), 0);
+    assert!(shows(&mut app, "save-with-full-access"));
+    // The main button goes back, and Return presses it.
+    press(&mut app, "enter");
+    assert!(!shows(&mut app, "save-with-full-access"));
+    assert_eq!(vps(&app).asked(Ask::Add), 0);
+
+    click(&mut app, "save-job");
+    agree(&mut app);
+    assert_eq!(vps(&app).asked(Ask::Add), 1);
+    assert_eq!(saved(&mut app).permission, Some(Permission::FullAccess));
+
+    // An edit asks again, also when it changes something else.
+    begin_edit(&mut app, Planned::Packages);
+    assert_eq!(label(&mut app, "job-permission"), "Full access");
+    write(&mut app, "job-time", "05:00");
+    click(&mut app, "save-job");
+    assert_eq!(vps(&app).asked(Ask::Change), 0);
+    agree(&mut app);
+    assert_eq!(saved(&mut app).permission, Some(Permission::FullAccess));
+}
+
+#[test]
+fn the_question_closes_when_its_job_is_another_one() {
+    type Act = fn(&mut DesktopTest);
+    let changes: [Act; 4] = [
+        |app| app.line(&example::key(Scene::Login), Line::Down),
+        |app| offer(app, &[Permission::Ask]),
+        |app| {
+            vps(app).change_job(&job(Planned::Packages).id, |job| job.check = false);
+        },
+        |app| {
+            let packages = job(Planned::Packages);
+            app.tell(&packages.machine, Ok(News::JobDeleted(packages.id)));
+        },
+    ];
+    for (at, change) in changes.into_iter().enumerate() {
+        let (_, mut app) = edit(Planned::Packages);
+        write(&mut app, "job-time", "05:00");
+        click(&mut app, "save-job");
+        assert!(shows(&mut app, "save-with-full-access"), "{at}");
+        // Time alone changes nothing.
+        app.advance(Duration::from_secs(60));
+        act(&mut app, |_, _| {});
+        assert!(shows(&mut app, "save-with-full-access"), "{at}");
+        change(&mut app);
+        act(&mut app, |_, _| {});
+        assert!(!shows(&mut app, "save-with-full-access"), "{at}");
+        assert_eq!(vps(&app).asked(Ask::Change), 0);
+    }
+    // Hours count from the moment of saving, and that is no other job.
+    let (_, mut app) = open(TASK);
+    click(&mut app, "job-every");
+    click(&mut app, "job-permission");
+    click(&mut app, "job-mode-full-access");
+    click(&mut app, "save-job");
+    app.advance(Duration::from_secs(60));
+    act(&mut app, |_, _| {});
+    agree(&mut app);
+    assert_eq!(vps(&app).asked(Ask::Add), 1);
+}
+
+#[test]
+fn a_second_try_of_the_same_request_does_not_ask_again() {
+    let (_, mut app) = edit(Planned::Packages);
+    write(&mut app, "job-time", "05:00");
+    vps(&app).fail_next_job(Ask::Change, Fault::NoAnswer);
+    click(&mut app, "save-job");
+    agree(&mut app);
+    app.wait(Duration::from_secs(1));
+    act(&mut app, |_, _| {});
+    assert_eq!(status(&mut app).0, "Could not confirm the changes");
+    click(&mut app, "save-job");
+    assert!(!shows(&mut app, "save-with-full-access"));
+    assert_eq!(vps(&app).asked(Ask::Change), 2);
+
+    // After a refusal it is a new request.
+    let (_, mut app) = edit(Planned::Packages);
+    write(&mut app, "job-time", "05:00");
+    vps(&app).fail_next_job(Ask::Change, Fault::Refuse);
+    click(&mut app, "save-job");
+    agree(&mut app);
+    click(&mut app, "save-job");
+    assert!(shows(&mut app, "save-with-full-access"));
+}
+
+#[test]
+fn the_question_says_what_is_at_risk_on_a_mac() {
+    let (_, mut app) = edit(Planned::Summary);
+    click(&mut app, "job-permission");
+    assert!(shows(&mut app, "job-mode-accept-edits"));
+    click(&mut app, "job-mode-full-access");
+    click(&mut app, "save-job");
+    let words = texts(&mut app);
+    for part in [
+        "Claude Code will do everything without asking",
+        "on Mac, also Essorun’s own. On a Mac, this can also put the main key",
+    ] {
+        assert!(words.contains(part), "{part}: {words}");
+    }
+}
+
+#[test]
+fn a_conflict_names_the_other_mode() {
+    let (_, mut app) = edit(Planned::Tests);
+    write(&mut app, "job-time", "05:00");
+    vps(&app).change_job(&job(Planned::Tests).id, |job| {
+        job.permission = Some(Permission::FullAccess);
+    });
+    act(&mut app, |_, _| {});
+    let (_, words) = status(&mut app);
+    assert!(words.contains("Permission: Full access"), "{words}");
+    click(&mut app, "keep-job");
+    assert_eq!(label(&mut app, "job-permission"), "Ask for approval");
+    click(&mut app, "save-job");
+    assert_eq!(saved(&mut app).mode(), Permission::Ask);
+}
+
+#[test]
+fn the_name_comes_from_the_task_until_the_user_writes_one() {
+    let (key, mut app) = open(TASK);
+    let example = |app: &mut DesktopTest| {
+        app.hidden.update(|window, _| {
+            let field = window.find("job-name-field");
+            assert_eq!(field.value().unwrap_or_default(), "");
+            field.placeholder().unwrap().to_owned()
+        })
+    };
+    assert_eq!(example(&mut app), "Run the tests");
+    write(&mut app, "job-name-field", "Nightly tests");
+    click(&mut app, "job-task");
+    app.hidden.update(|window, cx| window.input(" Twice.", cx));
+    act(&mut app, |_, _| {});
+    assert_eq!(form(&mut app, &key).name, "Nightly tests");
+    click(&mut app, "save-job");
+    assert_eq!(saved(&mut app).name, "Nightly tests");
+
+    // Edit shows the name and can change it.
+    begin_edit(&mut app, Planned::Tests);
+    let name = |app: &mut DesktopTest| {
+        (app.hidden).update(|window, _| window.find("job-name-field").value().unwrap().to_owned())
+    };
+    assert_eq!(name(&mut app), "Run tests and fix errors");
+    write(&mut app, "job-name-field", "Tests");
+    click(&mut app, "save-job");
+    assert_eq!(saved(&mut app).name, "Tests");
+}
+
+#[test]
+fn a_used_or_a_long_name_is_said_at_its_field() {
+    let (_, mut app) = open(TASK);
+    write(&mut app, "job-name-field", " Update packages ");
+    assert_eq!(
+        label(&mut app, "job-name-note"),
+        "There is already a job with the name “Update packages”. Choose another name."
+    );
+    assert!(!can_save(&mut app));
+    write(&mut app, "job-name-field", &"x".repeat(65));
+    assert_eq!(
+        label(&mut app, "job-name-note"),
+        "Write at most 64 letters."
+    );
+    assert!(!can_save(&mut app));
+    write(&mut app, "job-name-field", &"x".repeat(64));
+    assert_eq!(
+        label(&mut app, "job-name-note"),
+        "Empty: the name comes from the first sentence."
+    );
+    assert!(can_save(&mut app));
+
+    // Another device can be faster, so only the machine knows it.
+    let (_, mut app) = open(TASK);
+    let machine = job(Planned::Packages).machine;
+    write(&mut app, "job-name-field", "Update packages");
+    app.tell(&machine, Ok(News::JobDeleted(job(Planned::Packages).id)));
+    act(&mut app, |_, _| {});
+    click(&mut app, "save-job");
+    assert!(label(&mut app, "job-name-note").starts_with("There is already a job"));
+    assert_eq!(status(&mut app).0, "Not saved");
+    write(&mut app, "job-name-field", "Packages");
+    assert_eq!(
+        label(&mut app, "job-name-note"),
+        "Empty: the name comes from the first sentence."
+    );
+    click(&mut app, "save-job");
+    assert_eq!(saved(&mut app).name, "Packages");
+}
+
+/// Everything that a screen reader finds.
+fn texts(app: &mut DesktopTest) -> String {
+    app.hidden.update(|window, _| {
+        let elements = window.elements();
+        let words = elements
+            .iter()
+            .flat_map(|one| [one.label(), one.value(), one.description()]);
+        words.flatten().collect::<Vec<_>>().join("\n")
+    })
+}
+
+/// A key that stays down.
+fn hold(app: &mut DesktopTest, key: &'static str) {
+    use gpui_kit::{InputEvent as _, KeyDownEvent, Keystroke};
+
+    let event = KeyDownEvent {
+        keystroke: Keystroke::parse(key).unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    };
+    app.hidden.update(|window, cx| {
+        window.dispatch_event(event.to_platform_input(), cx);
+    });
+    act(app, |_, _| {});
+}
+
 fn drawn(task: &str) -> impl Fn() -> Memory {
     move || memory(task).1
 }
@@ -1008,8 +1343,20 @@ fn pictures() {
     picture_of("new-job-wrong-time", all, drawn(TASK), |app| {
         write(app, "job-time", "7:5");
     });
+    picture_of("new-job-refused", all, drawn(TASK), |app| {
+        vps(app).fail_next_job(Ask::Add, Fault::Refuse);
+        save(app);
+    });
     let used = drawn("Update packages. All of them.");
-    picture_of("new-job-refused", all, used, |app| click(app, "save-job"));
+    picture_of("new-job-used-name", all, used, |app| act(app, |_, _| {}));
+    picture_of("new-job-modes", all, drawn(TASK), |app| {
+        click(app, "job-permission");
+    });
+    picture_of("new-job-full-access", all, drawn(TASK), |app| {
+        click(app, "job-permission");
+        click(app, "job-mode-full-access");
+        click(app, "save-job");
+    });
     picture_of("new-job-no-check", all, drawn(TASK), |app| {
         let mut shop = app.snapshot(&job(Planned::Packages).machine).projects;
         let mut shop = shop.swap_remove(0);

@@ -78,6 +78,12 @@ impl Jobs {
         self.click(id);
     }
 
+    /// Delete stands in the menu.
+    fn delete(&mut self) {
+        self.click("job-more");
+        self.click("job-delete");
+    }
+
     fn shows(&mut self, id: impl Into<String>) -> bool {
         let id = id.into();
         self.frame(|window, _| window.try_find(id).is_some())
@@ -175,8 +181,6 @@ fn the_page_stands_where_it_is_drawn() {
     jobs.open_run(&run(Planned::Packages, 0));
     let first = job_row(&job(Planned::Links));
     let chosen = job_row(&job(Planned::Packages));
-    // The drawing has one more row, for the permission mode.
-    const MODE: f32 = 25.;
     jobs.frame(|window, _| {
         for (id, x, y, width) in [
             ("jobs-new", 618., 39., 76.),
@@ -184,13 +188,14 @@ fn the_page_stands_where_it_is_drawn() {
             (chosen.as_str(), 270., 150., 428.),
             ("job-name", 729., 58., 0.),
             ("job-next", 729., 87., 0.),
-            ("job-delete", 1086., 60., 76.),
-            ("job-pause", 1170., 60., 76.),
-            ("job-edit", 1254., 60., 76.),
-            ("job-run", 1338., 60., 78.),
+            ("job-pause", 1118., 60., 80.),
+            ("job-edit", 1206., 60., 69.),
+            ("job-run", 1283., 60., 95.),
+            ("job-more", 1386., 60., 30.),
             ("job-when", 729., 169., 687.),
-            ("job-result", 729., 294. - MODE, 687.),
-            ("output", 753., 407. - MODE, 663.),
+            ("job-permission", 729., 244., 687.),
+            ("job-result", 729., 294., 687.),
+            ("output", 753., 407., 663.),
         ] {
             let bounds = window.find(id.to_owned()).bounds();
             assert!((bounds.left() - px(x)).abs() <= px(1.5), "{id} {bounds:?}");
@@ -208,6 +213,26 @@ fn the_page_stands_where_it_is_drawn() {
             "{next:?}"
         );
     });
+}
+
+#[test]
+fn the_mode_of_a_job_stands_in_the_list_and_in_its_details() {
+    let mut jobs = Jobs::open(Planned::Packages);
+    assert_eq!(
+        jobs.label("job-mode"),
+        "Full access. Codex never asks in this job."
+    );
+    let row = jobs.label(&job_row(&job(Planned::Packages)));
+    assert!(row.contains("Full access"), "{row}");
+    for (planned, mode) in [
+        (Planned::Links, "Accept edits"),
+        (Planned::Invoices, "Ask for approval"),
+    ] {
+        let row = jobs.label(&job_row(&job(planned)));
+        assert!(!row.contains(mode), "{row}");
+        jobs.change(|state, cx| state.choose_job(job(planned), None, cx));
+        assert_eq!(jobs.label("job-mode"), mode);
+    }
 }
 
 #[test]
@@ -242,7 +267,6 @@ fn a_job_says_only_what_is_known_about_it() {
     );
     assert_eq!(value(&mut jobs, "job-check"), "npm test");
     assert_eq!(value(&mut jobs, "job-result"), "Commit on its own branch");
-    assert!(!jobs.says("Permission"));
 
     jobs.vps().change_job(&job(Planned::Packages).id, |job| {
         job.schedule.zone = "Europe/Berlin".into();
@@ -546,7 +570,7 @@ fn a_job_is_deleted_only_when_the_machine_says_so() {
     let mut jobs = Jobs::open(Planned::Packages);
     let key = job(Planned::Packages);
     let there = |jobs: &mut Jobs| jobs.shows(job_row(&key));
-    jobs.click("job-delete");
+    jobs.delete();
     jobs.frame(|window, _| {
         for id in ["remove-here", "remove-pushed"] {
             assert_ne!(window.find(id).checked(), Some(true), "{id}");
@@ -555,9 +579,9 @@ fn a_job_is_deleted_only_when_the_machine_says_so() {
     jobs.0.wait(Duration::from_millis(400));
     jobs.frame(|window, cx| window.press("escape", cx));
     assert!(!jobs.shows("confirm-remove-job"));
-    jobs.frame(|window, _| assert_eq!(window.find("job-delete").focused(), Some(true)));
+    jobs.frame(|window, _| assert_eq!(window.find("job-more").focused(), Some(true)));
 
-    jobs.click("job-delete");
+    jobs.delete();
     jobs.answer("remove-here");
     jobs.click("confirm-remove-job");
     assert!(there(&mut jobs));
@@ -586,7 +610,7 @@ fn a_job_is_deleted_only_when_the_machine_says_so() {
 fn the_question_says_that_a_working_run_stops() {
     let mut jobs = Jobs::open(Planned::Invoices);
     jobs.start(Planned::Invoices);
-    jobs.click("job-delete");
+    jobs.delete();
     assert!(jobs.says("A run of this job is not over. It will stop."));
     // A lost answer is no deletion.
     jobs.vps().fail_next_job(Ask::Remove, Fault::NoAnswer);
@@ -605,6 +629,7 @@ fn a_machine_that_is_away_keeps_its_jobs_and_takes_no_orders() {
     jobs.0.line(&failed, Line::Down);
     assert!(jobs.label(&job_row(&key)).contains("not connected"));
     assert_eq!(jobs.label("job-offline"), "VPS is not answering.");
+    jobs.click("job-more");
     for id in [
         "job-delete",
         "job-pause",
@@ -619,6 +644,62 @@ fn a_machine_that_is_away_keeps_its_jobs_and_takes_no_orders() {
     jobs.0.line(&failed, Line::Up);
     jobs.0.wait(Duration::from_secs(2));
     assert!(!jobs.disabled("job-run"));
+}
+
+#[test]
+fn the_menu_of_a_job_works_with_the_keyboard() {
+    let mut jobs = Jobs::open(Planned::Packages);
+    assert_eq!(jobs.label("job-more"), "More actions");
+    // The three dots stand after Run now.
+    jobs.click("job-more");
+    jobs.frame(|window, cx| {
+        let menu = window.find_by_label("Actions of this job");
+        assert_eq!(menu.role(), Some(Role::Menu));
+        let edge = window.find("job-more").bounds();
+        assert!((menu.bounds().right() - edge.right()).abs() <= px(1.));
+        assert!((menu.bounds().top() - edge.bottom() - px(5.)).abs() <= px(1.5));
+        assert_eq!(window.find("job-delete").label(), Some("Delete…"));
+        window.press("escape", cx);
+    });
+    assert!(!jobs.shows("job-delete"));
+    jobs.frame(|window, cx| {
+        assert_eq!(window.find("job-more").focused(), Some(true));
+        window.press("enter", cx);
+    });
+    jobs.frame(|window, cx| {
+        assert!(window.try_find("job-delete").is_some());
+        window.press("down", cx);
+        window.press("enter", cx);
+    });
+    assert!(jobs.shows("confirm-remove-job"));
+    assert!(!jobs.shows("job-delete"));
+
+    // The menu belongs to one job.
+    let mut jobs = Jobs::open(Planned::Packages);
+    jobs.click("job-more");
+    jobs.change(|state, cx| state.choose_job(job(Planned::Links), None, cx));
+    assert!(!jobs.shows("job-delete"));
+}
+
+#[test]
+fn a_narrow_part_moves_pause_and_edit_into_the_menu() {
+    let mut jobs = Jobs::sized(Planned::Links, (280., 400.), false);
+    jobs.click(job_row(&job(Planned::Packages)));
+    assert!(jobs.shows("job-run"));
+    assert!(!jobs.shows("job-pause") && !jobs.shows("job-edit"));
+    jobs.click("job-more");
+    for (id, name) in [
+        ("job-pause", "Pause"),
+        ("job-edit", "Edit"),
+        ("job-delete", "Delete…"),
+    ] {
+        assert_eq!(jobs.label(id), name);
+    }
+    jobs.click("job-pause");
+    jobs.click("job-more");
+    assert_eq!(jobs.label("job-pause"), "Resume");
+    jobs.click("job-edit");
+    assert!(jobs.read(|state| matches!(state.tabs().active_part().active(), Tab::EditJob(_))));
 }
 
 #[test]
@@ -731,7 +812,7 @@ fn a_narrow_part_shows_the_list_or_one_job() {
 fn after_a_deletion_a_narrow_part_shows_the_list() {
     let mut jobs = Jobs::sized(Planned::Links, (500., 600.), false);
     jobs.click(job_row(&job(Planned::Invoices)));
-    jobs.click("job-delete");
+    jobs.delete();
     jobs.answer("confirm-remove-job");
     jobs.answer("cancel-remove-job");
     assert!(!jobs.shows("job-name"));
@@ -856,7 +937,7 @@ fn the_question_about_a_run_goes_away_with_it() {
 fn the_end_of_a_removal_is_shown_on_every_page() {
     let mut jobs = Jobs::open(Planned::Packages);
     let key = job(Planned::Packages);
-    jobs.click("job-delete");
+    jobs.delete();
     jobs.vps().fail_next_removal("Could not reach GitHub.");
     jobs.change(|state, cx| {
         state.remove_job(cx);

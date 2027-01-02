@@ -8,7 +8,7 @@ use super::{
 use crate::pages::conversation::web_address;
 use essorun_blocks::{
     button::Button,
-    look::{TextStyle, TextTooltip, VisibleText, colours, focus_border},
+    look::{Icon, TextStyle, TextTooltip, VisibleText, colours, focus_border},
     output_box::{Line, OutputBox, Tone},
 };
 use essorun_core::{
@@ -184,12 +184,14 @@ impl JobsPage {
             let asks = run.state == RunState::NeedsYou;
             buttons.push(
                 Button::new("run-conversation", "Conversation")
+                    .icon(Icon::Chat)
                     .when(asks, Button::main)
                     .on_click(open(Tab::Session(session.clone()))),
             );
             if state.run_files(key) != Some(0) {
                 buttons.push(
                     Button::new("run-files", "Changed files")
+                        .icon(Icon::Files)
                         .disabled(away)
                         .on_click(open(Tab::ChangedFiles(session.clone()))),
                 );
@@ -203,6 +205,7 @@ impl JobsPage {
                 .any(|operation| state.operation(&operation) == Some(&Delivery::Sending));
             buttons.push(
                 Button::new("run-again-button", "Run again")
+                    .icon(Icon::Again)
                     .disabled(away || waits)
                     .on_click(cx.listener(|page, _, window, cx| page.ask_again(window, cx))),
             );
@@ -212,6 +215,7 @@ impl JobsPage {
                 let run = key.clone();
                 buttons.push(
                     Button::new("run-stop", "Stop")
+                        .icon(Icon::Stop)
                         .disabled(away || sent(Operation::Stop(session.clone())))
                         .on_click(cx.listener(move |page, event, window, cx| {
                             if once(event) {
@@ -229,6 +233,7 @@ impl JobsPage {
                 let tab = Tab::Session(session.clone());
                 buttons.push(
                     Button::new("run-write", format!("Write to {agent}"))
+                        .icon(Icon::Write)
                         .when(!waits, Button::main)
                         .on_click(cx.listener(move |page, _, _, cx| {
                             let tab = tab.clone();
@@ -241,6 +246,7 @@ impl JobsPage {
                 let run = key.clone();
                 buttons.push(
                     Button::new("run-continue", "Continue")
+                        .icon(Icon::Continue)
                         .main()
                         .disabled(away || sent(Operation::Continue(session)))
                         .on_click(cx.listener(move |page, event, window, cx| {

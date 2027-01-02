@@ -39,11 +39,18 @@ pub enum Icon {
     Unlock,
     Up,
     Warn,
+    Again,
+    Continue,
+    More,
+    Pause,
+    Play,
+    Stop,
+    Write,
     CloseBold,
 }
 
 impl Icon {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 40] = [
         Self::Agent,
         Self::Archive,
         Self::Bell,
@@ -77,6 +84,13 @@ impl Icon {
         Self::Unlock,
         Self::Up,
         Self::Warn,
+        Self::Again,
+        Self::Continue,
+        Self::More,
+        Self::Pause,
+        Self::Play,
+        Self::Stop,
+        Self::Write,
     ];
 
     pub fn name(self) -> &'static str {
@@ -114,6 +128,13 @@ impl Icon {
             Self::Unlock => "unlock",
             Self::Up => "up",
             Self::Warn => "warn",
+            Self::Again => "again",
+            Self::Continue => "continue",
+            Self::More => "more",
+            Self::Pause => "pause",
+            Self::Play => "play",
+            Self::Stop => "stop",
+            Self::Write => "write",
             Self::CloseBold => "close",
         }
     }
@@ -192,6 +213,13 @@ impl Icon {
             (Self::Up, _) => "icons/up.svg",
             (Self::Warn, 16.) => "icons/warn-16.svg",
             (Self::Warn, _) => "icons/warn-14.svg",
+            (Self::Again, _) => "icons/again-14.svg",
+            (Self::Continue, _) => "icons/continue-14.svg",
+            (Self::More, _) => "icons/more-14.svg",
+            (Self::Pause, _) => "icons/pause-14.svg",
+            (Self::Play, _) => "icons/play-14.svg",
+            (Self::Stop, _) => "icons/stop-14.svg",
+            (Self::Write, _) => "icons/write-14.svg",
             (Self::CloseBold, _) => "icons/close-bold.svg",
         };
         svg()

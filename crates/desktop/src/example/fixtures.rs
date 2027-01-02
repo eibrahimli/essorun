@@ -14,6 +14,7 @@ use essorun_core::{
         AnswerChoice, Choice, Item, JobResult, JobSettings, Moment, ProjectSettings, RunInfo,
         RunState, SessionInfo, SessionState, Setting, ToolState, ToolStep,
     },
+    permission::Permission,
     schedule::{Day, Repeat, Schedule},
 };
 use std::collections::BTreeMap;
@@ -26,7 +27,7 @@ pub const AGENTS: &[(&str, &str)] = &[
     ("claude-code", "Claude Code"),
     ("opencode", "OpenCode"),
     ("antigravity", "Antigravity CLI"),
-    ("gemini-cli", "Gemini CLI"),
+    ("gemini", "Gemini CLI"),
 ];
 
 pub fn at(day: u8, time: &str) -> Moment {
@@ -67,7 +68,7 @@ pub fn settings(agent: &str) -> Vec<Setting> {
             &["Gemini 3 Pro", "Gemini 3 Flash", "Claude Sonnet 5"],
             &["Low", "High"],
         ),
-        "gemini-cli" => (
+        "gemini" => (
             &["Gemini 3 Pro", "Gemini 3 Flash"],
             &["Low", "Medium", "High"],
         ),
@@ -85,7 +86,7 @@ pub(super) fn start_mode(agent: &str) -> Option<String> {
         "codex" => "Workspace access",
         "claude-code" | "antigravity" => "Accept edits",
         "opencode" => "Ask",
-        "gemini-cli" => "Auto Edit",
+        "gemini" => "Auto Edit",
         _ => return None,
     };
     Some(mode.into())
@@ -991,6 +992,7 @@ fn jobs(mac: bool) -> Vec<ExampleJob> {
     packages.job.message = "Update all packages to the newest small version. Run the tests after \
                             each one, and undo a package when they fail."
         .into();
+    packages.job.permission = Some(Permission::FullAccess);
     packages.job.settings = [(MODEL, "gpt-6.3-astra"), (REASONING, "high")]
         .map(|(id, value)| (id.into(), value.into()))
         .into();

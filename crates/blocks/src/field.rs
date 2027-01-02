@@ -27,6 +27,7 @@ enum Kind {
     Text,
     Code,
     Time,
+    Small,
     Compact,
     Inline,
 }
@@ -106,6 +107,12 @@ impl Field {
 
     pub fn time(mut self) -> Self {
         self.kind = Kind::Time;
+        self
+    }
+
+    /// A text in a row of a form, as high as the buttons beside it.
+    pub fn small(mut self) -> Self {
+        self.kind = Kind::Small;
         self
     }
 
@@ -222,6 +229,7 @@ impl Render for Field {
             Kind::Text => (TextStyle::Text13, 240., 34., 8., 13., 11., 6.),
             Kind::Code => (TextStyle::Code13, 412., 34., 8., 11., 11., 6.),
             Kind::Time => (TextStyle::Text12Medium, 60., 28., 7., 4., 4., 0.),
+            Kind::Small => (TextStyle::Text12, 490., 28., 7., 10., 10., 6.),
             Kind::Compact => (TextStyle::Text13Medium, 128., 28., 7., 3., 7., 12.),
             Kind::Inline => (TextStyle::Text13, 252., 28., 6., 24., 7., 7.),
         };
@@ -245,7 +253,7 @@ impl Render for Field {
                 Kind::Text | Kind::Code if c.theme == Theme::Dark => c.raised,
                 Kind::Text | Kind::Code | Kind::Inline => c.background,
                 Kind::Compact if focused => c.background,
-                Kind::Compact | Kind::Time => c.background.opacity(0.),
+                Kind::Compact | Kind::Time | Kind::Small => c.background.opacity(0.),
             }
         };
 

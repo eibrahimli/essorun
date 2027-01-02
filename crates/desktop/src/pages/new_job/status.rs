@@ -59,14 +59,10 @@ impl JobFormPage {
         };
         let edited = self.edited().is_some();
         let reason = |failure: &Failure| match failure {
-            // The form has no field for the name.
-            Failure::Refused(Problem::Exists { what, name }) if what == "job" && edited => format!(
-                "There is another job with the name “{name}”, and this form cannot change the name."
-            ),
-            Failure::Refused(Problem::Exists { what, name }) if what == "job" => format!(
-                "There is already a job with the name “{name}”. The name comes from the first \
-                 words of the task, so begin the task with other words."
-            ),
+            // The rest stands at the field of the name.
+            Failure::Refused(Problem::Exists { what, name }) if what == "job" => {
+                format!("The name “{name}” was already used.")
+            }
             failure => machine.map_or_else(
                 || failure.to_string(),
                 |machine| state.failure_words(&machine.id, failure),
@@ -235,6 +231,11 @@ fn changed(
             "Other settings",
             others(began) != others(now),
             other_words(),
+        ),
+        (
+            "Permission",
+            began.mode() != now.mode(),
+            now.mode().name().into(),
         ),
         ("When", began.schedule != now.schedule, when()),
         ("Check", began.check != now.check, check.into()),

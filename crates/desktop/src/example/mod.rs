@@ -15,6 +15,7 @@ use essorun_core::{
         RunState, SessionInfo, SessionState, Status, TakenBack, ToolState, ToolStep,
     },
     id::Id,
+    permission::offered,
 };
 use futures::{
     StreamExt,
@@ -1100,7 +1101,7 @@ impl Machine {
                 agents: AGENTS
                     .iter()
                     .map(|(id, name)| AgentStatus {
-                        permissions: Vec::new(),
+                        permissions: offered(id).to_vec(),
                         id: (*id).into(),
                         name: (*name).into(),
                         problem: None,

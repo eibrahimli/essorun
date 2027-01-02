@@ -23,12 +23,13 @@ use essorun_blocks::{
     message_box::{Labels, Layout, MessageBox, MessageEvent},
 };
 use essorun_core::{
-    api::{JobSettings, Moment},
+    api::{JobSettings, Moment, Problem},
     id::Id,
-    schedule::{Day, Wrong},
+    permission::{Permission, usual},
+    schedule::{Day, Repeat, Wrong},
 };
 use essorun_desktop::{
-    daemon::{Job, Key, MachineId},
+    daemon::{Failure, Job, Key, MachineId},
     job_words,
     memory::{JobDraftKey, JobForm, Repeats, When},
     state::{AppState, Change, Delivery, MODEL, REASONING},
@@ -48,7 +49,9 @@ enum Spot {
     Agent,
     Model,
     Reasoning,
+    Permission,
     Task,
+    Name,
     Kind,
     Time,
     Check,
@@ -73,12 +76,15 @@ fn init_keys(cx: &mut App) {
     }
 }
 
+const LONGEST_NAME: usize = 64;
+
 type Place = (FocusHandle, Rc<Cell<Bounds<Pixels>>>);
 
 pub struct JobFormPage {
     state: Entity<AppState>,
     key: JobDraftKey,
     message: Entity<MessageBox>,
+    name: Entity<Field>,
     date: Entity<Field>,
     time: Entity<Field>,
     hours: Entity<Field>,
@@ -88,6 +94,9 @@ pub struct JobFormPage {
     remembered: BTreeMap<String, BTreeMap<String, String>>,
     menus: [Entity<MenuState>; MENUS],
     discard: Entity<DialogState>,
+    full_access: Entity<DialogState>,
+    /// What the user reads about in the question before Full access.
+    asked: Option<Request>,
     scroll: ScrollHandle,
     places: [Place; SPOTS],
     focused: Option<FocusHandle>,
@@ -95,6 +104,9 @@ pub struct JobFormPage {
     due: Option<(Moment, Task<()>)>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// What goes to which machine.
+type Request = (MachineId, JobSettings);
 
 /// The choices in the message box. They belong to the page.
 struct ChoiceRow(WeakEntity<JobFormPage>);
@@ -111,8 +123,12 @@ struct Plan<'a> {
     when: Result<when::Plan, Wrong>,
     /// A request waits for its answer, or got none.
     held: bool,
-    /// What goes to which machine. `None` while something is missing or wrong.
-    request: Option<(MachineId, JobSettings)>,
+    /// It was sent before, and the user has agreed to it.
+    again: bool,
+    /// What is wrong with the name.
+    name_problem: Option<String>,
+    /// `None` while something is missing or wrong.
+    request: Option<Request>,
 }
 
 impl Page for JobFormPage {
@@ -152,6 +168,7 @@ impl Page for JobFormPage {
             message.set_attachments_enabled(false, cx);
             message
         });
+        let name = cx.new(|cx| Field::new("job-name-field", "Name", "", window, cx).small());
         let mut field = |id, label, example: &'static str, width: Option<Pixels>| {
             cx.new(|cx| {
                 let mut field = Field::new(id, label, "", window, cx).time();
@@ -168,6 +185,11 @@ impl Page for JobFormPage {
                 if let MessageEvent::Changed = event {
                     let task = message.read(cx).draft(cx).text;
                     page.change(cx, |form| form.task = task);
+                }
+            }),
+            cx.subscribe(&name, |page, _, event, cx| {
+                if let FieldEvent::Change(text) = event {
+                    page.change(cx, |form| form.name = text.to_string());
                 }
             }),
             cx.subscribe(&date, |page, _, event, cx| {
@@ -190,7 +212,10 @@ impl Page for JobFormPage {
                 .map(|menu| cx.observe(menu, |_, _, cx| cx.notify())),
         );
         let discard = cx.new(|cx| DialogState::new(cx));
-        subscriptions.push(cx.observe(&discard, |_, _, cx| cx.notify()));
+        let full_access = cx.new(|cx| DialogState::new(cx));
+        for dialog in [&discard, &full_access] {
+            subscriptions.push(cx.observe(dialog, |_, _, cx| cx.notify()));
+        }
         cx.defer_in(window, |page, window, cx| {
             page.state.update(cx, |state, cx| state.follow_zone(cx));
             page.ask(cx);
@@ -204,11 +229,14 @@ impl Page for JobFormPage {
             state,
             key,
             message,
+            name,
             date,
             time,
             hours,
             menus,
             discard,
+            full_access,
+            asked: None,
             scroll: ScrollHandle::new(),
             places: std::array::from_fn(|_| (cx.focus_handle(), Rc::default())),
             focused: None,
@@ -256,7 +284,7 @@ impl JobFormPage {
         if form.project.is_none() {
             form.project.clone_from(&self.project);
         }
-        let choices = Choices::read(
+        let mut choices = Choices::read(
             state,
             form.project.as_deref(),
             &form.choices,
@@ -268,6 +296,14 @@ impl JobFormPage {
             },
             fixed,
         );
+        if let Some(agent) = choices.agent
+            && let Some(mode) = form.permissions.get(&agent.id)
+            && !agent.permissions.is_empty()
+            && !agent.permissions.contains(mode)
+        {
+            let gone = "The previous permission mode is no longer offered here.";
+            choices.changes.push(gone.into());
+        }
         let projects = choices.machine.map_or(&[][..], |machine| &machine.projects);
         let command = projects
             .iter()
@@ -281,8 +317,17 @@ impl JobFormPage {
             command,
             when,
             held,
+            again: attempt.is_some(),
+            name_problem: None,
             request: None,
         };
+        if !held {
+            let refused = match state.job_delivery(&self.key) {
+                Some(Delivery::NotSent(Failure::Refused(problem))) => Some(problem),
+                _ => None,
+            };
+            plan.name_problem = plan.check_name(edited, refused);
+        }
         let connected = plan
             .choices
             .machine
@@ -337,12 +382,34 @@ impl JobFormPage {
     /// Puts the form into the fields that hold a text of their own.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
+        // The user reads about one job. Another one needs another question.
+        if self.asked.is_some() && self.asked != self.to_ask(self.state.read(cx)) {
+            self.asked = None;
+            self.full_access
+                .update(cx, |dialog, cx| dialog.close(window, cx));
+        }
         let Some(Plan {
-            form, held, when, ..
+            form,
+            held,
+            when,
+            name_problem,
+            ..
         }) = self.plan(self.state.read(cx))
         else {
             return;
         };
+        let example = match job_words::name_from(&form.task) {
+            name if name.is_empty() => "Name".into(),
+            name => name,
+        };
+        self.name.update(cx, |field, cx| {
+            if field.value(cx) != form.name {
+                field.set_value(form.name, window, cx);
+            }
+            field.set_placeholder(example, window, cx);
+            field.set_disabled(held, cx);
+            field.set_error(name_problem.map(Into::into), cx);
+        });
         self.message.update(cx, |message, cx| {
             message.failed(cx);
             message.set_text(form.task, window, cx);
@@ -429,9 +496,29 @@ impl JobFormPage {
         });
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.complete_time(cx);
         self.state.update(cx, |state, cx| state.follow_zone(cx));
+        self.asked = self.to_ask(self.state.read(cx));
+        if self.asked.is_some() {
+            self.full_access
+                .update(cx, |dialog, cx| dialog.open(window, cx));
+        } else {
+            self.send(cx);
+        }
+    }
+
+    /// The user agreed to Full access for the job in the question.
+    fn save_with_full_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.full_access
+            .update(cx, |dialog, cx| dialog.close(window, cx));
+        let asked = self.asked.take();
+        if asked.is_some() && asked == self.to_ask(self.state.read(cx)) {
+            self.send(cx);
+        }
+    }
+
+    fn send(&mut self, cx: &mut Context<Self>) {
         let request = self.plan(self.state.read(cx)).and_then(|plan| plan.request);
         if let Some((machine, job)) = request {
             self.state.update(cx, |state, cx| {
@@ -440,6 +527,37 @@ impl JobFormPage {
         } else {
             // The time can be over by now.
             cx.notify();
+        }
+    }
+
+    /// The request that needs a Yes first, without the parts that are made anew
+    /// each time somebody looks.
+    fn to_ask(&self, state: &AppState) -> Option<Request> {
+        let plan = self.plan(state)?;
+        let (machine, mut job) = plan.request?;
+        if plan.again || job.mode() != Permission::FullAccess {
+            return None;
+        }
+        job.id = match &self.key {
+            JobDraftKey::New(id) => id.clone(),
+            JobDraftKey::Edit(key) => key.id.clone(),
+        };
+        let restarts = plan.when.is_ok_and(|when| when.restarts);
+        if let Repeat::Hours { start, .. } = &mut job.schedule.repeat
+            && restarts
+        {
+            *start = Moment(0);
+        }
+        Some((machine, job))
+    }
+
+    fn choose_mode(&mut self, agent: String, mode: Permission, cx: &mut Context<Self>) {
+        let plan = self.plan(self.state.read(cx));
+        let chosen = plan.and_then(|plan| plan.choices.agent);
+        if chosen.is_some_and(|one| one.id == agent && one.permissions.contains(&mode)) {
+            self.change(cx, |form| {
+                form.permissions.insert(agent, mode);
+            });
         }
     }
 
@@ -530,8 +648,8 @@ impl Plan<'_> {
         let machine = self.choices.machine?;
         let project = self.choices.project?;
         let schedule = &self.when.as_ref().ok()?.schedule;
-        let name = self.name();
-        if self.form.task.trim().is_empty() || name.is_empty() {
+        let name = self.form.job_name();
+        if self.form.task.trim().is_empty() || self.name_is_wrong(edited) {
             return None;
         }
         let (agent, settings) = if let Some(target) = self.choices.target() {
@@ -556,6 +674,7 @@ impl Plan<'_> {
             check: false,
             permission: None,
         });
+        job.permission = self.permission_to_send(&agent, began);
         job.name = name;
         job.project = project.into();
         job.agent = agent;
@@ -588,19 +707,59 @@ impl Plan<'_> {
         all
     }
 
-    /// The text of a deleted job keeps its name, unless another job has it now.
-    fn name(&self) -> String {
+    /// The mode that the form shows. `None` when the machine does not say which
+    /// ones the agent offers.
+    fn permission(&self) -> Option<Permission> {
+        let agent = self.choices.agent?;
+        let offered = |mode: &Permission| agent.permissions.contains(mode);
+        let chosen = self.form.permissions.get(&agent.id).copied();
+        chosen
+            .filter(offered)
+            .or_else(|| Some(usual(&agent.id)).filter(offered))
+            .or_else(|| agent.permissions.first().copied())
+    }
+
+    fn permission_to_send(&self, agent: &str, began: Option<&JobSettings>) -> Option<Permission> {
+        let own = began.filter(|job| job.agent == agent);
+        let Some(shown) = self.permission() else {
+            return own.and_then(|job| job.permission);
+        };
+        // The job had no mode, and nobody chose one. The daemon keeps it so.
+        let untouched = own.is_some_and(|job| job.permission.is_none() && job.mode() == shown)
+            && !self.form.permissions.contains_key(agent);
+        (!untouched).then_some(shown)
+    }
+
+    /// Another job on the chosen machine has this name.
+    fn name_is_used(&self, edited: Option<&Key>) -> bool {
         let name = self.form.job_name();
-        let mut jobs = self
-            .choices
-            .machine
-            .into_iter()
-            .flat_map(|machine| machine.jobs.values());
-        if self.job.is_none() && jobs.any(|job| job.info.job.name == name) {
-            job_words::name_from(&self.form.task)
-        } else {
-            name
+        let jobs = self.choices.machine.into_iter().flat_map(|one| &one.jobs);
+        jobs.filter(|(id, _)| edited.is_none_or(|key| key.id != **id))
+            .any(|(_, job)| job.info.job.name == name)
+    }
+
+    fn name_is_wrong(&self, edited: Option<&Key>) -> bool {
+        let length = self.form.job_name().chars().count();
+        length == 0 || length > LONGEST_NAME || self.name_is_used(edited)
+    }
+
+    /// What the user reads at the name. The machine can know more than the app.
+    fn check_name(&self, edited: Option<&Key>, refused: Option<&Problem>) -> Option<String> {
+        let name = self.form.job_name();
+        if name.is_empty() {
+            return (!self.form.task.trim().is_empty()).then(|| "Write a name.".into());
         }
+        if name.chars().count() > LONGEST_NAME {
+            return Some(format!("Write at most {LONGEST_NAME} letters."));
+        }
+        let used = Problem::Exists {
+            what: "job".into(),
+            name,
+        };
+        if refused == Some(&used) || self.name_is_used(edited) {
+            return job_words::problem(&used);
+        }
+        None
     }
 }
 

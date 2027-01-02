@@ -13,8 +13,9 @@ use essorun_blocks::{
     job_row::{JobRow, Runs},
     list_row::Symbol,
     look::{Icon, TextStyle, VisibleText, colours},
+    menu::MenuState,
 };
-use essorun_core::{api::RunState, id::Id};
+use essorun_core::{api::RunState, id::Id, permission::Permission};
 use essorun_desktop::{
     daemon::{Key, MachineId},
     job_words,
@@ -59,12 +60,15 @@ pub struct JobsPage {
     show_detail: bool,
     chosen: (Option<Key>, Option<Id>),
     again: Entity<DialogState>,
+    /// The menu behind the three dots, and the job that it belongs to.
+    more: Entity<MenuState>,
+    more_of: Option<Key>,
     /// The job and the run that the open question is about.
     asks: Option<(Key, Key)>,
     /// The failed run that the user last let start over, for the words beside it.
     started_from: Option<Id>,
     bounds: Bounds<Pixels>,
-    _updates: Subscription,
+    _updates: [Subscription; 2],
 }
 
 impl Page for JobsPage {
@@ -85,6 +89,8 @@ impl Page for JobsPage {
             cx.notify();
         });
         let chosen = choice(state.read(cx));
+        let more = cx.new(|cx| MenuState::new(cx));
+        let menu = cx.observe(&more, |_, _, cx| cx.notify());
         Self {
             focus: cx.focus_handle().tab_stop(true),
             new_job: cx.focus_handle(),
@@ -96,10 +102,12 @@ impl Page for JobsPage {
             show_detail: chosen.1.is_some(),
             chosen,
             again: cx.new(|cx| DialogState::new(cx)),
+            more,
+            more_of: None,
             asks: None,
             started_from: None,
             bounds: Bounds::default(),
-            _updates: updates,
+            _updates: [updates, menu],
             state,
         }
     }
@@ -382,6 +390,9 @@ impl JobsPage {
             job_words::repeats(&info.job.schedule.repeat),
             runs,
         )
+        .when(info.job.mode() == Permission::FullAccess, |row| {
+            row.open_permission(Permission::FullAccess.name())
+        })
         .selected(chosen)
         .track_focus(&self.row_focus[&key])
         .on_click(cx.listener(move |page, _, window, cx| page.open_job(key.clone(), window, cx)));
@@ -433,9 +444,14 @@ impl JobsPage {
     /// The question goes away with its run, its job or this page. Otherwise a window
     /// that nobody sees would keep the keys of the app.
     fn check_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((job, run)) = &self.asks else { return };
         let state = self.state.read(cx);
         let shown = (state.tabs().tree.parts()).any(|part| part.active() == &Tab::Jobs);
+        let same = self.more_of == self.chosen.0;
+        if self.more.read(cx).is_open() && !(shown && same) {
+            self.more.update(cx, |menu, cx| menu.close(window, cx));
+        }
+        let Some((job, run)) = &self.asks else { return };
+        let state = self.state.read(cx);
         let failed = state
             .find_run(run)
             .is_some_and(|run| run.state == RunState::Failed);
@@ -565,6 +581,7 @@ impl Render for JobsPage {
             })
             .when(known && detail, |view| view.child(self.detail_pane(cx)))
             .children(self.again_overlay(cx))
+            .children(self.more_overlay(cx))
     }
 }
 

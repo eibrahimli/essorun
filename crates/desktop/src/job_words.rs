@@ -8,6 +8,7 @@ use crate::{
 use essorun_blocks::status::State;
 use essorun_core::{
     api::{Moment, Problem, RunInfo, RunState},
+    permission::Permission,
     schedule::{Day, Repeat, Schedule, Wrong},
 };
 use jiff::civil::Date;
@@ -218,6 +219,18 @@ pub fn run_length(run: &RunInfo, now: Moment) -> Option<String> {
         0 => "under 1 min".into(),
         _ => age(run.created, end),
     })
+}
+
+/// What an agent does in a permission mode, as `docs/ui.md` says it.
+pub fn explain(mode: Permission) -> &'static str {
+    match mode {
+        Permission::Ask => "It asks before risky steps",
+        Permission::AcceptEdits => {
+            "It changes files in its workspace without asking, and asks before other risky steps"
+        }
+        Permission::ApproveForMe => "A check of the agent answers its questions in your place",
+        Permission::FullAccess => "It never asks, and nothing keeps it inside its workspace",
+    }
 }
 
 /// A name for a job from its task: the first words of the first sentence.

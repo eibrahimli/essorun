@@ -635,6 +635,28 @@ fn the_same_days_in_another_order_are_no_change() {
 }
 
 #[test]
+fn the_usual_mode_is_the_same_with_and_without_its_name() {
+    use essorun_core::permission::Permission;
+
+    let app = Desktop::new();
+    let mut job = settings("Checks");
+    let key = app.job(&job, &[], &[]);
+    let draft = JobDraftKey::Edit(key.clone());
+    app.update(|state, cx| {
+        state.edit_job(key, Place::Current, cx);
+        let mut form = state.job_draft(&draft).unwrap().form.clone();
+        form.task = "Mine.".into();
+        state.set_job_form(&draft, form, cx);
+    });
+    job.permission = Some(Permission::Ask);
+    app.job(&job, &[], &[]);
+    app.read(|state| assert!(state.job_conflict(&draft).is_none()));
+    job.permission = Some(Permission::FullAccess);
+    app.job(&job, &[], &[]);
+    app.read(|state| assert!(state.job_conflict(&draft).is_some()));
+}
+
+#[test]
 fn the_hours_of_a_removed_job_begin_again_in_a_new_one() {
     let app = Desktop::new();
     let mut job = settings("Checks");

@@ -95,18 +95,25 @@ drawing!(run_again_commit, "job-run-again-commit", WHOLE, |app| {
     frames(app);
     click(app, "run-again-button");
 });
+drawing!(menu, "job-menu", WHOLE, |app| {
+    failed(app);
+    click(app, "job-more");
+});
 drawing!(delete, "job-delete", WHOLE, |app| {
     show(app, Planned::Packages, None);
+    click(app, "job-more");
     click(app, "job-delete");
 });
 drawing!(delete_warning, "job-delete-warning", WHOLE, |app| {
     show(app, Planned::Packages, None);
+    click(app, "job-more");
     click(app, "job-delete");
     click(app, "remove-here");
     click(app, "confirm-remove-job");
 });
 drawing!(deleted, "job-deleted", WHOLE, |app| {
     show(app, Planned::Packages, None);
+    click(app, "job-more");
     click(app, "job-delete");
     click(app, "confirm-remove-job");
 });

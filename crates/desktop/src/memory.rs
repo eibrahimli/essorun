@@ -9,6 +9,7 @@ use essorun_blocks::look::ThemePreference;
 use essorun_core::{
     api::{JobResult, JobSettings, Moment, NewSession, QueuedFile, QueuedMessage},
     id::Id,
+    permission::Permission,
     schedule::{Day, Repeat, Schedule, Wrong},
 };
 use futures::channel::oneshot;
@@ -298,6 +299,10 @@ pub struct JobForm {
     /// The machine, the agent and its settings.
     #[serde(deserialize_with = "lenient")]
     pub choices: NewSessionChoices,
+    /// The mode that the user chose for each agent, so that none gets it from
+    /// another one.
+    #[serde(deserialize_with = "lenient")]
+    pub permissions: BTreeMap<String, Permission>,
     #[serde(deserialize_with = "lenient")]
     pub when: When,
     /// `None` until the user decides.
@@ -318,6 +323,9 @@ impl JobForm {
                 agent: Some(job.agent.clone()),
                 settings: BTreeMap::from([(job.agent.clone(), job.settings.clone())]),
             },
+            permissions: (job.permission.iter())
+                .map(|mode| (job.agent.clone(), *mode))
+                .collect(),
             when: (&job.schedule).into(),
             check: Some(job.check),
             pull_request: job.result == JobResult::PullRequest,
@@ -767,6 +775,28 @@ mod tests {
         assert_eq!(draft.attempt, Some(attempt(Vec::new(), false)));
         assert!(draft.files.is_empty() && !draft.queue);
         assert!(read.take_backs.is_empty());
+    }
+
+    #[test]
+    fn a_form_from_before_the_permission_modes_keeps_its_text() {
+        let old = r#"{"task":"Look.","name":"Nightly","pull_request":true}"#;
+        let form: JobForm = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            (form.task.as_str(), form.name.as_str()),
+            ("Look.", "Nightly")
+        );
+        assert!(form.permissions.is_empty());
+        // A mode that this version does not know costs only the modes.
+        let new = r#"{"task":"Look.","permissions":{"codex":"somehow-new"}}"#;
+        let form: JobForm = serde_json::from_str(new).unwrap();
+        assert_eq!(form.task, "Look.");
+        assert!(form.permissions.is_empty());
+        let form = JobForm {
+            permissions: [("codex".into(), Permission::FullAccess)].into(),
+            ..form
+        };
+        let text = serde_json::to_string(&form).unwrap();
+        assert_eq!(serde_json::from_str::<JobForm>(&text).unwrap(), form);
     }
 
     fn job(repeat: Repeat) -> JobSettings {

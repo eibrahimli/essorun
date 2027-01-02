@@ -1141,7 +1141,7 @@ impl AppState {
                 let here = attempt.machine == key.machine && attempt.job.id == key.id;
                 let done = match draft.key {
                     JobDraftKey::New(_) => true,
-                    JobDraftKey::Edit(_) => attempt.job == job.info.job,
+                    JobDraftKey::Edit(_) => ordered(&attempt.job) == ordered(&job.info.job),
                 };
                 (here && done).then(|| (draft.key.clone(), attempt.clone()))
             })
@@ -1254,13 +1254,14 @@ impl AppState {
     }
 }
 
-/// The days of a job can come in any order.
+/// The days of a job can come in any order, and the usual mode needs no name.
 fn ordered(job: &JobSettings) -> JobSettings {
     let mut job = job.clone();
     if let Repeat::Days { days, .. } = &mut job.schedule.repeat {
         days.sort_by_key(|day| *day as u8);
         days.dedup();
     }
+    job.permission = Some(job.mode());
     job
 }
 

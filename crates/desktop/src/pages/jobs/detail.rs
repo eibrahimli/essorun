@@ -6,7 +6,8 @@ use essorun_blocks::{
     command_box::{CommandBox, Kind},
     fact_row::{FactRow, FactValue},
     list_row::{ListRow, Symbol},
-    look::{TextStyle, VisibleText, colours, text::Spacing},
+    look::{Icon, TextStyle, VisibleText, colours, text::Spacing},
+    menu::{Menu, MenuOverlay, MenuRow, MenuSide},
     notice::Notice,
     output_box::OutputBox,
     status::Status,
@@ -15,6 +16,7 @@ use essorun_blocks::{
 use essorun_core::{
     api::{JobResult, RunInfo, RunState},
     id::Id,
+    permission::Permission,
     schedule::Repeat,
 };
 use essorun_desktop::{
@@ -24,7 +26,7 @@ use essorun_desktop::{
     tabs::Place,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement,
+    AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement,
     IntoElement, ListAlignment, ListOffset, ListState, ParentElement, Pixels, Rgba, Role, Stateful,
     StatefulInteractiveElement, Styled, TestSupportExt as _, Window, base, div, list,
     prelude::FluentBuilder as _, px,
@@ -37,6 +39,25 @@ pub(super) const COLUMNS: f32 = 600.;
 const RUN: f32 = 32.;
 /// Below this, the buttons of a job stand under its name.
 const ONE_LINE: f32 = 520.;
+/// Below this, only the main button and the three dots fit beside each other.
+const ALL_BUTTONS: f32 = 316.;
+
+#[derive(Clone, Copy)]
+struct Can {
+    delete: bool,
+    edit: bool,
+    pause: bool,
+    run: bool,
+    paused: bool,
+}
+
+fn pause_or_resume(paused: bool) -> (&'static str, Icon) {
+    if paused {
+        ("Resume", Icon::Play)
+    } else {
+        ("Pause", Icon::Pause)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Item {
@@ -400,7 +421,7 @@ impl JobsPage {
                             ),
                     )
                     .child(
-                        self.buttons(key, machine, cx)
+                        self.buttons(key, machine, width, cx)
                             .when(!compact, |row| row.flex_none().mt(px(2.))),
                     ),
             )
@@ -419,53 +440,83 @@ impl JobsPage {
             )
     }
 
-    fn buttons(&self, key: &Key, machine: &Machine, cx: &Context<Self>) -> Div {
+    /// What the user can do with a job now.
+    fn can(&self, key: &Key, machine: &Machine, cx: &Context<Self>) -> Can {
         let state = self.state.read(cx);
-        let away = !machine.connected;
         let info = state.job(key).map(|job| &job.info);
-        let paused = info.is_some_and(|info| info.paused);
-        let busy = info.is_some_and(|info| info.active_run.is_some());
         let sending =
             |operation: Operation| state.operation(&operation) == Some(&Delivery::Sending);
-        let removing = sending(Operation::RemoveJob(key.clone()));
-        let (delete, pause, edit, run) = (key.clone(), key.clone(), key.clone(), key.clone());
+        let here = machine.connected;
+        let change = here && !sending(Operation::RemoveJob(key.clone()));
+        Can {
+            delete: here,
+            edit: change,
+            pause: change && !sending(Operation::PauseJob(key.clone())),
+            run: change
+                && info.is_some_and(|info| info.active_run.is_none())
+                && !sending(Operation::RunJob(key.clone())),
+            paused: info.is_some_and(|info| info.paused),
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        if let Some(key) = self.chosen.0.clone() {
+            self.state
+                .update(cx, |state, cx| state.pause_job(key, paused, cx));
+        }
+    }
+
+    fn edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(key) = self.chosen.0.clone() {
+            self.state
+                .update(cx, |state, cx| state.edit_job(key, Place::Current, cx));
+        }
+    }
+
+    fn buttons(&self, key: &Key, machine: &Machine, width: Pixels, cx: &Context<Self>) -> Div {
+        let can = self.can(key, machine, cx);
+        let (name, icon) = pause_or_resume(can.paused);
+        let run = key.clone();
+        let more = &self.more;
+        let dots = Button::new("job-more", "More actions")
+            .icon_only(Icon::More)
+            .open(more.read(cx).is_open())
+            .on_click(cx.listener(|page, _, window, cx| {
+                page.more_of.clone_from(&page.chosen.0);
+                page.more.update(cx, |menu, cx| {
+                    if menu.is_open() {
+                        menu.close(window, cx);
+                    } else {
+                        menu.open_below(MenuSide::Right, px(4.), window, cx);
+                    }
+                });
+            }));
         div()
             .flex()
-            .flex_wrap()
             .gap(px(8.))
-            .child(
-                Button::new("job-delete", "Delete")
-                    .disabled(away)
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        let key = delete.clone();
-                        page.state
-                            .update(cx, |state, cx| state.ask_remove_job(key, cx));
-                    })),
-            )
-            .child(
-                Button::new("job-pause", if paused { "Resume" } else { "Pause" })
-                    .disabled(away || removing || sending(Operation::PauseJob(key.clone())))
-                    .on_click(cx.listener(move |page, event, _, cx| {
-                        if once(event) {
-                            let key = pause.clone();
-                            page.state
-                                .update(cx, |state, cx| state.pause_job(key, !paused, cx));
-                        }
-                    })),
-            )
-            .child(
-                Button::new("job-edit", "Edit")
-                    .disabled(away || removing)
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        let key = edit.clone();
-                        page.state
-                            .update(cx, |state, cx| state.edit_job(key, Place::Current, cx));
-                    })),
-            )
+            .when(width >= px(ALL_BUTTONS), |row| {
+                row.child(
+                    Button::new("job-pause", name)
+                        .icon(icon)
+                        .disabled(!can.pause)
+                        .on_click(cx.listener(move |page, event, _, cx| {
+                            if once(event) {
+                                page.set_paused(!can.paused, cx);
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("job-edit", "Edit")
+                        .icon(Icon::Edit)
+                        .disabled(!can.edit)
+                        .on_click(cx.listener(|page, _, _, cx| page.edit(cx))),
+                )
+            })
             .child(
                 Button::new("job-run", "Run now")
+                    .icon(Icon::Play)
                     .main()
-                    .disabled(away || removing || busy || sending(Operation::RunJob(key.clone())))
+                    .disabled(!can.run)
                     .on_click(cx.listener(move |page, event, _, cx| {
                         if once(event) {
                             page.started_from = None;
@@ -474,6 +525,44 @@ impl JobsPage {
                         }
                     })),
             )
+            .child(more.read(cx).anchor(dots).flex_none())
+    }
+
+    /// The actions behind the three dots. A narrow part has all but one there.
+    pub(super) fn more_overlay(&self, cx: &Context<Self>) -> Option<MenuOverlay> {
+        let key = self.more_of.as_ref()?;
+        if !self.more.read(cx).is_open() || self.chosen.0.as_ref() != Some(key) {
+            return None;
+        }
+        let can = self.can(key, self.state.read(cx).machine(&key.machine)?, cx);
+        let row = |id, label: &'static str, icon, able: bool| {
+            MenuRow::new(id, label).icon(icon, 14.).disabled(!able)
+        };
+        let mut menu = Menu::new("job-menu", "Actions of this job", px(184.));
+        if self.detail_width() < px(ALL_BUTTONS) {
+            let (name, icon) = pause_or_resume(can.paused);
+            menu = menu
+                .row(
+                    row("job-pause", name, icon, can.pause).on_click(
+                        cx.listener(move |page, _, _, cx| page.set_paused(!can.paused, cx)),
+                    ),
+                )
+                .row(
+                    row("job-edit", "Edit", Icon::Edit, can.edit)
+                        .on_click(cx.listener(|page, _, _, cx| page.edit(cx))),
+                );
+        }
+        let delete = key.clone();
+        let menu = menu.row(
+            row("job-delete", "Delete…", Icon::Trash, can.delete).on_click(cx.listener(
+                move |page, _, _, cx| {
+                    let key = delete.clone();
+                    page.state
+                        .update(cx, |state, cx| state.ask_remove_job(key, cx));
+                },
+            )),
+        );
+        Some(menu.overlay(&self.more))
     }
 
     fn away(&self, machine: &Machine, cx: &Context<Self>) -> Option<Div> {
@@ -555,6 +644,11 @@ impl JobsPage {
             .child(text("job-when", "Runs", runs))
             .child(text("job-where", "Where", place))
             .child(text("job-agent", "Agent", agent))
+            .child(FactRow::new(
+                "job-permission",
+                "Permission",
+                FactValue::element(mode(job.mode(), words::agent(machine, &job.agent), cx)),
+            ))
             .children(check.map(|check| FactRow::new("job-check", "Check", check)))
             .child(text("job-result", "Result", result.into()))
     }
@@ -638,4 +732,30 @@ pub(super) fn line(
         .role(Role::Status)
         .aria_label(name)
         .test_support()
+}
+
+/// The permission mode with its lock. Full access is yellow and says what it means.
+fn mode(mode: Permission, agent: &str, cx: &App) -> impl IntoElement + use<> {
+    let c = colours(cx);
+    let free = mode == Permission::FullAccess;
+    let note = free.then(|| format!("{agent} never asks in this job."));
+    let label = match &note {
+        Some(note) => format!("{}. {note}", mode.name()),
+        None => mode.name().to_owned(),
+    };
+    let (icon, style, colour) = if free {
+        (Icon::Unlock, TextStyle::Text12Strong, c.needs_you_text)
+    } else {
+        (Icon::Lock, TextStyle::Text12, c.text)
+    };
+    div()
+        .id("job-mode")
+        .test_support()
+        .role(Role::Label)
+        .aria_label(label)
+        .flex()
+        .items_center()
+        .child(icon.at(14., colour).flex_none().ml(px(-2.)).mr(px(4.)))
+        .child(style.line(mode.name(), colour).flex_none())
+        .children(note.map(|note| TextStyle::Text12.line(note, c.text_faint).ml(px(9.))))
 }

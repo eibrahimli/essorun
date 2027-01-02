@@ -16,6 +16,7 @@ mod mac {
             RunState, SessionState,
         },
         id::Id,
+        permission::Permission,
         schedule::{Repeat, Schedule},
     };
     use essorun_desktop::{
@@ -393,15 +394,22 @@ mod mac {
                 },
                 result: JobResult::Commit,
                 check: false,
-                permission: None,
+                permission: Some(Permission::ApproveForMe),
             };
             state.save_job(key.clone(), Local::id(), job, cx);
             key
+        });
+        app.wait_for("the modes that the agents offer", |state| {
+            let status = state.machine(&Local::id()).unwrap().status.as_ref();
+            let codex = status.and_then(|all| all.agents.iter().find(|one| one.id == "codex"));
+            codex.is_some_and(|codex| codex.permissions.contains(&Permission::FullAccess))
         });
         let job = app.wait("the new job", |state| {
             (state.job_draft(&draft).is_none()).then_some(())?;
             assert_eq!(state.tabs().active_part().active(), &Tab::Jobs);
             let key = state.chosen_job()?.clone();
+            let saved = &state.job(&key)?.info.job;
+            assert_eq!(saved.permission, Some(Permission::ApproveForMe));
             state.job(&key)?.info.next.map(|_| key)
         });
 

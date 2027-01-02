@@ -18,6 +18,7 @@ pub struct Choice {
     name: Option<SharedString>,
     icon: Option<Icon>,
     strong: bool,
+    free: bool,
     open: bool,
     disabled: bool,
     click: Option<Click>,
@@ -31,6 +32,7 @@ impl Choice {
             name: None,
             icon: None,
             strong: false,
+            free: false,
             open: false,
             disabled: false,
             click: None,
@@ -51,6 +53,13 @@ impl Choice {
     /// Use the brighter border and stronger text.
     pub fn strong(mut self) -> Self {
         self.strong = true;
+        self
+    }
+
+    /// Full access is yellow. Nothing else uses this.
+    pub fn full_access(mut self) -> Self {
+        self.strong = true;
+        self.free = true;
         self
     }
 
@@ -82,7 +91,13 @@ impl RenderOnce for Choice {
         } else {
             TextStyle::Text12
         };
-        let text = if self.disabled { c.text_faint } else { c.text };
+        let text = if self.disabled {
+            c.text_faint
+        } else if self.free {
+            c.needs_you_text
+        } else {
+            c.text
+        };
         let edge = if self.disabled {
             c.line
         } else if self.strong {

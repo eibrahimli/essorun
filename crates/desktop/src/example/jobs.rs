@@ -12,6 +12,7 @@ use essorun_core::{
         RunInfo, RunState, SessionInfo, SessionState,
     },
     id::Id,
+    permission::offered,
     schedule::shown,
 };
 use std::collections::BTreeMap;
@@ -400,8 +401,14 @@ impl Machine {
         Reply::Job(info)
     }
 
-    fn change_job(&mut self, job: JobSettings, now: Moment) -> Reply {
+    fn change_job(&mut self, mut job: JobSettings, now: Moment) -> Reply {
         let id = job.id.clone();
+        if let Some(old) = self.job_mut(&id)
+            && job.permission.is_none()
+            && job.agent == old.job.agent
+        {
+            job.permission = old.job.permission;
+        }
         let problem = self.job_problem(&job);
         let Some(old) = self.job_mut(&id) else {
             return Reply::Problem(missing("job", id));
@@ -436,6 +443,19 @@ impl Machine {
         }
         if !AGENTS.iter().any(|(agent, _)| *agent == job.agent) {
             return Some(missing("agent", &job.agent));
+        }
+        let modes = offered(&job.agent);
+        if !modes.contains(&job.mode()) {
+            let agent = AGENTS.iter().find(|(id, _)| *id == job.agent);
+            let names: Vec<_> = modes.iter().map(|mode| mode.name()).collect();
+            return Some(Problem::NotApplied {
+                text: format!(
+                    "{} does not offer the permission mode \"{}\". It offers: {}",
+                    agent.map_or("", |(_, name)| name),
+                    job.mode().name(),
+                    names.join(", ")
+                ),
+            });
         }
         if job.settings.contains_key(MODE) {
             return Some(Problem::other(MODE_IS_FIXED));
@@ -706,6 +726,7 @@ mod tests {
     use essorun_core::{
         api::{Problem, Reply, Request, RunInfo, RunState},
         id::Id,
+        permission::Permission,
         schedule::{Repeat, Schedule},
     };
     use futures::executor::block_on;
@@ -771,6 +792,38 @@ mod tests {
             matches!(reply, Reply::Problem(Problem::NotFound { .. })),
             "{reply:?}"
         );
+    }
+
+    #[test]
+    fn a_job_keeps_its_mode_and_gets_only_one_that_its_agent_offers() {
+        let (_, example) = example();
+        let Reply::Jobs(jobs) = ask(&example, Request::Jobs) else {
+            panic!("jobs");
+        };
+        let job = jobs.into_iter().find(|job| job.job.id == key().id);
+        let mut job = job.unwrap().job;
+        assert_eq!(job.permission, Some(Permission::FullAccess));
+        job.permission = Some(Permission::AcceptEdits);
+        let Reply::Problem(refused) = ask(&example, Request::ChangeJob(job.clone())) else {
+            panic!("a refusal");
+        };
+        assert_eq!(
+            refused.to_string(),
+            "Codex does not offer the permission mode \"Accept edits\". It offers: Ask for \
+             approval, Approve for me, Full access"
+        );
+        // Who does not name the mode did not change it.
+        job.permission = None;
+        let Reply::Job(kept) = ask(&example, Request::ChangeJob(job.clone())) else {
+            panic!("a job");
+        };
+        assert_eq!(kept.job.permission, Some(Permission::FullAccess));
+        job.agent = "claude-code".into();
+        job.settings.clear();
+        let Reply::Job(other) = ask(&example, Request::ChangeJob(job)) else {
+            panic!("a job");
+        };
+        assert_eq!(other.job.mode(), Permission::AcceptEdits);
     }
 
     #[test]
