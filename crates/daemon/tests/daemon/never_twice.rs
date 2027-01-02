@@ -111,6 +111,60 @@ fn dies_after_the_answer_was_saved() {
     dies_at("done-saved", Expected::Finished);
 }
 
+#[test]
+fn a_follow_up_with_a_lost_reply_is_never_sent_twice() {
+    for (point, expected, sent) in [
+        ("before-sending", SessionState::Ready, 1),
+        ("sending-saved", SessionState::Interrupted, 0),
+        ("done-saved", SessionState::Ready, 1),
+    ] {
+        let mut machine = Machine::running();
+        let session = machine.start_session("say first");
+        machine.wait_for(&session, SessionState::Ready);
+        machine.stop();
+        machine.start_and_die_at(point);
+        machine.wait_until_answers();
+        let follow = Request::Say {
+            session: session.clone(),
+            id: Id::random(),
+            text: "write result.txt kept\nsay second".into(),
+            queue: false,
+            files: Vec::new(),
+        };
+        let line = serde_json::to_string(&follow).unwrap() + "\n";
+        machine.device().send(line.as_bytes());
+        machine.wait_until_dead();
+
+        machine.start();
+        let info = machine.wait_for(&session, expected);
+        assert_eq!(machine.ask(follow), Reply::Done, "{point}");
+        let story = machine.story(&session);
+        assert!(story.contains(&"text: first".into()), "{point}: {story:?}");
+        if expected == SessionState::Interrupted {
+            assert!(
+                story.join("\n").contains("not sent again"),
+                "{point}: {story:?}"
+            );
+            assert!(!info.workspace.join("result.txt").exists());
+        } else {
+            assert!(story.contains(&"text: second".into()), "{point}: {story:?}");
+            assert_eq!(
+                std::fs::read_to_string(info.workspace.join("result.txt")).unwrap(),
+                "kept\n"
+            );
+        }
+        // A later successful turn proves the restored connector was usable.
+        machine.say(&session, "say third");
+        machine.wait_for(&session, SessionState::Ready);
+        assert_eq!(
+            count(&machine, "write result.txt kept | say second"),
+            sent,
+            "{point}"
+        );
+        assert_eq!(count(&machine, "say third"), 1, "{point}");
+    }
+}
+
 /// The agent does not keep a conversation without a message, so there is
 /// nothing to continue. No message was sent, so a new one is fine.
 #[test]
