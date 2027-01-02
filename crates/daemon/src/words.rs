@@ -1,7 +1,10 @@
 //! Turns the words of `essorun_agent` into those of `essorun_core::api`, and
 //! keeps single texts at a size that a device can handle.
 
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use essorun_agent as agent;
 use essorun_core::{
@@ -207,6 +210,28 @@ pub const NO_HOST: &str = "a pull request needs a remote on GitHub, such as \
 /// For the agent, when the user goes on with a run that was interrupted.
 pub const GO_ON: &str = "You were stopped while you worked. Look at what is already done, and then \
     finish the task. Do not repeat what is done.";
+
+/// Essorun ended during a check. `place` is where the rest goes, and `stay` names files
+/// that cannot be put back.
+pub fn put_back(place: Option<&PathBuf>, stay: Option<&str>) -> String {
+    let mut text = String::from(
+        "Essorun ended during the check. Before the check runs again, Essorun puts the work of \
+         the agent back as it was.",
+    );
+    if let Some(place) = place {
+        text.push_str(&format!(
+            " Everything that is different now goes to the folder {}. It can come from the check \
+             or from you. The folder is deleted together with this session.",
+            place.display()
+        ));
+    }
+    if let Some(stay) = stay {
+        text.push_str(&format!(
+            " Essorun has no copy of these files, so they stay as they are now: {stay}."
+        ));
+    }
+    text
+}
 
 /// The most of the output of a check that the agent gets.
 const LONGEST_OUTPUT: usize = 8 * 1024;

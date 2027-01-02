@@ -12,7 +12,8 @@
 //! Every step is saved before it starts, together with the end of the step
 //! before it. When the daemon dies, the next one does the last saved step again:
 //!
-//! - **checking**: the check runs again with the same saved work.
+//! - **checking**: first put the work of the agent back, because the last check can have
+//!   changed it. Then the check runs again with the same saved work.
 //! - **committing**: first look whether the branch already has a commit with the
 //!   line `Essorun-Run: <id>`. Commit only when it is not there.
 //! - **pushing**: Git never sends the same commit twice. Then look whether there
@@ -34,12 +35,16 @@
 //! Its session becomes a normal one. The user can write to it, but nothing is
 //! checked, committed or pushed by itself any more.
 
-use std::{pin::pin, sync::Arc, time::Duration};
+use std::{
+    pin::pin,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use essorun_core::api::{JobResult, ProjectSettings, RunState, SessionState};
 use essorun_store::daemon::{Change, Details, Outcome, Run, RunChange, Target};
 use essorun_workspace::{
-    Error, LeftOut, PullRequest, Remote, RunCommitDifference, Workspace,
+    Error, LeftOut, Leftovers, PullRequest, Remote, RunCommitDifference, Workspace,
     fence::{Cache, Ended, Fence},
 };
 use tokio::sync::{Mutex, oneshot};
@@ -109,6 +114,7 @@ impl Session {
     pub(super) fn resume_work(
         &self,
         details: &Details,
+        for_agent: bool,
     ) -> impl Future<Output = Result<bool, String>> + use<> {
         let (hub, git, id) = (self.hub.clone(), self.git.clone(), self.id.clone());
         let details = details.clone();
@@ -118,7 +124,7 @@ impl Session {
                 let project = open_saved_project(&hub, &details.project, Needs::Nothing).await;
                 let project = project.map_err(|error| error.to_string())?;
                 let workspace = workspace_of(&details);
-                let resumed = hub.workspaces.resume_work(&project, &workspace);
+                let resumed = hub.workspaces.resume_work(&project, &workspace, for_agent);
                 resumed.await.map_err(|error| error.to_string())
             };
             hub.watched(&id, resume).await
@@ -163,7 +169,7 @@ impl Session {
         if repeating {
             return self.verify_repeated_check(&run, &details).await;
         }
-        let reused = self.resume_work(&details).await?;
+        let reused = self.resume_work(&details, false).await?;
         self.note_last_picture(reused);
         self.flush()
             .await
@@ -342,6 +348,113 @@ impl Session {
         let is_later = how.is_some() || state == RunState::Checking;
         step.again = is_later.then_some(state);
         Some((step, how))
+    }
+
+    /// When Essorun ended during the last check, the next one has to see the work as the
+    /// agent left it. The user hears where the rest goes before anything moves. With
+    /// `patient`, the session takes commands in the meantime.
+    async fn put_work_back(
+        &mut self,
+        details: &Details,
+        patient: bool,
+    ) -> Result<Result<(), String>, Break> {
+        let looks = self.find_leftovers(details);
+        let found = match patient {
+            true => self.patiently(looks).await?,
+            false => looks.await,
+        };
+        let leftovers = match found {
+            Ok(Some(leftovers)) => leftovers,
+            Ok(None) => return Ok(Ok(())),
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let place = self.hub.folders.set_aside(&self.id);
+        let stay = (!leftovers.stay.is_empty()).then(|| named_paths(&leftovers.stay));
+        let text = words::put_back(leftovers.moves.then_some(&place), stay.as_deref());
+        self.collector.push(notice(text));
+        self.flush().await?;
+        if patient {
+            self.settle_patiently().await?;
+        } else if !self.debts.is_empty() {
+            return Ok(Err("The history could not be saved".into()));
+        }
+        point("restore-told");
+        let restores = self.restore_work(details);
+        match patient {
+            true => self.patiently(restores).await,
+            false => Ok(restores.await),
+        }
+    }
+
+    fn find_leftovers(
+        &self,
+        details: &Details,
+    ) -> impl Future<Output = Result<Option<Leftovers>, String>> + use<> {
+        let (hub, git, id) = (self.hub.clone(), self.git.clone(), self.id.clone());
+        let (settings, workspace) = (details.project.clone(), workspace_of(details));
+        let looks = essorun_workspace::spawn(async move {
+            let _until_it_is_done = git.lock_owned().await;
+            let has_ended = !hub.old_programs_run.load(Ordering::Relaxed);
+            let look = async {
+                let project = open_saved_project(&hub, &settings, Needs::Nothing).await;
+                let project = project.map_err(|error| error.to_string())?;
+                let line = words::run_line(&id);
+                let found = match project.find_commit(&workspace, &line).await {
+                    // After the commit, no check runs any more.
+                    Ok(Some(_)) => Ok(None),
+                    Ok(None) => {
+                        let look = hub.workspaces.leftovers(&project, &workspace, has_ended);
+                        look.await
+                    }
+                    Err(error) => Err(error),
+                };
+                found.map_err(|error| error.to_string())
+            };
+            hub.watched(&id, look).await
+        });
+        async move {
+            looks
+                .await
+                .map_err(|_| "it was not carried out".to_owned())?
+        }
+    }
+
+    fn restore_work(&self, details: &Details) -> impl Future<Output = Result<(), String>> + use<> {
+        let (hub, git, id) = (self.hub.clone(), self.git.clone(), self.id.clone());
+        let (settings, workspace) = (details.project.clone(), workspace_of(details));
+        let restores = essorun_workspace::spawn(async move {
+            let _until_it_is_done = git.lock_owned().await;
+            let restore = async {
+                let project = open_saved_project(&hub, &settings, Needs::Nothing).await;
+                let project = project.map_err(|error| error.to_string())?;
+                let place = hub.folders.set_aside(&id);
+                let restored = hub.workspaces.restore_work(&project, &workspace, &place);
+                restored.await.map_err(|error| error.to_string())
+            };
+            hub.watched(&id, restore).await
+        });
+        async move {
+            restores
+                .await
+                .map_err(|_| "it was not carried out".to_owned())?
+        }
+    }
+
+    /// A check that was cut off too often does not run again by itself. The work comes back
+    /// all the same, before the user can change something.
+    pub(super) async fn put_back_recovered_work(&mut self) {
+        let run = self.look_up(|store, id| store.run(id)).await;
+        let is_checking =
+            |run: &Run| run.info.state == RunState::Checking && !run.can_repeat_check();
+        if !run.is_ok_and(|run| run.as_ref().is_some_and(is_checking)) {
+            return;
+        }
+        let Ok(details) = self.details().await else {
+            return;
+        };
+        if let Ok(Err(reason)) = self.put_work_back(&details, false).await {
+            self.collector.push(notice(not_put_back(&reason)));
+        }
     }
 
     /// Looks whether there is something to check. What the check itself writes is
@@ -552,6 +665,12 @@ impl Session {
                 return self.step(self.repeated_check_failed(reason)).await;
             }
         } else {
+            if let Err(reason) = self.put_work_back(&details, true).await? {
+                log::session(&self.id, "the work could not be put back after a restart");
+                let reason = not_put_back(&reason);
+                // The work stays closed, so that the next try puts it back.
+                return self.step(self.failed_at(RunState::Checking, reason)).await;
+            }
             match self.look_at_work(&details).await? {
                 Ok(Work::Something) => {}
                 Ok(Work::Nothing) => {
@@ -1089,6 +1208,11 @@ impl Session {
             log::store("the time of a run could not be saved", &error);
         }
     }
+}
+
+fn not_put_back(reason: &str) -> String {
+    let reason = words::sentence(reason);
+    format!("Essorun ended during the check and could not put the agent's work back. {reason}")
 }
 
 async fn reopen_paused_work(hub: &Hub, details: &Details) -> Result<(), String> {

@@ -1,5 +1,9 @@
 //! Keeps the pictures of a job in the Git folder of its worktree.
 
+mod restore;
+
+pub use restore::Leftovers;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -44,6 +48,8 @@ pub struct State {
 enum Phase {
     Open,
     Closed,
+    /// Essorun ended during the check, and nobody has put the work back yet.
+    MustRestore,
     ReopenFailed,
 }
 
@@ -65,6 +71,7 @@ impl Work<'_> {
         let phase = match fields.next() {
             Some(b"open") => Phase::Open,
             Some(b"closed") => Phase::Closed,
+            Some(b"must-restore") => Phase::MustRestore,
             Some(b"reopen-failed") => Phase::ReopenFailed,
             _ => return Err(invalid()),
         };
@@ -118,6 +125,7 @@ impl Work<'_> {
         let mode = match state.phase {
             Phase::Open => "open",
             Phase::Closed => "closed",
+            Phase::MustRestore => "must-restore",
             Phase::ReopenFailed => "reopen-failed",
         };
         write!(file, "{mode}\0{}\0{}\0", state.before.tree, state.tree)?;
@@ -237,7 +245,8 @@ impl Work<'_> {
 
     pub async fn begin(&self, after_setup: bool) -> Result<()> {
         let mut state = match self.load()? {
-            Some(state) if state.phase != Phase::Open => state,
+            // Work that has to come back first stays closed. Only an agent opens it.
+            Some(state) if matches!(state.phase, Phase::Closed | Phase::ReopenFailed) => state,
             None if after_setup => self.initial().await?,
             _ => return Ok(()),
         };
@@ -280,10 +289,19 @@ impl Work<'_> {
         incomplete.map_or(Ok(()), Err)
     }
 
-    pub async fn resume(&self) -> Result<bool> {
+    /// `for_agent` says that an agent works next. Otherwise it is the check, and work that
+    /// has to come back before it waits for that.
+    pub async fn resume(&self, for_agent: bool) -> Result<bool> {
         let Some(mut state) = self.load()? else {
             return Ok(false);
         };
+        if state.phase == Phase::MustRestore {
+            if !for_agent {
+                return Ok(false);
+            }
+            state.phase = Phase::Closed;
+            self.save(&state)?;
+        }
         if state.phase == Phase::Closed {
             let opened = self.begin(false).await;
             state = self.load()?.unwrap_or(state);
@@ -337,6 +355,7 @@ impl Work<'_> {
         state.touched.extend(edits.into_keys());
         state.before = now;
         state.phase = Phase::Closed;
+        self.save_folders(&state).await?;
         self.save(&state)?;
         Ok(state)
     }

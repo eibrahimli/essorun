@@ -2,7 +2,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{Arc, Mutex, PoisonError, Weak, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -74,6 +74,8 @@ pub struct Hub {
     pub boot: String,
     /// Things that the user should know until the daemon starts again.
     pub warnings: Mutex<Vec<String>>,
+    /// Programs of the last daemon may still run, for example an old check.
+    pub old_programs_run: AtomicBool,
     /// Becomes true when the daemon has to end.
     pub stopping: watch::Receiver<bool>,
 }

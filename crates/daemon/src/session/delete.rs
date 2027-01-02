@@ -43,6 +43,11 @@ pub async fn reason_against(hub: &Hub, details: &Details) -> Option<Problem> {
         Err(error) => return nobody_knows(error.to_string()),
     };
     let mut what = Vec::new();
+    // A change of the user can be in there.
+    let set_aside = hub.folders.set_aside(&info.id);
+    if set_aside.symlink_metadata().is_ok() {
+        what.push("files that Essorun moved out of the workspace".into());
+    }
     if unmerged.commits > 0 {
         what.push(number_of(unmerged.commits, "commit"));
     }
@@ -118,6 +123,7 @@ async fn remove_folders(hub: &Hub, details: &Details) -> Result<(), String> {
         Err(error) => return Err(error.to_string()),
     };
     removed.map_err(|error| error.to_string())?;
+    remove(&hub.folders.set_aside(&info.id)).await?;
     remove(&temp).await
 }
 

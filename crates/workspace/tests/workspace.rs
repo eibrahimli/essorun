@@ -565,7 +565,7 @@ async fn a_failed_reopen_keeps_hand_repairs_even_after_recovery() {
             if recovers {
                 let _ = project.begin_work(&workspace, false).await;
             }
-            let _ = project.resume_work(&workspace).await.unwrap();
+            let _ = project.resume_work(&workspace, true).await.unwrap();
             let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
             assert_eq!(
                 sample.git(&format!("diff --name-only HEAD {commit}")),
@@ -3008,6 +3008,219 @@ async fn what_the_user_commits_during_a_check_stays_in_the_commit() {
         assert_eq!(sample.git(&format!("show {commit}:shared")), "hand");
         assert_eq!(sample.git(&format!("show {commit}:setup-report")), "setup");
         assert_eq!(sample.git(&format!("show {commit}:check-report")), "check");
+    })
+    .await;
+}
+
+/// Everything in a folder, without the times.
+fn contents(folder: &Path) -> BTreeMap<PathBuf, String> {
+    let mut all = BTreeMap::new();
+    let mut waiting = vec![folder.to_owned()];
+    while let Some(next) = waiting.pop() {
+        for entry in fs::read_dir(next).unwrap() {
+            let path = entry.unwrap().path();
+            let data = path.symlink_metadata().unwrap();
+            let text = if data.is_dir() {
+                waiting.push(path.clone());
+                "folder".into()
+            } else if data.is_symlink() {
+                format!("link to {:?}", fs::read_link(&path).unwrap())
+            } else {
+                let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+                format!("{} {text}", data.mode() & 0o100 != 0)
+            };
+            all.insert(path.strip_prefix(folder).unwrap().to_owned(), text);
+        }
+    }
+    all
+}
+
+/// The check changes the workspace in every way that we know, and then it is cut off.
+async fn puts_the_work_back(sample: &Sample) {
+    let (project, workspace) = sample.workspace(&[".env"]).await;
+    let (folder, place) = (&workspace.folder, sample.folder.join("set-aside"));
+    let outside = sample.folder.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("deep"), "not yours\n").unwrap();
+    sh(
+        folder,
+        "echo setup > from-setup; mkdir data; echo old > data/cache",
+    );
+    project.begin_work(&workspace, true).await.unwrap();
+    sh(
+        folder,
+        "echo agent > file; echo agent > new; echo run > tool; chmod 755 tool; rm CLAUDE.md;
+         mkdir -p empty/inner gone/deep; echo deep > gone/deep/file; ln -s new link;
+         echo agent > 'with space'; mkdir swapped; echo swapped > swapped/file; echo f > turned",
+    );
+    // Before the first check there is nothing to do.
+    assert_eq!(project.leftovers(&workspace, true).await.unwrap(), None);
+    assert!(project.end_work(&workspace).await.unwrap());
+    let before = contents(folder);
+    let git = contents(&sample.project);
+
+    assert_eq!(project.leftovers(&workspace, true).await.unwrap(), None);
+    same(&contents(folder), &before);
+
+    sh(
+        folder,
+        &format!(
+            "echo check > file; rm new; chmod 644 tool; echo back > CLAUDE.md; rmdir empty/inner;
+             rm -r gone; ln -s {} gone; rm link; ln -s file link; echo check > 'with space';
+             rm -r swapped; echo file > swapped; rm turned; mkdir turned; echo x > turned/x;
+             mkdir test-db; echo db > test-db/file; echo check > data/made; echo more > report;
+             echo changed > from-setup; echo x > sub/another",
+            quoted(&outside)
+        ),
+    );
+    let found = project.leftovers(&workspace, true).await.unwrap().unwrap();
+    assert!(found.moves);
+    assert!(found.stay.is_empty(), "{:?}", found.stay);
+    project.restore_work(&workspace, &place).await.unwrap();
+    same(&contents(folder), &before);
+    assert_eq!(
+        fs::read_to_string(outside.join("deep")).unwrap(),
+        "not yours\n"
+    );
+    let moved = contents(&place.join("1"));
+    for (name, text) in [
+        ("file", "false check\n"),
+        ("turned/x", "false x\n"),
+        ("test-db/file", "false db\n"),
+        ("data/made", "false check\n"),
+        ("report", "false more\n"),
+        ("sub/another", "false x\n"),
+        ("swapped", "false file\n"),
+    ] {
+        assert_eq!(moved[Path::new(name)], text, "{name}");
+    }
+    assert!(moved[Path::new("gone")].starts_with("link to"));
+    assert_eq!(fs::read_dir(&place).unwrap().count(), 1);
+
+    assert_eq!(project.leftovers(&workspace, true).await.unwrap(), None);
+    project.restore_work(&workspace, &place).await.unwrap();
+    assert_eq!(fs::read_dir(&place).unwrap().count(), 1);
+
+    // The Git folder of the project has only more objects and our own notes.
+    let now = contents(&sample.project);
+    let is_ours = |path: &Path| {
+        let path = path.to_string_lossy();
+        path.contains(".git/objects") || path.contains("essorun-")
+    };
+    for (path, text) in &git {
+        assert!(is_ours(path) || now.get(path) == Some(text), "{path:?}");
+    }
+
+    // Nobody has the old content of an ignored file.
+    sh(folder, "echo changed > data/cache");
+    let found = project.leftovers(&workspace, true).await.unwrap().unwrap();
+    assert!(!found.moves);
+    assert_eq!(found.stay, [PathBuf::from("data/cache")]);
+    project.restore_work(&workspace, &place).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(folder.join("data/cache")).unwrap(),
+        "changed\n"
+    );
+
+    let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+    assert_eq!(sample.git(&format!("show {commit}:file")), "agent");
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn work_comes_back_after_a_check_that_was_cut_off() {
+    essorun_workspace::testing::without_fence(puts_the_work_back(&Sample::in_temp())).await;
+}
+
+#[tokio::test]
+async fn work_comes_back_in_the_fence_too() {
+    needs_fence!();
+    puts_the_work_back(&Sample::alone()).await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn nothing_changes_when_the_leftovers_cannot_be_moved() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let (folder, place) = (&workspace.folder, sample.folder.join("set-aside"));
+        sh(folder, "echo agent > file; echo agent > sub/file");
+        assert!(project.end_work(&workspace).await.unwrap());
+        sh(
+            folder,
+            "echo check > file; echo check > sub/file; mkdir made; chmod 555 sub",
+        );
+        let before = contents(folder);
+
+        let why = reason(project.leftovers(&workspace, false).await);
+        assert!(why.contains("may still run"), "{why}");
+        assert!(project.leftovers(&workspace, true).await.unwrap().is_some());
+        // "file" and "made" can move, but nobody may change the folder "sub".
+        let why = reason(project.restore_work(&workspace, &place).await);
+        assert!(
+            why.contains("Nothing in the workspace was changed"),
+            "{why}"
+        );
+        same(&contents(folder), &before);
+        assert!(!place.exists());
+
+        let memory = Path::new("/dev/shm");
+        let disk = |path: &Path| path.metadata().map(|data| data.dev()).ok();
+        if disk(memory).is_some_and(|other| Some(other) != disk(folder)) {
+            let other = tempfile::tempdir_in(memory).unwrap();
+            let place = other.path().join("set-aside");
+            let why = reason(project.restore_work(&workspace, &place).await);
+            assert!(why.contains("another disk"), "{why}");
+            same(&contents(folder), &before);
+            assert!(!place.exists());
+        } else {
+            common::not_tested("there is no second disk");
+        }
+
+        // Later it works.
+        sh(folder, "chmod 755 sub");
+        project.restore_work(&workspace, &place).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(folder.join("sub/file")).unwrap(),
+            "agent\n"
+        );
+        assert!(!folder.join("made").exists());
+        assert!(place.join("1/made").is_dir());
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_commit_by_hand_after_a_cut_off_check_stays() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let (folder, place) = (&workspace.folder, sample.folder.join("set-aside"));
+        sh(folder, "echo agent > good");
+        assert!(project.end_work(&workspace).await.unwrap());
+        sh(
+            folder,
+            "mkdir hand; echo hand > hand/file; echo hand > file; git add hand file;
+             git commit -qm hand; echo check > report;
+             dd if=/dev/zero of=large bs=1 count=0 seek=104857601 2>/dev/null",
+        );
+        let found = project.leftovers(&workspace, true).await.unwrap().unwrap();
+        assert!(found.moves && found.stay.is_empty());
+        project.restore_work(&workspace, &place).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(folder.join("hand/file")).unwrap(),
+            "hand\n"
+        );
+        assert_eq!(fs::read_to_string(folder.join("file")).unwrap(), "hand\n");
+        assert!(!folder.join("report").exists() && !folder.join("large").exists());
+        assert!(place.join("1/report").exists() && place.join("1/large").exists());
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only {commit}^ {commit}")),
+            "good"
+        );
     })
     .await;
 }

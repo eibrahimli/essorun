@@ -26,7 +26,7 @@ use crate::{
     remove_tree, retry_files,
     stage::{self, LeftOut, check_out, is_sparse, look, mark_submodules},
     to_the_end,
-    work::Work,
+    work::{Leftovers, Work},
 };
 
 /// Holds the name of the branch that was made for the workspace.
@@ -871,9 +871,29 @@ pub async fn begin_work(project: &Project, workspace: &Workspace, after_setup: b
     work(project, workspace, &own).begin(after_setup).await
 }
 
-pub async fn resume_work(project: &Project, workspace: &Workspace) -> Result<bool> {
+pub async fn resume_work(
+    project: &Project,
+    workspace: &Workspace,
+    for_agent: bool,
+) -> Result<bool> {
     let own = find(project, workspace)?;
-    work(project, workspace, &own).resume().await
+    work(project, workspace, &own).resume(for_agent).await
+}
+
+pub async fn leftovers(
+    project: &Project,
+    workspace: &Workspace,
+    check_has_ended: bool,
+) -> Result<Option<Leftovers>> {
+    let own = find(project, workspace)?;
+    work(project, workspace, &own)
+        .leftovers(check_has_ended)
+        .await
+}
+
+pub async fn restore_work(project: &Project, workspace: &Workspace, place: &Path) -> Result<()> {
+    let own = find(project, workspace)?;
+    work(project, workspace, &own).restore(place).await
 }
 
 pub async fn end_work(project: &Project, workspace: &Workspace) -> Result<bool> {

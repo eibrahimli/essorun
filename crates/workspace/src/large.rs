@@ -22,7 +22,11 @@ use crate::{
 
 const WHAT: &str = "save the changes";
 /// A pointer is never longer.
-const LONGEST: u64 = 1024;
+pub const LONGEST: u64 = 1024;
+
+pub fn is_pointer(text: &[u8]) -> bool {
+    Pointer::parse(text).is_some()
+}
 
 struct Pointer {
     /// SHA-256 of the content.

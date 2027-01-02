@@ -10,7 +10,7 @@ use std::{
 };
 
 use essorun_workspace::{
-    LeftOut, Project, Remote, Result, RunCommitDifference, Source, Unmerged, Workspace,
+    LeftOut, Leftovers, Project, Remote, Result, RunCommitDifference, Source, Unmerged, Workspace,
     fence::{Fence, Outcome},
 };
 use tokio::sync::{Mutex, oneshot};
@@ -87,8 +87,30 @@ pub trait Workspaces: Send + Sync {
         Box::pin(project.remember_retry_files(workspace, commit, initial))
     }
 
-    fn resume_work<'a>(&'a self, project: &'a Project, workspace: &'a Workspace)
-    -> Later<'a, bool>;
+    fn resume_work<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        for_agent: bool,
+    ) -> Later<'a, bool>;
+
+    fn leftovers<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        check_has_ended: bool,
+    ) -> Later<'a, Option<Leftovers>> {
+        Box::pin(project.leftovers(workspace, check_has_ended))
+    }
+
+    fn restore_work<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        place: &'a Path,
+    ) -> Later<'a, ()> {
+        Box::pin(project.restore_work(workspace, place))
+    }
 
     fn end_work<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, bool>;
 
@@ -154,8 +176,9 @@ impl Workspaces for RealWorkspaces {
         &'a self,
         project: &'a Project,
         workspace: &'a Workspace,
+        for_agent: bool,
     ) -> Later<'a, bool> {
-        Box::pin(project.resume_work(workspace))
+        Box::pin(project.resume_work(workspace, for_agent))
     }
 
     fn end_work<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, bool> {
