@@ -5,7 +5,10 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Mutex, PoisonError},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -81,6 +84,26 @@ pub struct Installed {
     pub connectors: PathBuf,
     /// The value of PATH that is used to find the agents and that they get.
     pub path: OsString,
+    pub version_wait: VersionWait,
+}
+
+/// How long a program may take to say its version.
+#[derive(Debug, Clone, Copy)]
+pub struct VersionWait {
+    /// Good agents took up to 29 seconds on a machine with little to do.
+    pub longest: Duration,
+    /// A program that hangs is asked again after this time, and nobody waits for
+    /// that. It must be longer than `longest`.
+    pub again: Duration,
+}
+
+impl Default for VersionWait {
+    fn default() -> Self {
+        Self {
+            longest: Duration::from_secs(60),
+            again: Duration::from_secs(10 * 60),
+        }
+    }
 }
 
 impl Installed {
@@ -91,6 +114,7 @@ impl Installed {
             node: find_on(&path, "node").ok(),
             connectors: connectors.into(),
             path,
+            version_wait: VersionWait::default(),
         })
     }
 
@@ -106,8 +130,8 @@ impl Installed {
             AgentKind::Codex | AgentKind::ClaudeCode => command.env.first().map(|(_, one)| one)?,
             _ => command.program.as_os_str(),
         };
-        version_problem(kind, &version(kind, Path::new(program)))
-            .or_else(|| crate::sandbox::problem(kind))
+        let version = version(kind, Path::new(program), self.version_wait);
+        version_problem(kind, &version).or_else(|| crate::sandbox::problem(kind))
     }
 
     pub fn command(&self, kind: AgentKind) -> Result<AgentCommand> {
@@ -169,7 +193,6 @@ fn oldest(kind: AgentKind) -> [u32; 3] {
 
 /// Antigravity CLI replaces itself in the background when it may.
 const NO_UPDATE: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
-const VERSION_LIMIT: Duration = Duration::from_secs(5);
 
 /// Finds the first text such as `0.180.0` in the answer to `--version`.
 fn read_version(text: &str) -> Option<[u32; 3]> {
@@ -181,38 +204,121 @@ fn read_version(text: &str) -> Option<[u32; 3]> {
         })
 }
 
+/// What we know about the version of a program, as long as its file is the same.
+enum Known {
+    /// It gave this good answer.
+    Good(String),
+    /// It hung when it was asked at this time.
+    Hangs(Instant),
+}
+
+static KNOWN: Mutex<BTreeMap<PathBuf, (FileMark, Known)>> = Mutex::new(BTreeMap::new());
+
 /// What a program says about its version. Some need many seconds for that, and the
 /// daemon asks every minute. So each one is asked once, until its file changes.
-/// Only a good answer is remembered: the user repairs a bad one and tries again.
-fn version(kind: AgentKind, program: &Path) -> String {
-    static KNOWN: Mutex<BTreeMap<PathBuf, (FileMark, String)>> = Mutex::new(BTreeMap::new());
-    let known = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+/// A bad answer is not remembered: the user repairs it and tries again.
+///
+/// Only the first caller waits for a program that hangs. Later ones hear at once
+/// that it did not answer, and it is asked again in the background now and then.
+fn version(kind: AgentKind, program: &Path, wait: VersionWait) -> String {
     let file = program.canonicalize().unwrap_or_else(|_| program.into());
     if kind == AgentKind::Gemini
         && let Some(version) = version_of_package(&file, "@google/gemini-cli")
     {
         return version;
     }
-    let mark = file_mark(&file);
-    if let Some((old, answer)) = known().get(&file)
-        && Some(*old) == mark
-    {
-        return answer.clone();
+    let question = Question {
+        kind,
+        program: program.into(),
+        mark: file_mark(&file),
+        file,
+        longest: wait.longest,
+        _counted: Counted::new(),
+    };
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    match known.get_mut(&question.file) {
+        Some((mark, now)) if Some(*mark) == question.mark => match now {
+            Known::Good(answer) => return answer.clone(),
+            Known::Hangs(asked) => {
+                if asked.elapsed() >= wait.again {
+                    // The others see that somebody asks already.
+                    *asked = Instant::now();
+                    // Without a new thread, it is tried again the next time.
+                    let thread = std::thread::Builder::new().name("version".into());
+                    let _ = thread.spawn(move || question.ask());
+                }
+                return String::new();
+            }
+        },
+        _ => {}
     }
-    let mut command = Command::new(program);
-    command
-        .arg("--version")
-        .env_clear()
-        .envs(clean_environment())
-        .env(NO_UPDATE, "true");
-    let answer =
-        crate::query::output_of(command, Instant::now() + VERSION_LIMIT).unwrap_or_default();
-    if let Some(mark) = mark
-        && version_problem(kind, &answer).is_none()
-    {
-        known().insert(file, (mark, answer.clone()));
+    drop(known);
+    question.ask()
+}
+
+struct Question {
+    kind: AgentKind,
+    program: PathBuf,
+    /// The same without links.
+    file: PathBuf,
+    mark: Option<FileMark>,
+    longest: Duration,
+    _counted: Counted,
+}
+
+impl Question {
+    fn ask(self) -> String {
+        let mut command = Command::new(&self.program);
+        command
+            .arg("--version")
+            .env_clear()
+            .envs(clean_environment())
+            .env(NO_UPDATE, "true");
+        let asked = Instant::now();
+        let end = asked + self.longest;
+        let answer = crate::query::output_of(command, end, &STOPPED).unwrap_or_default();
+        let found = if version_problem(self.kind, &answer).is_none() {
+            Some(Known::Good(answer.clone()))
+        } else {
+            (Instant::now() >= end).then_some(Known::Hangs(asked))
+        };
+        let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        match (self.mark, found) {
+            (Some(mark), Some(found)) => known.insert(self.file, (mark, found)),
+            _ => known.remove(&self.file),
+        };
+        answer
     }
-    answer
+}
+
+/// Becomes true at the end of the daemon.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+static ASKING: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts the questions, so that the end can wait for them.
+struct Counted;
+
+impl Counted {
+    fn new() -> Self {
+        ASKING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        ASKING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Ends the programs that were asked for their version and did not answer yet.
+/// Call this only at the end of the daemon: no program is asked after it.
+pub fn stop_version_checks() {
+    STOPPED.store(true, Ordering::SeqCst);
+    let end = Instant::now() + Duration::from_secs(1);
+    while ASKING.load(Ordering::SeqCst) > 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Its number, its size, and when it was changed. An installer can choose the
@@ -337,6 +443,7 @@ mod tests {
             node: Some("/bin/sh".into()),
             connectors: folder.path().into(),
             path: "/bin".into(),
+            version_wait: VersionWait::default(),
         };
         let error = installed.command(AgentKind::Codex).unwrap_err();
         assert!(matches!(error, Error::ConnectorMissing { .. }));
@@ -356,6 +463,7 @@ mod tests {
             node: None,
             connectors: folder.path().into(),
             path: folder.path().into(),
+            version_wait: VersionWait::default(),
         };
         for (kind, name, arg) in [
             (AgentKind::OpenCode, "opencode", "acp"),
@@ -373,25 +481,103 @@ mod tests {
         }
     }
 
+    /// A program that notes each time it is asked for its version.
+    struct Asked(tempfile::TempDir);
+
+    impl Asked {
+        fn new() -> Self {
+            Self(tempfile::tempdir().unwrap())
+        }
+
+        fn install(&self, answer: &str) {
+            let (new, asked) = (self.0.path().join("new"), self.0.path().join("asked"));
+            let text = format!("#!/bin/sh\necho $$ >> '{}'\n{answer}", asked.display());
+            // Another program writes it. A file that we have open ourselves can get
+            // into a program that another test starts, and is "busy" then.
+            let write = r#"printf %s "$1" > "$2" && chmod 700 "$2""#;
+            let mut shell = Command::new("/bin/sh");
+            shell.args(["-c", write, "sh", &text]).arg(&new);
+            assert!(shell.status().unwrap().success());
+            std::fs::rename(&new, self.program()).unwrap();
+        }
+
+        fn program(&self) -> PathBuf {
+            self.0.path().join("opencode")
+        }
+
+        fn ask(&self, wait: VersionWait) -> String {
+            let answer = version(AgentKind::OpenCode, &self.program(), wait);
+            answer.trim().to_owned()
+        }
+
+        fn times(&self) -> usize {
+            let asked = std::fs::read_to_string(self.0.path().join("asked"));
+            asked.unwrap_or_default().lines().count()
+        }
+    }
+
     #[test]
     fn a_program_is_asked_for_its_version_only_once() {
-        use std::os::unix::fs::PermissionsExt;
-        let folder = tempfile::tempdir().unwrap();
-        let (program, asked) = (folder.path().join("opencode"), folder.path().join("asked"));
-        let install = |version: &str| {
-            let text = format!("#!/bin/sh\necho x >> '{}'\necho {version}", asked.display());
-            let new = folder.path().join("new");
-            std::fs::write(&new, text).unwrap();
-            std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o700)).unwrap();
-            std::fs::rename(&new, &program).unwrap();
-        };
-        let ask = || version(AgentKind::OpenCode, &program).trim().to_owned();
-        let times = || std::fs::read_to_string(&asked).unwrap().lines().count();
-        install("9.0.1");
-        assert_eq!((ask(), ask(), times()), ("9.0.1".into(), "9.0.1".into(), 1));
+        let program = Asked::new();
+        let ask = || program.ask(VersionWait::default());
+        program.install("echo 9.0.1");
+        assert_eq!((ask(), ask()), ("9.0.1".into(), "9.0.1".into()));
+        assert_eq!(program.times(), 1);
         // An update counts at once, and a problem is never remembered.
-        install("0.0.1");
-        assert_eq!((ask(), ask(), times()), ("0.0.1".into(), "0.0.1".into(), 3));
+        program.install("echo 0.0.1");
+        assert_eq!((ask(), ask()), ("0.0.1".into(), "0.0.1".into()));
+        assert_eq!(program.times(), 3);
+    }
+
+    #[test]
+    fn only_the_first_one_waits_for_a_program_that_hangs() {
+        let program = Asked::new();
+        let wait = |again| VersionWait {
+            longest: Duration::from_secs(1),
+            again,
+        };
+        let later = wait(Duration::from_secs(600));
+        let now = wait(Duration::from_millis(300));
+        let at_once = |wait| {
+            let start = Instant::now();
+            assert_eq!(program.ask(wait), "");
+            let took = start.elapsed();
+            assert!(took < Duration::from_millis(900), "it took {took:?}");
+        };
+        let until = |what: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !what() {
+                assert!(Instant::now() < end, "it did not happen");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let good = program.0.path().join("good");
+        program.install(&format!(
+            "[ -e '{}' ] && echo 9.0.1 && exit; exec /bin/sleep 300",
+            good.display()
+        ));
+        let start = Instant::now();
+        assert_eq!(program.ask(later), "");
+        assert!(start.elapsed() >= later.longest);
+        (0..5).for_each(|_| at_once(later));
+        assert_eq!(program.times(), 1);
+
+        // It is asked again in the background, and never twice at the same time.
+        at_once(now);
+        (0..5).for_each(|_| at_once(later));
+        until(&|| program.times() == 2);
+        // It works again, without a change of its file.
+        std::fs::write(good, "").unwrap();
+        until(&|| program.ask(now) == "9.0.1");
+        let times = program.times();
+        assert_eq!(program.ask(now), "9.0.1");
+        assert_eq!(program.times(), times);
+
+        // The user repairs it, so it is asked at once.
+        program.install("exec /bin/sleep 300");
+        assert_eq!(program.ask(later), "");
+        program.install("echo 9.0.2");
+        assert_eq!(program.ask(VersionWait::default()), "9.0.2");
     }
 
     /// Gemini CLI needs half a minute for its version on a busy machine.
@@ -408,9 +594,15 @@ mod tests {
         std::os::unix::fs::symlink(&program, &link).unwrap();
         let write = |text: &str| std::fs::write(package.join("package.json"), text).unwrap();
         write(r#"{"name": "@google/gemini-cli", "version": "0.74.1"}"#);
-        assert_eq!(version(AgentKind::Gemini, &link), "0.74.1");
+        assert_eq!(
+            version(AgentKind::Gemini, &link, VersionWait::default()),
+            "0.74.1"
+        );
         write(r#"{"name": "something-else", "version": "9.9.9"}"#);
-        assert_eq!(version(AgentKind::Gemini, &link), "");
+        assert_eq!(
+            version(AgentKind::Gemini, &link, VersionWait::default()),
+            ""
+        );
     }
 
     #[test]

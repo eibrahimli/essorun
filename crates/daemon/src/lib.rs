@@ -110,10 +110,10 @@ struct Parts {
 }
 
 impl Parts {
-    fn real(folders: &Folders) -> Self {
+    fn real(folders: &Folders, limits: Limits) -> Self {
         Self {
-            limits: Limits::default(),
-            agents: Arc::new(InstalledAgents::new(folders.connectors())),
+            agents: Arc::new(InstalledAgents::new(folders.connectors(), limits.version)),
+            limits,
             workspaces: Arc::new(RealWorkspaces),
             clock: Arc::new(RealClock),
         }
@@ -121,9 +121,12 @@ impl Parts {
 
     #[cfg(debug_assertions)]
     fn find(folders: &Folders) -> Self {
-        let mut parts = Self::real(folders);
+        let mut limits = Limits::default();
         if let Some(settings) = testing::settings() {
-            settings.change(&mut parts.limits);
+            settings.change(&mut limits);
+        }
+        let mut parts = Self::real(folders, limits);
+        if let Some(settings) = testing::settings() {
             if !settings.agent.is_empty() {
                 parts.agents = Arc::new(testing::FakeAgents(settings.clone()));
             }
@@ -139,7 +142,7 @@ impl Parts {
 
     #[cfg(not(debug_assertions))]
     fn find(folders: &Folders) -> Self {
-        Self::real(folders)
+        Self::real(folders, Limits::default())
     }
 }
 
@@ -164,6 +167,8 @@ pub fn run_until_stopped() -> ExitCode {
             // In a task of its own, so that a fault in it is only an error here.
             let ended = runtime.block_on(async { tokio::spawn(run()).await });
             let ended = ended.unwrap_or(Err(Error::Fault));
+            // A program that hangs must not stay behind.
+            essorun_agent::stop_version_checks();
             runtime.shutdown_timeout(LAST_WAIT);
             ended.map_err(|error| error.to_string())
         }
@@ -196,6 +201,7 @@ async fn run() -> Result<(), Error> {
         warnings: Mutex::default(),
         boot: leftovers::this_boot(),
         agents: parts.agents,
+        agent_checks: Default::default(),
         workspaces: parts.workspaces,
         clock: parts.clock,
         jobs_changed: Notify::new(),

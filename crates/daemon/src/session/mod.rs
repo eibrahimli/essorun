@@ -1075,6 +1075,9 @@ impl Session {
 
     /// It counts from the next message on, because `send_waiting` opens the agent
     /// again when it has another mode.
+    ///
+    /// The note for the history is saved in the same step as the mode. So it is
+    /// there when the device gets its answer, and it is there only once.
     async fn change_permission(&mut self, permission: Permission, by_phone: bool) -> Reply {
         let before = match self.look_up(|store, id| store.session(id)).await {
             Ok(Some(info)) => info,
@@ -1084,20 +1087,34 @@ impl Session {
         if let Err(refused) = permission::check(&before.agent, permission) {
             return problem(refused);
         }
+        // What the agent said before, and then the note.
+        let (mut said, mut note) = (Vec::new(), None);
+        if before.permission != Some(permission) {
+            // The last try to save these failed a moment ago, and the note has its
+            // place behind them.
+            if !self.debts.is_empty() {
+                return problem(Problem::other(essorun_store::Error::Full));
+            }
+            said = self.collector.take();
+            note = Some(notice(words::new_mode(permission)));
+        }
         let id = self.id.clone();
-        let saved = self
-            .hub
-            .database
-            .change(move |store| store.set_permission(&id, permission, by_phone, Moment::now()));
+        let items: Vec<_> = said.iter().cloned().chain(note).collect();
+        let saved = self.hub.database.change(move |store| {
+            #[cfg(debug_assertions)]
+            crate::testing::full_at("permission")?;
+            store.set_permission(&id, permission, by_phone, &items, Moment::now())
+        });
         match saved.await {
             Ok(info) => {
-                if before.permission != Some(permission) {
-                    self.collector.push(notice(words::new_mode(permission)));
-                }
                 self.hub.news.tell(&self.id);
                 Reply::Session(info)
             }
-            Err(error) => problem(Problem::other(error)),
+            Err(error) => {
+                // What the agent said is still to be saved.
+                said.into_iter().for_each(|item| self.collector.push(item));
+                problem(Problem::other(error))
+            }
         }
     }
 

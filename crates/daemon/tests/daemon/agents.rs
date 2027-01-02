@@ -207,15 +207,33 @@ fn version_script(machine: &Machine, program: &str, script: &str) {
     std::fs::set_permissions(file, PermissionsExt::from_mode(0o700)).unwrap();
 }
 
+/// Writes its number down at each start, and hangs.
+fn hang(machine: &Machine, program: &str) {
+    let home = machine.home().display();
+    let script = format!("cd '{home}'; echo $$ >> hanging; exec /bin/sleep 300");
+    version_script(machine, program, &script);
+}
+
+/// The number of each program that was started and hangs, the first one first.
+fn hanging(machine: &Machine) -> Vec<i32> {
+    let text = std::fs::read_to_string(machine.home().join("hanging")).unwrap_or_default();
+    text.lines().map(|line| line.parse().unwrap()).collect()
+}
+
+fn problem_of(reply: Reply, id: &str) -> String {
+    let Reply::Status(status) = reply else {
+        panic!("{reply:?}")
+    };
+    let agent = status.agents.into_iter().find(|one| one.id == id);
+    agent.unwrap().problem.unwrap_or_default()
+}
+
 #[test]
 fn a_hanging_version_does_not_block_status_or_other_version_checks() {
     let mut machine = version_machine();
+    machine.settings["limits"] = json!({ "version": 4000 });
+    hang(&machine, "codex");
     let home = machine.home().display();
-    version_script(
-        &machine,
-        "codex",
-        &format!("cd '{home}'; echo $$ > hanging; exec /bin/sleep 20"),
-    );
     version_script(
         &machine,
         "opencode",
@@ -225,26 +243,51 @@ fn a_hanging_version_does_not_block_status_or_other_version_checks() {
         ),
     );
     machine.start();
+    // More than the daemon has threads for. They share one check.
+    std::thread::scope(|scope| {
+        let ask = || machine.ask(Request::Status);
+        let all: Vec<_> = (0..10).map(|_| scope.spawn(ask)).collect();
+        for reply in all {
+            let reply = reply.join().unwrap();
+            assert!(problem_of(reply.clone(), "codex").contains("which version"));
+            // This fake only gives its version while the first program is still alive.
+            let opencode = problem_of(reply, "opencode");
+            assert!(opencode.contains("too old"), "{opencode}");
+        }
+    });
+    let pids = hanging(&machine);
+    assert_eq!(pids.len(), 1, "it was started more than once");
+    assert!(!crate::machine::alive(pids[0]));
+
+    // Nobody waits for it again.
     let began = Instant::now();
-    let Reply::Status(status) = machine.ask(Request::Status) else {
-        panic!("no status")
-    };
-    assert!(began.elapsed() < Duration::from_secs(12));
-    let problem = |id| {
-        status
-            .agents
-            .iter()
-            .find(|one| one.id == id)
-            .unwrap()
-            .problem
-            .as_deref()
-            .unwrap()
-    };
-    assert!(problem("codex").contains("which version"));
-    // This fake only gives its version while the first program is still alive.
-    assert!(problem("opencode").contains("too old"), "{status:?}");
-    let pid = std::fs::read_to_string(machine.home().join("hanging")).unwrap();
-    assert!(!crate::machine::alive(pid.trim().parse().unwrap()));
+    let codex = problem_of(machine.ask(Request::Status), "codex");
+    assert!(codex.contains("which version"), "{codex}");
+    assert!(began.elapsed() < Duration::from_secs(3));
+    assert_eq!(hanging(&machine), pids);
+
+    // The user repairs it.
+    version_script(&machine, "codex", "echo codex-cli 0.100.0");
+    eventually("the repaired program is asked", || {
+        let codex = problem_of(machine.ask(Request::Status), "codex");
+        codex.contains("too old").then_some(())
+    });
+}
+
+#[test]
+fn a_hanging_version_check_ends_with_the_daemon() {
+    let mut machine = version_machine();
+    hang(&machine, "codex");
+    machine.start();
+    let mut device = machine.device();
+    device.send(b"\"status\"\n");
+    let pid = eventually("it hangs", || hanging(&machine).first().copied());
+    let (ended, took) = machine.stop();
+    assert!(
+        ended.success() && took < Duration::from_secs(10),
+        "{took:?}"
+    );
+    assert!(!crate::machine::alive(pid));
 }
 
 /// Some agents run several tools at once, and each one can need permission.

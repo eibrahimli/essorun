@@ -135,6 +135,69 @@ fn a_change_while_the_agent_works_counts_from_the_next_message_on() {
     assert_eq!(machine.messages().len(), 2);
 }
 
+/// The notes about a changed mode, and how many lines stand before the first one.
+fn mode_notes(machine: &Machine, session: &Id) -> (Vec<String>, usize) {
+    let story = machine.story(session);
+    let is_note = |line: &String| line.contains("permission mode is now");
+    let before = story.iter().take_while(|line| !is_note(line)).count();
+    (story.into_iter().filter(is_note).collect(), before)
+}
+
+/// Nothing else saves the history in time here, and the daemon dies at once.
+#[test]
+fn the_note_about_a_new_mode_is_saved_before_the_answer() {
+    let mut machine = Machine::with_limits(json!({ "collect": 600_000 }));
+    let session = machine.start_session("say hi");
+    machine.wait_for(&session, SessionState::Ready);
+    has_changed(&machine, &session, Permission::FullAccess);
+    machine.kill();
+    machine.start();
+    let (notes, _) = mode_notes(&machine, &session);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("Full access"), "{notes:?}");
+    has_changed(&machine, &session, Permission::FullAccess);
+    has_changed(&machine, &session, Permission::Ask);
+    let (notes, _) = mode_notes(&machine, &session);
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    machine.restart();
+    assert_eq!(mode_notes(&machine, &session).0, notes);
+}
+
+/// What the agent said before stays before the note, and nothing is lost when the
+/// disk does not take the change.
+#[test]
+fn a_new_mode_during_the_work_is_noted_once_and_in_order() {
+    let mut machine = Machine::new();
+    let gate = machine.home().join("disk-full");
+    machine.settings["full_disk_gate"] = json!(gate);
+    machine.settings["limits"] = json!({ "collect": 600_000 });
+    machine.start();
+    machine.add_project();
+    let session = machine.start_session("say one\nwait 3000\nsay two");
+    eventually("the agent works", || {
+        (machine.messages().len() == 1).then_some(())
+    });
+    // The first word is with the daemon by then.
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    std::fs::write(&gate, "permission").unwrap();
+    let reply = machine.ask(change(&session, Permission::FullAccess));
+    assert!(matches!(reply, Reply::Problem(_)), "{reply:?}");
+    assert_eq!(machine.info(&session).permission, Some(Permission::Ask));
+    assert!(mode_notes(&machine, &session).0.is_empty());
+
+    std::fs::remove_file(&gate).unwrap();
+    has_changed(&machine, &session, Permission::FullAccess);
+    let (notes, before) = mode_notes(&machine, &session);
+    assert_eq!(notes.len(), 1);
+    let story = machine.story(&session);
+    assert_eq!(story[before - 1], "text: one", "{story:#?}");
+    assert_eq!(story.len(), before + 1, "{story:#?}");
+    machine.wait_for(&session, SessionState::Ready);
+    let story = machine.story(&session);
+    assert_eq!(story[before + 1], "text: two", "{story:#?}");
+    assert_eq!(mode_notes(&machine, &session).0.len(), 1);
+}
+
 /// The user changes the mode while the agent is being opened.
 #[test]
 fn no_message_goes_to_an_agent_with_the_old_mode() {

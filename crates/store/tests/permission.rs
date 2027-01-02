@@ -1,7 +1,7 @@
 //! What an agent may do is saved with each session and job, and who chose it.
 
 use essorun_core::{
-    api::{JobResult, JobSettings, Moment, NewSession, ProjectSettings},
+    api::{Item, JobResult, JobSettings, Moment, NewSession, ProjectSettings},
     id::Id,
     permission::Permission,
 };
@@ -90,16 +90,20 @@ fn a_session_keeps_its_mode_and_every_change_of_it() {
 
     let new = new_session(None);
     store.start(&new, &planned(false), Moment(1)).unwrap();
-    for (permission, by_phone) in [
+    let note = [Item::Notice {
+        text: "another mode".into(),
+    }];
+    let newest = store.session(&new.id).unwrap().unwrap().newest;
+    for (number, (permission, by_phone)) in (newest + 1..).zip([
         (Permission::FullAccess, true),
         (Permission::FullAccess, false),
         (Permission::Ask, true),
-    ] {
+    ]) {
         let info = store
-            .set_permission(&new.id, permission, by_phone, Moment(2))
+            .set_permission(&new.id, permission, by_phone, &note, Moment(2))
             .unwrap();
         assert_eq!(info.permission, Some(permission));
-        assert_eq!(info.changed, Moment(2));
+        assert_eq!((info.changed, info.newest), (Moment(2), number));
         drop(store);
         store = open(&folder);
         assert_eq!(saved(&store, &new.id), (permission, by_phone));

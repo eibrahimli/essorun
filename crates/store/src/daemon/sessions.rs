@@ -318,15 +318,18 @@ impl DaemonStore {
     }
 
     /// What the agent may do from its next message on. `by_phone`: a phone chose it.
+    /// The history gets these pieces together with it.
     pub fn set_permission(
         &mut self,
         session: &Id,
         permission: Permission,
         by_phone: bool,
+        items: &[Item],
         at: Moment,
     ) -> Result<SessionInfo> {
         self.change(Safety::OnDisk, |db| {
             let key = known_key(db, session)?;
+            history::append(db, key, items, at)?;
             let sql = "UPDATE sessions SET permission = ?, permission_by_phone = ?, changed = ?
                 WHERE key = ?";
             db.execute(sql, params![permission.word(), by_phone, at.0, key])?;

@@ -11,7 +11,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, sleep},
     time::{Duration, Instant},
 };
@@ -30,18 +33,23 @@ const LONGEST_KILL: Duration = Duration::from_millis(200);
 /// How often we look whether the helpers that were put aside have ended. Also
 /// the first pause before the same question is asked again.
 const PAUSE: Duration = Duration::from_secs(1);
+/// How often we look whether the answer is still wanted.
+const LOOK: Duration = Duration::from_millis(100);
 
 /// A lost or late answer gives no evidence about the programs. A completed
 /// lsof can return useful output even if some of the requested files are gone.
 pub fn output(program: impl AsRef<Path>, args: &[&str], end: Instant) -> Option<String> {
     let mut command = Command::new(program.as_ref());
     command.args(args).env("LC_ALL", "C");
-    output_of(command, end)
+    static NEVER: AtomicBool = AtomicBool::new(false);
+    output_of(command, end, &NEVER)
 }
 
-pub fn output_of(command: Command, end: Instant) -> Option<String> {
+/// As soon as `stopped` is true, nobody wants the answer any more. Then the helper
+/// is killed as at the end of its time.
+pub fn output_of(command: Command, end: Instant, stopped: &AtomicBool) -> Option<String> {
     static HELPERS: Helpers = Helpers::new(has_ended);
-    HELPERS.output_with_socket(command, end, UnixStream::pair)
+    HELPERS.output_with_socket(command, end, stopped, UnixStream::pair)
 }
 
 /// Also collects it, so that no zombie is left.
@@ -86,13 +94,14 @@ impl Helpers {
     fn output(&'static self, program: &Path, args: &[&str], end: Instant) -> Option<String> {
         let mut command = Command::new(program);
         command.args(args).env("LC_ALL", "C");
-        self.output_with_socket(command, end, UnixStream::pair)
+        self.output_with_socket(command, end, &AtomicBool::new(false), UnixStream::pair)
     }
 
     fn output_with_socket(
         &'static self,
         mut command: Command,
         end: Instant,
+        stopped: &AtomicBool,
         socket: impl FnOnce() -> std::io::Result<(UnixStream, UnixStream)>,
     ) -> Option<String> {
         let program = PathBuf::from(command.get_program());
@@ -102,7 +111,8 @@ impl Helpers {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        if Instant::now() >= end || !self.may_ask(&program, &question) {
+        let is_over = || Instant::now() >= end || stopped.load(Ordering::SeqCst);
+        if is_over() || !self.may_ask(&program, &question) {
             return None;
         }
         let (mut read, write) = socket().ok()?;
@@ -119,7 +129,7 @@ impl Helpers {
         let mut answer = Vec::new();
         let mut bytes = [0; 32 * 1024];
         let mut eof = false;
-        while Instant::now() < end {
+        while !is_over() {
             if eof {
                 match child.try_wait() {
                     Ok(Some(status)) => {
@@ -137,7 +147,7 @@ impl Helpers {
                     Err(error) if error.kind() == ErrorKind::Interrupted => {}
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {
                         let mut fds = [PollFd::new(read.as_fd(), PollFlags::POLLIN)];
-                        let remaining = end.saturating_duration_since(Instant::now());
+                        let remaining = end.saturating_duration_since(Instant::now()).min(LOOK);
                         let timeout = PollTimeout::try_from(remaining).unwrap_or(PollTimeout::MAX);
                         // Read again on hangup too. The writer can close with
                         // data still in the socket.
@@ -219,10 +229,7 @@ impl Helpers {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        sync::atomic::{AtomicBool, Ordering::SeqCst},
-    };
+    use std::{fs, sync::atomic::Ordering::SeqCst};
 
     use nix::sys::signal::kill;
 
@@ -244,7 +251,8 @@ mod tests {
         let start = Instant::now();
         let mut command = Command::new("/usr/bin/perl");
         command.args(["-e", writer]);
-        let answer = HELPERS.output_with_socket(command, start + Duration::from_secs(2), || {
+        let end = start + Duration::from_secs(2);
+        let answer = HELPERS.output_with_socket(command, end, &AtomicBool::new(false), || {
             let (read, write) = UnixStream::pair()?;
             setsockopt(&write, SndBuf, &1024)?;
             Ok((read, write))
@@ -254,6 +262,36 @@ mod tests {
         assert_eq!(answer.len(), 1024 * 1024);
         assert!(answer.bytes().all(|byte| byte == 0));
         assert!(took < Duration::from_millis(1500), "reading took {took:?}");
+    }
+
+    #[test]
+    fn a_helper_is_killed_when_nobody_wants_its_answer_any_more() {
+        static STOPPED: AtomicBool = AtomicBool::new(false);
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("pid");
+        let hang = || {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", HANG, "sh"]).arg(&file);
+            output_of(command, Instant::now() + 30 * PAUSE, &STOPPED)
+        };
+        let start = Instant::now();
+        thread::scope(|scope| {
+            let answer = scope.spawn(hang);
+            while fs::read_to_string(&file).unwrap_or_default().is_empty() {
+                assert!(start.elapsed() < 20 * PAUSE, "it was not started");
+                sleep(Duration::from_millis(5));
+            }
+            STOPPED.store(true, SeqCst);
+            assert_eq!(answer.join().unwrap(), None);
+        });
+        assert!(start.elapsed() < 25 * PAUSE);
+        let pid = fs::read_to_string(&file).unwrap();
+        let pid = Pid::from_raw(pid.trim().parse().unwrap());
+        assert_eq!(kill(pid, None), Err(Errno::ESRCH));
+        // And no other one is started.
+        fs::remove_file(&file).unwrap();
+        assert_eq!(hang(), None);
+        assert!(!file.exists());
     }
 
     /// Lets go of the helpers after some seconds, so that a test which waits for
