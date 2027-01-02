@@ -6,7 +6,6 @@ mod tests;
 mod view;
 mod when;
 
-use self::when::Next;
 use super::{
     Caption, Page,
     new_session::{
@@ -26,7 +25,7 @@ use essorun_blocks::{
 use essorun_core::{
     api::{JobSettings, Moment},
     id::Id,
-    schedule::{Day, Schedule, Wrong},
+    schedule::{Day, Wrong},
 };
 use essorun_desktop::{
     daemon::{Job, Key, MachineId},
@@ -109,7 +108,7 @@ struct Plan<'a> {
     choices: Choices<'a>,
     /// The check command of the project on the chosen machine.
     command: Option<&'a str>,
-    when: Result<(Schedule, Next), Wrong>,
+    when: Result<when::Plan, Wrong>,
     /// A request waits for its answer, or got none.
     held: bool,
     /// What goes to which machine. `None` while something is missing or wrong.
@@ -175,7 +174,10 @@ impl Page for JobFormPage {
                 page.written(event, |when| &mut when.date, cx)
             }),
             cx.subscribe(&time, |page, _, event, cx| {
-                page.written(event, |when| &mut when.time, cx)
+                page.written(event, |when| &mut when.time, cx);
+                if let FieldEvent::Blur(_) = event {
+                    page.complete_time(cx);
+                }
             }),
             cx.subscribe(&hours, |page, _, event, cx| {
                 page.written(event, |when| &mut when.every, cx)
@@ -190,6 +192,7 @@ impl Page for JobFormPage {
         let discard = cx.new(|cx| DialogState::new(cx));
         subscriptions.push(cx.observe(&discard, |_, _, cx| cx.notify()));
         cx.defer_in(window, |page, window, cx| {
+            page.state.update(cx, |state, cx| state.follow_zone(cx));
             page.ask(cx);
             page.sync(window, cx);
         });
@@ -323,7 +326,8 @@ impl JobFormPage {
     ) {
         match change {
             Change::Catalogue => self.ask(cx),
-            Change::JobDraft(key) if *key == self.key => {}
+            // The form can have another agent now.
+            Change::JobDraft(key) if *key == self.key => self.ask(cx),
             Change::Settings(..) | Change::Time => {}
             _ => return,
         }
@@ -400,6 +404,10 @@ impl JobFormPage {
         }
     }
 
+    fn complete_time(&mut self, cx: &mut Context<Self>) {
+        self.change(cx, |form| form.when.time = when::full_time(&form.when.time));
+    }
+
     fn choose_kind(&mut self, repeats: Repeats, cx: &mut Context<Self>) {
         let clock = self.state.read(cx).clock().clone();
         self.change(cx, |form| {
@@ -422,6 +430,8 @@ impl JobFormPage {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
+        self.complete_time(cx);
+        self.state.update(cx, |state, cx| state.follow_zone(cx));
         let request = self.plan(self.state.read(cx)).and_then(|plan| plan.request);
         if let Some((machine, job)) = request {
             self.state.update(cx, |state, cx| {
@@ -519,7 +529,7 @@ impl Plan<'_> {
     ) -> Option<(MachineId, JobSettings)> {
         let machine = self.choices.machine?;
         let project = self.choices.project?;
-        let (schedule, _) = self.when.as_ref().ok()?;
+        let schedule = &self.when.as_ref().ok()?.schedule;
         let name = self.name();
         if self.form.task.trim().is_empty() || name.is_empty() {
             return None;

@@ -241,10 +241,9 @@ impl JobFormPage {
                 )),
         };
         let (note, colour) = match &plan.when {
-            Ok((schedule, _)) => {
-                let job = plan.job.map(|job| &job.info);
+            Ok(when) => {
                 let clock = self.state.read(cx).clock();
-                (when::whose(schedule, job, clock), c.text_faint)
+                (when::whose(when, clock), c.text_faint)
             }
             Err(wrong) => (when::wrong(wrong), c.text),
         };
@@ -293,7 +292,7 @@ impl JobFormPage {
                 "This job asks for a check, and saving turns it off. To set a command, run this there:"
             }
             None => "To set one, run this there with your own command:",
-            Some(_) => "Without a check, a run ends as “Finished, not checked”.",
+            Some(_) => "Without a check, finished work is shown as “Finished, not checked”.",
         };
         let help = plan.command.is_none().then_some(known).flatten();
         div()
@@ -372,7 +371,7 @@ impl JobFormPage {
         let state = self.state.read(cx);
         let new = plan.job.is_none();
         let mut words = match &plan.when {
-            Ok((schedule, next)) => when::sentence(next, schedule, new, state.clock()),
+            Ok(when) => when::sentence(when, new, state.clock()),
             Err(Wrong::Over) => "It would never run.".into(),
             Err(_) => "Essorun does not know yet when it runs.".into(),
         };
@@ -532,13 +531,12 @@ impl RenderOnce for CheckHelp {
 impl Render for JobFormPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.reveal_focus(window, cx);
-        let next = self.plan(self.state.read(cx)).and_then(|plan| {
-            let (_, next) = plan.when.ok()?;
-            match next {
+        let next = self
+            .plan(self.state.read(cx))
+            .and_then(|plan| match plan.when.ok()?.next {
                 when::Next::At(at) => Some(at),
                 _ => None,
-            }
-        });
+            });
         self.watch_time(next, cx);
 
         let state = self.state.read(cx);

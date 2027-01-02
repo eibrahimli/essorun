@@ -20,36 +20,71 @@ pub(super) enum Next {
     Never,
 }
 
-/// What the daemon gets, and what follows from it. `job` is there for an edit.
-pub(super) fn plan(
-    when: &When,
-    job: Option<&JobInfo>,
-    clock: &Clock,
-) -> Result<(Schedule, Next), Wrong> {
+/// What saving the form would do.
+pub(super) struct Plan {
+    pub schedule: Schedule,
+    pub next: Next,
+    /// The hours count from the moment of saving.
+    pub restarts: bool,
+}
+
+/// Looks at the form as the daemon would. `job` is there for an edit.
+pub(super) fn plan(when: &When, job: Option<&JobInfo>, clock: &Clock) -> Result<Plan, Wrong> {
     let now = clock.now();
+    let when = When {
+        time: full_time(&when.time),
+        ..when.clone()
+    };
     let schedule = when.schedule(now, clock.zone_name())?;
     // The daemon keeps the next time, unless the schedule is another one.
     if let Some(job) = job.filter(|job| job.job.schedule == schedule) {
-        let next = match job.next {
+        // Old news from a machine that is away can name a time that has passed.
+        let passed = job.next.is_some_and(|next| next <= now);
+        let next = if passed {
+            schedule.next_after(now)
+        } else {
+            job.next
+        };
+        let next = match next {
             _ if job.paused => Next::Paused,
             Some(at) => Next::At(at),
             None => Next::Never,
         };
-        return Ok((schedule, next));
+        return Ok(Plan {
+            schedule,
+            next,
+            restarts: false,
+        });
     }
     let first = job_words::first_run(&schedule, now)?;
+    let restarts = matches!(schedule.repeat, Repeat::Hours { start, .. } if start == now);
     let next = match schedule.repeat {
         _ if job.is_some_and(|job| job.paused) => Next::Paused,
-        Repeat::Hours { every, start } if start == now => Next::AfterSaving(every),
+        Repeat::Hours { every, .. } if restarts => Next::AfterSaving(every),
         _ => Next::At(first),
     };
-    Ok((schedule, next))
+    Ok(Plan {
+        schedule,
+        next,
+        restarts,
+    })
+}
+
+/// Gives a short hour its zero: 7:15 becomes 07:15. Anything else stays as it is.
+pub(super) fn full_time(text: &str) -> String {
+    let full = format!("0{}", text.trim());
+    if full.parse::<essorun_core::schedule::Clock>().is_ok() {
+        full
+    } else {
+        text.into()
+    }
 }
 
 /// The sentence beside the button that saves the form.
-pub(super) fn sentence(next: &Next, schedule: &Schedule, new: bool, clock: &Clock) -> String {
+pub(super) fn sentence(plan: &Plan, new: bool, clock: &Clock) -> String {
+    let schedule = &plan.schedule;
     let run = if new { "first" } else { "next" };
-    match next {
+    match &plan.next {
         Next::At(at) => {
             let home = clock.zone_name() == Some(&schedule.zone);
             let hours = matches!(schedule.repeat, Repeat::Hours { .. });
@@ -63,7 +98,7 @@ pub(super) fn sentence(next: &Next, schedule: &Schedule, new: bool, clock: &Cloc
         }
         Next::AfterSaving(1) => format!("The {run} run is 1 hour after you save it."),
         Next::AfterSaving(hours) => format!("The {run} run is {hours} hours after you save it."),
-        Next::Paused => "The job is paused, so it starts no new runs.".into(),
+        Next::Paused => "The job is paused, so it starts no runs by itself.".into(),
         Next::Never => "It does not run again by itself.".into(),
     }
 }
@@ -83,13 +118,13 @@ pub(super) fn wrong(wrong: &Wrong) -> String {
 }
 
 /// Whose clock counts, or from when the hours count.
-pub(super) fn whose(schedule: &Schedule, job: Option<&JobInfo>, clock: &Clock) -> String {
-    if let Repeat::Hours { .. } = schedule.repeat {
-        let same = job.is_some_and(|job| job.job.schedule == *schedule);
-        return if same {
-            "The hours count as before.".into()
-        } else {
+pub(super) fn whose(plan: &Plan, clock: &Clock) -> String {
+    let schedule = &plan.schedule;
+    if let Repeat::Hours { start, .. } = schedule.repeat {
+        return if plan.restarts {
             "The hours count from the moment you save the job.".into()
+        } else {
+            format!("The count began {}.", clock.day_at_time(start))
         };
     }
     let zone = job_words::zone(&schedule.zone, clock);
@@ -100,16 +135,15 @@ pub(super) fn whose(schedule: &Schedule, job: Option<&JobInfo>, clock: &Clock) -
 /// of this Mac.
 pub(super) fn keep_zone(old: &When, new: &mut When, began: Option<&When>) {
     let Some(began) = began else {
-        if old.time != new.time {
+        if full_time(&old.time) != full_time(&new.time) {
             new.zone = None;
         }
         return;
     };
-    let once = began.repeats == Repeats::Once && new.repeats == Repeats::Once;
     let same = match (new.repeats, began.repeats) {
         (Repeats::Hours, _) => true,
         (_, Repeats::Hours) => false,
-        _ => new.time == began.time && (!once || new.date == began.date),
+        _ => full_time(&new.time) == began.time,
     };
     new.zone = began.zone.clone().filter(|_| same);
 }
@@ -146,8 +180,8 @@ mod tests {
     }
 
     fn says(when: &When, job: Option<&JobInfo>, clock: &Clock) -> String {
-        let (schedule, next) = plan(when, job, clock).unwrap();
-        sentence(&next, &schedule, job.is_none(), clock)
+        let plan = plan(when, job, clock).unwrap();
+        sentence(&plan, job.is_none(), clock)
     }
 
     fn job(repeat: Repeat, zone: &str, clock: &Clock) -> JobInfo {
@@ -200,7 +234,7 @@ mod tests {
     #[test]
     fn a_mac_without_a_known_zone_cannot_plan_a_job() {
         let clock = clock("2027-03-27T12:00:00Z", TimeZone::fixed(jiff::tz::offset(4)));
-        let problem = plan(&When::default(), None, &clock).unwrap_err();
+        let problem = plan(&When::default(), None, &clock).err().unwrap();
         assert!(wrong(&problem).contains("System Settings"));
         assert_eq!(first_date(&When::default(), &clock), None);
     }
@@ -212,17 +246,17 @@ mod tests {
         let mut job = job(Repeat::Hours { every: 6, start }, "UTC", &clock);
         job.paused = true;
         let mut when = When::from(&job.job.schedule);
-        let (same, next) = plan(&when, Some(&job), &clock).unwrap();
-        assert_eq!((&same, next), (&job.job.schedule, Next::Paused));
+        let same = plan(&when, Some(&job), &clock).unwrap();
         assert_eq!(
-            whose(&same, Some(&job), &clock),
-            "The hours count as before."
+            (&same.schedule, &same.next),
+            (&job.job.schedule, &Next::Paused)
         );
+        assert_eq!(whose(&same, &clock), "The count began today at 11:59.");
         when.every = "7".into();
-        let (other, next) = plan(&when, Some(&job), &clock).unwrap();
-        assert_eq!(next, Next::Paused);
+        let other = plan(&when, Some(&job), &clock).unwrap();
+        assert_eq!(other.next, Next::Paused);
         assert_eq!(
-            whose(&other, Some(&job), &clock),
+            whose(&other, &clock),
             "The hours count from the moment you save the job."
         );
     }
@@ -243,5 +277,27 @@ mod tests {
         assert_eq!(zone(&|when| when.repeats = Repeats::Days), own);
         assert_eq!(zone(&|when| when.repeats = Repeats::Hours), own);
         assert_eq!(zone(&|when| when.time = "05:00".into()), None);
+
+        let date = "2027-04-01".to_owned();
+        let once = job(Repeat::Once { date, time }, "America/New_York", &clock);
+        let began = When::from(&once.job.schedule);
+        let mut new = began.clone();
+        new.date = "2027-04-02".into();
+        keep_zone(&began, &mut new, Some(&began));
+        assert_eq!(new.zone, own);
+    }
+
+    #[test]
+    fn a_next_time_that_has_passed_is_not_the_next_one() {
+        // The machine was away for two days, so its last news is old.
+        let clock = clock("2027-03-27T12:00:00Z", TimeZone::UTC);
+        let time = "04:00".parse().unwrap();
+        let mut job = job(Repeat::Daily { time }, "UTC", &clock);
+        job.next = Some(Moment(clock.now().0 - 2 * 86_400_000));
+        let when = When::from(&job.job.schedule);
+        assert_eq!(
+            says(&when, Some(&job), &clock),
+            "The next run is tomorrow at 04:00."
+        );
     }
 }

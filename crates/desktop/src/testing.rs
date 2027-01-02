@@ -79,7 +79,7 @@ impl DesktopTest {
         Self::with(Theme::Dark, size, memory, None, false, clock, example)
     }
 
-    fn with(
+    pub(crate) fn with(
         theme: Theme,
         (width, height): (f32, f32),
         memory: Memory,

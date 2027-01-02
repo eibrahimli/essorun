@@ -763,6 +763,7 @@ impl AppState {
 
     /// Refreshes the time labels and retries paused connections after sleep.
     pub fn wake(&mut self, cx: &mut Context<Self>) {
+        self.clock.follow_zone();
         cx.emit(Change::Time);
         self.timer(cx);
         let paused: Vec<_> = self

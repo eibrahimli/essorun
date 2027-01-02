@@ -14,6 +14,7 @@ use crate::{
 use essorun_core::{
     api::{JobRemoval, JobSettings, Moment, Problem, Reply, Request, RunInfo, RunState},
     id::Id,
+    schedule::Repeat,
 };
 use gpui_kit::{AsyncApp, Context, Task, WeakEntity};
 use std::collections::BTreeMap;
@@ -661,6 +662,13 @@ impl AppState {
                 .is_some_and(|draft| draft.attempt.is_some())
     }
 
+    /// The user can have travelled since the app last looked at the time zone.
+    pub fn follow_zone(&mut self, cx: &mut Context<Self>) {
+        if self.clock.follow_zone() {
+            cx.emit(Change::Time);
+        }
+    }
+
     /// Opens the form for a new job, with the text of a closed one if there is any.
     pub fn new_job(&mut self, project: Option<String>, place: Place, cx: &mut Context<Self>) -> Id {
         let closed = self.memory.job_drafts.iter().rev().find_map(|draft| {
@@ -738,7 +746,9 @@ impl AppState {
         let draft = self.job_draft(key)?;
         let now = &self.job(job)?.info.job;
         let sent = draft.attempt.as_ref().map(|attempt| &attempt.job);
-        (draft.began.as_ref() != Some(now) && sent != Some(now)).then_some(now)
+        let same = |known: &JobSettings| ordered(known) == ordered(now);
+        let known = [draft.began.as_ref(), sent];
+        (!known.into_iter().flatten().any(same)).then_some(now)
     }
 
     /// The user has seen the other settings, and takes them or keeps the form.
@@ -1053,6 +1063,7 @@ impl AppState {
                 draft.key = JobDraftKey::New(Id::random());
                 draft.attempt = None;
                 draft.began = None;
+                draft.form.when.since = None;
                 draft.not_sent = true;
             }
             self.memory.job_drafts.push(draft);
@@ -1065,6 +1076,16 @@ impl AppState {
             cx,
         );
     }
+}
+
+/// The days of a job can come in any order.
+fn ordered(job: &JobSettings) -> JobSettings {
+    let mut job = job.clone();
+    if let Repeat::Days { days, .. } = &mut job.schedule.repeat {
+        days.sort_by_key(|day| *day as u8);
+        days.dedup();
+    }
+    job
 }
 
 /// Reads so many runs, in pages that the daemon can answer.

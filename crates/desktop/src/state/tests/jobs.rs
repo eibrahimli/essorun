@@ -606,6 +606,58 @@ fn an_edit_sees_changes_from_another_device_and_never_overwrites_them_silently()
 }
 
 #[test]
+fn the_same_days_in_another_order_are_no_change() {
+    use essorun_core::schedule::Day;
+
+    let app = Desktop::new();
+    let mut job = settings("Checks");
+    let repeat = |days| Repeat::Days {
+        days,
+        time: "03:00".parse().unwrap(),
+    };
+    job.schedule.repeat = repeat(vec![Day::Mon, Day::Wed]);
+    let key = app.job(&job, &[], &[]);
+    let draft = JobDraftKey::Edit(key.clone());
+    app.update(|state, cx| {
+        state.edit_job(key, Place::Current, cx);
+        let mut form = state.job_draft(&draft).unwrap().form.clone();
+        form.task = "Mine.".into();
+        state.set_job_form(&draft, form, cx);
+    });
+    job.schedule.repeat = repeat(vec![Day::Wed, Day::Mon]);
+    app.job(&job, &[], &[]);
+    app.read(|state| assert!(state.job_conflict(&draft).is_none()));
+    job.schedule.repeat = repeat(vec![Day::Wed]);
+    app.job(&job, &[], &[]);
+    app.read(|state| assert!(state.job_conflict(&draft).is_some()));
+}
+
+#[test]
+fn the_hours_of_a_removed_job_begin_again_in_a_new_one() {
+    let app = Desktop::new();
+    let mut job = settings("Checks");
+    job.schedule.repeat = Repeat::Hours {
+        every: 6,
+        start: Moment(-1_000),
+    };
+    let key = app.job(&job, &[], &[]);
+    let draft = JobDraftKey::Edit(key.clone());
+    app.update(|state, cx| {
+        state.edit_job(key, Place::Current, cx);
+        let mut form = state.job_draft(&draft).unwrap().form.clone();
+        form.task = "Mine.".into();
+        state.set_job_form(&draft, form, cx);
+    });
+    app.news(News::JobDeleted(job.id));
+    app.read(|state| {
+        let when = &state.memory().job_drafts[0].form.when;
+        let schedule = when.schedule(Moment(5_000), Some("UTC")).unwrap();
+        let start = Moment(5_000);
+        assert_eq!(schedule.repeat, Repeat::Hours { every: 6, start });
+    });
+}
+
+#[test]
 fn the_changes_to_a_removed_job_wait_as_a_new_job() {
     let app = Desktop::new();
     let (one, two) = (settings("One"), settings("Two"));

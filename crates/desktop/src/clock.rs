@@ -20,11 +20,15 @@ enum Source {
     Manual(Arc<AtomicI64>),
 }
 
+type ReadZone = Arc<dyn Fn() -> TimeZone + Send + Sync>;
+
 /// A wall clock that can start at the time of a drawing or stand still.
 #[derive(Clone)]
 pub struct Clock {
     source: Source,
     zone: TimeZone,
+    /// Finds the zone again. A clock of a drawing keeps the one it has.
+    read_zone: Option<ReadZone>,
 }
 
 impl Clock {
@@ -32,7 +36,8 @@ impl Clock {
     pub fn system() -> Self {
         Self {
             source: Source::Running { ahead: 0 },
-            zone: TimeZone::system(),
+            zone: system_zone(),
+            read_zone: Some(Arc::new(system_zone)),
         }
     }
 
@@ -42,6 +47,7 @@ impl Clock {
                 ahead: start.0.saturating_sub(wall()),
             },
             zone,
+            read_zone: None,
         }
     }
 
@@ -49,7 +55,30 @@ impl Clock {
         Self {
             source: Source::Manual(Arc::new(AtomicI64::new(now.0))),
             zone,
+            read_zone: None,
         }
+    }
+
+    /// A clock that stands still on a Mac that travels.
+    pub fn travelling(
+        now: Moment,
+        read_zone: impl Fn() -> TimeZone + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            zone: read_zone(),
+            read_zone: Some(Arc::new(read_zone)),
+            ..Self::manual(now, TimeZone::UTC)
+        }
+    }
+
+    /// Takes the zone that the Mac has now. `true` when it is another one.
+    pub fn follow_zone(&mut self) -> bool {
+        let Some(zone) = self.read_zone.as_ref().map(|read| read()) else {
+            return false;
+        };
+        let changed = zone != self.zone;
+        self.zone = zone;
+        changed
     }
 
     pub fn now(&self) -> Moment {
@@ -136,6 +165,13 @@ impl Clock {
         self.zone
             .to_datetime(Timestamp::from_millisecond(at.0).unwrap_or(Timestamp::UNIX_EPOCH))
     }
+}
+
+/// The zone in the settings of the Mac. Jiff would remember the last one for some
+/// minutes.
+fn system_zone() -> TimeZone {
+    jiff::tz::reset_system_time_zone_cache();
+    TimeZone::system()
 }
 
 /// The time of the Mac, which also moves on while it sleeps.

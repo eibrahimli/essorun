@@ -4,6 +4,7 @@ use super::{AGENTS, CHECKED, Fault, MODE, MODE_IS_FIXED, Machine, Story, UNMERGE
 use crate::{
     daemon::{Failure, Job, News, Result, Unseen},
     example::refuse,
+    job_words,
 };
 use essorun_core::{
     api::{
@@ -152,6 +153,8 @@ pub(super) struct RunStory {
     pub checks: bool,
     pub check_fails: bool,
     pub checking: bool,
+    /// The user let it repeat its check.
+    pub repeats: bool,
     /// How it ended. Talking to the agent after that changes nothing here.
     pub end: Option<(RunState, Option<String>, Moment)>,
 }
@@ -194,6 +197,9 @@ impl Story {
             return true;
         }
         let end = match (run.checks, run.check_fails) {
+            (true, true) if run.repeats => {
+                (RunState::Failed, Some("The repeated check failed.".into()))
+            }
             (true, true) => (RunState::Failed, Some("The check failed 3 times.".into())),
             (true, false) => (RunState::Finished, None),
             (false, _) => (RunState::FinishedNotChecked, None),
@@ -371,10 +377,15 @@ impl Machine {
         if let Err(wrong) = job.schedule.check(now) {
             return Reply::Problem(Problem::other(wrong));
         }
-        if let Some(problem) = self.job_problem(&job) {
-            return Reply::Problem(problem);
-        }
         let id = job.id.clone();
+        match self.job_problem(&job) {
+            // The store looks at the old ids before it looks at the names.
+            None | Some(Problem::Exists { .. }) if self.removed_jobs.contains(&id) => {
+                return Reply::Problem(missing("job", id));
+            }
+            Some(problem) => return Reply::Problem(problem),
+            None => {}
+        }
         let job = ExampleJob::new(job, now);
         let info = job.news().info;
         self.jobs.push(job);
@@ -524,20 +535,30 @@ impl Machine {
         let Some(found) = all.find(|one| one.id == *run) else {
             return Reply::Problem(missing("run", run));
         };
-        let busy = !found.state.is_over();
-        let failed = found.state == RunState::Failed;
+        let state = found.state;
         let session = found.session.clone();
-        let story = session.as_ref().and_then(|id| self.sessions.get_mut(id));
-        let Some(story) = story.filter(|_| busy || failed) else {
+        let Some(story) = session.as_ref().and_then(|id| self.sessions.get_mut(id)) else {
             return Reply::Problem(Problem::NothingToRetry);
         };
-        if busy || story.busy() {
+        let repeats = story.run.as_ref().is_some_and(|run| run.repeats);
+        if state == RunState::Checking && repeats {
+            return Reply::Problem(Problem::Busy);
+        }
+        // Here only a check can be the step that failed.
+        let check_failed = story.entries.iter().any(|entry| {
+            matches!(&entry.item, Item::Notice { text } if job_words::check_output(text).is_some())
+        });
+        if state != RunState::Failed || !check_failed {
+            return Reply::Problem(Problem::NothingToRetry);
+        }
+        if story.busy() {
             return Reply::Problem(Problem::Busy);
         }
         story.run = Some(RunStory {
             checks: true,
             check_fails,
             checking: true,
+            repeats: true,
             end: None,
         });
         story.emit(
@@ -664,4 +685,128 @@ fn branch(job: &JobSettings, at: Moment) -> String {
     let shown = shown(&job.schedule.zone, at).expect("a known time zone");
     let time = shown.time.to_string().replace(':', "");
     format!("essorun/{name}/{}-{time}", shown.date)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        clock::Clock,
+        daemon::{Daemon as _, Key},
+        example::{self, Example, ExampleDaemon, Planned},
+    };
+    use essorun_core::{
+        api::{Problem, Reply, Request, RunInfo, RunState},
+        id::Id,
+    };
+    use futures::executor::block_on;
+    use std::time::Duration;
+
+    fn example() -> (Clock, Example) {
+        let clock = Clock::manual(example::now(), jiff::tz::TimeZone::UTC);
+        (clock.clone(), Example::new(clock, Default::default()))
+    }
+
+    fn vps(example: &Example) -> &ExampleDaemon {
+        example.machine(&key().machine).unwrap()
+    }
+
+    fn key() -> Key {
+        example::job(Planned::Packages)
+    }
+
+    fn ask(example: &Example, request: Request) -> Reply {
+        block_on(vps(example).request(request)).unwrap()
+    }
+
+    fn runs(example: &Example) -> Vec<RunInfo> {
+        let request = Request::Runs {
+            job: key().id,
+            before: None,
+            most: 9,
+        };
+        let Reply::Runs(runs) = ask(example, request) else {
+            panic!("runs");
+        };
+        runs
+    }
+
+    fn retry(example: &Example, run: &Id) -> Reply {
+        ask(example, Request::RetryRun { run: run.clone() })
+    }
+
+    fn go(clock: &Clock, example: &Example, seconds: u64) {
+        for _ in 0..seconds {
+            clock.advance(Duration::from_secs(1));
+            example.advance();
+        }
+    }
+
+    #[test]
+    fn a_removed_job_cannot_come_back_with_its_old_id() {
+        let (_, example) = example();
+        let Reply::Jobs(jobs) = ask(&example, Request::Jobs) else {
+            panic!("jobs");
+        };
+        let job = jobs.into_iter().find(|job| job.job.id == key().id);
+        let remove = Request::RemoveJob {
+            job: key().id,
+            delete_here: false,
+            delete_pushed: false,
+            anyway: true,
+            agreed: Vec::new(),
+        };
+        assert!(matches!(ask(&example, remove), Reply::JobRemoved(_)));
+        let reply = ask(&example, Request::AddJob(job.unwrap().job));
+        assert!(
+            matches!(reply, Reply::Problem(Problem::NotFound { .. })),
+            "{reply:?}"
+        );
+    }
+
+    #[test]
+    fn only_a_failed_step_can_be_retried() {
+        let (clock, example) = example();
+        let nothing = |run: &Id| {
+            let reply = retry(&example, run);
+            assert!(
+                matches!(reply, Reply::Problem(Problem::NothingToRetry)),
+                "{reply:?}"
+            );
+        };
+        // This one passed.
+        nothing(&runs(&example)[1].id);
+        let id = Id::random();
+        let job = key().id;
+        ask(
+            &example,
+            Request::RunJob {
+                id: id.clone(),
+                job,
+            },
+        );
+        go(&clock, &example, 1);
+        assert_eq!(runs(&example)[0].state, RunState::Working);
+        nothing(&id);
+        // The agent ended, so no step of Essorun failed.
+        vps(&example).fail_work(&id);
+        assert_eq!(runs(&example)[0].state, RunState::Failed);
+        nothing(&id);
+        let reply = retry(&example, &Id::random());
+        assert!(matches!(reply, Reply::Problem(Problem::NotFound { .. })));
+    }
+
+    #[test]
+    fn a_repeated_check_says_that_it_was_repeated() {
+        let (clock, example) = example();
+        let failed = runs(&example)[0].id.clone();
+        vps(&example).fail_next_check();
+        assert!(matches!(retry(&example, &failed), Reply::Run(_)));
+        let busy = retry(&example, &failed);
+        assert!(matches!(busy, Reply::Problem(Problem::Busy)), "{busy:?}");
+        go(&clock, &example, 20);
+        let run = &runs(&example)[0];
+        assert_eq!(run.state, RunState::Failed);
+        assert_eq!(run.reason.as_deref(), Some("The repeated check failed."));
+        assert!(matches!(retry(&example, &failed), Reply::Run(_)));
+    }
 }

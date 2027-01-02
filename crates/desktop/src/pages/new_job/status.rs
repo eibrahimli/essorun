@@ -1,14 +1,19 @@
 //! Why the form is not saved yet, and what the user can do about it.
 
 use super::{JobFormPage, Plan};
-use crate::pages::new_session::{choices::Words, sign_in_status};
+use crate::pages::new_session::{
+    choices::{Choices, Words},
+    sign_in_status,
+};
 use essorun_blocks::{
     button::Button,
     look::{TextStyle, VisibleText, colours},
 };
-use essorun_core::api::{JobResult, JobSettings, Problem};
+use essorun_core::{
+    api::{JobResult, JobSettings, Problem},
+    schedule::Repeat,
+};
 use essorun_desktop::{
-    clock::Clock,
     daemon::{Failure, MAC_NOT_RUNNING},
     job_words,
     state::{AppState, Delivery, MODEL, Machine, REASONING},
@@ -52,8 +57,12 @@ impl JobFormPage {
             Some(Delivery::NotSent(failure)) => Some(failure),
             _ => None,
         };
+        let edited = self.edited().is_some();
         let reason = |failure: &Failure| match failure {
             // The form has no field for the name.
+            Failure::Refused(Problem::Exists { what, name }) if what == "job" && edited => format!(
+                "There is another job with the name “{name}”, and this form cannot change the name."
+            ),
             Failure::Refused(Problem::Exists { what, name }) if what == "job" => format!(
                 "There is already a job with the name “{name}”. The name comes from the first \
                  words of the task, so begin the task with other words."
@@ -70,19 +79,29 @@ impl JobFormPage {
                 reason,
             );
             let then = if machine.is_some_and(|machine| machine.connected) {
-                "Save again. It asks about the same job and never makes a second one.".into()
+                if edited {
+                    "Save again to send the same changes.".into()
+                } else {
+                    "Save again. It asks about the same job and never makes a second one.".into()
+                }
             } else if away.is_some() {
                 "Reconnect, and then save again.".into()
             } else {
                 format!("Reconnect {name}, and then save again.")
             };
-            let title = "Could not confirm the job";
+            let title = if edited {
+                "Could not confirm the changes"
+            } else {
+                "Could not confirm the job"
+            };
             return Some(self.message_row(title, format!("{first} {then}"), buttons, cx));
         }
         if let Some(now) = state.job_conflict(&self.key) {
             let began = state.job_draft(&self.key)?.began.as_ref();
             let mut lines = vec!["It has these settings now:".into()];
-            lines.extend(began.map_or_else(Vec::new, |began| changed(began, now, state.clock())));
+            lines.extend(
+                began.map_or_else(Vec::new, |began| changed(began, now, &plan.choices, state)),
+            );
             lines.push("If you keep yours, saving replaces them.".into());
             buttons.extend([
                 Button::new("take-job", "Use the new settings")
@@ -90,7 +109,7 @@ impl JobFormPage {
                 Button::new("keep-job", "Keep mine")
                     .on_click(cx.listener(|page, _, _, cx| page.settle(false, cx))),
             ]);
-            let title = "This job was changed on another device";
+            let title = "This job was changed somewhere else";
             return Some(self.message_row(title, lines.join("\n"), buttons, cx));
         }
         if failure.is_none()
@@ -160,47 +179,69 @@ impl JobFormPage {
 }
 
 /// The settings that are not what they were, in words.
-fn changed(began: &JobSettings, now: &JobSettings, clock: &Clock) -> Vec<String> {
-    let when = |job: &JobSettings| {
-        let zone = job_words::zone(&job.schedule.zone, clock);
-        format!("{}, {zone}", job_words::schedule(&job.schedule))
+fn changed(
+    began: &JobSettings,
+    now: &JobSettings,
+    choices: &Choices,
+    state: &AppState,
+) -> Vec<String> {
+    let when = || {
+        let (schedule, clock) = (&now.schedule, state.clock());
+        let words = job_words::schedule(schedule);
+        let zone = job_words::zone(&schedule.zone, clock);
+        match schedule.repeat {
+            Repeat::Hours { start, .. } => {
+                format!("{words}, and the count began {}", clock.day_at_time(start))
+            }
+            _ => format!("{words}, {zone}"),
+        }
     };
-    let setting = |job: &JobSettings, id: &str| {
-        let value = job.settings.get(id).cloned();
-        value.unwrap_or_else(|| "Agent default".into())
+    let agent = |id: &String| {
+        let known = choices.agents.iter().find(|agent| agent.id == *id);
+        known.map_or(id, |agent| &agent.name).clone()
     };
+    let default = || "Agent default".to_owned();
+    let setting = |id| now.settings.get(id).cloned().unwrap_or_else(default);
     let others = |job: &JobSettings| {
         let mut all = job.settings.clone();
         all.retain(|id, _| ![MODEL, REASONING].contains(&id.as_str()));
-        let all = all.iter().map(|(id, value)| format!("{id} {value}"));
-        all.collect::<Vec<_>>().join(", ")
+        all
     };
-    let check = |job: &JobSettings| if job.check { "on" } else { "off" }.to_owned();
-    let result = |job: &JobSettings| {
-        match job.result {
-            JobResult::Commit => "Commit on its own branch",
-            JobResult::PullRequest => "Pull request",
+    let other_words = || {
+        let all = others(now)
+            .into_iter()
+            .map(|(id, value)| format!("{id} {value}"));
+        let all: Vec<_> = all.collect();
+        if all.is_empty() {
+            "none".into()
+        } else {
+            all.join(", ")
         }
-        .to_owned()
     };
+    let result = match now.result {
+        JobResult::Commit => "Commit on its own branch",
+        JobResult::PullRequest => "Pull request",
+    };
+    let is_new = |id| began.settings.get(id) != now.settings.get(id);
+    let check = if now.check { "on" } else { "off" };
     let rows = [
-        ("Name", began.name.clone(), now.name.clone()),
-        ("Task", began.message.clone(), now.message.clone()),
-        ("Project", began.project.clone(), now.project.clone()),
-        ("Agent", began.agent.clone(), now.agent.clone()),
-        ("Model", setting(began, MODEL), setting(now, MODEL)),
+        ("Name", began.name != now.name, now.name.clone()),
+        ("Task", began.message != now.message, now.message.clone()),
+        ("Project", began.project != now.project, now.project.clone()),
+        ("Agent", began.agent != now.agent, agent(&now.agent)),
+        ("Model", is_new(MODEL), setting(MODEL)),
+        ("Reasoning", is_new(REASONING), setting(REASONING)),
         (
-            "Reasoning",
-            setting(began, REASONING),
-            setting(now, REASONING),
+            "Other settings",
+            others(began) != others(now),
+            other_words(),
         ),
-        ("Other settings", others(began), others(now)),
-        ("When", when(began), when(now)),
-        ("Check", check(began), check(now)),
-        ("Result", result(began), result(now)),
+        ("When", began.schedule != now.schedule, when()),
+        ("Check", began.check != now.check, check.into()),
+        ("Result", began.result != now.result, result.into()),
     ];
     rows.into_iter()
-        .filter(|(_, before, after)| before != after)
-        .map(|(name, _, after)| format!("{name}: {after}"))
+        .filter(|(_, changed, _)| *changed)
+        .map(|(name, _, now)| format!("{name}: {now}"))
         .collect()
 }

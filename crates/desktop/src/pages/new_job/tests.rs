@@ -306,7 +306,7 @@ fn a_wrong_time_says_why_and_nothing_is_saved() {
         press(app, "cmd-enter");
         assert_eq!(vps(app).asked(Ask::Add), 0);
     };
-    write(&mut app, "job-time", "7:15");
+    write(&mut app, "job-time", "7:5");
     refused(&mut app, "Write the time as 07:15.");
     assert_eq!(
         app.hidden.update(|window, _| window
@@ -522,18 +522,24 @@ fn a_lost_answer_holds_the_form_and_the_next_try_is_the_same_job() {
     let (key, mut app) = open(TASK);
     let jobs = |app: &mut DesktopTest| read(app, |state| state.jobs().len());
     let before = jobs(&mut app);
-    let line = example::key(Scene::Login);
-    app.line(&line, Line::Silent);
+    vps(&app).fail_next_job(Ask::Add, Fault::NoAnswer);
     click(&mut app, "save-job");
     assert_eq!(status(&mut app).0, "Saving the job…");
     assert!(!can_save(&mut app));
-    for _ in 0..10 {
-        app.wait(Duration::from_secs(8));
+    // The app tries again for some seconds, and no try reaches the jobs.
+    while read(&mut app, |state| {
+        state.job_delivery(&key) == Some(&Delivery::Sending)
+    }) {
+        vps(&app).fail_next_job(Ask::Add, Fault::NoAnswer);
+        app.wait(Duration::from_millis(500));
     }
+    vps(&app).fail_next_job(Ask::Add, Fault::NoAnswer);
+    assert!(vps(&app).asked(Ask::Add) > 1);
     act(&mut app, |_, _| {});
     let delivery = read(&mut app, |state| state.job_delivery(&key).cloned());
     assert_eq!(delivery, Some(Delivery::NotSent(Failure::NoAnswer)));
     assert_eq!(status(&mut app).0, "Could not confirm the job");
+    assert_eq!(jobs(&mut app), before);
     app.hidden.update(|window, cx| {
         for id in [
             "job-project",
@@ -550,13 +556,142 @@ fn a_lost_answer_holds_the_form_and_the_next_try_is_the_same_job() {
         window.input(" More.", cx);
     });
     assert_eq!(form(&mut app, &key).task, TASK);
-    app.line(&line, Line::Up);
+    let sent = read(&mut app, |state| {
+        let attempt = state.job_draft(&key).unwrap().attempt.as_ref();
+        attempt.unwrap().job.clone()
+    });
+    click(&mut app, "save-job");
+    app.wait(Duration::from_secs(1));
     act(&mut app, |_, _| {});
-    if read(&mut app, |state| state.job_draft(&key).is_some()) {
-        click(&mut app, "save-job");
-    }
-    assert_eq!(saved(&mut app).message, TASK);
+    assert_eq!(saved(&mut app), sent);
     assert_eq!(jobs(&mut app), before + 1);
+}
+
+/// The Mac can be in another zone each time somebody looks.
+fn travelling(task: &str) -> (std::sync::Arc<std::sync::Mutex<&'static str>>, DesktopTest) {
+    use essorun_desktop::{clock::Clock, example::Example};
+
+    let place = std::sync::Arc::new(std::sync::Mutex::new("Europe/Berlin"));
+    let read = place.clone();
+    let clock = Clock::travelling(example::now(), move || {
+        jiff::tz::TimeZone::get(*read.lock().unwrap()).unwrap()
+    });
+    let example = Example::new(clock.clone(), Default::default());
+    let size = (WIDTH, HEIGHT);
+    let memory = memory(task).1;
+    let app = DesktopTest::with(Theme::Dark, size, memory, None, false, clock, example);
+    (place, app)
+}
+
+#[test]
+fn a_job_gets_the_zone_in_which_the_mac_is_now() {
+    let (place, mut app) = travelling(TASK);
+    *place.lock().unwrap() = "Asia/Baku";
+    click(&mut app, "save-job");
+    assert_eq!(saved(&mut app).schedule.zone, "Asia/Baku");
+
+    // A form that opens later, and one that is open while the Mac wakes up.
+    *place.lock().unwrap() = "Asia/Tokyo";
+    let sentence = |app: &mut DesktopTest| label(app, "job-next");
+    begin_edit(&mut app, Planned::Packages);
+    assert_eq!(
+        sentence(&mut app),
+        "The next run is tomorrow at 13:00, in your home time."
+    );
+    *place.lock().unwrap() = "Europe/Berlin";
+    act(&mut app, |state, cx| state.wake(cx));
+    assert_eq!(
+        sentence(&mut app),
+        "The next run is tomorrow at 05:00, in your home time."
+    );
+}
+
+#[test]
+fn the_new_settings_bring_the_models_of_their_agent() {
+    let (_, mut app) = edit(Planned::Packages);
+    write(&mut app, "job-time", "05:00");
+    vps(&app).change_job(&job(Planned::Packages).id, |job| {
+        job.agent = "claude-code".into();
+        job.settings.clear();
+    });
+    act(&mut app, |_, _| {});
+    assert!(status(&mut app).1.contains("Agent: Claude Code"));
+    click(&mut app, "take-job");
+    app.advance(example::VISIT);
+    act(&mut app, |_, _| {});
+    assert_eq!(label(&mut app, "job-agent"), "Claude Code");
+    assert_ne!(label(&mut app, "job-model"), "Loading models…");
+    assert!(can_save(&mut app));
+}
+
+#[test]
+fn hours_that_began_at_another_time_are_named_and_kept() {
+    let (_, mut app) = edit(Planned::Links);
+    app.hidden.update(|window, cx| window.input(" Twice.", cx));
+    vps(&app).change_job(&job(Planned::Links).id, |job| {
+        if let Repeat::Hours { start, .. } = &mut job.schedule.repeat {
+            start.0 += 3_600_000;
+        }
+    });
+    act(&mut app, |_, _| {});
+    let (_, words) = status(&mut app);
+    assert!(
+        words.contains("the count began on Monday at 00:00"),
+        "{words}"
+    );
+    click(&mut app, "keep-job");
+    // The form keeps its own beginning, so nothing counts from now.
+    assert_eq!(
+        label(&mut app, "job-when-note"),
+        "The count began on Sunday at 23:00."
+    );
+    write(&mut app, "job-hours", "7");
+    assert_eq!(
+        label(&mut app, "job-when-note"),
+        "The hours count from the moment you save the job."
+    );
+}
+
+#[test]
+fn a_short_hour_gets_its_zero() {
+    let (key, mut app) = open(TASK);
+    // Only an active window tells a field that it was left.
+    app.hidden.update(|window, _| window.activate_window());
+    write(&mut app, "job-time", "8:05");
+    assert_eq!(
+        label(&mut app, "job-next"),
+        "The first run is on Monday at 08:05."
+    );
+    click(&mut app, "job-task");
+    assert_eq!(form(&mut app, &key).when.time, "08:05");
+    write(&mut app, "job-time", "7:15");
+    press(&mut app, "cmd-enter");
+    let time = "07:15".parse().unwrap();
+    let repeat = saved(&mut app).schedule.repeat;
+    assert!(matches!(repeat, Repeat::Days { time: at, .. } if at == time));
+
+    let (_, mut app) = open(TASK);
+    for time in ["7", "25:00", "7:5", "7:60", ":15"] {
+        write(&mut app, "job-time", time);
+        assert_eq!(label(&mut app, "job-when-note"), "Write the time as 07:15.");
+        assert!(!can_save(&mut app), "{time}");
+    }
+}
+
+#[test]
+fn an_unconfirmed_change_is_called_a_change() {
+    let (_, mut app) = edit(Planned::Packages);
+    write(&mut app, "job-time", "05:00");
+    vps(&app).fail_next_job(Ask::Change, Fault::NoAnswer);
+    click(&mut app, "save-job");
+    app.wait(Duration::from_secs(1));
+    act(&mut app, |_, _| {});
+    let (title, words) = status(&mut app);
+    assert_eq!(title, "Could not confirm the changes");
+    assert!(
+        words.ends_with("Save again to send the same changes."),
+        "{words}"
+    );
 }
 
 #[test]
@@ -620,7 +755,7 @@ fn a_change_on_another_device_waits_for_the_user() {
         });
         act(&mut app, |_, _| {});
         let (title, words) = status(&mut app);
-        assert_eq!(title, "This job was changed on another device");
+        assert_eq!(title, "This job was changed somewhere else");
         assert!(
             words.contains("Task: Update nothing.") && words.contains("Check: off"),
             "{words}"
@@ -871,7 +1006,7 @@ fn pictures() {
         });
     }
     picture_of("new-job-wrong-time", all, drawn(TASK), |app| {
-        write(app, "job-time", "7:15");
+        write(app, "job-time", "7:5");
     });
     let used = drawn("Update packages. All of them.");
     picture_of("new-job-refused", all, used, |app| click(app, "save-job"));
