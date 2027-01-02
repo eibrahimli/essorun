@@ -14,6 +14,7 @@ mod newest;
 mod place;
 mod publish;
 mod pull_request;
+mod ref_lock;
 mod retry_files;
 mod stage;
 mod work;
@@ -342,6 +343,13 @@ impl Project {
     /// line. It tells whether a commit was already made.
     pub async fn find_commit(&self, workspace: &Workspace, line: &str) -> Result<Option<String>> {
         publish::find_commit(self, workspace, line).await
+    }
+
+    /// Lets the index of the workspace know a commit that was found. Git may have been
+    /// killed right after it made the commit, and then all its files look deleted there.
+    /// What somebody staged since then stays.
+    pub async fn take_over_commit(&self, workspace: &Workspace, commit: &str) -> Result<()> {
+        place::take_over_commit(self, workspace, commit).await
     }
 
     /// The last commit of the branch, when somebody made one since it started.
