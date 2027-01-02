@@ -29,4 +29,4 @@ Daemon tests with fake agents checked mode changes at rest and during work for t
 
 - The trials did not include a Mac, a real Gemini model, a signed-in OpenCode, or attachments in Antigravity CLI. The desktop app has yet to be tried with five agents.
 - Some starts were slow on Linux under load. OpenCode took 21 to 51 seconds and Gemini CLI took about 25 seconds. Essorun allows 60 seconds for an answer when it opens a conversation.
-- See the remaining [agent questions](../open-questions.md#agents) and [safety questions](../open-questions.md#safety).
+- See the remaining [safety questions](../open-questions.md#safety).
