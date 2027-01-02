@@ -5,7 +5,9 @@ use essorun_blocks::{
     dialog::{Dialog, DialogButton, DialogWidth},
     look::Icon,
 };
-use gpui_kit::{App, ParentElement, Styled, Window, div, prelude::FluentBuilder as _, px};
+use gpui_kit::{
+    App, ClickEvent, ParentElement, Styled, Window, div, prelude::FluentBuilder as _, px,
+};
 
 /// What is possible for this run now.
 pub(crate) struct Ways {
@@ -40,7 +42,7 @@ pub(crate) fn run_again(
                         "The agent’s work stays, and the run goes on from that step."
                     },
                 )
-                .on_click(move |_, window, cx| step(window, cx)),
+                .on_click(once(step)),
             )
         })
         .child(
@@ -55,7 +57,7 @@ pub(crate) fn run_again(
                 },
             )
             .disabled(ways.busy)
-            .on_click(move |_, window, cx| all(window, cx)),
+            .on_click(once(all)),
         );
     Dialog::new(
         "run-again",
@@ -67,4 +69,15 @@ pub(crate) fn run_again(
     })
     .content(choices)
     .button(DialogButton::new("cancel-run-again", "Cancel").cancel())
+}
+
+/// The second half of a slow double click was meant for the page.
+fn once(
+    act: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    move |event, window, cx| {
+        if event.click_count() < 2 {
+            act(window, cx);
+        }
+    }
 }

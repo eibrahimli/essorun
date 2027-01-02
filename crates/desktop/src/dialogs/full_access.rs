@@ -16,8 +16,14 @@ pub(crate) fn save_with_full_access(
          other projects, use the internet, and read your passwords and keys on {name}, also \
          Essorun’s own."
     );
-    if machine.is_some_and(|machine| machine.is_this_mac() || machine.is_mac()) {
+    if machine.is_some_and(Machine::is_this_mac) {
         text += " On a Mac, this can also put the main key of all your sessions at risk.";
+    } else {
+        // Only its daemon knows whether it has the keys of a computer.
+        text += &format!(
+            " If {name} is one of your computers, this can also put the main key of all your \
+             sessions at risk."
+        );
     }
     Dialog::new(
         "save-with-full-access",

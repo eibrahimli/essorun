@@ -1059,28 +1059,32 @@ fn a_mode_that_is_not_offered_here_is_neither_shown_nor_sent() {
     assert!(!shows(&mut app, "job-permission"));
     click(&mut app, "save-job");
     assert_eq!(saved(&mut app).permission, None);
+
+    // A choice never goes away without a word.
+    let (_, mut app) = open(TASK);
+    click(&mut app, "job-permission");
+    click(&mut app, "job-mode-approve-for-me");
+    offer(&mut app, &[]);
+    let (_, words) = status(&mut app);
+    assert!(
+        words.contains("The previous permission mode is no longer offered here."),
+        "{words}"
+    );
 }
 
 #[test]
-fn an_edit_keeps_the_mode_and_never_raises_it() {
+fn an_edit_sends_the_mode_that_it_shows() {
+    // Without it, the daemon would keep a mode that somebody set a moment ago.
     for mode in [None, Some(Permission::ApproveForMe)] {
         let (_, mut app) = edit(Planned::Tests);
         vps(&app).change_job(&job(Planned::Tests).id, |job| job.permission = mode);
         act(&mut app, |_, _| {});
-        let shown = mode.unwrap_or(Permission::Ask).name();
-        assert_eq!(label(&mut app, "job-permission"), shown);
+        let shown = mode.unwrap_or(Permission::Ask);
+        assert_eq!(label(&mut app, "job-permission"), shown.name());
         write(&mut app, "job-time", "05:00");
         click(&mut app, "save-job");
-        assert_eq!(saved(&mut app).permission, mode);
+        assert_eq!(saved(&mut app).permission, Some(shown));
     }
-    // The usual mode, chosen by hand, is a choice.
-    let (_, mut app) = edit(Planned::Tests);
-    vps(&app).change_job(&job(Planned::Tests).id, |job| job.permission = None);
-    act(&mut app, |_, _| {});
-    click(&mut app, "job-permission");
-    click(&mut app, "job-mode-ask");
-    click(&mut app, "save-job");
-    assert_eq!(saved(&mut app).permission, Some(Permission::Ask));
 }
 
 #[test]
@@ -1093,7 +1097,8 @@ fn full_access_is_saved_only_after_a_yes() {
     let words = texts(&mut app);
     for part in [
         "Codex will do everything without asking, every time this job runs.",
-        "on VPS, also Essorun’s own.",
+        "on VPS, also Essorun’s own. If VPS is one of your computers, this can also put the \
+         main key of all your sessions at risk.",
     ] {
         assert!(words.contains(part), "{part}: {words}");
     }
@@ -1188,6 +1193,62 @@ fn a_second_try_of_the_same_request_does_not_ask_again() {
     agree(&mut app);
     click(&mut app, "save-job");
     assert!(shows(&mut app, "save-with-full-access"));
+}
+
+#[test]
+fn after_a_restart_the_agreed_request_goes_again_without_a_question() {
+    let (key, mut app) = edit(Planned::Packages);
+    write(&mut app, "job-time", "05:00");
+    vps(&app).fail_next_job(Ask::Change, Fault::NoAnswer);
+    click(&mut app, "save-job");
+    agree(&mut app);
+    app.wait(Duration::from_secs(1));
+    let memory = read(&mut app, |state| state.memory().clone());
+    let sent = memory.job_draft(&key).unwrap().attempt.clone().unwrap().job;
+    assert_eq!(sent.permission, Some(Permission::FullAccess));
+    let text = serde_json::to_string(&memory).unwrap();
+    let memory = serde_json::from_str(&text).unwrap();
+    let mut app = app.reopen(memory, (WIDTH, HEIGHT));
+    act(&mut app, |_, _| {});
+    assert_eq!(status(&mut app).0, "Could not confirm the changes");
+    click(&mut app, "save-job");
+    assert!(!shows(&mut app, "save-with-full-access"));
+    assert_eq!(vps(&app).asked(Ask::Change), 2);
+    assert_eq!(saved(&mut app), sent);
+}
+
+#[test]
+fn the_second_half_of_a_double_click_agrees_to_nothing() {
+    use gpui_kit::{InputEvent as _, MouseButton, MouseDownEvent, MouseUpEvent};
+
+    let (_, mut app) = edit(Planned::Packages);
+    write(&mut app, "job-time", "05:00");
+    click(&mut app, "save-job");
+    app.wait(Duration::from_millis(400));
+    app.hidden.update(|window, cx| {
+        let position = window.find("save-full-access").bounds().center();
+        let (button, click_count) = (MouseButton::Left, 2);
+        let down = MouseDownEvent {
+            button,
+            position,
+            click_count,
+            ..Default::default()
+        };
+        window.dispatch_event(down.to_platform_input(), cx);
+        window.render_frame(cx);
+        let up = MouseUpEvent {
+            button,
+            position,
+            click_count,
+            ..Default::default()
+        };
+        window.dispatch_event(up.to_platform_input(), cx);
+    });
+    act(&mut app, |_, _| {});
+    assert_eq!(vps(&app).asked(Ask::Change), 0);
+    assert!(shows(&mut app, "save-with-full-access"));
+    agree(&mut app);
+    assert_eq!(vps(&app).asked(Ask::Change), 1);
 }
 
 #[test]

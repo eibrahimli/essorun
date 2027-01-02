@@ -15,7 +15,7 @@ This page describes how the apps look and work. The reasons are in the [decision
 | Phone | Made for [quick answers](decisions/0035-phone-for-quick-answers.md). It opens with the "Needs you" list, then the sessions that are still running |
 | Mac | [Tabs, in a window that can be split freely](decisions/0055-split-the-window-freely.md). It opens with [the tabs of last time](decisions/0069-open-with-the-tabs-of-last-time.md) |
 
-"Needs you" lists agents that wait for an answer, [failed sessions](decisions/0077-a-failed-session-needs-you.md), failed jobs and finished jobs.
+"Needs you" lists agents that wait for an answer, [failed sessions](decisions/0077-a-failed-session-needs-you.md), failed jobs and finished jobs. A job leaves the list [when its run is opened](decisions/0092-when-a-job-leaves-needs-you.md).
 
 ## Look
 
@@ -152,7 +152,7 @@ A word or a heading says the same, so nobody has to rely on colour alone. An int
 | Menu of a session | [Rename, archive or delete it](decisions/0054-rename-a-session.md). It opens with a right click on the Mac, and by holding a finger on the session on the phone |
 | New session | [One message box](decisions/0042-one-message-box.md), with buttons for the project, machine, agent, model, reasoning and [permission mode](#permission-modes). They are already filled in. On the Mac, they are [below the box](decisions/0058-buttons-below-the-message-box.md), a switch above it changes from Chat to [Terminal](decisions/0056-chat-or-terminal.md), and a checkbox decides about a [new worktree](decisions/0057-new-worktree-checkbox.md) |
 | A machine that is asleep | [Nothing is sent to it](decisions/0043-no-work-for-a-sleeping-machine.md), and the VPS is offered |
-| Jobs | [One row for each job](decisions/0044-one-row-for-each-job.md). Its page shows all runs, and there you can [pause or delete the job](decisions/0050-pause-or-delete-a-job.md). An open lock marks a job [with **Full access**](decisions/0052-permission-modes-for-jobs.md) |
+| Jobs | [One row for each job](decisions/0044-one-row-for-each-job.md). Its page shows all runs, and there you can [pause or delete the job](decisions/0050-pause-or-delete-a-job.md), change it, and [run it now or again](decisions/0093-buttons-of-a-job.md). A new job has [a field for its name](decisions/0094-name-of-a-job.md). An open lock marks a job [with **Full access**](decisions/0052-permission-modes-for-jobs.md) |
 | Changed files | The [file list](decisions/0081-changed-files.md) moves with the panel width. You can [comment on a line](decisions/0045-comment-on-a-line.md). There is no code editor |
 | Pairing | [A QR code and a one-time code](decisions/0046-qr-code-and-one-time-code.md) |
 | Recovery key | Setup [asks for three of the 24 words](decisions/0047-type-three-words.md) |
@@ -191,7 +191,7 @@ In short Linux trials, Claude Code and OpenCode asked before a command. Codex st
 
 ## Which screens are drawn
 
-There are 59 screens for the phone and 44 for the Mac. They still show the older names of the permission modes. In Figma they are in the same groups as in this table, each with a heading.
+There are 59 screens for the phone and 44 for the Mac. Newer versions of some Mac screens stand beside them, for example with the messages on the right and with the buttons of a job. In Figma they are in the same groups as in this table, each with a heading.
 
 | Group | Phone | Mac |
 | --- | --- | --- |

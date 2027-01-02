@@ -951,6 +951,56 @@ fn the_end_of_a_removal_is_shown_on_every_page() {
 }
 
 #[test]
+fn the_end_of_a_removal_waits_while_somebody_writes() {
+    let mut jobs = Jobs::open(Planned::Packages);
+    jobs.delete();
+    jobs.vps().fail_next_removal("Could not reach GitHub.");
+    jobs.change(|state, cx| {
+        state.close_removal(cx);
+        state.new_job(None, Place::Current, cx);
+    });
+    jobs.frame(|window, cx| {
+        window.click("job-task", cx);
+        window.input("Look", cx);
+    });
+    jobs.change(|state, cx| {
+        state.ask_remove_job(job(Planned::Packages), cx);
+        state.remove_job(cx);
+        state.close_removal(cx);
+    });
+    jobs.frame(|window, cx| {
+        assert!(!DialogState::is_open_in(window, cx));
+        window.input(" here", cx);
+        window.press("enter", cx);
+    });
+    let text = jobs.read(|state| state.memory().job_drafts[0].form.task.clone());
+    assert_eq!(text, "Look here\n");
+    // It comes as soon as the field is left.
+    jobs.frame(|window, cx| window.press("tab", cx));
+    assert!(jobs.says("The job was not deleted. Could not reach GitHub."));
+    jobs.answer("cancel-remove-job");
+    jobs.frame(|window, cx| assert!(!DialogState::is_open_in(window, cx)));
+}
+
+#[test]
+fn the_second_half_of_a_double_click_starts_and_deletes_nothing() {
+    let mut jobs = Jobs::open(Planned::Packages);
+    jobs.open_run(&run(Planned::Packages, 0));
+    jobs.click("run-again-button");
+    jobs.0.wait(Duration::from_millis(400));
+    jobs.frame(|window, cx| click_number(2, "start-over", window, cx));
+    assert!(jobs.shows("start-over"));
+    assert_eq!(jobs.vps().asked(Ask::Run), 0);
+    jobs.answer("cancel-run-again");
+    jobs.delete();
+    jobs.0.wait(Duration::from_millis(400));
+    jobs.frame(|window, cx| click_number(2, "confirm-remove-job", window, cx));
+    assert_eq!(jobs.vps().asked(Ask::Remove), 0);
+    jobs.click("confirm-remove-job");
+    assert_eq!(jobs.vps().asked(Ask::Remove), 1);
+}
+
+#[test]
 fn an_older_run_also_has_the_way_to_its_page() {
     let mut jobs = Jobs::open(Planned::Invoices);
     let started = jobs.start(Planned::Invoices);

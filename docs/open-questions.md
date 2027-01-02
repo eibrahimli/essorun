@@ -53,7 +53,6 @@ The [drawings of the apps](ui.md) also contain these suggestions. Which of them 
 - You [get new words after getting back in with the old ones](decisions/0063-new-words-after-getting-back-in.md). Should setup ask for three of the new words there? The drawings have no screen for this yet.
 - Making a new recovery key asks for the screen lock, fingerprint or password of the device first.
 - Each of the four [notifications](security.md#notifications) can be turned off, and the Mac shows them too.
-- Jobs have the buttons **Run now**, **Run again** and **Edit**. The daemon has to support them.
 - The page of a machine shows its safety check, its free disk space and which agents are signed in. The daemon has to report this.
 - While the server does not answer, the app tries again every few seconds.
 - A new session starts in a mode that asks before risky steps: **Ask for approval** for Codex and OpenCode, and **Accept edits** for Claude Code, Antigravity CLI and Gemini CLI.
@@ -79,7 +78,7 @@ The [building blocks](plans/mac-app.md#progress) of the Mac app needed some thin
 
 The [window](plans/mac-app.md#progress) of the Mac app also has things that nobody has drawn or decided. The builder made them like this. Which of them do we want?
 
-- **Needs you:** agents that wait come first, the newest one at the top. Then come failed jobs, then finished ones. A finished or failed job leaves the list when its row is clicked. A job that waits is there too, with its name.
+- **Needs you:** agents that wait come first, the newest one at the top. Then come failed jobs, then finished ones. A job that waits is there too, with its name.
 - **Times:** from one hour on, a time is "2 h" or "3 days". A job of another day shows the day too.
 - **Tabs:** closing the last tab opens a new session, because an empty part is not drawn. The button for splitting opens a new session beside a part that has only one tab.
 - **A window that is too small** for its parts grows again as soon as the user lets go of its edge.
@@ -98,7 +97,7 @@ The [window](plans/mac-app.md#progress) of the Mac app also has things that nobo
 The [work with the real daemon](plans/mac-app.md#progress) needed some more things that nobody has drawn or decided. The builder made them like this. Which of them do we want?
 
 - **When there is nothing to show yet**, because no daemon answers or no project exists, **New session** is grey. The settings can still be opened.
-- **The permission mode** of a real session is not shown yet, because the daemon does not say it. That comes with step M9.
+- **The permission mode** of a session is not shown in the app yet. That comes with step M9. The mode of a job is shown.
 - **Start with another agent** is there when the session has no answer yet. It starts a second session with the same message, with the model that the user chose last for that agent. The first session stays. The button is not there for messages with files, and not for a session in the project's own folder.
 - **Another problem than the agent**, such as a setup command that fails, has the title "The session could not start" and offers no other agent.
 - **Deleting while the agent works:** the window offers **Stop the agent**, and then asks again.
@@ -117,9 +116,23 @@ The [queue](decisions/0085-messages-wait-in-a-queue.md) in the Mac app is drawn 
 - **While a question is open**, Return sends as before, and Cmd+Return puts the message into the queue. The box names the keys only while it shows the Stop button.
 - **The run of a job** goes on only from the page of its job, because that can also publish its work. Its paused queue has the button **Open the job** in place of **Continue**.
 
+The [jobs](plans/mac-app.md#progress) in the Mac app also have things that nobody has drawn or decided. The builder made them like this. Which of them do we want?
+
+- **The order of jobs:** the one that runs next comes first. A paused job keeps the place of the time it would have.
+- **A narrow part** shows the list or one job, with a way back. **Pause** and **Edit** move into the menu with the three dots when they do not fit.
+- **A run that changed nothing** is grey and says "Nothing changed". The first drawing said "Passed" in green, but no check runs then.
+- **While a run works**, it has the button **Stop**, and **Run now** is grey. An interrupted run has **Continue**, with a sentence that says what then happens, also to its pull request.
+- **Deleting a job** keeps the work of its runs unless the user chooses more. Warnings of the daemon are shown before the next agreement. When the window was closed, it opens again for a warning or a report.
+- **The kept sessions of a deleted job** are in no list of the app. Only the command-line tool finds them. Should the page of the project show them?
+- **A machine that is away:** its jobs stay visible. When the time of a run has passed, the page says that the app does not know if it ran.
+- **The time zone** of a job stays until the user writes another time. Then the time counts for the zone of the Mac.
+- **A job that was changed somewhere else** while the user edits it: the page names the differences, and the user chooses the new settings or their own.
+- **Cancel** in a form with changes asks before it throws them away. Closing the tab keeps the text for the next new job.
+- **Saving with Full access** asks each time, also when something else in the job was changed.
+- **How long a run took** is not shown when the app saw it go on after a retry or **Continue**, because the daemon only says when it began and ended.
+
 These questions came up in the [plan for the Mac app](plans/mac-app.md), which says before which step each one needs an answer:
 
-- When does a finished or failed job leave "Needs you"? The suggestion is when the user has opened the run, on any device. The daemon has to remember this.
 - How long does a terminal stay open? The suggestion is until the user closes it, its program ends, or the daemon stops. Closing the app does not end it.
 - The Mac app [brings the daemon with it](decisions/0076-the-app-brings-the-daemon.md). Does it bring the command-line tool too? The suggestion is yes, because all three must have the same version.
 - Which Macs can use the app? The suggestion is macOS 15 or newer, because that is the oldest one that GitHub offers for tests, and only Apple chips at first.

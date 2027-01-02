@@ -81,10 +81,10 @@ These are all 44 screens of the Mac, with the names from the [UI page](../ui.md#
 | M3 | Main window, more choices, two agents, four parts, drag a session to split, menu of a tab, new session with the list of models and the reasoning, project, menu of a session, look |
 | M4 | Project settings, no projects, agent not signed in, Essorun is not running |
 | M5 | Changed files |
-| M6 | Jobs, new job |
+| M6 | Jobs, new job, save a job with Full access |
 | M7 | Terminal button of a chat, copy of a chat in a terminal, plain terminal below a chat, new session with Terminal, an agent in its own terminal, plain terminal |
 | M8 | Welcome, recovery key, check the words, add a machine, connect this Mac, the three ways, type the 24 words, machines, devices, add a phone, remove a device, recovery key in the settings, private network off |
-| M9 | A message with pictures and a file, new session in the project's own folder, warning when another session works there, choose the permission mode, warning before YOLO, save a job with YOLO, rename a session |
+| M9 | A message with pictures and a file, new session in the project's own folder, warning when another session works there, choose the permission mode, warning before Full access, rename a session |
 | M10 | Notifications |
 
 ### What can be built at the same time
@@ -101,7 +101,7 @@ Several builders can work on one step. First, one of them builds what the others
 | M6 | Jobs in the state | The list and the page of a job; a new job; jobs under "Needs you" |
 | M7 | Terminals in the daemon, and the page that shows one | Each agent in its own terminal; the copy of a chat; the terminal below a chat |
 | M8 | The way through the server in `crates/client` | First start and pairing; getting back in; machines and devices; work without a connection |
-| M9 | Nothing | Each of the five choices |
+| M9 | Nothing | Each of the four choices |
 | M10 | The package | Notifications; updates |
 
 Three rules keep the builders out of each other's way:
@@ -138,11 +138,10 @@ The [UI page](../ui.md#not-decided-or-not-drawn) lists it. The builder makes it 
 
 ## Questions before each step
 
-They are in the [open questions](../open-questions.md). A step starts when the maintainer has answered its questions. Those of M3 are answered: [which sessions the list shows](../decisions/0067-recent-sessions-in-the-list.md), [how small a part can be](../decisions/0068-smallest-size-of-a-part.md), and [with which tabs the app opens](../decisions/0069-open-with-the-tabs-of-last-time.md). The question of M4 is answered too: [the app offers another agent when one cannot start](../decisions/0073-offer-the-other-agent.md).
+They are in the [open questions](../open-questions.md). A step starts when the maintainer has answered its questions. Those of M3 are answered: [which sessions the list shows](../decisions/0067-recent-sessions-in-the-list.md), [how small a part can be](../decisions/0068-smallest-size-of-a-part.md), and [with which tabs the app opens](../decisions/0069-open-with-the-tabs-of-last-time.md). The question of M4 is answered too: [the app offers another agent when one cannot start](../decisions/0073-offer-the-other-agent.md). So are those of M6: [when a job leaves "Needs you"](../decisions/0092-when-a-job-leaves-needs-you.md) and [which buttons it has](../decisions/0093-buttons-of-a-job.md).
 
 | Before | Questions |
 | --- | --- |
-| M6 | When does a job leave "Needs you"? Does a job have the buttons **Run now**, **Run again** and **Edit**? |
 | M7 | How long does a terminal stay open? Is **Open a copy** there only for agents that can do it? |
 | M8 | What does the page of a machine show? Does a new recovery key ask for the fingerprint first? Does the app try again by itself while the server does not answer? |
 | M9 | In which mode does a new session start? Does **Full access** count for one session only, and which warning comes before it? Are the [suggestions about the names](../open-questions.md#apps) right? |
@@ -197,9 +196,9 @@ The phone apps, versions for Windows and Linux, moving a running session between
 | M1. Proof | Done. The [results](../results/mac-app-proof.md) are written, and the libraries are [decided](../decisions/0065-gpui-kit-and-alacritty-terminal.md) |
 | M2. Building blocks | Done. What was not drawn is a [suggestion](../open-questions.md#apps) |
 | M3. Window | Done. What was not drawn is a [suggestion](../open-questions.md#apps) |
-| M4. Sessions | Built, and waits for the maintainer. What was not drawn is a [suggestion](../open-questions.md#apps) |
-| M5. Changed files | Built, and waits for the maintainer. The [Commit button can wait](../decisions/0081-changed-files.md) |
-| M6. Jobs | Not started |
+| M4. Sessions | Done. What was not drawn is a [suggestion](../open-questions.md#apps) |
+| M5. Changed files | Done. The [Commit button can wait](../decisions/0081-changed-files.md) |
+| M6. Jobs | Built, and waits for the maintainer. Finished and failed jobs come under "Needs you" when the daemon remembers which runs were seen. What was not drawn is a [suggestion](../open-questions.md#apps) |
 | M7. Terminals | Not started |
 | M8. Machines and devices | Not started |
 | M9. More choices | Not started |

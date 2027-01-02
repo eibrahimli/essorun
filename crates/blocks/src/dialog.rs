@@ -227,7 +227,8 @@ impl DialogButton {
             .when_some(state.cloned(), |button, state| {
                 button.on_click(move |event, window, cx| {
                     let active = state.read(cx);
-                    if !active.is_open() || active.guarded(cx) {
+                    // The second half of a slow double click was meant for the page.
+                    if !active.is_open() || active.guarded(cx) || event.click_count() > 1 {
                         return;
                     }
                     if self.cancel {

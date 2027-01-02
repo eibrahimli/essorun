@@ -11,7 +11,7 @@ use essorun_desktop::{
     state::{AppState, Change, Delivery, Machine, Operation, Removal},
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Rgba, Styled,
+    App, AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Rgba, Styled,
     Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
@@ -56,8 +56,16 @@ impl RemoveJob {
     /// New words to read open the window again, so that a click which was meant
     /// for the old ones does nothing.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let busy = is_busy(window, cx);
         let state = self.state.read(cx);
-        let now = state.removal().map(|removal| Shown {
+        let removal = state.removal().filter(|removal| {
+            let here = self
+                .shown
+                .as_ref()
+                .is_some_and(|old| old.key == removal.key);
+            here || !removal.unasked || !busy
+        });
+        let now = removal.map(|removal| Shown {
             key: removal.key.clone(),
             warnings: removal.warnings.clone(),
             gone: is_gone(state, removal),
@@ -197,7 +205,12 @@ impl RemoveJob {
 }
 
 impl Render for RemoveJob {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Another focus draws the window again, so this sees when the user is free.
+        let waits = self.shown.is_none() && self.state.read(cx).removal().is_some();
+        if waits && !is_busy(window, cx) {
+            cx.defer_in(window, Self::sync);
+        }
         let dialog = self
             .state
             .read(cx)
@@ -205,6 +218,13 @@ impl Render for RemoveJob {
             .map(|removal| self.dialog(removal, cx).overlay(&self.overlay));
         div().absolute().size_0().children(dialog)
     }
+}
+
+/// A window that comes by itself would take the keyboard from a text field or from
+/// another question.
+fn is_busy(window: &Window, cx: &App) -> bool {
+    let mut contexts = window.context_stack().into_iter();
+    contexts.any(|context| context.contains("Input")) || DialogState::is_open_in(window, cx)
 }
 
 /// Only the machine can say that a job is gone.

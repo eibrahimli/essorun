@@ -23,7 +23,7 @@ use essorun_blocks::{
     message_box::{Labels, Layout, MessageBox, MessageEvent},
 };
 use essorun_core::{
-    api::{JobSettings, Moment, Problem},
+    api::{AgentStatus, JobSettings, Moment, Problem},
     id::Id,
     permission::{Permission, usual},
     schedule::{Day, Repeat, Wrong},
@@ -296,10 +296,16 @@ impl JobFormPage {
             },
             fixed,
         );
+        let began = draft.began.as_ref();
+        // An older daemon names no modes. Then a job keeps the one that it has.
+        let kept = |agent: &AgentStatus, mode| {
+            agent.permissions.is_empty()
+                && began.is_some_and(|job| job.agent == agent.id && job.permission == Some(mode))
+        };
         if let Some(agent) = choices.agent
             && let Some(mode) = form.permissions.get(&agent.id)
-            && !agent.permissions.is_empty()
             && !agent.permissions.contains(mode)
+            && !kept(agent, *mode)
         {
             let gone = "The previous permission mode is no longer offered here.";
             choices.changes.push(gone.into());
@@ -719,15 +725,12 @@ impl Plan<'_> {
             .or_else(|| agent.permissions.first().copied())
     }
 
+    /// Always what the form shows. Without a mode, the daemon would keep the one
+    /// that the job has by then, and that can be another one than here.
     fn permission_to_send(&self, agent: &str, began: Option<&JobSettings>) -> Option<Permission> {
         let own = began.filter(|job| job.agent == agent);
-        let Some(shown) = self.permission() else {
-            return own.and_then(|job| job.permission);
-        };
-        // The job had no mode, and nobody chose one. The daemon keeps it so.
-        let untouched = own.is_some_and(|job| job.permission.is_none() && job.mode() == shown)
-            && !self.form.permissions.contains_key(agent);
-        (!untouched).then_some(shown)
+        self.permission()
+            .or_else(|| own.and_then(|job| job.permission))
     }
 
     /// Another job on the chosen machine has this name.

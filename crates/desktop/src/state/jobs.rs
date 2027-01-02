@@ -61,6 +61,8 @@ pub struct Removal {
     pub warnings: Vec<String>,
     /// What happened to the work, once the job is gone.
     pub report: Option<JobRemoval>,
+    /// Its window opens because there is news, and not because of a click.
+    pub unasked: bool,
     window: Window,
 }
 
@@ -607,6 +609,7 @@ impl AppState {
         self.put_away_removal();
         if let Some(removal) = self.jobs.removals.iter_mut().find(|one| one.key == key) {
             removal.window = Window::Open;
+            removal.unasked = false;
         } else {
             self.operations.remove(&Operation::RemoveJob(key.clone()));
             self.jobs.removals.push(Removal {
@@ -616,6 +619,7 @@ impl AppState {
                 delete_pushed: false,
                 warnings: Vec::new(),
                 report: None,
+                unasked: false,
                 window: Window::Open,
             });
         }
@@ -663,6 +667,7 @@ impl AppState {
             let mut all = self.jobs.removals.iter_mut();
             if let Some(next) = all.find(|removal| removal.window == Window::Waits) {
                 next.window = Window::Open;
+                next.unasked = true;
             }
         }
     }
