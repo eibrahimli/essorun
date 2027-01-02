@@ -1,6 +1,6 @@
 //! Permission changes and conversation lifetime for the three new agents.
 
-use std::{fs, path::Path};
+use std::{fs, os::unix::fs::MetadataExt, path::Path};
 
 use essorun_core::{
     api::{Reply, Request, SessionState},
@@ -201,6 +201,11 @@ fn fenced_folders_are_cleaned_after_a_crash() {
     assert_eq!(conversation(&machine, &session), None);
     let made = machine.project().join(".agents");
     assert!(made.is_dir());
+    let one = || {
+        let data = made.symlink_metadata().ok()?;
+        Some((data.ino(), data.created().ok()))
+    };
+    let before = one();
     std::fs::write(filled.join("keep"), "sample").unwrap();
 
     let fenced = machine.folder().join("private/agents/fenced");
@@ -216,7 +221,8 @@ fn fenced_folders_are_cleaned_after_a_crash() {
     std::fs::create_dir_all(&orphan).unwrap();
 
     machine.start();
-    assert!(!made.exists());
+    // The message goes on by itself, so the next agent can have made a new one already.
+    assert_ne!(one(), before);
     assert!(preexisting.is_dir() && filled.join("keep").is_file());
     assert!(!orphan.exists());
     assert_eq!(std::fs::read(&database).unwrap(), b"sample");
