@@ -1,24 +1,119 @@
-//! The form of a new job, or of one that is edited. Its content is not built yet.
+//! The form of a new job, or of one that is edited.
 
-use super::{Caption, Page};
+mod status;
+#[cfg(all(test, feature = "example"))]
+mod tests;
+mod view;
+mod when;
+
+use self::when::Next;
+use super::{
+    Caption, Page,
+    new_session::{
+        choices::{Choices, recent_project},
+        menus::{Pick, Picks},
+    },
+};
 use essorun_blocks::{
+    attachments,
+    dialog::DialogState,
+    field::{Field, FieldEvent},
     list_row::Symbol,
-    look::{Icon, TextStyle, colours},
+    look::Icon,
+    menu::MenuState,
+    message_box::{Labels, Layout, MessageBox, MessageEvent},
+};
+use essorun_core::{
+    api::{JobSettings, Moment},
+    id::Id,
+    schedule::{Day, Schedule, Wrong},
 };
 use essorun_desktop::{
-    memory::JobDraftKey,
-    state::{AppState, Change},
+    daemon::{Job, Key, MachineId},
+    job_words,
+    memory::{JobDraftKey, JobForm, Repeats, When},
+    state::{AppState, Change, Delivery, MODEL, REASONING},
 };
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement, Render,
-    Role, StatefulInteractiveElement, Styled, Subscription, TestSupportExt as _, Window, div, px,
+    App, AppContext as _, Bounds, Context, Entity, FocusHandle, Global, KeyBinding, NoAction,
+    Pixels, ScrollHandle, SharedString, Subscription, Task, WeakEntity, Window,
 };
+use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
+
+/// The controls that the keyboard can reach, and that the page then scrolls to.
+/// A choice in the message box is a menu too.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spot {
+    Project,
+    Machine,
+    Agent,
+    Model,
+    Reasoning,
+    Task,
+    Kind,
+    Time,
+    Check,
+    Result,
+    Status,
+    End,
+}
+
+const MENUS: usize = Spot::Task as usize;
+const SPOTS: usize = Spot::End as usize + 1;
+
+struct FormKeys;
+
+impl Global for FormKeys {}
+
+fn init_keys(cx: &mut App) {
+    if !cx.has_global::<FormKeys>() {
+        cx.set_global(FormKeys);
+        // The key event tells us whether Return is held.
+        let context = Some("JobForm > Input");
+        cx.bind_keys([KeyBinding::new("cmd-enter", NoAction, context)]);
+    }
+}
+
+type Place = (FocusHandle, Rc<Cell<Bounds<Pixels>>>);
 
 pub struct JobFormPage {
     state: Entity<AppState>,
     key: JobDraftKey,
-    focus: FocusHandle,
-    _updates: Subscription,
+    message: Entity<MessageBox>,
+    date: Entity<Field>,
+    time: Entity<Field>,
+    hours: Entity<Field>,
+    /// What a new job shows until the user decides.
+    project: Option<String>,
+    last_agent: String,
+    remembered: BTreeMap<String, BTreeMap<String, String>>,
+    menus: [Entity<MenuState>; MENUS],
+    discard: Entity<DialogState>,
+    scroll: ScrollHandle,
+    places: [Place; SPOTS],
+    focused: Option<FocusHandle>,
+    /// The sentence about this time is wrong once it is over.
+    due: Option<(Moment, Task<()>)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// The choices in the message box. They belong to the page.
+struct ChoiceRow(WeakEntity<JobFormPage>);
+
+/// What the form shows, and what it would save.
+struct Plan<'a> {
+    /// The form, or the one that was sent when its answer is missing.
+    form: JobForm,
+    /// The job that is edited.
+    job: Option<&'a Job>,
+    choices: Choices<'a>,
+    /// The check command of the project on the chosen machine.
+    command: Option<&'a str>,
+    when: Result<(Schedule, Next), Wrong>,
+    /// A request waits for its answer, or got none.
+    held: bool,
+    /// What goes to which machine. `None` while something is missing or wrong.
+    request: Option<(MachineId, JobSettings)>,
 }
 
 impl Page for JobFormPage {
@@ -27,20 +122,95 @@ impl Page for JobFormPage {
     fn new(
         state: Entity<AppState>,
         key: JobDraftKey,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let updates = cx.subscribe(&state, |page, _, change, cx| {
-            let mine = matches!(change, Change::JobDraft(key) if *key == page.key);
-            if mine || matches!(change, Change::Catalogue | Change::Settings(..)) {
-                cx.notify();
-            }
+        init_keys(cx);
+        let choices = cx.weak_entity();
+        let choices = cx.new(|_| ChoiceRow(choices));
+        let message = cx.new(|cx| {
+            let none = SharedString::default;
+            let mut message = MessageBox::new(
+                "job-task",
+                Layout::Task(choices.into()),
+                "Task",
+                "Write a task",
+                // This box has neither files nor a button to send.
+                Labels {
+                    add_attachment: none(),
+                    send: none(),
+                    shelf: none(),
+                    attachments: attachments::Labels {
+                        picture: none(),
+                        unavailable: none(),
+                        remove_picture: none(),
+                        remove_file: none(),
+                    },
+                },
+                window,
+                cx,
+            );
+            message.set_attachments_enabled(false, cx);
+            message
         });
+        let mut field = |id, label, example: &'static str, width: Option<Pixels>| {
+            cx.new(|cx| {
+                let mut field = Field::new(id, label, "", window, cx).time();
+                field.set_placeholder(example, window, cx);
+                width.into_iter().fold(field, Field::width)
+            })
+        };
+        let date = field("job-date", "Date", "Date", Some(gpui_kit::px(96.)));
+        let time = field("job-time", "Time", "Time", None);
+        let hours = field("job-hours", "Number of hours", "1–24", None);
+        let mut subscriptions = vec![
+            cx.subscribe_in(&state, window, Self::state_changed),
+            cx.subscribe(&message, |page, message, event, cx| {
+                if let MessageEvent::Changed = event {
+                    let task = message.read(cx).draft(cx).text;
+                    page.change(cx, |form| form.task = task);
+                }
+            }),
+            cx.subscribe(&date, |page, _, event, cx| {
+                page.written(event, |when| &mut when.date, cx)
+            }),
+            cx.subscribe(&time, |page, _, event, cx| {
+                page.written(event, |when| &mut when.time, cx)
+            }),
+            cx.subscribe(&hours, |page, _, event, cx| {
+                page.written(event, |when| &mut when.every, cx)
+            }),
+        ];
+        let menus: [_; MENUS] = std::array::from_fn(|_| cx.new(|cx| MenuState::new(cx)));
+        subscriptions.extend(
+            menus
+                .iter()
+                .map(|menu| cx.observe(menu, |_, _, cx| cx.notify())),
+        );
+        let discard = cx.new(|cx| DialogState::new(cx));
+        subscriptions.push(cx.observe(&discard, |_, _, cx| cx.notify()));
+        cx.defer_in(window, |page, window, cx| {
+            page.ask(cx);
+            page.sync(window, cx);
+        });
+        let memory = state.read(cx).memory();
         Self {
+            last_agent: memory.last_agent.clone(),
+            remembered: memory.agent_settings.clone(),
+            project: recent_project(state.read(cx)),
             state,
             key,
-            focus: cx.focus_handle().tab_stop(true),
-            _updates: updates,
+            message,
+            date,
+            time,
+            hours,
+            menus,
+            discard,
+            scroll: ScrollHandle::new(),
+            places: std::array::from_fn(|_| (cx.focus_handle(), Rc::default())),
+            focused: None,
+            due: None,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -59,23 +229,391 @@ impl Page for JobFormPage {
         }
     }
 
-    fn focus(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+    fn focus(&self, cx: &App) -> FocusHandle {
+        self.message.read(cx).focus_handle(cx)
     }
 }
 
-impl Render for JobFormPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = colours(cx);
-        let title = Self::caption(&self.key, self.state.read(cx)).title;
-        div()
-            .id("job-form-page")
-            .role(Role::Group)
-            .aria_label(title.clone())
-            .test_support()
-            .track_focus(&self.focus)
-            .size_full()
-            .p(px(24.))
-            .child(TextStyle::Text12Strong.line(title, c.text))
+impl JobFormPage {
+    fn plan<'a>(&self, state: &'a AppState) -> Option<Plan<'a>> {
+        let draft = state.job_draft(&self.key)?;
+        let attempt = draft.attempt.as_ref();
+        let held = state.job_draft_held(&self.key);
+        let edited = self.edited();
+        let job = edited.and_then(|key| state.job(key));
+        // What was sent stays on the page, whatever the choices are now.
+        let mut form = attempt.map_or_else(
+            || draft.form.clone(),
+            |attempt| JobForm::of(&attempt.machine, &attempt.job),
+        );
+        let fixed = attempt
+            .map(|attempt| &attempt.machine)
+            .or(edited.map(|key| &key.machine));
+        let none = BTreeMap::new();
+        if form.project.is_none() {
+            form.project.clone_from(&self.project);
+        }
+        let choices = Choices::read(
+            state,
+            form.project.as_deref(),
+            &form.choices,
+            &self.last_agent,
+            if fixed.is_some() {
+                &none
+            } else {
+                &self.remembered
+            },
+            fixed,
+        );
+        let projects = choices.machine.map_or(&[][..], |machine| &machine.projects);
+        let command = projects
+            .iter()
+            .find(|project| Some(project.name.as_str()) == choices.project)
+            .and_then(|project| project.check.as_deref());
+        let when = when::plan(&form.when, job.map(|job| &job.info), state.clock());
+        let mut plan = Plan {
+            form,
+            job,
+            choices,
+            command,
+            when,
+            held,
+            request: None,
+        };
+        let connected = plan
+            .choices
+            .machine
+            .is_some_and(|machine| machine.connected);
+        if !connected || state.job_delivery(&self.key) == Some(&Delivery::Sending) {
+            return Some(plan);
+        }
+        plan.request = match attempt {
+            Some(attempt) => Some((attempt.machine.clone(), attempt.job.clone())),
+            None if state.job_conflict(&self.key).is_some() => None,
+            None => plan.settings(draft.began.as_ref(), edited),
+        };
+        Some(plan)
+    }
+
+    fn edited(&self) -> Option<&Key> {
+        match &self.key {
+            JobDraftKey::New(_) => None,
+            JobDraftKey::Edit(key) => Some(key),
+        }
+    }
+
+    /// Asks for the models of the chosen agent.
+    fn ask(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        if self.project.is_none() {
+            self.project = recent_project(state);
+        }
+        if let Some((machine, agent)) = self.plan(state).and_then(|plan| plan.choices.to_ask()) {
+            self.state
+                .update(cx, |state, cx| state.ask_agent_settings(machine, agent, cx));
+        }
+    }
+
+    fn state_changed(
+        &mut self,
+        _: &Entity<AppState>,
+        change: &Change,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match change {
+            Change::Catalogue => self.ask(cx),
+            Change::JobDraft(key) if *key == self.key => {}
+            Change::Settings(..) | Change::Time => {}
+            _ => return,
+        }
+        self.sync(window, cx);
+    }
+
+    /// Puts the form into the fields that hold a text of their own.
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(Plan {
+            form, held, when, ..
+        }) = self.plan(self.state.read(cx))
+        else {
+            return;
+        };
+        self.message.update(cx, |message, cx| {
+            message.failed(cx);
+            message.set_text(form.task, window, cx);
+            if held {
+                message.hold_for_reply(window, cx);
+            }
+        });
+        let wrong = when.err();
+        let once = form.when.repeats == Repeats::Once;
+        for (field, text, mine) in [
+            (&self.time, form.when.time, wrong == Some(Wrong::Clock)),
+            (
+                &self.date,
+                form.when.date,
+                once && matches!(wrong, Some(Wrong::Date | Wrong::Over)),
+            ),
+            (&self.hours, form.when.every, wrong == Some(Wrong::Hours)),
+        ] {
+            let error = wrong.as_ref().filter(|_| mine);
+            field.update(cx, |field, cx| {
+                if field.value(cx) != text {
+                    field.set_value(text, window, cx);
+                }
+                field.set_disabled(held, cx);
+                field.set_error(error.map(|wrong| when::wrong(wrong).into()), cx);
+            });
+        }
+    }
+
+    /// The one way in which the user changes the form.
+    fn change(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut JobForm)) {
+        let Some(draft) = self.state.read(cx).job_draft(&self.key) else {
+            return;
+        };
+        let began = draft.began.as_ref().map(|job| When::from(&job.schedule));
+        let mut form = draft.form.clone();
+        change(&mut form);
+        if form == draft.form {
+            return;
+        }
+        if form.project.is_none() {
+            form.project.clone_from(&self.project);
+        }
+        if form.when != draft.form.when {
+            when::keep_zone(&draft.form.when, &mut form.when, began.as_ref());
+        }
+        self.state
+            .update(cx, |state, cx| state.set_job_form(&self.key, form, cx));
+    }
+
+    fn written(
+        &mut self,
+        event: &FieldEvent,
+        field: impl FnOnce(&mut When) -> &mut String,
+        cx: &mut Context<Self>,
+    ) {
+        if let FieldEvent::Change(text) = event {
+            self.change(cx, |form| *field(&mut form.when) = text.to_string());
+        }
+    }
+
+    fn choose_kind(&mut self, repeats: Repeats, cx: &mut Context<Self>) {
+        let clock = self.state.read(cx).clock().clone();
+        self.change(cx, |form| {
+            form.when.repeats = repeats;
+            if repeats == Repeats::Once && form.when.date.is_empty() {
+                form.when.date = when::first_date(&form.when, &clock).unwrap_or_default();
+            }
+        });
+    }
+
+    fn choose_day(&mut self, day: Day, on: bool, cx: &mut Context<Self>) {
+        self.change(cx, |form| {
+            let days = &mut form.when.days;
+            days.retain(|one| *one != day);
+            if on {
+                days.push(day);
+                days.sort_by_key(|day| *day as u8);
+            }
+        });
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let request = self.plan(self.state.read(cx)).and_then(|plan| plan.request);
+        if let Some((machine, job)) = request {
+            self.state.update(cx, |state, cx| {
+                state.save_job(self.key.clone(), machine, job, cx)
+            });
+        } else {
+            // The time can be over by now.
+            cx.notify();
+        }
+    }
+
+    /// Closes a form without changes. Otherwise the user has to agree first.
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let draft = state.job_draft(&self.key);
+        if draft.is_none_or(|draft| draft.is_untouched()) {
+            self.put_away(cx);
+        } else if !state.job_draft_held(&self.key) {
+            self.discard
+                .update(cx, |dialog, cx| dialog.open(window, cx));
+        }
+    }
+
+    fn put_away(&mut self, cx: &mut Context<Self>) {
+        self.state
+            .update(cx, |state, cx| state.cancel_job_draft(&self.key, cx));
+    }
+
+    fn settle(&mut self, take: bool, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            state.settle_job_conflict(&self.key, take, cx)
+        });
+    }
+
+    /// Looks at the sentence about the next run again when its time has come.
+    fn watch_time(&mut self, next: Option<Moment>, cx: &mut Context<Self>) {
+        let clock = self.state.read(cx).clock();
+        let now = clock.now();
+        let next = next.filter(|next| *next > now && !clock.is_manual());
+        if self.due.as_ref().map(|(at, _)| *at) == next {
+            return;
+        }
+        self.due = next.map(|at| {
+            let wait = Duration::from_millis(at.0.abs_diff(now.0));
+            let timer = cx.background_executor().timer(wait);
+            let task = cx.spawn(async move |page, cx| {
+                timer.await;
+                let _ = page.update(cx, |page, cx| {
+                    page.due = None;
+                    cx.notify();
+                });
+            });
+            (at, task)
+        });
+    }
+
+    /// Brings the control with the focus into view.
+    fn reveal_focus(&mut self, window: &Window, cx: &App) {
+        let focused = window.focused(cx);
+        let same = self.focused == focused;
+        self.focused = focused;
+        if same || !window.last_input_was_keyboard() {
+            return;
+        }
+        let Some((_, place)) = self
+            .places
+            .iter()
+            .find(|(focus, _)| focus.contains_focused(window, cx))
+        else {
+            return;
+        };
+        let (place, view) = (place.get(), self.scroll.bounds());
+        let mut offset = self.scroll.offset();
+        if place.top() < view.top() {
+            offset.y += view.top() - place.top();
+        } else if place.bottom() > view.bottom() {
+            // The top of something large matters more than its end.
+            offset.y -= (place.bottom() - view.bottom()).min(place.top() - view.top());
+        } else {
+            return;
+        }
+        self.scroll.set_offset(offset);
+    }
+}
+
+impl Plan<'_> {
+    fn checks(&self) -> bool {
+        self.command.is_some() && self.form.check.unwrap_or(true)
+    }
+
+    fn settings(
+        &self,
+        began: Option<&JobSettings>,
+        edited: Option<&Key>,
+    ) -> Option<(MachineId, JobSettings)> {
+        let machine = self.choices.machine?;
+        let project = self.choices.project?;
+        let (schedule, _) = self.when.as_ref().ok()?;
+        let name = self.name();
+        if self.form.task.trim().is_empty() || name.is_empty() {
+            return None;
+        }
+        let (agent, settings) = if let Some(target) = self.choices.target() {
+            let mut all = self.other_settings(&target.agent);
+            all.extend(target.settings);
+            (target.agent, all)
+        } else {
+            // The agent and its models cannot be asked now. Other changes still work.
+            let (key, job) = edited.zip(began)?;
+            let same = self.form.choices == JobForm::of(&key.machine, job).choices;
+            same.then(|| (job.agent.clone(), job.settings.clone()))?
+        };
+        let mut job = began.cloned().unwrap_or_else(|| JobSettings {
+            id: Id::random(),
+            name: String::new(),
+            project: String::new(),
+            agent: String::new(),
+            message: String::new(),
+            settings: BTreeMap::new(),
+            schedule: schedule.clone(),
+            result: self.form.result(),
+            check: false,
+        });
+        job.name = name;
+        job.project = project.into();
+        job.agent = agent;
+        job.message = self.form.task.clone();
+        job.settings = settings;
+        job.schedule = schedule.clone();
+        job.result = self.form.result();
+        job.check = self.checks();
+        Some((machine.id.clone(), job))
+    }
+
+    /// The settings of the job that this form has no control for.
+    fn other_settings(&self, agent: &str) -> BTreeMap<String, String> {
+        let mut all = self
+            .form
+            .choices
+            .settings
+            .get(agent)
+            .cloned()
+            .unwrap_or_default();
+        let shown = [&self.choices.model, &self.choices.reasoning];
+        all.retain(|id, _| {
+            ![MODEL, REASONING].contains(&id.as_str())
+                && shown.iter().all(|value| {
+                    value
+                        .as_ref()
+                        .is_none_or(|value| value.setting.id.as_str() != id)
+                })
+        });
+        all
+    }
+
+    /// The text of a deleted job keeps its name, unless another job has it now.
+    fn name(&self) -> String {
+        let name = self.form.job_name();
+        let mut jobs = self
+            .choices
+            .machine
+            .into_iter()
+            .flat_map(|machine| machine.jobs.values());
+        if self.job.is_none() && jobs.any(|job| job.info.job.name == name) {
+            job_words::name_from(&self.form.task)
+        } else {
+            name
+        }
+    }
+}
+
+impl Picks for JobFormPage {
+    fn pick(&mut self, pick: &Pick, cx: &mut Context<Self>) {
+        let Some(plan) = self.plan(self.state.read(cx)).filter(|plan| !plan.held) else {
+            return;
+        };
+        if let Pick::RetrySettings(machine, agent) = pick {
+            if plan.choices.can_retry(machine, agent) {
+                self.state.update(cx, |state, cx| {
+                    state.ask_agent_settings(machine.clone(), agent.clone(), cx)
+                });
+                cx.notify();
+            }
+            return;
+        }
+        let (mut project, mut picks) = (plan.form.project.clone(), plan.form.choices.clone());
+        if plan.choices.take(pick, &mut project, &mut picks) {
+            self.change(cx, |form| {
+                form.project = project;
+                form.choices = picks;
+            });
+            self.ask(cx);
+        }
     }
 }

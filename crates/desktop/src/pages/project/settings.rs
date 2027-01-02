@@ -288,7 +288,7 @@ fn short_folder(folder: &Path, home: Option<&Path>) -> String {
 }
 
 /// For a command that the user can copy.
-fn quoted(name: &str) -> String {
+pub(in crate::pages) fn quoted(name: &str) -> String {
     let plain = |letter: char| letter.is_ascii_alphanumeric() || "-_.".contains(letter);
     if !name.is_empty() && name.chars().all(plain) {
         name.into()

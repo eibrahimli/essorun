@@ -9,14 +9,14 @@ use essorun_desktop::{
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Target {
+pub(in crate::pages) struct Target {
     pub project: String,
     pub machine: MachineId,
     pub agent: String,
     pub settings: BTreeMap<String, String>,
 }
 
-pub(super) struct Choices<'a> {
+pub(in crate::pages) struct Choices<'a> {
     pub projects: Vec<Project<'a>>,
     pub project: Option<&'a str>,
     pub machines: Vec<&'a Machine>,
@@ -27,6 +27,8 @@ pub(super) struct Choices<'a> {
     pub model: Option<Value<'a>>,
     pub reasoning: Option<Value<'a>>,
     pub mode: Option<&'a str>,
+    /// The machine cannot change, because a job belongs to it.
+    pub fixed: bool,
     /// The user chose a model or a reasoning level for this agent, now or last time.
     pub chosen: bool,
     pub loading: bool,
@@ -35,7 +37,7 @@ pub(super) struct Choices<'a> {
     pub changes: Vec<String>,
 }
 
-pub(super) struct Value<'a> {
+pub(in crate::pages) struct Value<'a> {
     pub setting: &'a Setting,
     pub id: &'a str,
     pub name: &'a str,
@@ -50,19 +52,29 @@ impl<'a> Choices<'a> {
         saved: &NewSessionChoices,
         last_agent: &str,
         remembered: &BTreeMap<String, BTreeMap<String, String>>,
+        // The machine of a saved job. Its project and agent are never exchanged.
+        fixed: Option<&MachineId>,
     ) -> Self {
-        let projects = state.projects();
+        let mut projects = state.projects();
+        if let Some(id) = fixed {
+            projects.retain(|project| project.machines.iter().any(|m| &m.id == id));
+        }
         let mut changes = Vec::new();
         let current = projects
             .iter()
             .find(|project| Some(project.name) == project_wanted)
-            .or_else(|| projects.first());
+            .or_else(|| projects.first().filter(|_| fixed.is_none()));
         let project = current.map(|project| project.name);
-        if project_wanted.is_some() && project_wanted != project {
+        let on = fixed.and_then(|id| state.machine(id));
+        let known = fixed.is_none() || on.is_some_and(|machine| machine.status.is_some());
+        if project_wanted.is_some() && project_wanted != project && known {
             changes.push("The previous project is no longer available.".into());
         }
 
-        let machines = current.map_or_else(Vec::new, |project| project.machines.clone());
+        let machines = match fixed {
+            Some(_) => on.into_iter().collect(),
+            None => current.map_or_else(Vec::new, |project| project.machines.clone()),
+        };
         let machine_wanted = saved
             .machine
             .as_ref()
@@ -86,7 +98,10 @@ impl<'a> Choices<'a> {
             .and_then(|m| m.status.as_ref())
             .map_or(&[][..], |s| s.agents.as_slice());
         let agent_wanted = saved.agent.as_deref().unwrap_or(last_agent);
-        let agent = agent_for(agents, agent_wanted);
+        let agent = match fixed {
+            Some(_) => agents.iter().find(|agent| agent.id == agent_wanted),
+            None => agent_for(agents, agent_wanted),
+        };
         if let Some(chosen) = agent
             && chosen.id != agent_wanted
             && chosen.problem.is_none()
@@ -122,7 +137,10 @@ impl<'a> Choices<'a> {
             let wanted = saved
                 .settings
                 .get(&agent.id)
-                .and_then(|values| values.get(kind))
+                .and_then(|values| {
+                    let own = || setting.and_then(|setting| values.get(&setting.id));
+                    values.get(kind).or_else(own)
+                })
                 .or_else(|| {
                     remembered
                         .get(&agent.id)
@@ -163,6 +181,7 @@ impl<'a> Choices<'a> {
             model,
             reasoning,
             mode,
+            fixed: fixed.is_some(),
             chosen,
             loading,
             failure,
@@ -195,9 +214,103 @@ impl<'a> Choices<'a> {
             settings,
         })
     }
+
+    /// Asks for the models when they can be chosen and are not here yet.
+    pub fn to_ask(&self) -> Option<(MachineId, String)> {
+        let (machine, agent) = self.pair().filter(|_| self.failure.is_none())?;
+        Some((machine.id.clone(), agent.id.clone()))
+    }
+
+    /// Why each agent that cannot start is not offered.
+    pub fn agent_problems(&self) -> String {
+        let reasons = self.agents.iter().filter_map(|agent| {
+            let reason = agent.problem.as_ref()?;
+            Some(format!("{} · {}", agent.name, reason))
+        });
+        reasons.collect::<Vec<_>>().join("\n")
+    }
+
+    /// What the user should know about the choices before they send them.
+    pub fn note(&self, state: &AppState, words: &Words) -> Option<(&'static str, String)> {
+        let agent = self.agent.map_or("The agent", |agent| &agent.name);
+        Some(match () {
+            _ if let Some(problem) = self.machine.and_then(machine_problem) => (
+                "Machine unavailable",
+                if self.fixed || self.machine.is_some_and(|machine| machine.is_this_mac()) {
+                    problem
+                } else {
+                    format!("{problem} Choose an available machine.")
+                },
+            ),
+            _ if self.projects.is_empty()
+                && !state.machines().is_empty()
+                && state
+                    .machines()
+                    .iter()
+                    .all(|machine| machine.status.is_none()) =>
+            {
+                ("Waiting for projects…", String::new())
+            }
+            _ if self.projects.is_empty() => ("No projects yet", words.project.into()),
+            _ if self.fixed && self.pair().is_none() => (
+                "Agent unavailable",
+                match self.agent {
+                    Some(AgentStatus {
+                        name,
+                        problem: Some(problem),
+                        ..
+                    }) => format!("{name} · {problem}"),
+                    _ => "This machine no longer has the agent of this job.".into(),
+                },
+            ),
+            _ if self.pair().is_none() => (
+                "No agents available",
+                if self.agents.is_empty() {
+                    "This machine has no agents ready to start.".into()
+                } else {
+                    self.agent_problems()
+                },
+            ),
+            _ if self.chosen && self.loading => (
+                "Checking your model…",
+                format!("{agent} is asked whether it still offers it."),
+            ),
+            _ if self.loading => (
+                "Loading models…",
+                format!("You can keep writing while {agent} answers."),
+            ),
+            _ if let Some(failure) = self.failure => (
+                "Models unavailable",
+                if self.chosen {
+                    format!("{failure} Open the model menu to try again.")
+                } else {
+                    format!(
+                        "{failure} {} with the model that {agent} takes by itself.",
+                        words.starts
+                    )
+                },
+            ),
+            _ if !self.changes.is_empty() => (
+                "Choices updated",
+                format!(
+                    "{} Check the choices before {}.",
+                    self.changes.join(" "),
+                    words.sending
+                ),
+            ),
+            _ => return None,
+        })
+    }
 }
 
-pub(super) fn machine_problem(machine: &Machine) -> Option<String> {
+/// How [`Choices::note`] speaks about the thing that the user makes.
+pub(in crate::pages) struct Words {
+    pub project: &'static str,
+    pub starts: &'static str,
+    pub sending: &'static str,
+}
+
+pub(in crate::pages) fn machine_problem(machine: &Machine) -> Option<String> {
     (!machine.connected).then(|| {
         if machine.not_running() {
             MAC_NOT_RUNNING.into()
@@ -212,7 +325,7 @@ pub(super) fn machine_problem(machine: &Machine) -> Option<String> {
     })
 }
 
-pub(super) fn machine_for<'a>(
+pub(in crate::pages) fn machine_for<'a>(
     machines: &[&'a Machine],
     wanted: Option<&MachineId>,
 ) -> Option<&'a Machine> {
@@ -227,7 +340,10 @@ pub(super) fn machine_for<'a>(
         .or_else(|| machines.first().copied())
 }
 
-pub(super) fn agent_for<'a>(agents: &'a [AgentStatus], wanted: &str) -> Option<&'a AgentStatus> {
+pub(in crate::pages) fn agent_for<'a>(
+    agents: &'a [AgentStatus],
+    wanted: &str,
+) -> Option<&'a AgentStatus> {
     let preferred = agents.iter().find(|agent| agent.id == wanted);
     preferred
         .filter(|agent| agent.problem.is_none())
@@ -246,13 +362,13 @@ fn ready_pair<'a>(
     ))
 }
 
-pub(super) fn setting<'a>(catalogue: &'a [Setting], kind: &str) -> Option<&'a Setting> {
+pub(in crate::pages) fn setting<'a>(catalogue: &'a [Setting], kind: &str) -> Option<&'a Setting> {
     catalogue
         .iter()
         .find(|setting| setting.id == kind || setting.category.as_deref() == Some(kind))
 }
 
-pub(super) fn select<'a>(setting: &'a Setting, wanted: Option<&str>) -> Value<'a> {
+pub(in crate::pages) fn select<'a>(setting: &'a Setting, wanted: Option<&str>) -> Value<'a> {
     let Some(wanted) = wanted else {
         return current_value(setting);
     };
@@ -296,7 +412,7 @@ fn from_choice<'a>(setting: &'a Setting, choice: &'a Choice) -> Value<'a> {
 }
 
 /// Finds the project with the latest activity that still exists.
-pub(super) fn recent_project(state: &AppState) -> Option<String> {
+pub(in crate::pages) fn recent_project(state: &AppState) -> Option<String> {
     let projects = state.projects();
     state
         .machines()

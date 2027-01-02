@@ -777,7 +777,12 @@ impl ExampleDaemon {
     /// Changes a job as another device does. The app gets the news.
     pub fn change_job(&self, job: &Id, change: impl FnOnce(&mut JobSettings)) {
         let mut machine = self.state.lock().expect("example state");
-        change(&mut machine.job_mut(job).expect("a job").job);
+        let known = machine.job_mut(job).expect("a job");
+        let schedule = known.job.schedule.clone();
+        change(&mut known.job);
+        if known.job.schedule != schedule && !known.paused {
+            known.next = known.job.schedule.next_after(self.clock.now());
+        }
         machine.job_news(job);
     }
 
