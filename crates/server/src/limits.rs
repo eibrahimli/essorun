@@ -26,8 +26,8 @@ pub const RECENT_LIFE: Duration = Duration::from_secs(10 * 60);
 // 512 first messages + 16 shared and 8 recent logins + 48 shared and
 // 4 recent logins without a door token + 64 signed in = 652 remote places.
 // Allow 32 more sockets for workers still closing. With 4 local clients,
-// 2 listeners and 1 socket in accept, this is 691 of 1024 descriptors.
-// SQLite, the directory lock and the runtime have 333 descriptors left.
+// 5 listeners and 1 socket in accept, this is 694 of 1024 descriptors.
+// SQLite, the directory lock and the runtime have 330 descriptors left.
 pub const FIRST_TOTAL: usize = 512;
 pub const FIRST_RECENT: usize = 16;
 pub const FIRST_MESSAGES: usize = FIRST_TOTAL - FIRST_RECENT;
@@ -186,6 +186,10 @@ pub const DISK_FLOOR: u64 = 24 * 1024 * 1024;
 pub const WAL_ROOM: u64 = 1024 * 1024;
 /// Retry a listener after temporary resource exhaustion.
 pub const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+/// Addresses for devices. The local socket is one more listener.
+pub const LISTENERS: usize = 4;
+/// Look again for an address that is not there yet.
+pub const LISTEN_RETRY: Duration = Duration::from_secs(3);
 /// This allocated file can be freed for membership writes in an emergency.
 pub const DISK_RESERVE: u64 = 8 * 1024 * 1024;
 /// Give back only this much for one change, so that the next ones find some too.

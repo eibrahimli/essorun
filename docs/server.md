@@ -53,22 +53,122 @@ three such changes per phone key in 24 hours. The [history can still
 fill](open-questions.md#safety). If the server reports that it is full, make a
 new start from a computer with the latest list.
 
+## Install
+
+This needs Linux with systemd. Copy `essorun-server` to the machine and run it
+there with a private address of that machine:
+
+```
+sudo ./essorun-server install --listen <address:port>
+```
+
+It shows what it will do and asks for `yes`. Then it
+
+- makes the system user `essorun-server`, who cannot log in,
+- puts the program at `/usr/local/bin/essorun-server`,
+- writes the service `/etc/systemd/system/essorun-server.service`,
+- starts the server, now and together with the machine.
+
+The data are in `/var/lib/essorun-server`. Only the server's user and the
+administrator can open this folder.
+
+`install` never changes a firewall. If one blocks the port, open it yourself,
+and only for your private network.
+
+If there is a user, a folder or a service of that name which is not its own,
+`install` changes nothing and says what it found. The same goes for extra settings
+for this service, such as the ones `systemctl edit` makes. If a step fails, it says what
+was done. Repair the cause and run the same command again. It deletes no data.
+
+`essorun-server install --print --listen <address:port>` only prints the
+service. It changes nothing and needs no `sudo`.
+
+If `sudo` does not find `essorun-server` later, use the full path of the program.
+
+### What the service may do
+
+The service can write only to its own folder and to temporary files that nobody
+else sees. It cannot see home folders, devices or other programs. It cannot get
+new rights. It has a limit for memory and for tasks. After a crash it starts
+again. Only for a port below 1024 it gets one right: to open such a port.
+
+### Several addresses
+
+Give `--listen` up to four times. All addresses lead to the same server and
+share its [limits](#connection-limits). `essorun-server address` names the first
+one. For another one, use `essorun-server address <address:port>`.
+
+An address can be missing for a while, for example until a private network
+starts. The others work in the meantime, and the server tries the missing one
+again every few seconds. The log says when one is missing and when it opens. It
+gives only its place in the list, such as "address 2". `essorun-server status`
+shows the addresses and which are open.
+If none can be used at the start, the server ends with an error. The service
+then starts it again until one is there.
+
+### A machine behind a translated address
+
+Some providers give a VPS only a private address and pass a public one on to it.
+Listen on the private address there. For devices that use the other address,
+get the line with `essorun-server address <host:port>`.
+
+The server cannot see that its private address is reached from outside. So it
+does not ask for `--public` there. Keep the port closed for the internet until
+[public addresses are enabled](plans/open-relay.md#pull-requests-in-order).
+
+### Update
+
+Make a [backup](#backups). Then run `install` with the new program and all the
+addresses again:
+
+```
+sudo ./essorun-server install --listen <address:port>
+```
+
+It replaces the program and the service and starts the server again. The folder
+stays as it is.
+
+### Read the log
+
+```
+sudo journalctl -u essorun-server
+```
+
+### Take it away
+
+```
+sudo systemctl disable --now essorun-server &&
+sudo rm /etc/systemd/system/essorun-server.service &&
+sudo systemctl daemon-reload &&
+sudo rm /usr/local/bin/essorun-server
+```
+
+The user and the folder stay. The folder holds the keys, the list of devices and
+all locked copies. If you do not need them any more, delete them with
+`sudo rm -r /var/lib/essorun-server && sudo userdel essorun-server`.
+
 ## Commands
 
-Give every command the same private folder with `--folder <path>`. The server
+All commands use the folder `/var/lib/essorun-server`. For a server in another
+private folder, give each command `--folder <path>`. The server
 creates the folder with permissions for its owner only. The local commands
 contact the running server through a socket in that folder.
 
 | Command | What it does |
 | --- | --- |
-| `essorun-server run --listen <address:port>` | Listens at one private IPv4 address or one private IPv6 address in brackets. |
+| `essorun-server install --listen <address:port>` | [Runs the server as a service](#install). |
+| `essorun-server run --listen <address:port>` | Listens at a private IPv4 address, or at a private IPv6 address in brackets. Give `--listen` up to four times. The service uses this command. |
 | `essorun-server first-start` | Prints the full server line and a start code. Lets you review and approve the first device for an empty server. |
-| `essorun-server address [host:port]` | Prints the full server line for the host and port you give. With no argument it uses the listening address. |
+| `essorun-server address [host:port]` | Prints the full server line for the host and port you give. With no argument it uses the first listening address. |
 | `essorun-server new-door-key` | Changes the door key and closes stranger connections that used the old one. Paired devices and machines receive the new key on their locked connection or at their next login. |
 | `essorun-server new-server-key` | Replaces the server key and the door key after you type `yes`. Prints the new full line. |
 | `essorun-server new-start` | Prints a start code and lets you review and approve a new list of devices. It keeps the locked session copies. |
 | `essorun-server restore` | Closes access after you bring back a database backup and prints a start code. To open the server again, end this command and make a [new start](#backups) with the computer that has the latest list. |
-| `essorun-server status` | Shows whether the server is ready, empty or closed for restore. Counts refused and pushed-out connections, first messages without a usable door token, and refused start proofs. |
+| `essorun-server status` | Shows whether the server is ready, empty or closed for restore, and which addresses are open. Counts refused and pushed-out connections, first messages without a usable door token, and refused start proofs. |
+
+`install` and `run` also know `--public` for a public address. This version
+[still refuses public addresses](plans/open-relay.md#pull-requests-in-order),
+with it and without it.
 
 ## Connection limits
 
@@ -139,11 +239,9 @@ minute. These counts contain no addresses or keys.
 
 ## First setup
 
-1. Put the server and computer on your private network. Run the server as
-   [a system user of its own](#the-administrators-password) with
-   `essorun-server --folder <path> run --listen <address:port>`.
-2. In a second terminal on the server, run
-   `sudo essorun-server --folder <path> first-start`. Use the same folder.
+1. Put the server and computer on your private network. [Install](#install) the
+   server.
+2. On the server, run `sudo essorun-server first-start`.
 3. On the computer, run `essorun setup`. Paste the full server line and then
    the start code when asked.
    If your computer reaches a different host or port, get its full line
@@ -160,8 +258,8 @@ minute. These counts contain no addresses or keys.
 ## The administrator's password
 
 A new start always [needs the password of the administrator](decisions/0075-a-new-start-needs-the-password.md).
-So run the server as a system user of its own, whose folder nobody else can
-open. Then local commands such as `first-start`, `address`, `new-door-key`
+So the server runs as a system user of its own, whose folder nobody else can
+open. [`install`](#install) makes both. Then local commands such as `first-start`, `address`, `new-door-key`
 and `new-server-key` work only for the server user or with `sudo`.
 
 Look whether your user can use `sudo` without a password. Run
@@ -182,7 +280,7 @@ message.
 
 ## Replace the server key
 
-Run `sudo essorun-server --folder <path> new-server-key` in the server's
+Run `sudo essorun-server new-server-key` in the server's
 terminal and type `yes`. The server closes every remote connection and starts
 using both new keys at once. Devices need the new line to connect again.
 
@@ -203,12 +301,19 @@ when you restore the database.
 
 If you run an older server version, stop the server before making a backup.
 
+To bring a backup back, stop the server first. Then move `server.db`,
+`server.db-wal` and `server.db-shm` out of the folder together, and only then put
+the backup there as `server.db`. The last two are often still there after a stop.
+An old `server.db-wal` beside a restored database **brings back the newer list and
+can damage the database**.
+
 For the planned public relay, see [what a stolen backup can
 expose](plans/open-relay.md#threats).
 
-If you copy files by hand, shut the server down cleanly first. Keep `server.db` and any
-`server.db-wal` file from the same stopped server together. The WAL holds recent
-writes that may still be missing from the database file.
+If you copy files by hand, stop the server first. Keep `server.db` and any
+`server.db-wal` file from the same stopped server together, also when you bring
+them back. The WAL holds recent writes that may still be missing from the database
+file.
 
 If the database and marker disagree, the server opens only its local socket.
 Bring back the matching database, or run `new-server-key` locally and give
@@ -224,8 +329,47 @@ For an older database, start with `run --restore` to keep access closed until
 you approve the list. If the marker also blocks the network, resolve the key
 first and get the line with `essorun-server address`. If the server is already
 running, `restore` closes access and waits for a signed list to review.
+
+If you [installed](#install) the server, bring a backup back like this. If a
+command fails, stop and fix the error before going on.
+
+1. Stop the service and move the old database to a new folder. The command
+   prints the folder. The WAL and SHM files may be missing.
+
+   ```
+   sudo sh -ec '
+       systemctl stop essorun-server
+       old=$(mktemp -d /root/essorun-old.XXXXXXXX)
+       printf "Keeping the old database in %s\n" "$old"
+       cd /var/lib/essorun-server
+       mv server.db "$old/"
+       for file in server.db-wal server.db-shm; do
+           if [ -e "$file" ] || [ -L "$file" ]; then
+               mv "$file" "$old/"
+           fi
+       done
+   '
+   ```
+
+2. Put the backup there for the user of the server:
+
+   ```
+   sudo install -o essorun-server -g essorun-server -m 600 <backup> /var/lib/essorun-server/server.db
+   ```
+
+3. Close the access. Use a port from 1024 here:
+
+   ```
+   sudo -u essorun-server essorun-server run --restore --listen <address:port>
+   ```
+
+   When it says that it listens, or that network access is closed, end it with
+   Ctrl+C.
+4. Run `sudo systemctl start essorun-server`. Access stays closed until you approve
+   the list.
+
 The command-line tool can reopen the server with a new start. If you have
-the computer with the latest list, run `sudo essorun-server --folder <path> new-start`
+the computer with the latest list, run `sudo essorun-server new-start`
 on the server and `essorun setup --new-start` on that computer. Paste the
 line and the start code from the restored server. Approve the address if asked. This uses
 the computer's saved list even if the server key or door key changed. If
@@ -235,13 +379,15 @@ devices and machines again.
 
 ### When you have only the 24 words
 
-1. After bringing back a backup, run
-   `essorun-server --folder <path> run --restore --listen <address:port>`.
+1. If you [installed](#install) the server, bring the backup back with the
+   [four steps above](#backups), so that the service runs again. For another
+   server, run `essorun-server run --restore --listen <address:port>` after
+   bringing back the backup, and leave it running.
    If the key marker blocks the network, run `new-server-key` locally first.
    If you ran `restore` by mistake on a working server, leave the server
    running. End any waiting `restore` command before the next step.
 2. In another terminal on the server machine, run
-   `sudo essorun-server --folder <path> new-start`. The start code allows a
+   `sudo essorun-server new-start`. The start code allows a
    device with the matching 24 words to read the saved list during this approval.
 3. Run `essorun setup --with-words` on the computer and paste the restored
    server's line. Enter the start code, then the 24 words from the time of the backup. Save and

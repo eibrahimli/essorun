@@ -7,27 +7,46 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use essorun_core::address::ServerAddress;
-use essorun_server::{Config, Server};
+use essorun_server::{Config, Server, install};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Parser)]
 #[command(about = "Keep and pass locked Essorun messages on a private network")]
 struct Args {
+    /// The private folder of the server. Without it, /var/lib/essorun-server.
     #[arg(long, global = true)]
     folder: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
 
+#[derive(clap::Args)]
+struct Listen {
+    /// A private address with its port. Give this up to four times.
+    #[arg(long = "listen", value_name = "ADDRESS:PORT", required = true)]
+    addresses: Vec<SocketAddr>,
+    /// Allow public addresses, in a version that has them enabled.
+    #[arg(long)]
+    public: bool,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Listen on the private network.
     Run {
-        #[arg(long)]
-        listen: SocketAddr,
+        #[command(flatten)]
+        listen: Listen,
         /// Keep a restored database closed until the list is approved.
         #[arg(long)]
         restore: bool,
+    },
+    /// Run the server as a strict service of systemd, now and after a restart.
+    Install {
+        #[command(flatten)]
+        listen: Listen,
+        /// Print the service and change nothing.
+        #[arg(long)]
+        print: bool,
     },
     /// Approve the first device for an empty server.
     FirstStart,
@@ -45,6 +64,14 @@ enum Command {
     NewServerKey,
 }
 
+impl Args {
+    fn folder(&self) -> PathBuf {
+        self.folder
+            .clone()
+            .unwrap_or_else(|| install::FOLDER.into())
+    }
+}
+
 fn main() -> std::process::ExitCode {
     if let Err(error) = run(Args::parse()) {
         let _ = writeln!(io::stderr(), "{error}");
@@ -54,12 +81,19 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run(args: Args) -> io::Result<()> {
-    let folder = args
-        .folder
-        .ok_or_else(|| io::Error::other("Give the server folder with --folder."))?;
+    if args.folder.is_some() && matches!(args.command, Command::Install { .. }) {
+        return Err(io::Error::other(format!(
+            "The service always uses {}. Leave out --folder.",
+            install::FOLDER
+        )));
+    }
+    let folder = args.folder();
     if matches!(
         args.command,
-        Command::FirstStart | Command::NewStart | Command::Restore
+        Command::FirstStart
+            | Command::NewStart
+            | Command::Restore
+            | Command::Install { print: false, .. }
     ) && !(io::stdin().is_terminal() && io::stdout().is_terminal())
     {
         return Err(io::Error::other(
@@ -73,10 +107,22 @@ fn run(args: Args) -> io::Result<()> {
                 .enable_all()
                 .build()?
                 .block_on(async {
-                    let config = Config::new(&folder, listen);
-                    let config = if restore { config.restoring() } else { config };
+                    let mut config = Config::new(&folder, listen.addresses);
+                    if listen.public {
+                        config = config.public();
+                    }
+                    if restore {
+                        config = config.restoring();
+                    }
                     Server::bind(config).await?.run().await
                 });
+        }
+        Command::Install { listen, print } => {
+            let plan = install::Plan::new(&listen.addresses, listen.public)?;
+            if print {
+                return io::stdout().write_all(plan.unit().as_bytes());
+            }
+            return plan.install();
         }
         Command::FirstStart => "first-start".to_owned(),
         Command::NewStart => "new-start".to_owned(),
@@ -101,7 +147,15 @@ fn run(args: Args) -> io::Result<()> {
         }
     };
     let mut socket = UnixStream::connect(folder.join("server.sock")).map_err(|error| {
-        io::Error::new(error.kind(), "Could not reach the server in that folder.")
+        let hint = if error.kind() == io::ErrorKind::PermissionDenied {
+            " Try it with sudo."
+        } else {
+            ""
+        };
+        io::Error::new(
+            error.kind(),
+            format!("Could not reach the server in {}.{hint}", folder.display()),
+        )
     })?;
     writeln!(socket, "{command}")?;
     let mut reader = io::BufReader::new(socket.try_clone()?);
@@ -138,5 +192,25 @@ fn run(args: Args) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other("The local command did not finish."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_uses_the_folder_of_the_service_without_the_option() {
+        for words in [
+            &["status"][..],
+            &["run", "--listen", "10.0.0.1:443"],
+            &["first-start"],
+        ] {
+            let args = Args::try_parse_from([&["essorun-server"], words].concat()).unwrap();
+            assert_eq!(args.folder(), PathBuf::from("/var/lib/essorun-server"));
+        }
+        let own = ["essorun-server", "status", "--folder", "/srv/own"];
+        let args = Args::try_parse_from(own).unwrap();
+        assert_eq!(args.folder(), PathBuf::from("/srv/own"));
     }
 }

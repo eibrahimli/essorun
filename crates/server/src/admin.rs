@@ -1,4 +1,4 @@
-use std::{io, net::SocketAddr};
+use std::{fmt::Write as _, io, net::SocketAddr};
 
 use essorun_connection::limits::APPROVAL;
 use essorun_core::address::ServerAddress;
@@ -10,8 +10,14 @@ use tokio::{
 
 use crate::{
     Shared, limits,
+    listeners::Listening,
     service::{KEY_MISMATCH, StartMode},
 };
+
+pub(crate) fn address_status(address: SocketAddr, open: bool) -> String {
+    let state = if open { "open" } else { "not open" };
+    format!("Address {address}: {state}.")
+}
 
 async fn line(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -28,14 +34,15 @@ async fn line(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
     ))
 }
 
-pub(crate) async fn serve(service: Shared, mut stream: UnixStream, listen: SocketAddr) {
+pub(crate) async fn serve(service: Shared, mut stream: UnixStream, addresses: Vec<Listening>) {
+    let listen = addresses[0].address;
     let Ok(Ok(command)) = timeout(essorun_connection::limits::LOGIN, line(&mut stream)).await
     else {
         return;
     };
     let mode = match command.as_slice() {
         b"status" => {
-            let status = {
+            let mut status = {
                 let service = service.lock().unwrap();
                 if service.identity().is_some() {
                     service.status()
@@ -43,6 +50,9 @@ pub(crate) async fn serve(service: Shared, mut stream: UnixStream, listen: Socke
                     format!("Closed for key recovery.\n{KEY_MISMATCH}Refused start proofs: 0.\n")
                 }
             };
+            for one in &addresses {
+                let _ = writeln!(status, "{}", address_status(one.address, one.open));
+            }
             let _ = stream.write_all(status.as_bytes()).await;
             return;
         }

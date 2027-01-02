@@ -197,7 +197,10 @@ async fn the_local_terminal_gets_the_code_and_closing_it_ends_the_approval() {
     let task = tokio::spawn(crate::admin::serve(
         service.clone(),
         socket,
-        "127.0.0.1:7443".parse().unwrap(),
+        vec![crate::listeners::Listening {
+            address: "127.0.0.1:7443".parse().unwrap(),
+            open: true,
+        }],
     ));
     let mut terminal = BufReader::new(terminal);
     terminal

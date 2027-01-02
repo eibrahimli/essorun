@@ -18,7 +18,7 @@ workspace = true
 clap.workspace = true
 essorun-connection = { path = "../connection" }
 essorun-core.workspace = true
-nix = { workspace = true, features = ["fs"] }
+nix = { workspace = true, features = ["fs", "user"] }
 rusqlite.workspace = true
 rustls.workspace = true
 tokio = { workspace = true, features = ["net"] }

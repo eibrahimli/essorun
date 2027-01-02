@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, ErrorKind, Write},
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -29,6 +29,43 @@ fn private_folder() -> tempfile::TempDir {
     let folder = tempfile::tempdir_in("/tmp").unwrap();
     fs::set_permissions(folder.path(), fs::Permissions::from_mode(0o700)).unwrap();
     folder
+}
+
+async fn bind_restartable_server(folder: &Path) -> Server {
+    // Stay below the default ephemeral ranges on Linux and macOS so automatic
+    // port allocation cannot take this port between restarts.
+    const PORT_COUNT: u32 = 10_000;
+    let start = std::process::id().wrapping_mul(97) % PORT_COUNT;
+    for offset in 0..32 {
+        let port = 20_000 + ((start + offset) % PORT_COUNT) as u16;
+        let listen = ([127, 0, 0, 1], port).into();
+        match Server::bind(Config::for_tests_on(folder, listen)).await {
+            Ok(server) => return server,
+            Err(error) if error.kind() == ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("Could not bind the test server on {listen}: {error}"),
+        }
+    }
+    panic!("No free loopback port for the test server after 32 attempts");
+}
+
+async fn restart_server(config: impl Fn() -> Config) -> Server {
+    use tokio::time::{Instant, sleep_until};
+
+    // On macOS, a child spawned before close-on-exec is set can keep the port
+    // bound until it exits. Give commands on a busy CI runner time to finish.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match Server::bind(config()).await {
+            Err(error) if error.kind() == ErrorKind::AddrInUse => {
+                let now = Instant::now();
+                if now >= deadline {
+                    panic!("Could not restart the test server: {error}");
+                }
+                sleep_until((now + Duration::from_millis(25)).min(deadline)).await;
+            }
+            result => return result.unwrap(),
+        }
+    }
 }
 
 async fn server_command(folder: &Path, name: &'static str, answer: &'static str) -> Output {
@@ -83,6 +120,64 @@ fn the_program_exits_with_an_error_when_a_local_request_is_refused() {
     responder.join().unwrap();
     assert!(!outcome.status.success());
     assert!(String::from_utf8_lossy(&outcome.stdout).contains("The server has no address"));
+}
+
+fn server_tool(words: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_essorun-server"))
+        .args(words)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn install_can_print_the_service_and_refuses_what_it_cannot_do() {
+    let area = private_folder();
+    let folder = area.path().to_str().unwrap();
+    let printed = server_tool(&["install", "--print", "--listen", "10.0.0.1:443"]);
+    assert!(printed.status.success());
+    let unit = String::from_utf8(printed.stdout).unwrap();
+    assert!(unit.starts_with("# Written by \"essorun-server install\"."));
+    assert!(unit.contains("run --listen 10.0.0.1:443\n"), "{unit}");
+
+    for (words, part) in [
+        (&["install", "--listen", "10.0.0.1:443"][..], "interactive"),
+        (
+            &["install", "--print", "--listen", "1.1.1.1:443"],
+            "--public",
+        ),
+        (
+            &["install", "--print", "--public", "--listen", "1.1.1.1:443"],
+            "not enabled yet",
+        ),
+        (
+            &["--folder", folder, "install", "--listen", "10.0.0.1:443"],
+            "Leave out --folder",
+        ),
+        (
+            &[
+                "--folder",
+                folder,
+                "run",
+                "--public",
+                "--listen",
+                "1.1.1.1:443",
+            ],
+            "not enabled yet",
+        ),
+        (
+            &["install", "--listen", "10.0.0.1:443\nUser=root"],
+            "invalid",
+        ),
+        (&["install", "--print"], "--listen"),
+    ] {
+        let output = server_tool(words);
+        assert!(!output.status.success(), "{words:?}");
+        assert!(output.stdout.is_empty(), "{words:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(part), "{words:?}: {error}");
+    }
+    assert_eq!(fs::read_dir(area.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -255,7 +350,7 @@ async fn replacing_the_server_key_requires_yes_and_prints_the_current_line() {
 async fn a_database_from_before_replacement_can_open_only_after_local_rekeying() {
     let area = private_folder();
     let folder = area.path();
-    let initial = Server::bind(Config::for_tests(folder)).await.unwrap();
+    let initial = bind_restartable_server(folder).await;
     let original = initial.address().unwrap();
     let listen = original.socket().unwrap();
     drop(initial);
@@ -263,25 +358,19 @@ async fn a_database_from_before_replacement_can_open_only_after_local_rekeying()
     let backup = folder.join("before.db");
     fs::copy(&database, &backup).unwrap();
 
-    let server = Server::bind(Config::for_tests_on(folder, listen))
-        .await
-        .unwrap();
+    let server = restart_server(|| Config::for_tests_on(folder, listen)).await;
     let task = tokio::spawn(server.run());
     let changed = address_line(&server_command(folder, "new-server-key", "yes\n").await);
     task.abort();
     let _ = task.await;
 
-    let restarted = Server::bind(Config::for_tests_on(folder, listen))
-        .await
-        .unwrap();
+    let restarted = restart_server(|| Config::for_tests_on(folder, listen)).await;
     assert_eq!(restarted.address().unwrap(), changed);
     drop(restarted);
     let matching = folder.join("matching.db");
     fs::copy(&database, &matching).unwrap();
     fs::copy(&backup, &database).unwrap();
-    let recovered = Server::bind(Config::for_tests_on(folder, listen))
-        .await
-        .unwrap();
+    let recovered = restart_server(|| Config::for_tests_on(folder, listen)).await;
     let task = tokio::spawn(recovered.run());
     assert!(tokio::net::TcpStream::connect(listen).await.is_err());
     let status = server_command(folder, "status", "").await;
@@ -297,16 +386,12 @@ async fn a_database_from_before_replacement_can_open_only_after_local_rekeying()
     let _ = task.await;
 
     fs::copy(&matching, &database).unwrap();
-    let matching = Server::bind(Config::for_tests_on(folder, listen))
-        .await
-        .unwrap();
+    let matching = restart_server(|| Config::for_tests_on(folder, listen)).await;
     assert_eq!(matching.address().unwrap(), changed);
     drop(matching);
 
     fs::copy(&backup, &database).unwrap();
-    let recovered = Server::bind(Config::for_tests_on(folder, listen).restoring())
-        .await
-        .unwrap();
+    let recovered = restart_server(|| Config::for_tests_on(folder, listen).restoring()).await;
     let task = tokio::spawn(recovered.run());
     let fresh = address_line(&server_command(folder, "new-server-key", "yes\n").await);
     assert!(fresh.require_keys().unwrap().0 != original.require_keys().unwrap().0);
