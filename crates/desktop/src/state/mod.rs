@@ -1,10 +1,12 @@
 //! One app entity. Pages read its projections and subscribe to their changes.
 
 mod catalogue;
+mod queue;
 mod requests;
 mod start_problem;
 
 pub use catalogue::{MODEL, Machine, Need, Project, ProjectSessions, REASONING, SessionRow};
+pub use queue::QueueRow;
 pub use requests::{Delivery, Denial, Operation, ReasonAction};
 pub use start_problem::StartProblem;
 
@@ -74,6 +76,7 @@ pub struct AppState {
     daemons: BTreeMap<MachineId, Arc<dyn Daemon>>,
     histories: BTreeMap<Key, Conversation>,
     follows: BTreeMap<Key, Task<()>>,
+    queues: BTreeMap<Key, queue::Queue>,
     watches: BTreeMap<MachineId, Watching>,
     settings: BTreeMap<(MachineId, String), crate::daemon::Result<Vec<Setting>>>,
     loading_settings: BTreeSet<(MachineId, String)>,
@@ -110,6 +113,7 @@ impl AppState {
             daemons: BTreeMap::new(),
             histories: BTreeMap::new(),
             follows: BTreeMap::new(),
+            queues: BTreeMap::new(),
             watches: BTreeMap::new(),
             settings: BTreeMap::new(),
             loading_settings: BTreeSet::new(),
@@ -235,7 +239,8 @@ impl AppState {
                 }
             });
         });
-        self.follows.insert(key, task);
+        self.follows.insert(key.clone(), task);
+        self.sync_queue(&key, cx);
     }
 
     fn history_batch(
@@ -319,6 +324,7 @@ impl AppState {
                 .collect();
             self.follows.retain(|key, _| open.contains(key));
             self.histories.retain(|key, _| open.contains(key));
+            self.queues.retain(|key, _| open.contains(key));
             self.save();
             cx.emit(Change::Layout);
         }
@@ -459,13 +465,17 @@ impl AppState {
             && text != self.draft(&key)
         {
             let not_sent = self.draft_not_sent(&key);
+            let files = self.draft_files(&key).to_vec();
+            let queue = self.draft_for_queue(&key);
             self.memory.put_draft(Draft {
                 key: key.clone(),
                 text,
                 attempt: None,
                 not_sent,
+                files,
+                queue,
             });
-            if self.draft(&key).is_empty() {
+            if self.memory.draft(&key).is_none() {
                 self.deliveries.retain(|(old, _)| *old != key);
             }
             self.save();
@@ -624,6 +634,12 @@ impl AppState {
                 tabs.push(tab);
             }
         }
+        for key in self.unconfirmed_edits() {
+            let tab = Tab::Session(key.clone());
+            if self.tabs().location(&tab).is_none() && !tabs.contains(&tab) {
+                tabs.push(tab);
+            }
+        }
         tabs
     }
 
@@ -639,7 +655,7 @@ impl AppState {
                     }
                     _ => false,
                 }
-        })
+        }) || matches!(tab, Tab::Session(key) if self.unconfirmed_edits().any(|one| one == key))
     }
 
     /// Closes the tabs of sessions that are gone. Their unsent texts wait in a new session.
@@ -653,6 +669,7 @@ impl AppState {
         self.operations.retain(|operation, _| {
             !matches!(operation, Operation::Set(key, _) | Operation::RetryStart(key, _) | Operation::Stop(key) if gone(key))
         });
+        self.forget_queues(&gone);
         let lost: Vec<_> = self
             .memory
             .drafts
@@ -675,8 +692,13 @@ impl AppState {
             draft.key = DraftKey::NewSession(id);
             draft.attempt = None;
             draft.not_sent = true;
+            // The machine removes the files together with the session.
+            draft.files.clear();
             self.save();
         }
+        self.memory
+            .drafts
+            .retain(|draft| !draft.text.is_empty() || !draft.files.is_empty());
         self.update_tabs(
             |tabs| {
                 tabs.retain(
@@ -843,6 +865,8 @@ impl AppState {
                 for key in stopped {
                     self.read_history(key, cx);
                 }
+                self.sync_queues(id, cx);
+                self.repeat_edits(|key| &key.machine == id, cx);
                 cx.emit(Change::Catalogue);
             }
             Ok(News::Status(status)) => {
@@ -884,6 +908,8 @@ impl AppState {
                     }
                     _ => true,
                 };
+                let queue_changed = (machine.sessions.get(&key.id))
+                    .is_none_or(|old| old.session.info.queue != session.info.queue);
                 let over = !catalogue::works(session.info.state);
                 let state_changed = machine
                     .sessions
@@ -893,6 +919,7 @@ impl AppState {
                     let a = &old.session.info;
                     let b = &session.info;
                     list_changed
+                        || queue_changed
                         || a.settings != b.settings
                         || old.session.mode != session.mode
                         || a.branch != b.branch
@@ -909,6 +936,10 @@ impl AppState {
                 );
                 if state_changed {
                     self.forget_work(over, |one| *one == key);
+                }
+                if queue_changed {
+                    self.forget_continue(&key);
+                    self.sync_queue(&key, cx);
                 }
                 if over {
                     self.clear_busy_messages(|one| *one == key, cx);

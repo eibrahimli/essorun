@@ -9,8 +9,9 @@ use crate::{
 };
 use essorun_core::{
     api::{
-        AgentStatus, Entry, FileDiff, Item, Moment, NewSession, Problem, ProjectSettings, Reply,
-        Request, SessionInfo, SessionState, Status, ToolState, ToolStep,
+        AgentStatus, Entry, FileDiff, FileInfo, FileKind, Item, Moment, NewSession, Problem,
+        ProjectSettings, QueueInfo, QueuedFile, QueuedMessage, Reply, Request, SessionInfo,
+        SessionState, Status, TakenBack, ToolState, ToolStep,
     },
     id::Id,
 };
@@ -208,8 +209,14 @@ struct Machine {
     jobs: Vec<Job>,
     watchers: Vec<Subscriber<News>>,
     changed: Option<mpsc::UnboundedSender<()>>,
-    messages: BTreeMap<Id, (Id, usize)>,
+    messages: BTreeMap<Id, Said>,
+    files: BTreeMap<Id, FileInfo>,
+    taken: BTreeMap<Id, TakenBack>,
     next_say: Option<Fault>,
+    next_take: Option<Fault>,
+    next_queue: Option<Result<QueueInfo>>,
+    queue_page: usize,
+    queue_reads: usize,
     next_review: Option<Result<Vec<FileDiff>>>,
     next_start: Option<Fault>,
     next_rename: Option<Fault>,
@@ -222,12 +229,23 @@ struct Machine {
     visits: Vec<(Moment, String, oneshot::Sender<Reply>)>,
 }
 
+/// What the session got under a message id, for a request that comes twice.
+#[derive(Clone, PartialEq, Eq)]
+struct Said {
+    session: Id,
+    text: String,
+    files: Vec<Id>,
+}
+
 struct Story {
     session: Session,
     entries: Vec<Entry>,
     watchers: Vec<Subscriber<Entry>>,
     /// A message that the agent did not get.
     waiting: Option<String>,
+    queue: Vec<QueuedMessage>,
+    /// When the agent was stopped. A second stop leaves the queue for a moment.
+    stopped: Option<Moment>,
     questions: BTreeMap<u64, Vec<essorun_core::api::AnswerChoice>>,
     unmerged: bool,
     goes_on_after_a_denial: bool,
@@ -249,6 +267,9 @@ struct Progress {
 const ANOTHER_WAY: u8 = 10;
 /// The stage in which an agent was told to stop.
 const STOPPED: u8 = 11;
+
+const MOST_QUEUED: usize = 50;
+const QUEUE_CANCEL_GRACE: i64 = 2_000;
 
 /// The words of the daemon about a message that the agent did not get.
 fn still_waits(message: &str) -> String {
@@ -273,6 +294,8 @@ impl Story {
             entries: Vec::new(),
             watchers: Vec::new(),
             waiting: None,
+            queue: Vec::new(),
+            stopped: None,
             questions: BTreeMap::new(),
             unmerged: false,
             goes_on_after_a_denial: false,
@@ -324,6 +347,8 @@ impl Story {
             );
         }
         self.progress = None;
+        self.stopped = Some(at);
+        self.pause_queue(true);
         let waits = self.waiting.as_deref().map(still_waits);
         let reason = format!("You stopped the agent.{}", waits.unwrap_or_default());
         self.state(at, SessionState::Ready, Some(&reason));
@@ -337,6 +362,50 @@ impl Story {
             tool: self.session.info.newest + 1,
             permission: None,
         });
+    }
+
+    /// Every change of the queue has a new version.
+    fn queue_changed(&mut self) {
+        let queue = &mut self.session.info.queue;
+        queue.waiting = self.queue.len() as u32;
+        queue.version += 1;
+    }
+
+    fn pause_queue(&mut self, paused: bool) {
+        if self.session.info.queue.paused != paused {
+            self.session.info.queue.paused = paused;
+            self.queue_changed();
+        }
+    }
+
+    fn busy(&self) -> bool {
+        matches!(
+            self.session.info.state,
+            SessionState::Working
+                | SessionState::Preparing
+                | SessionState::NeedsYou
+                | SessionState::Waiting
+        )
+    }
+
+    /// Takes the oldest queued message for sending, unless the queue is paused.
+    fn send_queued(&mut self, at: Moment) -> bool {
+        if self.session.info.queue.paused || self.queue.is_empty() {
+            return false;
+        }
+        let message = self.queue.remove(0);
+        self.queue_changed();
+        self.session.info.archived = false;
+        self.emit(
+            at,
+            Item::User {
+                text: message.text,
+                files: message.files.into_iter().map(|file| file.info).collect(),
+            },
+        );
+        self.state(at, SessionState::Working, None);
+        self.schedule(at, 1);
+        true
     }
 
     fn send_waiting(&mut self, at: Moment, message: &str) {
@@ -451,6 +520,9 @@ impl Story {
                     self.send_waiting(at, &message);
                     return false;
                 }
+                if self.send_queued(at) {
+                    return true;
+                }
                 self.state(at, SessionState::Ready, None);
                 self.progress = None;
                 return true;
@@ -491,6 +563,117 @@ impl ExampleDaemon {
 
     pub fn fail_next_message(&self, fault: Fault) {
         self.state.lock().expect("example state").next_say = Some(fault);
+    }
+
+    pub fn fail_next_take_back(&self, fault: Fault) {
+        self.state.lock().expect("example state").next_take = Some(fault);
+    }
+
+    /// Answers the next question about a queue with this.
+    pub fn next_queue(&self, result: Result<QueueInfo>) {
+        self.state.lock().expect("example state").next_queue = Some(result);
+    }
+
+    /// Lists only so many messages at once.
+    pub fn set_queue_page(&self, size: usize) {
+        self.state.lock().expect("example state").queue_page = size;
+    }
+
+    /// How often a queue was asked for.
+    pub fn queue_reads(&self) -> usize {
+        self.state.lock().expect("example state").queue_reads
+    }
+
+    /// What the machine has in a queue.
+    pub fn queue(&self, session: &Id) -> Vec<QueuedMessage> {
+        let machine = self.state.lock().expect("example state");
+        machine
+            .sessions
+            .get(session)
+            .expect("a session")
+            .queue
+            .clone()
+    }
+
+    /// Queues messages from another device, here with the names of their files.
+    pub fn queue_messages(&self, session: &Id, messages: &[(&str, &[&str])]) {
+        let now = self.clock.now();
+        let mut machine = self.state.lock().expect("example state");
+        for (text, names) in messages {
+            let files: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let id = Id::random();
+                    let info = FileInfo {
+                        name: (*name).into(),
+                        kind: FileKind::File,
+                        size: 240_000,
+                    };
+                    machine.files.insert(id.clone(), info);
+                    id
+                })
+                .collect();
+            let said = Said {
+                session: session.clone(),
+                text: (*text).into(),
+                files,
+            };
+            let _ = machine.say(Id::random(), said, true, now);
+        }
+    }
+
+    /// The answers to old requests are kept for only one day.
+    pub fn forget_taken(&self) {
+        let mut machine = self.state.lock().expect("example state");
+        let gone = std::mem::take(&mut machine.taken);
+        for taken in gone.into_values() {
+            machine.messages.remove(&taken.message);
+        }
+    }
+
+    /// Takes a message away, as another device or the agent does.
+    pub fn take_queued(&self, session: &Id, sent: bool) {
+        let now = self.clock.now();
+        let mut machine = self.state.lock().expect("example state");
+        let story = machine.sessions.get_mut(session).expect("a session");
+        let message = story.queue.remove(0);
+        story.queue_changed();
+        if sent {
+            let files = message.files.into_iter().map(|file| file.info).collect();
+            let text = message.text;
+            story.emit(now, Item::User { text, files });
+        } else {
+            machine.messages.remove(&message.id);
+        }
+    }
+
+    /// Ends the work well. The next message of an open queue is sent.
+    pub fn finish_work(&self, session: &Id) {
+        let now = self.clock.now();
+        let mut machine = self.state.lock().expect("example state");
+        let story = machine.sessions.get_mut(session).expect("a session");
+        story.step(Progress {
+            due: now,
+            stage: 4,
+            writing: false,
+            tool: 0,
+            permission: None,
+        });
+        let row = story.session.clone();
+        machine.news(News::Session(row));
+        machine.wake();
+    }
+
+    /// Ends the work with an error, which pauses the queue.
+    pub fn fail_work(&self, session: &Id) {
+        let now = self.clock.now();
+        let mut machine = self.state.lock().expect("example state");
+        let story = machine.sessions.get_mut(session).expect("a session");
+        story.progress = None;
+        story.pause_queue(true);
+        story.state(now, SessionState::Failed, Some("The agent ended."));
+        let row = story.session.clone();
+        machine.news(News::Session(row));
     }
 
     pub fn fail_next_start(&self, fault: Fault) {
@@ -703,7 +886,10 @@ impl Daemon for ExampleDaemon {
 
     fn request_timeout(&self, request: &Request) -> Option<Duration> {
         Some(Duration::from_secs(match request {
-            Request::Start(_) | Request::Say { .. } | Request::Answer { .. } => 2,
+            Request::Start(_)
+            | Request::Say { .. }
+            | Request::Answer { .. }
+            | Request::TakeBack { .. } => 2,
             Request::AgentSettings { .. }
             | Request::Cancel { .. }
             | Request::Continue { .. }
@@ -936,8 +1122,25 @@ impl Machine {
             }
             Request::Start(request) => return self.start(request, now),
             Request::Say {
-                id, session, text, ..
-            } => return self.say(id, session, text, now),
+                id,
+                session,
+                text,
+                files,
+                queue,
+            } => {
+                let said = Said {
+                    session,
+                    text,
+                    files,
+                };
+                return self.say(id, said, queue, now);
+            }
+            Request::Queue { session, after } => return self.queue(session, after.as_ref()),
+            Request::TakeBack {
+                id,
+                session,
+                message,
+            } => return self.take_back(id, session, message),
             Request::Answer {
                 session,
                 question,
@@ -980,11 +1183,17 @@ impl Machine {
                 reply
             }
             Request::Continue { session } => self.change(session, |story| {
-                if story.progress.is_some() || !story.questions.is_empty() {
+                if story.busy() {
+                    story.pause_queue(false);
                     return Ok(());
                 }
-                let Some(message) = story.waiting.take() else {
+                if story.waiting.is_none() && story.queue.is_empty() {
                     return Err(Problem::other("no message waits in this session"));
+                }
+                story.pause_queue(false);
+                let Some(message) = story.waiting.take() else {
+                    story.send_queued(now);
+                    return Ok(());
                 };
                 story.session.info.archived = false;
                 story.state(now, SessionState::Working, None);
@@ -1096,7 +1305,7 @@ impl Machine {
                         what: UNMERGED_WORK.into(),
                     })
                 } else if self.sessions.remove(&session).is_some() {
-                    self.messages.retain(|_, (owner, _)| *owner != session);
+                    self.messages.retain(|_, said| said.session != session);
                     self.news(News::SessionDeleted(session));
                     self.wake();
                     if self.agent_copy_stays {
@@ -1117,15 +1326,17 @@ impl Machine {
 
     fn cancel(&mut self, session: Id, now: Moment) -> Reply {
         self.change(session, |story| {
-            if !matches!(
-                story.session.info.state,
-                SessionState::Preparing
-                    | SessionState::Working
-                    | SessionState::Waiting
-                    | SessionState::NeedsYou
-            ) {
-                if let Some(message) = story.waiting.take() {
-                    let words = format!("You dropped what still waited: \"{message}\".");
+            if !story.busy() {
+                let mut dropped: Vec<_> = story.waiting.take().into_iter().collect();
+                let keeps =
+                    (story.stopped).is_some_and(|stopped| now.0 - stopped.0 <= QUEUE_CANCEL_GRACE);
+                if !keeps && !story.queue.is_empty() {
+                    dropped.extend(story.queue.drain(..).map(|message| message.text));
+                    story.queue_changed();
+                }
+                if !dropped.is_empty() {
+                    let names: Vec<_> = dropped.iter().map(|one| format!("\"{one}\"")).collect();
+                    let words = format!("You dropped what still waited: {}.", names.join(", "));
                     story.state(now, SessionState::Ready, Some(&words));
                 }
                 return Ok(());
@@ -1229,55 +1440,77 @@ impl Machine {
         }
     }
 
-    fn say(&mut self, id: Id, session: Id, text: String, now: Moment) -> Result<Reply> {
+    fn say(&mut self, id: Id, said: Said, queue: bool, now: Moment) -> Result<Reply> {
         let fault = self.next_say.take();
         if let Some(result) = refuse(fault) {
             return result;
         }
-        let Some(story) = self.sessions.get_mut(&session) else {
-            return Ok(Reply::Problem(missing("session", session)));
+        let Some(story) = self.sessions.get_mut(&said.session) else {
+            return Ok(Reply::Problem(missing("session", said.session)));
         };
-        if let Some((owner, index)) = self.messages.get(&id) {
-            return Ok(
-                if *owner == session
-                    && matches!(
-                        story.entries.get(*index).map(|entry| &entry.item),
-                        Some(Item::User { text: old, .. }) if *old == text
-                    )
-                {
-                    Reply::Done
-                } else {
-                    Reply::Problem(Problem::other("Another message already has this id."))
-                },
-            );
+        if let Some(old) = self.messages.get(&id) {
+            return Ok(if *old != said {
+                Reply::Problem(Problem::other("Another message already has this id."))
+            } else if queue && story.queue.iter().any(|one| one.id == id) {
+                Reply::Queued {
+                    id,
+                    paused: story.session.info.queue.paused,
+                }
+            } else {
+                Reply::Done
+            });
         }
-        if matches!(
-            story.session.info.state,
-            SessionState::Working
-                | SessionState::Preparing
-                | SessionState::NeedsYou
-                | SessionState::Waiting
-        ) {
+        let files: Option<Vec<_>> = (said.files.iter())
+            .map(|id| Some((id.clone(), self.files.get(id)?.clone())))
+            .collect();
+        let Some(files) = files else {
+            return Ok(Reply::Problem(Problem::other(
+                "an attached file is missing or is not complete",
+            )));
+        };
+        if queue && story.queue.len() >= MOST_QUEUED {
+            return Ok(Reply::Problem(Problem::QueueFull));
+        }
+        if !queue && story.busy() {
             return Ok(Reply::Problem(Problem::Busy));
         }
-        self.messages.insert(id, (session, story.entries.len()));
-        let waiting = story.waiting.take();
-        if waiting.is_some() {
-            story.waiting = Some(text.clone());
-        }
-        story.session.info.archived = false;
-        story.emit(
-            now,
-            Item::User {
-                text,
-                files: Vec::new(),
-            },
-        );
-        story.state(now, SessionState::Working, None);
-        if let Some(waiting) = waiting {
-            story.send_waiting(now, &waiting);
+        self.messages.insert(id.clone(), said.clone());
+        let mut reply = Reply::Done;
+        if queue {
+            let files = files.into_iter().map(|(id, info)| QueuedFile { id, info });
+            story.queue.push(QueuedMessage {
+                id: id.clone(),
+                text: said.text,
+                files: files.collect(),
+                added: now,
+            });
+            story.queue_changed();
+            if story.busy() || !story.send_queued(now) {
+                let paused = story.session.info.queue.paused;
+                reply = Reply::Queued { id, paused };
+            }
         } else {
-            story.schedule(now, 1);
+            let waiting = story.waiting.take();
+            if waiting.is_some() {
+                story.waiting = Some(said.text.clone());
+            }
+            if story.queue.is_empty() {
+                story.pause_queue(false);
+            }
+            story.session.info.archived = false;
+            story.emit(
+                now,
+                Item::User {
+                    text: said.text,
+                    files: files.into_iter().map(|(_, info)| info).collect(),
+                },
+            );
+            story.state(now, SessionState::Working, None);
+            if let Some(waiting) = waiting {
+                story.send_waiting(now, &waiting);
+            } else {
+                story.schedule(now, 1);
+            }
         }
         let row = story.session.clone();
         self.news(News::Session(row));
@@ -1285,7 +1518,75 @@ impl Machine {
         if fault == Some(Fault::LostAnswer) {
             Err(Failure::NoAnswer)
         } else {
-            Ok(Reply::Done)
+            Ok(reply)
+        }
+    }
+
+    fn queue(&mut self, session: Id, after: Option<&Id>) -> Result<Reply> {
+        self.queue_reads += 1;
+        if let Some(result) = self.next_queue.take() {
+            return result.map(Reply::Queue);
+        }
+        let Some(story) = self.sessions.get(&session) else {
+            return Ok(Reply::Problem(missing("session", session)));
+        };
+        let start = after
+            .and_then(|after| story.queue.iter().position(|one| one.id == *after))
+            .map_or(0, |index| index + 1);
+        let end = story.queue.len().min(start + self.queue_page);
+        let messages = story.queue[start..end].to_vec();
+        Ok(Reply::Queue(QueueInfo {
+            session,
+            paused: story.session.info.queue.paused,
+            version: story.session.info.queue.version,
+            next: (end < story.queue.len())
+                .then(|| messages.last().map(|one| one.id.clone()))
+                .flatten(),
+            messages,
+        }))
+    }
+
+    /// The same request gets the same answer again.
+    fn take_back(&mut self, id: Id, session: Id, message: Id) -> Result<Reply> {
+        let fault = self.next_take.take();
+        if let Some(result) = refuse(fault) {
+            return result;
+        }
+        if let Some(taken) = self.taken.get(&id) {
+            return Ok(if taken.message == message {
+                Reply::TakenBack(taken.clone())
+            } else {
+                Reply::Problem(Problem::other("another take-back already used this id"))
+            });
+        }
+        let Some(story) = self.sessions.get_mut(&session) else {
+            return Ok(Reply::Problem(Problem::MessageGone));
+        };
+        let Some(index) = story.queue.iter().position(|one| one.id == message) else {
+            let again = self.taken.values().any(|taken| taken.message == message);
+            let sent = !again && self.messages.contains_key(&message);
+            return Ok(Reply::Problem(if sent {
+                Problem::MessageSending
+            } else {
+                Problem::MessageGone
+            }));
+        };
+        let old = story.queue.remove(index);
+        story.queue_changed();
+        let row = story.session.clone();
+        let taken = TakenBack {
+            id: id.clone(),
+            session,
+            message,
+            text: old.text,
+            files: old.files,
+        };
+        self.taken.insert(id, taken.clone());
+        self.news(News::Session(row));
+        if fault == Some(Fault::LostAnswer) {
+            Err(Failure::NoAnswer)
+        } else {
+            Ok(Reply::TakenBack(taken))
         }
     }
 }

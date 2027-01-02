@@ -46,6 +46,7 @@ pub mod output_box;
 pub mod permission;
 pub mod problem;
 pub mod project_row;
+pub mod queued_message;
 pub mod recovery_word;
 pub mod row_button;
 pub mod section_row;
