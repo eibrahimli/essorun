@@ -357,6 +357,7 @@ impl Machine {
             message: message.into(),
             new_worktree: true,
             settings: Default::default(),
+            permission: None,
         }
     }
 

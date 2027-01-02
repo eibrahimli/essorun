@@ -8,12 +8,13 @@ use std::{
 };
 
 use essorun_agent::{
-    Agent, AgentEvent, AgentKind, Error, OpenedSession, SessionLimits, Setting, StartOptions,
-    StopReport, process,
+    Agent, AgentCommand, AgentEvent, AgentKind, Error, OpenedSession, SessionLimits, Setting,
+    StartOptions, StopReport, process,
 };
 use essorun_core::{
     api::{ProjectSettings, SessionInfo},
     id::Id,
+    permission::{Permission, usual},
 };
 use essorun_store::daemon::{Details, Program};
 use essorun_workspace::{Checkout, Project};
@@ -23,7 +24,7 @@ use super::prepare::{Git, workspace_of};
 use crate::{
     folders,
     hub::{Hub, OpenWorkspace},
-    log, point,
+    log, permission, point,
 };
 
 /// An open agent with its conversation.
@@ -36,6 +37,8 @@ pub struct Live {
     set: BTreeMap<String, String>,
     /// Everything that the agent started, as far as we know.
     programs: Vec<Program>,
+    /// What the agent may do without asking, as long as it is open.
+    pub permission: Permission,
     /// The agent did not know the old conversation, so this is a new one.
     pub began_again: bool,
     /// Keeps new projects out of this workspace until the agent has stopped.
@@ -127,7 +130,9 @@ pub async fn agent(hub: Arc<Hub>, git: Git, details: Details) -> Result<Live, St
     let text = |error: Error| error.to_string();
     let kind = AgentKind::from_id(&info.agent).ok_or("Essorun does not know this agent")?;
     // An agent does not always notice itself that its sandbox does not work.
-    let command = hub.agent_for_session(kind).await?;
+    let mut command = hub.agent_for_session(kind).await?;
+    let permission = mode_of(&hub, &details)?;
+    give_mode(&mut command, kind, permission)?;
     let start = details.start_commit.as_deref().unwrap_or_default();
     // From the commit and not from the workspace, which an agent can change.
     let file = kind.rules_file();
@@ -186,6 +191,7 @@ pub async fn agent(hub: Arc<Hub>, git: Git, details: Details) -> Result<Live, St
             events,
             settings: opened.settings,
             set: BTreeMap::new(),
+            permission,
             programs: programs.unwrap_or_default(),
             began_again,
             _workspace: workspace,
@@ -196,6 +202,44 @@ pub async fn agent(hub: Arc<Hub>, git: Git, details: Details) -> Result<Live, St
             Err(error)
         }
     }
+}
+
+/// The mode that the user chose, or why the agent does not start with it.
+fn mode_of(hub: &Hub, details: &Details) -> Result<Permission, String> {
+    let info = &details.info;
+    let permission = info.permission.ok_or("nobody knows the permission mode")?;
+    permission::check(&info.agent, permission).map_err(|problem| problem.to_string())?;
+    if permission::is_choice_of_a_phone(&hub.folders, details) {
+        return Err(format!(
+            "a phone chose Full access. {}",
+            permission::NEEDS_COMPUTER
+        ));
+    }
+    Ok(permission)
+}
+
+/// The last step before `essorun_agent`, which still starts each agent only in
+/// its usual mode. Any other one is refused here, because an agent must never
+/// have other limits than the user sees. When `StartOptions` takes a
+/// [`Permission`], it gets this one, and this function goes.
+fn give_mode(
+    command: &mut AgentCommand,
+    kind: AgentKind,
+    permission: Permission,
+) -> Result<(), String> {
+    #[cfg(debug_assertions)]
+    if crate::testing::give_mode(command, permission) {
+        return Ok(());
+    }
+    let _ = command;
+    if permission == usual(kind.id()) {
+        return Ok(());
+    }
+    Err(format!(
+        "this version of Essorun cannot start {} with \"{}\" yet",
+        kind.name(),
+        permission.name()
+    ))
 }
 
 async fn reserve_workspace(

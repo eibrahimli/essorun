@@ -167,6 +167,7 @@ async fn round_trip(line: &Line, project: PathBuf, agent: &Path) {
             files: Vec::new(),
             new_worktree: false,
             settings: Default::default(),
+            permission: None,
         }))
         .await
         .unwrap(),

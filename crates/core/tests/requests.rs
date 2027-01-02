@@ -1,6 +1,9 @@
 //! A daemon never carries out only a part of a request.
 
-use essorun_core::api::{ChangeProject, Edit, Request};
+use essorun_core::{
+    api::{ChangeProject, Edit, Request},
+    permission::Permission,
+};
 
 const JOB: &str = r#"{"add-job":{"id":"0123456789abcdef","name":"a","project":"b","agent":"codex","message":"c","schedule":{"repeat":{"daily":{"time":"07:15"}},"zone":"Europe/Berlin"},"result":"commit","check":true}}"#;
 
@@ -36,6 +39,10 @@ fn a_request_is_never_understood_only_in_part() {
         r#"{"add-project":{"name":"a","folder":"/a","main_branch":null,"setup":null,"check":null,"hidden":true}}"#,
         r#"{"sessions":{"archived":false,"machine":"b"}}"#,
         r#"{"fly":{}}"#,
+        // A mode that does not exist here must not become another one.
+        r#"{"start":{"id":"0123456789abcdef","project":"a","agent":"codex","message":"b","permission":"plan"}}"#,
+        r#"{"change-permission":{"session":"0123456789abcdef","permission":"yolo"}}"#,
+        r#"{"change-permission":{"session":"0123456789abcdef"}}"#,
     ] {
         let read = serde_json::from_str::<Request>(newer);
         assert!(read.is_err(), "the daemon runs {read:?}");
@@ -58,10 +65,33 @@ fn a_request_is_never_understood_only_in_part() {
         r#"{"delete":{"session":"0123456789abcdef","anyway":true}}"#,
         r#"{"start":{"id":"0123456789abcdef","project":"a","agent":"codex","message":"b"}}"#,
         r#"{"add-project":{"name":"a","folder":"/a","main_branch":null,"setup":null,"check":null}}"#,
+        r#"{"start":{"id":"0123456789abcdef","project":"a","agent":"codex","message":"b","permission":"ask"}}"#,
+        r#"{"change-permission":{"session":"0123456789abcdef","permission":"accept-edits"}}"#,
         r#""status""#,
         JOB,
     ] {
         let read = serde_json::from_str::<Request>(good);
         assert!(read.is_ok(), "{read:?}");
     }
+}
+
+/// What was saved or sent before there was a choice keeps its text, and an older
+/// daemon still understands a request that names no mode.
+#[test]
+fn a_request_without_a_mode_stays_as_it_was() {
+    let Request::AddJob(job) = serde_json::from_str(JOB).unwrap() else {
+        panic!("this is a job")
+    };
+    assert_eq!(job.permission, None);
+    assert_eq!(job.mode(), Permission::Ask);
+    assert!(!serde_json::to_string(&job).unwrap().contains("permission"));
+    let with = JOB.replacen(
+        r#""check":true"#,
+        r#""check":true,"permission":"full-access""#,
+        1,
+    );
+    let Request::AddJob(job) = serde_json::from_str(&with).unwrap() else {
+        panic!("this is a job")
+    };
+    assert_eq!(job.mode(), Permission::FullAccess);
 }

@@ -17,7 +17,7 @@ use std::{
 };
 
 use essorun_agent::{AgentCommand, AgentKind};
-use essorun_core::api::Moment;
+use essorun_core::{api::Moment, permission::Permission};
 use essorun_workspace::{
     LeftOut, Project, Remote, RunCommitDifference, Source, Unmerged, Workspace,
     fence::{Ended, Fence, Outcome},
@@ -179,6 +179,17 @@ impl Agents for FakeAgents {
     fn warning(&self) -> Option<String> {
         None
     }
+}
+
+/// The fake agent gets the chosen mode in a variable, so that a test can see what
+/// would reach a real one. `false` with real agents.
+pub fn give_mode(command: &mut AgentCommand, permission: Permission) -> bool {
+    let is_fake = settings().is_some_and(|settings| !settings.agent.is_empty());
+    if is_fake {
+        let word = permission.word().into();
+        command.env.push(("ESSORUN_TEST_MODE".into(), word));
+    }
+    is_fake
 }
 
 /// How long the programs of a stopped command may take to end.

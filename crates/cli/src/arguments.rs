@@ -7,10 +7,10 @@ use std::{
 
 use clap::{
     Args, Parser, Subcommand,
-    builder::TypedValueParser,
+    builder::{PossibleValuesParser, TypedValueParser},
     error::{ContextKind, ContextValue, ErrorKind},
 };
-use essorun_core::{address::ServerAddress, id::Id, name::Name};
+use essorun_core::{address::ServerAddress, id::Id, name::Name, permission::Permission};
 
 #[derive(Clone)]
 struct ServerAddressParser;
@@ -210,6 +210,14 @@ pub enum Command {
         #[arg(value_parser = setting)]
         setting: (String, String),
     },
+    /// Choose what the agent of a session may do without asking, from the next
+    /// message on
+    Permission {
+        session: String,
+        /// Full access is what some agents call YOLO
+        #[arg(value_name = "MODE", value_parser = modes())]
+        permission: Permission,
+    },
     /// Stop what the agent does now. The session stays, and messages that were
     /// not sent yet still wait. When nothing is done now, they are dropped
     Cancel { session: String },
@@ -235,7 +243,7 @@ pub enum Command {
         /// The name of the job
         job: String,
     },
-    /// Start, pause or remove a job
+    /// Start, change, pause or remove a job
     #[command(subcommand)]
     Job(JobCommand),
     /// Show which agents work here, with their models and settings
@@ -386,6 +394,11 @@ pub struct Start {
     /// Attach a file. You can use this more than once
     #[arg(long = "file", value_name = "PATH")]
     pub files: Vec<PathBuf>,
+    /// What the agent may do without asking. "essorun agents" shows the choices of
+    /// each agent and the one that counts when you leave this out. Full access is
+    /// what some agents call YOLO
+    #[arg(long, value_name = "MODE", value_parser = modes())]
+    pub permission: Option<Permission>,
     /// A setting of the agent, such as model=... You can use this more than once
     #[arg(long, value_name = "SETTING=VALUE", value_parser = setting)]
     pub set: Vec<(String, String)>,
@@ -421,9 +434,17 @@ pub struct Schedule {
     /// this, the work is only committed on a branch of its own
     #[arg(long)]
     pub pull_request: bool,
+    /// What the agent may do without asking. "essorun agents" shows the choices of
+    /// each agent and the one that counts when you leave this out. Full access is
+    /// what some agents call YOLO
+    #[arg(long, value_name = "MODE", value_parser = modes())]
+    pub permission: Option<Permission>,
     /// A setting of the agent, such as model=... You can use this more than once
     #[arg(long, value_name = "SETTING=VALUE", value_parser = setting)]
     pub set: Vec<(String, String)>,
+    /// Save a job with Full access without a question
+    #[arg(long)]
+    pub anyway: bool,
     pub message: String,
 }
 
@@ -462,6 +483,17 @@ pub struct Days {
 pub enum JobCommand {
     /// Start a job now. Its next time stays the same
     Run { job: String },
+    /// Change what the agent of a job may do without asking. A run that already
+    /// started keeps its mode
+    Change {
+        job: String,
+        /// Full access is what some agents call YOLO
+        #[arg(long, value_name = "MODE", value_parser = modes())]
+        permission: Permission,
+        /// Save a job with Full access without a question
+        #[arg(long)]
+        anyway: bool,
+    },
     /// Start no new runs until you resume it
     Pause { job: String },
     /// Start new runs again, from the next time on
@@ -512,8 +544,20 @@ fn id(text: &str) -> Result<Id, String> {
     Id::try_from(text.to_owned()).map_err(|error| error.to_string())
 }
 
+/// The help and the errors list the words.
+fn modes() -> impl TypedValueParser<Value = Permission> {
+    PossibleValuesParser::new(Permission::ALL.map(Permission::word))
+        .map(|word| Permission::from_word(&word).expect("only these words are possible"))
+}
+
 fn setting(text: &str) -> Result<(String, String), String> {
     match text.split_once('=') {
+        // The agents call it a setting too, but Essorun keeps it apart.
+        Some(("mode", _)) => Err(
+            "choose what the agent may do with --permission at the start, or later with \
+             \"essorun permission\" or \"essorun job change\""
+                .into(),
+        ),
         Some((name, value)) if !name.is_empty() && !value.is_empty() => {
             Ok((name.into(), value.into()))
         }
@@ -544,5 +588,10 @@ mod tests {
     fn a_setting_has_a_name_and_a_value() {
         assert_eq!(setting("a=b=c"), Ok(("a".into(), "b=c".into())));
         assert!(setting("a").is_err() && setting("=b").is_err());
+        assert!(
+            setting("mode=full-access")
+                .unwrap_err()
+                .contains("--permission")
+        );
     }
 }

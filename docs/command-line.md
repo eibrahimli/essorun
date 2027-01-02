@@ -237,6 +237,7 @@ essorun open 4f7a
 - A text with several lines can be pasted into `open`. Press Enter to send it as one message. A few old terminals do not tell programs what is pasted. There it is sent at once, and a slow connection can split it.
 - A session can be named by the first letters of its id.
 - `essorun agents` lists the models and settings. Choose one with `--set`, for example `--set model=haiku`.
+- `--permission` chooses [what the agent may do without asking](#choose-what-an-agent-may-do).
 
 | You want to | Command |
 | --- | --- |
@@ -247,6 +248,7 @@ essorun open 4f7a
 | Answer question 12 with choice 1 | `essorun answer 4f7a 12 1` |
 | Stop what the agent does now | `essorun cancel 4f7a` |
 | Send the messages that still wait | `essorun continue 4f7a` |
+| Choose what the agent may do | `essorun permission 4f7a ask` |
 | Rename a session | `essorun rename 4f7a "Repair login"` |
 | Take a session out of the list | `essorun archive 4f7a` |
 | Remove a session for good | `essorun delete 4f7a` |
@@ -256,6 +258,28 @@ essorun open 4f7a
 - Sometimes a message could not be sent, for example because the agent did not start. Then it waits, and the conversation says so. It goes to the agent before your next message. `continue` sends it at once, and `cancel` drops it.
 - `rename` changes the name shown in Essorun. The Git branch and folder keep their names.
 - `delete` removes the conversation and tries to remove the agent's copy. In a separate worktree it also removes the folder and branch, after checking for unmerged work. Use `--anyway` to confirm that loss. For a session in the project's folder, the folder, branch and changes stay in place. [Codex can keep old text](open-questions.md) in unused parts of its database files for a while.
+
+### Choose what an agent may do
+
+Each session and each job has a [permission mode](ui.md#permission-modes). `essorun agents` shows the modes that each agent offers, and the one that counts when you choose none.
+
+| Mode | `--permission` |
+| --- | --- |
+| Ask for approval | `ask` |
+| Accept edits | `accept-edits` |
+| Approve for me | `approve-for-me` |
+| Full access | `full-access` |
+
+```
+essorun start --project my-app --agent codex --permission approve-for-me "Fix the login bug"
+essorun permission 4f7a ask
+```
+
+- `essorun list` and `essorun open` show the mode of a session.
+- A change counts from the next message on. An agent that works now finishes its turn in the old mode. When the agent is at rest, Essorun closes it, and your next message opens it again in the new mode. The conversation goes on.
+- **Full access** is what some agents call YOLO. The agent never asks, and nothing keeps it inside its workspace. [Read first what this means](security.md#full-access). An open lock stands next to it in the lists.
+- On one of your computers, Full access starts only from a computer and never from a phone.
+- This version can start each agent only in the mode that counts without a choice. Every other mode is saved and shown, but the agent does not start with it yet, and the history says so.
 
 ### Messages that wait in a queue
 
@@ -306,6 +330,7 @@ essorun runs nightly
 - **`--pull-request`** needs [GitHub's program `gh`](https://cli.github.com), signed in on this machine with `gh auth login`. Essorun looks at this when you add the job. The run starts from the main branch of the remote, so commits that only this machine has are never in it. When the remote does not answer, it starts from the last version that Git has from there. It does not work when you fetch from one project and push to another one, such as your own copy, or to several at once. When you change the remote while a run works, nothing is pushed.
 - **`--check`** runs the check command of the project when the agent is done. It runs in the workspace, so it can pass because of a file that is not in the commit. When it fails, the agent tries to repair its work. After three failed checks the run has failed, and its work is still committed.
 - When the agent changed nothing, there is no check, no commit and no pull request.
+- **`--permission`** chooses [what the agent may do without asking](#choose-what-an-agent-may-do). Essorun warns before it saves a job with Full access, because the job runs while nobody is watching. In a terminal it asks you. Scripts and `--json` need `--anyway`. A run keeps the mode that the job had when the run started.
 - The agent can ask you something, as in every session. Then the run waits for your answer.
 - A run with a late question waits before it checks, commits or opens a pull request. After a late Yes, the agent goes on in the same run. If all the late answers are No, the run takes its next step. A plain `say` or `cancel` stops the run until you use `continue`. A queued message waits for the whole run.
 
@@ -314,6 +339,7 @@ essorun runs nightly
 | Start a run now | `essorun job run nightly` |
 | Start no new runs for a while | `essorun job pause nightly` |
 | Go on with it | `essorun job resume nightly` |
+| Choose what its next runs may do | `essorun job change nightly --permission ask` |
 | Retry the newest run, for example after all checks failed or when `gh` was not signed in | `essorun job retry nightly` |
 | Retry another run, also when its job is removed | `essorun job retry 4f7a` |
 | Stop a run that works | `essorun cancel 4f7a` |

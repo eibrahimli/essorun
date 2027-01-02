@@ -42,26 +42,32 @@ pub enum Error {
 #[derive(Debug, Clone)]
 pub struct Folders {
     base: PathBuf,
+    /// Where Essorun is when nobody names another folder.
+    usual: Option<PathBuf>,
 }
 
 impl Folders {
     /// `ESSORUN_FOLDER`, or the usual place of this system. The command-line
     /// tool looks in the same place.
     pub fn find() -> Result<Self, Error> {
-        if let Some(folder) = std::env::var_os("ESSORUN_FOLDER") {
-            return Ok(Self {
-                base: folder.into(),
-            });
-        }
         let home = std::env::home_dir().filter(|home| home.is_absolute());
-        let home = home.ok_or(Error::NoHome)?;
-        let base = if cfg!(target_os = "macos") {
-            "Library/Application Support/Essorun"
-        } else {
-            ".local/share/essorun"
+        let usual = home.map(|home| {
+            home.join(if cfg!(target_os = "macos") {
+                "Library/Application Support/Essorun"
+            } else {
+                ".local/share/essorun"
+            })
+        });
+        let Some(folder) = std::env::var_os("ESSORUN_FOLDER") else {
+            let base = usual.clone().ok_or(Error::NoHome)?;
+            return Ok(Self { base, usual });
         };
+        // A test looks only at its own folder.
+        #[cfg(debug_assertions)]
+        let usual = usual.filter(|_| crate::testing::settings().is_none());
         Ok(Self {
-            base: home.join(base),
+            base: folder.into(),
+            usual,
         })
     }
 
@@ -96,6 +102,13 @@ impl Folders {
     /// Hidden from agents: the database (including the keys) and the socket.
     pub fn private(&self) -> PathBuf {
         self.base.join("private")
+    }
+
+    /// Also the private folder in the usual place, where the command-line tool
+    /// keeps its keys when this daemon uses another folder.
+    pub fn all_private(&self) -> Vec<PathBuf> {
+        let usual = self.usual.iter().map(|base| base.join("private"));
+        std::iter::once(self.private()).chain(usual).collect()
     }
 
     pub fn database(&self) -> PathBuf {

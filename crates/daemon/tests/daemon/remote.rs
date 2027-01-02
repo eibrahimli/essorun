@@ -41,6 +41,8 @@ mod faults;
 mod lost;
 #[path = "remote_measure.rs"]
 mod measure;
+#[path = "remote_permission.rs"]
+mod permission;
 
 const PRIVATE_TEXT: &str = "the violet otter knows private words";
 const WAIT: Duration = Duration::from_secs(8);
@@ -513,6 +515,7 @@ async fn approved_pairing_commands_and_copies_survive_a_daemon_restart() {
             files: Vec::new(),
             new_worktree: false,
             settings: Default::default(),
+            permission: None,
         }),
     );
     assert!(matches!(device.send(&order).await, Reply::Session(_)));
