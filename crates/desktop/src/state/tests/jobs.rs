@@ -2,20 +2,21 @@
 
 use super::{reviews::Desktop, row, snapshot};
 use crate::{
+    clock::Clock,
     daemon::{Failure, Job, Key, MachineId, News, Unseen},
-    memory::{JobDraftKey, JobForm},
-    state::{AppState, Delivery, Machine, Need, Operation, RUNS_PAGE, catalogue},
+    memory::{JobDraftKey, JobForm, Memory},
+    state::{AppState, Change, Delivery, Machine, Need, Operation, RUNS_PAGE, catalogue},
     tabs::{Place, Tab},
 };
 use essorun_core::{
     api::{
-        JobInfo, JobRemoval, JobResult, JobSettings, Moment, Problem, Reply, Request, RunInfo,
-        RunState, SessionState,
+        Entry, Item, JobInfo, JobRemoval, JobResult, JobSettings, Moment, Problem, Reply, Request,
+        RunInfo, RunState, SessionState,
     },
     id::Id,
     schedule::{Repeat, Schedule},
 };
-use std::time::Duration;
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 fn settings(name: &str) -> JobSettings {
     JobSettings {
@@ -776,4 +777,191 @@ fn a_memory_without_jobs_starts_without_forms() {
         assert!(state.job_runs().is_none());
         assert!(state.chosen_job().is_none());
     });
+}
+
+#[test]
+fn the_end_of_a_removal_comes_back_into_a_closed_window() {
+    let app = Desktop::new();
+    let (job, other) = (settings("Checks"), settings("Links"));
+    let (key, second) = (app.job(&job, &[], &[]), app.job(&other, &[], &[]));
+    let shown = || {
+        app.read(|state| {
+            let removal = state.removal()?;
+            Some((
+                removal.key.clone(),
+                removal.warnings.len(),
+                removal.report.is_some(),
+            ))
+        })
+    };
+    let send = || {
+        app.update(|state, cx| {
+            state.remove_job(cx);
+            state.close_removal(cx);
+        });
+        assert_eq!(shown(), None);
+        app.request().1
+    };
+    app.update(|state, cx| state.ask_remove_job(key.clone(), cx));
+    let warnings = vec!["one".into()];
+    let answer = send();
+    answer
+        .send(Ok(Reply::Problem(Problem::JobRemovalWarning { warnings })))
+        .unwrap();
+    assert_eq!(shown(), Some((key.clone(), 1, false)));
+
+    // Another question does not take the place of a removal on its way.
+    let answer = send();
+    app.update(|state, cx| state.ask_remove_job(second.clone(), cx));
+    app.news(News::JobDeleted(job.id.clone()));
+    let report = JobRemoval {
+        kept_agent_copy: vec![Id::random()],
+        ..JobRemoval::default()
+    };
+    answer.send(Ok(Reply::JobRemoved(report))).unwrap();
+    assert_eq!(shown(), Some((second.clone(), 0, false)));
+    app.update(|state, cx| state.close_removal(cx));
+    assert_eq!(shown(), Some((key, 1, true)));
+    app.update(|state, cx| state.close_removal(cx));
+    assert_eq!(shown(), None);
+
+    // Nothing is left to say when everything went as the user wanted.
+    app.update(|state, cx| state.ask_remove_job(second.clone(), cx));
+    let answer = send();
+    app.news(News::JobDeleted(other.id.clone()));
+    answer
+        .send(Ok(Reply::JobRemoved(JobRemoval::default())))
+        .unwrap();
+    assert_eq!(shown(), None);
+}
+
+#[test]
+fn a_new_end_of_a_run_frees_its_buttons() {
+    let app = Desktop::new();
+    let job = settings("Checks");
+    let mut stopped = run(&job, RunState::Interrupted, 10);
+    let row = row(
+        &app.machine,
+        "Checks",
+        SessionState::Ready,
+        Moment(0),
+        false,
+        true,
+    );
+    stopped.session = Some(row.key.id.clone());
+    app.news(News::Session(row.session.clone()));
+    app.job(&job, std::slice::from_ref(&stopped), &[]);
+    for operation in [
+        Operation::Continue(row.key.clone()),
+        Operation::Stop(row.key.clone()),
+    ] {
+        app.update(|state, cx| match &operation {
+            Operation::Stop(key) => state.stop(key.clone(), cx),
+            _ => state.continue_run(&app.key(&stopped.id), cx),
+        });
+        app.request().1.send(Ok(Reply::Done)).unwrap();
+        assert_eq!(app.operation(&operation), Some(Delivery::Sent));
+        // It went on and ended again before the app heard of it.
+        stopped.ended = stopped.ended.map(|end| Moment(end.0 + 10));
+        app.job(&job, std::slice::from_ref(&stopped), &[]);
+        assert_eq!(app.operation(&operation), None);
+    }
+}
+
+#[test]
+fn a_run_that_waits_stays_when_it_was_seen_and_is_old() {
+    let app = Desktop::new();
+    let job = settings("Checks");
+    let waits = run(&job, RunState::Interrupted, 1);
+    let newer: Vec<_> = (2..8)
+        .map(|end| run(&job, RunState::Finished, end))
+        .collect();
+    let key = app.job(&job, &newer, std::slice::from_ref(&waits));
+    let open = || {
+        app.update(|state, cx| state.choose_job(key.clone(), Some(waits.id.clone()), cx));
+        app.cx.run_until_parked();
+        app.daemon.1.lock().unwrap().pop_front()
+    };
+    let (_, _, answer) = open().expect("a seen run");
+    answer.send(Ok(Reply::Done)).unwrap();
+    assert_eq!(app.needs(), std::slice::from_ref(&waits.id));
+    assert!(open().is_none());
+    assert_eq!(app.needs(), std::slice::from_ref(&waits.id));
+}
+
+#[test]
+fn the_length_of_a_working_run_moves_on_only_while_somebody_looks() {
+    let noon = Moment(12 * 60 * crate::clock::MINUTE);
+    let clock = Clock::running(noon, jiff::tz::TimeZone::UTC);
+    let app = Desktop::at(clock, Memory::default(), Vec::new());
+    let job = settings("Checks");
+    let mut works = run(&job, RunState::Working, noon.0);
+    works.ended = None;
+    let key = app.job(&job, &[works], &[]);
+    let times = Rc::new(Cell::new(0));
+    let count = times.clone();
+    let _updates = app.cx.update(|cx| {
+        cx.subscribe(&app.state, move |_, change, _| {
+            if matches!(change, Change::Time) {
+                count.set(count.get() + 1);
+            }
+        })
+    });
+    let minute = || {
+        app.cx.executor().advance_clock(Duration::from_secs(61));
+        app.cx.run_until_parked();
+    };
+    minute();
+    assert_eq!(times.get(), 0);
+    app.update(|state, cx| state.open_job(key.clone(), None, Place::Current, cx));
+    minute();
+    assert_eq!(times.get(), 1);
+    app.update(|state, cx| state.open_tab(Tab::Look, Place::Current, cx));
+    minute();
+    assert_eq!(times.get(), 1);
+}
+
+#[test]
+fn a_run_that_went_on_has_no_length() {
+    let app = Desktop::new();
+    let job = settings("Checks");
+    let key = app.job(&job, &[], &[]);
+    let length = |run: &RunInfo| app.read(|state| state.run_length(&app.key(&run.id), run));
+    let mut failed = run(&job, RunState::Failed, 10);
+    failed.created = Moment(0);
+    app.job(&job, std::slice::from_ref(&failed), &[]);
+    assert!(length(&failed).is_some());
+    failed.state = RunState::Finished;
+    failed.ended = Some(Moment(90 * crate::clock::MINUTE));
+    app.job(&job, std::slice::from_ref(&failed), &[]);
+    assert_eq!(length(&failed), None);
+
+    // The history tells about what happened before the app was open.
+    let mut row = row(
+        &app.machine,
+        "Checks",
+        SessionState::Ready,
+        Moment(0),
+        false,
+        true,
+    );
+    let mut old = run(&job, RunState::Finished, 20);
+    old.session = Some(row.key.id.clone());
+    row.session.info.run = Some(old.id.clone());
+    app.news(News::Session(row.session.clone()));
+    app.job(&job, &[old.clone()], &[]);
+    assert!(length(&old).is_some());
+    app.update(|state, cx| {
+        state.open_job(key, Some(old.id.clone()), Place::Current, cx);
+        let entry = Entry {
+            number: 1,
+            at: Moment(0),
+            item: Item::State {
+                state: SessionState::Working,
+                reason: Some("You let the run try it again.".into()),
+            },
+        };
+        state.history_batch(&row.key, Ok(vec![entry]), cx);
+    });
+    assert_eq!(length(&old), None);
 }

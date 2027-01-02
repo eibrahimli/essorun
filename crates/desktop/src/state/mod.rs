@@ -200,7 +200,7 @@ impl AppState {
     }
 
     pub fn next_job(&self) -> Option<Moment> {
-        catalogue::next_job(&self.machines)
+        catalogue::next_job(&self.machines, self.clock.now())
     }
 
     pub fn conversation(&self, key: &Key) -> Option<&Conversation> {
@@ -263,6 +263,9 @@ impl AppState {
         entries: crate::daemon::Result<Vec<Entry>>,
         cx: &mut Context<Self>,
     ) -> bool {
+        for entry in entries.iter().flatten() {
+            self.note_resumed(key, &entry.item);
+        }
         let Some(conversation) = self.histories.get_mut(key) else {
             return false;
         };
@@ -827,6 +830,7 @@ impl AppState {
             return;
         }
         let at = catalogue::next_change(&self.machines, &self.clock);
+        let at = at.into_iter().chain(self.next_length()).min();
         if self.timer.as_ref().map(|(when, _)| *when) == at {
             return;
         }

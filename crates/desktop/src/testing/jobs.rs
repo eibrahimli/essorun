@@ -87,7 +87,7 @@ fn the_example_has_the_jobs_and_runs_of_the_drawing() {
                 let marks = info.last_runs.iter().rev();
                 (
                     info.job.name.clone(),
-                    job_words::next(row.job, clock),
+                    job_words::next(row.machine, row.job, clock),
                     job_words::repeats(&info.job.schedule.repeat),
                     marks
                         .map(|run| job_words::run_mark(run.state))
@@ -147,7 +147,7 @@ fn the_example_has_the_jobs_and_runs_of_the_drawing() {
         let drawn = [
             (
                 "Today 04:00",
-                "Failed, npm test did not pass",
+                "Failed, the check failed 3 times",
                 Some("12 min"),
             ),
             ("Yesterday 04:00", "Passed, 6 files changed", Some("8 min")),
@@ -157,9 +157,10 @@ fn the_example_has_the_jobs_and_runs_of_the_drawing() {
         ]
         .map(|(time, how, length)| (time.into(), how.into(), length.map(Into::into)));
         assert_eq!(rows, drawn);
+        let vps = state.machine(&machine).unwrap();
         let job = state.job(&job(Planned::Packages)).unwrap();
         assert_eq!(
-            job_words::next_sentence(job, clock),
+            job_words::next_sentence(vps, job, clock),
             "Next run tomorrow at 04:00"
         );
     });
@@ -271,7 +272,13 @@ fn a_stopped_run_waits_goes_on_fails_its_check_and_passes_the_next_one() {
     // Looking at it does not take it away, and it is there only once.
     app.change(|state, cx| state.choose_job(key.clone(), Some(started.id.clone()), cx));
     assert_eq!(needs(&mut app), 1);
-    app.read(|state| assert!(!state.job(&key).unwrap().is_unseen(&started.id)));
+    app.read(|state| {
+        let unseen = state.job(&key).unwrap().unseen.as_ref().unwrap();
+        assert_eq!(
+            (unseen.runs[0].id.clone(), unseen.count),
+            (started.id.clone(), 1)
+        );
+    });
     // At rest, a stop would drop waiting messages, so nothing is sent.
     app.change(|state, cx| state.stop_run(&started, cx));
     app.change(|state, cx| state.continue_run(&started, cx));

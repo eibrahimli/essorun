@@ -2,7 +2,7 @@
 
 use super::{
     AppState, Change, Delivery, Key, MachineId, Operation, Place, Tab,
-    catalogue::{Machine, works},
+    catalogue::{Machine, next_minute, works},
     requests::{Call, save_first, settles_attempt},
 };
 use crate::{
@@ -12,16 +12,22 @@ use crate::{
     memory::{JobAttempt, JobDraft, JobDraftKey, JobForm, RunAttempt},
 };
 use essorun_core::{
-    api::{JobRemoval, JobSettings, Moment, Problem, Reply, Request, RunInfo, RunState},
+    api::{Item, JobRemoval, JobSettings, Moment, Problem, Reply, Request, RunInfo, RunState},
     id::Id,
     schedule::Repeat,
 };
 use gpui_kit::{AsyncApp, Context, Task, WeakEntity};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// So many runs are shown first, and so many more each time.
 pub const RUNS_PAGE: u32 = 50;
 const CHANGED_ELSEWHERE: &str = "this job was changed on another device while you edited it";
+
+/// How the daemon begins what it writes when a run is repeated or continued.
+const WENT_ON: [&str; 2] = [
+    "You let the run try it again.",
+    "You were stopped while you worked.",
+];
 
 const ALREADY_RAN: &str =
     "the run of your last click is over already. Start the job again for a new run";
@@ -55,7 +61,27 @@ pub struct Removal {
     pub warnings: Vec<String>,
     /// What happened to the work, once the job is gone.
     pub report: Option<JobRemoval>,
-    open: bool,
+    window: Window,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Window {
+    Open,
+    /// The user closed it while the removal was on its way.
+    Closed,
+    /// It has something to say as soon as no other one is open.
+    Waits,
+}
+
+impl Removal {
+    /// Whether the machine could not do all that the user asked for.
+    fn left_something(&self, report: &JobRemoval) -> bool {
+        !report.pending_here.is_empty()
+            || !report.kept_agent_copy.is_empty()
+            || !report.unverified_pushed.is_empty()
+            || self.delete_here && report.kept_here > 0
+            || self.delete_pushed && !report.kept_pushed.is_empty()
+    }
 }
 
 #[derive(Default)]
@@ -63,7 +89,10 @@ pub(super) struct Jobs {
     chosen: Option<Key>,
     run: Option<Id>,
     runs: Option<Runs>,
-    removal: Option<Removal>,
+    /// The question that is open, and removals whose answer is not read yet.
+    removals: Vec<Removal>,
+    /// Runs that went on after an end. The time between counts as their length.
+    resumed: BTreeSet<Key>,
     deliveries: BTreeMap<JobDraftKey, Delivery>,
 }
 
@@ -89,7 +118,8 @@ impl AppState {
             machine.jobs.iter().map(move |(id, job)| {
                 let info = &job.info;
                 let planned = || info.job.schedule.next_after(now);
-                let next = info.next.or_else(|| info.paused.then(planned).flatten());
+                let next = machine.next_run(job, now);
+                let next = next.or_else(|| info.paused.then(planned).flatten());
                 let key = Key {
                     machine: machine.id.clone(),
                     id: id.clone(),
@@ -183,6 +213,19 @@ impl AppState {
             .or_else(|| loaded?.rows.iter().find(|run| run.id == key.id))
     }
 
+    /// The run of a conversation and its job. The news has only the newest runs,
+    /// and the Jobs page has read older ones.
+    pub fn run_of(&self, session: &Key) -> Option<(Key, &RunInfo)> {
+        let info = &self.session(session)?.session.info;
+        let machine = &session.machine;
+        let key = |id: &Id| Key {
+            machine: machine.clone(),
+            id: id.clone(),
+        };
+        let run = self.find_run(&key(info.run.as_ref()?))?;
+        Some((key(&run.job), run)).filter(|(job, _)| self.job(job).is_some())
+    }
+
     /// The conversation of a run, unless it is deleted.
     pub fn run_session(&self, run: &Key) -> Option<Key> {
         let key = Key {
@@ -195,6 +238,32 @@ impl AppState {
     /// How many files a run changed, when its machine has counted them.
     pub fn run_files(&self, run: &Key) -> Option<u32> {
         self.session(&self.run_session(run)?)?.session.changed_files
+    }
+
+    /// How long a run took, or how long it has been going on. `None` when nobody
+    /// knows, because the time in which it waited for the user would be in it.
+    pub fn run_length(&self, key: &Key, run: &RunInfo) -> Option<String> {
+        if self.jobs.resumed.contains(key) {
+            return None;
+        }
+        job_words::run_length(run, self.clock().now())
+    }
+
+    /// Looks whether a run went on after an end, in what its history says.
+    pub(super) fn note_resumed(&mut self, session: &Key, item: &Item) {
+        let text = match item {
+            Item::State { reason, .. } => reason.as_deref(),
+            Item::Notice { text } | Item::User { text, .. } => Some(text.as_str()),
+            _ => None,
+        };
+        let goes_on = text.is_some_and(|text| WENT_ON.iter().any(|words| text.starts_with(words)));
+        if goes_on
+            && let Some(row) = self.session(session)
+            && let Some(id) = row.session.info.run.clone()
+        {
+            let machine = session.machine.clone();
+            self.jobs.resumed.insert(Key { machine, id });
+        }
     }
 
     /// What the last failed check of a run said, from the conversation of the chosen run.
@@ -225,6 +294,14 @@ impl AppState {
         {
             self.read_history(session, cx);
         }
+        self.timer(cx);
+    }
+
+    /// When the length of the working run on a visible page gets longer.
+    pub(super) fn next_length(&self) -> Option<Moment> {
+        let job = self.job(self.jobs.chosen.as_ref()?)?;
+        let run = job.info.active_run.as_ref()?;
+        (self.jobs_shown()).then(|| next_minute(run.created, self.clock().now()))
     }
 
     fn jobs_shown(&self) -> bool {
@@ -487,10 +564,14 @@ impl AppState {
                 .then_some(found.ended)
                 .flatten()
         });
-        if let Some(ended) = ended {
+        // An interrupted run stays in the list, so its end can be seen already.
+        if let Some(ended) = ended
+            && let operation = Operation::SeeRun(run.clone(), ended)
+            && self.operation(&operation) != Some(&Delivery::Sent)
+        {
             self.operate(
                 &run.machine,
-                Operation::SeeRun(run.clone(), ended),
+                operation,
                 Call::SeeRun(run.id.clone(), ended),
                 cx,
             );
@@ -523,42 +604,72 @@ impl AppState {
     pub fn ask_remove_job(&mut self, key: Key, cx: &mut Context<Self>) {
         let Some(job) = self.job(&key) else { return };
         let name = job.info.job.name.clone();
-        let operation = Operation::RemoveJob(key.clone());
-        if self.operation(&operation) == Some(&Delivery::Sending) {
-            if let Some(removal) = self.jobs.removal.as_mut().filter(|one| one.key == key) {
-                removal.open = true;
-                cx.emit(Change::Jobs);
-            }
-            return;
+        self.put_away_removal();
+        if let Some(removal) = self.jobs.removals.iter_mut().find(|one| one.key == key) {
+            removal.window = Window::Open;
+        } else {
+            self.operations.remove(&Operation::RemoveJob(key.clone()));
+            self.jobs.removals.push(Removal {
+                key,
+                name,
+                delete_here: false,
+                delete_pushed: false,
+                warnings: Vec::new(),
+                report: None,
+                window: Window::Open,
+            });
         }
-        self.operations.remove(&operation);
-        self.jobs.removal = Some(Removal {
-            key,
-            name,
-            delete_here: false,
-            delete_pushed: false,
-            warnings: Vec::new(),
-            report: None,
-            open: true,
-        });
         cx.emit(Change::Jobs);
     }
 
     pub fn removal(&self) -> Option<&Removal> {
-        self.jobs.removal.as_ref().filter(|removal| removal.open)
+        (self.jobs.removals.iter()).find(|removal| removal.window == Window::Open)
     }
 
-    /// A removal that has begun goes on.
-    pub fn close_removal(&mut self, cx: &mut Context<Self>) {
-        if let Some(removal) = &mut self.jobs.removal {
-            removal.open = false;
+    fn open_removal(&mut self) -> Option<&mut Removal> {
+        (self.jobs.removals.iter_mut()).find(|removal| removal.window == Window::Open)
+    }
+
+    /// Closes the window. A removal that has begun goes on.
+    fn put_away_removal(&mut self) {
+        let Some(key) = self.removal().map(|removal| removal.key.clone()) else {
+            return;
+        };
+        let operation = Operation::RemoveJob(key.clone());
+        let on_its_way = match self.operation(&operation) {
+            Some(Delivery::Sending) => true,
+            // The news came before the answer, which says what stayed.
+            Some(Delivery::Sent) => self.removal().is_some_and(|one| one.report.is_none()),
+            _ => false,
+        };
+        if on_its_way {
+            if let Some(removal) = self.open_removal() {
+                removal.window = Window::Closed;
+            }
+        } else {
+            self.jobs.removals.retain(|removal| removal.key != key);
         }
+    }
+
+    /// Then the next one with something to say has its turn.
+    pub fn close_removal(&mut self, cx: &mut Context<Self>) {
+        self.put_away_removal();
+        self.show_waiting_removal();
         cx.emit(Change::Jobs);
+    }
+
+    fn show_waiting_removal(&mut self) {
+        if self.removal().is_none() {
+            let mut all = self.jobs.removals.iter_mut();
+            if let Some(next) = all.find(|removal| removal.window == Window::Waits) {
+                next.window = Window::Open;
+            }
+        }
     }
 
     /// Other choices need other warnings, so what the user agreed to is forgotten.
     pub fn set_removal(&mut self, delete_here: bool, delete_pushed: bool, cx: &mut Context<Self>) {
-        let Some(removal) = &self.jobs.removal else {
+        let Some(removal) = self.removal() else {
             return;
         };
         let operation = Operation::RemoveJob(removal.key.clone());
@@ -569,7 +680,7 @@ impl AppState {
             return;
         }
         self.operations.remove(&operation);
-        if let Some(removal) = &mut self.jobs.removal {
+        if let Some(removal) = self.open_removal() {
             removal.delete_here = delete_here;
             removal.delete_pushed = delete_pushed;
             removal.warnings.clear();
@@ -580,7 +691,7 @@ impl AppState {
     /// Removes the job in the open question and agrees to the warnings that it
     /// shows. New warnings come back into the question, and nothing is removed.
     pub fn remove_job(&mut self, cx: &mut Context<Self>) {
-        let Some(removal) = &self.jobs.removal else {
+        let Some(removal) = self.removal() else {
             return;
         };
         let key = removal.key.clone();
@@ -609,39 +720,55 @@ impl AppState {
 
     fn job_removed(&mut self, key: &Key, result: Result<Reply>, cx: &mut Context<Self>) {
         let operation = Operation::RemoveJob(key.clone());
-        let mut removal = self.jobs.removal.as_mut().filter(|open| open.key == *key);
+        let at = self.jobs.removals.iter().position(|one| one.key == *key);
+        let mut removal = at.map(|at| &mut self.jobs.removals[at]);
+        let mut says_more = true;
         let delivery = match result {
             Ok(Reply::JobRemoved(report)) => {
                 if let Some(removal) = &mut removal {
+                    says_more = removal.left_something(&report);
                     removal.report = Some(report);
                 }
-                Delivery::Sent
+                Some(Delivery::Sent)
             }
-            Ok(_) => Delivery::NotSent(Failure::UnexpectedReply),
+            Ok(_) => Some(Delivery::NotSent(Failure::UnexpectedReply)),
             Err(Failure::Refused(Problem::JobRemovalWarning { warnings })) => {
-                if let Some(removal) = removal {
+                if let Some(removal) = &mut removal {
                     removal.warnings = warnings;
                 }
-                self.operations.remove(&operation);
-                cx.emit(Change::Operation(operation));
-                cx.emit(Change::Jobs);
-                return;
+                None
             }
             // The news says that the job is gone, whatever happened to the answer.
             Err(Failure::NoAnswer | Failure::UnexpectedReply)
                 if self.operations.get(&operation) == Some(&Delivery::Sent) =>
             {
-                return;
+                says_more = false;
+                Some(Delivery::Sent)
             }
             Err(failure) => {
                 // The next try asks about everything again.
-                if let Some(removal) = removal {
+                if let Some(removal) = &mut removal {
                     removal.warnings.clear();
                 }
-                Delivery::NotSent(failure)
+                Some(Delivery::NotSent(failure))
             }
         };
-        self.set_operation(operation, delivery, cx);
+        if let Some(at) = at
+            && self.jobs.removals[at].window == Window::Closed
+        {
+            if says_more {
+                self.jobs.removals[at].window = Window::Waits;
+            } else {
+                self.jobs.removals.remove(at);
+            }
+        }
+        self.show_waiting_removal();
+        if let Some(delivery) = delivery {
+            self.set_operation(operation, delivery, cx);
+        } else {
+            self.operations.remove(&operation);
+            cx.emit(Change::Operation(operation));
+        }
         cx.emit(Change::Jobs);
     }
 
@@ -980,6 +1107,7 @@ impl AppState {
         let Some(job) = self.job(key).cloned() else {
             return;
         };
+        self.runs_moved(key, old, &job);
         self.operations
             .retain(|operation, delivery| match operation {
                 Operation::PauseJob(one) if one == key => {
@@ -1026,6 +1154,54 @@ impl AppState {
         {
             runs.stale = true;
         }
+        // Until they are read again, the rows say nothing older than the news.
+        if let Some(runs) = self.jobs.runs.as_mut().filter(|runs| runs.job == *key) {
+            for row in &mut runs.rows {
+                if let Some(now) = job.run(&row.id) {
+                    *row = now.clone();
+                }
+            }
+        }
+    }
+
+    /// A run that has another state or another end is not in the work any more that
+    /// the last Stop or Continue was about, even when its session looks the same.
+    fn runs_moved(&mut self, key: &Key, old: Option<&Job>, now: &Job) {
+        let loaded = self.jobs.runs.as_ref().filter(|runs| runs.job == *key);
+        let loaded = loaded.map_or(&[][..], |runs| &runs.rows);
+        let before = |id: &Id| {
+            let known = old.and_then(|old| old.run(id));
+            known.or_else(|| loaded.iter().find(|run| run.id == *id))
+        };
+        let mut moved = Vec::new();
+        let mut resumed = Vec::new();
+        for run in now.runs() {
+            let before = before(&run.id);
+            if before.is_none_or(|old| (old.state, old.ended) != (run.state, run.ended)) {
+                moved.extend(run.session.clone());
+                if before.is_some_and(|old| old.state.is_over()) {
+                    resumed.push(run.id.clone());
+                }
+            }
+        }
+        // A run that has left the news has ended.
+        let gone = old.into_iter().flat_map(Job::runs);
+        let gone = gone.filter(|run| !run.state.is_over() && now.run(&run.id).is_none());
+        moved.extend(gone.filter_map(|run| run.session.clone()));
+        let here = |one: &Key| one.machine == key.machine && moved.contains(&one.id);
+        self.operations.retain(|operation, delivery| {
+            !matches!(operation, Operation::Continue(one) if here(one))
+                && !matches!(operation, Operation::Stop(one)
+                    if here(one) && *delivery != Delivery::Sending)
+        });
+        let operations = &self.operations;
+        self.stops
+            .retain(|one, _| !here(one) || operations.contains_key(&Operation::Stop(one.clone())));
+        let machine = &key.machine;
+        (self.jobs.resumed).extend(resumed.into_iter().map(|id| Key {
+            machine: machine.clone(),
+            id,
+        }));
     }
 
     /// The rows of a machine can be old after it was away.

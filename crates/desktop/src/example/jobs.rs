@@ -106,16 +106,23 @@ impl ExampleJob {
     }
 
     pub fn news(&self) -> Job {
-        let unseen: Vec<_> = self
-            .runs
-            .iter()
-            .filter(|run| run.state.is_over() && run.ended > self.seen.get(&run.id).copied())
-            .cloned()
-            .collect();
+        let (waits, results): (Vec<_>, Vec<_>) = (self.runs.iter())
+            .filter(|run| match run.state {
+                RunState::Interrupted => true,
+                RunState::Failed | RunState::Finished | RunState::FinishedNotChecked => {
+                    run.ended > self.seen.get(&run.id).copied()
+                }
+                _ => false,
+            })
+            .partition(|run| run.state == RunState::Interrupted);
+        let room = MOST_UNSEEN.saturating_sub(waits.len());
         Job {
             unseen: Some(Unseen {
-                count: unseen.len() as u32,
-                runs: unseen.into_iter().take(MOST_UNSEEN).collect(),
+                count: (waits.len() + results.len()) as u32,
+                runs: (waits.into_iter())
+                    .chain(results.into_iter().take(room))
+                    .cloned()
+                    .collect(),
             }),
             info: JobInfo {
                 job: self.job.clone(),
@@ -690,6 +697,7 @@ fn branch(job: &JobSettings, at: Moment) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::{
         clock::Clock,
         daemon::{Daemon as _, Key},
@@ -698,6 +706,7 @@ mod tests {
     use essorun_core::{
         api::{Problem, Reply, Request, RunInfo, RunState},
         id::Id,
+        schedule::{Repeat, Schedule},
     };
     use futures::executor::block_on;
     use std::time::Duration;
@@ -809,5 +818,57 @@ mod tests {
         assert_eq!(run.state, RunState::Failed);
         assert_eq!(run.reason.as_deref(), Some("The repeated check failed."));
         assert!(matches!(retry(&example, &failed), Reply::Run(_)));
+    }
+
+    #[test]
+    fn runs_that_wait_come_first_and_runs_that_did_nothing_never() {
+        let settings = JobSettings {
+            id: Id::random(),
+            name: "Checks".into(),
+            project: "shop".into(),
+            agent: "codex".into(),
+            message: "Check it.".into(),
+            settings: BTreeMap::new(),
+            schedule: Schedule {
+                zone: "UTC".into(),
+                repeat: Repeat::Hours {
+                    every: 1,
+                    start: Moment(0),
+                },
+            },
+            result: JobResult::Commit,
+            check: false,
+            permission: None,
+        };
+        let mut job = ExampleJob::new(settings, Moment(0));
+        let states = [RunState::NothingChanged, RunState::Skipped]
+            .into_iter()
+            .chain([RunState::Failed; MOST_UNSEEN + 5])
+            .chain([RunState::Interrupted]);
+        job.runs = (states.zip((0..100).rev()))
+            .map(|(state, end)| RunInfo {
+                id: Id::random(),
+                job: job.job.id.clone(),
+                planned: None,
+                created: Moment(end),
+                ended: Some(Moment(end)),
+                state,
+                reason: None,
+                session: None,
+                branch: None,
+                commit: None,
+                pushed: false,
+                pull_request: None,
+            })
+            .collect();
+        let waits = job.runs.last().unwrap().clone();
+        job.seen.insert(waits.id.clone(), waits.ended.unwrap());
+        let unseen = job.news().unseen.unwrap();
+        assert_eq!(unseen.runs.len(), MOST_UNSEEN);
+        assert_eq!(unseen.count as usize, MOST_UNSEEN + 6);
+        assert_eq!(unseen.runs[0], waits);
+        assert_eq!(unseen.runs[1], job.runs[2]);
+        let mut others = unseen.runs[1..].iter();
+        assert!(others.all(|run| run.state == RunState::Failed));
     }
 }

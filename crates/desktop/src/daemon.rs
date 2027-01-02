@@ -2,8 +2,8 @@
 
 use essorun_core::{
     api::{
-        Entry, JobInfo, Moment, Problem, ProjectSettings, Reply, Request, RunInfo, SessionInfo,
-        Status,
+        Entry, JobInfo, Moment, Problem, ProjectSettings, Reply, Request, RunInfo, RunState,
+        SessionInfo, Status,
     },
     id::Id,
 };
@@ -77,10 +77,11 @@ pub struct Session {
     pub mode: Option<String>,
 }
 
-/// The runs of a job that are over and that the user has opened on no device.
+/// The runs of a job that are over and need the user: every interrupted one, and
+/// the results that were opened on no device. Runs that did nothing are not here.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Unseen {
-    /// The newest one first. A daemon sends only some of them.
+    /// The interrupted ones first, then the newest. Only results are ever left out.
     pub runs: Vec<RunInfo>,
     /// How many there are in all.
     pub count: u32,
@@ -122,11 +123,16 @@ impl Job {
         unseen.is_some_and(|unseen| unseen.runs.iter().any(|one| one.id == *run))
     }
 
-    /// Takes a run off the list, unless it ended again after the end that was seen.
+    /// Takes a result off the list, unless it ended again after the end that was
+    /// seen. An interrupted run stays until it goes on.
     pub fn saw(&mut self, run: &Id, ended: Moment) {
         if let Some(unseen) = &mut self.unseen {
             let before = unseen.runs.len();
-            (unseen.runs).retain(|one| one.id != *run || one.ended.is_some_and(|end| end > ended));
+            (unseen.runs).retain(|one| {
+                one.id != *run
+                    || one.state == RunState::Interrupted
+                    || one.ended.is_some_and(|end| end > ended)
+            });
             let gone = u32::try_from(before - unseen.runs.len()).unwrap_or(u32::MAX);
             unseen.count = unseen.count.saturating_sub(gone);
         }

@@ -21,7 +21,7 @@ use essorun_desktop::{
     tabs::{Place, Tab},
 };
 use gpui_kit::{
-    Context, Div, InteractiveElement, IntoElement, ParentElement, Pixels,
+    Context, Div, InteractiveElement, IntoElement, ParentElement, Pixels, Role,
     StatefulInteractiveElement, Styled, TestSupportExt as _, base, div,
     prelude::FluentBuilder as _, px,
 };
@@ -67,7 +67,11 @@ impl JobsPage {
         let hint = hint(state, run, session.as_ref());
         let branch = run.branch.as_deref().filter(|branch| !branch.is_empty());
         let nothing = session.is_none() && hint.is_none() && branch.is_none();
-        let reason = words::reason(run, narrow);
+        let mut reason = words::reason(run, narrow);
+        // The number of tries stands before the branch where both have room.
+        let tries = reason.take_if(|text| {
+            !narrow && branch.is_some() && text.starts_with("Tried ") && text.ends_with(" times.")
+        });
         let none = (nothing && reason.is_none())
             .then(|| "There is no conversation for this run.".to_owned());
         let words = [
@@ -107,26 +111,41 @@ impl JobsPage {
             .gap(px(10.))
             .children(output)
             .children(words)
-            .children(branch.map(|branch| self.branch(run, branch, cx)))
+            .children(branch.map(|branch| self.branch(run, branch, tries, cx)))
             .children(run.pull_request.as_deref().map(|url| pull_request(url, cx)))
             .children(problems)
             .children(self.run_buttons(&key, run, session, cx))
     }
 
-    fn branch(&self, run: &RunInfo, branch: &str, cx: &Context<Self>) -> Div {
+    fn branch(
+        &self,
+        run: &RunInfo,
+        branch: &str,
+        tries: Option<String>,
+        cx: &Context<Self>,
+    ) -> Div {
         let c = colours(cx);
         let words = if run.commit.is_some() {
             "The work is kept on its own branch:"
         } else {
             "Its own branch:"
         };
+        let words = tries.map_or_else(|| words.to_owned(), |tries| format!("{tries} {words}"));
         div()
             .flex()
             .flex_wrap()
             .items_center()
             .min_h(px(20.))
             .gap_x(px(7.))
-            .child(TextStyle::Text12.line(words, c.text_quiet).flex_none())
+            .child(
+                TextStyle::Text12
+                    .line(words.clone(), c.text_quiet)
+                    .flex_none()
+                    .id("run-branch-words")
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(words),
+            )
             .child(
                 VisibleText::new(branch)
                     .labelled("run-branch", TextStyle::Code12, c.text, c)

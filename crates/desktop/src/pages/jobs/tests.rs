@@ -1,5 +1,5 @@
 use crate::{app, testing::DesktopTest};
-use essorun_blocks::look::Theme;
+use essorun_blocks::{dialog::DialogState, look::Theme};
 use essorun_core::{
     api::{RunInfo, RunState},
     id::Id,
@@ -281,7 +281,12 @@ fn only_an_opened_run_is_seen_and_it_shows_only_what_it_has() {
     jobs.open_run(&failed);
     assert!(!unseen(&mut jobs));
     assert!(jobs.shows("output"));
-    assert!(jobs.says("The work is kept on its own branch:") || jobs.shows("run-branch"));
+    assert_eq!(
+        jobs.label("run-branch-words"),
+        "Tried 3 times. The work is kept on its own branch:"
+    );
+    assert!(jobs.shows("run-branch"));
+    assert!(jobs.says("Failed, npm test did not pass"));
     for id in [
         "run-conversation",
         "run-files",
@@ -803,6 +808,129 @@ fn the_conversation_of_a_stopped_run_leads_to_its_job() {
     jobs.click("open-job");
     assert!(jobs.shows("run-continue"));
     assert!(jobs.read(|state| state.chosen_run() == Some(&started.id)));
+}
+
+#[test]
+fn the_question_about_a_run_goes_away_with_it() {
+    let (key, failed) = (job(Planned::Packages), run(Planned::Packages, 0));
+    type Act = fn(&mut Jobs);
+    let goes: [Act; 4] = [
+        |jobs| jobs.change(|state, cx| state.choose_job(job(Planned::Links), None, cx)),
+        |jobs| {
+            let key = job(Planned::Packages);
+            jobs.0.tell(&key.machine, Ok(News::JobDeleted(key.id)));
+        },
+        // It works again, because another device repeated the step.
+        |jobs| {
+            jobs.tell_run(Planned::Packages, 0, |run| {
+                run.state = RunState::Checking;
+                run.ended = None;
+            })
+        },
+        |jobs| jobs.change(|state, cx| state.open_tab(Tab::Look, Place::Current, cx)),
+    ];
+    for (at, go) in goes.into_iter().enumerate() {
+        let mut jobs = Jobs::open(Planned::Packages);
+        jobs.open_run(&failed);
+        jobs.click("run-again-button");
+        assert!(jobs.shows("start-over"));
+        jobs.frame(|window, cx| assert!(DialogState::is_open_in(window, cx)));
+        go(&mut jobs);
+        assert!(!jobs.shows("start-over"), "{at}");
+        jobs.frame(|window, cx| assert!(!DialogState::is_open_in(window, cx), "{at}"));
+        assert_eq!(jobs.vps().asked(Ask::Run) + jobs.vps().asked(Ask::Retry), 0);
+    }
+    let mut jobs = Jobs::open(Planned::Packages);
+    jobs.open_run(&failed);
+    jobs.click("run-again-button");
+    let name = jobs.read(|state| state.job(&key).unwrap().info.job.name.clone());
+    jobs.frame(|window, _| {
+        let elements = window.elements();
+        let dialog = elements.iter().find(|one| one.role() == Some(Role::Dialog));
+        let label = dialog.unwrap().label().unwrap();
+        assert!(label.contains(&name), "{label}");
+    });
+}
+
+#[test]
+fn the_end_of_a_removal_is_shown_on_every_page() {
+    let mut jobs = Jobs::open(Planned::Packages);
+    let key = job(Planned::Packages);
+    jobs.click("job-delete");
+    jobs.vps().fail_next_removal("Could not reach GitHub.");
+    jobs.change(|state, cx| {
+        state.remove_job(cx);
+        state.close_removal(cx);
+        state.open_tab(Tab::Look, Place::Current, cx);
+    });
+    assert!(jobs.says("The job was not deleted. Could not reach GitHub."));
+    jobs.answer("cancel-remove-job");
+    jobs.frame(|window, cx| assert!(!DialogState::is_open_in(window, cx)));
+    assert!(jobs.read(|state| state.job(&key).is_some()));
+}
+
+#[test]
+fn an_older_run_also_has_the_way_to_its_page() {
+    let mut jobs = Jobs::open(Planned::Invoices);
+    let started = jobs.start(Planned::Invoices);
+    jobs.0.advance(Duration::from_secs(1));
+    jobs.open_run(&started);
+    jobs.click("run-stop");
+    // The news tells only about the newest runs.
+    let key = job(Planned::Invoices);
+    let snapshot = jobs.0.snapshot(&key.machine);
+    let mut news = (snapshot.jobs.into_iter())
+        .find(|job| job.info.job.id == key.id)
+        .unwrap();
+    news.info.last_runs.clear();
+    news.unseen = None;
+    jobs.0.tell(&key.machine, Ok(News::Job(news)));
+    jobs.click("run-conversation");
+    jobs.click("open-job");
+    assert!(jobs.read(|state| state.chosen_run() == Some(&started.id)));
+}
+
+#[test]
+fn a_time_that_is_over_on_a_machine_that_is_away_is_no_next_run() {
+    let mut jobs = Jobs::open(Planned::Links);
+    let links = job(Planned::Links);
+    jobs.0.line(&links, Line::Down);
+    assert_eq!(jobs.label("job-next"), "Next run today at 17:00");
+    jobs.0.advance(Duration::from_secs(5 * 60 * 60));
+    assert_eq!(
+        jobs.label("job-next"),
+        "A run was planned for today at 17:00. The app does not know if it ran"
+    );
+    assert!(jobs.label(&job_row(&links)).contains("Not known"));
+    let order: Vec<_> = jobs.read(|state| state.jobs().into_iter().map(|row| row.key).collect());
+    let at = |planned| order.iter().position(|key| *key == job(planned)).unwrap();
+    assert!(at(Planned::Links) > at(Planned::Packages));
+    assert!(at(Planned::Links) > at(Planned::Summary));
+    let list = jobs.frame(|window, _| window.find("jobs").description().map(str::to_owned));
+    assert_eq!(list.as_deref(), Some("next 27 Dec 04:00"));
+}
+
+#[test]
+fn a_step_before_the_commit_says_that_the_agent_can_work_again() {
+    let mut jobs = Jobs::open(Planned::Packages);
+    jobs.open_run(&run(Planned::Packages, 0));
+    let words = |jobs: &mut Jobs| {
+        jobs.click("run-again-button");
+        let words =
+            jobs.frame(|window, _| window.find("repeat-step").description().unwrap().to_owned());
+        jobs.answer("cancel-run-again");
+        words
+    };
+    assert!(!words(&mut jobs).contains("check"));
+    jobs.tell_run(Planned::Packages, 0, |run| {
+        run.commit = None;
+        run.reason = Some("The work could not be committed. The disk is full.".into());
+    });
+    let words = words(&mut jobs);
+    assert!(
+        words.contains("check") && words.contains("agent can"),
+        "{words}"
+    );
 }
 
 impl Jobs {

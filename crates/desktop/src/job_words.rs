@@ -3,6 +3,7 @@
 use crate::{
     clock::{Clock, age, minutes},
     daemon::Job,
+    state::Machine,
 };
 use essorun_blocks::status::State;
 use essorun_core::{
@@ -79,20 +80,25 @@ pub fn zone(name: &str, clock: &Clock) -> String {
 }
 
 /// The next time of a job for its row, in the time of this Mac.
-pub fn next(job: &Job, clock: &Clock) -> String {
-    match job.info.next {
+pub fn next(machine: &Machine, job: &Job, clock: &Clock) -> String {
+    match machine.next_run(job, clock.now()) {
         Some(at) => clock.day_and_time(at),
         None if job.info.paused => "Paused".into(),
+        None if job.info.next.is_some() => "Not known".into(),
         None => "No more runs".into(),
     }
 }
 
 /// The same as a sentence.
-pub fn next_sentence(job: &Job, clock: &Clock) -> String {
-    match job.info.next {
-        Some(at) => format!("Next run {}", clock.day_at_time(at)),
-        None if job.info.paused => "Paused. It starts no new runs".into(),
-        None => "It does not run again by itself".into(),
+pub fn next_sentence(machine: &Machine, job: &Job, clock: &Clock) -> String {
+    match (machine.next_run(job, clock.now()), job.info.next) {
+        (Some(at), _) => format!("Next run {}", clock.day_at_time(at)),
+        (None, _) if job.info.paused => "Paused. It starts no new runs".into(),
+        (None, Some(at)) => format!(
+            "A run was planned for {}. The app does not know if it ran",
+            clock.day_at_time(at).trim_start_matches("on ")
+        ),
+        (None, None) => "It does not run again by itself".into(),
     }
 }
 
@@ -125,6 +131,11 @@ pub fn run(run: &RunInfo, files: Option<u32>) -> String {
         Some(after) => format!("{state}, {after}"),
         None => state.into(),
     }
+}
+
+/// The same for a run that failed because of its check, when the command is known.
+pub fn failed_check(command: &str) -> String {
+    format!("Failed, {command} did not pass")
 }
 
 /// The state alone, which also names the small marks.

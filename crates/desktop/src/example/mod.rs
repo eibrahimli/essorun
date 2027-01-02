@@ -1889,7 +1889,7 @@ mod tests {
         assert_eq!(shop.open[2].files().as_deref(), Some("11 files changed"));
         assert_eq!(shop.earlier[1].time(&clock), "Yesterday");
         assert_eq!(
-            crate::state::drawing_next_job(&machines)
+            crate::state::drawing_next_job(&machines, now())
                 .map(|at| clock.time(at))
                 .as_deref(),
             Some("17:00")

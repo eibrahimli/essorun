@@ -11,11 +11,15 @@ use gpui_kit::{App, ParentElement, Styled, Window, div, prelude::FluentBuilder a
 pub(crate) struct Ways {
     /// The daemon may know a step that it can repeat.
     pub step: bool,
+    /// The work is not committed yet, so a check can come before the commit, and
+    /// the agent gets its output when it fails.
+    pub uncommitted: bool,
     /// Another run of the job is not over, so no new one can start.
     pub busy: bool,
 }
 
 pub(crate) fn run_again(
+    job: &str,
     ways: Ways,
     step: impl Fn(&mut Window, &mut App) + 'static,
     all: impl Fn(&mut Window, &mut App) + 'static,
@@ -30,7 +34,11 @@ pub(crate) fn run_again(
                     "repeat-step",
                     Icon::Branch,
                     "Only the step that failed",
-                    "The agent’s work stays, and the run goes on from that step.",
+                    if ways.uncommitted {
+                        "The work stays. A check can run first, and the agent can repair it."
+                    } else {
+                        "The agent’s work stays, and the run goes on from that step."
+                    },
                 )
                 .on_click(move |_, window, cx| step(window, cx)),
             )
@@ -49,10 +57,14 @@ pub(crate) fn run_again(
             .disabled(ways.busy)
             .on_click(move |_, window, cx| all(window, cx)),
         );
-    Dialog::new("run-again", "Run again?", DialogWidth::Wide)
-        .when(!ways.step, |dialog| {
-            dialog.text("This run has no single step that can be repeated.")
-        })
-        .content(choices)
-        .button(DialogButton::new("cancel-run-again", "Cancel").cancel())
+    Dialog::new(
+        "run-again",
+        format!("Run “{job}” again?"),
+        DialogWidth::Wide,
+    )
+    .when(!ways.step, |dialog| {
+        dialog.text("This run has no single step that can be repeated.")
+    })
+    .content(choices)
+    .button(DialogButton::new("cancel-run-again", "Cancel").cancel())
 }

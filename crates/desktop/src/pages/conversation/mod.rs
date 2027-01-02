@@ -165,21 +165,12 @@ impl ConversationPage {
     /// Where the run of this conversation is. Only the page of its job lets it go on.
     fn run_waits(&self, cx: &Context<Self>) -> (&'static str, Option<Button>) {
         let state = self.state.read(cx);
-        let found = state.session(&self.key).and_then(|row| {
-            let info = &row.session.info;
-            let job = state.machine(&self.key.machine)?.job_of(info)?;
-            let run = info.run.clone()?;
-            Some((job.info.job.id.clone(), job.run(&run)?.state, run))
-        });
-        let Some((job, run_state, run)) = found else {
+        let Some((job, run)) = state.run_of(&self.key) else {
             let words = "The app does not know the job of this run. The command-line tool can \
                          let it go on.";
             return (words, None);
         };
-        let job = Key {
-            machine: self.key.machine.clone(),
-            id: job,
-        };
+        let (run_state, run) = (run.state, run.id.clone());
         let button =
             Button::new("open-job", "Open the job").on_click(cx.listener(move |page, _, _, cx| {
                 let (job, run) = (job.clone(), run.clone());

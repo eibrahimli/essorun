@@ -84,6 +84,12 @@ impl Machine {
                 || self.failure == Some(Failure::NoAnswer) && self.status.is_some())
     }
 
+    /// The next time of a job. While the machine is away, nobody knows what came
+    /// after a time that is over.
+    pub fn next_run(&self, job: &Job, now: Moment) -> Option<Moment> {
+        job.info.next.filter(|at| self.connected || *at > now)
+    }
+
     /// Why nothing can be asked of it now.
     pub fn away(&self) -> Option<String> {
         if self.connected {
@@ -346,12 +352,12 @@ pub fn project_sessions<'a>(machines: &'a [Machine], name: &str) -> ProjectSessi
     found
 }
 
-pub fn next_job(machines: &[Machine]) -> Option<Moment> {
+pub fn next_job(machines: &[Machine], now: Moment) -> Option<Moment> {
     machines
         .iter()
-        .flat_map(|machine| machine.jobs.values())
-        .filter(|job| !job.info.paused)
-        .filter_map(|job| job.info.next)
+        .flat_map(|machine| machine.jobs.values().map(move |job| (machine, job)))
+        .filter(|(_, job)| !job.info.paused)
+        .filter_map(|(machine, job)| machine.next_run(job, now))
         .min()
 }
 
@@ -401,6 +407,11 @@ pub fn next_change(machines: &[Machine], clock: &Clock) -> Option<Moment> {
                     Need::Run { run, .. } if waits(run) => Some(next_minute(run_time(run), now)),
                     _ => None,
                 }),
+        )
+        .chain(
+            (machines.iter().filter(|machine| !machine.connected))
+                .flat_map(|machine| machine.jobs.values())
+                .filter_map(|job| job.info.next),
         )
         .chain(clock.midnight())
         .filter(|at| *at > now)

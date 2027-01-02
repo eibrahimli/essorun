@@ -550,7 +550,7 @@ pub(super) fn machine(mac: bool, options: Options) -> Machine {
         if let Some(entries) = options.entries {
             measurement(&mut story, &row, entries);
         }
-        let reason = Some("npm test did not pass".into());
+        let reason = Some("The check failed 3 times.".into());
         story.run = Some(RunStory::ended(RunState::Failed, reason, row.changed));
         story.unmerged = true;
         machine.sessions.insert(id(220), story);
@@ -1076,7 +1076,7 @@ fn job(number: u32, name: &str, repeat: Repeat, runs: Vec<DrawnRun>) -> ExampleJ
             ended: Some(Moment(planned.0 + length * MINUTE)),
             state,
             reason: match state {
-                RunState::Failed => Some("npm test did not pass".into()),
+                RunState::Failed => Some("The check failed 3 times.".into()),
                 RunState::Skipped => Some("The VPS was off.".into()),
                 _ => None,
             },

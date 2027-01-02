@@ -71,9 +71,15 @@ pub fn reason(run: &RunInfo, short_row: bool) -> Option<String> {
 
 /// Whether the output of the last failed check is why this run failed. An older
 /// one stays in the conversation when a later step fails.
-pub fn is_about_check(run: &RunInfo, command: &str) -> bool {
+pub fn is_about_check(run: &RunInfo) -> bool {
     let reason = run.reason.as_deref().unwrap_or_default();
-    run.state == RunState::Failed && (reason.contains("check failed") || reason.contains(command))
+    run.state == RunState::Failed && reason.contains("check failed")
+}
+
+/// The same, when nothing else went wrong.
+pub fn is_only_check(run: &RunInfo) -> bool {
+    let reason = run.reason.as_deref().unwrap_or_default();
+    is_about_check(run) && !reason.trim_end_matches('.').contains(". ")
 }
 
 /// Whether the daemon could repeat the step that failed. It knows no such step
@@ -237,9 +243,9 @@ mod tests {
 
     #[test]
     fn an_old_check_does_not_explain_a_later_failure() {
-        let about = |text| is_about_check(&run(RunState::Failed, text), "npm test");
+        let about = |text| is_about_check(&run(RunState::Failed, text));
         assert!(about("The check failed 3 times."));
-        assert!(about("npm test did not pass"));
+        assert!(about("The repeated check failed."));
         assert!(!about("The branch could not be pushed. No access."));
     }
 

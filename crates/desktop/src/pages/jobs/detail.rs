@@ -200,7 +200,7 @@ impl JobsPage {
         let output = key.zip(run).and_then(|(key, run)| {
             let check = state.run_check(&key)?;
             let text = (check.command, check.end, check.output);
-            words::is_about_check(run, check.command)
+            words::is_about_check(run)
                 .then(|| (text.0.to_owned(), text.1.to_owned(), text.2.to_owned()))
         });
         if branch != self.detail.branch_text {
@@ -350,7 +350,7 @@ impl JobsPage {
         };
         let info = &job.info;
         let name = VisibleText::new(&info.job.name);
-        let next = job_words::next_sentence(job, state.clock());
+        let next = job_words::next_sentence(machine, job, state.clock());
         let sentence = match words::active(info) {
             Some(active) => format!("{active} {next}"),
             None => next,
@@ -567,16 +567,20 @@ impl JobsPage {
             machine: job.machine,
             id: id.clone(),
         });
-        let found = key.and_then(|key| Some((state.find_run(&key)?, state.run_files(&key))));
-        let Some((run, files)) = found else {
+        let found = key.and_then(|key| Some((state.find_run(&key)?, key)));
+        let Some((run, key)) = found else {
             return div().h(px(RUN)).into_any_element();
         };
         let open = self.chosen.1.as_ref() == Some(id);
-        let (time, text) = (
-            job_words::run_time(run, state.clock()),
-            job_words::run(run, files),
-        );
-        let length = job_words::run_length(run, state.clock().now()).unwrap_or_default();
+        let time = job_words::run_time(run, state.clock());
+        // Only its conversation has the command that failed.
+        let output = self.detail.output.as_ref();
+        let output = output.filter(|_| open && words::is_only_check(run));
+        let text = match output {
+            Some(output) => job_words::failed_check(&output.text.0),
+            None => job_words::run(run, state.run_files(&key)),
+        };
+        let length = state.run_length(&key, run).unwrap_or_default();
         let (name, mark) = (
             job_words::run_state(run.state),
             job_words::run_mark(run.state),

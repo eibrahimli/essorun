@@ -650,13 +650,18 @@ mod reviews {
 
         /// Starts the app with what it remembers.
         pub fn with(memory: Memory, jobs: Vec<crate::daemon::Job>) -> Self {
+            let clock = Clock::manual(Moment(0), jiff::tz::TimeZone::UTC);
+            Self::at(clock, memory, jobs)
+        }
+
+        pub fn at(clock: Clock, memory: Memory, jobs: Vec<crate::daemon::Job>) -> Self {
             let cx = TestAppContext::single();
             let daemon = Arc::new(DaemonReplies::default());
             let machine = crate::local::Local::id();
             let state = cx.update(|cx| {
                 cx.new(|cx| {
                     AppState::new(
-                        Clock::manual(Moment(0), jiff::tz::TimeZone::UTC),
+                        clock,
                         memory,
                         None,
                         vec![(machine.clone(), "Mac".into(), daemon.clone())],

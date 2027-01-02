@@ -5,24 +5,21 @@ mod run;
 mod words;
 
 use super::{Caption, Page};
-use crate::dialogs::{
-    remove_job::RemoveJob,
-    run_again::{Ways, run_again},
-};
+use crate::dialogs::run_again::{Ways, run_again};
 use detail::Detail;
 use essorun_blocks::{
     button::Button,
     dialog::{DialogOverlay, DialogState},
     job_row::{JobRow, Runs},
     list_row::Symbol,
-    look::{Icon, TextStyle, colours},
+    look::{Icon, TextStyle, VisibleText, colours},
 };
-use essorun_core::id::Id;
+use essorun_core::{api::RunState, id::Id};
 use essorun_desktop::{
     daemon::{Key, MachineId},
     job_words,
     state::{AppState, Change, Machine},
-    tabs::Place,
+    tabs::{Place, Tab},
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, Entity, FocusHandle,
@@ -61,8 +58,9 @@ pub struct JobsPage {
     /// A narrow part shows the chosen job instead of the list.
     show_detail: bool,
     chosen: (Option<Key>, Option<Id>),
-    remove: Entity<RemoveJob>,
     again: Entity<DialogState>,
+    /// The job and the run that the open question is about.
+    asks: Option<(Key, Key)>,
     /// The failed run that the user last let start over, for the words beside it.
     started_from: Option<Id>,
     bounds: Bounds<Pixels>,
@@ -73,9 +71,13 @@ impl Page for JobsPage {
     type Key = ();
 
     fn new(state: Entity<AppState>, _: (), window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let updates = cx.subscribe(&state, |page, _, change, cx| {
+        let updates = cx.subscribe_in(&state, window, |page, _, change, window, cx| {
             match change {
-                Change::Jobs | Change::Catalogue => page.follow_choice(cx),
+                Change::Jobs | Change::Catalogue => {
+                    page.follow_choice(cx);
+                    page.check_question(window, cx);
+                }
+                Change::Layout => page.check_question(window, cx),
                 Change::Operation(_) | Change::Time | Change::Settings(..) => {}
                 Change::History(key, _) | Change::Session(key) if page.shows_run_of(key, cx) => {}
                 _ => return,
@@ -93,8 +95,8 @@ impl Page for JobsPage {
             detail: Detail::new(chosen.1.is_some(), cx),
             show_detail: chosen.1.is_some(),
             chosen,
-            remove: cx.new(|cx| RemoveJob::new(state.clone(), window, cx)),
             again: cx.new(|cx| DialogState::new(cx)),
+            asks: None,
             started_from: None,
             bounds: Bounds::default(),
             _updates: updates,
@@ -376,7 +378,7 @@ impl JobsPage {
             format!("job-{}-{}", key.machine.0, key.id),
             info.job.name.clone(),
             details,
-            job_words::next(job, state.clock()),
+            job_words::next(machine, job, state.clock()),
             job_words::repeats(&info.job.schedule.repeat),
             runs,
         )
@@ -420,47 +422,66 @@ impl JobsPage {
 
     /// Asks how the open run should be done again.
     fn ask_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let run = self.chosen_run_key(self.state.read(cx));
+        self.asks = self.chosen.0.clone().zip(run);
         // The button goes away with the failure, but the row of the run stays.
         self.detail.focus_open_run(&self.chosen.1, window, cx);
         self.again.update(cx, |dialog, cx| dialog.open(window, cx));
         cx.notify();
     }
 
-    fn again_overlay(&self, cx: &Context<Self>) -> Option<DialogOverlay> {
-        if !self.again.read(cx).is_open() {
-            return None;
-        }
+    /// The question goes away with its run, its job or this page. Otherwise a window
+    /// that nobody sees would keep the keys of the app.
+    fn check_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((job, run)) = &self.asks else { return };
         let state = self.state.read(cx);
-        let run = self.chosen_run_key(state)?;
-        let info = state.find_run(&run)?;
-        let job = state.job(self.chosen.0.as_ref()?)?;
+        let shown = (state.tabs().tree.parts()).any(|part| part.active() == &Tab::Jobs);
+        let failed = state
+            .find_run(run)
+            .is_some_and(|run| run.state == RunState::Failed);
+        let chosen = self.chosen.0.as_ref() == Some(job) && self.chosen.1.as_ref() == Some(&run.id);
+        if !(shown && failed && chosen && state.job(job).is_some()) {
+            self.close_question(window, cx);
+        }
+    }
+
+    fn close_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.asks = None;
+        self.again.update(cx, |dialog, cx| dialog.close(window, cx));
+        cx.notify();
+    }
+
+    fn again_overlay(&self, cx: &Context<Self>) -> Option<DialogOverlay> {
+        let (job, run) = self.asks.as_ref()?;
+        let state = self.state.read(cx);
+        let info = state.find_run(run)?;
+        let job = state.job(job)?;
         let ways = Ways {
-            step: words::can_retry(info) && state.run_session(&run).is_some(),
+            step: words::can_retry(info) && state.run_session(run).is_some(),
+            uncommitted: info.commit.is_none(),
             busy: job.info.active_run.is_some(),
         };
-        let (step, all) = (cx.weak_entity(), cx.weak_entity());
-        let dialog = run_again(
-            ways,
-            move |window, cx| {
-                _ = step.update(cx, |page, cx| page.again(false, window, cx));
-            },
-            move |window, cx| {
-                _ = all.update(cx, |page, cx| page.again(true, window, cx));
-            },
-        );
+        let answer = |all| {
+            let page = cx.weak_entity();
+            move |window: &mut Window, cx: &mut App| {
+                _ = page.update(cx, |page, cx| page.again(all, window, cx));
+            }
+        };
+        let name = VisibleText::new(&job.info.job.name).display();
+        let page = cx.weak_entity();
+        let dialog = run_again(&name, ways, answer(false), answer(true));
+        let dialog = dialog.on_cancel(move |_, cx| {
+            _ = page.update(cx, |page, _| page.asks = None);
+        });
         Some(dialog.overlay(&self.again))
     }
 
     fn again(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
         // The window takes only one answer.
-        if !self.again.read(cx).is_open() {
-            return;
-        }
-        self.again.update(cx, |dialog, cx| dialog.close(window, cx));
-        let run = self.chosen_run_key(self.state.read(cx));
-        let (Some(job), Some(run)) = (self.chosen.0.clone(), run) else {
+        let Some((job, run)) = self.asks.clone() else {
             return;
         };
+        self.close_question(window, cx);
         self.started_from = all.then(|| run.id.clone());
         self.state.update(cx, |state, cx| {
             if all {
@@ -469,7 +490,6 @@ impl JobsPage {
                 state.retry_run(run, cx);
             }
         });
-        cx.notify();
     }
 }
 
@@ -544,7 +564,6 @@ impl Render for JobsPage {
                 view.child(self.list_pane(cx))
             })
             .when(known && detail, |view| view.child(self.detail_pane(cx)))
-            .child(self.remove.clone())
             .children(self.again_overlay(cx))
     }
 }

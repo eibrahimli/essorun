@@ -83,6 +83,18 @@ drawing!(run_again, "job-run-again", WHOLE, |app| {
     failed(app);
     click(app, "run-again-button");
 });
+drawing!(run_again_commit, "job-run-again-commit", WHOLE, |app| {
+    failed(app);
+    let key = job(Planned::Packages);
+    let mut all = app.snapshot(&key.machine).jobs.into_iter();
+    let mut news = all.find(|one| one.info.job.id == key.id).unwrap();
+    news.info.last_runs[0].commit = None;
+    news.info.last_runs[0].reason =
+        Some("The work could not be committed. The disk is full.".into());
+    app.tell(&key.machine, Ok(News::Job(news)));
+    frames(app);
+    click(app, "run-again-button");
+});
 drawing!(delete, "job-delete", WHOLE, |app| {
     show(app, Planned::Packages, None);
     click(app, "job-delete");

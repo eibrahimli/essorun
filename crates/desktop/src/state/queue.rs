@@ -81,15 +81,10 @@ impl AppState {
         let Some(info) = self.session(key).map(|row| &row.session.info) else {
             return false;
         };
-        let Some(run) = &info.run else {
-            return true;
-        };
-        self.machine(&key.machine)
-            .and_then(|machine| {
-                let job = machine.job_of(info)?;
-                machine.run(&job.info.job.id, run)
-            })
-            .is_some_and(|(_, run)| run.state.is_over() && run.state != RunState::Interrupted)
+        info.run.is_none()
+            || self
+                .run_of(key)
+                .is_some_and(|(_, run)| run.state.is_over() && run.state != RunState::Interrupted)
     }
 
     /// Reads the queue again when the user asks for it.
