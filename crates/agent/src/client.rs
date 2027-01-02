@@ -167,7 +167,7 @@ impl Agent {
                     state: options.state.join(FENCED),
                     also_open: open_for_tests(&command),
                 };
-                covers = Some(fence::around(&mut command, &plan)?);
+                covers = Some(fence::around(&mut command, &plan).await?);
             }
             own = Some(new);
         }

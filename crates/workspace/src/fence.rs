@@ -7,8 +7,7 @@
 //! and then becomes the command. Without this word the command never started,
 //! so a broken fence is never mistaken for a command that failed.
 
-#[cfg(target_os = "linux")]
-mod bubblewrap;
+pub mod bubblewrap;
 mod calls;
 mod family;
 mod linux;
@@ -341,15 +340,23 @@ impl Fence {
             .chain([inside.program.clone().into_os_string()])
             .chain(inside.args.iter().cloned())
             .collect();
-        // The first list on the Mac can take longer than the stop request.
-        // If we stop here, the blocking task drops any mark it ends up making.
-        let mark = tokio::select! {
+        // The first list on the Mac or the version check on Linux can still be
+        // running when a stop arrives. Any mark made after a stop is dropped.
+        let prepare = async {
+            let mark = make_mark(&plan, may_write).await?;
+            let start = match &mark {
+                Some(mark) => mac::start(&plan, mark, &first_step)?,
+                None => linux::start(&plan, &first_step).await?,
+            };
+            Ok::<_, Error>((mark, start))
+        };
+        let (mark, start) = tokio::select! {
             biased;
             () = &mut stop => return Ok(Ok(Outcome {
                 ended: Ended::TooLate,
                 output: String::new(),
             })),
-            mark = make_mark(&plan, may_write) => mark?,
+            prepared = prepare => prepared?,
         };
         let is_linux = mark.is_none();
         let Start {
@@ -357,10 +364,7 @@ impl Fence {
             input,
             report,
             reporter,
-        } = match &mark {
-            Some(mark) => mac::start(&plan, mark, &first_step)?,
-            None => linux::start(&plan, &first_step)?,
-        };
+        } = start;
         let (question, answer) = std::io::pipe()?;
         let (all, writer) = std::io::pipe()?;
         command

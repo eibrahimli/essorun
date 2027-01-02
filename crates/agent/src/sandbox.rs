@@ -24,8 +24,10 @@ fn works(program: &str, args: &[&str]) -> bool {
 
 #[cfg(target_os = "linux")]
 mod system {
+    use essorun_workspace::fence::bubblewrap;
+
     use super::{AgentKind, works};
-    use crate::{bubblewrap, command::find_on};
+    use crate::command::find_on;
 
     const OUTER: [&str; 9] = [
         "--ro-bind",

@@ -24,6 +24,9 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+essorun-workspace.workspace = true
+
 [dev-dependencies]
 essorun-fake-agent.workspace = true
 nix = { workspace = true, features = ["socket"] }

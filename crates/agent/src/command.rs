@@ -14,7 +14,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    query::{FileMark, file_mark},
+};
 
 /// The agents that Essorun can start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -314,21 +317,13 @@ impl Drop for Counted {
 /// Ends the programs that were asked for their version and did not answer yet.
 /// Call this only at the end of the daemon: no program is asked after it.
 pub fn stop_version_checks() {
+    #[cfg(target_os = "linux")]
+    essorun_workspace::fence::bubblewrap::stop_version_checks();
     STOPPED.store(true, Ordering::SeqCst);
     let end = Instant::now() + Duration::from_secs(1);
     while ASKING.load(Ordering::SeqCst) > 0 && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(5));
     }
-}
-
-/// Its number, its size, and when it was changed. An installer can choose the
-/// time of the content, but not this one.
-type FileMark = (u64, u64, i64, i64);
-
-fn file_mark(file: &Path) -> Option<FileMark> {
-    use std::os::unix::fs::MetadataExt;
-    let data = std::fs::metadata(file).ok()?;
-    Some((data.ino(), data.size(), data.ctime(), data.ctime_nsec()))
 }
 
 /// The version in the package that a program belongs to.

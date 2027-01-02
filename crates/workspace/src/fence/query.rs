@@ -7,10 +7,10 @@ use std::{
     io::{ErrorKind, Read},
     os::{
         fd::{AsFd, OwnedFd},
-        unix::{net::UnixStream, process::CommandExt},
+        unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -36,6 +36,15 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// How often we look whether the answer is still wanted.
 const LOOK: Duration = Duration::from_millis(100);
 
+/// A file's number, size and change time. An installer can preserve the
+/// modification time, but the system sets the change time.
+pub type FileMark = (u64, u64, i64, i64);
+
+pub fn file_mark(file: &Path) -> Option<FileMark> {
+    let data = std::fs::metadata(file).ok()?;
+    Some((data.ino(), data.size(), data.ctime(), data.ctime_nsec()))
+}
+
 /// A lost or late answer gives no evidence about the programs. A completed
 /// lsof can return useful output even if some of the requested files are gone.
 pub fn output(program: impl AsRef<Path>, args: &[&str], end: Instant) -> Option<String> {
@@ -48,6 +57,20 @@ pub fn output(program: impl AsRef<Path>, args: &[&str], end: Instant) -> Option<
 /// As soon as `stopped` is true, nobody wants the answer any more. Then the helper
 /// is killed as at the end of its time.
 pub fn output_of(command: Command, end: Instant, stopped: &AtomicBool) -> Option<String> {
+    let (status, answer) = run(command, end, stopped)?;
+    matches!(status.code(), Some(0 | 1)).then_some(answer)
+}
+
+pub fn successful_output_of(
+    command: Command,
+    end: Instant,
+    stopped: &AtomicBool,
+) -> Option<String> {
+    let (status, answer) = run(command, end, stopped)?;
+    status.success().then_some(answer)
+}
+
+fn run(command: Command, end: Instant, stopped: &AtomicBool) -> Option<(ExitStatus, String)> {
     static HELPERS: Helpers = Helpers::new(has_ended);
     HELPERS.output_with_socket(command, end, stopped, UnixStream::pair)
 }
@@ -95,6 +118,7 @@ impl Helpers {
         let mut command = Command::new(program);
         command.args(args).env("LC_ALL", "C");
         self.output_with_socket(command, end, &AtomicBool::new(false), UnixStream::pair)
+            .map(|(_, answer)| answer)
     }
 
     fn output_with_socket(
@@ -103,7 +127,7 @@ impl Helpers {
         end: Instant,
         stopped: &AtomicBool,
         socket: impl FnOnce() -> std::io::Result<(UnixStream, UnixStream)>,
-    ) -> Option<String> {
+    ) -> Option<(ExitStatus, String)> {
         let program = PathBuf::from(command.get_program());
         let question = command
             .get_args()
@@ -133,8 +157,7 @@ impl Helpers {
             if eof {
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        return matches!(status.code(), Some(0 | 1))
-                            .then(|| String::from_utf8_lossy(&answer).into_owned());
+                        return Some((status, String::from_utf8_lossy(&answer).into_owned()));
                     }
                     Ok(None) => {}
                     Err(_) => break,
@@ -258,7 +281,8 @@ mod tests {
             Ok((read, write))
         });
         let took = start.elapsed();
-        let answer = answer.unwrap_or_else(|| panic!("no answer after {took:?}"));
+        let (status, answer) = answer.unwrap_or_else(|| panic!("no answer after {took:?}"));
+        assert!(status.success());
         assert_eq!(answer.len(), 1024 * 1024);
         assert!(answer.bytes().all(|byte| byte == 0));
         assert!(took < Duration::from_millis(1500), "reading took {took:?}");

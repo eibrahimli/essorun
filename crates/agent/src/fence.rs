@@ -80,9 +80,9 @@ fn topmost(all: Vec<&PathBuf>) -> Vec<&PathBuf> {
 
 /// Changes `command` so that it runs inside the fence. Keep the answer until the
 /// agent has ended.
-pub(crate) fn around(command: &mut AgentCommand, plan: &Plan<'_>) -> Result<Covers> {
+pub(crate) async fn around(command: &mut AgentCommand, plan: &Plan<'_>) -> Result<Covers> {
     let covers = Covers::make(plan.covered(), &plan.state.join("covers"))?;
-    system::around(command, plan)?;
+    system::around(command, plan).await?;
     Ok(covers)
 }
 
@@ -246,10 +246,11 @@ mod system {
         sync::atomic::{AtomicU64, Ordering},
     };
 
+    use essorun_workspace::fence::bubblewrap;
+
     use super::{Plan, calls};
     use crate::{
-        AgentCommand, AgentKind, Error, Result, SessionLimits, bubblewrap, command::find_on, own,
-        session::text,
+        AgentCommand, AgentKind, Error, Result, SessionLimits, command::find_on, own, session::text,
     };
 
     /// Every user of the machine can see how programs were started. So the names
@@ -371,10 +372,10 @@ exec "$0" --args 3 --seccomp 4 -- "$@""#;
         all
     }
 
-    pub fn around(command: &mut AgentCommand, plan: &Plan<'_>) -> Result<()> {
+    pub async fn around(command: &mut AgentCommand, plan: &Plan<'_>) -> Result<()> {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let bwrap = find_on(&path, "bwrap")?;
-        if let Some(reason) = bubblewrap::version_problem(&bwrap) {
+        if let Some(reason) = bubblewrap::version_problem_async(bwrap.clone()).await {
             return Err(Error::Limits(reason));
         }
         let folder = files(
@@ -563,7 +564,7 @@ mod system {
         (text, names)
     }
 
-    pub fn around(command: &mut AgentCommand, plan: &Plan<'_>) -> Result<()> {
+    pub async fn around(command: &mut AgentCommand, plan: &Plan<'_>) -> Result<()> {
         let (profile, names) = profile(plan);
         let mut args: Vec<OsString> = Vec::new();
         for (name, path) in names {

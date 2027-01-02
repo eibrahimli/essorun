@@ -9,9 +9,6 @@
 #[cfg(panic = "abort")]
 compile_error!("Essorun must be built with panic = \"unwind\"");
 
-#[cfg(target_os = "linux")]
-#[path = "../../workspace/src/fence/bubblewrap.rs"]
-mod bubblewrap;
 mod client;
 mod command;
 mod delete;
@@ -21,8 +18,8 @@ mod fence;
 mod mode;
 mod own;
 pub mod process;
-// On Linux the agent only uses this helper for version checks.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+// The agent only uses part of this shared helper.
+#[allow(dead_code)]
 #[path = "../../workspace/src/fence/query.rs"]
 mod query;
 pub mod sandbox;
