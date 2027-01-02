@@ -14,6 +14,9 @@ mod command;
 mod delete;
 mod error;
 mod event;
+mod fence;
+mod mode;
+mod own;
 pub mod process;
 pub mod sandbox;
 mod session;
@@ -22,6 +25,7 @@ pub use client::{Agent, AgentFeatures, PromptFile, StartOptions};
 pub use command::{AgentCommand, AgentKind, Installed, clean_environment};
 pub use delete::delete_copy;
 pub use error::{Error, Result};
+pub use essorun_core::permission::Permission;
 pub use event::{
     AgentEvent, Choice, PermissionAsk, PermissionChoice, PermissionKind, Setting, ToolState,
     ToolStep, TurnEnd,

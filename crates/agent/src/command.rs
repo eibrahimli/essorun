@@ -1,8 +1,10 @@
 //! Which program is started for which agent, and with which environment.
 
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 use serde::{Deserialize, Serialize};
@@ -15,16 +17,29 @@ use crate::{Error, Result};
 pub enum AgentKind {
     Codex,
     ClaudeCode,
+    #[serde(rename = "opencode")]
+    OpenCode,
+    Antigravity,
+    Gemini,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 2] = [AgentKind::Codex, AgentKind::ClaudeCode];
+    pub const ALL: [AgentKind; 5] = [
+        AgentKind::Codex,
+        AgentKind::ClaudeCode,
+        AgentKind::OpenCode,
+        AgentKind::Antigravity,
+        AgentKind::Gemini,
+    ];
 
     /// The name used on the command line and in the database.
     pub fn id(self) -> &'static str {
         match self {
             AgentKind::Codex => "codex",
             AgentKind::ClaudeCode => "claude-code",
+            AgentKind::OpenCode => "opencode",
+            AgentKind::Antigravity => "antigravity",
+            AgentKind::Gemini => "gemini",
         }
     }
 
@@ -33,15 +48,19 @@ impl AgentKind {
         match self {
             AgentKind::Codex => "Codex",
             AgentKind::ClaudeCode => "Claude Code",
+            AgentKind::OpenCode => "OpenCode",
+            AgentKind::Antigravity => "Antigravity CLI",
+            AgentKind::Gemini => "Gemini CLI",
         }
     }
 
     /// The file in which a project keeps its rules for this agent. Under our
-    /// limits the agents do not read it by themselves.
+    /// limits most agents do not read it by themselves.
     pub fn rules_file(self) -> &'static str {
         match self {
-            AgentKind::Codex => "AGENTS.md",
+            AgentKind::Codex | AgentKind::OpenCode | AgentKind::Antigravity => "AGENTS.md",
             AgentKind::ClaudeCode => "CLAUDE.md",
+            AgentKind::Gemini => "GEMINI.md",
         }
     }
 
@@ -53,8 +72,9 @@ impl AgentKind {
 /// Where the programs are on this machine.
 #[derive(Debug, Clone)]
 pub struct Installed {
-    /// The Node.js program that runs the connectors.
-    pub node: PathBuf,
+    /// The Node.js program that runs the connectors. Only Codex, Claude Code and
+    /// Gemini CLI need it.
+    pub node: Option<PathBuf>,
     /// The folder with `node_modules`, made with `npm ci`.
     pub connectors: PathBuf,
     /// The value of PATH that is used to find the agents and that they get.
@@ -66,7 +86,7 @@ impl Installed {
     pub fn find(connectors: impl Into<PathBuf>) -> Result<Self> {
         let path = std::env::var_os("PATH").unwrap_or_default();
         Ok(Self {
-            node: find_on(&path, "node")?,
+            node: find_on(&path, "node").ok(),
             connectors: connectors.into(),
             path,
         })
@@ -80,20 +100,30 @@ impl Installed {
             Ok(command) => command,
             Err(error) => return Some(error.to_string()),
         };
-        let program = command.env.first().map(|(_, program)| program)?;
-        let answer = std::process::Command::new(program)
-            .arg("--version")
-            .env_clear()
-            .envs(clean_environment())
-            .stdin(std::process::Stdio::null())
-            .output();
-        let answer = answer.map(|output| output.stdout).unwrap_or_default();
-        version_problem(kind, &String::from_utf8_lossy(&answer))
+        let program = match kind {
+            AgentKind::Codex | AgentKind::ClaudeCode => command.env.first().map(|(_, one)| one)?,
+            _ => command.program.as_os_str(),
+        };
+        version_problem(kind, &version(kind, Path::new(program)))
             .or_else(|| crate::sandbox::problem(kind))
     }
 
     pub fn command(&self, kind: AgentKind) -> Result<AgentCommand> {
+        let direct = |name: &str, arg: &str| {
+            Ok(AgentCommand {
+                program: find_on(&self.path, name)?,
+                args: vec![arg.into()],
+                env: Vec::new(),
+            })
+        };
+        let node = self.node.clone();
+        let node = node.ok_or_else(|| Error::ProgramMissing {
+            name: "node".into(),
+        });
         let (script, variable, program) = match kind {
+            AgentKind::OpenCode => return direct("opencode", "acp"),
+            AgentKind::Antigravity => return direct("agy", "acp"),
+            AgentKind::Gemini => return node.and_then(|_| direct("gemini", "--acp")),
             AgentKind::Codex => (
                 "@agentclientprotocol/codex-acp/dist/index.js",
                 "CODEX_PATH",
@@ -113,7 +143,7 @@ impl Installed {
         }
         let program = find_on(&self.path, program)?;
         Ok(AgentCommand {
-            program: self.node.clone(),
+            program: node?,
             args: vec![script.into_os_string()],
             env: vec![(variable.into(), program.into_os_string())],
         })
@@ -128,8 +158,15 @@ fn oldest(kind: AgentKind) -> [u32; 3] {
         AgentKind::Codex => [0, 179, 0],
         // The connector needs this one.
         AgentKind::ClaudeCode => [2, 1, 327],
+        // These were tried. Older ones were not.
+        AgentKind::OpenCode => [2, 6, 7],
+        AgentKind::Antigravity => [1, 6, 4],
+        AgentKind::Gemini => [0, 74, 1],
     }
 }
+
+/// Antigravity CLI replaces itself in the background when it may.
+const NO_UPDATE: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 
 /// Finds the first text such as `0.180.0` in the answer to `--version`.
 fn read_version(text: &str) -> Option<[u32; 3]> {
@@ -139,6 +176,60 @@ fn read_version(text: &str) -> Option<[u32; 3]> {
             let version = [numbers.next()??, numbers.next()??, numbers.next()??];
             numbers.next().is_none().then_some(version)
         })
+}
+
+/// What a program says about its version. Some need many seconds for that, and the
+/// daemon asks every minute. So each one is asked once, until its file changes.
+/// Only a good answer is remembered: the user repairs a bad one and tries again.
+fn version(kind: AgentKind, program: &Path) -> String {
+    static KNOWN: Mutex<BTreeMap<PathBuf, (FileMark, String)>> = Mutex::new(BTreeMap::new());
+    let known = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let file = program.canonicalize().unwrap_or_else(|_| program.into());
+    if kind == AgentKind::Gemini
+        && let Some(version) = version_of_package(&file, "@google/gemini-cli")
+    {
+        return version;
+    }
+    let mark = file_mark(&file);
+    if let Some((old, answer)) = known().get(&file)
+        && Some(*old) == mark
+    {
+        return answer.clone();
+    }
+    let answer = std::process::Command::new(program)
+        .arg("--version")
+        .env_clear()
+        .envs(clean_environment())
+        .env(NO_UPDATE, "true")
+        .stdin(std::process::Stdio::null())
+        .output();
+    let answer = answer.map(|output| output.stdout).unwrap_or_default();
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    if let Some(mark) = mark
+        && version_problem(kind, &answer).is_none()
+    {
+        known().insert(file, (mark, answer.clone()));
+    }
+    answer
+}
+
+/// Its number, its size, and when it was changed. An installer can choose the
+/// time of the content, but not this one.
+type FileMark = (u64, u64, i64, i64);
+
+fn file_mark(file: &Path) -> Option<FileMark> {
+    use std::os::unix::fs::MetadataExt;
+    let data = std::fs::metadata(file).ok()?;
+    Some((data.ino(), data.size(), data.ctime(), data.ctime_nsec()))
+}
+
+/// The version in the package that a program belongs to.
+fn version_of_package(program: &Path, name: &str) -> Option<String> {
+    program.ancestors().skip(1).take(3).find_map(|folder| {
+        let text = std::fs::read_to_string(folder.join("package.json")).ok()?;
+        let package: serde_json::Value = serde_json::from_str(&text).ok()?;
+        (package["name"] == name).then(|| package["version"].as_str().map(str::to_owned))?
+    })
 }
 
 fn version_problem(kind: AgentKind, answer: &str) -> Option<String> {
@@ -178,7 +269,7 @@ pub fn clean_environment() -> Vec<(OsString, OsString)> {
         .collect()
 }
 
-fn find_on(path: &OsString, name: &str) -> Result<PathBuf> {
+pub(crate) fn find_on(path: &OsString, name: &str) -> Result<PathBuf> {
     std::env::split_paths(path)
         .filter(|folder| folder.is_absolute())
         .map(|folder| folder.join(name))
@@ -220,6 +311,11 @@ mod tests {
                 "{unclear}"
             );
         }
+        let opencode = |answer| version_problem(AgentKind::OpenCode, answer);
+        assert_eq!(opencode("opencode v2.6.7\n"), None);
+        assert!(opencode("1.17.9").unwrap().contains("OpenCode 1.17.9"));
+        assert_eq!(version_problem(AgentKind::Antigravity, "1.6.4\n"), None);
+        assert_eq!(version_problem(AgentKind::Gemini, "0.74.1\n"), None);
         let claude = |answer| version_problem(AgentKind::ClaudeCode, answer);
         assert_eq!(claude("2.1.358 (Claude Code)"), None);
         assert!(claude("2.1.326 (Claude Code)").is_some());
@@ -236,12 +332,83 @@ mod tests {
     fn a_missing_connector_is_named() {
         let folder = tempfile::tempdir().unwrap();
         let installed = Installed {
-            node: "/bin/sh".into(),
+            node: Some("/bin/sh".into()),
             connectors: folder.path().into(),
             path: "/bin".into(),
         };
         let error = installed.command(AgentKind::Codex).unwrap_err();
         assert!(matches!(error, Error::ConnectorMissing { .. }));
+    }
+
+    /// Only Codex and Claude Code need a connector.
+    #[test]
+    fn the_other_agents_speak_for_themselves() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        for name in ["opencode", "agy", "gemini"] {
+            let file = folder.path().join(name);
+            std::fs::write(&file, "").unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut installed = Installed {
+            node: None,
+            connectors: folder.path().into(),
+            path: folder.path().into(),
+        };
+        for (kind, name, arg) in [
+            (AgentKind::OpenCode, "opencode", "acp"),
+            (AgentKind::Antigravity, "agy", "acp"),
+            (AgentKind::Gemini, "gemini", "--acp"),
+        ] {
+            if kind == AgentKind::Gemini {
+                let error = installed.command(kind).unwrap_err();
+                assert!(error.to_string().starts_with("node"), "{error}");
+                installed.node = Some("/bin/node".into());
+            }
+            let command = installed.command(kind).unwrap();
+            assert_eq!(command.program, folder.path().join(name));
+            assert_eq!(command.args, [arg]);
+        }
+    }
+
+    #[test]
+    fn a_program_is_asked_for_its_version_only_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let (program, asked) = (folder.path().join("opencode"), folder.path().join("asked"));
+        let install = |version: &str| {
+            let text = format!("#!/bin/sh\necho x >> '{}'\necho {version}", asked.display());
+            let new = folder.path().join("new");
+            std::fs::write(&new, text).unwrap();
+            std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::rename(&new, &program).unwrap();
+        };
+        let ask = || version(AgentKind::OpenCode, &program).trim().to_owned();
+        let times = || std::fs::read_to_string(&asked).unwrap().lines().count();
+        install("9.0.1");
+        assert_eq!((ask(), ask(), times()), ("9.0.1".into(), "9.0.1".into(), 1));
+        // An update counts at once, and a problem is never remembered.
+        install("0.0.1");
+        assert_eq!((ask(), ask(), times()), ("0.0.1".into(), "0.0.1".into(), 3));
+    }
+
+    /// Gemini CLI needs half a minute for its version on a busy machine.
+    #[test]
+    fn gemini_is_not_started_for_its_version() {
+        let folder = tempfile::tempdir().unwrap();
+        let package = folder.path().join("gemini-cli");
+        std::fs::create_dir_all(package.join("bundle")).unwrap();
+        let (program, link) = (
+            package.join("bundle/gemini.js"),
+            folder.path().join("gemini"),
+        );
+        std::fs::write(&program, "it cannot be started").unwrap();
+        std::os::unix::fs::symlink(&program, &link).unwrap();
+        let write = |text: &str| std::fs::write(package.join("package.json"), text).unwrap();
+        write(r#"{"name": "@google/gemini-cli", "version": "0.74.1"}"#);
+        assert_eq!(version(AgentKind::Gemini, &link), "0.74.1");
+        write(r#"{"name": "something-else", "version": "9.9.9"}"#);
+        assert_eq!(version(AgentKind::Gemini, &link), "");
     }
 
     #[test]

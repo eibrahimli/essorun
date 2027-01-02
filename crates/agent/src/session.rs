@@ -5,15 +5,20 @@ use std::{
     ffi::OsString,
     fs,
     io::ErrorKind,
-    os::unix::fs::{DirBuilderExt, symlink},
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use agent_client_protocol::v1::schema::Meta;
+use essorun_core::permission::Permission;
 use serde_json::{Value, json};
 
-use crate::{AgentKind, Error, Result, Setting};
+use crate::{
+    AgentKind, Error, Result, Setting,
+    mode::Mode,
+    own::{self, FENCED},
+};
 
 /// The folders of one session, and what the agent may do with them.
 #[derive(Debug, Clone)]
@@ -91,7 +96,12 @@ impl SessionLimits {
         Ok(limits)
     }
 
-    fn protected_inside_workspace(&self) -> impl Iterator<Item = &Path> {
+    /// True when the agent may not change something in its own workspace.
+    pub(crate) fn protects_the_workspace(&self) -> bool {
+        self.protected_inside_workspace().next().is_some()
+    }
+
+    pub(crate) fn protected_inside_workspace(&self) -> impl Iterator<Item = &Path> {
         self.read_only
             .iter()
             .map(PathBuf::as_path)
@@ -126,12 +136,15 @@ pub struct OpenedSession {
     /// The agent's own name for the conversation. It is needed to continue it.
     pub id: String,
     pub settings: Vec<Setting>,
+    /// What the user can choose for this agent on this machine, from careful to
+    /// free. The one that counts now is [`crate::Agent::permission`].
+    pub permissions: Vec<Permission>,
 }
 
 /// Codex gets the rules in a variable, and Linux limits the size of those.
 const MOST_RULES: usize = 48 * 1024;
 
-const CODEX_PROFILE: &str = "permission-profile:essorun";
+pub(crate) const CODEX_PROFILE: &str = "permission-profile:essorun";
 
 /// The connector offers a mode only for a profile that is in the settings file of
 /// Codex. What the profile really allows comes with each conversation, see
@@ -144,31 +157,14 @@ default_permissions = \"essorun\"
 extends = \":read-only\"
 ";
 
-/// The mode in which an agent works freely inside its workspace.
-pub(crate) fn mode(kind: AgentKind, limits: &SessionLimits) -> &'static str {
-    match kind {
-        AgentKind::Codex if limits.protected_inside_workspace().next().is_some() => CODEX_PROFILE,
-        AgentKind::Codex => "workspace-write",
-        AgentKind::ClaudeCode => "acceptEdits",
-    }
-}
-
-/// Modes that an agent may choose by itself, for example to make a plan first.
-/// They allow less than [`mode`] and never more.
-pub(crate) fn narrower_modes(kind: AgentKind, mode: &str) -> &'static [&'static str] {
-    match kind {
-        AgentKind::Codex if mode == CODEX_PROFILE => &[],
-        AgentKind::Codex => &["read-only"],
-        AgentKind::ClaudeCode => &["default", "plan"],
-    }
-}
-
 /// Where an agent keeps what it needs for all of its sessions.
 pub(crate) struct Home {
     env: Vec<(OsString, OsString)>,
     /// Files and folders that commands of the agent may not read: its login and
     /// the conversations of other sessions.
     private: Vec<PathBuf>,
+    /// The home folder of the user.
+    pub user: PathBuf,
 }
 
 impl Home {
@@ -188,6 +184,12 @@ impl Home {
             user.join(".claude/.credentials.json"),
             user.join("Library/Keychains"),
             codex_login.clone(),
+            user.join(".gemini/oauth_creds.json"),
+            user.join(".gemini/gemini-credentials.json"),
+            user.join(".gemini/.env"),
+            user.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
+            // Its logins are in a database together with its conversations.
+            user.join(".local/share/opencode"),
         ];
         let logins = logins.iter().filter_map(|login| login.canonicalize().ok());
         let mut private: Vec<PathBuf> = logins.collect();
@@ -195,21 +197,39 @@ impl Home {
         // folder. Some are databases that come later, with a number in the name.
         // So the whole folder is hidden, and from the other agents too. Codex
         // itself runs outside of its sandbox and still reads it.
-        let ours = state.join("codex");
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&ours)
-            .map_err(Error::Start)?;
-        let ours = real(&ours)?;
+        let folder = |name: &str| {
+            let folder = state.join(name);
+            own::make(&folder)?;
+            real(&folder)
+        };
+        let ours = folder("codex")?;
         private.push(ours.clone());
+        private.push(folder(FENCED)?);
         let mut env = Vec::new();
         if kind == AgentKind::Codex {
             link_login(&codex_login, &ours.join("auth.json"))?;
             write_settings(&ours.join("config.toml")).map_err(Error::Start)?;
             env.push(("CODEX_HOME".into(), ours.into()));
         }
-        Ok(Self { env, private })
+        Ok(Self { env, private, user })
+    }
+
+    /// What a fence closes in addition. An agent behind a fence works in a folder
+    /// of Essorun, so it needs nothing from those of the user.
+    pub fn closed(&self, state: &Path) -> Vec<PathBuf> {
+        let theirs = [
+            ".codex",
+            ".claude",
+            ".claude.json",
+            ".gemini",
+            ".config/antigravity",
+            ".config/opencode",
+            ".local/share/opencode",
+            ".local/state/opencode",
+        ];
+        let theirs = theirs.iter().map(|name| self.user.join(name));
+        let all = theirs.chain([state.to_owned()]);
+        all.filter_map(|path| path.canonicalize().ok()).collect()
     }
 }
 
@@ -260,6 +280,7 @@ fn link_login(login: &Path, link: &Path) -> Result<()> {
 /// environment.
 pub(crate) fn environment(
     kind: AgentKind,
+    permission: Permission,
     limits: &SessionLimits,
     rules: Option<&str>,
     home: &Home,
@@ -267,8 +288,10 @@ pub(crate) fn environment(
     let mut environment = home.env.clone();
     match kind {
         AgentKind::Codex => {
-            let config = codex(limits, rules).to_string();
-            environment.push(("INITIAL_AGENT_MODE".into(), mode(kind, limits).into()));
+            let config = codex(permission, limits, rules).to_string();
+            if let Some(mode) = Mode::of(kind, permission, limits) {
+                environment.push(("INITIAL_AGENT_MODE".into(), mode.id.into()));
+            }
             environment.push(("CODEX_CONFIG".into(), config.into()));
         }
         AgentKind::ClaudeCode => {
@@ -276,6 +299,8 @@ pub(crate) fn environment(
             // Its own notes would be written outside the workspace.
             environment.push(("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into()));
         }
+        // See `own.rs`.
+        AgentKind::OpenCode | AgentKind::Antigravity | AgentKind::Gemini => {}
     }
     environment
 }
@@ -313,7 +338,7 @@ const CODEX_WITHOUT: [&str; 13] = [
 ///
 /// Codex does not read `AGENTS.md` in an "untrusted" project, so Essorun sends
 /// the text of it.
-fn codex(limits: &SessionLimits, rules: Option<&str>) -> Value {
+fn codex(permission: Permission, limits: &SessionLimits, rules: Option<&str>) -> Value {
     let table = |entries: Vec<(String, Value)>| Value::Object(entries.into_iter().collect());
     let mut files = vec![(text(&limits.temp), json!("write"))];
     files.extend(
@@ -331,7 +356,10 @@ fn codex(limits: &SessionLimits, rules: Option<&str>) -> Value {
             "essorun": { "extends": ":workspace", "filesystem": table(files) },
         },
         "approval_policy": "on-request",
-        "approvals_reviewer": "user",
+        "approvals_reviewer": match permission {
+            Permission::ApproveForMe => "auto_review",
+            _ => "user",
+        },
         "sandbox_workspace_write": {
             "writable_roots": [text(&limits.temp)],
             "network_access": false,
@@ -357,7 +385,7 @@ fn codex(limits: &SessionLimits, rules: Option<&str>) -> Value {
     config
 }
 
-fn introduce(kind: AgentKind, rules: &str) -> String {
+pub(crate) fn introduce(kind: AgentKind, rules: &str) -> String {
     let file = kind.rules_file();
     let mut end = rules.len().min(MOST_RULES);
     while !rules.is_char_boundary(end) {
@@ -370,10 +398,15 @@ fn introduce(kind: AgentKind, rules: &str) -> String {
 }
 
 /// Extra settings that go with opening and with continuing a conversation.
-pub(crate) fn meta(kind: AgentKind, limits: &SessionLimits, rules: Option<&str>) -> Option<Meta> {
+pub(crate) fn meta(
+    kind: AgentKind,
+    permission: Permission,
+    limits: &SessionLimits,
+    rules: Option<&str>,
+) -> Option<Meta> {
     let mut meta = match kind {
-        AgentKind::Codex => return None,
-        AgentKind::ClaudeCode => claude_code(limits),
+        AgentKind::ClaudeCode => claude_code(permission, limits),
+        _ => return None,
     };
     if let Some(rules) = rules {
         meta["systemPrompt"] = json!({ "append": introduce(kind, rules) });
@@ -388,7 +421,17 @@ pub(crate) fn meta(kind: AgentKind, limits: &SessionLimits, rules: Option<&str>)
 ///
 /// The price is that Claude Code does not find `CLAUDE.md` by itself any more.
 /// That is why Essorun sends the text of it.
-fn claude_code(limits: &SessionLimits) -> Value {
+fn claude_code(permission: Permission, limits: &SessionLimits) -> Value {
+    if permission == Permission::FullAccess {
+        return json!({
+            "claudeCode": { "options": {
+                "settingSources": [],
+                "strictMcpConfig": true,
+                "allowDangerouslySkipPermissions": true,
+                "settings": { "disableAllHooks": true, "sandbox": { "enabled": false } },
+            } },
+        });
+    }
     let hidden = limits.hidden.iter().map(|folder| text(folder));
     let rule = |tool: &str, path: &Path| {
         // Two slashes mean "from the root of the disk".
@@ -414,7 +457,8 @@ fn claude_code(limits: &SessionLimits) -> Value {
                 "disableAllHooks": true,
                 "sandbox": {
                     "enabled": true,
-                    "autoAllowBashIfSandboxed": true,
+                    // A command can change files in the workspace too.
+                    "autoAllowBashIfSandboxed": permission != Permission::Ask,
                     "allowUnsandboxedCommands": false,
                     "failIfUnavailable": true,
                     "filesystem": {
@@ -433,7 +477,7 @@ fn claude_code(limits: &SessionLimits) -> Value {
     })
 }
 
-fn text(path: &Path) -> String {
+pub(crate) fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
@@ -459,6 +503,7 @@ mod tests {
         let home = Home {
             env: Vec::new(),
             private: vec![make("login")],
+            user: base.path().into(),
         };
         let checked = |limits: &SessionLimits| limits.checked(AgentKind::Codex, &home);
         assert_eq!(checked(&good).unwrap().hidden.len(), 2);
@@ -502,7 +547,7 @@ mod tests {
         let prepare = || Home::prepare(AgentKind::Codex, &state, &env);
 
         // Without a login there is nothing to hide, and no error yet.
-        assert_eq!(prepare().unwrap().private.len(), 1);
+        assert_eq!(prepare().unwrap().private.len(), 2);
         fs::write(&login, "secret").unwrap();
         let home = prepare().unwrap();
         assert!(home.private.contains(&login.canonicalize().unwrap()));

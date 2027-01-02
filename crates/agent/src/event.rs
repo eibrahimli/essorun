@@ -14,7 +14,7 @@ use nix::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::{AgentKind, session};
+use crate::mode::Mode;
 
 /// One thing that happened in a conversation, in the order it happened.
 #[derive(Debug)]
@@ -237,14 +237,12 @@ impl Drop for PermissionAsk {
 /// The mode decides about the sandbox. When an agent reports a wider mode than
 /// the one that we set, it is killed at once.
 pub(crate) struct Guard {
-    kind: AgentKind,
-    mode: &'static str,
     pid: i32,
     state: Mutex<GuardState>,
 }
 
-#[derive(Default)]
 struct GuardState {
+    mode: Mode,
     /// False until our mode is set. Before that, no message can be sent.
     on: bool,
     narrowed: bool,
@@ -254,13 +252,28 @@ struct GuardState {
 }
 
 impl Guard {
-    pub fn new(kind: AgentKind, mode: &'static str, pid: i32) -> Self {
+    pub fn new(mode: Mode, pid: i32) -> Self {
         Self {
-            kind,
-            mode,
             pid,
-            state: Mutex::default(),
+            state: Mutex::new(GuardState {
+                mode,
+                on: false,
+                narrowed: false,
+                busy: false,
+                turn: 0,
+                prompting: None,
+            }),
         }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.state().mode
+    }
+
+    /// The user chose another mode. Call it before the agent hears of a wider
+    /// one, and after it took a narrower one.
+    pub fn change(&self, mode: Mode) {
+        self.state().mode = mode;
     }
 
     fn state(&self) -> MutexGuard<'_, GuardState> {
@@ -310,10 +323,10 @@ impl Guard {
     /// already killed.
     fn check(&self, mode: &str) -> bool {
         let mut state = self.state();
-        if !state.on || mode == self.mode {
+        if !state.on || mode == state.mode.id {
             return true;
         }
-        if session::narrower_modes(self.kind, self.mode).contains(&mode) {
+        if state.mode.allows(mode) {
             state.narrowed = true;
             return true;
         }
@@ -348,7 +361,16 @@ impl Events {
                 AgentEvent::UserText(content_text(chunk.content))
             }
             acp::SessionUpdate::AgentMessageChunk(chunk) => {
-                AgentEvent::Text(content_text(chunk.content))
+                let text = content_text(chunk.content);
+                // Gemini CLI writes a new mode into its answer.
+                let mode = text.strip_prefix("[MODE_UPDATE] ");
+                if let Some(mode) = mode.filter(|_| self.guard.mode().is_gemini()) {
+                    if !self.guard.check(mode) {
+                        self.stopped_for_its_mode();
+                    }
+                    return;
+                }
+                AgentEvent::Text(text)
             }
             acp::SessionUpdate::AgentThoughtChunk(chunk) => {
                 AgentEvent::Thought(content_text(chunk.content))
@@ -362,7 +384,8 @@ impl Events {
                 files: call.locations.into_iter().map(|at| at.path).collect(),
                 output: tool_output(call.content),
                 more_output: terminal_output(call.meta.as_ref()),
-                exit: terminal_exit(call.meta.as_ref()),
+                exit: terminal_exit(call.meta.as_ref())
+                    .or_else(|| raw_exit(call.raw_output.as_ref())),
                 input: call.raw_input.map(|input| input.to_string()),
             }),
             acp::SessionUpdate::ToolCallUpdate(update) => AgentEvent::Tool(update_to_step(update)),
@@ -415,7 +438,7 @@ pub(crate) fn update_to_step(update: acp::ToolCallUpdate) -> ToolStep {
             .collect(),
         output: fields.content.and_then(tool_output),
         more_output: terminal_output(update.meta.as_ref()),
-        exit: terminal_exit(update.meta.as_ref()),
+        exit: terminal_exit(update.meta.as_ref()).or_else(|| raw_exit(fields.raw_output.as_ref())),
         input: fields.raw_input.map(|input| input.to_string()),
     }
 }
@@ -504,6 +527,14 @@ fn terminal_exit(meta: Option<&acp::Meta>) -> Option<i32> {
     code.as_i64().and_then(|code| i32::try_from(code).ok())
 }
 
+/// Where Antigravity CLI and OpenCode send it.
+fn raw_exit(output: Option<&serde_json::Value>) -> Option<i32> {
+    let output = output?;
+    let code = output.get("exit_code");
+    let code = code.or_else(|| output.get("metadata")?.get("exit"))?;
+    code.as_i64().and_then(|code| i32::try_from(code).ok())
+}
+
 fn content_text(content: acp::ContentBlock) -> String {
     match content {
         acp::ContentBlock::Text(text) => text.text,
@@ -519,5 +550,24 @@ fn as_word(value: impl Serialize) -> String {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(word)) => word,
         _ => "other".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// These answers come from the real agents.
+    #[test]
+    fn every_agent_tells_how_a_command_ended() {
+        let exit = |output| raw_exit(Some(&output));
+        assert_eq!(exit(json!({"output": "no\r\n", "exit_code": 1})), Some(1));
+        let opencode = json!({"metadata": {"status": "completed", "truncated": false, "exit": 3}});
+        assert_eq!(exit(opencode), Some(3));
+        assert_eq!(exit(json!({"metadata": {"truncated": false}})), None);
+        assert_eq!(exit(json!({})), None);
+        assert_eq!(exit(json!("text")), None);
+        assert_eq!(raw_exit(None), None);
     }
 }

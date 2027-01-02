@@ -37,6 +37,11 @@ pub enum Error {
     #[error("the agent is still working on the last message")]
     Busy,
 
+    /// Stop the agent, start it again with the other mode and continue the
+    /// conversation.
+    #[error("the agent has to be started again for this permission mode")]
+    NeedsNewStart,
+
     #[error("the mode of an agent belongs to its limits and cannot be changed")]
     ModeIsFixed,
 

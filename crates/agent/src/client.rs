@@ -3,17 +3,22 @@
 use std::{
     fmt::Write as _,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use agent_client_protocol::{
-    Agent as AgentRole, ByteStreams, Client, ErrorCode, is_connection_terminated,
+    Agent as AgentRole, ByteStreams, Client, ErrorCode, UntypedMessage, is_connection_terminated,
     is_incoming_transport_closed, on_receive_notification, on_receive_request,
     schema::ProtocolVersion,
     v1::{ConnectionTo, schema as acp},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use essorun_core::permission::Permission;
+use serde_json::{Value, json};
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -22,9 +27,12 @@ use tokio::{
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::{
-    AgentCommand, AgentEvent, AgentKind, Error, OpenedSession, PermissionAsk, Result,
+    AgentCommand, AgentEvent, AgentKind, Choice, Error, OpenedSession, PermissionAsk, Result,
     SessionLimits, Setting, StopReport, TurnEnd, clean_environment,
     event::{Events, Guard, output_in_pieces, settings},
+    fence,
+    mode::{self, Mode},
+    own::{self, FENCED, Own},
     process::Running,
     session,
 };
@@ -38,6 +46,9 @@ const PATIENCE: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone)]
 pub struct StartOptions {
     pub kind: AgentKind,
+    /// What the agent may do without asking. [`AgentKind::usual_permission`] when
+    /// nobody chose anything.
+    pub permission: Permission,
     pub limits: SessionLimits,
     /// A folder in which the agent keeps what it needs for all sessions. It
     /// must always be the same one, because the conversations are in it.
@@ -105,8 +116,16 @@ fn file_uri(path: &Path) -> String {
 /// everything is killed at once.
 pub struct Agent {
     kind: AgentKind,
+    permission: Permission,
     limits: SessionLimits,
     rules: Option<String>,
+    /// The folder of an agent that works in one of ours.
+    own: Option<Own>,
+    /// The models of an agent that does not offer them as a setting.
+    models: Mutex<Option<Setting>>,
+    /// The mode is a setting with this name. Otherwise it is set in another way.
+    mode_setting: Option<String>,
+    deleted: AtomicBool,
     connection: ConnectionTo<AgentRole>,
     features: AgentFeatures,
     session: Option<String>,
@@ -114,6 +133,8 @@ pub struct Agent {
     hang_up: Option<oneshot::Sender<()>>,
     line: JoinHandle<()>,
     running: Running,
+    /// The last one, so that the agent is gone before.
+    covers: Option<fence::Covers>,
 }
 
 impl Agent {
@@ -126,17 +147,34 @@ impl Agent {
         environment.extend(command.env.iter().cloned());
         let home = session::Home::prepare(options.kind, &options.state, &environment)?;
         let limits = options.limits.checked(options.kind, &home)?;
-        let extra = session::environment(options.kind, &limits, options.rules.as_deref(), &home);
+        let permission = options.permission;
+        let mode = Mode::of(options.kind, permission, &limits);
+        let mode = mode.ok_or_else(|| no_permission(permission))?;
+        let rules = options.rules.as_deref();
+        let mut extra = session::environment(options.kind, permission, &limits, rules, &home);
+        let (mut command, mut own, mut covers) = (command.clone(), None, None);
+        if options.kind.needs_fence() {
+            let new = Own::prepare(&options, &limits, &home.user)?;
+            command.args.extend(new.args.iter().cloned());
+            extra.extend(new.env.iter().cloned());
+            if permission != Permission::FullAccess {
+                let plan = fence::Plan {
+                    limits: &limits,
+                    own: &new,
+                    closed: home.closed(&options.state),
+                    starts: options.state.join(FENCED).join("starts"),
+                    also_open: open_for_tests(&command),
+                };
+                covers = Some(fence::around(&mut command, &plan)?);
+            }
+            own = Some(new);
+        }
         let (running, stdin, stdout) =
-            Running::start(command, &limits.workspace, &limits.temp, &extra)?;
+            Running::start(&command, &limits.workspace, &limits.temp, &extra)?;
         let (sender, receiver) = mpsc::unbounded_channel();
         let events = Events {
             sender,
-            guard: Arc::new(Guard::new(
-                options.kind,
-                session::mode(options.kind, &limits),
-                running.pid(),
-            )),
+            guard: Arc::new(Guard::new(mode, running.pid())),
         };
         let (hang_up, hung_up) = oneshot::channel::<()>();
         let (ready, connected) = oneshot::channel();
@@ -187,8 +225,13 @@ impl Agent {
         })?;
         let mut agent = Self {
             kind: options.kind,
+            permission,
             limits,
             rules: options.rules,
+            own,
+            models: Mutex::default(),
+            mode_setting: None,
+            deleted: AtomicBool::new(false),
             connection,
             features: AgentFeatures::default(),
             session: None,
@@ -196,6 +239,7 @@ impl Agent {
             hang_up: Some(hang_up),
             line,
             running,
+            covers,
         };
         agent.features = agent.greet().await?;
         Ok((agent, receiver))
@@ -219,7 +263,8 @@ impl Agent {
             can_resume: can.session_capabilities.resume.is_some(),
             can_load: can.load_session,
             can_close: can.session_capabilities.close.is_some(),
-            can_delete: can.session_capabilities.delete.is_some(),
+            // The folder of the session can always be deleted.
+            can_delete: can.session_capabilities.delete.is_some() || self.own.is_some(),
             accepts_images: can.prompt_capabilities.image,
         })
     }
@@ -249,44 +294,85 @@ impl Agent {
         self.running.is_caged()
     }
 
+    /// What the agent may do without asking now.
+    pub fn permission(&self) -> Permission {
+        self.permission
+    }
+
+    fn meta(&self) -> Option<acp::Meta> {
+        let rules = self.rules.as_deref();
+        session::meta(self.kind, self.permission, &self.limits, rules)
+    }
+
     /// Opens a new conversation, already limited to the workspace.
     pub async fn open(&mut self) -> Result<OpenedSession> {
-        let request = acp::NewSessionRequest::new(self.limits.workspace.clone()).meta(
-            session::meta(self.kind, &self.limits, self.rules.as_deref()),
-        );
-        let answer = self
-            .wait(
-                START,
-                "open a conversation",
-                self.connection.send_request(request).block_task(),
-            )
+        let request = acp::NewSessionRequest::new(self.limits.workspace.clone()).meta(self.meta());
+        let (answer, models): (acp::NewSessionResponse, _) = self
+            .ask_for_session("session/new", request, "open a conversation")
             .await?;
         let id = answer.session_id.0.to_string();
-        self.limit(id, answer.modes, answer.config_options).await
+        self.limit(id, answer.modes, answer.config_options, models)
+            .await
     }
 
     /// Continues an earlier conversation, with the same limits as a new one.
     pub async fn continue_session(&mut self, id: &str) -> Result<OpenedSession> {
-        let meta = session::meta(self.kind, &self.limits, self.rules.as_deref());
+        let id = match &self.own {
+            // Another session has another folder, and this agent does not see it.
+            Some(own) => match own::split_id(id) {
+                Some((key, id)) if key == own.key => id,
+                _ => return Err(Error::ConversationMissing),
+            },
+            None => id,
+        };
+        let meta = self.meta();
         let workspace = self.limits.workspace.clone();
-        let (modes, options) = if self.features.can_resume {
+        let what = "continue the conversation";
+        let (modes, options, models) = if self.features.can_resume {
             let request = acp::ResumeSessionRequest::new(id.to_owned(), workspace).meta(meta);
-            let answer = self.connection.send_request(request).block_task();
-            let answer = self
-                .wait(START, "continue the conversation", answer)
+            let (answer, models): (acp::ResumeSessionResponse, _) = self
+                .ask_for_session("session/resume", request, what)
                 .await?;
-            (answer.modes, answer.config_options)
+            (answer.modes, answer.config_options, models)
         } else if self.features.can_load {
             let request = acp::LoadSessionRequest::new(id.to_owned(), workspace).meta(meta);
-            let answer = self.connection.send_request(request).block_task();
-            let answer = self
-                .wait(START, "continue the conversation", answer)
-                .await?;
-            (answer.modes, answer.config_options)
+            let (answer, models): (acp::LoadSessionResponse, _) =
+                match self.ask_for_session("session/load", request, what).await {
+                    // Gemini CLI has no number of its own for this error.
+                    Err(Error::Agent(text))
+                        if text.starts_with("Invalid session identifier")
+                            || text.starts_with("No previous sessions found") =>
+                    {
+                        return Err(Error::ConversationMissing);
+                    }
+                    answer => answer?,
+                };
+            (answer.modes, answer.config_options, models)
         } else {
             return Err(Error::CannotContinue);
         };
-        self.limit(id.to_owned(), modes, options).await
+        self.limit(id.to_owned(), modes, options, models).await
+    }
+
+    /// The library does not know the older way to offer models, so the answer is
+    /// read a second time for them.
+    async fn ask_for_session<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        request: impl serde::Serialize,
+        what: &'static str,
+    ) -> Result<(T, Option<Setting>)> {
+        let wrong = |error: String| Error::Agent(error);
+        let request = UntypedMessage::new(method, request).map_err(|error| wrong(error.message))?;
+        let answer = self.connection.send_request(request).block_task();
+        let answer = self.wait(START, what, answer).await?;
+        let models = older_models(&answer);
+        let answer = serde_json::from_value(answer).map_err(|error| wrong(error.to_string()))?;
+        Ok((answer, models))
+    }
+
+    fn models(&self) -> MutexGuard<'_, Option<Setting>> {
+        self.models.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Sets the mode. No message can be sent before this worked, so an agent
@@ -296,52 +382,137 @@ impl Agent {
         id: String,
         modes: Option<acp::SessionModeState>,
         options: Option<Vec<acp::SessionConfigOption>>,
+        models: Option<Setting>,
     ) -> Result<OpenedSession> {
-        let wanted = session::mode(self.kind, &self.limits);
         let mut current = settings(options.unwrap_or_default());
         let as_setting = current
             .iter()
-            .find(|setting| setting.category.as_deref() == Some("mode"))
-            .filter(|setting| setting.choices.iter().any(|choice| choice.id == wanted))
-            .map(|setting| (setting.id.clone(), setting.current == wanted));
-        if let Some((setting, already)) = as_setting {
-            if !already {
-                current = self.set_in(&id, &setting, wanted).await?;
+            .find(|setting| setting.category.as_deref() == Some("mode"));
+        let reported: Vec<String> = match (as_setting, modes) {
+            (Some(setting), _) => {
+                self.mode_setting = Some(setting.id.clone());
+                setting.choices.iter().map(|one| one.id.clone()).collect()
             }
-            let now = current.iter().find(|one| one.id == setting);
-            if now.is_none_or(|now| now.current != wanted) {
-                return Err(not_offered("mode", wanted));
+            (None, Some(modes)) => {
+                let all = modes.available_modes.into_iter();
+                all.map(|mode| mode.id.0.to_string()).collect()
             }
-        } else {
-            let modes = modes.ok_or_else(|| not_offered("mode", wanted))?;
-            let mut offered = modes.available_modes.iter();
-            if !offered.any(|mode| &*mode.id.0 == wanted) {
-                return Err(not_offered("mode", wanted));
-            }
-            let request = acp::SetSessionModeRequest::new(id.clone(), wanted);
-            let answer = self.connection.send_request(request).block_task();
-            self.wait(ASK, "set the mode", answer).await?;
+            (None, None) => Vec::new(),
+        };
+        let wanted = self.events.guard.mode();
+        if !reported.iter().any(|mode| mode == wanted.id) {
+            return Err(no_permission(self.permission));
         }
+        let is_set = as_setting.is_some_and(|setting| setting.current == wanted.id);
+        if !is_set && let Some(new) = self.set_mode(&id, wanted).await? {
+            current = new;
+        }
+        let has_model = current.iter().any(|setting| setting.id == "model");
+        *self.models() = models.filter(|_| !has_model);
         self.events.guard.start();
         self.session = Some(id.clone());
         Ok(OpenedSession {
-            id,
-            settings: without_mode(current),
+            id: match &self.own {
+                Some(own) => own::full_id(&own.key, &id),
+                None => id,
+            },
+            settings: self.for_the_user(current),
+            permissions: mode::offered(self.kind, &self.limits, &reported),
+        })
+    }
+
+    /// Returns the new settings when the mode is one of them.
+    async fn set_mode(&self, session: &str, mode: Mode) -> Result<Option<Vec<Setting>>> {
+        let Some(setting) = &self.mode_setting else {
+            let request = acp::SetSessionModeRequest::new(session.to_owned(), mode.id);
+            let answer = self.connection.send_request(request).block_task();
+            self.wait(ASK, "set the mode", answer).await?;
+            return Ok(None);
+        };
+        let settings = self.set_in(session, setting, mode.id).await?;
+        let now = settings.iter().find(|one| one.id == *setting);
+        if now.is_none_or(|now| now.current != mode.id) {
+            if !self.events.guard.check_settings(&settings) {
+                return Err(Error::ModeIsFixed);
+            }
+            return Err(no_permission(self.permission));
+        }
+        Ok(Some(settings))
+    }
+
+    /// Changes what the agent may do without asking, between two messages. After
+    /// [`Error::NeedsNewStart`], [`Error::Busy`] and [`Error::NotOffered`] the
+    /// agent goes on as before. After every other error stop it, and also when you
+    /// did not wait for the answer, because nobody knows which mode it has.
+    pub async fn set_permission(&mut self, permission: Permission) -> Result<()> {
+        let id = self.session.clone().ok_or(Error::ConversationMissing)?;
+        let (from, old) = (self.permission, self.events.guard.mode());
+        if permission == from {
+            return Ok(());
+        }
+        let new = Mode::of(self.kind, permission, &self.limits);
+        let new = new.ok_or_else(|| no_permission(permission))?;
+        if mode::needs_new_start(self.kind, &self.limits, from, permission) {
+            return Err(Error::NeedsNewStart);
+        }
+        if !self.events.guard.begin() {
+            return Err(Error::Busy);
+        }
+        let is_wider = permission > from;
+        if is_wider {
+            self.events.guard.change(new);
+        }
+        self.permission = permission;
+        let done = self.set_mode(&id, new).await;
+        if done.is_ok() {
+            self.events.guard.change(new);
+            self.events.guard.start();
+        } else {
+            self.events.guard.change(old);
+            self.permission = from;
+        }
+        self.events.guard.end();
+        done.map(|_| ()).map_err(|error| match error {
+            Error::NotOffered { .. } => no_permission(permission),
+            error => error,
         })
     }
 
     /// Chooses a model or another setting that the agent offers. The mode is
-    /// refused, because it decides about the limits.
+    /// refused here, see [`Agent::set_permission`].
     pub async fn set(&self, setting: &str, value: &str) -> Result<Vec<Setting>> {
         let id = self.session.clone().ok_or(Error::ConversationMissing)?;
-        if setting == "mode" {
+        if setting == "mode" || self.mode_setting.as_deref() == Some(setting) {
             return Err(Error::ModeIsFixed);
+        }
+        let older = self.models().clone().filter(|model| model.id == setting);
+        if let Some(mut model) = older {
+            if !model.choices.iter().any(|choice| choice.id == value) {
+                return Err(not_offered("model", value));
+            }
+            let request = json!({ "sessionId": id, "modelId": value });
+            let request = UntypedMessage::new("session/set_model", request);
+            let request = request.map_err(|error| Error::Agent(error.message))?;
+            let answer = self.connection.send_request(request).block_task();
+            self.wait(ASK, "change a setting", answer).await?;
+            value.clone_into(&mut model.current);
+            *self.models() = Some(model);
+            return Ok(self.for_the_user(Vec::new()));
         }
         let settings = self.set_in(&id, setting, value).await?;
         if !self.events.guard.check_settings(&settings) {
             return Err(Error::ModeIsFixed);
         }
-        Ok(without_mode(settings))
+        let mode = settings.iter().find(|setting| setting.is_mode());
+        if self.permission == Permission::ApproveForMe
+            && mode.is_some_and(|mode| mode.current != self.events.guard.mode().id)
+        {
+            let name = mode::name(self.permission);
+            self.events.send(AgentEvent::Notice(format!(
+                "This model does not offer \"{name}\", so the agent asks you more often."
+            )));
+        }
+        Ok(self.for_the_user(settings))
     }
 
     async fn set_in(&self, session: &str, setting: &str, value: &str) -> Result<Vec<Setting>> {
@@ -350,6 +521,13 @@ impl Agent {
         let answer = self.connection.send_request(request).block_task();
         let answer = self.wait(ASK, "change a setting", answer).await?;
         Ok(settings(answer.config_options))
+    }
+
+    /// Without the mode, which the user chooses in another way.
+    fn for_the_user(&self, mut settings: Vec<Setting>) -> Vec<Setting> {
+        settings.retain(|setting| !setting.is_mode());
+        settings.extend(self.models().clone());
+        settings
     }
 
     /// Sends a message. The answer comes as events. The last one is
@@ -393,11 +571,13 @@ impl Agent {
     async fn send_now(&self, id: String, prompt: Vec<acp::ContentBlock>) -> Result<u64> {
         // The agent may have chosen a narrower mode for the last answer.
         if self.events.guard.was_narrowed() {
-            let request =
-                acp::SetSessionModeRequest::new(id.clone(), session::mode(self.kind, &self.limits));
-            let answer = self.connection.send_request(request).block_task();
-            self.wait(ASK, "set the mode", answer).await?;
-            self.events.guard.start();
+            match self.set_mode(&id, self.events.guard.mode()).await {
+                Ok(_) => self.events.guard.start(),
+                // Claude Code leaves Auto when a model cannot do it. The user heard
+                // of it, and the agent only asks more often.
+                Err(Error::NotOffered { .. }) => {}
+                Err(error) => return Err(error),
+            }
         }
         let events = self.events.clone();
         let connection = self.connection.clone();
@@ -443,9 +623,24 @@ impl Agent {
         if !self.features.can_delete {
             return Ok(false);
         }
+        let (key, id) = own::split_id(id).map_or((None, id), |(key, id)| (Some(key), id));
+        // The conversations of OpenCode are all in one place, so it does not
+        // matter which session asks.
+        let is_ours = self.own.as_ref().map(|own| own.key.as_str()) == key;
+        if !is_ours && self.kind != AgentKind::OpenCode {
+            return Err(Error::ConversationMissing);
+        }
+        if matches!(self.kind, AgentKind::Antigravity | AgentKind::Gemini) {
+            // They cannot delete. The folder goes when they have ended.
+            self.deleted.store(true, Ordering::Relaxed);
+            return Ok(true);
+        }
         let request = acp::DeleteSessionRequest::new(id.to_owned());
         let answer = self.connection.send_request(request).block_task();
         self.wait(ASK, "delete the conversation", answer).await?;
+        if self.session.as_deref() == Some(id) {
+            self.deleted.store(true, Ordering::Relaxed);
+        }
         Ok(true)
     }
 
@@ -470,7 +665,15 @@ impl Agent {
         {
             self.line.abort();
         }
-        self.running.stop(PATIENCE).await
+        let report = self.running.stop(PATIENCE).await;
+        drop(self.covers);
+        if let Some(own) = self.own {
+            let deleted = self.deleted.load(Ordering::Relaxed);
+            let opened = self.session.is_some();
+            let clean = move || own.clean_up(deleted, opened);
+            let _ = tokio::task::spawn_blocking(clean).await;
+        }
+        report
     }
 
     async fn stopped(&self) -> Error {
@@ -493,7 +696,15 @@ impl Agent {
             Ok(Err(error)) if error.code == ErrorCode::RESOURCE_NOT_FOUND => {
                 Err(Error::ConversationMissing)
             }
-            Ok(Err(error)) => Err(Error::Agent(error.message)),
+            Ok(Err(error)) => {
+                // Gemini CLI says only "Internal error", and the reason is beside it.
+                let reason = error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("details")?.as_str());
+                let reason = reason.map(str::to_owned);
+                Err(Error::Agent(reason.unwrap_or(error.message)))
+            }
         }
     }
 }
@@ -514,9 +725,42 @@ fn is_no_answer(
     is_connection_terminated(error) || is_incoming_transport_closed(error) || is_over(connection)
 }
 
-fn without_mode(mut settings: Vec<Setting>) -> Vec<Setting> {
-    settings.retain(|setting| !setting.is_mode());
-    settings
+/// Gemini CLI offers its models like this, and not as a setting.
+fn older_models(answer: &Value) -> Option<Setting> {
+    let models = answer.get("models")?;
+    let word = |value: &Value, name: &str| Some(value.get(name)?.as_str()?.to_owned());
+    let choice = |model: &Value| {
+        let id = word(model, "modelId")?;
+        let name = word(model, "name").unwrap_or_else(|| id.clone());
+        Some(Choice { id, name })
+    };
+    Some(Setting {
+        id: "model".into(),
+        name: "Model".into(),
+        category: Some("model".into()),
+        current: word(models, "currentModelId")?,
+        choices: models
+            .get("availableModels")?
+            .as_array()?
+            .iter()
+            .filter_map(choice)
+            .collect(),
+    })
+}
+
+/// The fake agent of the tests keeps its conversations outside of every folder
+/// that a real agent needs. A release build does not know this variable.
+fn open_for_tests(command: &AgentCommand) -> Vec<PathBuf> {
+    if !cfg!(debug_assertions) {
+        return Vec::new();
+    }
+    let all = command.env.iter();
+    let all = all.filter(|(name, _)| name == "ESSORUN_OPEN_FOLDER");
+    all.map(|(_, folder)| folder.into()).collect()
+}
+
+fn no_permission(permission: Permission) -> Error {
+    not_offered("permission mode", mode::name(permission))
 }
 
 fn not_offered(what: &'static str, id: &str) -> Error {

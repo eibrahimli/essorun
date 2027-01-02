@@ -46,6 +46,23 @@ mod system {
         if !inside(&["true"]) {
             return Some("bubblewrap is installed, but this system does not let it work".into());
         }
+        // Its commands get a second sandbox inside the first one.
+        let second = [
+            "bwrap",
+            "--ro-bind",
+            "/",
+            "/",
+            "--unshare-user",
+            "--unshare-net",
+            "true",
+        ];
+        if kind == AgentKind::OpenCode && !inside(&second) {
+            return Some(
+                "bubblewrap works, but this system does not allow a sandbox inside \
+                 a sandbox, which Essorun needs for OpenCode"
+                    .into(),
+            );
+        }
         if kind == AgentKind::ClaudeCode {
             if !works("socat", &["-V"]) {
                 return Some("socat is not installed".into());

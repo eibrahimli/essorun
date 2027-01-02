@@ -285,6 +285,7 @@ async fn work(
 async fn start(plan: Plan, limits: SessionLimits) -> essorun_agent::Result<Session> {
     let options = StartOptions {
         kind: plan.kind,
+        permission: plan.kind.usual_permission(),
         limits,
         state: plan.state.clone(),
         rules: None,

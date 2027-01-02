@@ -44,6 +44,7 @@ pub mod lock;
 pub mod members;
 pub mod name;
 pub mod pairing;
+pub mod permission;
 pub mod recovery;
 mod refused;
 pub mod schedule;
