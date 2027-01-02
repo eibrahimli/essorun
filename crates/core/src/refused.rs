@@ -89,9 +89,11 @@ pub enum Refused {
     /// again.
     #[error("one of your devices wrote something that nobody can open")]
     BadPartFrom(Box<Signer>),
-    /// The server came back from a backup, or it hides something. Connect a
-    /// device that is still in the list.
-    #[error("the server does not have everything. Connect one of your devices first")]
+    /// The server came back from a backup, or it hides something.
+    #[error(
+        "the server is missing part of the device list. After a backup restore, use the computer \
+         with the latest list to make a new start"
+    )]
     PartMissing,
     /// When the new one says this, the connected device has added it already.
     #[error(
@@ -108,6 +110,13 @@ pub enum Refused {
          new code"
     )]
     OtherOffer,
+}
+
+#[test]
+fn missing_server_parts_explain_how_to_reopen_the_server() {
+    let message = Refused::PartMissing.to_string();
+    assert!(message.contains("computer with the latest list"));
+    assert!(message.contains("new start"));
 }
 
 /// A device of the user sent this command, and the signature is good. So the

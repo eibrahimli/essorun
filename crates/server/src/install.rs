@@ -430,6 +430,10 @@ impl Installer<'_> {
         let words = [
             "--system",
             "--user-group",
+            "-K",
+            "SYS_UID_MAX=899",
+            "-K",
+            "SYS_GID_MAX=899",
             "--no-create-home",
             "--home-dir",
             FOLDER,

@@ -1,6 +1,6 @@
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
 use tokio::{
@@ -24,6 +24,11 @@ struct Faults {
     cut: AtomicU8,
     /// The server has no space for this message of the machine.
     full: AtomicU8,
+    /// The server has no room for this message with this start.
+    busy: Mutex<Option<(Kind, Vec<u8>)>>,
+    busy_times: Mutex<Vec<std::time::Instant>>,
+    /// Commands for the machine wait so long on the way, in milliseconds.
+    slow_commands: AtomicU64,
     /// The server shows a list that a newer version made.
     newer_list: AtomicBool,
     quiet_members: AtomicBool,
@@ -86,6 +91,20 @@ impl Relay {
     pub fn full_for(&self, kind: Option<Kind>) {
         let kind = kind.map_or(0, |kind| kind as u8);
         self.faults.full.store(kind, Ordering::SeqCst);
+    }
+
+    pub fn busy_for(&self, message: Option<(Kind, &[u8])>) {
+        let message = message.map(|(kind, start)| (kind, start.to_vec()));
+        *self.faults.busy.lock().unwrap() = message;
+    }
+
+    pub fn busy_times(&self) -> Vec<std::time::Instant> {
+        self.faults.busy_times.lock().unwrap().clone()
+    }
+
+    pub fn slow_commands(&self, wait: Duration) {
+        let wait = wait.as_millis() as u64;
+        self.faults.slow_commands.store(wait, Ordering::SeqCst);
     }
 
     pub fn show_newer_list(&self, newer: bool) {
@@ -172,6 +191,18 @@ impl Faults {
             .compare_exchange(frame[4], 0, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
+
+    fn is_busy(&self, frame: &[u8]) -> bool {
+        let message = self.busy.lock().unwrap();
+        let busy = message
+            .as_ref()
+            .is_some_and(|(kind, start)| frame[4] == *kind as u8 && frame[5..].starts_with(start));
+        if busy {
+            let now = std::time::Instant::now();
+            self.busy_times.lock().unwrap().push(now);
+        }
+        busy
+    }
 }
 
 async fn from_machine(
@@ -192,6 +223,9 @@ async fn from_machine(
         } else if faults.closed.load(Ordering::SeqCst) == frame[4] {
             let closed = [0, 0, 0, 2, Kind::Error as u8, Problem::Closed as u8];
             back.lock().await.write_all(&closed).await?;
+        } else if faults.is_busy(&frame) {
+            let busy = [0, 0, 0, 2, Kind::Error as u8, Problem::Busy as u8];
+            back.lock().await.write_all(&busy).await?;
         } else if faults.full.load(Ordering::SeqCst) == frame[4] {
             let full = [0, 0, 0, 2, Kind::Error as u8, Problem::DiskFull as u8];
             back.lock().await.write_all(&full).await?;
@@ -247,6 +281,10 @@ async fn from_server_to(
         let mut frame = frame_of(&mut read).await?;
         if frame[4] == Kind::MembersChanged as u8 && faults.quiet_members.load(Ordering::SeqCst) {
             continue;
+        }
+        if frame[4] == Kind::ForwardCommand as u8 {
+            let wait = faults.slow_commands.load(Ordering::SeqCst);
+            sleep(Duration::from_millis(wait)).await;
         }
         if frame[4] == Kind::Ok as u8 && lose_ack.swap(false, Ordering::SeqCst) {
             faults.ack_lost.store(true, Ordering::SeqCst);

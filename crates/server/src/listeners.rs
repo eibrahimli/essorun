@@ -241,6 +241,9 @@ fn reserve(address: SocketAddr) -> io::Result<(TcpSocket, SocketAddr)> {
         TcpSocket::new_v6()?
     };
     socket.set_reuseaddr(true)?;
+    // Each accepted connection takes over these two.
+    socket.set_recv_buffer_size(limits::SOCKET_BUFFER)?;
+    socket.set_send_buffer_size(limits::SOCKET_BUFFER)?;
     socket.bind(address)?;
     let address = socket.local_addr()?;
     Ok((socket, address))

@@ -19,7 +19,11 @@ impl News {
 
     /// Returns reliable messages to the caller for separate delivery.
     pub fn mark(&mut self, frame: Frame) -> Result<Option<Frame>, Error> {
-        let full = self.machines.len() + self.copies.len() >= limits::NEWS_MARKS;
+        self.mark_with_limit(frame, limits::NEWS_MARKS)
+    }
+
+    pub fn mark_with_limit(&mut self, frame: Frame, limit: usize) -> Result<Option<Frame>, Error> {
+        let full = self.machines.len() + self.copies.len() >= limit;
         match frame.kind {
             Kind::MembersChanged if frame.body.len() == 40 => self.members = Some(frame),
             Kind::MachineChanged if frame.body.len() == 17 => {

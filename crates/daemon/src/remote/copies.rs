@@ -38,6 +38,14 @@ const SPLIT: &str = "The server has more of it than this machine recorded sendin
     after restoring a backup. Pair this machine again to copy all of it.";
 const SHORTENED: &str = "This was shortened for the server copy. The full text is on the machine.";
 
+/// A deletion that the server refused.
+struct Retry {
+    at: Instant,
+    /// It doubles each time, so that many of them do not keep the server busy.
+    pause: Duration,
+    warning: String,
+}
+
 pub(super) struct Copies {
     /// What the server has.
     server: BTreeMap<Id, CopyHead>,
@@ -59,8 +67,9 @@ pub(super) struct Copies {
     /// does not work has its own, so that neither stops the other.
     pause: Instant,
     problem: Option<String>,
-    delete_pause: Instant,
-    delete_problem: Option<String>,
+    delete_retries: BTreeMap<Id, Retry>,
+    /// Alternate when both queues have work that is due.
+    last_was_deletion: bool,
 }
 
 impl Copies {
@@ -96,14 +105,22 @@ impl Copies {
             full_look: now,
             pause: now,
             problem: None,
-            delete_pause: now,
-            delete_problem: None,
+            delete_retries: BTreeMap::new(),
+            last_was_deletion: false,
         })
     }
 
     pub fn warning(&self) -> Option<String> {
-        let problem = self.problem.as_ref().or(self.delete_problem.as_ref());
-        problem.or(self.stopped.values().next()).cloned()
+        self.problem
+            .as_ref()
+            .or_else(|| {
+                self.delete_retries
+                    .values()
+                    .next()
+                    .map(|retry| &retry.warning)
+            })
+            .or(self.stopped.values().next())
+            .cloned()
     }
 
     pub fn pending(&self) -> u64 {
@@ -114,7 +131,7 @@ impl Copies {
     /// Waits until there is something to do. It can be dropped at any time.
     pub async fn due(&self, news: &News) {
         let copy = (!self.todo.is_empty()).then_some(self.pause);
-        let delete = (!self.deletions.is_empty()).then_some(self.delete_pause);
+        let delete = self.next_deletion(Instant::now()).map(|(_, at)| at);
         let work = copy.into_iter().chain(delete).min();
         tokio::select! {
             () = sleep_until(work.unwrap_or(self.full_look).max(self.rest)) => {}
@@ -134,31 +151,39 @@ impl Copies {
     ) -> Result<bool, Error> {
         let began = Instant::now();
         self.look(daemon, &pairing.machine).await?;
+        let copying = self.pause <= began && !self.todo.is_empty();
         // Deletions can still work when the server is short of space.
-        let worked = if self.delete_pause <= began
-            && let Some(id) = self.deletions.first().cloned()
+        let worked = if let Some((id, due)) = self.next_deletion(began)
+            && due <= began
+            && (!copying || !self.last_was_deletion)
         {
-            match self.delete(daemon, peer, &pairing.machine, id).await {
-                Ok(()) => {
-                    self.delete_problem = None;
-                    true
-                }
+            let id = id.clone();
+            self.last_was_deletion = true;
+            match self.delete(daemon, peer, &pairing.machine, &id).await {
+                Ok(()) => true,
                 Err(error) if error.ends_connection() => return Err(error),
                 Err(error) => {
-                    self.delete_problem = Some(behind(&error));
-                    self.delete_pause = Instant::now() + PAUSE;
+                    let before = self.delete_retries.get(&id);
+                    let pause = before.map_or(PAUSE, |retry| (retry.pause * 2).min(FULL_LOOK));
+                    let retry = Retry {
+                        at: Instant::now() + pause,
+                        pause,
+                        warning: behind(&error),
+                    };
+                    self.delete_retries.insert(id, retry);
                     false
                 }
             }
         } else if self.pause <= began
             && let Some(id) = self.take()
         {
+            self.last_was_deletion = false;
             self.copy_or_stop(daemon, peer, pairing, id).await?
         } else {
             self.todo.is_empty() && self.deletions.is_empty() && self.warning().is_none()
         };
         let now = Instant::now();
-        let deletes = !self.deletions.is_empty() && self.delete_pause <= now;
+        let deletes = self.next_deletion(now).is_some_and(|(_, due)| due <= now);
         self.rest = if self.todo.is_empty() && !deletes {
             now + TOGETHER
         } else if daemon.hub.places.count().0 != 0 {
@@ -168,6 +193,19 @@ impl Copies {
             now
         };
         Ok(worked)
+    }
+
+    fn next_deletion(&self, now: Instant) -> Option<(&Id, Instant)> {
+        self.deletions
+            .iter()
+            .find(|id| !self.delete_retries.contains_key(*id))
+            .map(|id| (id, now))
+            .or_else(|| {
+                self.delete_retries
+                    .iter()
+                    .map(|(id, retry)| (id, retry.at))
+                    .min_by_key(|(_, at)| *at)
+            })
     }
 
     fn take(&mut self) -> Option<Id> {
@@ -300,7 +338,7 @@ impl Copies {
         daemon: &Daemon,
         peer: &mut Peer<'_>,
         machine: &Id,
-        id: Id,
+        id: &Id,
     ) -> Result<(), Error> {
         let body = id.as_str().as_bytes().to_vec();
         peer.ask(Frame::new(Kind::Delete, body), Kind::Ok).await?;
@@ -310,9 +348,10 @@ impl Copies {
             .database
             .change(move |store| store.copy_deleted(&machine, &deleted))
             .await?;
-        self.deletions.remove(&id);
-        self.server.remove(&id);
-        self.stopped.remove(&id);
+        self.deletions.remove(id);
+        self.delete_retries.remove(id);
+        self.server.remove(id);
+        self.stopped.remove(id);
         Ok(())
     }
 

@@ -558,7 +558,7 @@ impl Client {
         Ok(reply)
     }
 
-    async fn reply(&mut self, deadline: Instant) -> Result<Frame, Error> {
+    async fn reply(&mut self, mut deadline: Instant) -> Result<Frame, Error> {
         loop {
             let frame = self.incoming(Some(deadline)).await?;
             if frame.kind.is_reply() {
@@ -567,6 +567,11 @@ impl Client {
             if frame.kind == Kind::DoorKey {
                 self.door_changed = true;
                 continue;
+            }
+            if matches!(frame.kind, Kind::ForwardCommand | Kind::ForwardAnswer) {
+                // The reply waited behind this transfer, so the wait starts
+                // again. Only CLIENT_NEWS of these fit into one request.
+                deadline = deadline.max(Instant::now() + limits::REPLY);
             }
             remember(
                 &mut self.news,

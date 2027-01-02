@@ -337,3 +337,44 @@ async fn a_server_reader_allows_four_megabytes_at_phone_speed() {
         assert!(frame.body.iter().all(|&byte| byte == 7));
     }
 }
+
+#[tokio::test]
+async fn a_reply_behind_a_slow_command_is_not_given_up() {
+    use essorun_connection::Client;
+    use std::time::Duration;
+    use tokio::{
+        io::AsyncWriteExt,
+        time::{Instant, sleep},
+    };
+    const PIECE: usize = 1_400_000;
+    let address = server(2, |stream| async move {
+        let (input, mut output) = tokio::io::split(stream);
+        let mut reader = Reader::new(input);
+        assert_eq!(reader.read(State::Member).await.unwrap().kind, Kind::Links);
+        // The command was on its way before the request came.
+        let mut bytes = (PIECE as u32 + 1).to_be_bytes().to_vec();
+        bytes.push(Kind::ForwardCommand as u8);
+        bytes.resize(5 + PIECE, 7);
+        for part in bytes.chunks(8 * 1024) {
+            sleep(Duration::from_secs(1)).await;
+            output.write_all(part).await.unwrap();
+            output.flush().await.unwrap();
+        }
+        sleep(Duration::from_secs(5)).await;
+        write(&mut output, &Frame::empty(Kind::Data)).await.unwrap();
+        // Keep the line open until the client has read all of it.
+        let _ = reader.read(State::Member).await;
+    })
+    .await;
+    let mut client = Client::connect(address, &SigningKey::random())
+        .await
+        .unwrap();
+    tokio::time::pause();
+    let start = Instant::now();
+    let links = Frame::new(Kind::Links, vec![0; 8]);
+    assert_eq!(client.ask(links).await.unwrap(), Frame::empty(Kind::Data));
+    assert!(start.elapsed() > Duration::from_secs(170));
+    let command = client.receive().await.unwrap();
+    assert_eq!(command.kind, Kind::ForwardCommand);
+    assert_eq!(command.body.len(), PIECE);
+}

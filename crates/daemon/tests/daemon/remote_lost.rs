@@ -693,6 +693,126 @@ async fn a_deletion_stays_noted_until_the_server_did_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_deletion_leaves_other_copies_and_deletions_running() {
+    let mut s = setup().await;
+    let machine = s.device.pair(&s.socket, &s.address).await;
+    let a = s.machine.start_session("First saved copy");
+    let b = s.machine.start_session("Second saved copy");
+    for id in [&a, &b] {
+        s.machine.wait_for(id, SessionState::Ready);
+        copied(&mut s, &machine, id).await;
+    }
+    let [blocked, other] = if a < b { [a, b] } else { [b, a] };
+    let id = blocked.as_str().as_bytes();
+    s.relay.busy_for(Some((Kind::Delete, id)));
+    let logins = s.relay.count(Kind::Proof);
+    for session in [blocked.clone(), other.clone()] {
+        let reply = s.machine.ask(Request::Delete {
+            session,
+            anyway: true,
+        });
+        assert!(matches!(reply, Reply::Done | Reply::DeletedExceptAgentCopy));
+    }
+    let fresh = s.machine.start_session("Copy while one deletion waits");
+    s.machine.wait_for(&fresh, SessionState::Ready);
+    copied(&mut s, &machine, &fresh).await;
+    let place = [machine.as_str().as_bytes(), other.as_str().as_bytes()].concat();
+    until("the other copy is deleted", async || {
+        frame(&mut s.device.client, Kind::SessionState, place.clone()).await
+            == Frame::problem(Problem::Deleted)
+    })
+    .await;
+    until("the busy deletion is retried", async || {
+        s.relay.busy_times().len() >= 3
+    })
+    .await;
+    let tries = s.relay.busy_times();
+    assert!(tries[1].duration_since(tries[0]) >= Duration::from_secs(5));
+    assert!(tries[2].duration_since(tries[1]) >= Duration::from_secs(10));
+    assert_eq!(s.relay.count(Kind::Proof), logins);
+    let status = status(&s.socket).await;
+    assert_eq!(status["server"]["connected"], true);
+    assert_eq!(status["server"]["pending"], 1);
+    assert!(status["warnings"].to_string().contains("server is busy"));
+    assert!(s.device.session_info(&machine, &blocked).await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_answer_waits_and_holds_nothing_back() {
+    use essorun_core::api::{CommandOutcome, Problem};
+
+    let mut s = setup().await;
+    let machine = s.device.pair(&s.socket, &s.address).await;
+    s.device.ready(&machine).await;
+    let logins = s.relay.count(Kind::Proof);
+    s.relay.busy_for(Some((Kind::Answer, &[])));
+    let new = s.machine.new_session(PRIVATE_TEXT);
+    let order = s
+        .device
+        .command(&machine, Moment::now(), Request::Start(new));
+    let route = s.device.dispatch(&order).await;
+    until("the server has no room for the answer", async || {
+        !s.relay.busy_times().is_empty()
+    })
+    .await;
+    // From now on only for this answer. All others go past it.
+    s.relay.busy_for(Some((Kind::Answer, &route)));
+    for _ in 0..3 {
+        s.device.ready(&machine).await;
+    }
+    let other = s.machine.start_session("say a copy");
+    s.machine.wait_for(&other, SessionState::Ready);
+    copied(&mut s, &machine, &other).await;
+    until("the answer is tried again", async || {
+        s.relay.busy_times().len() >= 4
+    })
+    .await;
+    let tries = s.relay.busy_times();
+    let waits = tries.windows(2).map(|two| two[1] - two[0]);
+    let waits = waits.collect::<Vec<_>>();
+    assert!(waits[0] >= Duration::from_millis(900), "{waits:?}");
+    assert!(waits[2] >= Duration::from_millis(3500), "{waits:?}");
+    assert_eq!(s.relay.count(Kind::Proof), logins);
+    assert_eq!(status(&s.socket).await["server"]["connected"], true);
+
+    s.relay.busy_for(None);
+    let answer = timeout(Duration::from_secs(40), s.device.answer(&order, &route)).await;
+    assert!(matches!(answer, Ok(Reply::Session(_))), "{answer:?}");
+    assert!(matches!(
+        s.device.send(&order).await,
+        Reply::Problem(Problem::UncertainOutcome {
+            outcome: CommandOutcome::Repeated,
+            ..
+        })
+    ));
+    let messages = s.machine.messages();
+    let ran = messages.iter().filter(|text| *text == PRIVATE_TEXT);
+    assert_eq!(ran.count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_that_waited_longer_than_its_life_is_not_run_and_the_sender_hears_it() {
+    use essorun_core::api::Problem;
+
+    let mut s = setup().await;
+    let machine = s.device.pair(&s.socket, &s.address).await;
+    s.device.ready(&machine).await;
+    // As behind a large transfer on a slow line.
+    s.relay.slow_commands(Duration::from_secs(3));
+    let new = s.machine.new_session(PRIVATE_TEXT);
+    let mut order = s
+        .device
+        .command(&machine, Moment::now(), Request::Start(new));
+    order.lifetime_seconds = 1;
+    let Reply::Problem(Problem::NotApplied { text }) = s.device.send(&order).await else {
+        panic!("the sender should hear that it did not run")
+    };
+    println!("the sender hears: {text}");
+    assert!(s.machine.messages().is_empty());
+    assert_eq!(status(&s.socket).await["server"]["connected"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_daemon_looks_at_all_sessions_only_once() {
     let mut s = setup().await;
     let daemon = s.device.pair(&s.socket, &s.address).await;
