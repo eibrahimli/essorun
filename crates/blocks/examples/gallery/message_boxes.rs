@@ -6,6 +6,7 @@ use essorun_blocks::{
     comment_box::{self, CommentBox, CommentEvent},
     look::{Colours, Icon, Theme},
     message_box::{self, Draft, Layout, MessageBox, MessageEvent, TerminalBox},
+    queued_message::QueuedMessage,
     row_button::RowButton,
 };
 use gpui_kit::{
@@ -88,7 +89,9 @@ pub fn examples(window: &mut Window, cx: &mut App) -> Vec<Example> {
         });
         window
             .subscribe(&message, cx, |view, event, window, cx| match event {
-                MessageEvent::Send(_) => view.update(cx, |this, cx| this.sent(window, cx)),
+                MessageEvent::Send(_) | MessageEvent::Queue(_) => {
+                    view.update(cx, |this, cx| this.sent(window, cx))
+                }
                 MessageEvent::AddAttachment => view.update(cx, |this, cx| {
                     this.add_attachment(form_file(), cx);
                 }),
@@ -177,6 +180,10 @@ pub fn examples(window: &mut Window, cx: &mut App) -> Vec<Example> {
             text(TASK),
             true,
         ),
+        Example::new("A message that waits", None, |_, _| waiting("Waits", None)),
+        Example::new("A message that did not come back", None, |_, _| {
+            waiting("Not confirmed", Some("Try again"))
+        }),
         Example::new(
             "Terminal",
             Drawing::Screen("new-session-terminal", 497, 282, 710, 40),
@@ -232,6 +239,17 @@ pub fn examples(window: &mut Window, cx: &mut App) -> Vec<Example> {
         ),
     ]);
     examples
+}
+
+fn waiting(state: &'static str, retry: Option<&'static str>) -> impl IntoElement {
+    let text = "Also translate the error messages, please.";
+    let row = QueuedMessage::new("waits", state, text)
+        .on_edit("Edit waiting message", |_, _, _| {})
+        .on_remove("Remove waiting message", |_, _, _| {});
+    div().w(px(556.)).child(match retry {
+        Some(label) => row.detail("2 files").on_retry(label, |_, _, _| {}),
+        None => row,
+    })
 }
 
 fn form_file() -> Attachment {

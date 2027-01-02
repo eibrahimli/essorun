@@ -437,9 +437,12 @@ impl ConversationPage {
         else {
             return area;
         };
-        let job = state
-            .session(&self.key)
-            .is_some_and(|row| row.session.info.run.is_some());
+        let info = state.session(&self.key).map(|row| &row.session.info);
+        // Continue is then at the queue, and Drop would remove the queue too.
+        if info.is_some_and(|info| info.queue.waiting > 0) {
+            return area;
+        }
+        let job = info.is_some_and(|info| info.run.is_some());
         if job || waits == Waits::Job {
             return area.child(TextStyle::Text12.paragraph(
                 "This job is waiting. The app cannot continue jobs yet.",
@@ -801,7 +804,7 @@ fn message_attachments(files: &[FileInfo], cx: &App) -> impl IntoElement + use<>
         }))
 }
 
-fn file_size(bytes: u64) -> String {
+pub(super) fn file_size(bytes: u64) -> String {
     let (size, unit) = match bytes {
         0..1_000 => (bytes, "B"),
         1_000..1_000_000 => (bytes / 1_000, "KB"),

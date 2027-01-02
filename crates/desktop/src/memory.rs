@@ -2,7 +2,10 @@
 
 use crate::{daemon::Key, tabs::Tabs};
 use essorun_blocks::look::ThemePreference;
-use essorun_core::{api::NewSession, id::Id};
+use essorun_core::{
+    api::{NewSession, QueuedFile, QueuedMessage},
+    id::Id,
+};
 use futures::channel::oneshot;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::{
@@ -86,6 +89,12 @@ pub enum Attempt {
     Message {
         id: Id,
         text: String,
+        /// The daemon refuses the same id with other files.
+        #[serde(default)]
+        files: Vec<Id>,
+        /// Whether the message may wait in the queue.
+        #[serde(default)]
+        queue: bool,
     },
     Start {
         machine: crate::daemon::MachineId,
@@ -101,6 +110,24 @@ pub struct Draft {
     pub attempt: Option<Attempt>,
     #[serde(default, deserialize_with = "lenient")]
     pub not_sent: bool,
+    /// Files that are on the machine already, from a message that came back.
+    #[serde(default, deserialize_with = "lenient")]
+    pub files: Vec<QueuedFile>,
+    /// The last try was for the queue.
+    #[serde(default, deserialize_with = "lenient")]
+    pub queue: bool,
+}
+
+/// A waiting message that the user wants back. The daemon repeats its answer to
+/// the same request for one day, so this stays until the answer is here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeBack {
+    pub id: Id,
+    pub key: Key,
+    /// What the queue showed.
+    pub message: QueuedMessage,
+    /// It goes into the message box. Otherwise it is put away.
+    pub edit: bool,
 }
 
 /// Choices made in one new-session tab.
@@ -137,6 +164,8 @@ pub struct Memory {
     #[serde(deserialize_with = "lenient")]
     pub window: Option<WindowPlace>,
     pub drafts: Vec<Draft>,
+    #[serde(deserialize_with = "lenient")]
+    pub take_backs: Vec<TakeBack>,
 }
 
 impl Default for Memory {
@@ -153,6 +182,7 @@ impl Default for Memory {
             agent_settings: BTreeMap::new(),
             window: None,
             drafts: Vec::new(),
+            take_backs: Vec::new(),
         }
     }
 }
@@ -166,7 +196,7 @@ impl Memory {
         if let Some(index) = self.drafts.iter().position(|old| old.key == draft.key) {
             self.drafts.remove(index);
         }
-        if !draft.text.is_empty() {
+        if !draft.text.is_empty() || !draft.files.is_empty() {
             self.drafts.push(draft);
         }
     }
@@ -381,6 +411,8 @@ mod tests {
             text: "Still mine".into(),
             attempt: None,
             not_sent: false,
+            files: Vec::new(),
+            queue: false,
         });
         disk.write(&memory).unwrap();
         let path = folder.join("memory.json");
@@ -409,6 +441,77 @@ mod tests {
     }
 
     #[test]
+    fn a_file_from_before_the_queue_keeps_its_attempt_and_new_values_survive() {
+        let folder = tempfile::tempdir().unwrap();
+        let disk = Disk::new(folder.path().join("preferences"));
+        let session = Key {
+            machine: crate::daemon::MachineId("mac".into()),
+            id: Id::random(),
+        };
+        let key = DraftKey::Session(session.clone());
+        let file = QueuedFile {
+            id: Id::random(),
+            info: essorun_core::api::FileInfo {
+                name: "form.pdf".into(),
+                kind: essorun_core::api::FileKind::File,
+                size: 12,
+            },
+        };
+        let attempt = |files, queue| Attempt::Message {
+            id: session.id.clone(),
+            text: "Still mine".into(),
+            files,
+            queue,
+        };
+        let mut memory = Memory::default();
+        memory.put_draft(Draft {
+            key: key.clone(),
+            text: "Still mine".into(),
+            attempt: Some(attempt(vec![file.id.clone()], true)),
+            not_sent: false,
+            files: vec![file.clone()],
+            queue: true,
+        });
+        memory.take_backs.push(TakeBack {
+            id: Id::random(),
+            key: session.clone(),
+            message: QueuedMessage {
+                id: Id::random(),
+                text: "On its way back".into(),
+                files: vec![file],
+                added: essorun_core::api::Moment(1),
+            },
+            edit: true,
+        });
+        disk.write(&memory).unwrap();
+        let read = disk.read().unwrap().unwrap();
+        assert_eq!(read.drafts, memory.drafts);
+        assert_eq!(read.take_backs, memory.take_backs);
+
+        let path = disk.folder.join("memory.json");
+        let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let without = |old: &mut serde_json::Value, place: &str, names: &[&str]| {
+            let place = old.pointer_mut(place).unwrap().as_object_mut().unwrap();
+            for name in names {
+                place.remove(*name).expect("a new value");
+            }
+        };
+        without(&mut old, "/memory", &["take_backs"]);
+        without(&mut old, "/memory/drafts/0", &["files", "queue"]);
+        without(
+            &mut old,
+            "/memory/drafts/0/attempt/Message",
+            &["files", "queue"],
+        );
+        fs::write(&path, old.to_string()).unwrap();
+        let read = disk.read().unwrap().unwrap();
+        let draft = read.draft(&key).unwrap();
+        assert_eq!(draft.attempt, Some(attempt(Vec::new(), false)));
+        assert!(draft.files.is_empty() && !draft.queue);
+        assert!(read.take_backs.is_empty());
+    }
+
+    #[test]
     fn broken_values_and_an_unfinished_write_do_not_cost_the_drafts() {
         let folder = tempfile::tempdir().unwrap();
         let disk = Disk::new(folder.path().join("preferences"));
@@ -422,6 +525,8 @@ mod tests {
             text: "Still mine".into(),
             attempt: None,
             not_sent: false,
+            files: Vec::new(),
+            queue: false,
         });
         disk.write(&memory).unwrap();
         let path = disk.folder.join("memory.json");

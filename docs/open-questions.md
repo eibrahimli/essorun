@@ -104,6 +104,17 @@ The [work with the real daemon](plans/mac-app.md#progress) needed some more thin
 - **The settings of a project** show the command `essorun project change` with the name of the project, and say that the next session or run uses the change. The command `essorun project add` is there only when no machine has the project.
 - **After 30 seconds without an answer**, a message counts as not confirmed. **Try again** sends the same one, so it never arrives twice.
 
+The [queue](decisions/0085-messages-wait-in-a-queue.md) in the Mac app is drawn with one message that waits. The builder made the rest like this. Which of these things do we want?
+
+- **Many messages:** each has one line, with its beginning and the number of its files. Three rows are visible, or one in a very low part, and the others scroll.
+- **A paused queue:** the rows say "Paused" in place of "Waits". A line above them says that the queue is paused and has the button **Continue**. This is the only **Continue** of the page then.
+- **Drop** is not there while messages wait in the queue, because it would remove them too. Each message has its own button to remove it, and it does not ask first.
+- **Edit, when the box already has a text:** the message that comes back stands first, then an empty line, then the text that was there. Nothing can be sent from the box until the message is there.
+- **Files of a message that comes back** are shown in the box, also pictures as a file with its name. They can be removed. New files cannot be added there yet.
+- **No clear answer:** the row says "Not confirmed" and has the button **Try again**. An edit is also tried again by itself after the next connection, also after a restart of the app. To remove a message, the user has to press the button again.
+- **While a question is open**, Return sends as before, and Cmd+Return puts the message into the queue. The box names the keys only while it shows the Stop button.
+- **The run of a job:** the app cannot continue a run that was interrupted, because that could also publish its work. So its paused queue has no **Continue** in the app yet.
+
 These questions came up in the [plan for the Mac app](plans/mac-app.md), which says before which step each one needs an answer:
 
 - When does a finished or failed job leave "Needs you"? The suggestion is when the user has opened the run, on any device. The daemon has to remember this.
