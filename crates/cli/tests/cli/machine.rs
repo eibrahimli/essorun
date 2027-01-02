@@ -153,14 +153,23 @@ impl Machine {
 
     /// `shell` can change what the agent says. `$@` in it starts the agent.
     pub fn start_behind(&mut self, shell: Option<&str>) {
-        self.start_with(shell, None);
+        self.start_with(shell, None, None);
     }
 
     pub fn start_through(&mut self, proxy: std::net::SocketAddr) {
-        self.start_with(None, Some(proxy));
+        self.start_with(None, Some(proxy), None);
     }
 
-    fn start_with(&mut self, shell: Option<&str>, proxy: Option<std::net::SocketAddr>) {
+    pub fn start_stopping_at(&mut self, proxy: std::net::SocketAddr, point: &str) {
+        self.start_with(None, Some(proxy), Some(point));
+    }
+
+    fn start_with(
+        &mut self,
+        shell: Option<&str>,
+        proxy: Option<std::net::SocketAddr>,
+        stop_at: Option<&str>,
+    ) {
         let mut agent = json!([
             essorun_fake_agent::path(),
             "--state",
@@ -172,7 +181,12 @@ impl Machine {
             all.as_array_mut().unwrap().append(agent);
             *agent = all.as_array().unwrap().clone();
         }
-        let settings = json!({ "agent": agent, "plain_workspaces": true, "remote_proxy": proxy });
+        let settings = json!({
+            "agent": agent,
+            "plain_workspaces": true,
+            "remote_proxy": proxy,
+            "stop_at": stop_at,
+        });
         let daemon = daemon_program()
             .env_remove("ESSORUN_FOLDER")
             .env("HOME", self.home())
@@ -197,6 +211,40 @@ impl Machine {
         let pid = nix::unistd::Pid::from_raw(daemon.id() as i32);
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
         assert!(daemon.wait().unwrap().success());
+    }
+
+    /// Wait for the process to reach its test point. It stays stopped until killed.
+    pub fn wait_until_stopped(&mut self) {
+        use nix::{
+            sys::{
+                signal::Signal,
+                wait::{WaitPidFlag, WaitStatus, waitpid},
+            },
+            unistd::Pid,
+        };
+
+        let pid = Pid::from_raw(self.daemon.as_ref().unwrap().id().cast_signed());
+        eventually("the daemon stops at the test point", || {
+            match waitpid(pid, Some(WaitPidFlag::WUNTRACED | WaitPidFlag::WNOHANG)).unwrap() {
+                WaitStatus::Stopped(_, Signal::SIGSTOP) => Some(()),
+                WaitStatus::StillAlive => None,
+                status => {
+                    if matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
+                        // waitpid already collected it.
+                        self.daemon = None;
+                    }
+                    panic!("unexpected daemon status: {status:?}");
+                }
+            }
+        });
+    }
+
+    pub fn kill(&mut self) {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut daemon = self.daemon.take().unwrap();
+        daemon.kill().unwrap();
+        assert_eq!(daemon.wait().unwrap().signal(), Some(9));
     }
 
     pub fn command(&self, args: &[&str]) -> Command {
