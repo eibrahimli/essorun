@@ -137,6 +137,7 @@ impl Row {
             .collect();
         Story::new(
             SessionInfo {
+                permission: None,
                 queue: Default::default(),
                 new_worktree: true,
                 id: id(self.number),
@@ -992,7 +993,7 @@ fn jobs(mac: bool) -> Vec<Job> {
                 message: if number == 102 {
                     "Update all packages to the newest small version. Run the tests after each one, and undo a package when they fail.".into()
                 } else { format!("{name}.") },
-                settings: BTreeMap::new(), schedule: Schedule { zone: "UTC".into(), repeat }, result: JobResult::Commit, check: true,
+                settings: BTreeMap::new(), schedule: Schedule { zone: "UTC".into(), repeat }, result: JobResult::Commit, check: true, permission: None,
             },
             paused: next.is_none(), next, last_runs, active_run: None,
         } }

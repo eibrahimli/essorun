@@ -87,6 +87,7 @@ fn change(title: &str) -> essorun_store::daemon::Planned {
         title: title.into(),
         branch: "essorun/session/x".into(),
         workspace: "/somewhere".into(),
+        by_phone: false,
     }
 }
 
@@ -110,6 +111,7 @@ fn new_session(message: &str) -> NewSession {
         message: message.into(),
         new_worktree: true,
         settings: BTreeMap::from([("model".into(), "small".into())]),
+        permission: None,
     }
 }
 

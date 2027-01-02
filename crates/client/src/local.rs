@@ -41,6 +41,7 @@ pub(crate) fn reply_wait(request: &Request) -> Duration {
         | Request::Cancel { .. }
         | Request::Continue { .. }
         | Request::Set { .. }
+        | Request::ChangePermission { .. }
         | Request::Archive { .. }
         | Request::Unarchive { .. }
         | Request::Delete { .. }
@@ -344,6 +345,7 @@ mod tests {
             },
             result: JobResult::PullRequest,
             check: false,
+            permission: None,
         };
         let session = Id::random();
         let requests = [

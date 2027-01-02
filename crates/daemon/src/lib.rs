@@ -17,6 +17,7 @@
 //!
 //! - `folders`: where everything is, and who may open it. `database`: the
 //!   threads around `essorun_store`.
+//! - `permission`: who may choose full access, and for which agent.
 //! - `places`: how many agents may work and be open. `limits`: the numbers.
 //!   `clock`: the time.
 //! - `agents` and `workspaces`: the seams to `essorun_agent` and
@@ -42,6 +43,7 @@ mod machine_news;
 mod news;
 mod own_group;
 mod own_memory;
+mod permission;
 mod places;
 mod remote;
 mod session;

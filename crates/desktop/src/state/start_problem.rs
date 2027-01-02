@@ -159,6 +159,7 @@ impl AppState {
         };
         let id = Id::random();
         let mut request = NewSession {
+            permission: None,
             id: id.clone(),
             project: info.project.clone(),
             agent: agent.into(),
@@ -309,6 +310,7 @@ mod tests {
     #[test]
     fn a_settings_refusal_can_give_the_claude_code_login_command() {
         let agent = AgentStatus {
+            permissions: Vec::new(),
             id: "claude-code".into(),
             name: "Claude Code".into(),
             problem: None,

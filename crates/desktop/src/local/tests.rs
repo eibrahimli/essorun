@@ -194,6 +194,7 @@ async fn an_old_daemon_can_explain_why_it_refused_watch() {
 async fn history_preserves_batches_and_the_resume_point() {
     let (_folder, local, listener) = socket();
     let session = SessionInfo {
+        permission: None,
         queue: Default::default(),
         id: Id::random(),
         project: "shop".into(),

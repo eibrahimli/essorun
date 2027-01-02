@@ -257,6 +257,7 @@ fn the_folder_of_a_session_is_shown() {
     for line in [
         "Project:   my-app",
         "Agent:     codex",
+        "Mode:      Ask for approval",
         "State:     ready",
         &format!("Branch:    essorun/session/{session}"),
         &format!("Workspace: {folder}"),

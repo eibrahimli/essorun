@@ -186,7 +186,7 @@ These are the agent's own modes behind each name. Which one belongs to which nam
 - Plan mode, which most of these agents have, is not in the menu for now.
 - The button for reasoning is there only when the model has levels to choose from.
 
-This list was checked on 25 December 2026. OpenCode and Antigravity CLI were asked directly. The modes of Codex and Claude Code come from the source code of their connectors. The modes of Gemini CLI come from its help and its source code, because it did not accept a personal account. No mode was tried in a real conversation yet. What **Full access** means for your machine is on the [security page](security.md#yolo), where it still has its older name YOLO.
+This list was checked on 25 December 2026. OpenCode and Antigravity CLI were asked directly. The modes of Codex and Claude Code come from the source code of their connectors. The modes of Gemini CLI come from its help and its source code, because it did not accept a personal account. No mode was tried in a real conversation yet. What **Full access** means for your machine is on the [security page](security.md#full-access).
 
 ## Which screens are drawn
 
@@ -195,9 +195,9 @@ There are 59 screens for the phone and 44 for the Mac. They still show the older
 | Group | Phone | Mac |
 | --- | --- | --- |
 | Main | Home, home with a long question, conversation, more choices, add a picture or file, a message with pictures and a file, a working agent, changed files, comment on a line, terminal, terminal with keyboard | Main window, more choices, a message with pictures and a file, two agents, four parts, drag a session to split, menu of a tab, changed files, terminal button of a chat, copy of a chat in a terminal, plain terminal below a chat |
-| New session | New session, choose a machine, an agent, a model and the reasoning, permission modes of each of the five agents, warning before YOLO, new session with YOLO | New session with the list of models and the reasoning, new session in the project's own folder, warning when another session works there, choose the permission mode, warning before YOLO, new session with Terminal, an agent in its own terminal, plain terminal |
+| New session | New session, choose a machine, an agent, a model and the reasoning, permission modes of each of the five agents, warning before Full access, new session with Full access | New session with the list of models and the reasoning, new session in the project's own folder, warning when another session works there, choose the permission mode, warning before Full access, new session with Terminal, an agent in its own terminal, plain terminal |
 | Projects | Projects, menu of a session, rename a session, delete a session, project settings | Project, project settings, menu of a session, rename a session |
-| Jobs | Jobs, one job, pause or delete a job, a failed run, new job, permission mode of a job, save a job with YOLO | Jobs, new job, save a job with YOLO |
+| Jobs | Jobs, one job, pause or delete a job, a failed run, new job, permission mode of a job, save a job with Full access | Jobs, new job, save a job with Full access |
 | First start | Welcome, recovery key, check the words, add a machine with the camera, add a machine with a typed code, machine added | Welcome, recovery key, check the words, add a machine, connect this Mac |
 | Getting back in | The three ways, type the 24 words | The three ways, type the 24 words |
 | Settings | Machines and settings, one machine, one device, add a device, recovery key, notifications, look | Machines, devices, add a phone, remove a device, recovery key, notifications, look |

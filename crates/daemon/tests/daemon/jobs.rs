@@ -261,6 +261,7 @@ pub fn job(message: &str) -> JobSettings {
         },
         result: JobResult::Commit,
         check: false,
+        permission: None,
     }
 }
 

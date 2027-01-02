@@ -5,6 +5,7 @@ mod connectors;
 mod jobs;
 mod machine;
 mod pair;
+mod permission;
 mod programs;
 mod questions;
 mod service;

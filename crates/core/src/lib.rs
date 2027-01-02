@@ -3,6 +3,7 @@
 //! - [`api`]: the questions that a device asks a daemon, and the answers.
 //! - [`id`]: the names of sessions, jobs and machines.
 //! - [`schedule`]: when a job runs.
+//! - [`permission`]: what an agent may do without asking.
 //! - [`keys`]: who somebody is, and what somebody can open.
 //! - [`sign`]: proves who wrote something.
 //! - [`lock`]: hides something from the server.

@@ -93,6 +93,7 @@ use essorun_agent::{AgentEvent, PromptFile, TurnEnd};
 use essorun_core::{
     api::{DeleteReview, Item, Moment, Problem, Reply, RunState, SessionState},
     id::Id,
+    permission::Permission,
 };
 use essorun_store::{
     Result,
@@ -113,7 +114,7 @@ use self::{
 };
 use crate::{
     hub::{Hub, notice},
-    log,
+    log, permission,
     places::{Rest, Seat},
     point, words,
 };
@@ -151,6 +152,11 @@ pub enum Command {
     Set {
         setting: String,
         value: String,
+        reply: Answer,
+    },
+    ChangePermission {
+        permission: Permission,
+        by_phone: bool,
         reply: Answer,
     },
     Cancel {
@@ -645,6 +651,18 @@ impl Session {
                     Err(error) => tell(reply, problem(Problem::other(error))),
                 }
             }
+            Command::ChangePermission {
+                permission,
+                by_phone,
+                reply,
+            } => {
+                let answer = self.change_permission(permission, by_phone).await;
+                // An agent that had more freedom does not stay open.
+                if matches!(answer, Reply::Session(_)) && self.has_other_mode(permission) {
+                    self.close_agent().await;
+                }
+                tell(reply, answer);
+            }
             Command::Archive { archived, reply } => {
                 if archived {
                     self.close_agent().await;
@@ -989,6 +1007,11 @@ impl Session {
                     _ => tell(reply, self.choose(setting, value).await),
                 }
             }
+            Command::ChangePermission {
+                permission,
+                by_phone,
+                reply,
+            } => tell(reply, self.change_permission(permission, by_phone).await),
             Command::Cancel { wait, reply, .. } => return Some(Break::Cancelled { wait, reply }),
             Command::DeleteReviewed { review, reply } => {
                 let answer = match self.look_up(|store, id| store.session(id)).await {
@@ -1048,6 +1071,52 @@ impl Session {
         let id = self.id.clone();
         self.short_change(move |store| store.choose(&id, &setting, Some(&value), Moment::now()))
             .await
+    }
+
+    /// It counts from the next message on, because `send_waiting` opens the agent
+    /// again when it has another mode.
+    async fn change_permission(&mut self, permission: Permission, by_phone: bool) -> Reply {
+        let before = match self.look_up(|store, id| store.session(id)).await {
+            Ok(Some(info)) => info,
+            Ok(None) => return no_session(&self.id),
+            Err(_) => return stopping(),
+        };
+        if let Err(refused) = permission::check(&before.agent, permission) {
+            return problem(refused);
+        }
+        let id = self.id.clone();
+        let saved = self
+            .hub
+            .database
+            .change(move |store| store.set_permission(&id, permission, by_phone, Moment::now()));
+        match saved.await {
+            Ok(info) => {
+                if before.permission != Some(permission) {
+                    self.collector.push(notice(words::new_mode(permission)));
+                }
+                self.hub.news.tell(&self.id);
+                Reply::Session(info)
+            }
+            Err(error) => problem(Problem::other(error)),
+        }
+    }
+
+    fn has_other_mode(&self, permission: Permission) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|live| live.permission != permission)
+    }
+
+    /// True when the open agent does not have the mode that is saved now, or may
+    /// not have it any more. Opening it again says why.
+    async fn has_old_mode(&self) -> Result<bool, Break> {
+        if self.live.is_none() {
+            return Ok(false);
+        }
+        let details = self.details().await?;
+        let saved = details.info.permission;
+        Ok(saved.is_none_or(|saved| self.has_other_mode(saved))
+            || permission::is_choice_of_a_phone(&self.hub.folders, &details))
     }
 
     async fn archive(&self, archived: bool) -> Reply {
@@ -1173,8 +1242,16 @@ impl Session {
             // then, and the agent must not change what it still reads.
             let git_is_done = self.git.clone().lock_owned();
             drop(self.patiently(git_is_done).await?);
+            if self.has_old_mode().await? {
+                self.close_agent().await;
+            }
             self.wait_for_place().await?;
             self.make_agent_ready(details, reopens_work).await?;
+            // The user can choose another mode while a place or the agent was not
+            // ready yet. No message goes to an agent with the old one.
+            if self.has_old_mode().await? {
+                continue;
+            }
             point("before-sending");
             let id = self.id.clone();
             let taken = self.save(move |store| store.take_message(&id, Moment::now()));
