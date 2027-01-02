@@ -4,26 +4,31 @@
 //!
 //! Antigravity CLI and Gemini CLI get a folder for each session. So no session can
 //! read the conversation of another one, and deleting the folder deletes the
-//! conversation. OpenCode keeps its login in the same database as all
-//! conversations, so its sessions share one folder.
+//! conversation.
+//!
+//! OpenCode keeps its login in the same database as all conversations, so its
+//! sessions share the folder with that database, and nothing else. It starts
+//! servers, plugins and programs from its other folders, so each start of a
+//! session gets new ones.
 
 use std::{
     collections::BTreeSet,
     ffi::OsString,
     fs,
     io::{self, ErrorKind},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, symlink},
-    },
+    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use essorun_core::permission::Permission;
+use essorun_workspace::remove_tree;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{AgentKind, Error, Result, SessionLimits, StartOptions, fence, session};
+use crate::{
+    AgentKind, Error, Result, SessionLimits, StartOptions, fence, folder::Folder, session,
+};
 
 /// Everything that belongs to these agents, in the folder for all agents.
 pub(crate) const FENCED: &str = "fenced";
@@ -31,16 +36,18 @@ pub(crate) const FENCED: &str = "fenced";
 /// What the agent gets at its start.
 #[derive(Debug)]
 pub(crate) struct Own {
-    /// The agent keeps its conversations here. It can change everything in it.
-    pub folder: PathBuf,
+    /// The agent keeps its conversations here. It can change everything in them,
+    /// but the fence does not let it replace the folders themselves.
+    pub folders: Vec<PathBuf>,
     /// Files that the agent needs and must not change.
     pub fixed: Option<PathBuf>,
     /// The files behind the links to logins that the agent may refresh in place.
     pub logins: Vec<PathBuf>,
     /// The files behind links that the agent only needs to read.
     pub read_only_logins: Vec<PathBuf>,
-    /// The links themselves.
-    links: Vec<PathBuf>,
+    /// The links themselves. The folders stay open, so the links are found again
+    /// when the agent moved the folder.
+    links: Vec<(Arc<Folder>, &'static str)>,
     /// Folders of a project whose files could start programs without a question.
     pub covered: &'static [&'static str],
     pub args: Vec<OsString>,
@@ -49,6 +56,8 @@ pub(crate) struct Own {
     pub key: String,
     /// What to delete together with the conversation.
     of_session: PathBuf,
+    /// Nothing in it is needed for longer than the agent runs.
+    is_short_lived: bool,
     is_new: bool,
 }
 
@@ -102,7 +111,7 @@ pub fn clean_fenced_sessions(state: &Path, temps: &[PathBuf]) -> io::Result<()> 
                     if name
                         .to_str()
                         .is_some_and(|name| is_key(name) && !keys.contains(name))
-                        && let Err(error) = remove_folder(&entry.path())
+                        && let Err(error) = remove_tree(&entry.path())
                     {
                         result = Err(error);
                     }
@@ -129,16 +138,9 @@ fn remove_session(path: &Path) -> io::Result<()> {
     let root = path.parent().expect("a session root");
     let fenced = root.parent().expect("the fenced folder");
     if directory(fenced)? && directory(root)? {
-        remove_folder(path)?;
+        remove_tree(path)?;
     }
     Ok(())
-}
-
-fn remove_folder(path: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
 }
 
 /// A session's temporary path stays the same across daemon starts.
@@ -175,12 +177,15 @@ impl Own {
     ) -> Result<Self> {
         let kind = options.kind;
         let key = key(&limits.temp);
-        make_child(&fenced.join(session_root(kind)))?;
-        let of_session = of_session(kind, fenced, &key);
-        let is_new = !of_session.exists();
-        make_child(&of_session)?;
+        let fenced = Folder::open(fenced)?;
+        let root = fenced.inside(session_root(kind))?;
+        let is_short_lived = kind == AgentKind::OpenCode;
+        if is_short_lived {
+            remove_tree(&root.path.join(&key)).map_err(Error::Start)?;
+        }
+        let session = root.inside(&key)?;
         let mut own = Self {
-            folder: of_session.clone(),
+            folders: Vec::new(),
             fixed: None,
             logins: Vec::new(),
             read_only_logins: Vec::new(),
@@ -188,22 +193,20 @@ impl Own {
             covered: &[],
             args: Vec::new(),
             env: Vec::new(),
+            of_session: session.path.clone(),
+            is_short_lived,
+            is_new: session.is_new,
             key,
-            of_session,
-            is_new,
         };
         let is_full = options.permission == Permission::FullAccess;
         let rules = options.rules.as_deref();
         match kind {
             AgentKind::OpenCode => {
-                let all = fenced.join(name(kind));
-                make_child(&all)?;
-                let fixed = std::mem::replace(&mut own.folder, all);
-                own.opencode(limits, rules, &fixed, is_full)?;
-                own.fixed = Some(fixed);
+                let shared = fenced.inside(name(kind))?.inside("data")?;
+                own.opencode(limits, rules, &shared, &session, is_full)?;
             }
-            AgentKind::Antigravity => own.antigravity(user, is_full)?,
-            _ => own.gemini(user, rules, options.permission)?,
+            AgentKind::Antigravity => own.antigravity(user, &session, is_full)?,
+            _ => own.gemini(user, rules, session, options.permission)?,
         }
         if let Some(attached) = &limits.attached {
             let option = match kind {
@@ -225,16 +228,19 @@ impl Own {
     /// Links the login of the user. Essorun never reads or copies it. But when
     /// Antigravity CLI renews a login, it puts a file in the place of the link. So
     /// the link is made new here, and [`Own::clean_up`] removes what is there.
-    fn link_login(&mut self, login: &Path, link: &Path, renew_in_place: bool) -> Result<bool> {
-        self.links.push(link.to_owned());
-        match fs::remove_file(link) {
-            Err(error) if error.kind() != ErrorKind::NotFound => return Err(Error::Start(error)),
-            _ => {}
-        }
+    fn link_login(
+        &mut self,
+        login: &Path,
+        folder: &Arc<Folder>,
+        name: &'static str,
+        renew_in_place: bool,
+    ) -> Result<bool> {
+        self.links.push((folder.clone(), name));
         let Ok(login) = login.canonicalize() else {
+            folder.remove(name)?;
             return Ok(false);
         };
-        symlink(&login, link).map_err(Error::Start)?;
+        folder.link(name, &login)?;
         if renew_in_place {
             self.logins.push(login);
         } else {
@@ -250,24 +256,40 @@ impl Own {
         &mut self,
         limits: &SessionLimits,
         rules: Option<&str>,
-        fixed: &Path,
+        shared: &Folder,
+        session: &Folder,
         is_full: bool,
     ) -> Result<()> {
+        let (fixed, changing) = (session.inside("fixed")?, session.inside("changing")?);
+        // OpenCode would make this folder, and cannot do it there.
+        let config = fixed.inside("config")?;
+        config.inside("opencode")?;
+        let (cache, state) = (changing.inside("cache")?, changing.inside("state")?);
+        // Only one session at a time may renew a login, so all share the locks.
+        let locks = shared.inside("locks")?;
+        state.inside("opencode")?.link("locks", &locks.path)?;
         for (name, folder) in [
-            ("XDG_DATA_HOME", "data"),
-            ("XDG_CONFIG_HOME", "config"),
-            ("XDG_STATE_HOME", "state"),
-            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_DATA_HOME", shared),
+            ("XDG_CONFIG_HOME", &config),
+            ("XDG_STATE_HOME", &state),
+            ("XDG_CACHE_HOME", &cache),
         ] {
-            let folder = self.folder.join(folder);
-            make(&folder)?;
-            self.set(name, folder);
+            self.set(name, folder.path.clone());
         }
+        self.folders = vec![shared.path.clone(), changing.path];
         let mut config = json!({
             "share": "disabled",
             "autoupdate": false,
             // Its own copies of the project would stay after a conversation.
             "snapshot": false,
+            // The database of all sessions also holds commands for later and
+            // answers that count for ever. Another session could have left them.
+            "automations": false,
+            "policies": [{
+                "action": "experimental.permission.save",
+                "resource": "*",
+                "effect": "deny",
+            }],
             "permission": { "*": "allow" },
         });
         if !is_full {
@@ -278,7 +300,9 @@ impl Own {
             if let Some(attached) = &limits.attached {
                 outside[inside(attached)] = json!("allow");
             }
-            outside[inside(&self.folder)] = json!("deny");
+            for folder in &self.folders {
+                outside[inside(folder)] = json!("deny");
+            }
             config["permission"] = json!({
                 "*": "ask",
                 "read": "allow",
@@ -292,15 +316,16 @@ impl Own {
                 "websearch": "ask",
                 "external_directory": outside,
             });
-            if let Some(shell) = fence::shell_for_commands(limits, &self.folder, fixed)? {
+            if let Some(shell) = fence::shell_for_commands(limits, &self.folders, &fixed)? {
                 config["shell"] = json!(session::text(&shell));
             }
         }
         if let Some(rules) = rules {
-            let file = fixed.join("rules.md");
-            write(&file, &session::introduce(AgentKind::OpenCode, rules))?;
-            config["instructions"] = json!([session::text(&file)]);
+            let name = "rules.md";
+            fixed.write(name, &session::introduce(AgentKind::OpenCode, rules))?;
+            config["instructions"] = json!([session::text(&fixed.path.join(name))]);
         }
+        self.fixed = Some(fixed.path);
         self.set("OPENCODE_CONFIG_CONTENT", config.to_string());
         self.set("OPENCODE_CONFIG_PROJECT_DISABLE", "1");
         self.set("OPENCODE_DISABLE_CLAUDE_CODE", "1");
@@ -309,16 +334,18 @@ impl Own {
     }
 
     /// Antigravity CLI reads `AGENTS.md` in the workspace by itself.
-    fn antigravity(&mut self, user: &Path, is_full: bool) -> Result<()> {
-        const LOGIN: &str = "antigravity-oauth-token-unified";
-        let data = self.folder.join("antigravity-cli");
-        make(&data)?;
+    fn antigravity(&mut self, user: &Path, session: &Folder, is_full: bool) -> Result<()> {
+        const LOGINS: [&str; 2] = [
+            "antigravity-oauth-token-unified",
+            "antigravity-oauth-token-unified-session",
+        ];
+        let data = Arc::new(session.inside("antigravity-cli")?);
         let theirs = user.join(".gemini/antigravity-cli");
         let mut has_file = false;
         // It takes the first one only when the second one is there too.
         // On refresh it replaces the link in its own folder.
-        for name in [LOGIN.to_owned(), format!("{LOGIN}-session")] {
-            has_file |= self.link_login(&theirs.join(&name), &data.join(name), false)?;
+        for name in LOGINS {
+            has_file |= self.link_login(&theirs.join(name), &data, name, false)?;
         }
         if has_file {
             // Without this, it asks only the keyring of the system, which a clean
@@ -329,12 +356,13 @@ impl Own {
         self.set("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
         self.args = vec![
             "--gemini-dir".into(),
-            self.folder.clone().into(),
+            session.path.clone().into(),
             "--disable-telemetry".into(),
         ];
         if is_full {
             self.args.push("--dangerously-skip-permissions".into());
         }
+        self.folders = vec![session.path.clone()];
         self.covered = &[".agents", "_agents", ".agent"];
         Ok(())
     }
@@ -342,20 +370,24 @@ impl Own {
     /// Gemini CLI accepts edits without a question only in a folder that it
     /// trusts. Then it also reads the settings in `.gemini`. No trap in them worked
     /// when we tried, but they are covered too, to be sure.
-    fn gemini(&mut self, user: &Path, rules: Option<&str>, permission: Permission) -> Result<()> {
-        let (data, theirs) = (self.folder.join(".gemini"), user.join(".gemini"));
-        make(&data)?;
-        let has_login = self.link_login(
-            &theirs.join("oauth_creds.json"),
-            &data.join("oauth_creds.json"),
-            true,
-        )?;
+    fn gemini(
+        &mut self,
+        user: &Path,
+        rules: Option<&str>,
+        session: Folder,
+        permission: Permission,
+    ) -> Result<()> {
+        let theirs = user.join(".gemini");
+        let (data, session) = (Arc::new(session.inside(".gemini")?), Arc::new(session));
+        let name = "oauth_creds.json";
+        let has_login = self.link_login(&theirs.join(name), &data, name, true)?;
         let name = "google_accounts.json";
-        self.link_login(&theirs.join(name), &data.join(name), false)?;
+        self.link_login(&theirs.join(name), &data, name, false)?;
         let name = "gemini-credentials.json";
         // The encrypted file backend also writes out renewed OAuth tokens.
-        let mut has_key = self.link_login(&theirs.join(name), &data.join(name), true)?;
-        has_key |= self.link_login(&theirs.join(".env"), &self.folder.join(".env"), false)?;
+        let mut has_key = self.link_login(&theirs.join(name), &data, name, true)?;
+        let name = ".env";
+        has_key |= self.link_login(&theirs.join(name), &session, name, false)?;
 
         let is_full = permission == Permission::FullAccess;
         let mut settings = json!({
@@ -380,15 +412,16 @@ impl Own {
         // In a folder that it trusts, it reads the file of the project by itself.
         let rules = rules.filter(|_| permission == Permission::Ask);
         let rules = rules.map(|rules| session::introduce(AgentKind::Gemini, rules));
-        write(&data.join("GEMINI.md"), &rules.unwrap_or_default())?;
-        let file = self.folder.join("essorun.json");
-        write(&file, &Value::to_string(&settings))?;
-        self.set("GEMINI_CLI_SYSTEM_SETTINGS_PATH", file);
-        self.set("GEMINI_CLI_HOME", self.folder.clone());
+        data.write("GEMINI.md", &rules.unwrap_or_default())?;
+        let name = "essorun.json";
+        session.write(name, &Value::to_string(&settings))?;
+        self.set("GEMINI_CLI_SYSTEM_SETTINGS_PATH", session.path.join(name));
+        self.set("GEMINI_CLI_HOME", session.path.clone());
         self.set("GEMINI_CLI_NO_RELAUNCH", "true");
         if permission != Permission::Ask {
             self.args.push("--skip-trust".into());
         }
+        self.folders = vec![session.path.clone()];
         self.covered = &[".gemini"];
         Ok(())
     }
@@ -396,11 +429,11 @@ impl Own {
     /// Call it when the agent has ended. A folder in which no conversation was
     /// opened is of no use either.
     pub fn clean_up(&self, deleted: bool, opened: bool) {
-        for link in &self.links {
-            let _ = fs::remove_file(link);
+        for (folder, name) in &self.links {
+            let _ = folder.remove(name);
         }
-        if deleted || (self.is_new && !opened) {
-            let _ = fs::remove_dir_all(&self.of_session);
+        if deleted || self.is_short_lived || (self.is_new && !opened) {
+            let _ = remove_tree(&self.of_session);
         }
     }
 }
@@ -408,55 +441,21 @@ impl Own {
 /// Deletes the folder of a session. `true` means that nothing of it is left.
 pub(crate) fn delete(kind: AgentKind, state: &Path, key: &str) -> bool {
     let folder = of_session(kind, &state.join(FENCED), key);
-    let _ = fs::remove_dir_all(&folder);
+    let _ = remove_tree(&folder);
     fs::symlink_metadata(&folder).is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }
 
+/// Makes one of our folders, and those above it. No agent can change them.
 pub(crate) fn make(folder: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     let made = builder.recursive(true).mode(0o700).create(folder);
     made.map_err(Error::Start)
 }
 
-/// Makes one of our folders under a real parent. A link could redirect a grant.
-pub(crate) fn make_child(folder: &Path) -> Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(folder) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            if fs::symlink_metadata(folder).map_err(Error::Start)?.is_dir() {
-                Ok(())
-            } else {
-                Err(Error::Limits(format!(
-                    "this has to be a folder without a link: {}",
-                    folder.display()
-                )))
-            }
-        }
-        Err(error) => Err(Error::Start(error)),
-    }
-}
-
-/// The old file could be a link that an agent made, so it is not written to.
-pub(crate) fn write(file: &Path, text: &str) -> Result<()> {
-    match fs::remove_file(file) {
-        Err(error) if error.kind() != ErrorKind::NotFound => return Err(Error::Start(error)),
-        _ => {}
-    }
-    let mut new = fs::OpenOptions::new();
-    let new = new.write(true).create_new(true).open(file);
-    new.and_then(|mut new| std::io::Write::write_all(&mut new, text.as_bytes()))
-        .map_err(Error::Start)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn make_program(file: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(file, fs::Permissions::from_mode(0o700)).map_err(Error::Start)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn a_link_cannot_choose_the_writable_agent_folder() {
@@ -549,9 +548,7 @@ mod tests {
         assert!(force(&own) && !own.is_new);
         assert!(own.logins.is_empty());
         assert_eq!(own.read_only_logins, [login.canonicalize().unwrap()]);
-        let link = own
-            .folder
-            .join("antigravity-cli/antigravity-oauth-token-unified");
+        let link = own.folders[0].join("antigravity-cli/antigravity-oauth-token-unified");
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         // A copy of the login must not stay.
         fs::remove_file(&link).unwrap();
@@ -561,7 +558,7 @@ mod tests {
         fs::remove_file(&link).unwrap();
         fs::write(&link, "a copy").unwrap();
         own.clean_up(false, true);
-        assert!(fs::symlink_metadata(&link).is_err() && own.folder.is_dir());
+        assert!(fs::symlink_metadata(&link).is_err() && own.folders[0].is_dir());
         assert_eq!(fs::read_to_string(&login).unwrap(), "secret");
     }
 }

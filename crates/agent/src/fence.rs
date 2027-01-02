@@ -9,6 +9,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs,
     io::{self, ErrorKind},
     os::unix::fs::MetadataExt,
@@ -21,6 +22,7 @@ use std::{
 use crate::AgentKind;
 use crate::{
     AgentCommand, Error, Result, SessionLimits,
+    folder::{Folder, no_folder},
     own::{self, FENCED, Own},
 };
 
@@ -45,8 +47,9 @@ pub(crate) struct Plan<'a> {
 
 impl Plan<'_> {
     fn writable(&self) -> impl Iterator<Item = &PathBuf> {
-        [&self.limits.workspace, &self.limits.temp, &self.own.folder]
+        [&self.limits.workspace, &self.limits.temp]
             .into_iter()
+            .chain(&self.own.folders)
             .chain(&self.also_open)
     }
 
@@ -87,14 +90,14 @@ pub(crate) async fn around(command: &mut AgentCommand, plan: &Plan<'_>) -> Resul
 }
 
 /// OpenCode runs each command in a shell that we can choose. This one makes a
-/// second fence inside the first one, without internet and without the folder in
-/// which OpenCode keeps its login and all conversations.
+/// second fence inside the first one, without internet and without the folders in
+/// which OpenCode keeps its login, all conversations and its programs.
 ///
 /// The Mac does not allow a sandbox inside a sandbox, so there it is `None`.
 pub(crate) fn shell_for_commands(
     limits: &SessionLimits,
-    own: &Path,
-    folder: &Path,
+    own: &[PathBuf],
+    folder: &Folder,
 ) -> Result<Option<PathBuf>> {
     system::shell_for_commands(limits, own, folder)
 }
@@ -121,31 +124,44 @@ struct Cover {
 }
 
 impl Cover {
-    fn at(folder: &Path) -> io::Result<Option<Self>> {
-        let data = fs::symlink_metadata(folder)?;
-        Ok(data.is_dir().then(|| Self {
-            folder: folder.to_owned(),
+    fn of(folder: &Folder) -> io::Result<Self> {
+        let data = folder.data()?;
+        Ok(Self {
+            folder: folder.path.clone(),
             device: data.dev(),
             inode: data.ino(),
             created: data.created().ok(),
-        }))
+        })
+    }
+
+    /// The workspace, opened, and the name of the folder in it.
+    fn place(folder: &Path) -> Result<(Folder, &str)> {
+        match (folder.parent(), folder.file_name().and_then(OsStr::to_str)) {
+            (Some(above), Some(name)) => Ok((Folder::open(above)?, name)),
+            _ => Err(no_folder(folder)),
+        }
     }
 
     fn remove(record: &Path) -> io::Result<()> {
         let cover: Self = serde_json::from_slice(&fs::read(record)?)?;
-        match Self::at(&cover.folder) {
-            Ok(Some(found)) if found == cover => match fs::remove_dir(&cover.folder) {
-                Ok(()) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound
-                    ) => {}
-                Err(error) => return Err(error),
-            },
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        let removed = Self::place(&cover.folder).and_then(|(workspace, name)| {
+            let found = Self::of(&workspace.existing(name)?).map_err(Error::Start)?;
+            if found == cover {
+                workspace.remove_empty(name).map_err(Error::Start)?;
+            }
+            Ok(())
+        });
+        match removed {
+            Err(Error::Start(error))
+                if !matches!(
+                    error.kind(),
+                    ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound
+                ) =>
+            {
+                return Err(error);
+            }
+            // Or something else is in its place now.
+            _ => {}
         }
         fs::remove_file(record)
     }
@@ -178,34 +194,32 @@ impl Covers {
         let mut covers = Self(Vec::new());
         let mut all = covered();
         for folder in folders {
-            let made = match fs::create_dir(&folder) {
-                Ok(()) => true,
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
-                Err(error) => return Err(Error::Start(error)),
-            };
+            let (workspace, name) = Cover::place(&folder)?;
             // The fence covers the end of a link, and the agent could replace the
             // link itself.
-            let Some(cover) = Cover::at(&folder).map_err(Error::Start)? else {
-                return Err(Error::Limits(format!(
+            let found = workspace.inside(name).map_err(|error| match error {
+                Error::Limits(_) => Error::Limits(format!(
                     "this has to be a folder, because its files could start programs \
                      without a question: {}",
                     folder.display()
-                )));
-            };
+                )),
+                error => error,
+            })?;
             let (users, record) = all.entry(folder.clone()).or_default();
-            if made {
+            if found.is_new {
                 let saved = (|| {
                     own::make(records)?;
-                    let file = records.join(own::key(&folder));
+                    let key = own::key(&folder);
+                    let cover = Cover::of(&found).map_err(Error::Start)?;
                     let data = serde_json::to_string(&cover)
                         .map_err(|error| Error::Start(error.into()))?;
-                    own::write(&file, &data)?;
-                    Ok(file)
+                    Folder::open(records)?.write(&key, &data)?;
+                    Ok(records.join(key))
                 })();
                 match saved {
                     Ok(file) => *record = Some(file),
                     Err(error) => {
-                        let _ = fs::remove_dir(&folder);
+                        let _ = workspace.remove_empty(name);
                         return Err(error);
                     }
                 }
@@ -250,7 +264,8 @@ mod system {
 
     use super::{Plan, calls};
     use crate::{
-        AgentCommand, AgentKind, Error, Result, SessionLimits, command::find_on, own, session::text,
+        AgentCommand, AgentKind, Error, Result, SessionLimits, command::find_on, folder::Folder,
+        own, session::text,
     };
 
     /// Every user of the machine can see how programs were started. So the names
@@ -420,8 +435,8 @@ exec "$0" --args 3 --seccomp 4 -- "$@""#;
 
     pub fn shell_for_commands(
         limits: &SessionLimits,
-        own: &Path,
-        folder: &Path,
+        own: &[PathBuf],
+        folder: &Folder,
     ) -> Result<Option<PathBuf>> {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let (bwrap, bash) = (find_on(&path, "bwrap")?, Path::new("/bin/bash"));
@@ -452,23 +467,23 @@ exec "$0" --args 3 --seccomp 4 -- "$@""#;
         for path in limits.protected_inside_workspace() {
             all.add("--ro-bind", &[path, path]);
         }
-        all.add("--tmpfs", &[own]);
-        all.add("--remount-ro", &[own]);
-        let (arguments, shell) = (folder.join("arguments"), folder.join("shell"));
+        for folder in own {
+            all.add("--tmpfs", &[folder]);
+            all.add("--remount-ro", &[folder]);
+        }
         let list = String::from_utf8(all.bytes()).map_err(|_| {
             Error::Limits("the name of a folder has letters that are not valid".into())
         })?;
-        own::write(&arguments, &list)?;
+        folder.write("arguments", &list)?;
         let quoted = |path: &Path| format!("'{}'", text(path).replace('\'', r"'\''"));
         let script = format!(
             "#!/bin/sh\nexec {} --args 3 -- {} \"$@\" 3<{}\n",
             quoted(&bwrap),
             quoted(bash),
-            quoted(&arguments)
+            quoted(&folder.path.join("arguments"))
         );
-        own::write(&shell, &script)?;
-        own::make_program(&shell)?;
-        Ok(Some(shell))
+        folder.write_program("shell", &script)?;
+        Ok(Some(folder.path.join("shell")))
     }
 }
 
@@ -483,7 +498,7 @@ mod system {
     };
 
     use super::Plan;
-    use crate::{AgentCommand, Result, SessionLimits};
+    use crate::{AgentCommand, Result, SessionLimits, folder::Folder};
 
     const ALWAYS: &str = r#"(version 1)
 (deny default)
@@ -551,6 +566,11 @@ mod system {
         for login in &plan.own.logins {
             rule("(allow file-read* file-write* (literal $))", login);
         }
+        // This also forbids to move it. Otherwise a link could take its place, and
+        // the next start would open what the link leads to.
+        for path in plan.writable().chain(&plan.own.logins) {
+            rule("(deny file-write-unlink (literal $))", path);
+        }
         for login in &plan.own.read_only_logins {
             rule("(allow file-read* (literal $))", login);
             rule("(deny file-write* (literal $))", login);
@@ -580,7 +600,11 @@ mod system {
         Ok(())
     }
 
-    pub fn shell_for_commands(_: &SessionLimits, _: &Path, _: &Path) -> Result<Option<PathBuf>> {
+    pub fn shell_for_commands(
+        _: &SessionLimits,
+        _: &[PathBuf],
+        _: &Folder,
+    ) -> Result<Option<PathBuf>> {
         Ok(None)
     }
 }

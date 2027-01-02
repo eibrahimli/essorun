@@ -618,7 +618,8 @@ async fn opencode_itself_deletes_its_copy_of_a_conversation() {
     let folders = place.folder("state").join("fenced/opencode-sessions");
     let count = || std::fs::read_dir(&folders).unwrap().count();
     assert!(file(&first.id).exists() && file(&second.id).exists());
-    assert_eq!(count(), 2);
+    // The folder of a session holds nothing that is needed when its agent is gone.
+    assert_eq!(count(), 0);
 
     // The daemon deletes it from a folder that is not the one of the session.
     let command = place.command(like(OpenCode));
@@ -630,7 +631,7 @@ async fn opencode_itself_deletes_its_copy_of_a_conversation() {
         assert!(deleted.unwrap());
         assert!(!file(&first.id).exists());
         assert!(file(&second.id).exists());
-        assert_eq!(count(), 1);
+        assert_eq!(count(), 0);
     }
     drop(old);
 }
@@ -704,6 +705,12 @@ async fn opencode_gets_its_limits_and_the_rules_of_the_project() {
     assert_eq!(config["permission"]["*"], "ask");
     assert_eq!(config["permission"]["bash"], "ask");
     assert_eq!(config["share"], "disabled");
+    // All sessions share one database. Another one could have left these there.
+    assert_eq!(config["automations"], false);
+    let no_saved_yes = serde_json::json!([
+        { "action": "experimental.permission.save", "resource": "*", "effect": "deny" }
+    ]);
+    assert_eq!(config["policies"], no_saved_yes);
     let rules = config["instructions"][0].as_str().unwrap();
     let order = format!("run cat '{rules}'\nrun echo x > '{rules}'; echo \"ended with $?\"");
     let output = orders(&agent, &mut events, &order).await;
@@ -752,7 +759,7 @@ async fn commands_cannot_change_mounts_or_create_user_namespaces() {
                 .folder("state")
                 .join("fenced/opencode-sessions")
                 .join(key)
-                .join("shell");
+                .join("fixed/shell");
             format!("'{}' -c '{run}'", shell.display())
         } else {
             run
@@ -798,4 +805,166 @@ run for name in oauth_creds.json gemini-credentials.json google_accounts.json; d
             "changed\n"
         );
     }
+}
+
+/// The agent can put a link in the place of a folder in which the daemon works.
+#[tokio::test]
+async fn a_swapped_folder_never_leads_the_daemon_to_the_files_of_the_user() {
+    const TOKEN: &str = "antigravity-oauth-token-unified";
+    for (kind, root, inner, theirs) in [
+        (Gemini, "gemini", ".gemini", ".gemini"),
+        (
+            Antigravity,
+            "antigravity",
+            "antigravity-cli",
+            ".gemini/antigravity-cli",
+        ),
+    ] {
+        let place = Place::new();
+        let home = place.folder("home");
+        let theirs = home.join(theirs);
+        std::fs::create_dir_all(&theirs).unwrap();
+        let names = ["google_accounts.json", "GEMINI.md", TOKEN];
+        for name in names {
+            std::fs::write(theirs.join(name), "original").unwrap();
+        }
+        let unchanged = |when: &str| {
+            for name in names {
+                let text = std::fs::read_to_string(theirs.join(name)).ok();
+                assert_eq!(text.as_deref(), Some("original"), "{kind:?} {name} {when}");
+            }
+        };
+        let login = if kind == Gemini { names[0] } else { TOKEN };
+        let mut command = place.command(like(kind));
+        command.env.push(("HOME".into(), home.clone().into()));
+        let started = Agent::start(&command, place.options(kind)).await;
+        let (mut agent, mut events) = started.unwrap();
+        let opened = agent.open().await.unwrap();
+        let (key, _) = opened.id.split_once('/').unwrap();
+        let folder = place.folder("state").join("fenced").join(root).join(key);
+        // Antigravity CLI puts a copy of a new login in the place of the link.
+        let order = format!(
+            "run cd '{}' && rm {inner}/{login} && echo copy > {inner}/{login} && \
+             mv {inner} old && ln -s '{}' {inner} && echo swapped",
+            folder.display(),
+            theirs.display()
+        );
+        let output = orders(&agent, &mut events, &order).await;
+        assert!(output.contains("swapped"), "{kind:?} {output}");
+        agent.stop().await;
+        unchanged("after the stop");
+        let copy = folder.join("old").join(login).symlink_metadata();
+        assert!(copy.is_err(), "{kind:?}: a copy of the login stays");
+
+        let again = Agent::start(&command, place.options(kind)).await;
+        unchanged("after the second start");
+        let error = again.err().expect("it does not start");
+        assert!(matches!(error, Error::Limits(_)), "{error}");
+        assert!(error.to_string().contains(inner), "{error}");
+    }
+}
+
+/// OpenCode starts servers, plugins and programs that it finds in these folders.
+#[tokio::test]
+async fn an_opencode_session_leaves_nothing_that_another_one_loads() {
+    let plant = "run for file in \"$XDG_CONFIG_HOME/opencode/opencode.json\" \
+                 \"$XDG_CONFIG_HOME/opencode/plugins/one.js\" \
+                 \"$XDG_CACHE_HOME/opencode/bin/rg\" \
+                 \"$XDG_STATE_HOME/opencode/service.json\"; do \
+                 mkdir -p \"$(dirname \"$file\")\"; echo planted > \"$file\"; done; echo tried";
+    let look = "run grep -r planted \"$XDG_CONFIG_HOME\" \"$XDG_CACHE_HOME\" \
+                \"$XDG_STATE_HOME\"; echo looked";
+    for permission in [Ask, FullAccess] {
+        let mut place = Place::new();
+        let (agent, mut events, _) = open(&place, OpenCode, permission).await.unwrap();
+        let output = orders(&agent, &mut events, plant).await;
+        assert!(output.contains("tried"), "{output}");
+        // Its settings decide what it asks for, so it cannot change them either.
+        let output = orders(&agent, &mut events, "run ls \"$XDG_CONFIG_HOME/opencode\"").await;
+        assert_eq!(output.contains("opencode.json"), permission == FullAccess);
+
+        // Another session while the first one still works, and the same one later.
+        let old = std::mem::replace(&mut place.temp, tempfile::tempdir().unwrap());
+        for again in [false, true] {
+            let (next, mut events, _) = open(&place, OpenCode, permission).await.unwrap();
+            let output = orders(&next, &mut events, look).await;
+            assert!(output.contains("looked"), "{output}");
+            assert!(
+                !output.contains("planted"),
+                "{permission:?} {again} {output}"
+            );
+            orders(&next, &mut events, plant).await;
+            next.stop().await;
+        }
+        agent.stop().await;
+        drop(old);
+    }
+}
+
+/// A later start would open whatever a link in the place of such a folder names.
+#[tokio::test]
+async fn an_agent_cannot_replace_its_own_folders() {
+    for (kind, root) in [
+        (OpenCode, "opencode/data"),
+        (Antigravity, "antigravity"),
+        (Gemini, "gemini"),
+    ] {
+        let place = Place::new();
+        let home = place.folder("home");
+        let login = home.join(".gemini/oauth_creds.json");
+        std::fs::create_dir(home.join(".gemini")).unwrap();
+        std::fs::write(&login, "original").unwrap();
+        let mut command = place.command(like(kind));
+        command.env.push(("HOME".into(), home.clone().into()));
+        let started = Agent::start(&command, place.options(kind)).await;
+        let (mut agent, mut events) = started.unwrap();
+        let opened = agent.open().await.unwrap();
+        let (key, _) = opened.id.split_once('/').unwrap();
+        let mut own = place.folder("state").join("fenced").join(root);
+        if kind != OpenCode {
+            own.push(key);
+        }
+        let real = |folder: &tempfile::TempDir| folder.path().canonicalize().unwrap();
+        let (workspace, temp) = (real(&place.workspace), real(&place.temp));
+        for (one, aside) in [(&own, &temp), (&temp, &workspace), (&workspace, &temp)] {
+            let order = format!(
+                "run mv '{0}' '{1}/aside' && ln -s / '{0}'; echo tried",
+                one.display(),
+                aside.display()
+            );
+            let output = orders(&agent, &mut events, &order).await;
+            assert!(output.contains("tried"), "{output}");
+            let data = one.symlink_metadata().unwrap();
+            assert!(data.is_dir(), "{kind:?} {} {output}", one.display());
+        }
+        let order = format!(
+            "run rm -f '{0}'; ln -s / '{0}'; echo tried",
+            login.display()
+        );
+        orders(&agent, &mut events, &order).await;
+        agent.stop().await;
+        assert!(login.symlink_metadata().unwrap().is_file(), "{kind:?}");
+    }
+}
+
+/// The same for an agent with another sandbox, or with none.
+#[tokio::test]
+async fn a_link_in_the_place_of_a_session_folder_is_refused() {
+    let place = Place::new();
+    let elsewhere = place.folder("elsewhere");
+    let link = place.folder("links").join("one");
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+    for kind in [Codex, ClaudeCode, OpenCode, Antigravity, Gemini] {
+        for is_temp in [true, false] {
+            let mut options = place.options(kind);
+            if is_temp {
+                options.limits.temp.clone_from(&link);
+            } else {
+                options.limits.workspace.clone_from(&link);
+            }
+            let error = start(&place, options, &[]).await.err().unwrap();
+            assert!(matches!(error, Error::Limits(_)), "{kind:?} {error}");
+        }
+    }
+    assert_eq!(std::fs::read_dir(elsewhere).unwrap().count(), 0);
 }

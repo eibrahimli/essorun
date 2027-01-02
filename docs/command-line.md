@@ -52,7 +52,7 @@ mkdir -p -m 700 "$E"
 XDG_DATA_HOME="$E/data" XDG_CONFIG_HOME="$E/config" XDG_STATE_HOME="$E/state" XDG_CACHE_HOME="$E/cache" opencode auth login --standalone
 ```
 
-On a Mac, the first line is `E="$HOME/Library/Application Support/Essorun/private/agents/fenced/opencode"`. With `auth list` in the place of `auth login` you see what is signed in.
+On a Mac, the first line is `E="$HOME/Library/Application Support/Essorun/private/agents/fenced/opencode"`. With `auth list` in the place of `auth login` you see what is signed in. If the first try says "No authentication integrations are available", run the command again: OpenCode first has to load its list of providers.
 
 ## Connect this machine to a server
 

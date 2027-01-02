@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::{
     AgentKind, Error, Result, Setting,
+    folder::{Folder, real_folder},
     mode::Mode,
     own::{self, FENCED},
 };
@@ -50,8 +51,9 @@ impl SessionLimits {
                 .collect::<Result<Vec<_>>>()
         };
         let mut limits = Self {
-            workspace: real(&self.workspace)?,
-            temp: real(&self.temp)?,
+            // The agent can change these, and the last one may have put a link there.
+            workspace: understood(&self.workspace, real_folder(&self.workspace)?)?,
+            temp: understood(&self.temp, real_folder(&self.temp)?)?,
             read_only: all(&self.read_only)?,
             attached: self.attached.as_deref().map(real).transpose()?,
             hidden: all(&self.hidden)?,
@@ -112,7 +114,13 @@ impl SessionLimits {
 /// The real path, without links, if every agent understands it.
 fn real(path: &Path) -> Result<PathBuf> {
     let found = path.canonicalize();
-    let found = found.map_err(|_| wrong(path, "this folder does not exist"))?;
+    understood(
+        path,
+        found.map_err(|_| wrong(path, "this folder does not exist"))?,
+    )
+}
+
+fn understood(path: &Path, found: PathBuf) -> Result<PathBuf> {
     let text = found.to_str().ok_or_else(|| {
         wrong(
             path,
@@ -206,9 +214,7 @@ impl Home {
         own::make(&ours)?;
         let ours = real(&ours)?;
         private.push(ours.clone());
-        let fenced = state.join(FENCED);
-        own::make_child(&fenced)?;
-        private.push(real(&fenced)?);
+        private.push(real(&Folder::open(&state)?.inside(FENCED)?.path)?);
         let mut env = Vec::new();
         if kind == AgentKind::Codex {
             link_login(&codex_login, &ours.join("auth.json"))?;

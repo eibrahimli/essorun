@@ -9,7 +9,7 @@ use std::{
 
 use essorun_agent::{
     Agent, AgentEvent, AgentKind, Error, OpenedSession, SessionLimits, Setting, StartOptions,
-    StopReport, process,
+    StopReport, process, real_folder,
 };
 use essorun_core::{
     api::{ProjectSettings, SessionInfo},
@@ -227,10 +227,7 @@ async fn reserve_workspace(
 ) -> Result<Arc<OpenWorkspace>, String> {
     let workspace = Arc::new(OpenWorkspace {
         session: info.id.clone(),
-        folder: info
-            .workspace
-            .canonicalize()
-            .map_err(|error| error.to_string())?,
+        folder: real_folder(&info.workspace).map_err(|error| error.to_string())?,
         read_only,
     });
     let mut open = hub.open_workspaces.lock().await;

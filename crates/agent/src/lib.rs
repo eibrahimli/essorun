@@ -15,6 +15,7 @@ mod delete;
 mod error;
 mod event;
 mod fence;
+mod folder;
 mod mode;
 mod own;
 pub mod process;
@@ -37,6 +38,7 @@ pub use event::{
     ToolStep, TurnEnd,
 };
 pub use fence::clean_covers;
+pub use folder::real_folder;
 pub use own::{clean_fenced_sessions, delete_fenced_session};
 pub use process::StopReport;
 pub use session::{OpenedSession, SessionLimits};

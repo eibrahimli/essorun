@@ -231,3 +231,26 @@ fn fenced_folders_are_cleaned_after_a_crash() {
     assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
     assert_eq!(std::fs::read(database).unwrap(), b"sample");
 }
+
+/// On a Mac, an agent could do this in some sandboxes. The next start must not open
+/// what the link leads to.
+#[test]
+fn a_link_in_the_place_of_a_workspace_is_refused() {
+    let mut machine = machine_for("gemini");
+    let mut new = machine.new_session("say hi");
+    new.agent = "gemini".into();
+    let session = new.id.clone();
+    let reply = machine.ask(Request::Start(new));
+    assert!(matches!(reply, Reply::Session(_)), "{reply:?}");
+    let workspace = machine.wait_for(&session, SessionState::Ready).workspace;
+    machine.kill();
+    let elsewhere = machine.home().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::rename(&workspace, machine.home().join("aside")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &workspace).unwrap();
+    machine.start();
+    machine.say(&session, "write made.txt x");
+    machine.wait_for(&session, SessionState::Failed);
+    assert_eq!(machine.messages(), ["say hi"]);
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
