@@ -31,8 +31,9 @@ esac
 exec "$REAL_GIT" "$@"
 "#;
 
-/// Git runs this while it holds the lock of a branch.
+/// Git runs this while it holds the lock of a branch. A newer Git also runs it before.
 const HOOK: &str = r#"#!/bin/sh
+[ "$1" = preparing ] && exit 0
 echo "$1" >> "$TOOLS/states"
 [ "$1" = prepared ] || exit 0
 [ "$CUT" = killed ] && kill -s KILL -- "$DAEMON" "-$GROUP"
