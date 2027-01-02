@@ -2,7 +2,7 @@
 
 mod items;
 mod rows;
-mod settings;
+pub(super) mod settings;
 mod words;
 
 use self::items::{Groups, Item};

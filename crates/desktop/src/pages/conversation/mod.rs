@@ -19,11 +19,12 @@ use essorun_blocks::{
     status::State,
     tool_button::ToolButton,
 };
-use essorun_core::api::SessionState;
+use essorun_core::api::{RunState, SessionState};
 use essorun_desktop::{
     daemon::Key,
     memory::DraftKey,
     state::{AppState, Change, Operation},
+    tabs::Place,
 };
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, InteractiveElement,
@@ -32,6 +33,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 use history::Transcript;
+pub(super) use markdown::web_address;
 use questions::Questions;
 use queue::QueueView;
 
@@ -160,6 +162,31 @@ impl ConversationPage {
             .into()
     }
 
+    /// Where the run of this conversation is. Only the page of its job lets it go on.
+    fn run_waits(&self, cx: &Context<Self>) -> (&'static str, Option<Button>) {
+        let state = self.state.read(cx);
+        let Some((job, run)) = state.run_of(&self.key) else {
+            let words = "The app does not know the job of this run. The command-line tool can \
+                         let it go on.";
+            return (words, None);
+        };
+        let (run_state, run) = (run.state, run.id.clone());
+        let button =
+            Button::new("open-job", "Open the job").on_click(cx.listener(move |page, _, _, cx| {
+                let (job, run) = (job.clone(), run.clone());
+                page.state.update(cx, |state, cx| {
+                    state.open_job(job, Some(run), Place::Current, cx);
+                });
+            }));
+        let words = match run_state {
+            RunState::Interrupted => "The run waits. It goes on from the page of its job.",
+            RunState::Failed => "The run failed. It can run again from the page of its job.",
+            state if state.is_over() => "The run of the job is over.",
+            _ => "The run of the job is not over yet.",
+        };
+        (words, Some(button))
+    }
+
     fn status(&self, cx: &App) -> Option<SessionState> {
         self.state
             .read(cx)
@@ -198,7 +225,7 @@ impl ConversationPage {
         let terminal = ToolButton::new("terminal", "Terminal", Icon::Terminal)
             .disabled(true)
             .icon_only(compact);
-        use essorun_desktop::tabs::{Axis, Place, Tab};
+        use essorun_desktop::tabs::{Axis, Tab};
         let tab = Tab::ChangedFiles(self.key.clone());
         let open = self
             .state

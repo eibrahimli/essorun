@@ -1,13 +1,13 @@
 //! The page for writing a new session and choosing where it starts.
 
-mod choices;
-mod menus;
+pub(super) mod choices;
+pub(super) mod menus;
 #[cfg(all(test, feature = "example"))]
 mod tests;
 
 use self::{
-    choices::{Choices, Target, machine_problem, recent_project},
-    menus::{Pick, Picker},
+    choices::{Choices, Target, Words, recent_project},
+    menus::{Pick, Picker, Picks},
 };
 use super::{Caption, Page, machine_icon};
 use essorun_blocks::{
@@ -36,6 +36,12 @@ use gpui_kit::{
     base::input::Paste, div, point, prelude::FluentBuilder as _, px, relative,
 };
 use std::collections::BTreeMap;
+
+const WORDS: Words = Words {
+    project: "A project is needed to start a session.",
+    starts: "The session starts",
+    sending: "sending",
+};
 
 pub struct NewSessionPage {
     key: DraftKey,
@@ -151,6 +157,7 @@ impl NewSessionPage {
             &self.picks,
             &self.last_agent,
             &self.remembered,
+            None,
         )
     }
 
@@ -164,11 +171,7 @@ impl NewSessionPage {
         if self.project.is_none() {
             self.project = recent_project(state);
         }
-        let choices = self.choices(state);
-        if let Some((machine, agent)) = choices.pair()
-            && choices.failure.is_none()
-        {
-            let (machine, agent) = (machine.id.clone(), agent.id.clone());
+        if let Some((machine, agent)) = self.choices(state).to_ask() {
             self.state
                 .update(cx, |state, cx| state.ask_agent_settings(machine, agent, cx));
         }
@@ -286,63 +289,6 @@ impl NewSessionPage {
             let text = self.message.read(cx).draft(cx).text;
             self.send(text, window, cx);
         }
-    }
-
-    fn pick(&mut self, pick: &Pick, cx: &mut Context<Self>) {
-        let state = self.state.read(cx);
-        if held(state, &self.key) {
-            return;
-        }
-        let choices = self.choices(state);
-        match pick {
-            Pick::Project(name) if choices.projects.iter().any(|project| project.name == name) => {
-                self.project = Some(name.clone());
-            }
-            Pick::Machine(id) if choices.machines.iter().any(|m| &m.id == id && m.connected) => {
-                self.picks.machine = Some(id.clone());
-            }
-            Pick::Agent(id)
-                if choices
-                    .agents
-                    .iter()
-                    .any(|a| &a.id == id && a.problem.is_none()) =>
-            {
-                self.picks.agent = Some(id.clone());
-            }
-            Pick::Setting(machine, agent, kind, value)
-                if choices
-                    .pair()
-                    .is_some_and(|(m, a)| &m.id == machine && &a.id == agent)
-                    && choices::setting(choices.catalogue, kind)
-                        .is_some_and(|setting| setting.choices.iter().any(|v| &v.id == value)) =>
-            {
-                self.picks
-                    .settings
-                    .entry(agent.clone())
-                    .or_default()
-                    .insert(kind.to_string(), value.clone());
-            }
-            Pick::RetrySettings(machine, agent) => {
-                if choices.failure.is_some()
-                    && choices
-                        .pair()
-                        .is_some_and(|(m, a)| &m.id == machine && &a.id == agent)
-                {
-                    self.state.update(cx, |state, cx| {
-                        state.ask_agent_settings(machine.clone(), agent.clone(), cx)
-                    });
-                    cx.notify();
-                }
-                return;
-            }
-            _ => return,
-        }
-        let id = self.id().clone();
-        self.state.update(cx, |state, _| {
-            state.remember_new_session_choices(&id, self.project.clone(), self.picks.clone());
-        });
-        self.ask(cx);
-        cx.notify();
     }
 
     fn row(
@@ -481,44 +427,12 @@ impl NewSessionPage {
             )
     }
 
-    fn sign_in_status(choices: &Choices, cx: &Context<Self>) -> Option<SignIn> {
-        let command = choices.sign_in?;
-        let (machine, agent) = choices.pair()?;
-        let name = &agent.name;
-        let reason = if machine.is_this_mac() {
-            format!("{name} is not signed in on this Mac. Sign in, then try again:")
-        } else {
-            format!(
-                "{name} is not signed in on {}. Sign in there, then try again:",
-                machine.name
-            )
-        };
-        let retry = Pick::RetrySettings(machine.id.clone(), agent.id.clone());
-        Some(SignIn {
-            page: cx.entity_id(),
-            reason,
-            command,
-            retry: Button::new(
-                "new-session-retry-settings",
-                if choices.loading {
-                    "Trying again…"
-                } else {
-                    "Try again"
-                },
-            )
-            .main()
-            .min_width(px(86.))
-            .disabled(choices.loading)
-            .on_click(cx.listener(move |page, _, _, cx| page.pick(&retry, cx))),
-        })
-    }
-
     fn status(&self, choices: &Choices, state: &AppState, cx: &Context<Self>) -> Option<Div> {
         let delivery = state.delivery(&self.key);
         let held = pending(state, &self.key);
         if held.is_none()
             && delivery != Some(&Delivery::Sending)
-            && let Some(status) = Self::sign_in_status(choices, cx)
+            && let Some(status) = sign_in_status(choices, cx)
         {
             return Some(div().child(status));
         }
@@ -526,7 +440,6 @@ impl NewSessionPage {
             .and_then(|(id, _)| state.machine(id))
             .or(choices.machine);
         let reconnect = machine.filter(|machine| machine.not_running());
-        let agent = choices.agent.map_or("The agent", |agent| &agent.name);
         let (title, detail, retry) = match delivery {
             Some(Delivery::Sending) if held.is_none() => (
                 "Checking model and reasoning…",
@@ -584,68 +497,10 @@ impl NewSessionPage {
                 "Check the choices or try again.".into(),
                 choices.target().is_some() && !state.draft(&self.key).trim().is_empty(),
             ),
-            _ if choices.projects.is_empty()
-                && !state.machines().is_empty()
-                && state
-                    .machines()
-                    .iter()
-                    .all(|machine| machine.status.is_none()) =>
-            {
-                ("Waiting for projects…", String::new(), false)
+            _ => {
+                let (title, detail) = choices.note(state, &WORDS)?;
+                (title, detail, false)
             }
-            _ if choices.projects.is_empty() => (
-                "No projects yet",
-                "A project is needed to start a session.".into(),
-                false,
-            ),
-            _ if let Some(problem) = choices.machine.and_then(machine_problem) => (
-                "Machine unavailable",
-                if choices.machine.is_some_and(|machine| machine.is_this_mac()) {
-                    problem
-                } else {
-                    format!("{problem} Choose an available machine.")
-                },
-                false,
-            ),
-            _ if choices.pair().is_none() => (
-                "No agents available",
-                if choices.agents.is_empty() {
-                    "This machine has no agents ready to start.".into()
-                } else {
-                    agent_problems(choices)
-                },
-                false,
-            ),
-            _ if choices.chosen && choices.loading => (
-                "Checking your model…",
-                format!("{agent} is asked whether it still offers it."),
-                false,
-            ),
-            _ if choices.loading => (
-                "Loading models…",
-                format!("You can keep writing while {agent} answers."),
-                false,
-            ),
-            _ if let Some(failure) = choices.failure => (
-                "Models unavailable",
-                if choices.chosen {
-                    format!("{failure} Open the model menu to try again.")
-                } else {
-                    format!(
-                        "{failure} The session starts with the model that {agent} takes by itself."
-                    )
-                },
-                false,
-            ),
-            _ if !choices.changes.is_empty() => (
-                "Choices updated",
-                format!(
-                    "{} Check the choices before sending.",
-                    choices.changes.join(" ")
-                ),
-                false,
-            ),
-            _ => return None,
         };
         let c = colours(cx);
         let detail =
@@ -765,7 +620,7 @@ impl Render for NewSessionPage {
             ));
         let mut status = self.status(&choices, state, cx);
         if choices.pair().is_some() && self.menus[Picker::Agent as usize].read(cx).is_open() {
-            let problems = agent_problems(&choices);
+            let problems = choices.agent_problems();
             if !problems.is_empty() {
                 let c = colours(cx);
                 status = Some(
@@ -809,18 +664,7 @@ impl Render for NewSessionPage {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .capture_action(cx.listener(|page, _: &Paste, window, cx| {
-                        if page.focus(cx).is_focused(window)
-                            && cx.read_from_clipboard().is_some_and(|item| {
-                                item.into_entries().any(|entry| {
-                                    matches!(
-                                        entry,
-                                        ClipboardEntry::Image(_) | ClipboardEntry::ExternalPaths(_)
-                                    )
-                                })
-                            })
-                        {
-                            cx.stop_propagation();
-                        }
+                        refuse_files(&page.focus(cx), window, cx);
                     }))
                     .child(self.section(0, heading).pb(px(12.)))
                     .child(self.section(1, self.message.clone()).pb(px(8.)))
@@ -833,9 +677,37 @@ impl Render for NewSessionPage {
     }
 }
 
+impl Picks for NewSessionPage {
+    fn pick(&mut self, pick: &Pick, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        if held(state, &self.key) {
+            return;
+        }
+        let choices = self.choices(state);
+        if let Pick::RetrySettings(machine, agent) = pick {
+            if choices.can_retry(machine, agent) {
+                self.state.update(cx, |state, cx| {
+                    state.ask_agent_settings(machine.clone(), agent.clone(), cx)
+                });
+                cx.notify();
+            }
+            return;
+        }
+        if !choices.take(pick, &mut self.project, &mut self.picks) {
+            return;
+        }
+        let id = self.id().clone();
+        self.state.update(cx, |state, _| {
+            state.remember_new_session_choices(&id, self.project.clone(), self.picks.clone());
+        });
+        self.ask(cx);
+        cx.notify();
+    }
+}
+
 /// A sign-in command and a fresh check for the same agent.
 #[derive(IntoElement)]
-struct SignIn {
+pub(super) struct SignIn {
     page: EntityId,
     reason: String,
     command: &'static str,
@@ -882,18 +754,53 @@ impl RenderOnce for SignIn {
     }
 }
 
-fn agent_problems(choices: &Choices) -> String {
-    choices
-        .agents
-        .iter()
-        .filter_map(|agent| {
-            agent
-                .problem
-                .as_ref()
-                .map(|reason| format!("{} · {}", agent.name, reason))
+/// How to sign in to the chosen agent, when it needs that.
+pub(super) fn sign_in_status<P: Picks>(choices: &Choices, cx: &Context<P>) -> Option<SignIn> {
+    let command = choices.sign_in?;
+    let (machine, agent) = choices.pair()?;
+    let name = &agent.name;
+    let reason = if machine.is_this_mac() {
+        format!("{name} is not signed in on this Mac. Sign in, then try again:")
+    } else {
+        format!(
+            "{name} is not signed in on {}. Sign in there, then try again:",
+            machine.name
+        )
+    };
+    let retry = Pick::RetrySettings(machine.id.clone(), agent.id.clone());
+    Some(SignIn {
+        page: cx.entity_id(),
+        reason,
+        command,
+        retry: Button::new(
+            "new-session-retry-settings",
+            if choices.loading {
+                "Trying again…"
+            } else {
+                "Try again"
+            },
+        )
+        .main()
+        .min_width(px(86.))
+        .disabled(choices.loading)
+        .on_click(cx.listener(move |page, _, _, cx| page.pick(&retry, cx))),
+    })
+}
+
+/// Files and pictures cannot be sent yet, so pasting them does nothing.
+pub(super) fn refuse_files(text: &FocusHandle, window: &Window, cx: &mut App) {
+    if text.is_focused(window)
+        && cx.read_from_clipboard().is_some_and(|item| {
+            item.into_entries().any(|entry| {
+                matches!(
+                    entry,
+                    ClipboardEntry::Image(_) | ClipboardEntry::ExternalPaths(_)
+                )
+            })
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+    {
+        cx.stop_propagation();
+    }
 }
 
 fn held(state: &AppState, key: &DraftKey) -> bool {

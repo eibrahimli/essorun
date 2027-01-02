@@ -16,7 +16,6 @@ use essorun_blocks::{
     new_session_row::NewSessionRow,
     project_row::ProjectRow,
     section_row::{SectionLink, SectionRow},
-    status::State,
 };
 use essorun_core::{
     api::{RunState, SessionState},
@@ -24,6 +23,7 @@ use essorun_core::{
 };
 use essorun_desktop::{
     daemon::{Failure, Key},
+    job_words,
     local::Local,
     state::{AppState, Change, Machine, Need, Operation, SessionRow},
     tabs::{DragTab, Place, Tab},
@@ -65,7 +65,7 @@ impl Row {
     fn focusable(&self) -> bool {
         matches!(
             self,
-            Self::Need(_) | Self::Session(_) | Self::Project(_) | Self::Run { .. }
+            Self::Need(_) | Self::Session(_) | Self::Project(_) | Self::Run { .. } | Self::Jobs
         )
     }
 }
@@ -74,11 +74,6 @@ impl Row {
 enum Notice {
     Failed(Operation),
     Deleted(Operation),
-    /// The result of a job that has no conversation to open.
-    Run {
-        title: String,
-        detail: String,
-    },
 }
 
 pub struct List {
@@ -452,12 +447,27 @@ impl List {
             )
             .quiet(true)
             .into_any_element(),
-            Row::Jobs => div()
-                .pt(px(7.))
-                .child(
-                    SectionLink::new("jobs", "Jobs", self.next_job(cx), Icon::Clock).disabled(true),
-                )
-                .into_any_element(),
+            Row::Jobs => {
+                let open = self.state.clone();
+                let active = state.tabs().active_part().active();
+                div()
+                    .pt(px(7.))
+                    .child(
+                        SectionLink::new("jobs", "Jobs", self.next_job(cx), Icon::Clock)
+                            .disabled(empty::page(state).is_some())
+                            .selected(matches!(
+                                active,
+                                Tab::Jobs | Tab::NewJob(_) | Tab::EditJob(_)
+                            ))
+                            .track_focus(&self.focus[id])
+                            .on_click(move |_, _, cx| {
+                                open.update(cx, |state, cx| {
+                                    state.open_tab(Tab::Jobs, Place::Current, cx)
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            }
             Row::Projects => div()
                 .pt(px(6.))
                 .child(SectionRow::new("projects", "Projects").action(
@@ -528,12 +538,9 @@ impl List {
                     return div().h(px(ROW_HEIGHT)).into_any_element();
                 };
                 let need = Need::Run { machine, job, run };
-                let (mark, label) = match run.state {
-                    RunState::Failed => (State::Failed, "Failed"),
-                    RunState::Finished => (State::Passed, "Passed"),
-                    RunState::NeedsYou => (State::NeedsYou, "Needs you"),
-                    RunState::Interrupted => (State::NeedsYou, "Interrupted"),
-                    _ => (State::Finished, "Finished"),
+                let label = match run.state {
+                    RunState::FinishedNotChecked => "Finished",
+                    state => job_words::run_state(state),
                 };
                 let owner = owner.clone();
                 let row = id.clone();
@@ -543,7 +550,7 @@ impl List {
                         ListRow::new(
                             format!("run-{}", run.id),
                             job.info.job.name.clone(),
-                            Symbol::mark(mark, label),
+                            Symbol::mark(job_words::run_mark(run.state), label),
                         )
                         .detail(need.time(state.clock()))
                         .track_focus(&self.focus[id])

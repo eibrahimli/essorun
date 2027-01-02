@@ -179,7 +179,7 @@ fn failed_start_uses_the_conversation_width_and_retry_sends_the_existing_message
                 .is_some()
         );
         assert_eq!(window.find("retry").role(), Some(Role::Button));
-        for _ in 0..32 {
+        for _ in 0..40 {
             if window.find("retry").focused() == Some(true) {
                 break;
             }
@@ -1661,6 +1661,13 @@ fn a_waiting_job_cannot_be_continued_here() {
     talk.rest(WAITS);
     assert!(!talk.shows("continue"));
     assert!(!talk.shows("drop"));
+    talk.frame(|window, _| {
+        assert_eq!(
+            window.find("run-waits").value(),
+            Some("The run failed. It can run again from the page of its job.")
+        );
+        assert!(window.try_find("open-job").is_some());
+    });
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use super::*;
 use essorun_core::{
-    api::{Entry, Reply, Request},
+    api::{Entry, Moment, Reply, Request},
     id::Id,
 };
 use essorun_desktop::{
@@ -310,7 +310,7 @@ impl Daemon for PausedWatch {
         stream::pending().boxed()
     }
 
-    fn mark_seen(&self, _: Id) -> BoxFuture<'static, daemon::Result<Reply>> {
+    fn see_run(&self, _: Id, _: Moment) -> BoxFuture<'static, daemon::Result<Reply>> {
         Box::pin(future::pending())
     }
 }

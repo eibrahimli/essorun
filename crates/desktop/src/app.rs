@@ -1,6 +1,9 @@
 //! The Mac window, its title bar and its menu actions.
 
-use crate::{dialogs::delete_session::DeleteSession, list, parts};
+use crate::{
+    dialogs::{delete_session::DeleteSession, remove_job::RemoveJob},
+    list, parts,
+};
 use essorun_blocks::{
     dialog::DialogState,
     look::{self, Assets, Surface},
@@ -368,6 +371,7 @@ struct Desktop {
     list: Entity<list::List>,
     parts: Entity<parts::Parts>,
     delete: Entity<DeleteSession>,
+    remove_job: Entity<RemoveJob>,
     empty: bool,
     resting: Option<Task<()>>,
     _updates: Subscription,
@@ -379,6 +383,7 @@ impl Desktop {
         let list = cx.new(|cx| list::List::new(state.clone(), cx));
         let parts = cx.new(|cx| parts::Parts::new(state.clone(), cx));
         let delete = cx.new(|cx| DeleteSession::new(state.clone(), window, cx));
+        let remove_job = cx.new(|cx| RemoveJob::new(state.clone(), window, cx));
         let empty = parts::empty::page(state.read(cx)).is_some();
         let updates = cx.subscribe_in(&state, window, |desktop, state, change, window, cx| {
             if matches!(change, Change::Layout) {
@@ -418,6 +423,7 @@ impl Desktop {
             list,
             parts,
             delete,
+            remove_job,
             empty,
             resting: None,
             _updates: updates,
@@ -606,6 +612,7 @@ impl Render for Desktop {
                     .children(unsaved),
             )
             .child(self.delete.clone())
+            .child(self.remove_job.clone())
     }
 }
 

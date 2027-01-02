@@ -20,6 +20,7 @@ use gpui_kit::{
 use std::{path::PathBuf, time::Duration};
 
 mod empty;
+mod jobs;
 
 pub struct DesktopTest {
     pub hidden: Hidden,
@@ -78,7 +79,7 @@ impl DesktopTest {
         Self::with(Theme::Dark, size, memory, None, false, clock, example)
     }
 
-    fn with(
+    pub(crate) fn with(
         theme: Theme,
         (width, height): (f32, f32),
         memory: Memory,

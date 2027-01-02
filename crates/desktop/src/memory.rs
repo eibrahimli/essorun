@@ -1,10 +1,16 @@
 //! The Mac's own preferences and unsent drafts.
 
-use crate::{daemon::Key, tabs::Tabs};
+use crate::{
+    daemon::{Key, MachineId},
+    job_words,
+    tabs::{Tab, Tabs},
+};
 use essorun_blocks::look::ThemePreference;
 use essorun_core::{
-    api::{NewSession, QueuedFile, QueuedMessage},
+    api::{JobResult, JobSettings, Moment, NewSession, QueuedFile, QueuedMessage},
     id::Id,
+    permission::Permission,
+    schedule::{Day, Repeat, Schedule, Wrong},
 };
 use futures::channel::oneshot;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
@@ -26,6 +32,17 @@ pub(crate) fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
 ) -> Result<T, D::Error> {
     let value = serde_json::Value::deserialize(input)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// Reads a list without the values that are broken.
+fn lenient_list<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    input: D,
+) -> Result<Vec<T>, D::Error> {
+    let values: Vec<serde_json::Value> = lenient(input)?;
+    let values = values.into_iter();
+    Ok(values
+        .filter_map(|value| serde_json::from_value(value).ok())
+        .collect())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +155,245 @@ pub struct NewSessionChoices {
     pub settings: BTreeMap<String, BTreeMap<String, String>>,
 }
 
+/// The form of a job that is not added yet, or the changes to one.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JobDraftKey {
+    New(Id),
+    Edit(Key),
+}
+
+impl JobDraftKey {
+    pub fn tab(&self) -> Tab {
+        match self {
+            Self::New(id) => Tab::NewJob(id.clone()),
+            Self::Edit(key) => Tab::EditJob(key.clone()),
+        }
+    }
+
+    pub fn of(tab: &Tab) -> Option<Self> {
+        match tab {
+            Tab::NewJob(id) => Some(Self::New(id.clone())),
+            Tab::EditJob(key) => Some(Self::Edit(key.clone())),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Repeats {
+    Once,
+    Daily,
+    #[default]
+    Days,
+    Hours,
+}
+
+/// When a job runs, as the user wrote it. All four kinds keep their fields, so
+/// nothing is lost when the user looks at another kind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct When {
+    #[serde(deserialize_with = "lenient")]
+    pub repeats: Repeats,
+    /// Written as `2026-12-24`.
+    pub date: String,
+    /// Written as `07:15`.
+    pub time: String,
+    #[serde(deserialize_with = "lenient_list")]
+    pub days: Vec<Day>,
+    /// The number of hours.
+    pub every: String,
+    /// The hours of the job that is edited, and since when they are counted.
+    #[serde(deserialize_with = "lenient")]
+    pub since: Option<(u8, Moment)>,
+    /// The zone of the job that is edited. A new job takes the one of this Mac.
+    pub zone: Option<String>,
+}
+
+impl Default for When {
+    fn default() -> Self {
+        Self {
+            repeats: Repeats::default(),
+            date: String::new(),
+            time: "07:15".into(),
+            days: vec![Day::Mon, Day::Tue, Day::Wed, Day::Thu, Day::Fri],
+            every: "6".into(),
+            since: None,
+            zone: None,
+        }
+    }
+}
+
+impl When {
+    /// What the daemon gets, or what is wrong with it. `home` is the zone of the Mac.
+    /// A time that is already over is not wrong here, because an edit can keep it.
+    pub fn schedule(&self, now: Moment, home: Option<&str>) -> Result<Schedule, Wrong> {
+        let time = || self.time.trim().parse();
+        let repeat = match self.repeats {
+            Repeats::Once => Repeat::Once {
+                date: self.date.trim().into(),
+                time: time()?,
+            },
+            Repeats::Daily => Repeat::Daily { time: time()? },
+            Repeats::Days => Repeat::Days {
+                days: self.days.clone(),
+                time: time()?,
+            },
+            Repeats::Hours => {
+                let every = self.every.trim().parse().map_err(|_| Wrong::Hours)?;
+                // Other changes to a job must not move its hours.
+                let same = self.since.filter(|(hours, _)| *hours == every);
+                let start = same.map_or(now, |(_, start)| start);
+                Repeat::Hours { every, start }
+            }
+        };
+        let zone = self.zone.as_deref().or(home).unwrap_or_default().into();
+        let schedule = Schedule { repeat, zone };
+        match schedule.check(now) {
+            Err(Wrong::Over) | Ok(()) => Ok(schedule),
+            Err(wrong) => Err(wrong),
+        }
+    }
+}
+
+impl From<&Schedule> for When {
+    fn from(schedule: &Schedule) -> Self {
+        let mut when = Self {
+            zone: Some(schedule.zone.clone()),
+            ..Self::default()
+        };
+        match &schedule.repeat {
+            Repeat::Once { date, time } => {
+                when.repeats = Repeats::Once;
+                when.date = date.clone();
+                when.time = time.to_string();
+            }
+            Repeat::Daily { time } => {
+                when.repeats = Repeats::Daily;
+                when.time = time.to_string();
+            }
+            Repeat::Days { days, time } => {
+                when.days = days.clone();
+                when.time = time.to_string();
+            }
+            Repeat::Hours { every, start } => {
+                when.repeats = Repeats::Hours;
+                when.every = every.to_string();
+                when.since = Some((*every, *start));
+            }
+        }
+        when
+    }
+}
+
+/// Everything that the form of a job holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobForm {
+    pub task: String,
+    /// Empty until the user writes one. [`JobForm::job_name`] then makes one.
+    pub name: String,
+    pub project: Option<String>,
+    /// The machine, the agent and its settings.
+    #[serde(deserialize_with = "lenient")]
+    pub choices: NewSessionChoices,
+    /// The mode that the user chose for each agent, so that none gets it from
+    /// another one.
+    #[serde(deserialize_with = "lenient")]
+    pub permissions: BTreeMap<String, Permission>,
+    #[serde(deserialize_with = "lenient")]
+    pub when: When,
+    /// `None` until the user decides.
+    #[serde(deserialize_with = "lenient")]
+    pub check: Option<bool>,
+    #[serde(deserialize_with = "lenient")]
+    pub pull_request: bool,
+}
+
+impl JobForm {
+    pub fn of(machine: &MachineId, job: &JobSettings) -> Self {
+        Self {
+            task: job.message.clone(),
+            name: job.name.clone(),
+            project: Some(job.project.clone()),
+            choices: NewSessionChoices {
+                machine: Some(machine.clone()),
+                agent: Some(job.agent.clone()),
+                settings: BTreeMap::from([(job.agent.clone(), job.settings.clone())]),
+            },
+            permissions: (job.permission.iter())
+                .map(|mode| (job.agent.clone(), *mode))
+                .collect(),
+            when: (&job.schedule).into(),
+            check: Some(job.check),
+            pull_request: job.result == JobResult::PullRequest,
+        }
+    }
+
+    pub fn job_name(&self) -> String {
+        match self.name.trim() {
+            "" => job_words::name_from(&self.task),
+            name => name.into(),
+        }
+    }
+
+    pub fn result(&self) -> JobResult {
+        if self.pull_request {
+            JobResult::PullRequest
+        } else {
+            JobResult::Commit
+        }
+    }
+}
+
+/// A request for a job that may have arrived. The id of a new job is made for
+/// this one request, so the daemon adds it only once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobAttempt {
+    pub machine: MachineId,
+    pub job: JobSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobDraft {
+    pub key: JobDraftKey,
+    pub form: JobForm,
+    /// The settings of the job when the user began to change them.
+    #[serde(default, deserialize_with = "lenient")]
+    pub began: Option<JobSettings>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub attempt: Option<JobAttempt>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub not_sent: bool,
+}
+
+impl JobDraft {
+    /// Whether the user has changed nothing in the form.
+    pub fn is_untouched(&self) -> bool {
+        match (&self.key, &self.began) {
+            (JobDraftKey::Edit(key), Some(began)) => self.form == JobForm::of(&key.machine, began),
+            (JobDraftKey::Edit(_), None) => false,
+            (JobDraftKey::New(_), _) => {
+                let project = self.form.project.clone();
+                self.form
+                    == JobForm {
+                        project,
+                        ..JobForm::default()
+                    }
+            }
+        }
+    }
+}
+
+/// A click on **Run now** without an answer. A second try has the same run id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunAttempt {
+    pub job: Key,
+    pub run: Id,
+}
+
 /// What a session was called when the app last heard of it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedSession {
@@ -166,6 +422,10 @@ pub struct Memory {
     pub drafts: Vec<Draft>,
     #[serde(deserialize_with = "lenient")]
     pub take_backs: Vec<TakeBack>,
+    #[serde(deserialize_with = "lenient_list")]
+    pub job_drafts: Vec<JobDraft>,
+    #[serde(deserialize_with = "lenient_list")]
+    pub run_attempts: Vec<RunAttempt>,
 }
 
 impl Default for Memory {
@@ -183,6 +443,8 @@ impl Default for Memory {
             window: None,
             drafts: Vec::new(),
             take_backs: Vec::new(),
+            job_drafts: Vec::new(),
+            run_attempts: Vec::new(),
         }
     }
 }
@@ -190,6 +452,10 @@ impl Default for Memory {
 impl Memory {
     pub fn draft(&self, key: &DraftKey) -> Option<&Draft> {
         self.drafts.iter().find(|draft| &draft.key == key)
+    }
+
+    pub fn job_draft(&self, key: &JobDraftKey) -> Option<&JobDraft> {
+        self.job_drafts.iter().find(|draft| &draft.key == key)
     }
 
     pub fn put_draft(&mut self, draft: Draft) {
@@ -509,6 +775,177 @@ mod tests {
         assert_eq!(draft.attempt, Some(attempt(Vec::new(), false)));
         assert!(draft.files.is_empty() && !draft.queue);
         assert!(read.take_backs.is_empty());
+    }
+
+    #[test]
+    fn a_form_from_before_the_permission_modes_keeps_its_text() {
+        let old = r#"{"task":"Look.","name":"Nightly","pull_request":true}"#;
+        let form: JobForm = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            (form.task.as_str(), form.name.as_str()),
+            ("Look.", "Nightly")
+        );
+        assert!(form.permissions.is_empty());
+        // A mode that this version does not know costs only the modes.
+        let new = r#"{"task":"Look.","permissions":{"codex":"somehow-new"}}"#;
+        let form: JobForm = serde_json::from_str(new).unwrap();
+        assert_eq!(form.task, "Look.");
+        assert!(form.permissions.is_empty());
+        let form = JobForm {
+            permissions: [("codex".into(), Permission::FullAccess)].into(),
+            ..form
+        };
+        let text = serde_json::to_string(&form).unwrap();
+        assert_eq!(serde_json::from_str::<JobForm>(&text).unwrap(), form);
+    }
+
+    fn job(repeat: Repeat) -> JobSettings {
+        JobSettings {
+            id: Id::random(),
+            name: "Nightly".into(),
+            project: "shop".into(),
+            agent: "codex".into(),
+            message: "Run the tests.".into(),
+            settings: BTreeMap::from([("model".into(), "gpt-6.2".into())]),
+            schedule: Schedule {
+                repeat,
+                zone: "Europe/Berlin".into(),
+            },
+            result: JobResult::PullRequest,
+            check: true,
+            permission: None,
+        }
+    }
+
+    #[test]
+    fn a_form_gives_back_the_schedule_that_it_was_made_from() {
+        let time = "04:00".parse().unwrap();
+        let now = Moment(1_798_000_000_000);
+        for repeat in [
+            Repeat::Once {
+                date: "2026-01-01".into(),
+                time,
+            },
+            Repeat::Daily { time },
+            Repeat::Days {
+                days: vec![Day::Sun, Day::Mon],
+                time,
+            },
+            Repeat::Hours {
+                every: 6,
+                start: Moment(7),
+            },
+        ] {
+            let job = job(repeat);
+            let form = JobForm::of(&MachineId("mac".into()), &job);
+            let schedule = form.when.schedule(now, Some("Asia/Baku")).unwrap();
+            assert_eq!(schedule, job.schedule);
+            assert_eq!(form.job_name(), "Nightly");
+            assert_eq!(form.result(), job.result);
+        }
+        let mut when = When {
+            repeats: Repeats::Hours,
+            since: Some((6, Moment(7))),
+            ..When::default()
+        };
+        when.every = "8".into();
+        let Repeat::Hours { every, start } = when.schedule(now, Some("UTC")).unwrap().repeat else {
+            panic!("hours");
+        };
+        assert_eq!((every, start), (8, now));
+        for (change, wrong) in [
+            (
+                (|when: &mut When| when.every = "x".into()) as fn(&mut When),
+                Wrong::Hours,
+            ),
+            (|when| when.every = "25".into(), Wrong::Hours),
+            (
+                |when| {
+                    when.repeats = Repeats::Days;
+                    when.days.clear();
+                },
+                Wrong::NoDays,
+            ),
+            (|when| when.time = "7:15".into(), Wrong::Clock),
+        ] {
+            change(&mut when);
+            assert_eq!(when.schedule(now, Some("UTC")), Err(wrong));
+        }
+        assert!(matches!(
+            When::default().schedule(now, None),
+            Err(Wrong::Zone(_))
+        ));
+    }
+
+    #[test]
+    fn the_form_of_a_job_survives_and_a_broken_one_costs_only_its_broken_part() {
+        let folder = tempfile::tempdir().unwrap();
+        let disk = Disk::new(folder.path().join("preferences"));
+        let machine = MachineId("mac".into());
+        let job = job(Repeat::Hours {
+            every: 6,
+            start: Moment(7),
+        });
+        let key = Key {
+            machine: machine.clone(),
+            id: job.id.clone(),
+        };
+        let mut form = JobForm::of(&machine, &job);
+        form.task = "Half a tho".into();
+        form.when.time = "7:".into();
+        let drafts = vec![
+            JobDraft {
+                key: JobDraftKey::New(Id::random()),
+                form: form.clone(),
+                began: None,
+                attempt: None,
+                not_sent: true,
+            },
+            JobDraft {
+                key: JobDraftKey::Edit(key.clone()),
+                form,
+                began: Some(job.clone()),
+                attempt: Some(JobAttempt {
+                    machine,
+                    job: job.clone(),
+                }),
+                not_sent: false,
+            },
+        ];
+        let memory = Memory {
+            job_drafts: drafts.clone(),
+            run_attempts: vec![RunAttempt {
+                job: key,
+                run: Id::random(),
+            }],
+            ..Memory::default()
+        };
+        disk.write(&memory).unwrap();
+        let read = disk.read().unwrap().unwrap();
+        assert_eq!(read.job_drafts, drafts);
+        assert_eq!(read.run_attempts, memory.run_attempts);
+
+        let path = disk.folder.join("memory.json");
+        let good: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut broken = good.clone();
+        for place in ["form/when", "form/choices", "began", "attempt"] {
+            let place = format!("/memory/job_drafts/1/{place}");
+            *broken.pointer_mut(&place).unwrap() = serde_json::json!(-1);
+        }
+        *broken.pointer_mut("/memory/run_attempts/0").unwrap() = serde_json::json!("x");
+        fs::write(&path, broken.to_string()).unwrap();
+        let read = disk.read().unwrap().unwrap();
+        assert_eq!(read.job_drafts[0], drafts[0]);
+        assert_eq!(read.job_drafts[1].form.task, "Half a tho");
+        assert_eq!(read.job_drafts[1].form.when, When::default());
+        assert!(read.run_attempts.is_empty());
+
+        let mut old = good;
+        let memory = old.pointer_mut("/memory").unwrap().as_object_mut().unwrap();
+        memory.remove("job_drafts").unwrap();
+        memory.remove("run_attempts").unwrap();
+        fs::write(&path, old.to_string()).unwrap();
+        assert!(disk.read().unwrap().unwrap().job_drafts.is_empty());
     }
 
     #[test]

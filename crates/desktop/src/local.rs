@@ -3,7 +3,7 @@
 use crate::daemon::{Daemon, Failure, Job, MachineId, News, Result, Session, Snapshot};
 use essorun_client::{Error, Line, Update};
 use essorun_core::{
-    api::{Entry, Problem, Reply, Request, WatchedSession},
+    api::{Entry, Moment, Problem, Reply, Request, WatchedSession},
     id::Id,
 };
 use futures::{
@@ -161,7 +161,7 @@ impl Daemon for Local {
         )
     }
 
-    fn mark_seen(&self, _run: Id) -> BoxFuture<'static, Result<Reply>> {
+    fn see_run(&self, _run: Id, _ended: Moment) -> BoxFuture<'static, Result<Reply>> {
         Box::pin(async {
             Err(Failure::Refused(Problem::other(
                 "This daemon does not record seen runs.",
@@ -236,18 +236,14 @@ fn news(update: Update) -> News {
             modes: Default::default(),
             projects: snapshot.projects,
             sessions: snapshot.sessions.into_iter().map(session).collect(),
-            jobs: snapshot
-                .jobs
-                .into_iter()
-                .map(|info| Job { info, seen: None })
-                .collect(),
+            jobs: snapshot.jobs.into_iter().map(Job::from).collect(),
         }),
         Update::Status(status) => News::Status(status),
         Update::Project(project) => News::Project(project),
         Update::ProjectDeleted(project) => News::ProjectDeleted(project),
         Update::Session(row) => News::Session(session(row)),
         Update::SessionDeleted(id) => News::SessionDeleted(id),
-        Update::Job(info) => News::Job(Job { info, seen: None }),
+        Update::Job(info) => News::Job(info.into()),
         Update::JobDeleted(id) => News::JobDeleted(id),
     }
 }

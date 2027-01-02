@@ -11,15 +11,20 @@ use mac::main;
 mod mac {
     use essorun_client::Line;
     use essorun_core::{
-        api::{Moment, NewSession, Problem, ProjectSettings, Reply, Request, SessionState},
+        api::{
+            JobResult, JobSettings, Moment, NewSession, Problem, ProjectSettings, Reply, Request,
+            RunState, SessionState,
+        },
         id::Id,
+        permission::Permission,
+        schedule::{Repeat, Schedule},
     };
     use essorun_desktop::{
         clock::Clock,
         conversation::Turn,
         daemon::{Daemon, Failure, Key},
         local::Local,
-        memory::{DraftKey, Memory},
+        memory::{DraftKey, JobDraftKey, JobForm, Memory},
         state::{AppState, Connection, Delivery, Operation},
         tabs::{Place, Tab},
     };
@@ -53,6 +58,7 @@ mod mac {
             _ => {
                 check();
                 check_queue();
+                check_jobs();
             }
         }
         ExitCode::SUCCESS
@@ -351,6 +357,103 @@ mod mac {
                 && state.queue_rows(&key).is_empty()
         });
         assert_eq!(essorun_fake_agent::messages(&place.agent), all);
+        drop(daemon);
+    }
+
+    /// A job is added, runs once, is paused and removed. Its work stays.
+    fn check_jobs() {
+        let place = Folders::new();
+        let daemon = ChildDaemon::start(&place.data, Some(&place.agent));
+        let local = Arc::new(Local::new(Line::new(place.socket.clone())).unwrap());
+        let app = Desktop::new(local.clone());
+        app.connect(&place.socket);
+        app.add_project(&local, place.project.clone());
+
+        let text = "write report.txt done";
+        let draft = app.change(|state, cx| {
+            let key = JobDraftKey::New(state.new_job(None, Place::Current, cx));
+            let form = JobForm {
+                task: text.into(),
+                ..JobForm::default()
+            };
+            state.set_job_form(&key, form.clone(), cx);
+            let job = JobSettings {
+                id: Id::random(),
+                name: form.job_name(),
+                project: "example".into(),
+                agent: "codex".into(),
+                message: form.task.clone(),
+                settings: Default::default(),
+                schedule: Schedule {
+                    // No run starts by itself while the test goes on.
+                    repeat: Repeat::Hours {
+                        every: 24,
+                        start: Moment(Moment::now().0 - 1000),
+                    },
+                    zone: "Europe/Berlin".into(),
+                },
+                result: JobResult::Commit,
+                check: false,
+                permission: Some(Permission::ApproveForMe),
+            };
+            state.save_job(key.clone(), Local::id(), job, cx);
+            key
+        });
+        app.wait_for("the modes that the agents offer", |state| {
+            let status = state.machine(&Local::id()).unwrap().status.as_ref();
+            let codex = status.and_then(|all| all.agents.iter().find(|one| one.id == "codex"));
+            codex.is_some_and(|codex| codex.permissions.contains(&Permission::FullAccess))
+        });
+        let job = app.wait("the new job", |state| {
+            (state.job_draft(&draft).is_none()).then_some(())?;
+            assert_eq!(state.tabs().active_part().active(), &Tab::Jobs);
+            let key = state.chosen_job()?.clone();
+            let saved = &state.job(&key)?.info.job;
+            assert_eq!(saved.permission, Some(Permission::ApproveForMe));
+            state.job(&key)?.info.next.map(|_| key)
+        });
+
+        app.change(|state, cx| state.run_job(job.clone(), cx));
+        let run = app.wait("the finished run", |state| {
+            let [run] = state.job_runs()?.rows else {
+                return None;
+            };
+            assert_ne!(run.state, RunState::Failed, "{:?}", run.reason);
+            (run.state == RunState::FinishedNotChecked && run.commit.is_some()).then(|| Key {
+                machine: job.machine.clone(),
+                id: run.id.clone(),
+            })
+        });
+        app.wait_for("the answer to the click", |state| {
+            state.operation(&Operation::RunJob(job.clone())) == Some(&Delivery::Sent)
+                && state.memory().run_attempts.is_empty()
+        });
+        // This daemon does not say which runs were seen, so the app claims nothing.
+        app.change(|state, cx| {
+            assert!(state.needs_you().is_empty());
+            state.choose_job(job.clone(), Some(run.id.clone()), cx);
+            assert!(state.job(&job).unwrap().unseen.is_none());
+        });
+        assert_eq!(essorun_fake_agent::messages(&place.agent), [text]);
+
+        app.change(|state, cx| state.pause_job(job.clone(), true, cx));
+        app.wait_for("the paused job", |state| {
+            let info = &state.job(&job).unwrap().info;
+            info.paused && info.next.is_none()
+        });
+        app.change(|state, cx| {
+            state.ask_remove_job(job.clone(), cx);
+            state.remove_job(cx);
+        });
+        app.wait_for("the removal", |state| {
+            let report = state.removal().and_then(|one| one.report.as_ref());
+            state.job(&job).is_none() && report.is_some_and(|report| report.kept_here == 1)
+        });
+        app.wait_for("the session that stays", |state| {
+            state
+                .session(&run)
+                .is_some_and(|row| row.session.info.workspace.join("report.txt").exists())
+        });
         drop(daemon);
     }
 

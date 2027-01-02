@@ -1,6 +1,6 @@
 //! Text buttons for the main action and its alternatives.
 
-use crate::look::{TextStyle, TextTooltip, colours, focus_border, focus_ring};
+use crate::look::{Icon, TextStyle, TextTooltip, colours, focus_border, focus_ring};
 use gpui::{
     App, ClickEvent, ElementId, FocusHandle, InteractiveElement, IntoElement, ParentElement,
     Pixels, RenderOnce, SharedString, StatefulInteractiveElement as _, Styled, Window, base,
@@ -14,6 +14,8 @@ pub(crate) type Click = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub struct Button {
     id: ElementId,
     label: SharedString,
+    icon: Option<Icon>,
+    icon_only: bool,
     description: Option<SharedString>,
     main: bool,
     disabled: bool,
@@ -32,6 +34,8 @@ impl Button {
         Self {
             id: id.into(),
             label: label.into(),
+            icon: None,
+            icon_only: false,
             description: None,
             main: false,
             disabled: false,
@@ -49,6 +53,21 @@ impl Button {
     /// Adds context for the screen reader.
     pub(crate) fn description(mut self, description: SharedString) -> Self {
         self.description = Some(description);
+        self
+    }
+
+    /// Draws an icon before the name.
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    /// Draws only the icon. The name is there for the screen reader and on hover.
+    pub fn icon_only(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self.icon_only = true;
+        self.label_tooltip = true;
+        self.width = Some(px(30.));
         self
     }
 
@@ -118,8 +137,10 @@ impl RenderOnce for Button {
         let (height, radius, padding, minimum, style) = if self.small {
             (24., 6., 10., 0., TextStyle::Text12)
         } else {
-            (28., 8., 14., 76., TextStyle::Text12Strong)
+            let minimum = if self.icon.is_some() { 0. } else { 76. };
+            (28., 8., 14., minimum, TextStyle::Text12Strong)
         };
+        let padding = if self.icon_only { 8. } else { padding };
         let colour = if self.disabled {
             c.text_faint
         } else if self.main {
@@ -177,7 +198,11 @@ impl RenderOnce for Button {
             .when(self.label_tooltip, |button| {
                 button.tooltip(move |_, cx| TextTooltip::view(label.clone(), cx))
             })
-            .child(style.line(self.label, colour).min_w_0())
+            .when(self.icon.is_some(), |button| button.gap(px(4.)))
+            .children(self.icon.map(|icon| icon.at(14., colour).flex_none()))
+            .when(!self.icon_only, |button| {
+                button.child(style.line(self.label, colour).min_w_0())
+            })
             .when_some(
                 focus.filter(|_| self.main && !self.disabled),
                 |button, focus| button.child(focus_ring(px(radius), px(2.), c.text, &focus)),
@@ -199,6 +224,40 @@ mod tests {
         test::{TestQueryExt as _, TestWindowExt as _},
     };
     use std::{cell::Cell, rc::Rc};
+
+    struct WithIcons;
+
+    impl Render for WithIcons {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .child(Button::new("pause", "Pause").icon(Icon::Pause))
+                .child(Button::new("edit", "Edit").icon(Icon::Edit))
+                .child(Button::new("run", "Run now").icon(Icon::Play).main())
+                .child(Button::new("more", "More actions").icon_only(Icon::More))
+        }
+    }
+
+    #[test]
+    fn an_icon_stands_before_the_name_and_a_button_without_a_name_has_one_to_speak() {
+        let mut hidden =
+            Hidden::layout(Theme::Dark, 400., 40., |_, cx| cx.new(|_| WithIcons).into());
+        hidden.update(|window, cx| {
+            window.render_frame(cx);
+            for (id, name, width) in [
+                ("pause", "Pause", 80.),
+                ("edit", "Edit", 69.),
+                ("run", "Run now", 95.),
+                ("more", "More actions", 30.),
+            ] {
+                let button = window.find(id);
+                assert_eq!(button.label(), Some(name));
+                let size = button.bounds().size;
+                assert!((size.width - px(width)).abs() <= px(1.), "{id} {size:?}");
+                assert_eq!(size.height, px(28.));
+            }
+        });
+    }
 
     struct Buttons(Rc<Cell<usize>>);
 

@@ -1,19 +1,21 @@
 //! Two small daemons for building and checking the Mac app.
 
 mod fixtures;
+mod jobs;
 
 use crate::{
     clock::Clock,
-    daemon::{Daemon, Failure, Job, Key, MachineId, News, Result, Session, Snapshot},
+    daemon::{Daemon, Failure, Key, MachineId, News, Result, Session, Snapshot},
     state::Connection,
 };
 use essorun_core::{
     api::{
-        AgentStatus, Entry, FileDiff, FileInfo, FileKind, Item, Moment, NewSession, Problem,
-        ProjectSettings, QueueInfo, QueuedFile, QueuedMessage, Reply, Request, SessionInfo,
-        SessionState, Status, TakenBack, ToolState, ToolStep,
+        AgentStatus, Entry, FileDiff, FileInfo, FileKind, Item, JobSettings, Moment, NewSession,
+        Problem, ProjectSettings, QueueInfo, QueuedFile, QueuedMessage, Reply, Request, RunInfo,
+        RunState, SessionInfo, SessionState, Status, TakenBack, ToolState, ToolStep,
     },
     id::Id,
+    permission::offered,
 };
 use futures::{
     StreamExt,
@@ -23,12 +25,13 @@ use futures::{
 };
 use gpui_kit::{BackgroundExecutor, Task};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 pub use fixtures::{AGENTS, DRAWN_DRAFT, at, now, settings};
+pub use jobs::Ask;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
@@ -86,6 +89,46 @@ pub fn key(scene: Scene) -> Key {
     Key {
         machine: MachineId(machine.into()),
         id: id(number),
+    }
+}
+
+/// The jobs of the drawing, in the order of their next time.
+#[derive(Clone, Copy, Debug)]
+pub enum Planned {
+    Links,
+    Packages,
+    Invoices,
+    Summary,
+    Tests,
+}
+
+pub fn job(planned: Planned) -> Key {
+    let (machine, number) = match planned {
+        Planned::Links => ("vps", 101),
+        Planned::Packages => ("vps", 102),
+        Planned::Invoices => ("vps", 103),
+        Planned::Summary => ("mac", 104),
+        Planned::Tests => ("vps", 105),
+    };
+    Key {
+        machine: MachineId(machine.into()),
+        id: id(number),
+    }
+}
+
+/// A run of a drawn job. 0 is the newest one.
+pub fn run(planned: Planned, back: u32) -> Key {
+    let job = job(planned);
+    let first = match planned {
+        Planned::Links => 110,
+        Planned::Packages => 120,
+        Planned::Invoices => 130,
+        Planned::Summary => 140,
+        Planned::Tests => 150,
+    };
+    Key {
+        machine: job.machine,
+        id: id(first + back),
     }
 }
 
@@ -206,7 +249,9 @@ pub struct ExampleDaemon {
 struct Machine {
     projects: Vec<ProjectSettings>,
     sessions: BTreeMap<Id, Story>,
-    jobs: Vec<Job>,
+    jobs: Vec<jobs::ExampleJob>,
+    removed_jobs: BTreeSet<Id>,
+    plans: jobs::Plans,
     watchers: Vec<Subscriber<News>>,
     changed: Option<mpsc::UnboundedSender<()>>,
     messages: BTreeMap<Id, Said>,
@@ -252,6 +297,7 @@ struct Story {
     /// How long the agent needs to stop, in milliseconds.
     stops_in: i64,
     progress: Option<Progress>,
+    run: Option<jobs::RunStory>,
 }
 
 #[derive(Clone, Copy)]
@@ -267,6 +313,8 @@ struct Progress {
 const ANOTHER_WAY: u8 = 10;
 /// The stage in which an agent was told to stop.
 const STOPPED: u8 = 11;
+/// The stage in which the check of a run is done.
+const CHECKED: u8 = 12;
 
 const MOST_QUEUED: usize = 50;
 const QUEUE_CANCEL_GRACE: i64 = 2_000;
@@ -301,6 +349,7 @@ impl Story {
             goes_on_after_a_denial: false,
             stops_in: 0,
             progress: None,
+            run: None,
         }
     }
 
@@ -350,7 +399,9 @@ impl Story {
         self.stopped = Some(at);
         self.pause_queue(true);
         let waits = self.waiting.as_deref().map(still_waits);
-        let reason = format!("You stopped the agent.{}", waits.unwrap_or_default());
+        let run = self.stop_run(at);
+        let waits = waits.or(run).unwrap_or_default();
+        let reason = format!("You stopped the agent.{waits}");
         self.state(at, SessionState::Ready, Some(&reason));
     }
 
@@ -520,10 +571,25 @@ impl Story {
                     self.send_waiting(at, &message);
                     return false;
                 }
+                if self.begin_check(at) {
+                    self.progress = Some(Progress {
+                        stage: CHECKED,
+                        ..next
+                    });
+                    return true;
+                }
                 if self.send_queued(at) {
                     return true;
                 }
-                self.state(at, SessionState::Ready, None);
+                match self.run.as_ref().and_then(|run| run.end.as_ref()) {
+                    Some((RunState::Failed, reason, when)) if *when == at => {
+                        let reason = reason.clone().unwrap_or_default();
+                        let again = self.session.info.id.short();
+                        let text = format!("{reason} Try it again with: essorun job retry {again}");
+                        self.state(at, SessionState::Failed, Some(&text));
+                    }
+                    _ => self.state(at, SessionState::Ready, None),
+                }
                 self.progress = None;
                 return true;
             }
@@ -661,6 +727,7 @@ impl ExampleDaemon {
         });
         let row = story.session.clone();
         machine.news(News::Session(row));
+        machine.follow_run(session);
         machine.wake();
     }
 
@@ -672,8 +739,73 @@ impl ExampleDaemon {
         story.progress = None;
         story.pause_queue(true);
         story.state(now, SessionState::Failed, Some("The agent ended."));
+        if let Some(run) = story.run.as_mut().filter(|run| run.end.is_none()) {
+            run.end = Some((RunState::Failed, Some("The agent ended.".into()), now));
+        }
         let row = story.session.clone();
         machine.news(News::Session(row));
+        machine.follow_run(session);
+    }
+
+    /// Lets the next request of this kind fail.
+    pub fn fail_next_job(&self, ask: Ask, fault: Fault) {
+        self.state
+            .lock()
+            .expect("example state")
+            .plans
+            .fail(ask, fault);
+    }
+
+    /// How often the app asked for this.
+    pub fn asked(&self, ask: Ask) -> usize {
+        self.state.lock().expect("example state").plans.asked(ask)
+    }
+
+    /// The check of the next run, or of the next retry, does not pass.
+    pub fn fail_next_check(&self) {
+        self.state.lock().expect("example state").plans.fail_check();
+    }
+
+    /// The next removal of a job stops in the middle, and the job stays paused.
+    pub fn fail_next_removal(&self, why: &str) {
+        self.state
+            .lock()
+            .expect("example state")
+            .plans
+            .fail_removal(why);
+    }
+
+    /// Changes a job as another device does. The app gets the news.
+    pub fn change_job(&self, job: &Id, change: impl FnOnce(&mut JobSettings)) {
+        let mut machine = self.state.lock().expect("example state");
+        let known = machine.job_mut(job).expect("a job");
+        let schedule = known.job.schedule.clone();
+        change(&mut known.job);
+        if known.job.schedule != schedule && !known.paused {
+            known.next = known.job.schedule.next_after(self.clock.now());
+        }
+        machine.job_news(job);
+    }
+
+    /// Adds older runs that the user has seen. The app gets no news about them.
+    pub fn add_old_runs(&self, job: &Id, count: u32) {
+        let mut machine = self.state.lock().expect("example state");
+        let job = machine.job_mut(job).expect("a job");
+        let last = job.runs.last().expect("a run").clone();
+        for number in 1..=count {
+            let day = i64::from(number) * crate::clock::DAY;
+            let ended = last.ended.map(|end| Moment(end.0 - day));
+            let run = RunInfo {
+                id: id(5000 + number),
+                planned: last.planned.map(|at| Moment(at.0 - day)),
+                created: Moment(last.created.0 - day),
+                ended,
+                session: None,
+                ..last.clone()
+            };
+            job.seen.extend(ended.map(|ended| (run.id.clone(), ended)));
+            job.runs.push(run);
+        }
     }
 
     pub fn fail_next_start(&self, fault: Fault) {
@@ -922,24 +1054,9 @@ impl Daemon for ExampleDaemon {
             .boxed()
     }
 
-    fn mark_seen(&self, run: Id) -> BoxFuture<'static, Result<Reply>> {
+    fn see_run(&self, run: Id, ended: Moment) -> BoxFuture<'static, Result<Reply>> {
         let state = self.state.clone();
-        connected(state, move |machine| {
-            let Some(job) = machine
-                .jobs
-                .iter_mut()
-                .find(|job| job.info.last_runs.iter().any(|entry| entry.id == run))
-            else {
-                return Ok(Reply::Problem(missing("run", run)));
-            };
-            let seen = job.seen.get_or_insert_with(Vec::new);
-            if !seen.contains(&run) {
-                seen.push(run);
-            }
-            let job = job.clone();
-            machine.news(News::Job(job));
-            Ok(Reply::Done)
-        })
+        connected(state, move |machine| machine.see_run(&run, ended))
     }
 }
 
@@ -984,7 +1101,7 @@ impl Machine {
                 agents: AGENTS
                     .iter()
                     .map(|(id, name)| AgentStatus {
-                        permissions: Vec::new(),
+                        permissions: offered(id).to_vec(),
                         id: (*id).into(),
                         name: (*name).into(),
                         problem: None,
@@ -1013,7 +1130,7 @@ impl Machine {
                 .values()
                 .map(|story| story.session.clone())
                 .collect(),
-            jobs: self.jobs.clone(),
+            jobs: self.jobs.iter().map(jobs::ExampleJob::news).collect(),
         }
     }
 
@@ -1041,7 +1158,9 @@ impl Machine {
             }
         }
         for row in changed {
+            let id = row.info.id.clone();
             self.news(News::Session(row));
+            self.follow_run(&id);
         }
         for (_, agent, send) in self.visits.extract_if(.., |(due, ..)| *due <= now) {
             let known = AGENTS.iter().any(|(id, _)| *id == agent);
@@ -1061,6 +1180,9 @@ impl Machine {
     }
 
     fn request(&mut self, request: Request, now: Moment) -> Result<Reply> {
+        if let Some(ask) = Ask::of(&request) {
+            return self.job_request(ask, request, now);
+        }
         let reply = match request {
             Request::Status => Reply::Status(self.snapshot().status),
             Request::Projects => Reply::Projects(self.projects.clone()),
@@ -1071,24 +1193,7 @@ impl Machine {
                     .map(|story| story.session.info.clone())
                     .collect(),
             ),
-            Request::Jobs => Reply::Jobs(self.jobs.iter().map(|job| job.info.clone()).collect()),
-            Request::Runs { job, before, most } => {
-                let Some(job) = self.jobs.iter().find(|one| one.info.job.id == job) else {
-                    return Ok(Reply::Problem(missing("job", job)));
-                };
-                let start = before
-                    .and_then(|id| job.info.last_runs.iter().position(|run| run.id == id))
-                    .map_or(0, |index| index + 1);
-                Reply::Runs(
-                    job.info
-                        .last_runs
-                        .iter()
-                        .skip(start)
-                        .take(most as usize)
-                        .cloned()
-                        .collect(),
-                )
-            }
+            Request::Jobs => Reply::Jobs(self.jobs.iter().map(|job| job.news().info).collect()),
             Request::ChangedFiles { session } => {
                 if !self.sessions.contains_key(&session) {
                     return Ok(Reply::Problem(missing("session", session)));
@@ -1189,6 +1294,9 @@ impl Machine {
                     return Ok(());
                 }
                 if story.waiting.is_none() && story.queue.is_empty() {
+                    if story.continue_run(now) {
+                        return Ok(());
+                    }
                     return Err(Problem::other("no message waits in this session"));
                 }
                 story.pause_queue(false);
@@ -1307,6 +1415,9 @@ impl Machine {
                     })
                 } else if self.sessions.remove(&session).is_some() {
                     self.messages.retain(|_, said| said.session != session);
+                    for run in self.jobs.iter_mut().flat_map(|job| &mut job.runs) {
+                        run.session.take_if(|id| *id == session);
+                    }
                     self.news(News::SessionDeleted(session));
                     self.wake();
                     if self.agent_copy_stays {
@@ -1366,7 +1477,9 @@ impl Machine {
             return Reply::Problem(problem);
         }
         let row = story.session.clone();
+        let id = row.info.id.clone();
         self.news(News::Session(row));
+        self.follow_run(&id);
         self.wake();
         Reply::Done
     }
@@ -1626,14 +1739,8 @@ mod tests {
         let run = first
             .jobs
             .iter()
-            .find_map(|job| {
-                job.info
-                    .last_runs
-                    .iter()
-                    .find(|run| !job.seen.as_ref().unwrap().contains(&run.id))
-            })
+            .find_map(|job| job.info.last_runs.iter().find(|run| job.is_unseen(&run.id)))
             .unwrap()
-            .id
             .clone();
         let renamed = key(Scene::Translate).id;
         let reviewed = first
@@ -1660,7 +1767,9 @@ mod tests {
                         title: "A different name".into(),
                     })
                     .now_or_never(),
-                daemon.mark_seen(run.clone()).now_or_never(),
+                daemon
+                    .see_run(run.id.clone(), run.ended.unwrap())
+                    .now_or_never(),
             ]
         };
         daemon.set_line(Line::Down);
@@ -1676,12 +1785,7 @@ mod tests {
                 .iter()
                 .any(|row| row.info.id == renamed && row.info.title != "A different name")
         );
-        assert!(
-            !unchanged
-                .jobs
-                .iter()
-                .any(|job| job.seen.as_ref().unwrap().contains(&run))
-        );
+        assert!(unchanged.jobs.iter().any(|job| job.is_unseen(&run.id)));
         daemon.set_line(Line::Silent);
         assert!(send(&renamed).iter().all(Option::is_none));
         daemon.set_line(Line::Up);
@@ -1693,12 +1797,7 @@ mod tests {
                 .iter()
                 .any(|row| row.info.id == renamed && row.info.title == "A different name")
         );
-        assert!(
-            changed
-                .jobs
-                .iter()
-                .any(|job| job.seen.as_ref().unwrap().contains(&run))
-        );
+        assert!(!changed.jobs.iter().any(|job| job.is_unseen(&run.id)));
     }
 
     #[test]
@@ -1791,7 +1890,7 @@ mod tests {
         assert_eq!(shop.open[2].files().as_deref(), Some("11 files changed"));
         assert_eq!(shop.earlier[1].time(&clock), "Yesterday");
         assert_eq!(
-            crate::state::drawing_next_job(&machines)
+            crate::state::drawing_next_job(&machines, now())
                 .map(|at| clock.time(at))
                 .as_deref(),
             Some("17:00")

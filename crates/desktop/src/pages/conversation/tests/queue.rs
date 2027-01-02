@@ -786,8 +786,12 @@ fn a_paused_queue_cannot_let_an_interrupted_run_go_on() {
         assert!(window.try_find("continue-queue").is_none());
         assert_eq!(
             window.find("queue-state").label(),
-            Some("The queue is paused. The app cannot continue jobs yet.")
+            Some(
+                "The queue is paused. The app does not know the job of this run. The \
+                 command-line tool can let it go on."
+            )
         );
+        assert!(window.try_find("open-job").is_none());
     });
 }
 

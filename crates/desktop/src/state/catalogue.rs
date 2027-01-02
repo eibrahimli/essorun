@@ -2,7 +2,7 @@
 
 use crate::{
     clock::{Clock, DAY, MINUTE, age, minutes},
-    daemon::{Failure, Job, Key, MachineId, Session},
+    daemon::{Failure, Job, Key, MAC_NOT_RUNNING, MachineId, Session},
     local::Local,
     memory::Memory,
 };
@@ -84,17 +84,32 @@ impl Machine {
                 || self.failure == Some(Failure::NoAnswer) && self.status.is_some())
     }
 
+    /// The next time of a job. While the machine is away, nobody knows what came
+    /// after a time that is over.
+    pub fn next_run(&self, job: &Job, now: Moment) -> Option<Moment> {
+        job.info.next.filter(|at| self.connected || *at > now)
+    }
+
+    /// Why nothing can be asked of it now.
+    pub fn away(&self) -> Option<String> {
+        if self.connected {
+            None
+        } else if self.not_running() {
+            Some(MAC_NOT_RUNNING.into())
+        } else {
+            Some(format!("{} is not answering.", self.name))
+        }
+    }
+
     pub fn run(&self, job: &Id, run: &Id) -> Option<(&Job, &RunInfo)> {
         let job = self.jobs.get(job)?;
-        Some((job, runs(job).find(|one| one.id == *run)?))
+        Some((job, job.run(run)?))
     }
 
     /// The job that started this session.
     pub fn job_of(&self, session: &SessionInfo) -> Option<&Job> {
         let run = session.run.as_ref()?;
-        self.jobs
-            .values()
-            .find(|job| runs(job).any(|one| one.id == *run))
+        self.jobs.values().find(|job| job.run(run).is_some())
     }
 }
 
@@ -212,15 +227,16 @@ impl Need<'_> {
     }
 }
 
-fn runs(job: &Job) -> impl Iterator<Item = &RunInfo> {
-    let last = &job.info.last_runs;
-    let active = job.info.active_run.as_deref();
-    last.iter()
-        .chain(active.filter(|run| last.iter().all(|one| one.id != run.id)))
-}
-
 fn waits(run: &RunInfo) -> bool {
     matches!(run.state, RunState::NeedsYou | RunState::Interrupted)
+}
+
+/// What the user should look at once. A run that did nothing is no news.
+fn is_result(state: RunState) -> bool {
+    matches!(
+        state,
+        RunState::Failed | RunState::Finished | RunState::FinishedNotChecked
+    )
 }
 
 fn run_time(run: &RunInfo) -> Moment {
@@ -246,21 +262,13 @@ pub fn needs_you(machines: &[Machine]) -> Vec<Need<'_>> {
         .iter()
         .flat_map(|machine| {
             machine.jobs.values().flat_map(move |job| {
-                runs(job)
+                job.runs()
                     .filter(|run| {
-                        let result = matches!(
-                            run.state,
-                            RunState::Failed
-                                | RunState::Finished
-                                | RunState::FinishedNotChecked
-                                | RunState::NothingChanged
-                        );
+                        // The same conversation can be there already, with its question.
                         let session = run.session.as_ref();
-                        let row = session.is_some_and(|id| machine.sessions.contains_key(id));
-                        match &job.seen {
-                            Some(seen) => (result || waits(run) && !row) && !seen.contains(&run.id),
-                            None => waits(run) && !row,
-                        }
+                        let row = session.and_then(|id| machine.sessions.get(id));
+                        !row.is_some_and(SessionRow::needs_you)
+                            && (waits(run) || is_result(run.state) && job.is_unseen(&run.id))
                     })
                     .map(move |run| (machine, job, run))
             })
@@ -344,12 +352,12 @@ pub fn project_sessions<'a>(machines: &'a [Machine], name: &str) -> ProjectSessi
     found
 }
 
-pub fn next_job(machines: &[Machine]) -> Option<Moment> {
+pub fn next_job(machines: &[Machine], now: Moment) -> Option<Moment> {
     machines
         .iter()
-        .flat_map(|machine| machine.jobs.values())
-        .filter(|job| !job.info.paused)
-        .filter_map(|job| job.info.next)
+        .flat_map(|machine| machine.jobs.values().map(move |job| (machine, job)))
+        .filter(|(_, job)| !job.info.paused)
+        .filter_map(|(machine, job)| machine.next_run(job, now))
         .min()
 }
 
@@ -399,6 +407,11 @@ pub fn next_change(machines: &[Machine], clock: &Clock) -> Option<Moment> {
                     Need::Run { run, .. } if waits(run) => Some(next_minute(run_time(run), now)),
                     _ => None,
                 }),
+        )
+        .chain(
+            (machines.iter().filter(|machine| !machine.connected))
+                .flat_map(|machine| machine.jobs.values())
+                .filter_map(|job| job.info.next),
         )
         .chain(clock.midnight())
         .filter(|at| *at > now)

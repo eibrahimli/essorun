@@ -98,6 +98,9 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0081](0081-changed-files.md) | The file list moves with the width of the panel | Only **All changes** when the other filters lack information |
 | [0085](0085-messages-wait-in-a-queue.md) | Messages can wait in a queue | Take a waiting message back to edit or remove it |
 | [0090](0090-warning-before-full-access.md) | A session with Full access only shows a warning | A job still asks |
+| [0092](0092-when-a-job-leaves-needs-you.md) | A finished or failed job leaves "Needs you" when its run is opened | On any device |
+| [0093](0093-buttons-of-a-job.md) | The buttons of a job | **Run again** asks what to repeat. Icon and name on each button |
+| [0094](0094-name-of-a-job.md) | A new job has a field for its name | Empty: the first sentence of the task |
 
 ## Adding a decision
 

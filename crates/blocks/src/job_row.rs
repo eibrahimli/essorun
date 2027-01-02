@@ -58,7 +58,7 @@ impl JobRow {
         }
     }
 
-    /// Shows a supplied permission label with an open lock.
+    /// Shows the name of Full access in yellow, with an open lock.
     pub fn open_permission(mut self, permission: impl Into<SharedString>) -> Self {
         self.permission = Some(permission.into());
         self
@@ -93,6 +93,11 @@ impl RenderOnce for JobRow {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = colours(cx);
         let text = if self.disabled { c.text_faint } else { c.text };
+        let free = if self.disabled {
+            c.text_faint
+        } else {
+            c.needs_you_text
+        };
         let quiet = if self.disabled {
             c.text_faint
         } else {
@@ -180,10 +185,10 @@ impl RenderOnce for JobRow {
                                     .gap(px(3.))
                                     .min_w_0()
                                     .max_w(relative(0.45))
-                                    .child(Icon::Unlock.at(14., text))
+                                    .child(Icon::Unlock.at(14., free))
                                     .child(
                                         TextStyle::Text12Strong
-                                            .line(permission, text)
+                                            .line(permission, free)
                                             .id("permission")
                                             .test_support(),
                                     ),

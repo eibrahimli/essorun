@@ -68,6 +68,7 @@ pub struct ListRow {
     selected: bool,
     outlined: bool,
     disabled: bool,
+    expanded: Option<bool>,
     editor: Option<AnyElement>,
     focus: Option<FocusHandle>,
     click: Option<Click>,
@@ -88,6 +89,7 @@ impl ListRow {
             selected: false,
             outlined: false,
             disabled: false,
+            expanded: None,
             editor: None,
             focus: None,
             click: None,
@@ -130,6 +132,12 @@ impl ListRow {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Reports whether the details that this row opens are visible below it.
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = Some(expanded);
         self
     }
 
@@ -217,6 +225,7 @@ impl RenderOnce for ListRow {
             row.border_color(c.text_faint)
         })
         .when_some(self.focus, |row, focus| row.track_focus(&focus))
+        .when_some(self.expanded, |row, expanded| row.aria_expanded(expanded))
         .child(symbol)
         .children(row_text(
             TextStyle::Text13,

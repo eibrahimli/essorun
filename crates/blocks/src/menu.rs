@@ -1,6 +1,6 @@
 //! Menus attached to a control or opened at the pointer.
 
-use crate::look::{Colours, Icon, TextStyle, Theme, colours, focus_border};
+use crate::look::{Colours, Icon, TextStyle, TextTooltip, Theme, colours, focus_border};
 use gpui::base::FocusTrapElement as _;
 use gpui::{
     Anchor, App, Bounds, ClickEvent, Context, Div, ElementId, Entity, FocusHandle, Global,
@@ -29,6 +29,8 @@ pub struct MenuRow {
     label: SharedString,
     detail: Option<SharedString>,
     note: Option<SharedString>,
+    explanation: Option<SharedString>,
+    free: bool,
     icon: Option<(Icon, f32)>,
     checked: Option<bool>,
     roomy: bool,
@@ -44,6 +46,8 @@ impl MenuRow {
             label: label.into(),
             detail: None,
             note: None,
+            explanation: None,
+            free: false,
             icon: None,
             checked: None,
             roomy: false,
@@ -60,6 +64,18 @@ impl MenuRow {
 
     pub fn note(mut self, text: impl Into<SharedString>) -> Self {
         self.note = Some(text.into());
+        self
+    }
+
+    /// Shows a short text while the mouse is over the row.
+    pub fn explanation(mut self, text: impl Into<SharedString>) -> Self {
+        self.explanation = Some(text.into());
+        self
+    }
+
+    /// Full access is yellow. Nothing else uses this.
+    pub fn full_access(mut self) -> Self {
+        self.free = true;
         self
     }
 
@@ -106,7 +122,13 @@ impl MenuRow {
         c: Colours,
     ) -> base::Button {
         let checked = self.checked == Some(true);
-        let text = if self.disabled { c.text_faint } else { c.text };
+        let text = if self.disabled {
+            c.text_faint
+        } else if self.free {
+            c.needs_you_text
+        } else {
+            c.text
+        };
         let quiet = if self.disabled {
             c.text_faint
         } else {
@@ -117,7 +139,8 @@ impl MenuRow {
         } else {
             (if self.roomy { 34. } else { 28. }, TextStyle::Text12)
         };
-        let accessible = self.detail.clone().or_else(|| self.note.clone());
+        let texts = [&self.detail, &self.note, &self.explanation];
+        let accessible = texts.into_iter().flatten().next().cloned();
         let words = div()
             .flex()
             .flex_col()
@@ -145,6 +168,9 @@ impl MenuRow {
                 } else {
                     Toggled::False
                 })
+            })
+            .when_some(self.explanation, |button, text| {
+                button.tooltip(move |_, cx| TextTooltip::view(text.clone(), cx))
             })
             .disabled(self.disabled)
             .focusable(focus.is_some() || self.click.is_some())
