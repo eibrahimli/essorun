@@ -887,7 +887,11 @@ impl Session {
                 let project = project.map_err(|error| error.to_string())?;
                 let text = |error: Error| error.to_string();
                 match project.find_commit(&workspace, &line).await.map_err(text)? {
-                    Some(known) => Ok(Some((known, false))),
+                    Some(known) => {
+                        // The commit is there, so a problem here does not matter.
+                        let _ = project.take_over_commit(&workspace, &known).await;
+                        Ok(Some((known, false)))
+                    }
                     None => {
                         let made = hub
                             .workspaces

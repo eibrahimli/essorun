@@ -16,6 +16,7 @@ use crate::{
     address::{TARGET, Way, without_login},
     git::{self, Git, Input, line, run_for},
     publish::saved_destination,
+    ref_lock,
 };
 
 /// How long the remote may take.
@@ -145,6 +146,20 @@ async fn fetch(
     saved_address: Option<&str>,
     patience: Duration,
 ) -> Result<Result<(), String>> {
+    let lock = ref_lock::Fetch::begin(&project.git_folder, &remote.tracking());
+    let fetched = fetch_with(&lock, project, git, remote, saved_address, patience).await;
+    lock.end();
+    fetched
+}
+
+async fn fetch_with(
+    lock: &ref_lock::Fetch,
+    project: &Project,
+    git: &Git,
+    remote: &Remote,
+    saved_address: Option<&str>,
+    patience: Duration,
+) -> Result<Result<(), String>> {
     let what = format!("+refs/heads/{}:{}", remote.branch, remote.tracking());
     let way = match saved_address {
         Some(address) => Some(Way::to(address)),
@@ -194,7 +209,8 @@ async fn fetch(
         if !git::is_busy(&answer.errors) {
             return Ok(Err(reason(&answer.errors, &remote.branch)));
         }
-        // Another session fetches at this moment.
+        // Another session fetches at this moment, or a Git of ours was killed.
+        lock.clear();
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

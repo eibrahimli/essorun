@@ -23,7 +23,7 @@ use crate::{
     copy::copy,
     git::{self, Git, Input, line, problem},
     newest::{Start, newest},
-    remove_tree, retry_files,
+    ref_lock, remove_tree, retry_files,
     stage::{self, LeftOut, check_out, is_sparse, look, mark_submodules},
     to_the_end,
     work::Work,
@@ -356,8 +356,10 @@ async fn fill(
     {
         let _worktrees = lock_worktrees(&project.git_folder).await;
         // An empty old value means that the branch must not exist.
-        let args = ["update-ref", full_name, &workspace.start, ""];
-        if let Err(error) = Git::new(&project.git_folder).run(what, &args).await {
+        let (branch, start) = (&workspace.branch, &workspace.start);
+        let args = [full_name, start, ""];
+        let made = ref_lock::change(project, &own, branch, what, start, &args).await;
+        if let Err(error) = made {
             // So it is not ours, and must not be removed.
             fs::remove_file(own.join(BRANCH))?;
             return Err(error);
@@ -723,11 +725,8 @@ pub async fn commit(
         .await?;
     let new = line(&new);
     // Fails when somebody else changed the branch in the meantime.
-    git.run(
-        what,
-        &["update-ref", "-m", "commit", &full_name, &new, &parent],
-    )
-    .await?;
+    let args = ["-m", "commit", &full_name, &new, &parent];
+    ref_lock::change(project, &own, &workspace.branch, what, &new, &args).await?;
     drop(may_commit);
     // The commit is done, and the next one does not need this. So a problem here
     // does not matter.
@@ -740,6 +739,22 @@ pub async fn commit(
         }
     }
     Ok(Some(new))
+}
+
+/// Does what comes after a commit. Somebody can have worked on since then, and their
+/// commits count.
+pub async fn take_over_commit(
+    project: &Project,
+    workspace: &Workspace,
+    commit: &str,
+) -> Result<()> {
+    let own = find(project, workspace)?;
+    let full_name = format!("refs/heads/{}", workspace.branch);
+    let last = Git::new(&project.git_folder).commit_of(&full_name).await?;
+    if last.as_deref() == Some(commit) && on_branch(&own, workspace)? {
+        stage::reset_index(&own, commit).await?;
+    }
+    Ok(())
 }
 
 pub async fn run_commit_difference(
@@ -926,6 +941,7 @@ async fn remove_owned(project: &Project, workspace: &Workspace, folder: PathBuf)
                 place.display()
             )));
         }
+        ref_lock::clear(project, &own, branch)?;
     }
     drop(worktrees);
 
