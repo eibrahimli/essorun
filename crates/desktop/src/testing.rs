@@ -32,7 +32,7 @@ impl DesktopTest {
         Self::build(theme, (width, height), memory, None, pictures)
     }
 
-    fn build(
+    pub fn build(
         theme: Theme,
         (width, height): (f32, f32),
         memory: Memory,
@@ -59,6 +59,34 @@ impl DesktopTest {
     ) -> Self {
         let clock = Clock::manual(example::now(), jiff::tz::TimeZone::UTC);
         let example = Example::at_start(clock.clone(), Default::default(), start);
+        Self::with(
+            theme,
+            (width, height),
+            memory,
+            writer,
+            pictures,
+            clock,
+            example,
+        )
+    }
+
+    /// Opens the app again with what it remembered. The machines go on.
+    pub fn reopen(mut self, memory: Memory, size: (f32, f32)) -> Self {
+        let clock = (self.hidden).update(|_, cx| self.state.read(cx).clock().clone());
+        let example = self.example;
+        drop((self.hidden, self.state));
+        Self::with(Theme::Dark, size, memory, None, false, clock, example)
+    }
+
+    fn with(
+        theme: Theme,
+        (width, height): (f32, f32),
+        memory: Memory,
+        writer: Option<Writer>,
+        pictures: bool,
+        clock: Clock,
+        example: Example,
+    ) -> Self {
         let connections = example.connections();
         let mut state = None;
         let build = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
@@ -111,7 +139,7 @@ impl DesktopTest {
     }
 
     /// Waits for work outside the window, such as a write to the disk.
-    fn wait_until(&mut self, done: impl Fn(&AppState) -> bool) {
+    pub fn wait_until(&mut self, done: impl Fn(&AppState) -> bool) {
         for _ in 0..1000 {
             if self.hidden.update(|_, cx| done(self.state.read(cx))) {
                 return;
@@ -1261,6 +1289,8 @@ drawing!(
             text: example::DRAWN_DRAFT.into(),
             attempt: None,
             not_sent: false,
+            files: Vec::new(),
+            queue: false,
         });
         memory
     },

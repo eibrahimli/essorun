@@ -9,7 +9,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, AnyView, App, ClipboardEntry, Context, Div, ElementId, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, Global, IntoElement, KeyBinding, KeyDownEvent,
+    EventEmitter, FocusHandle, Focusable, Global, IntoElement, KeyBinding, KeyDownEvent, Modifiers,
     MouseButton, NoAction, Render, RenderOnce, Rgba, Role, ScrollHandle, SharedString, Stateful,
     Subscription, Window, base,
     base::{
@@ -37,6 +37,7 @@ pub(crate) fn init_keys(cx: &mut App) {
     cx.bind_keys([
         // The key event tells us whether Return is held.
         KeyBinding::new("enter", NoAction, Some("ConversationMessage > Input")),
+        KeyBinding::new("cmd-enter", NoAction, Some("ConversationMessage > Input")),
         KeyBinding::new(
             "alt-enter",
             Enter {
@@ -79,6 +80,8 @@ pub enum PrimaryAction {
 pub enum MessageEvent {
     Changed,
     Send(Draft),
+    /// Cmd+Return while messages can wait in a queue. It locks the draft as `Send` does.
+    Queue(Draft),
     Stop,
     AddAttachment,
     Removed(Attachment),
@@ -95,7 +98,7 @@ pub struct Labels {
 /// A box for writing a message or task and adding pictures and files.
 ///
 /// Keep one box for each conversation. `Send` keeps the draft visible and locks
-/// it against edits from the user and the caller. Call `sent` to clear it or
+/// it against edits from the user and the caller. So does `Queue`. Call `sent` to clear it or
 /// `failed` to let the user edit it again. The caller must ignore late replies
 /// from earlier sends. GPUI clears the undo history when the editor locks.
 ///
@@ -117,6 +120,7 @@ pub struct MessageBox {
     action: PrimaryAction,
     action_paused: bool,
     action_revision: usize,
+    queue: bool,
     attachments_enabled: bool,
     send_focus: FocusHandle,
     shelf_scroll: ScrollHandle,
@@ -152,6 +156,7 @@ impl MessageBox {
             action: PrimaryAction::Send,
             action_paused: false,
             action_revision: 0,
+            queue: false,
             attachments_enabled: true,
             send_focus: cx.focus_handle().tab_stop(true),
             shelf_scroll: ScrollHandle::new(),
@@ -264,6 +269,12 @@ impl MessageBox {
         }
     }
 
+    /// Cmd+Return asks for a place in the queue, also while the button shows Stop.
+    /// Otherwise it does the same as Return.
+    pub fn set_queue(&mut self, queue: bool) {
+        self.queue = queue;
+    }
+
     /// Keeps a restored draft readable while the caller checks an earlier send.
     pub fn hold_for_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         lock(&self.text, window, cx);
@@ -313,11 +324,16 @@ impl MessageBox {
             && self.can_send(cx)
             && !matches!(self.layout, Layout::Task(_))
         {
-            lock(&self.text, window, cx);
-            self.focus_handle(cx).focus(window, cx);
-            cx.emit(MessageEvent::Send(self.draft(cx)));
-            cx.notify();
+            let draft = self.hand_over(window, cx);
+            cx.emit(MessageEvent::Send(draft));
         }
+    }
+
+    fn hand_over(&self, window: &mut Window, cx: &mut Context<Self>) -> Draft {
+        lock(&self.text, window, cx);
+        self.focus_handle(cx).focus(window, cx);
+        cx.notify();
+        self.draft(cx)
     }
 
     fn enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
@@ -333,13 +349,21 @@ impl MessageBox {
     }
 
     fn return_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.keystroke.modifiers;
+        let command = modifiers == Modifiers::command();
         if event.keystroke.key == "enter"
-            && !event.keystroke.modifiers.modified()
+            && (command || !modifiers.modified())
             && self.focus_handle(cx).is_focused(window)
         {
             cx.stop_propagation();
-            if !event.is_held && !self.text.read(cx).is_composing() {
+            if event.is_held || self.text.read(cx).is_composing() {
+                return;
+            }
+            if !command || !self.queue {
                 self.send(window, cx);
+            } else if self.can_send(cx) {
+                let draft = self.hand_over(window, cx);
+                cx.emit(MessageEvent::Queue(draft));
             }
         }
     }
@@ -355,6 +379,9 @@ impl MessageBox {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
+        if !self.attachments_enabled {
+            return;
+        }
         let before = self.attachments.len();
         let mut has_paths = false;
         let mut has_text = false;
@@ -975,6 +1002,75 @@ mod tests {
         let sent = test.sent();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].text, "Keep this draft.\n\n\n\nKeep this too.");
+    }
+
+    #[test]
+    fn command_return_queues_once_and_only_while_the_caller_has_a_queue() {
+        let mut test = Fixture::new(770., |_| Layout::Conversation);
+        let queued = |test: &Fixture| -> Vec<String> {
+            let events = test.events.borrow();
+            let drafts = events.iter().filter_map(|event| match event {
+                MessageEvent::Queue(draft) => Some(draft.text.clone()),
+                _ => None,
+            });
+            drafts.collect()
+        };
+        test.update(|message, _, window, cx| {
+            message.update(cx, |message, cx| {
+                message.set_primary_action(PrimaryAction::Stop, false, cx);
+                message.set_queue(true);
+            });
+            window.click("message", cx);
+            window.press("cmd-enter", cx);
+            window.input("Later.", cx);
+            window.press("enter", cx);
+            window.key_down("cmd-enter", false, cx);
+        });
+        assert_eq!(queued(&test), ["Later."]);
+        // The machine answers and the agent gets ready while the keys are still down.
+        test.update(|message, _, window, cx| {
+            window.key_down("cmd-enter", true, cx);
+            message.update(cx, |message, cx| message.sent(window, cx));
+            window.input("Next.", cx);
+            window.key_down("cmd-enter", true, cx);
+            message.update(cx, |message, cx| {
+                message.set_primary_action(PrimaryAction::Send, true, cx);
+                message.set_queue(false);
+            });
+            window.key_down("cmd-enter", true, cx);
+            window.key_up("cmd-enter", cx);
+            assert_eq!(message.read(cx).draft(cx).text, "Next.");
+        });
+        assert_eq!(queued(&test).len(), 1);
+        assert!(test.sent().is_empty());
+
+        // Without a queue it does the same as Return, and a modifier more does nothing.
+        test.update(|_, _, window, cx| {
+            window.press("cmd-shift-enter", cx);
+            window.press("cmd-enter", cx);
+        });
+        assert_eq!(queued(&test).len(), 1);
+        assert_eq!(test.sent().len(), 1);
+        assert_eq!(test.sent()[0].text, "Next.");
+    }
+
+    #[test]
+    fn a_pasted_picture_is_refused_while_files_cannot_be_attached() {
+        let mut test = Fixture::new(770., |_| Layout::Conversation);
+        test.update(|message, _, window, cx| {
+            message.update(cx, |message, cx| message.set_attachments_enabled(false, cx));
+            window.click("message", cx);
+            for entries in [
+                vec![image([1, 2, 3]).into()],
+                vec![image([1, 2, 3]).into(), "Caption".to_owned().into()],
+            ] {
+                cx.write_to_clipboard(ClipboardItem { entries });
+                window.press("cmd-v", cx);
+            }
+            let draft = message.read(cx).draft(cx);
+            assert_eq!(draft.text, "Caption");
+            assert!(draft.attachments.is_empty());
+        });
     }
 
     #[test]

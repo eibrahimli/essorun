@@ -39,6 +39,8 @@ fn draft_memory(other: Vec<Tab>) -> (Memory, DraftKey) {
         text: "Keep my first message".into(),
         attempt: None,
         not_sent: false,
+        files: Vec::new(),
+        queue: false,
     });
     (memory, key)
 }
@@ -60,6 +62,8 @@ fn offline_empty_page_and_automatic_retry_keep_the_draft_and_tabs() {
         text: "Keep my closed draft".into(),
         attempt: None,
         not_sent: true,
+        files: Vec::new(),
+        queue: false,
     });
     let unsent = format!("unsent-{}", Tab::NewSession(closed_id).element_name());
     let original = memory.tabs.clone();
