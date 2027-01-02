@@ -12,7 +12,7 @@ pub const COMPUTER_CONNECTIONS: usize = 32;
 pub const PHONE_CONNECTIONS: usize = 16;
 pub const UNKNOWN: usize = 16;
 pub const UNKNOWN_PER_ADDRESS: usize = 4;
-pub const UNKNOWN_PER_PRIVATE_PREFIX: usize = UNKNOWN - UNKNOWN_PER_ADDRESS;
+pub const UNKNOWN_PER_PREFIX: usize = UNKNOWN - UNKNOWN_PER_ADDRESS;
 /// Allow more than two missed heartbeats while letting a client that slept
 /// replace a dead socket before the normal idle timeout.
 pub const REPLACE_AFTER: Duration = essorun_connection::limits::IDLE.saturating_sub(
@@ -167,21 +167,74 @@ pub const CHANGE_WINDOW: Duration = Duration::from_secs(60);
 pub const LINK_ROWS: usize = 32;
 /// Match the number of links a core device sends in one catch-up batch.
 pub const CATCH_UP_LINKS: usize = 100;
-/// Give smaller control messages room alongside one large command.
-pub const CONTROL_BYTES: usize = essorun_connection::limits::COMMAND + 32 * 1024;
+/// Large messages wait in two rooms, one for each direction. A key that fills
+/// its share, or many that fill a whole common room, must not stop the others.
+/// So each key first uses a small part of its own. Only known connections get
+/// here, at most 64, and somebody with an open start code. So the own parts need
+/// no other limit, and no key loses its part when a phone adds more keys.
+///
+/// The service has 512 MiB. This is the most that can be there at once, in MiB:
+///
+/// | What | Most |
+/// | --- | ---: |
+/// | Way in, own parts: 64 keys with 1.5 | 96 |
+/// | Way in, common room | 32 |
+/// | Way out, own parts: 64 keys with 0.25 | 16 |
+/// | Way out, common room | 64 |
+/// | Bodies of up to 64 KiB, one for each of 64 connections | 4 |
+/// | Short replies, 17 of 2 KiB for each connection | 2 |
+/// | Overhead of 512 waiting messages for each connection | 8 |
+/// | 2048 marks for news, about 150 bytes each, for each connection | 19 |
+/// | TLS and tasks, about 45 KiB for each of 684 connections | 30 |
+/// | Membership: the list of up to 12, a changed copy, its bytes to save | 48 |
+/// | SQLite, and one page that is read and copied | 12 |
+/// | Kernel, 64 known connections with 128 KiB each way | 16 |
+/// | Kernel, 128 KiB that each of 620 strangers sent and nobody read | 78 |
+/// | The program itself | 10 |
+/// | Sum | 435 |
+///
+/// A restore ends all known connections first. Its six lists of up to 12 MiB
+/// fit into what the two rooms leave. Not in the sum: free memory that the
+/// allocator keeps, and callers that the server has not accepted yet.
+pub const MEMBER_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// One file piece of the tool (1.4 MB as base64) or one page of copies.
+pub const OWN_BODY_BYTES: usize = 3 * 512 * 1024;
+/// One message of the largest size.
+pub const MEMBER_BYTES_PER_SIGNER: usize = essorun_connection::limits::COMMAND;
+pub const OUTGOING_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// The device list, an inventory, and the answers to ordinary commands.
+pub const OWN_OUTGOING_BYTES: usize = 256 * 1024;
+/// One full forwarded answer and one full reply page, including their framing.
+pub const OUTGOING_BYTES_PER_SIGNER: usize =
+    essorun_connection::limits::COMMAND + essorun_connection::limits::DATA + 8;
+pub const UNGUARDED_BODY_BYTES: usize = 64 * 1024;
+pub const UNGUARDED_OUTGOING_BYTES: usize = 2 * 1024;
+/// A large body waits this long for room in all.
+pub const LARGE_BODY_WAIT: Duration = Duration::from_secs(20);
+/// No message holds its room longer, in both directions. A command and its
+/// route live ten minutes at most, and the largest entry of 4 MiB needs about
+/// nine at 8 KiB/s. Smaller messages have a shorter time, see `frame_time`.
+pub const LARGE_BODY_LIFE: Duration = Duration::from_secs(10 * 60);
+/// The system doubles this for its own overhead and then never goes above it.
+/// Without it, each connection can grow to 10 MiB. It also keeps a slow line
+/// moving in small steps: a write goes on when a third of the buffer is free,
+/// and that has to happen within `PROGRESS`.
+pub const SOCKET_BUFFER: u32 = 64 * 1024;
+pub const NEWS_MARKS_PER_PEER: usize = 2048;
 /// Keep replies and route closures deliverable even when forwarding is full.
 pub const REPLY_FRAMES: usize = 16;
 /// Allow one large reply and leave space for short replies.
 pub const REPLY_BYTES: usize = essorun_connection::limits::DATA + 4096;
-/// Bound the overhead of many small messages for one reader.
-pub const WAITING_FRAMES: usize = 32;
 /// Limit outstanding commands from one device to one machine without storing
 /// their bodies. A machine that is off does not use up the places of others.
 pub const COMMANDS_PER_DEVICE: usize = 8;
-/// A live command must leave the server promptly.
-pub const COMMAND_LIFE: Duration = Duration::from_secs(30);
-/// Leave room for SQLite to write locked entries and its journal.
-pub const DISK_FLOOR: u64 = 24 * 1024 * 1024;
+/// Every other device can have all its commands wait for one machine. The bytes
+/// count for the sender, so this bounds only the overhead.
+pub const WAITING_FRAMES: usize = KNOWN_CONNECTIONS * COMMANDS_PER_DEVICE;
+/// Leave up to one GiB for the rest of the system, including on small disks.
+pub fn disk_floor(total: u64) -> u64 {
+    (total / 20).min(1024 * 1024 * 1024)
+}
 /// The WAL still needs physical space for new bytes and index pages.
 pub const WAL_ROOM: u64 = 1024 * 1024;
 /// Retry a listener after temporary resource exhaustion.
@@ -190,7 +243,8 @@ pub const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 pub const LISTENERS: usize = 4;
 /// Look again for an address that is not there yet.
 pub const LISTEN_RETRY: Duration = Duration::from_secs(3);
-/// This allocated file can be freed for membership writes in an emergency.
+/// This allocated file can be freed for membership writes in an emergency. The
+/// server makes it when twice as much is free.
 pub const DISK_RESERVE: u64 = 8 * 1024 * 1024;
 /// Give back only this much for one change, so that the next ones find some too.
 pub const RESERVE_PIECE: u64 = 1024 * 1024;
@@ -204,6 +258,8 @@ pub const COPY_WAL_LIMIT: u64 = 16 * 1024 * 1024;
 pub const DELETE_BATCH: usize = 1000;
 /// Large entries end a batch sooner.
 pub const DELETE_BYTES: u64 = 16 * 1024 * 1024;
+/// Keep all accepted notes, but bound notes for sessions we never saw.
+pub const UNSEEN_DELETIONS_PER_MACHINE: i64 = 10_000;
 pub const CLEANUP_PAUSE: Duration = Duration::from_millis(10);
 /// Retry a pending deletion once space or the checkpoint becomes available.
 pub const CLEANUP_RETRY: Duration = Duration::from_secs(1);

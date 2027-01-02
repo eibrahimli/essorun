@@ -32,6 +32,11 @@ all of it.
 A deleted locked copy can stay in unused parts of the database file until
 those parts are written over.
 
+The server stops growing its session storage when free disk space drops below
+1 GiB or 5% of the filesystem, whichever is smaller. It also puts 8 MiB aside for
+changes to the device list. It does this when it starts and when it saves a copy.
+If less than 16 MiB are free at that moment, it cannot put them aside.
+
 ## Server names
 
 The full server line lets your device check the server's key, even if the name lookup changes.
@@ -89,8 +94,9 @@ If `sudo` does not find `essorun-server` later, use the full path of the program
 
 The service can write only to its own folder and to temporary files that nobody
 else sees. It cannot see home folders, devices or other programs. It cannot get
-new rights. It has a limit for memory and for tasks. After a crash it starts
-again. Only for a port below 1024 it gets one right: to open such a port.
+new rights. The service has a 512 MiB memory limit and a limit on tasks. After a
+crash it starts again. Only for a port below 1024 it gets one right: to open such
+a port.
 
 ### Several addresses
 
@@ -196,8 +202,10 @@ places. Paired devices also have 48 shared login places for reconnecting
 after a key change. A computer that was off during the change can use the
 new line if those places are full. A machine can use `essorun move` to take
 the line and keep its pairing. A removed device
-keeps the door key it received. Change it with `essorun-server new-door-key`
-after a theft.
+keeps the door key it received. After a theft, use a computer to remove the
+device first. Then change the door key with `essorun-server new-door-key`.
+Both key commands leave the device list as it is. Devices still on the list
+receive the new door key when they sign in.
 
 After two seconds of silence the server sends an upgrade greeting only to
 clients with private source addresses. A TLS first message has up to five
@@ -212,16 +220,42 @@ four attempts per second. Across groups it opens up to 64 per second. It keeps
 two credits for groups with no waiting login.
 
 The shared login pool for callers with a valid token counts private IPv6 addresses separately, including unique
-local and link-local addresses. One private IPv6 /64 can use up to 12 of the
-16 shared places. Global IPv6 addresses count by /64. An IPv4 address
+local and link-local addresses. One private IPv6 /64 or global IPv6 /48 can use
+up to 12 of the 16 shared places. Each global IPv6 /64 can use up to four.
+An IPv4 address
 written inside IPv6 counts as IPv4. A crowded group can lose a place to a
 newcomer, even during the short time normally allowed for signing in. A flood
 can still fill the network or keep a client from signing in, especially when
 the flood and the client share an address. In a simulation, 1,000 unrelated IPv4 addresses at 4,000 attempts per
 second kept out newcomers even though none had a door key.
 
-Connections and messages have rate limits. An unfinished message has a time
-limit based on its size. Strangers can stay for up to three minutes on their
+Connections and messages have rate limits. Large messages also need room in the
+memory of the server. So a stolen device that is still in the list cannot use it
+all up, and cannot shut out your other devices while you remove it:
+
+| | On the way in | On the way out |
+| --- | --- | --- |
+| Needs room | From 64 KiB | From 2 KiB, and every command and answer |
+| Only for this device or machine | 1.5 MiB | 256 KiB |
+| Shared by all | 32 MiB | 64 MiB |
+| The most of it for one device or machine | 16 MiB | 20 MiB |
+
+On the way in, a message waits up to 20 seconds for room. Then the connection
+closes. On the way out, a command counts for the device that sends it, and all
+else for the one that reads it. If the shared room is full, the sender hears that
+the server is busy, and the command did not run. A machine keeps its answer and
+tries again. A device that already holds all it may have loses its connection
+when another answer comes for it.
+
+A message that moves has 20 seconds plus its time at 8 KiB/s, and ten minutes at
+most. It ends earlier if nothing moves for 20 seconds. Messages behind it wait
+without a time limit of their own. A machine does not run a command that arrives
+after the time that its device gave it, and says so.
+
+The system keeps at most 128 KiB in each direction for a connection. On a line
+with a long delay, this limits the speed of one connection.
+
+Strangers can stay for up to three minutes on their
 own. A start proposal, a staged restore or an accepted pairing offer can
 extend that time. A new machine or computer waits on a stranger connection.
 If that connection breaks, it tries again after at most five seconds.
@@ -302,8 +336,9 @@ when you restore the database.
 If you run an older server version, stop the server before making a backup.
 
 To bring a backup back, stop the server first. Then move `server.db`,
-`server.db-wal` and `server.db-shm` out of the folder together, and only then put
-the backup there as `server.db`. The last two are often still there after a stop.
+`server.db-wal`, `server.db-shm` and `server.db-journal` out of the folder
+together, and only then put the backup there as `server.db`. The side files
+may be missing.
 An old `server.db-wal` beside a restored database **brings back the newer list and
 can damage the database**.
 
@@ -328,13 +363,15 @@ Replace the key again before sharing a line from the restored folder.
 For an older database, start with `run --restore` to keep access closed until
 you approve the list. If the marker also blocks the network, resolve the key
 first and get the line with `essorun-server address`. If the server is already
-running, `restore` closes access and waits for a signed list to review.
+running, `restore` closes access and waits for a signed list to review. The
+command-line tool sends no list to `restore`. Use the new start below to reopen
+the server with the tool.
 
 If you [installed](#install) the server, bring a backup back like this. If a
 command fails, stop and fix the error before going on.
 
 1. Stop the service and move the old database to a new folder. The command
-   prints the folder. The WAL and SHM files may be missing.
+   prints the folder. The WAL, SHM and journal files may be missing.
 
    ```
    sudo sh -ec '
@@ -343,7 +380,7 @@ command fails, stop and fix the error before going on.
        printf "Keeping the old database in %s\n" "$old"
        cd /var/lib/essorun-server
        mv server.db "$old/"
-       for file in server.db-wal server.db-shm; do
+       for file in server.db-wal server.db-shm server.db-journal; do
            if [ -e "$file" ] || [ -L "$file" ]; then
                mv "$file" "$old/"
            fi

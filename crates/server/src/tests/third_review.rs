@@ -131,6 +131,40 @@ async fn members_fixture() {
     assert_eq!(left(), crate::limits::DISK_RESERVE);
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn a_disk_without_much_space_still_gets_the_reserve() {
+    in_small_disk("200000000", "tests::third_review::reserve_fixture");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "runs on a private tmpfs"]
+fn reserve_fixture() {
+    const LEFT: u64 = 18_000_000;
+    check_disk(200_000_000);
+    // Less than the floor for copies and the reserve together.
+    assert!(LEFT < crate::limits::disk_floor(200_000_000) + crate::limits::DISK_RESERVE);
+    let mut other = fs::File::create("/tmp/fill").unwrap();
+    let data = vec![1; 64 * 1024];
+    while nix::sys::statvfs::statvfs("/tmp")
+        .unwrap()
+        .blocks_available()
+        * 4096
+        > LEFT
+    {
+        other.write_all(&data).unwrap();
+    }
+    let folder = private_folder();
+    drop(crate::Db::open(folder.path()).unwrap());
+    let reserve = fs::metadata(folder.path().join("reserve")).unwrap();
+    assert_eq!(reserve.len(), crate::limits::DISK_RESERVE);
+    // Now there is not enough for a second one.
+    let folder = private_folder();
+    drop(crate::Db::open(folder.path()).unwrap());
+    assert!(!folder.path().join("reserve").exists());
+}
+
 #[tokio::test]
 async fn a_machine_that_is_off_blocks_no_commands_to_the_others() {
     let mut s = setup().await;

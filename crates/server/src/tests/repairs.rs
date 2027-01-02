@@ -30,7 +30,7 @@ fn with_copy(change: &Change, by: &SigningKey, copy: &[u8]) -> Vec<u8> {
     out
 }
 
-fn joined(members: &Members, person: &Person) -> DeviceList {
+pub(super) fn joined(members: &Members, person: &Person) -> DeviceList {
     let code = PairingCode::random();
     let welcome =
         essorun_core::pairing::Welcome::lock(&members.list, &code, &person.known).unwrap();
