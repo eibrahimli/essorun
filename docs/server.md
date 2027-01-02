@@ -33,8 +33,9 @@ A deleted locked copy can stay in unused parts of the database file until
 those parts are written over.
 
 The server stops growing its session storage when free disk space drops below
-1 GiB or 5% of the filesystem, whichever is smaller, and keeps room for changes
-to the device list.
+1 GiB or 5% of the filesystem, whichever is smaller. It also puts 8 MiB aside for
+changes to the device list. It does this when it starts and when it saves a copy.
+If less than 16 MiB are free at that moment, it cannot put them aside.
 
 ## Server names
 
@@ -228,17 +229,31 @@ can still fill the network or keep a client from signing in, especially when
 the flood and the client share an address. In a simulation, 1,000 unrelated IPv4 addresses at 4,000 attempts per
 second kept out newcomers even though none had a door key.
 
-Connections and messages have rate limits. An unfinished message has a time
-limit based on its size. Bodies of up to 64 KiB from signed-in members can read
-without waiting for the large-message budget. Each signer can hold or wait for
-up to two larger bodies. They share 64 MiB and wait in order for up to
-20 seconds in all, including time waiting for their signer's two places.
-After a read gets room, it has 20 seconds plus time for the message at 8 KiB/s.
-Outgoing large messages share another 64 MiB. One reader can hold up to the
-size of one full command and a reply page. A large page request can
-get a busy reply when room runs out. A queued large frame or command has
-30 seconds to start writing. The connection closes when a read, queue or
-write runs out of time.
+Connections and messages have rate limits. Large messages also need room in the
+memory of the server. So a stolen device that is still in the list cannot use it
+all up, and cannot shut out your other devices while you remove it:
+
+| | On the way in | On the way out |
+| --- | --- | --- |
+| Needs room | From 64 KiB | From 2 KiB, and every command and answer |
+| Only for this device or machine | 1.5 MiB | 256 KiB |
+| Shared by all | 32 MiB | 64 MiB |
+| The most of it for one device or machine | 16 MiB | 20 MiB |
+
+On the way in, a message waits up to 20 seconds for room. Then the connection
+closes. On the way out, a command counts for the device that sends it, and all
+else for the one that reads it. If the shared room is full, the sender hears that
+the server is busy, and the command did not run. A machine keeps its answer and
+tries again. A device that already holds all it may have loses its connection
+when another answer comes for it.
+
+A message that moves has 20 seconds plus its time at 8 KiB/s, and ten minutes at
+most. It ends earlier if nothing moves for 20 seconds. Messages behind it wait
+without a time limit of their own. A machine does not run a command that arrives
+after the time that its device gave it, and says so.
+
+The system keeps at most 128 KiB in each direction for a connection. On a line
+with a long delay, this limits the speed of one connection.
 
 Strangers can stay for up to three minutes on their
 own. A start proposal, a staged restore or an accepted pairing offer can

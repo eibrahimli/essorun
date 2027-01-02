@@ -347,7 +347,8 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             &mut self.body_read,
             &mut self.progress,
             limits::PROGRESS,
-            reply_by.filter(|_| !kind.is_reply()),
+            // A body that moves may take longer than the wait for a reply.
+            None,
             frame_by,
         )
         .await?;

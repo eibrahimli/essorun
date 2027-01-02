@@ -38,6 +38,14 @@ const SPLIT: &str = "The server has more of it than this machine recorded sendin
     after restoring a backup. Pair this machine again to copy all of it.";
 const SHORTENED: &str = "This was shortened for the server copy. The full text is on the machine.";
 
+/// A deletion that the server refused.
+struct Retry {
+    at: Instant,
+    /// It doubles each time, so that many of them do not keep the server busy.
+    pause: Duration,
+    warning: String,
+}
+
 pub(super) struct Copies {
     /// What the server has.
     server: BTreeMap<Id, CopyHead>,
@@ -59,7 +67,7 @@ pub(super) struct Copies {
     /// does not work has its own, so that neither stops the other.
     pause: Instant,
     problem: Option<String>,
-    delete_retries: BTreeMap<Id, (Instant, String)>,
+    delete_retries: BTreeMap<Id, Retry>,
     /// Alternate when both queues have work that is due.
     last_was_deletion: bool,
 }
@@ -109,7 +117,7 @@ impl Copies {
                 self.delete_retries
                     .values()
                     .next()
-                    .map(|(_, warning)| warning)
+                    .map(|retry| &retry.warning)
             })
             .or(self.stopped.values().next())
             .cloned()
@@ -155,8 +163,14 @@ impl Copies {
                 Ok(()) => true,
                 Err(error) if error.ends_connection() => return Err(error),
                 Err(error) => {
-                    self.delete_retries
-                        .insert(id, (Instant::now() + PAUSE, behind(&error)));
+                    let before = self.delete_retries.get(&id);
+                    let pause = before.map_or(PAUSE, |retry| (retry.pause * 2).min(FULL_LOOK));
+                    let retry = Retry {
+                        at: Instant::now() + pause,
+                        pause,
+                        warning: behind(&error),
+                    };
+                    self.delete_retries.insert(id, retry);
                     false
                 }
             }
@@ -189,7 +203,7 @@ impl Copies {
             .or_else(|| {
                 self.delete_retries
                     .iter()
-                    .map(|(id, (at, _))| (id, *at))
+                    .map(|(id, retry)| (id, retry.at))
                     .min_by_key(|(_, at)| *at)
             })
     }

@@ -39,7 +39,7 @@ use crate::{
     db::Db,
     limits,
     locked::{Identity, UsedDoors},
-    peers::{FrameMemory, Outbox, SendError},
+    peers::{FrameMemory, Full, Outbox, Room},
 };
 
 pub(crate) use first::FirstPlace;
@@ -928,7 +928,8 @@ impl Service {
         };
         match peer.out.send(frame, bulk) {
             Ok(()) => true,
-            Err(SendError::SharedFull) if retryable_reply => {
+            // The peer asked for this itself, and it hurts nobody else.
+            Err(Full::Room | Full::Share) if retryable_reply => {
                 self.send(id, Frame::problem(Problem::Busy))
             }
             Err(_) => {
@@ -970,10 +971,7 @@ impl Service {
         let expired: Vec<_> = self
             .peers
             .iter()
-            .filter(|&(&id, peer)| {
-                peer.out.expired(now)
-                    || (!peer.access.known() && now >= self.stranger_until(id, peer))
-            })
+            .filter(|&(&id, peer)| !peer.access.known() && now >= self.stranger_until(id, peer))
             .map(|(&id, _)| id)
             .collect();
         for id in expired {
@@ -1281,22 +1279,6 @@ mod tests {
         assert!(!service.send(id, page));
         assert!(!service.peers.contains_key(&id));
         assert_eq!(reply(), None);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn maintenance_closes_a_peer_whose_queued_frame_never_started() {
-        let area = tempfile::tempdir().unwrap();
-        let mut service = Service::load(Db::open(area.path()).unwrap()).unwrap();
-        let (id, _) = service.accept([10, 0, 0, 1].into()).unwrap();
-        let (out, _reply) = Outbox::recorded();
-        service
-            .attach(id, SigningKey::random().signer(), out)
-            .unwrap();
-        let page = Frame::new(Kind::Data, vec![0; limits::UNGUARDED_OUTGOING_BYTES]);
-        assert!(service.send(id, page));
-        tokio::time::advance(limits::OUTGOING_WAIT).await;
-        service.maintain().unwrap();
-        assert!(!service.peers.contains_key(&id));
     }
 
     #[tokio::test(start_paused = true)]

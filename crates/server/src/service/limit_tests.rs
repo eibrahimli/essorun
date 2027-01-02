@@ -97,14 +97,14 @@ fn a_command_refused_for_outgoing_space_has_no_route() {
 
     let (_folder, mut service, [owner, machine, ..], keys, list) = setup();
     let (writer, _) = service.accept(group(1)).unwrap();
-    let (out, _machine_reply) = Outbox::recorded_with_room(0);
+    let (out, _machine_reply) = Outbox::recorded();
     let Access::Machine(to) = service.attach(writer, machine, out).unwrap() else {
         panic!("the machine is listed");
     };
     let head = service.head();
     service.peers.get_mut(&writer).unwrap().confirmed = head;
     let (device, _) = service.accept(group(2)).unwrap();
-    let (out, mut reply) = Outbox::recorded();
+    let (out, mut reply) = Outbox::recorded_with_room(0);
     service.attach(device, owner, out).unwrap();
     let order = Command {
         id: Id::random(),
@@ -125,6 +125,128 @@ fn a_command_refused_for_outgoing_space_has_no_route() {
     assert_eq!(reply(), Some(Frame::problem(Problem::Busy)));
     assert!(service.routes.is_empty());
     assert!(service.peers.contains_key(&writer));
+}
+
+/// One phone with two connections, the owner and a machine share the real rooms.
+struct Crowd {
+    _folder: tempfile::TempDir,
+    service: Service,
+    machine: u64,
+    phone: u64,
+    owner: u64,
+    /// The phone and the owner each wait for an answer.
+    routes: [Vec<u8>; 2],
+    held: Outbox,
+}
+
+type Replies = Box<dyn FnMut() -> Option<Frame>>;
+
+/// The order of the replies is machine, phone and owner.
+fn with_a_full_phone() -> (Crowd, [Replies; 3]) {
+    let (folder, mut service, signers, ..) = setup();
+    let [owner, machine, phone, ..] = signers;
+    let memory = service.frame_memory.clone();
+    let mut replies: Vec<Replies> = Vec::new();
+    let mut ids = Vec::new();
+    for (host, signer) in [(1, machine), (2, phone), (3, owner)] {
+        let (id, _) = service.accept(group(host)).unwrap();
+        let (out, reply) = memory.recorded(signer);
+        service.attach(id, signer, out).unwrap();
+        ids.push(id);
+        replies.push(Box::new(reply));
+    }
+    let Access::Machine(to) = service.peers[&ids[0]].access.clone() else {
+        panic!("the machine is listed");
+    };
+    service.peers.get_mut(&ids[0]).unwrap().confirmed = service.head();
+    for reply in &mut replies {
+        while reply().is_some() {}
+    }
+    let order = [&[1], to.as_str().as_bytes(), &[1; 60]].concat();
+    let routes = [1, 2].map(|who| {
+        let order = Frame::new(Kind::Command, order.clone());
+        assert!(service.handle(ids[who], order));
+        let reply = replies[who]().unwrap();
+        assert_eq!(reply.kind, Kind::Ok);
+        reply.body
+    });
+    while replies[0]().is_some() {}
+    // The phone has answers on another connection that it does not read.
+    let (held, unread) = memory.recorded(phone);
+    std::mem::forget(unread);
+    let largest = wire::COMMAND + 4;
+    for size in [
+        largest,
+        limits::OUTGOING_BYTES_PER_SIGNER - largest,
+        limits::OWN_OUTGOING_BYTES,
+    ] {
+        let answer = Frame::new(Kind::ForwardAnswer, vec![1; size - 5]);
+        held.send(answer, false).unwrap();
+    }
+    // It cannot order more now, and that is no harm to anybody.
+    assert!(service.handle(ids[1], Frame::new(Kind::Command, order)));
+    assert_eq!(replies[1](), Some(Frame::problem(Problem::Busy)));
+    let full = Crowd {
+        _folder: folder,
+        service,
+        machine: ids[0],
+        phone: ids[1],
+        owner: ids[2],
+        routes,
+        held,
+    };
+    (full, replies.try_into().ok().unwrap())
+}
+
+impl Crowd {
+    fn answer(&mut self, route: &[u8], size: usize) {
+        let mut answer = route.to_vec();
+        answer.resize(size, 1);
+        let answer = Frame::new(Kind::Answer, answer);
+        assert!(self.service.handle(self.machine, answer));
+    }
+}
+
+#[test]
+fn a_device_with_a_full_share_is_cut_and_the_machine_hears_missing() {
+    let (mut s, [mut to_machine, _phone, _owner]) = with_a_full_phone();
+    let [phone, owner] = s.routes.clone();
+    s.answer(&phone, 6000);
+    assert_eq!(to_machine(), Some(Frame::problem(Problem::Missing)));
+    assert!(!s.service.peers.contains_key(&s.phone));
+    assert!(s.service.peers.contains_key(&s.machine));
+
+    s.answer(&owner, 6000);
+    assert_eq!(to_machine(), Some(Frame::empty(Kind::Ok)));
+    drop(s.held);
+}
+
+#[test]
+fn only_a_full_common_room_is_busy_and_the_same_answer_can_come_again() {
+    let (mut s, [mut to_machine, _phone, _owner]) = with_a_full_phone();
+    let [_, route] = s.routes.clone();
+    let memory = s.service.frame_memory.clone();
+    let mut others = Vec::new();
+    while let left @ 1.. = memory.left()[1] {
+        let (out, unread) = memory.recorded(essorun_core::keys::SigningKey::random().signer());
+        let size = left.min(wire::COMMAND + 4);
+        let answer = Frame::new(Kind::ForwardAnswer, vec![1; size - 5]);
+        out.send(answer, false).unwrap();
+        others.push((out, unread));
+    }
+    let large = limits::OWN_OUTGOING_BYTES + 1;
+    s.answer(&route, large);
+    assert_eq!(to_machine(), Some(Frame::problem(Problem::Busy)));
+    assert!(s.service.peers.contains_key(&s.owner));
+    let token: [u8; 16] = route[..].try_into().unwrap();
+    assert!(s.service.routes.contains_key(&token));
+
+    drop(others);
+    s.answer(&route, large);
+    assert_eq!(to_machine(), Some(Frame::empty(Kind::Ok)));
+    assert!(!s.service.routes.contains_key(&token));
+    s.answer(&route, large);
+    assert_eq!(to_machine(), Some(Frame::problem(Problem::Missing)));
 }
 
 #[test]

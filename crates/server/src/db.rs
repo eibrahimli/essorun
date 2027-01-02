@@ -439,8 +439,7 @@ impl Db {
         if left == limits::DISK_RESERVE {
             return;
         }
-        let (free, total) = self.disk_space().unwrap_or_default();
-        if free < limits::disk_floor(total) + limits::DISK_RESERVE {
+        if self.free().unwrap_or(0) < 2 * limits::DISK_RESERVE {
             return;
         }
         let result = (|| -> io::Result<()> {
