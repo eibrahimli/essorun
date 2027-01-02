@@ -62,6 +62,7 @@ impl Page for ProjectPage {
             }
             cx.notify();
         });
+        let settings = settings::Settings::new(&name, cx);
         Self {
             state,
             name,
@@ -73,7 +74,7 @@ impl Page for ProjectPage {
             pressed: false,
             show_all: false,
             show_archive: false,
-            settings: settings::Settings::new(cx),
+            settings,
             menu: cx.new(|cx| MenuState::new(cx)),
             menu_key: None,
             _updates: updates,

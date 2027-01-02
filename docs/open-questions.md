@@ -100,6 +100,7 @@ The [work with the real daemon](plans/mac-app.md#progress) needed some more thin
 - **Another problem than the agent**, such as a setup command that fails, has the title "The session could not start" and offers no other agent.
 - **Deleting while the agent works:** the window offers **Stop the agent**, and then asks again.
 - **When the Mac's own daemon stops** while the app is open, the tabs stay, and **Try again** connects at once.
+- **The settings of a project** show the command `essorun project change` with the name of the project, and say that the next session or run uses the change. The command `essorun project add` is there only when no machine has the project.
 - **After 30 seconds without an answer**, a message counts as not confirmed. **Try again** sends the same one, so it never arrives twice.
 
 These questions came up in the [plan for the Mac app](plans/mac-app.md), which says before which step each one needs an answer:
