@@ -883,6 +883,8 @@ mod tests {
             if folder.join("reader-stop").exists() {
                 break;
             }
+            // Leave the vault unlocked for at least one 25 ms lock retry.
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
 
