@@ -38,9 +38,21 @@ Install the agent's own command-line program on the machine that runs the daemon
 | --- | --- | --- | --- |
 | Codex | `codex` 0.179.0. Install the Essorun connector too | Run `codex login`. The connector uses the saved login | [Install](https://learn.chatgpt.com/docs/codex/cli), [sign in](https://learn.chatgpt.com/docs/auth) |
 | Claude Code | `claude` 2.1.327. Install the Essorun connector too | Sign in when Claude Code first opens. The connector uses the saved login | [Install and sign in](https://code.claude.com/docs/en/quickstart) |
-| OpenCode | `opencode` 2.6.7. Essorun uses its built-in connection | A free model worked without signing in. Essorun uses its own OpenCode database. How to sign in there is still open | [Install](https://opencode.ai/docs/) |
+| OpenCode | `opencode` 2.6.7. Essorun uses its built-in connection | A free model worked without signing in. For all others, [sign in once more for Essorun](#sign-in-to-opencode) | [Install](https://opencode.ai/docs/) |
 | Antigravity CLI | `agy` 1.6.4. Essorun uses its built-in connection | Sign in to Antigravity CLI. Essorun needs its two saved login files. A login saved only in the system keyring is unavailable to the daemon | [Install](https://antigravity.google/docs/getting-started/?app=antigravity&tab=cli), [sign in](https://antigravity.google/docs/install/) |
 | Gemini CLI | `gemini` 0.74.1. Essorun uses its built-in connection | Essorun looks for saved Google sign-in or Gemini API key settings. These have yet to be checked with a real model | [Install](https://geminicli.com/docs/get-started/installation/), [sign in](https://geminicli.com/docs/get-started/authentication/) |
+
+#### Sign in to OpenCode
+
+OpenCode keeps its logins and all conversations in one database, so Essorun [uses one of its own](decisions/0087-opencode-own-sign-in.md). Run this once on the machine of the daemon, and choose your provider:
+
+```
+E="$HOME/.local/share/essorun/private/agents/fenced/opencode"
+mkdir -p -m 700 "$E"
+XDG_DATA_HOME="$E/data" XDG_CONFIG_HOME="$E/config" XDG_STATE_HOME="$E/state" XDG_CACHE_HOME="$E/cache" opencode auth login --standalone
+```
+
+On a Mac, the first line is `E="$HOME/Library/Application Support/Essorun/private/agents/fenced/opencode"`. With `auth list` in the place of `auth login` you see what is signed in.
 
 ## Connect this machine to a server
 

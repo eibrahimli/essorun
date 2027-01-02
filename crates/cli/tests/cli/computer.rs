@@ -22,6 +22,8 @@ use nix::poll::{PollFd, PollFlags, poll};
 
 use crate::machine::{Machine, eventually};
 
+mod trouble;
+
 #[test]
 #[ignore = "the computer test starts this server process"]
 fn server_process() {
@@ -190,9 +192,13 @@ impl Relay {
         self.gate.store(kind as u8, Ordering::SeqCst);
     }
 
+    fn withheld(&self) -> bool {
+        self.gate.load(Ordering::SeqCst) == u8::MAX
+    }
+
     fn kill_after_reply(&self, tool: &mut Terminal) {
         eventually("the server answered the selected request", || {
-            (self.gate.load(Ordering::SeqCst) == u8::MAX).then_some(())
+            self.withheld().then_some(())
         });
         tool.tool.0.kill().unwrap();
         tool.finished(false);

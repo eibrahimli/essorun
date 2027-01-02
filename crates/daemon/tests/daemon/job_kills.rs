@@ -202,6 +202,83 @@ fn killed_while_it_is_checked_or_committed() {
 }
 
 #[test]
+fn killed_with_a_job_setup_or_check_still_running() {
+    use nix::{sys::stat::Mode, unistd::mkfifo};
+
+    for in_setup in [true, false] {
+        let machine = Machine::new();
+        let fifo = machine.home().join("hold-command");
+        mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        let pid_file = machine.home().join("command-pid");
+        let opened = machine.home().join("run-again");
+        // The first command makes a file and stops opening the FIFO. The
+        // replacement can finish once the test has authorised it.
+        let gate = format!(
+            "if [ ! -e '{}' ]; then echo $$ > '{}'; read one < '{}'; fi",
+            opened.display(),
+            pid_file.display(),
+            fifo.display()
+        );
+        let mut settings = machine.project_settings();
+        if in_setup {
+            settings.setup = Some(format!("echo from-setup > setup-output; {gate}"));
+        } else {
+            settings.check = Some(format!(
+                "input=$(cat result); \
+                 test \"$input\" = from-agent || {{ echo \"Check saw $input\"; exit 1; }}; \
+                 echo from-check > result; echo report > check-output; {gate}"
+            ));
+        }
+        let mut jobs = Jobs::with_project(machine, settings, json!({"look": 20}));
+        let steps = if in_setup { ONLY_WORK } else { WITH_CHECK };
+        let mut job = one_run(0, steps);
+        job.message = "write result from-agent".into();
+        jobs.add(&job);
+        jobs.run_now(&job);
+        let pid = eventually("the command reached its gate", || {
+            std::fs::read_to_string(&pid_file).ok()?.trim().parse().ok()
+        });
+        jobs.machine.wait_until_saved(pid);
+        assert_eq!(jobs.machine.messages().len(), usize::from(!in_setup));
+        jobs.machine.kill();
+        std::fs::write(opened, "").unwrap();
+        jobs.machine.start();
+
+        assert!(!alive(pid), "the previous command is still running");
+        let run = jobs.over(&job);
+        let messages = jobs.machine.messages();
+        if !in_setup && run.state == RunState::Failed {
+            // A restarted check can read what its first invocation left in the
+            // workspace. Even then the saved agent work must reach the commit.
+            assert_eq!(run.reason.as_deref(), Some("The check failed 3 times."));
+            let [_, first, second] = messages.as_slice() else {
+                panic!("expected the original task and two check retries: {messages:?}");
+            };
+            assert!(first.contains("Check saw from-check"), "{first}");
+            assert!(second.contains("Check saw from-check"), "{second}");
+        } else {
+            assert_eq!(run.state, good_end(&job), "{run:?}");
+            assert_eq!(messages.len(), 1, "{messages:?}");
+        }
+        assert_eq!(jobs.files(&run), ["result"]);
+        let branch = run.branch.as_deref().unwrap();
+        assert_eq!(
+            jobs.git(&["show", &format!("{branch}:result")]),
+            "from-agent"
+        );
+        assert_eq!(
+            jobs.git(&["rev-list", "--count", &format!("main..{branch}")]),
+            "1"
+        );
+        assert_eq!(messages[0], "write result from-agent");
+        assert_eq!(
+            messages.iter().filter(|text| *text == &job.message).count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn killed_between_work_pictures_and_saved_check_steps() {
     let check = "echo check > new; echo check > check-report; test -e repaired || { echo 'write repaired yes'; exit 1; }";
     let mut jobs = Jobs::new(Some(check), json!({}));

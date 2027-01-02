@@ -57,6 +57,9 @@ pub struct TestSettings {
     pub clock: Option<PathBuf>,
     /// The name of a [`point`]. `name:3` means the third time.
     pub die_at: Option<String>,
+    /// Stop the whole daemon at this point so the test can cut other processes
+    /// and connections before it restarts the daemon.
+    pub stop_at: Option<String>,
     /// The same, but there our own code has a fault.
     pub fault_at: Option<String>,
     pub full_disk_gate: Option<PathBuf>,
@@ -76,9 +79,9 @@ pub fn settings() -> Option<&'static TestSettings> {
     SETTINGS.get_or_init(read).as_ref()
 }
 
-/// Kills the daemon here with `kill -9`, or has a fault, when the test wants that.
+/// Injects a fault, stops or kills the daemon here when the test wants that.
 pub fn point(name: &str) {
-    static SEEN: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    static SEEN: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
     let Some(settings) = settings() else {
         return;
     };
@@ -89,6 +92,9 @@ pub fn point(name: &str) {
     };
     if is_now(&settings.fault_at, &SEEN[1]) {
         panic!("this fault belongs to a test, and its text is a secret-word");
+    }
+    if is_now(&settings.stop_at, &SEEN[2]) {
+        nix::sys::signal::kill(Pid::this(), Signal::SIGSTOP).expect("the daemon can stop itself");
     }
     if is_now(&settings.die_at, &SEEN[0]) {
         let me = nix::unistd::Pid::this();

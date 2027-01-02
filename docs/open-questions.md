@@ -10,6 +10,7 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - A session without a [worktree of its own](decisions/0057-new-worktree-checkbox.md) works next to the user's own changes. The [filters](decisions/0081-changed-files.md) select files. When the user and agent edit the same file, how can the app show only the lines the agent changed?
 - When the local main branch has commits that the remote one does not have, which one is the newest? Today a workspace starts from the local one, because nothing is missing in it. When both have their own commits, the remote one counts ([decision 0021](decisions/0021-newest-main-branch.md)).
 - How does the work of a normal session become a commit? A job [commits by itself](decisions/0016-job-results.md). In a normal session the user does it in the workspace for now. The [button can wait](decisions/0081-changed-files.md).
+- When the daemon ends in the middle of a job's check, the check starts again and sees the files that the first try left behind. This also happens when the daemon is stopped and started normally. A check that changes its own input can then fail although the work is good. The agent gets two more messages that ask it to correct good work. It may change that work, so the commit is not always right. After 3 failed checks the run ends as Failed, and a job that should open a pull request pushes nothing. `essorun job retry` fails too, because the leftovers are still there. Should Essorun put the agent's files back before the check starts again? The builder suggests yes, only after such an interruption.
 
 ## Safety
 
@@ -25,15 +26,8 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - Can the daemon's keys be protected while an agent runs with [Full access](security.md#full-access)?
 - Can the daemon's keys be protected from an agent in [its own terminal](security.md#terminals)?
 - Do the walls of Essorun hold in every [permission mode](ui.md#permission-modes)? The [step 7 trials](results/step-7-agents-and-modes.md#what-we-saw) covered some modes on Linux.
-- May commands of Antigravity CLI and Gemini CLI use the internet in **Ask for approval**?
 - Can Antigravity CLI offer **Approve for me** inside Essorun's sandbox? Its own sandbox needs Linux user namespaces. To offer the mode again, Essorun would need a way to start Antigravity's sandbox while keeping the workspace protections in place, and tests that show those protections hold for both the agent and its commands.
-- Should a phone be able to write to a session with **Full access** that a computer started? Today it cannot.
-- Should a session with **Full access** ask for confirmation before it starts, or is a warning enough?
 - Should a Mac always count as a computer for **Full access**, even when it has no computer keys?
-
-## Agents
-
-- Should a user sign in to OpenCode again in Essorun's folder, or should Essorun use the user's existing database with all its conversations?
 
 ## Relay
 
