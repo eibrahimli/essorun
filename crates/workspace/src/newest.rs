@@ -14,7 +14,7 @@ use std::{ffi::OsString, time::Duration};
 use crate::{
     Error, Project, Result, Source,
     address::{TARGET, Way, without_login},
-    git::{self, Git, Input, line, run_for},
+    git::{self, Git, line, run_for},
     publish::saved_destination,
     ref_lock,
 };
@@ -197,7 +197,7 @@ async fn fetch_with(
             command.env("GIT_SSH_COMMAND", ssh);
         }
         let left = end.saturating_duration_since(tokio::time::Instant::now());
-        let Some(answer) = run_for(left, command, Input::Nothing).await? else {
+        let Some(answer) = run_for(left, command, lock.input()).await? else {
             return Ok(Err(format!(
                 "the remote did not answer within {} seconds",
                 patience.as_secs()

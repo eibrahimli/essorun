@@ -6,23 +6,26 @@
 //! before our Git starts, and only this note shows that the file is ours.
 
 use std::{
-    fs,
-    io::ErrorKind,
+    fs::{self, File, Metadata},
+    io::{self, ErrorKind, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Duration,
 };
 
+use sha2::{Digest, Sha256};
+
 use crate::{
     Project, Result,
-    git::{Git, line},
+    git::{Git, Input, line},
 };
 
 /// Holds the new commit. It is in the folder that Git has for the workspace.
 const CHANGE: &str = "essorun-branch-change";
-/// Holds the name of the branch in which Git keeps what it fetches. It is in the Git
-/// folder of the project.
-const FETCH: &str = "essorun-fetch";
-/// After a fetch, Git holds the lock only for a moment.
+/// The beginning of the name of a note about a fetch. The branch in which Git keeps what
+/// it fetches follows, and a number. They are in the Git folder of the project.
+const FETCH: &str = "essorun-fetch-";
+/// Also the user's own Git can hold the lock, but normally only for a moment.
 const TOO_OLD: Duration = Duration::from_secs(5);
 
 /// Changes the branch of a workspace. `args` are for `git update-ref`. Nobody else may
@@ -63,42 +66,131 @@ pub fn clear(project: &Project, own: &Path, branch: &str) -> Result<()> {
     Ok(fs::remove_file(note)?)
 }
 
-/// The branch of the remote that Git fetches now. All of this is only a help, so an
-/// error does not stop the fetch.
+/// A fetch of one branch of the remote. All of this is only a help, so an error does not
+/// stop the fetch.
 pub struct Fetch {
-    note: PathBuf,
+    note: Option<Note>,
+    /// Those of earlier fetches of this branch that never came to their end.
+    cut_off: Vec<Note>,
+    /// Another fetch of this branch works, so the lock can belong to that one.
+    others_work: bool,
     lock: PathBuf,
-    /// An earlier fetch never came to its end, or another one works now.
-    may_be_cut_off: bool,
+    /// The lock of Git that was there at the beginning.
+    first: Option<Mark>,
+}
+
+/// Each fetch has its own one. The daemon and its Git lock the file together, so somebody
+/// else can lock it only when both have ended.
+struct Note {
+    file: File,
+    path: PathBuf,
 }
 
 impl Fetch {
     pub fn begin(git_folder: &Path, name: &str) -> Self {
-        let note = git_folder.join(FETCH);
-        let may_be_cut_off = fs::read_to_string(&note).is_ok_and(|last| last == name);
-        let _ = fs::write(&note, name);
+        let lock = git_folder.join(format!("{name}.lock"));
+        // Before the look at the notes. So the note of its owner was there already.
+        let first = Mark::of(&lock);
+        let hash = Sha256::digest(name);
+        let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        let start = format!("{FETCH}{hash}-");
+        let (mut cut_off, mut others_work) = (Vec::new(), false);
+        for entry in fs::read_dir(git_folder).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&start) {
+                match Note::take(entry.path()) {
+                    Ok(note) => cut_off.extend(note),
+                    Err(_) => others_work = true,
+                }
+            }
+        }
         Self {
-            note,
-            lock: git_folder.join(format!("{name}.lock")),
-            may_be_cut_off,
+            note: Note::new(git_folder, &start, name).ok(),
+            cut_off,
+            others_work,
+            lock,
+            first,
         }
     }
 
-    /// Call this when Git says that somebody holds the lock. We do not know which
-    /// commit the killed Git wanted to write, so the age has to show that it is dead.
+    /// What our Git has to read. It reads nothing, but it keeps the note locked with this.
+    pub fn input(&self) -> Input {
+        let file = self.note.as_ref().map(|note| note.file.try_clone());
+        file.and_then(Result::ok)
+            .map_or(Input::Nothing, Input::File)
+    }
+
+    /// Call this when Git says that somebody holds the lock. Removes it only when it can be
+    /// from a fetch that was cut off.
     pub fn clear(&self) {
-        let held = self.lock.metadata().and_then(|data| data.modified());
-        let age = held.ok().and_then(|since| since.elapsed().ok());
-        if self.may_be_cut_off && age.is_some_and(|age| age >= TOO_OLD) {
+        let age = |data: Metadata| data.modified().ok()?.elapsed().ok();
+        let age = self.lock.symlink_metadata().ok().and_then(age);
+        if !self.cut_off.is_empty()
+            && !self.others_work
+            && age.is_some_and(|age| age >= TOO_OLD)
+            && Mark::of(&self.lock) == self.first
+        {
             let _ = fs::remove_file(&self.lock);
         }
     }
 
-    /// Git has answered. The note stays as long as the old lock is there.
+    /// Git has answered. The old notes stay as long as the old lock is there.
     pub fn end(self) {
-        if !(self.may_be_cut_off && self.lock.exists()) {
-            let _ = fs::remove_file(self.note);
+        let mut done: Vec<_> = self.note.into_iter().collect();
+        if self.first.is_none() || Mark::of(&self.lock) != self.first {
+            done.extend(self.cut_off);
         }
+        for note in done {
+            let _ = fs::remove_file(note.path);
+        }
+    }
+}
+
+impl Note {
+    /// It has a text before Git starts.
+    fn new(git_folder: &Path, start: &str, name: &str) -> io::Result<Self> {
+        let mut number = 0;
+        loop {
+            let path = git_folder.join(format!("{start}{number}"));
+            let mut options = File::options();
+            match options.read(true).write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    file.lock()?;
+                    file.write_all(name.as_bytes())?;
+                    return Ok(Self { file, path });
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => number += 1,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Fails when its fetch still works. `None` when that has ended well, or has not
+    /// started Git yet.
+    fn take(path: PathBuf) -> io::Result<Option<Self>> {
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        file.try_lock()?;
+        let data = file.metadata()?;
+        Ok((data.nlink() > 0 && data.len() > 0).then_some(Self { file, path }))
+    }
+}
+
+/// Another file in the same place has another one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Mark(u64, u64, i64, i64);
+
+impl Mark {
+    fn of(path: &Path) -> Option<Self> {
+        let data = path.symlink_metadata().ok()?;
+        Some(Self(
+            data.dev(),
+            data.ino(),
+            data.ctime(),
+            data.ctime_nsec(),
+        ))
     }
 }
 
@@ -135,34 +227,91 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_an_old_lock_after_a_cut_off_fetch_is_removed() {
-        let folder = tempfile::tempdir().unwrap();
-        let common = folder.path();
-        let name = "refs/remotes/origin/main";
-        let lock = common.join("refs/remotes/origin/main.lock");
+    const NAME: &str = "refs/remotes/origin/main";
+
+    /// An old lock that came during the last fetch.
+    fn lock_after(common: &Path, last_ended: bool) -> PathBuf {
+        let lock = common.join(format!("{NAME}.lock"));
         fs::create_dir_all(lock.parent().unwrap()).unwrap();
-        let old = std::time::SystemTime::now() - TOO_OLD * 2;
-        for (last, is_old, stays) in [
-            (None, true, true),
-            (Some("refs/remotes/origin/other"), true, true),
-            (Some(name), false, true),
-            (Some(name), true, false),
-        ] {
-            let file = fs::File::create(&lock).unwrap();
-            if is_old {
-                file.set_modified(old).unwrap();
-            }
-            if let Some(last) = last {
-                fs::write(common.join(FETCH), last).unwrap();
-            }
-            let fetch = Fetch::begin(common, name);
-            fetch.clear();
-            assert_eq!(lock.exists(), stays, "{last:?} {is_old}");
-            fetch.end();
-            // The next fetch can still remove it.
-            let is_ours = last == Some(name) && stays;
-            assert_eq!(common.join(FETCH).exists(), is_ours, "{last:?} {is_old}");
+        let last = Fetch::begin(common, NAME);
+        make(&lock, TOO_OLD * 2);
+        if last_ended {
+            last.end();
         }
+        lock
+    }
+
+    fn make(lock: &Path, age: Duration) {
+        // The clock of the disk moves in small steps.
+        std::thread::sleep(Duration::from_millis(20));
+        let since = std::time::SystemTime::now() - age;
+        File::create(lock).unwrap().set_modified(since).unwrap();
+    }
+
+    fn notes(common: &Path) -> usize {
+        let all = fs::read_dir(common).unwrap().flatten();
+        let names = all.map(|entry| entry.file_name().into_string().unwrap());
+        names.filter(|name| name.starts_with(FETCH)).count()
+    }
+
+    #[test]
+    fn only_the_lock_of_a_fetch_without_an_end_is_removed() {
+        for last_ended in [true, false] {
+            let folder = tempfile::tempdir().unwrap();
+            let lock = lock_after(folder.path(), last_ended);
+            let other = Fetch::begin(folder.path(), "refs/remotes/origin/other");
+            other.clear();
+            other.end();
+            assert!(lock.exists());
+            let fetch = Fetch::begin(folder.path(), NAME);
+            fetch.clear();
+            assert_eq!(lock.exists(), last_ended);
+            fetch.end();
+            assert_eq!(notes(folder.path()), 0);
+        }
+    }
+
+    #[test]
+    fn a_young_or_another_lock_stays() {
+        let folder = tempfile::tempdir().unwrap();
+        let lock = lock_after(folder.path(), false);
+        make(&lock, Duration::ZERO);
+        let fetch = Fetch::begin(folder.path(), NAME);
+        fetch.clear();
+        assert!(lock.exists(), "it is young");
+        fetch.end();
+        assert_eq!(notes(folder.path()), 1, "a later fetch can remove the lock");
+
+        let fetch = Fetch::begin(folder.path(), NAME);
+        fs::remove_file(&lock).unwrap();
+        make(&lock, TOO_OLD * 2);
+        fetch.clear();
+        assert!(lock.exists(), "it came after the beginning");
+        fetch.end();
+        assert_eq!(notes(folder.path()), 0);
+    }
+
+    /// Its daemon can be dead already, and another fetch can have been cut off.
+    #[test]
+    fn the_lock_stays_while_any_git_of_ours_works() {
+        let folder = tempfile::tempdir().unwrap();
+        let lock = lock_after(folder.path(), false);
+        let working = Fetch::begin(folder.path(), NAME);
+        let Input::File(held_by_git) = working.input() else {
+            panic!("Git gets the note")
+        };
+        drop(working);
+        let next = Fetch::begin(folder.path(), NAME);
+        next.clear();
+        assert!(lock.exists());
+        next.end();
+        assert_eq!(notes(folder.path()), 2);
+
+        drop(held_by_git);
+        let next = Fetch::begin(folder.path(), NAME);
+        next.clear();
+        assert!(!lock.exists());
+        next.end();
+        assert_eq!(notes(folder.path()), 0);
     }
 }

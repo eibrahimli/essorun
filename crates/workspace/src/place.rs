@@ -726,23 +726,23 @@ pub async fn commit(
     let new = line(&new);
     // Fails when somebody else changed the branch in the meantime.
     let args = ["-m", "commit", &full_name, &new, &parent];
+    stage::remember_index(&own, &new)?;
     ref_lock::change(project, &own, &workspace.branch, what, &new, &args).await?;
     drop(may_commit);
     // The commit is done, and the next one does not need this. So a problem here
     // does not matter.
-    match staged {
-        Some(staged) => {
-            let _ = staged.finish(project, &new).await;
-        }
-        None => {
-            let _ = stage::reset_index(&own, &new).await;
-        }
+    let done = match staged {
+        Some(staged) => staged.finish(project, &new).await,
+        None => stage::reset_index(&own, &new).await,
+    };
+    if done.is_ok() {
+        let _ = stage::forget_index(&own);
     }
     Ok(Some(new))
 }
 
-/// Does what comes after a commit. Somebody can have worked on since then, and their
-/// commits count.
+/// Does what comes after a commit, if that was cut off. Somebody can have worked on since
+/// then. What they staged stays, and nothing changes after a commit or in a merge of theirs.
 pub async fn take_over_commit(
     project: &Project,
     workspace: &Workspace,
@@ -751,8 +751,8 @@ pub async fn take_over_commit(
     let own = find(project, workspace)?;
     let full_name = format!("refs/heads/{}", workspace.branch);
     let last = Git::new(&project.git_folder).commit_of(&full_name).await?;
-    if last.as_deref() == Some(commit) && on_branch(&own, workspace)? {
-        stage::reset_index(&own, commit).await?;
+    if last.as_deref() == Some(commit) && must_be_settled(&own, workspace).is_ok() {
+        stage::complete_index(&own, commit).await?;
     }
     Ok(())
 }

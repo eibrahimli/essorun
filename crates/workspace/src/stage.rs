@@ -204,9 +204,36 @@ fn copy_index(mut index: File, to: &Path) -> std::io::Result<()> {
     copy.set_modified(modified)
 }
 
-/// Git can't check racy stat entries when it runs outside the worktree.
-/// A metadata-only edit must keep their old timestamp until Git can check
-/// them in the worktree. Publish the live index only after restoring the time.
+/// A copy of the live index that replaces it at the end. Until then, Git of somebody else
+/// cannot change the live one.
+struct Draft {
+    copy: PathBuf,
+    scratch: Scratch,
+    _lock: IndexLock,
+}
+
+impl Draft {
+    async fn of(own: &Path) -> Result<Self> {
+        let lock = IndexLock::take(own.join("index.lock")).await?;
+        let scratch = Scratch::new(own)?;
+        let copy = scratch.0.join("index");
+        match File::open(own.join("index")) {
+            Ok(index) => copy_index(index, &copy)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(Self {
+            copy,
+            scratch,
+            _lock: lock,
+        })
+    }
+
+    fn publish(self, own: &Path) -> Result<()> {
+        Ok(fs::rename(&self.copy, own.join("index"))?)
+    }
+}
+
 async fn rewrite_index<'a>(
     git: &Git,
     own: &Path,
@@ -214,56 +241,182 @@ async fn rewrite_index<'a>(
     what: &'static str,
     commands: impl IntoIterator<Item = (Vec<&'a str>, Input)>,
 ) -> Result<()> {
-    let live = index == own.join("index");
-    let _lock = if live {
-        Some(IndexLock::take(own.join("index.lock")).await?)
-    } else {
-        None
-    };
-    let scratch = live.then(|| Scratch::new(own)).transpose()?;
-    let copy = scratch.as_ref().map(|scratch| scratch.0.join("index"));
-    let target = copy.as_deref().unwrap_or(index);
-    if live {
-        match File::open(index) {
-            Ok(file) => copy_index(file, target)?,
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+    if index != own.join("index") {
+        return change_index(git, index, what, commands).await;
     }
-    let modified = match target.metadata() {
+    let draft = Draft::of(own).await?;
+    change_index(git, &draft.copy, what, commands).await?;
+    draft.publish(own)
+}
+
+/// Git can't check racy stat entries when it runs outside the worktree.
+/// A metadata-only edit must keep their old timestamp until Git can check
+/// them in the worktree. Publish the live index only after restoring the time.
+async fn change_index<'a>(
+    git: &Git,
+    index: &Path,
+    what: &'static str,
+    commands: impl IntoIterator<Item = (Vec<&'a str>, Input)>,
+) -> Result<()> {
+    let modified = match index.metadata() {
         Ok(data) => Some(data.modified()?),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
     for (args, input) in commands {
-        let mut command = git.command(&args)?;
-        command.env("GIT_INDEX_FILE", target);
-        let answer = git::run(command, input).await?;
-        if !answer.status.success() {
-            return Err(problem(what, &answer.errors));
-        }
+        ask_index(git, index, what, &args, input).await?;
     }
     if let Some(modified) = modified {
-        let file = File::open(target)?;
+        let file = File::open(index)?;
         if file.metadata()?.modified()? > modified {
             file.set_modified(modified)?;
         }
     }
-    if live {
-        fs::rename(target, index)?;
-    }
     Ok(())
 }
+
+async fn ask_index(
+    git: &Git,
+    index: &Path,
+    what: &'static str,
+    args: &[&str],
+    input: Input,
+) -> Result<Vec<u8>> {
+    let mut command = git.command(args)?;
+    command.env("GIT_INDEX_FILE", index);
+    let answer = git::run(command, input).await?;
+    if !answer.status.success() {
+        return Err(problem(what, &answer.errors));
+    }
+    Ok(answer.output)
+}
+
+const UPDATE: &str = "update the index";
 
 pub async fn reset_index(own: &Path, commit: &str) -> Result<()> {
     rewrite_index(
         &Git::new(own),
         own,
         &own.join("index"),
-        "update the index",
+        UPDATE,
         [(vec!["read-tree", "-i", "--reset", commit], Input::Nothing)],
     )
     .await
+}
+
+/// The index as it was before the branch got a commit, after a line with the commit. It
+/// is there until the index knows the commit too.
+const INDEX_BEFORE: &str = "essorun-index-before";
+
+/// Call this before the branch gets the commit.
+pub fn remember_index(own: &Path, commit: &str) -> Result<()> {
+    let mut before = File::create(own.join(INDEX_BEFORE))?;
+    writeln!(before, "{commit}")?;
+    match File::open(own.join("index")) {
+        Ok(mut index) => io::copy(&mut index, &mut before).map(drop)?,
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+pub fn forget_index(own: &Path) -> Result<()> {
+    Ok(fs::remove_file(own.join(INDEX_BEFORE))?)
+}
+
+/// Lets the index know this commit, after an end that came too early. Only entries that
+/// are still as they were before the commit change. All others are from somebody who
+/// worked there since then. They stay, and nothing takes their place.
+pub async fn complete_index(own: &Path, commit: &str) -> Result<()> {
+    let before = match fs::read(own.join(INDEX_BEFORE)) {
+        Ok(before) => before,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let Some(before) = before.strip_prefix(format!("{commit}\n").as_bytes()) else {
+        return Ok(());
+    };
+    let draft = Draft::of(own).await?;
+    let old = draft.scratch.0.join("before");
+    if !before.is_empty() {
+        fs::write(&old, before)?;
+    }
+    let git = Git::local(own);
+    let before = index_differences(&git, &old, commit).await?;
+    let mut ours = index_differences(&git, &draft.copy, commit).await?;
+    // Git does not say which versions a conflict (U) has.
+    ours.retain(|path, entry| !entry.ends_with(b"U") && before.get(path) == Some(entry));
+
+    let list = ["ls-files", "-v", "-z"];
+    let list = ask_index(&git, &draft.copy, UPDATE, &list, Input::Nothing).await?;
+    let marks: HashMap<_, _> = parts(&list).map(|entry| (&entry[2..], entry[0])).collect();
+    let is_theirs = |path: &[u8]| marks.contains_key(path) && !ours.contains_key(path);
+    let theirs = marks.keys().filter(|path| is_theirs(path));
+    let above_theirs: HashSet<_> = theirs.flat_map(|path| parents(path)).collect();
+
+    let (mut entries, mut skip, mut unchanged) = (Vec::new(), Vec::new(), Vec::new());
+    for (path, entry) in &ours {
+        // ":<mode> <mode> <number> <number> <kind>", and the commit is always first.
+        let mut words = entry[1..].split(|byte| *byte == b' ');
+        let mode = words.next().unwrap_or_default();
+        let number = words.nth(1).unwrap_or_default();
+        let is_gone = mode == b"000000";
+        // Somebody made a folder out of a file, or a file out of a folder.
+        if !is_gone && (above_theirs.contains(&**path) || parents(path).any(is_theirs)) {
+            continue;
+        }
+        entries.extend([mode, b" ", number, b"\t", path, b"\0"].concat());
+        if is_gone {
+            continue;
+        }
+        // The new entry does not have the marks of the old one. Nobody looks at submodules.
+        let mark = marks.get(&**path).copied().unwrap_or(b'H');
+        if mode == b"160000" || mark.eq_ignore_ascii_case(&b'S') {
+            skip.extend([path, &b"\0"[..]].concat());
+        }
+        if mark.is_ascii_lowercase() {
+            unchanged.extend([path, &b"\0"[..]].concat());
+        }
+    }
+    let args = vec!["update-index", "-z", "--index-info"];
+    let mut commands = vec![(args, Input::Text(entries))];
+    for (mark, paths) in [("--skip-worktree", skip), ("--assume-unchanged", unchanged)] {
+        if !paths.is_empty() {
+            let args = vec!["update-index", "-z", mark, "--stdin"];
+            commands.push((args, Input::Text(paths)));
+        }
+    }
+    change_index(&git, &draft.copy, UPDATE, commands).await?;
+    draft.publish(own)?;
+    forget_index(own)
+}
+
+/// What is not the same in an index and in a commit, by path. A file that is only
+/// announced (`git add -N`) is not in the index.
+async fn index_differences(
+    git: &Git,
+    index: &Path,
+    commit: &str,
+) -> Result<HashMap<Vec<u8>, Vec<u8>>> {
+    let args = [
+        "diff-index",
+        "--cached",
+        "--raw",
+        "--no-renames",
+        "--no-abbrev",
+        "--ita-invisible-in-index",
+        "--ignore-submodules=none",
+        "-z",
+        commit,
+        "--",
+    ];
+    let list = ask_index(git, index, UPDATE, &args, Input::Nothing).await?;
+    let mut list = parts(&list);
+    let mut all = HashMap::new();
+    while let (Some(entry), Some(path)) = (list.next(), list.next()) {
+        all.insert(path.to_vec(), entry.to_vec());
+    }
+    Ok(all)
 }
 
 /// Git in the fence, for one workspace.
@@ -559,16 +712,8 @@ pub async fn check_out(project: &Project, folder: &Path, own: &Path, commit: &st
 pub async fn mark_submodules(own: &Path, index: &Path, start: &str, skip: bool) -> Result<bool> {
     let git = Git::local(own);
     let what = "protect the submodules";
-    let run = async |args: &[&str], input| {
-        let mut command = git.command(args)?;
-        command.env("GIT_INDEX_FILE", index);
-        let answer = git::run(command, input).await?;
-        if !answer.status.success() {
-            return Err(problem(what, &answer.errors));
-        }
-        Ok(answer.output)
-    };
-    let entries = run(&["ls-files", "-t", "--stage", "-z"], Input::Nothing).await?;
+    let list = ["ls-files", "-t", "--stage", "-z"];
+    let entries = ask_index(&git, index, what, &list, Input::Nothing).await?;
     let (mut found, mut to_skip, mut to_see) = (false, Vec::new(), Vec::new());
     let mut others = Vec::new();
     for entry in parts(&entries) {
@@ -1396,9 +1541,8 @@ impl Staged<'_> {
     /// the next look is fast, and also "git status" of people and agents.
     pub async fn finish(&self, project: &Project, commit: &str) -> Result<()> {
         save_large(self.git.own, commit, &self.large)?;
-        let what = "update the index";
         if only_known_filters(&Git::new(&project.git_folder)).await? {
-            return self.git.adopt_index(what, commit).await;
+            return self.git.adopt_index(UPDATE, commit).await;
         }
         reset_index(self.git.own, commit).await
     }

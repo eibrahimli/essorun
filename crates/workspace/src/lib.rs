@@ -347,6 +347,7 @@ impl Project {
 
     /// Lets the index of the workspace know a commit that was found. Git may have been
     /// killed right after it made the commit, and then all its files look deleted there.
+    /// What somebody staged since then stays.
     pub async fn take_over_commit(&self, workspace: &Workspace, commit: &str) -> Result<()> {
         place::take_over_commit(self, workspace, commit).await
     }

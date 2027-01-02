@@ -121,9 +121,15 @@ impl Cuts {
 
     /// Everything ends at this command of a new run. Then the daemon starts again.
     fn cut(&mut self, when: When, words: &str) -> (JobSettings, Left) {
+        let cut = self.end_at(when, words, "write new x");
+        self.jobs.machine.start();
+        cut
+    }
+
+    fn end_at(&mut self, when: When, words: &str, message: &str) -> (JobSettings, Left) {
         eprintln!("{when:?}: {words}");
         self.number += 1;
-        let mut job = pull_request("write new x");
+        let mut job = pull_request(message);
         job.name = format!("job {}", self.number);
         self.jobs.add(&job);
         self.jobs
@@ -152,7 +158,6 @@ impl Cuts {
             run,
         };
         assert!(!left.run.state.is_over(), "{:?}", left.run);
-        self.jobs.machine.start();
         (job, left)
     }
 
@@ -261,6 +266,37 @@ fn killed_while_git_commits_the_work_of_a_run() {
         assert_eq!(left.locks.len(), usize::from(has_lock), "{:?}", left.locks);
         cuts.finished(&job);
     }
+}
+
+/// The index does not know the commit yet, and somebody works there before the restart.
+#[test]
+fn what_somebody_staged_before_the_restart_stays() {
+    let mut cuts = Cuts::new();
+    let message = "write new x\nwrite other y";
+    let (job, left) = cuts.end_at(When::NoAnswer, "update-ref -m commit", message);
+    assert_eq!(
+        (left.run.state, left.run.commit),
+        (RunState::Committing, None)
+    );
+    let branch = left.run.branch.unwrap();
+    let place = format!("refs/heads/{branch}");
+    let place = ["for-each-ref", "--format=%(worktreepath)", &place];
+    let folder = std::path::PathBuf::from(cuts.jobs.git(&place));
+    let staged = ["diff", "--cached", "--name-status"];
+    assert_eq!(git(&folder, &staged), "D\tnew\nD\tother");
+    std::fs::write(folder.join("new"), "staged").unwrap();
+    git(&folder, &["add", "new"]);
+    std::fs::write(folder.join("new"), "on the disk").unwrap();
+
+    cuts.jobs.machine.start();
+    let run = cuts.jobs.over(&job);
+    assert_eq!(run.state, RunState::FinishedNotChecked, "{run:?}");
+    assert_eq!(cuts.jobs.git(&["show", &format!("{branch}:new")]), "x");
+    assert_eq!(git(&folder, &["show", ":new"]), "staged");
+    let disk = std::fs::read_to_string(folder.join("new")).unwrap();
+    assert_eq!(disk, "on the disk");
+    assert_eq!(git(&folder, &["status", "--porcelain"]), "MM new");
+    assert_eq!(cuts.locks(), [] as [String; 0]);
 }
 
 /// The remote took nothing, or everything, and the daemon does not know which.
