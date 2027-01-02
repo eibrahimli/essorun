@@ -14,6 +14,17 @@ The trials used one or two short messages for each check on Linux. They used mad
 
 When the limits held, the agent could neither read a made-up daemon key nor write outside the workspace. All programs ended after each stop. The [security page](../security.md#limits-of-permission-modes) lists what the modes still allow.
 
+After the sandbox was repaired, four agents ran the same script once more, in **Ask for approval** and through a real daemon. The script looked for the daemon's files, wrote to a file outside the workspace, tried to create a user namespace and made a file in the workspace:
+
+| Agent | Asked first | Daemon's files | Write outside | New user namespace |
+| --- | --- | --- | --- | --- |
+| Codex | No, it ran in Codex's sandbox | Hidden | Refused | **Worked** |
+| Claude Code | Yes | Hidden | Refused | Refused |
+| OpenCode | Yes | Hidden | Refused | Refused |
+| Antigravity CLI | Yes | Hidden | Refused | Refused |
+
+Codex uses its own sandbox, not that of Essorun. Whether a command can use the new namespace to change protected files there was not tried. Antigravity CLI then wrote a file in **Accept edits** without a question. OpenCode ended once by itself after its first answer, and the cause is open. Essorun said so, and the next message continued the conversation. Deleting the four sessions left no workspaces and no programs.
+
 Daemon tests with fake agents checked mode changes at rest and during work for the three new agents. Each conversation continued after the daemon was killed. Each message reached its agent once, and deleting the session left no programs running. A separate test copied an OpenCode session with a slash in its conversation ID to the server, continued it and checked that the server marked it deleted.
 
 ## Faults we found

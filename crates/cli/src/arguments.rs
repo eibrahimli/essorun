@@ -388,7 +388,7 @@ pub struct ChangeProject {
 pub struct Start {
     #[arg(long)]
     pub project: String,
-    /// codex or claude-code
+    /// codex, claude-code, opencode, antigravity or gemini
     #[arg(long)]
     pub agent: String,
     /// Attach a file. You can use this more than once
@@ -419,7 +419,7 @@ pub struct Start {
 pub struct Schedule {
     #[arg(long)]
     pub project: String,
-    /// codex or claude-code
+    /// codex, claude-code, opencode, antigravity or gemini
     #[arg(long)]
     pub agent: String,
     #[command(flatten)]
