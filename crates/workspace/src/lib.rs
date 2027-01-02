@@ -23,6 +23,7 @@ pub use place::Checkout;
 pub use publish::{PushedBranch, PushedBranches, RemovedBranch};
 pub use pull_request::{PullRequest, harmless, quoted};
 pub use stage::{FileDiff, LeftOut};
+pub use work::Leftovers;
 
 pub enum RunCommitDifference {
     Checkout,
@@ -37,6 +38,9 @@ pub mod testing {
     tokio::task_local! {
         pub(crate) static PLAIN_GIT: bool;
     }
+
+    /// Is told where the work is, so that a test can end the program exactly there.
+    pub static POINT: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 
     /// Only for tests with trusted workspaces and Git settings.
     pub async fn without_fence<T>(work: impl Future<Output = T>) -> T {
@@ -54,6 +58,16 @@ pub mod testing {
         without_fence(project.create_workspace(folder, branch, copy, start)).await
     }
 }
+
+#[cfg(debug_assertions)]
+fn testing_point(name: &str) {
+    if let Some(point) = testing::POINT.get() {
+        point(name);
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn testing_point(_: &str) {}
 
 use std::{
     fs, io,
@@ -322,9 +336,39 @@ impl Project {
     }
 
     /// Resumes work after a user's request. Returns true if the last picture had to be reused.
-    pub async fn resume_work(&self, workspace: &Workspace) -> Result<bool> {
+    /// `for_agent` is false when the check comes next. Then work that
+    /// [`Self::restore_work`] has to put back stays closed.
+    pub async fn resume_work(&self, workspace: &Workspace, for_agent: bool) -> Result<bool> {
         let (project, workspace) = (self.clone(), workspace.clone());
-        to_the_end(async move { place::resume_work(&project, &workspace).await }).await
+        to_the_end(async move { place::resume_work(&project, &workspace, for_agent).await }).await
+    }
+
+    /// Saves that a check begins, after [`Self::end_work`], or that it has ended. When
+    /// Essorun ends in between, [`Self::leftovers`] has to come first.
+    pub async fn mark_check(&self, workspace: &Workspace, runs: bool) -> Result<()> {
+        let (project, workspace) = (self.clone(), workspace.clone());
+        to_the_end(async move { place::mark_check(&project, &workspace, runs).await }).await
+    }
+
+    /// Call this before [`Self::end_work`]. It says what a check that was cut off left
+    /// behind, and what the user changed since then. Nothing tells the two apart.
+    /// `None` when nothing has to be done.
+    pub async fn leftovers(
+        &self,
+        workspace: &Workspace,
+        check_has_ended: bool,
+    ) -> Result<Option<Leftovers>> {
+        let (project, workspace) = (self.clone(), workspace.clone());
+        to_the_end(async move { place::leftovers(&project, &workspace, check_has_ended).await })
+            .await
+    }
+
+    /// Moves the leftovers into a folder in `place`, which is on the disk of the
+    /// workspace, and puts the work back as it was before the check. The user has to
+    /// know about it before.
+    pub async fn restore_work(&self, workspace: &Workspace, place: &Path) -> Result<()> {
+        let (project, workspace, place) = (self.clone(), workspace.clone(), place.to_owned());
+        to_the_end(async move { place::restore_work(&project, &workspace, &place).await }).await
     }
 
     /// Closes work before the check. Reports whether it differs from the start.

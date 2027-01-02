@@ -12,7 +12,7 @@ pub use review::FileDiff;
 pub(super) use review::review;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::{self, File, Metadata},
     io::{self, ErrorKind, Read, Seek, Write},
@@ -553,6 +553,29 @@ pub async fn check_out(project: &Project, folder: &Path, own: &Path, commit: &st
     git.adopt_index(what, commit).await
 }
 
+/// Writes some files of a tree into an empty folder, in the fence.
+pub async fn write_files(
+    project: &Project,
+    folder: &Path,
+    own: &Path,
+    store: &Git,
+    tree: &str,
+    paths: &BTreeSet<Vec<u8>>,
+) -> Result<()> {
+    let git = Fenced::new(project, folder, own, store.objects())?;
+    let mut list = Vec::new();
+    for path in paths {
+        list.extend(path);
+        list.push(0);
+    }
+    git.scratch.ask("paths", list)?;
+    let script = r#""$0" read-tree -i --reset --no-sparse-checkout "$1" &&
+        "$0" checkout-index -z --stdin < "$ASKED/paths""#;
+    git.run("write the files of the agent", script, &[tree], true)
+        .await?;
+    Ok(())
+}
+
 /// With `skip`, Git looks at no submodule any more, and without it at all of them.
 /// Reads and changes only the index, which has to be trusted. `start` is the first
 /// commit of the workspace. Says if there is a submodule.
@@ -884,14 +907,14 @@ fn is_filled(folder: &Path, submodule: &[u8], copied: &Copied) -> bool {
     false
 }
 
-fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     path.iter()
         .enumerate()
         .filter(|&(_, byte)| *byte == b'/')
         .map(|(at, _)| &path[..at])
 }
 
-async fn entries(git: &Git, tree: &str) -> Result<HashMap<Vec<u8>, Vec<u8>>> {
+pub async fn entries(git: &Git, tree: &str) -> Result<HashMap<Vec<u8>, Vec<u8>>> {
     let list = git
         .run(READ, &["ls-tree", "-r", "-z", "--full-tree", tree])
         .await?;
@@ -1244,7 +1267,7 @@ pub type Large = HashMap<Vec<u8>, String>;
 
 pub type Ignored = HashMap<Vec<u8>, String>;
 
-fn ignored_stamp(folder: &Path, path: &[u8]) -> Option<String> {
+pub fn ignored_stamp(folder: &Path, path: &[u8]) -> Option<String> {
     let data = folder
         .join(OsStr::from_bytes(path))
         .symlink_metadata()
@@ -1293,7 +1316,7 @@ const LARGE_LIST: &str = "essorun-large";
 
 /// For a large file, something that changes whenever somebody writes it. The last
 /// time in it cannot be set to an older one.
-fn stamp(folder: &Path, path: &[u8]) -> Option<String> {
+pub fn stamp(folder: &Path, path: &[u8]) -> Option<String> {
     let path = folder.join(OsStr::from_bytes(path));
     let data = path.symlink_metadata().ok()?;
     large_stamp(&data)

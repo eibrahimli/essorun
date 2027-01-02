@@ -243,7 +243,7 @@ Each session or job run keeps the settings that were saved when it started. That
 
 A run keeps its saved check command across attempts and daemon restarts. [`job retry`](#plan-a-job) saves the project's current check command for that run. A run that publishes uses its saved remote and pull request base. Essorun checks the remote's current Git settings for that run before pushing or opening a pull request. On upgrade, existing sessions and runs take the project settings saved at that time and keep any publishing destination they already saved.
 
-The warning before deletion counts commits that no other local or remote-tracking branch contains. It also counts changed files in the workspace. For a pushed branch, job removal checks the saved destination against the project's current Git settings. If it cannot verify that the branch is safe to remove, it leaves it on the remote.
+The warning before deletion counts commits that no other local or remote-tracking branch contains. It also counts changed files in the workspace, and says when Essorun [moved files out of it](decisions/0086-put-the-work-back-after-a-cut-off-check.md). For a pushed branch, job removal checks the saved destination against the project's current Git settings. If it cannot verify that the branch is safe to remove, it leaves it on the remote.
 
 ## Work with an agent
 
@@ -435,5 +435,6 @@ To work with a submodule in an Essorun worktree, run `git update-index --no-skip
 | `private` in it | The database and the line to the daemon. Agents cannot read this folder |
 | `workspaces` in it | One folder for each session that uses a separate worktree |
 | `attachments` in it | Files sent with messages |
+| `set-aside` in it | What Essorun moved out of a workspace [after a cut-off check](decisions/0086-put-the-work-back-after-a-cut-off-check.md). It is deleted together with the session |
 
 `essorun daemon uninstall` stops the daemon and keeps all of this.

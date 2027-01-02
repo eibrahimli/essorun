@@ -93,6 +93,7 @@ impl Folders {
             "temp",
             "cache",
             "attachments",
+            "set-aside",
         ] {
             make(&self.base.join(name))?;
         }
@@ -136,6 +137,12 @@ impl Folders {
 
     pub fn workspace(&self, session: &Id) -> PathBuf {
         self.workspaces().join(session.as_str())
+    }
+
+    /// What an interrupted check left in the workspace of a session, and what the user
+    /// changed there since then. It is removed together with the session.
+    pub fn set_aside(&self, session: &Id) -> PathBuf {
+        self.base.join("set-aside").join(session.as_str())
     }
 
     pub fn attachments(&self) -> PathBuf {

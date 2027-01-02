@@ -97,6 +97,7 @@ One file for each important choice: what was chosen, why, what else was possible
 | [0080](0080-same-names-for-permission-modes.md) | The permission modes have the same names for every agent | Four names, and **Full access** is yellow |
 | [0081](0081-changed-files.md) | The file list moves with the width of the panel | Only **All changes** when the other filters lack information |
 | [0085](0085-messages-wait-in-a-queue.md) | Messages can wait in a queue | Take a waiting message back to edit or remove it |
+| [0086](0086-put-the-work-back-after-a-cut-off-check.md) | After a cut-off check, the work of the agent comes back | What is different moves to a folder outside of the workspace |
 | [0090](0090-warning-before-full-access.md) | A session with Full access only shows a warning | A job still asks |
 
 ## Adding a decision

@@ -338,6 +338,7 @@ impl Session {
 
     async fn finish_recovering_work(&mut self) -> Next {
         point("before-reopening-recovered-work");
+        self.put_back_recovered_work().await;
         self.reopen_stopped_work().await;
         point("recovered-work-opened");
         self.owe(|items| Owed::Recovered { items });
@@ -1429,7 +1430,7 @@ impl Session {
     ) -> Result<(), Break> {
         if self.live.is_none() {
             if reopens_work {
-                let step = self.resume_work(&details);
+                let step = self.resume_work(&details, true);
                 let reused = self.patiently(step).await?.map_err(Break::Failed)?;
                 self.note_last_picture(reused);
             }

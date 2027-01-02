@@ -19,7 +19,7 @@ use std::{
 use essorun_agent::{AgentCommand, AgentKind};
 use essorun_core::{api::Moment, permission::Permission};
 use essorun_workspace::{
-    LeftOut, Project, Remote, RunCommitDifference, Source, Unmerged, Workspace,
+    LeftOut, Leftovers, Project, Remote, RunCommitDifference, Source, Unmerged, Workspace,
     fence::{Ended, Fence, Outcome},
     testing::{create, without_fence},
 };
@@ -316,8 +316,27 @@ impl Workspaces for PlainWorkspaces {
         &'a self,
         project: &'a Project,
         workspace: &'a Workspace,
+        for_agent: bool,
     ) -> Later<'a, bool> {
-        Box::pin(without_fence(project.resume_work(workspace)))
+        Box::pin(without_fence(project.resume_work(workspace, for_agent)))
+    }
+
+    fn leftovers<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        check_has_ended: bool,
+    ) -> Later<'a, Option<Leftovers>> {
+        Box::pin(without_fence(project.leftovers(workspace, check_has_ended)))
+    }
+
+    fn restore_work<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        place: &'a Path,
+    ) -> Later<'a, ()> {
+        Box::pin(without_fence(project.restore_work(workspace, place)))
     }
 
     fn end_work<'a>(&'a self, project: &'a Project, workspace: &'a Workspace) -> Later<'a, bool> {

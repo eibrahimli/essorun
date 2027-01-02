@@ -3,6 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -17,7 +18,7 @@ use serde_json::json;
 
 use crate::{
     jobs::{DAY, Jobs, job, pull_request},
-    machine::{Machine, alive, eventually, eventually_within, git},
+    machine::{Machine, alive, boot, eventually, eventually_within, git},
 };
 
 /// The check wants a file that the agent makes only after the first check, so the
@@ -247,19 +248,8 @@ fn killed_with_a_job_setup_or_check_still_running() {
         assert!(!alive(pid), "the previous command is still running");
         let run = jobs.over(&job);
         let messages = jobs.machine.messages();
-        if !in_setup && run.state == RunState::Failed {
-            // A restarted check can read what its first invocation left in the
-            // workspace. Even then the saved agent work must reach the commit.
-            assert_eq!(run.reason.as_deref(), Some("The check failed 3 times."));
-            let [_, first, second] = messages.as_slice() else {
-                panic!("expected the original task and two check retries: {messages:?}");
-            };
-            assert!(first.contains("Check saw from-check"), "{first}");
-            assert!(second.contains("Check saw from-check"), "{second}");
-        } else {
-            assert_eq!(run.state, good_end(&job), "{run:?}");
-            assert_eq!(messages.len(), 1, "{messages:?}");
-        }
+        assert_eq!(run.state, good_end(&job), "{run:?}");
+        assert_eq!(messages.len(), 1, "{messages:?}");
         assert_eq!(jobs.files(&run), ["result"]);
         let branch = run.branch.as_deref().unwrap();
         assert_eq!(
@@ -276,6 +266,289 @@ fn killed_with_a_job_setup_or_check_still_running() {
             1
         );
     }
+}
+
+/// A job whose check waits in the middle until the test opens its gate.
+struct CutOff {
+    jobs: Jobs,
+    job: JobSettings,
+    gate: PathBuf,
+}
+
+impl CutOff {
+    /// Comes back when the check waits.
+    fn new(begin: &str, finish: &str) -> Self {
+        let machine = Machine::new();
+        let gate = machine.home().join("gate-is-open");
+        // The sandbox lets a check write only in the workspace and in this folder.
+        let wait = format!(
+            "echo $$ > \"$TMPDIR/check-waits\"; while [ ! -e '{}' ]; do sleep 0.02; done",
+            gate.display()
+        );
+        let mut settings = machine.project_settings();
+        settings.check = Some(format!("{begin}; {wait}; {finish}"));
+        let jobs = Jobs::with_project(machine, settings, json!({"look": 20}));
+        let mut job = pull_request("write result from-agent");
+        job.check = true;
+        jobs.add(&job);
+        let id = jobs.run_now(&job);
+        let waits = jobs.machine.folder().join("temp").join(id.as_str());
+        let waits = waits.join("check-waits");
+        let pid: i32 = eventually("the check waits", || {
+            std::fs::read_to_string(&waits).ok()?.trim().parse().ok()
+        });
+        // On a Mac, only this list leads the next daemon to the old check.
+        if cfg!(target_os = "macos") {
+            let store = DaemonStore::open_to_read(&jobs.machine.folder().join("private/daemon.db"));
+            let store = store.unwrap();
+            eventually("the check is saved", || {
+                let saved = store.programs(&boot()).unwrap();
+                saved.iter().any(|one| one.pid == pid).then_some(())
+            });
+        }
+        Self { jobs, job, gate }
+    }
+
+    fn session(&self) -> Id {
+        self.jobs.last_run(&self.job).unwrap().session.unwrap()
+    }
+
+    fn workspace(&self) -> PathBuf {
+        self.jobs.machine.info(&self.session()).workspace
+    }
+
+    fn set_aside(&self) -> PathBuf {
+        let all = self.jobs.machine.folder().join("set-aside");
+        all.join(self.session().as_str())
+    }
+
+    /// The old check can live on for a moment after a kill, and must not clean up by
+    /// itself. So open the gate only after the new daemon has started.
+    fn open(&self) {
+        std::fs::write(&self.gate, "").unwrap();
+    }
+
+    /// How often the history names the folder.
+    fn notes(&self) -> usize {
+        let folder = self.set_aside().display().to_string();
+        let story = self.jobs.machine.story(&self.session());
+        story.iter().filter(|line| line.contains(&folder)).count()
+    }
+
+    fn is_good(&self) {
+        let (jobs, run) = (&self.jobs, self.jobs.over(&self.job));
+        assert_eq!(jobs.machine.messages(), ["write result from-agent"]);
+        assert_eq!(run.state, RunState::Finished, "{run:?}");
+        let branch = run.branch.as_deref().unwrap();
+        assert_eq!(jobs.files(&run), ["result"]);
+        let result = format!("{branch}:result");
+        assert_eq!(jobs.git(&["show", &result]), "from-agent");
+        let range = format!("main..{branch}");
+        assert_eq!(jobs.git(&["rev-list", "--count", &range]), "1");
+        assert_eq!(jobs.pushed(), [branch]);
+        assert_eq!(jobs.read("pulls.log").lines().collect::<Vec<_>>(), [branch]);
+    }
+}
+
+/// Git does not record empty folders, so a saved tree alone cannot tell that this one
+/// was not there before.
+const MAKES_A_FOLDER: &str = "mkdir test-db || { echo 'write result broken'; exit 1; }";
+/// The agent would do what the output says, and change good work.
+const CHANGES_THE_WORK: &str = "grep -qx from-agent result || { echo 'write result broken'; \
+     exit 1; }; echo from-check > result";
+
+fn cut_off_in_the_check(killed: bool, begin: &str, finish: &str, left: &str) {
+    let mut cut = CutOff::new(begin, finish);
+    if killed {
+        cut.jobs.machine.kill();
+    } else {
+        cut.jobs.machine.stop();
+    }
+    cut.jobs.machine.start();
+    cut.open();
+    cut.is_good();
+    assert!(cut.set_aside().join("1").join(left).exists());
+    assert_eq!(cut.notes(), 1);
+}
+
+#[test]
+fn a_check_cut_off_by_a_kill_leaves_no_folder_for_the_next_try() {
+    cut_off_in_the_check(true, MAKES_A_FOLDER, "rmdir test-db", "test-db");
+}
+
+#[test]
+fn a_check_cut_off_by_a_stop_leaves_no_folder_for_the_next_try() {
+    cut_off_in_the_check(false, MAKES_A_FOLDER, "rmdir test-db", "test-db");
+}
+
+#[test]
+fn a_check_cut_off_by_a_kill_leaves_no_changed_file_for_the_next_try() {
+    cut_off_in_the_check(true, CHANGES_THE_WORK, "true", "result");
+}
+
+#[test]
+fn a_check_cut_off_by_a_stop_leaves_no_changed_file_for_the_next_try() {
+    cut_off_in_the_check(false, CHANGES_THE_WORK, "true", "result");
+}
+
+#[test]
+fn a_check_that_changed_nothing_before_it_was_cut_off_moves_nothing() {
+    let mut cut = CutOff::new("test -e result", "true");
+    cut.jobs.machine.kill();
+    cut.jobs.machine.start();
+    cut.open();
+    cut.is_good();
+    assert!(!cut.set_aside().exists());
+    assert_eq!(cut.notes(), 0);
+}
+
+/// Nobody can tell it from what the check left. So it is kept, and the history says where.
+#[test]
+fn a_change_by_hand_after_a_cut_off_check_is_kept() {
+    for killed in [true, false] {
+        let mut cut = CutOff::new(MAKES_A_FOLDER, "rmdir test-db");
+        let folder = cut.workspace();
+        if killed {
+            cut.jobs.machine.kill();
+        } else {
+            cut.jobs.machine.stop();
+        }
+        std::fs::write(folder.join("result"), "by hand\n").unwrap();
+        std::fs::write(folder.join("note"), "mine\n").unwrap();
+        cut.jobs.machine.start();
+        cut.open();
+        cut.is_good();
+        let kept = cut.set_aside().join("1");
+        let read = |name: &str| std::fs::read_to_string(kept.join(name)).unwrap();
+        assert_eq!(
+            (read("result"), read("note")),
+            ("by hand\n".into(), "mine\n".into())
+        );
+        assert_eq!(cut.notes(), 1);
+
+        let session = cut.session();
+        let delete = Request::Delete {
+            session: session.clone(),
+            anyway: false,
+        };
+        let Reply::Problem(Problem::UnmergedWork { what }) = cut.jobs.machine.ask(delete) else {
+            panic!("the user has to hear what is lost");
+        };
+        assert!(what.contains("moved out of the workspace"), "{what}");
+        let all = cut.set_aside();
+        cut.jobs.delete(&session);
+        assert!(!all.exists());
+    }
+}
+
+/// The daemon dies once more, at every step of the move.
+#[test]
+fn killed_again_while_the_work_is_put_back() {
+    let begin = format!(
+        "{MAKES_A_FOLDER}; {CHANGES_THE_WORK}; echo one > one; mkdir two; echo two > two/file"
+    );
+    let points = [
+        "restore-told",
+        "restore-begins",
+        "moved-away",
+        "moved-away:2",
+        "moved-away:4",
+        "put-back",
+        "restore-ends",
+        "work-closed",
+    ];
+    for point in points {
+        eprintln!("killed again at {point}");
+        let mut cut = CutOff::new(&begin, "rm -r test-db two one; echo from-agent > result");
+        cut.jobs.machine.kill();
+        cut.jobs.machine.start_and_die_at(point);
+        cut.jobs.machine.wait_until_dead();
+        cut.jobs.machine.start();
+        cut.open();
+        cut.is_good();
+        // Each of them is there exactly once, whichever try moved it.
+        let mut found = BTreeMap::new();
+        for folder in std::fs::read_dir(cut.set_aside()).unwrap() {
+            let folder = folder.unwrap().path();
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                assert!(found.insert(name, folder.clone()).is_none(), "{point}");
+            }
+        }
+        let names: Vec<_> = found.keys().collect();
+        assert_eq!(names, ["one", "result", "test-db", "two"], "{point}");
+        let read =
+            |name: &str, file: &str| std::fs::read_to_string(found[name].join(file)).unwrap();
+        assert_eq!(read("result", "result"), "from-check\n");
+        assert_eq!(read("two", "two/file"), "two\n");
+        assert!((1..=2).contains(&cut.notes()), "{point}: {}", cut.notes());
+    }
+}
+
+/// The first look fails before it could see or save anything. "Try again" must not run
+/// the check with what the first one left.
+#[test]
+fn a_cut_off_check_is_remembered_when_the_project_is_away() {
+    for starts_again in [false, true] {
+        let mut cut = CutOff::new(MAKES_A_FOLDER, "rmdir test-db");
+        let project = cut.jobs.machine.project();
+        let away = project.with_extension("away");
+        cut.jobs.machine.kill();
+        std::fs::rename(&project, &away).unwrap();
+        cut.jobs.machine.start();
+        let run = cut.jobs.over(&cut.job);
+        assert_eq!(run.state, RunState::Failed);
+        assert!(!cut.set_aside().exists());
+        if starts_again {
+            cut.jobs.machine.restart();
+        }
+        std::fs::rename(&away, &project).unwrap();
+        cut.open();
+        let reply = cut.jobs.retry(&run);
+        assert!(matches!(reply, Reply::Done | Reply::Run(_)), "{reply:?}");
+        eventually("the run goes on", || {
+            (cut.jobs.last_run(&cut.job)?.state == RunState::Finished).then_some(())
+        });
+        cut.is_good();
+        assert!(cut.set_aside().join("1/test-db").exists());
+    }
+}
+
+#[test]
+fn a_named_pipe_of_a_cut_off_check_moves_too() {
+    let begin = "mkfifo pipe || { echo 'write result broken'; exit 1; }";
+    cut_off_in_the_check(true, begin, "rm pipe", "pipe");
+}
+
+#[test]
+fn a_run_stops_when_the_leftovers_cannot_be_moved() {
+    let mut cut = CutOff::new(CHANGES_THE_WORK, "true");
+    let (place, folder) = (cut.set_aside(), cut.workspace());
+    cut.jobs.machine.kill();
+    std::fs::write(&place, "in the way").unwrap();
+    cut.jobs.machine.start();
+    cut.open();
+    let run = cut.jobs.over(&cut.job);
+    assert_eq!(run.state, RunState::Failed);
+    let why = run.reason.clone().unwrap();
+    assert!(
+        why.contains("Nothing in the workspace was changed"),
+        "{why}"
+    );
+    let result = || std::fs::read_to_string(folder.join("result")).unwrap();
+    assert_eq!(result(), "from-check\n");
+    assert_eq!(cut.jobs.machine.messages().len(), 1);
+
+    // It still has to come back after another start, and the next try does it.
+    cut.jobs.machine.restart();
+    assert_eq!(result(), "from-check\n");
+    std::fs::remove_file(&place).unwrap();
+    assert!(matches!(cut.jobs.retry(&run), Reply::Done | Reply::Run(_)));
+    eventually("the run goes on", || {
+        (cut.jobs.last_run(&cut.job)?.state == RunState::Finished).then_some(())
+    });
+    cut.is_good();
+    assert!(place.join("1/result").exists());
 }
 
 #[test]
@@ -331,12 +604,22 @@ fn a_check_that_keeps_dying_reopens_work_when_the_run_waits() {
     let session = run.session.unwrap();
     let folder = jobs.machine.info(&session).workspace;
     let report = || std::fs::read_to_string(folder.join("check-report")).unwrap();
-    assert_eq!(report().lines().count(), 4);
+    // Each start moved away what the last check left, also before the run waits.
+    assert!(!folder.join("check-report").exists());
+    let moved = jobs
+        .machine
+        .folder()
+        .join("set-aside")
+        .join(session.as_str());
+    for number in 1..=4 {
+        let path = moved.join(format!("{number}/check-report"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "check\n");
+    }
     std::fs::write(folder.join("by-hand"), "user\n").unwrap();
     jobs.go_on(&session);
     let run = jobs.wait_for(&job, RunState::Finished);
     assert_eq!(jobs.files(&run), ["by-hand", "new"]);
-    assert_eq!(report().lines().count(), 5);
+    assert_eq!(report().lines().count(), 1);
 }
 
 #[test]

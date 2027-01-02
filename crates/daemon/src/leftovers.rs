@@ -6,8 +6,9 @@
 //! A program is never looked for by its name. These ways lead to it:
 //!
 //! - The number and the start time, if they are from the present start of the
-//!   machine. They are saved while an agent works, and while Git or a setup
-//!   command runs.
+//!   machine. They are saved while an agent works, and while Git, a setup command or
+//!   a check runs. What they started after the last save is found by its
+//!   parent. This matters on the Mac, where a check does not end with the daemon.
 //! - On Linux, for programs that were started after the last save: the folder
 //!   for temporary files in their environment. That of an agent and of a setup
 //!   command is ours. That of a Git command in the sandbox is in the project,
@@ -118,14 +119,27 @@ fn wait_for<T>(silence: Duration, ask: impl Fn() -> Option<T>) -> Option<T> {
 
 fn find(last: &Last, all: &[Process]) -> Vec<Program> {
     let me = std::process::id().cast_signed();
-    let running = all.iter().map(|one| Program {
+    let program = |one: &Process| Program {
         pid: one.pid,
         started: one.started,
-    });
-    running
-        .filter(|one| one.pid != me)
-        .filter(|one| last.programs.contains(one) || has_our_temp(one.pid, last))
-        .collect()
+    };
+    let is_saved = |one: &Process| last.programs.contains(&program(one));
+    let mut found: Vec<&Process> = all
+        .iter()
+        .filter(|one| is_saved(one) || has_our_temp(one.pid, last))
+        .collect();
+    let mut next = 0;
+    while next < found.len() {
+        let parent = found[next].pid;
+        for one in all.iter().filter(|one| one.parent == parent) {
+            if !found.iter().any(|known| known.pid == one.pid) {
+                found.push(one);
+            }
+        }
+        next += 1;
+    }
+    found.retain(|one| one.pid != me);
+    found.into_iter().map(program).collect()
 }
 
 /// The environment can hold secrets, so nothing of it is kept.
@@ -205,6 +219,38 @@ mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    #[test]
+    fn what_a_saved_program_started_later_counts_too() {
+        let one = |pid, parent, group, started| Process {
+            pid,
+            parent,
+            group,
+            started,
+        };
+        let last = Last {
+            programs: [(10, 5), (20, 5)]
+                .map(|(pid, started)| Program { pid, started })
+                .into(),
+            temp: "/essorun/temp".into(),
+            sessions: Vec::new(),
+        };
+        let all = [
+            one(10, 1, 10, 5),
+            // Started by it, and then in a group of its own.
+            one(11, 10, 11, 6),
+            one(12, 11, 12, 7),
+            // The number 20 belongs to somebody else now.
+            one(20, 1, 20, 9),
+            one(21, 20, 20, 9),
+            one(30, 1, 30, 5),
+            one(31, 30, 30, 5),
+        ];
+        let pids = |all: &[Process]| -> Vec<_> {
+            find(&last, all).into_iter().map(|one| one.pid).collect()
+        };
+        assert_eq!(pids(&all), [10, 11, 12]);
     }
 
     #[test]

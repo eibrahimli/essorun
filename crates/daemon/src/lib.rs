@@ -56,7 +56,10 @@ mod workspaces;
 
 use std::{
     process::ExitCode,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -127,6 +130,7 @@ impl Parts {
         }
         let mut parts = Self::real(folders, limits);
         if let Some(settings) = testing::settings() {
+            let _ = essorun_workspace::testing::POINT.set(point);
             if !settings.agent.is_empty() {
                 parts.agents = Arc::new(testing::FakeAgents(settings.clone()));
             }
@@ -199,6 +203,7 @@ async fn run() -> Result<(), Error> {
         short_visit: tokio::sync::Mutex::default(),
         news: Default::default(),
         warnings: Mutex::default(),
+        old_programs_run: AtomicBool::new(false),
         boot: leftovers::this_boot(),
         agents: parts.agents,
         agent_checks: Default::default(),
@@ -264,6 +269,7 @@ async fn run() -> Result<(), Error> {
 
 /// Nothing may start before the programs of the last daemon have ended.
 async fn end_leftovers(hub: &Hub) -> Result<(), Error> {
+    hub.old_programs_run.store(true, Ordering::Relaxed);
     let last = leftovers::Last {
         programs: hub
             .database
@@ -287,6 +293,7 @@ async fn end_leftovers(hub: &Hub) -> Result<(), Error> {
         return Ok(());
     };
     if left.is_empty() {
+        hub.old_programs_run.store(false, Ordering::Relaxed);
         hub.database.change(|store| store.forget_programs()).await?;
     } else {
         let numbers: Vec<i32> = left.iter().map(|program| program.pid).collect();
