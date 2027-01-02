@@ -13,6 +13,7 @@ use std::{
     ffi::OsStr,
     fs::{self, DirBuilder, File},
     io::{self, ErrorKind, Write},
+    mem,
     os::{
         fd::OwnedFd,
         unix::{
@@ -315,10 +316,16 @@ impl Work<'_> {
                 .iter()
                 .rposition(|byte| *byte == b'/')
                 .map_or(0, |at| at + 1);
-            is_new_ignored.contains(path)
-                && (name + 1..path.len()).any(|end| ignored.contains(&path[..end]))
+            if is_new_ignored.contains(path) {
+                return (name + 1..path.len()).any(|end| ignored.contains(&path[..end]));
+            }
+            // With "*.db" in .gitignore, Git does not ignore the journal.
+            let database = ["-journal", "-wal", "-shm"]
+                .iter()
+                .find_map(|end| path.strip_suffix(end.as_bytes()));
+            !plan.back.contains(path) && database.is_some_and(|path| ignored.contains(path))
         };
-        let (belong, away) = plan.away.into_iter().partition(belongs);
+        let (belong, away) = mem::take(&mut plan.away).into_iter().partition(belongs);
         plan.away = away;
         plan.stay.extend::<BTreeSet<_>>(belong);
         plan.stay.extend(ignored.iter().map(|path| path.to_vec()));

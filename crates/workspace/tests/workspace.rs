@@ -3391,6 +3391,39 @@ async fn what_cannot_be_put_back_is_named() {
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn a_journal_that_git_does_not_ignore_stays_too() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace, place, stay) = cut_off(
+            &sample,
+            &[],
+            "echo '*.db' >> .gitignore; echo old > dev.db; echo old > same.db; echo agent > a",
+            "echo new > dev.db; for end in journal wal shm old; do echo x > dev.db-$end; done;
+             echo x > same.db-journal; echo x > dev.db-journal-2",
+        )
+        .await;
+        let folder = &workspace.folder;
+        let names = ["dev.db", "dev.db-journal", "dev.db-shm", "dev.db-wal"];
+        assert_eq!(stay, names.map(PathBuf::from));
+        assert!(stay.iter().all(|path| folder.join(path).exists()));
+        for path in ["dev.db-old", "same.db-journal", "dev.db-journal-2"] {
+            assert!(
+                place.join("1").join(path).exists() && !folder.join(path).exists(),
+                "{path}"
+            );
+        }
+        // They are from the check, so they are not in the commit.
+        let commit = project.commit(&workspace, "work").await.unwrap().unwrap();
+        assert_eq!(
+            sample.git(&format!("diff --name-only {commit}^ {commit}")),
+            ".gitignore\na"
+        );
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn a_commit_by_hand_after_a_cut_off_check_stays() {
     essorun_workspace::testing::without_fence(async {
         let sample = Sample::in_temp();
