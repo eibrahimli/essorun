@@ -804,6 +804,24 @@ fn check_copy(copy: &[PathBuf]) -> Result<(), &'static str> {
 /// Removes folders for temporary files that belong to no session, such as those
 /// of a short visit that was cut off.
 pub async fn clean_temp(hub: &Hub) {
+    let state = hub.folders.agents();
+    let sessions = hub.database.read(|store| store.session_ids()).await;
+    let temps = sessions.map(|ids| {
+        ids.iter()
+            .map(|id| hub.folders.temp(id))
+            .collect::<Vec<_>>()
+    });
+    let cleaned = tokio::task::spawn_blocking(move || {
+        let covers = essorun_agent::clean_covers(&state);
+        let sessions = temps
+            .map_err(std::io::Error::other)
+            .and_then(|temps| essorun_agent::clean_fenced_sessions(&state, &temps));
+        covers.and(sessions)
+    })
+    .await;
+    if !matches!(cleaned, Ok(Ok(()))) {
+        hub.warn("Some folders left by earlier sessions could not be removed.".into());
+    }
     let entries = std::fs::read_dir(hub.folders.all_temp());
     for entry in entries.into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();

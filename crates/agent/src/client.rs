@@ -160,9 +160,11 @@ impl Agent {
             if permission != Permission::FullAccess {
                 let plan = fence::Plan {
                     limits: &limits,
+                    #[cfg(target_os = "linux")]
+                    kind: options.kind,
                     own: &new,
                     closed: home.closed(&options.state),
-                    starts: options.state.join(FENCED).join("starts"),
+                    state: options.state.join(FENCED),
                     also_open: open_for_tests(&command),
                 };
                 covers = Some(fence::around(&mut command, &plan)?);

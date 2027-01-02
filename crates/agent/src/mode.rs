@@ -72,7 +72,7 @@ impl Mode {
             // For full access it has only an option at the start.
             (AgentKind::Antigravity, Ask | FullAccess) => "default",
             (AgentKind::Antigravity, AcceptEdits) => "accept-edits",
-            (AgentKind::Antigravity, ApproveForMe) => "auto",
+            (AgentKind::Antigravity, ApproveForMe) => return None,
 
             (AgentKind::Gemini, Ask) => "default",
             (AgentKind::Gemini, AcceptEdits) => "autoEdit",

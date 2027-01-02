@@ -13,9 +13,10 @@ use std::{
 use essorun_workspace::fence::{Ended, Fence, Outcome};
 use tempfile::TempDir;
 
-/// In the home folder and not in `/tmp`, because the fence replaces that one.
+/// Outside `/tmp`, because the fence replaces that folder.
 pub fn folder() -> (TempDir, PathBuf) {
-    let home = std::env::home_dir().unwrap();
+    let home = std::env::var_os("ESSORUN_TEST_WORKSPACES")
+        .map_or_else(|| std::env::home_dir().unwrap(), PathBuf::from);
     let temp = tempfile::Builder::new()
         .prefix(".essorun-test-")
         .tempdir_in(home)

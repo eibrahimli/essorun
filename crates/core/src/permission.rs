@@ -52,9 +52,9 @@ pub fn offered(agent: &str) -> &'static [Permission] {
     use Permission::*;
     match agent {
         "codex" => &[Ask, ApproveForMe, FullAccess],
-        "claude-code" | "antigravity" => &Permission::ALL,
+        "claude-code" => &Permission::ALL,
         "opencode" => &[Ask, FullAccess],
-        "gemini" => &[Ask, AcceptEdits, FullAccess],
+        "antigravity" | "gemini" => &[Ask, AcceptEdits, FullAccess],
         _ => &[],
     }
 }

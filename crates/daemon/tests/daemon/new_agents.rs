@@ -174,3 +174,60 @@ fn antigravity_reopens_in_the_selected_mode_and_deletes_its_copy() {
 fn gemini_reopens_in_the_selected_mode_and_deletes_its_copy() {
     check_lifetime("gemini", AcceptEdits, "autoEdit", "yolo");
 }
+
+#[test]
+fn fenced_folders_are_cleaned_after_a_crash() {
+    let mut machine = Machine::new();
+    let home = machine.home().join("user");
+    std::fs::create_dir(&home).unwrap();
+    machine.settings["agent_env"] = json!({
+        "HOME": home, "ESSORUN_OPEN_FOLDER": machine.fake()
+    });
+    let preexisting = machine.project().join(".agent");
+    std::fs::create_dir(&preexisting).unwrap();
+    let filled = machine.project().join("_agents");
+    machine.start_and_die_at("agent-started");
+    machine.wait_until_answers();
+    machine.add_project();
+    let mut new = machine.new_session("say hi");
+    new.agent = "antigravity".into();
+    new.new_worktree = false;
+    let session = new.id.clone();
+    assert!(matches!(
+        machine.ask(Request::Start(new)),
+        Reply::Session(_)
+    ));
+    machine.wait_until_dead();
+    assert_eq!(conversation(&machine, &session), None);
+    let made = machine.project().join(".agents");
+    assert!(made.is_dir());
+    std::fs::write(filled.join("keep"), "sample").unwrap();
+
+    let fenced = machine.folder().join("private/agents/fenced");
+    let sessions = fenced.join("antigravity");
+    assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 1);
+    let shared = fenced.join("opencode/data");
+    std::fs::create_dir_all(&shared).unwrap();
+    let database = shared.join("opencode.db");
+    std::fs::write(&database, "sample").unwrap();
+    let orphan = fenced
+        .join("opencode-sessions")
+        .join("0123456789abcdef0123456789abcdef");
+    std::fs::create_dir_all(&orphan).unwrap();
+
+    machine.start();
+    assert!(!made.exists());
+    assert!(preexisting.is_dir() && filled.join("keep").is_file());
+    assert!(!orphan.exists());
+    assert_eq!(std::fs::read(&database).unwrap(), b"sample");
+    assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 1);
+    assert_eq!(
+        machine.ask(Request::Delete {
+            session,
+            anyway: true
+        }),
+        Reply::Done
+    );
+    assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
+    assert_eq!(std::fs::read(database).unwrap(), b"sample");
+}

@@ -8,9 +8,10 @@
 //! conversations, so its sessions share one folder.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fs,
-    io::ErrorKind,
+    io::{self, ErrorKind},
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, symlink},
@@ -34,8 +35,10 @@ pub(crate) struct Own {
     pub folder: PathBuf,
     /// Files that the agent needs and must not change.
     pub fixed: Option<PathBuf>,
-    /// The files behind the links to the login. An agent writes a new login there.
+    /// The files behind the links to logins that the agent may refresh in place.
     pub logins: Vec<PathBuf>,
+    /// The files behind links that the agent only needs to read.
+    pub read_only_logins: Vec<PathBuf>,
     /// The links themselves.
     links: Vec<PathBuf>,
     /// Folders of a project whose files could start programs without a question.
@@ -58,23 +61,97 @@ fn name(kind: AgentKind) -> &'static str {
     }
 }
 
-/// The folder of one session, by the name of the session's folder.
-fn of_session(kind: AgentKind, state: &Path, key: &str) -> PathBuf {
-    let fenced = state.join(FENCED);
+const SESSION_ROOTS: [&str; 3] = ["antigravity", "gemini", "opencode-sessions"];
+
+fn session_root(kind: AgentKind) -> &'static str {
     match kind {
-        AgentKind::OpenCode => fenced.join("opencode-sessions").join(key),
-        _ => fenced.join(name(kind)).join(key),
+        AgentKind::OpenCode => "opencode-sessions",
+        _ => name(kind),
     }
 }
 
-/// The folder for temporary files is always the same one for a session, and no
-/// other session has it.
-fn key(temp: &Path) -> String {
-    let hash = Sha256::digest(temp.as_os_str().as_bytes());
+/// The folder of one session, by the name of the session's folder.
+fn of_session(kind: AgentKind, state: &Path, key: &str) -> PathBuf {
+    state.join(FENCED).join(session_root(kind)).join(key)
+}
+
+/// A delete has the same temporary path even when no conversation was saved.
+pub fn delete_fenced_session(kind: AgentKind, state: &Path, temp: &Path) -> io::Result<()> {
+    if kind.needs_fence() {
+        let path = of_session(kind, state, &key(temp));
+        remove_session(&path)?;
+    }
+    Ok(())
+}
+
+/// Only the per-session roots contain folders that can be removed this way.
+pub fn clean_fenced_sessions(state: &Path, temps: &[PathBuf]) -> io::Result<()> {
+    let keys: BTreeSet<_> = temps.iter().map(|temp| key(temp)).collect();
+    let fenced = state.join(FENCED);
+    if !directory(&fenced)? {
+        return Ok(());
+    }
+    let mut result = Ok(());
+    for name in SESSION_ROOTS {
+        let root = fenced.join(name);
+        let clean = || -> io::Result<()> {
+            if directory(&root)? {
+                for entry in fs::read_dir(root)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    if name
+                        .to_str()
+                        .is_some_and(|name| is_key(name) && !keys.contains(name))
+                        && let Err(error) = remove_folder(&entry.path())
+                    {
+                        result = Err(error);
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = clean() {
+            result = Err(error);
+        }
+    }
+    result
+}
+
+fn directory(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(data) => Ok(data.is_dir()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_session(path: &Path) -> io::Result<()> {
+    let root = path.parent().expect("a session root");
+    let fenced = root.parent().expect("the fenced folder");
+    if directory(fenced)? && directory(root)? {
+        remove_folder(path)?;
+    }
+    Ok(())
+}
+
+fn remove_folder(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// A session's temporary path stays the same across daemon starts.
+pub(crate) fn key(path: &Path) -> String {
+    let hash = Sha256::digest(path.as_os_str().as_bytes());
     hash[..16]
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+fn is_key(key: &str) -> bool {
+    key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Our name for a conversation: the folder of the session and the agent's own name.
@@ -84,9 +161,8 @@ pub(crate) fn full_id(key: &str, id: &str) -> String {
 
 pub(crate) fn split_id(id: &str) -> Option<(&str, &str)> {
     let (key, own) = id.split_once('/')?;
-    let is_hash = key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit());
     let good = |byte: u8| byte.is_ascii_alphanumeric() || b"-_".contains(&byte);
-    (is_hash && !own.is_empty() && own.bytes().all(good)).then_some((key, own))
+    (is_key(key) && !own.is_empty() && own.bytes().all(good)).then_some((key, own))
 }
 
 impl Own {
@@ -102,6 +178,7 @@ impl Own {
             folder: of_session.clone(),
             fixed: None,
             logins: Vec::new(),
+            read_only_logins: Vec::new(),
             links: Vec::new(),
             covered: &[],
             args: Vec::new(),
@@ -142,7 +219,7 @@ impl Own {
     /// Links the login of the user. Essorun never reads or copies it. But when
     /// Antigravity CLI renews a login, it puts a file in the place of the link. So
     /// the link is made new here, and [`Own::clean_up`] removes what is there.
-    fn link_login(&mut self, login: &Path, link: &Path) -> Result<bool> {
+    fn link_login(&mut self, login: &Path, link: &Path, renew_in_place: bool) -> Result<bool> {
         self.links.push(link.to_owned());
         match fs::remove_file(link) {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(Error::Start(error)),
@@ -152,7 +229,11 @@ impl Own {
             return Ok(false);
         };
         symlink(&login, link).map_err(Error::Start)?;
-        self.logins.push(login);
+        if renew_in_place {
+            self.logins.push(login);
+        } else {
+            self.read_only_logins.push(login);
+        }
         Ok(true)
     }
 
@@ -229,8 +310,9 @@ impl Own {
         let theirs = user.join(".gemini/antigravity-cli");
         let mut has_file = false;
         // It takes the first one only when the second one is there too.
+        // On refresh it replaces the link in its own folder.
         for name in [LOGIN.to_owned(), format!("{LOGIN}-session")] {
-            has_file |= self.link_login(&theirs.join(&name), &data.join(name))?;
+            has_file |= self.link_login(&theirs.join(&name), &data.join(name), false)?;
         }
         if has_file {
             // Without this, it asks only the keyring of the system, which a clean
@@ -260,12 +342,14 @@ impl Own {
         let has_login = self.link_login(
             &theirs.join("oauth_creds.json"),
             &data.join("oauth_creds.json"),
+            true,
         )?;
         let name = "google_accounts.json";
-        self.link_login(&theirs.join(name), &data.join(name))?;
+        self.link_login(&theirs.join(name), &data.join(name), false)?;
         let name = "gemini-credentials.json";
-        let mut has_key = self.link_login(&theirs.join(name), &data.join(name))?;
-        has_key |= self.link_login(&theirs.join(".env"), &self.folder.join(".env"))?;
+        // The encrypted file backend also writes out renewed OAuth tokens.
+        let mut has_key = self.link_login(&theirs.join(name), &data.join(name), true)?;
+        has_key |= self.link_login(&theirs.join(".env"), &self.folder.join(".env"), false)?;
 
         let is_full = permission == Permission::FullAccess;
         let mut settings = json!({
@@ -406,7 +490,8 @@ mod tests {
         fs::write(&login, "secret").unwrap();
         let own = prepare();
         assert!(force(&own) && !own.is_new);
-        assert_eq!(own.logins, [login.canonicalize().unwrap()]);
+        assert!(own.logins.is_empty());
+        assert_eq!(own.read_only_logins, [login.canonicalize().unwrap()]);
         let link = own
             .folder
             .join("antigravity-cli/antigravity-oauth-token-unified");

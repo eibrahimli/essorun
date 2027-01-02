@@ -247,9 +247,10 @@ On one of your computers, Full access [starts only from a computer](decisions/00
 
 - Agents can read most files of the user, including files in `.ssh`.
 - Codex in **Approve for me** can let a checked command run outside its sandbox. Such a command could reach the daemon's keys.
-- Commands run by Antigravity CLI and Gemini CLI can use the internet. They can read that agent's login and the folder of their own session.
-- OpenCode itself can read its database, which holds its login and all its conversations. On Linux its commands run in a second sandbox and cannot see the database. On the Mac this second sandbox is absent. After a delete, old bytes may stay in the database log until they are overwritten. The copy of the rules from Essorun stays too.
+- Commands run by Antigravity CLI and Gemini CLI can use the internet. They can read that agent's login and the folder of their own session. Gemini CLI and its commands can also change the user's OAuth token files that Gemini CLI needs to renew its login.
+- OpenCode itself can read its database, which holds its login and all its conversations. On Linux its commands run in a second sandbox and cannot see the database. The outer sandbox still lets OpenCode create the Linux user namespace needed to start the inner sandbox. The inner sandbox prevents commands from creating further user namespaces. On the Mac this second sandbox is absent. After a delete, old bytes may stay in the database log until they are overwritten. The copy of the rules from Essorun stays too.
 - In the sandbox, Antigravity CLI cannot use the project's `.agents` folder, and Gemini CLI cannot use the project's `.gemini` folder. Antigravity CLI was seen to start hooks and servers from that folder without asking. The test hook and server in `.gemini` did not start. Essorun covers that folder as a precaution. If a folder to be covered is a link, the agent refuses to start.
+- On Linux, Essorun's sandboxes for setup and check commands and these three agents need bubblewrap 0.8 or newer. A Unix datagram socket pair can still reach a datagram socket visible from inside a sandbox. The filter keeps socket pairs available for programs that use them to talk to their own children.
 
 These trials were on Linux. See the [step 7 results](results/step-7-agents-and-modes.md).
 

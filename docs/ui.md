@@ -177,17 +177,17 @@ Each agent uses these modes for the names in Essorun.
 | Codex | Workspace access | – | Auto review | Full access |
 | Claude Code | Manual | Accept edits | Auto | Bypass permissions |
 | OpenCode | Set by Essorun | – | – | Set by Essorun |
-| Antigravity CLI | Default | Accept edits | Auto | Only an option at the start |
+| Antigravity CLI | Default | Accept edits | — | Only an option at the start |
 | Gemini CLI | Default | Auto Edit | – | YOLO |
 
 - **Full access** is yellow. On the Mac, a short explanation appears when the mouse is over a name.
 - The mode is always visible in the conversation. A closed lock stands next to it, and an open lock next to **Full access**.
 - A change starts with the next message. The daemon closes the old agent and opens the same conversation in the new mode. Antigravity CLI gets **Full access** when its program starts.
-- Some modes depend on the machine or the model. **Approve for me** in Antigravity CLI needs its own sandbox. Claude Code can leave **Approve for me** when a model cannot use it, and refuses **Full access** when it runs as the administrator.
+- Some modes depend on the machine or the model. Claude Code can leave **Approve for me** when a model cannot use it, and refuses **Full access** when it runs as the administrator.
 - Plan mode, which most of these agents have, is not in the menu for now.
 - The button for reasoning is there only when the model has levels to choose from.
 
-In short Linux trials, Claude Code and OpenCode asked before a command. Codex stayed in its sandbox during **Approve for me**. Antigravity CLI asked in **Ask for approval** and wrote a file in **Approve for me**. Its **Accept edits** and **Full access** were tried with a fake agent. OpenCode used a free model. Gemini CLI was tried only with a made-up model. See [what each trial showed](results/step-7-agents-and-modes.md#what-we-saw) and [what the agents can reach](security.md#limits-of-permission-modes).
+In short Linux trials, Claude Code and OpenCode asked before a command. Codex stayed in its sandbox during **Approve for me**. Antigravity CLI asked in **Ask for approval**. Its **Accept edits** and **Full access** were tried with a fake agent. OpenCode used a free model. Gemini CLI was tried only with a made-up model. See [what each trial showed](results/step-7-agents-and-modes.md#what-we-saw) and [what the agents can reach](security.md#limits-of-permission-modes).
 
 ## Which screens are drawn
 

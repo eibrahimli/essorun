@@ -9,6 +9,9 @@
 #[cfg(panic = "abort")]
 compile_error!("Essorun must be built with panic = \"unwind\"");
 
+#[cfg(target_os = "linux")]
+#[path = "../../workspace/src/fence/bubblewrap.rs"]
+mod bubblewrap;
 mod client;
 mod command;
 mod delete;
@@ -36,5 +39,7 @@ pub use event::{
     AgentEvent, Choice, PermissionAsk, PermissionChoice, PermissionKind, Setting, ToolState,
     ToolStep, TurnEnd,
 };
+pub use fence::clean_covers;
+pub use own::{clean_fenced_sessions, delete_fenced_session};
 pub use process::StopReport;
 pub use session::{OpenedSession, SessionLimits};

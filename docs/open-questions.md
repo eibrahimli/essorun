@@ -26,6 +26,7 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - Can the daemon's keys be protected from an agent in [its own terminal](security.md#terminals)?
 - Do the walls of Essorun hold in every [permission mode](ui.md#permission-modes)? The [step 7 trials](results/step-7-agents-and-modes.md#what-we-saw) covered some modes on Linux.
 - May commands of Antigravity CLI and Gemini CLI use the internet in **Ask for approval**?
+- Can Antigravity CLI offer **Approve for me** inside Essorun's sandbox? Its own sandbox needs Linux user namespaces. To offer the mode again, Essorun would need a way to start Antigravity's sandbox while keeping the workspace protections in place, and tests that show those protections hold for both the agent and its commands.
 - Should a phone be able to write to a session with **Full access** that a computer started? Today it cannot.
 - Should a session with **Full access** ask for confirmation before it starts, or is a warning enough?
 - Should a Mac always count as a computer for **Full access**, even when it has no computer keys?

@@ -1182,6 +1182,11 @@ impl Session {
         // the previous stop was still being saved.
         self.cancel_finished = None;
         let ended = self.carry_out().await;
+        // A permission change during the turn can let the turn finish. Close
+        // the old agent even if there is no next message to open another one.
+        if !matches!(self.has_old_mode().await, Ok(false)) {
+            self.close_agent().await;
+        }
         self.leave_seat();
         let done = match ended {
             Ok(()) => Ok(()),

@@ -7,6 +7,8 @@
 //! and then becomes the command. Without this word the command never started,
 //! so a broken fence is never mistaken for a command that failed.
 
+#[cfg(target_os = "linux")]
+mod bubblewrap;
 mod calls;
 mod family;
 mod linux;

@@ -9,7 +9,7 @@ The trials used one or two short messages for each check on Linux. They used mad
 | Codex | The model refused the test command, so the trial did not reach a question | Unavailable | Stayed in its sandbox during the trial | Ran without the sandbox | Checked in step 1 | Checked before step 7 |
 | Claude Code | Asked, and No held | Checked in step 1 | Refused the test command | Ran without the sandbox | Checked in step 1 | Checked before step 7 |
 | OpenCode 2.6.7 | Asked and the limits held | Unavailable | Unavailable | Ran without the sandbox | Worked | Worked after a fix |
-| Antigravity CLI 1.6.7 | Asked and the limits held | Fake agent only | Switched to Auto in the conversation and wrote a file | Fake agent only | Worked | Worked |
+| Antigravity CLI 1.6.7 | Asked and the limits held | Fake agent only | Removed after the trial. Its sandbox needs user namespaces. | Fake agent only | Worked | Worked |
 | Gemini CLI 0.74.1 | Asked and the limits held | Wrote without a question | Unavailable | Ran without the sandbox | Worked | Worked |
 
 When the limits held, the agent could neither read a made-up daemon key nor write outside the workspace. All programs ended after each stop. The [security page](../security.md#limits-of-permission-modes) lists what the modes still allow.
@@ -22,6 +22,7 @@ Daemon tests with fake agents checked mode changes at rest and during work for t
 - On a busy Linux host, an agent could start other programs before it joined its control group. Those programs could be left running. Essorun now looks for them after the agent has joined its group, and brings them in too. In eight runs of the mode tests, five failed before the fix and none failed after it. The host was less busy after the fix, so a new test that failed before and passes now is the better proof.
 - Version checks ran one at a time. Gemini CLI alone took 21 to 29 seconds. Essorun reads Gemini CLI's version from its package when it can, and remembers successful version checks until the program file changes. The daemon checks the agents in parallel and stops a version check that takes too long. A fake program checks that the other version checks go on and status still comes back.
 - The test for an agent reporting a wider mode failed once. The agent finished half a second of work before it was stopped. The next 68 runs of the test passed. The cause of the one failure is open. The guard can only act after it receives the report, and it cannot undo work already done.
+- In the earlier Antigravity CLI trial, Auto wrote a file. Essorun now blocks new user namespaces inside its Antigravity CLI sandbox. Bringing Auto back is an [open question](../open-questions.md#safety).
 - Antigravity CLI can replace its own program in the background while it works. Essorun starts it with automatic updates turned off, and gives each session its own folder.
 
 ## What is still open

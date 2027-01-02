@@ -309,3 +309,62 @@ fn a_run_keeps_the_mode_that_its_job_had_when_it_started() {
     jobs.machine.ask(Request::ChangeJob(job.clone()));
     assert_eq!(jobs.info(&job).job.mode(), Permission::AcceptEdits);
 }
+
+#[test]
+fn closing_the_agent_stops_background_writes_without_a_control_group() {
+    let mut machine = Machine::new();
+    machine.no_agent_control_group = true;
+    machine.start();
+    machine.add_project();
+
+    for kind in essorun_agent::AgentKind::ALL {
+        for archive in [false, true] {
+            let samples = machine
+                .home()
+                .join(format!("samples-{}-{archive}", kind.id()));
+            let release = samples.with_extension("release");
+            let mut order = format!(
+                "run (n=0; while [ \"$n\" -lt 100 ]; do echo x >> '{}'; \
+                 n=$((n+1)); sleep 0.1; done) >/dev/null 2>&1 &",
+                samples.display()
+            );
+            if !archive {
+                order.push_str(&format!(
+                    "\nrun while [ ! -f '{}' ]; do sleep 0.05; done",
+                    release.display()
+                ));
+            }
+            let mut new = machine.new_session(&order);
+            new.agent = kind.id().into();
+            new.permission = Some(Permission::FullAccess);
+            let session = new.id.clone();
+            assert!(matches!(
+                machine.ask(Request::Start(new)),
+                Reply::Session(_)
+            ));
+            eventually("the command writes", || samples.exists().then_some(()));
+            if archive {
+                machine.wait_for(&session, SessionState::Ready);
+                assert_eq!(machine.ask(Request::Archive { session }), Reply::Done);
+            } else {
+                assert_eq!(machine.info(&session).state, SessionState::Working);
+                has_changed(&machine, &session, Permission::Ask);
+                std::fs::write(&release, "").unwrap();
+                machine.wait_for(&session, SessionState::Ready);
+                eventually("the old agent is closed", || {
+                    match machine.ask(Request::Status) {
+                        Reply::Status(status) if status.sessions_open == 0 => Some(()),
+                        _ => None,
+                    }
+                });
+            }
+            let stopped = std::fs::read(&samples).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            assert_eq!(
+                std::fs::read(&samples).unwrap(),
+                stopped,
+                "{kind:?} archive={archive}"
+            );
+        }
+    }
+}

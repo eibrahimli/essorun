@@ -10,12 +10,19 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::ErrorKind,
+    io::{self, ErrorKind},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
+    time::SystemTime,
 };
 
-use crate::{AgentCommand, Error, Result, SessionLimits, own::Own};
+#[cfg(target_os = "linux")]
+use crate::AgentKind;
+use crate::{
+    AgentCommand, Error, Result, SessionLimits,
+    own::{self, FENCED, Own},
+};
 
 #[cfg(target_os = "linux")]
 #[path = "../../workspace/src/fence/calls.rs"]
@@ -24,12 +31,14 @@ mod calls;
 /// What the fence needs to know.
 pub(crate) struct Plan<'a> {
     pub limits: &'a SessionLimits,
+    #[cfg(target_os = "linux")]
+    pub kind: AgentKind,
     pub own: &'a Own,
     /// Logins, settings and conversations of agents, and the folder in which
     /// Essorun keeps what belongs to all of them.
     pub closed: Vec<PathBuf>,
-    /// For files that the fence reads at its start. It is closed for the agent.
-    pub starts: PathBuf,
+    /// Essorun's fenced state, closed to the agent.
+    pub state: PathBuf,
     /// Only for tests: where the fake agent keeps its conversations.
     pub also_open: Vec<PathBuf>,
 }
@@ -72,7 +81,7 @@ fn topmost(all: Vec<&PathBuf>) -> Vec<&PathBuf> {
 /// Changes `command` so that it runs inside the fence. Keep the answer until the
 /// agent has ended.
 pub(crate) fn around(command: &mut AgentCommand, plan: &Plan<'_>) -> Result<Covers> {
-    let covers = Covers::make(plan.covered())?;
+    let covers = Covers::make(plan.covered(), &plan.state.join("covers"))?;
     system::around(command, plan)?;
     Ok(covers)
 }
@@ -96,40 +105,114 @@ pub(crate) fn shell_for_commands(
 #[derive(Debug)]
 pub(crate) struct Covers(Vec<PathBuf>);
 
-/// How many agents need a folder, and whether we made it.
-static COVERED: Mutex<BTreeMap<PathBuf, (usize, bool)>> = Mutex::new(BTreeMap::new());
+/// How many agents need a folder, and the record of ownership if we made it.
+static COVERED: Mutex<BTreeMap<PathBuf, (usize, Option<PathBuf>)>> = Mutex::new(BTreeMap::new());
 
-fn covered() -> MutexGuard<'static, BTreeMap<PathBuf, (usize, bool)>> {
+fn covered() -> MutexGuard<'static, BTreeMap<PathBuf, (usize, Option<PathBuf>)>> {
     COVERED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct Cover {
+    folder: PathBuf,
+    device: u64,
+    inode: u64,
+    created: Option<SystemTime>,
+}
+
+impl Cover {
+    fn at(folder: &Path) -> io::Result<Option<Self>> {
+        let data = fs::symlink_metadata(folder)?;
+        Ok(data.is_dir().then(|| Self {
+            folder: folder.to_owned(),
+            device: data.dev(),
+            inode: data.ino(),
+            created: data.created().ok(),
+        }))
+    }
+
+    fn remove(record: &Path) -> io::Result<()> {
+        let cover: Self = serde_json::from_slice(&fs::read(record)?)?;
+        match Self::at(&cover.folder) {
+            Ok(Some(found)) if found == cover => match fs::remove_dir(&cover.folder) {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound
+                    ) => {}
+                Err(error) => return Err(error),
+            },
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::remove_file(record)
+    }
+}
+
+/// Removes empty covers that the earlier daemon recorded before starting agents.
+pub fn clean_covers(state: &Path) -> io::Result<()> {
+    let records = match fs::read_dir(state.join(FENCED).join("covers")) {
+        Ok(records) => records,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut result = Ok(());
+    for record in records {
+        let removed = record.and_then(|entry| {
+            if entry.file_type()?.is_file() {
+                Cover::remove(&entry.path())?;
+            }
+            Ok(())
+        });
+        if removed.is_err() {
+            result = removed;
+        }
+    }
+    result
+}
+
 impl Covers {
-    fn make(folders: impl Iterator<Item = PathBuf>) -> Result<Self> {
+    fn make(folders: impl Iterator<Item = PathBuf>, records: &Path) -> Result<Self> {
         let mut covers = Self(Vec::new());
         let mut all = covered();
         for folder in folders {
             let made = match fs::create_dir(&folder) {
                 Ok(()) => true,
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
-                Err(error) => {
-                    drop(all);
-                    return Err(Error::Start(error));
-                }
+                Err(error) => return Err(Error::Start(error)),
             };
             // The fence covers the end of a link, and the agent could replace the
             // link itself.
-            if !fs::symlink_metadata(&folder).is_ok_and(|data| data.is_dir()) {
-                drop(all);
+            let Some(cover) = Cover::at(&folder).map_err(Error::Start)? else {
                 return Err(Error::Limits(format!(
                     "this has to be a folder, because its files could start programs \
                      without a question: {}",
                     folder.display()
                 )));
+            };
+            let (users, record) = all.entry(folder.clone()).or_default();
+            if made {
+                let saved = (|| {
+                    own::make(records)?;
+                    let file = records.join(own::key(&folder));
+                    let data = serde_json::to_string(&cover)
+                        .map_err(|error| Error::Start(error.into()))?;
+                    own::write(&file, &data)?;
+                    Ok(file)
+                })();
+                match saved {
+                    Ok(file) => *record = Some(file),
+                    Err(error) => {
+                        let _ = fs::remove_dir(&folder);
+                        return Err(error);
+                    }
+                }
             }
-            all.entry(folder.clone()).or_insert((0, made)).0 += 1;
+            *users += 1;
             covers.0.push(folder);
         }
-        drop(all);
         Ok(covers)
     }
 }
@@ -138,14 +221,13 @@ impl Drop for Covers {
     fn drop(&mut self) {
         let mut all = covered();
         for folder in &self.0 {
-            let Some((users, made)) = all.get_mut(folder) else {
+            let Some((users, record)) = all.get_mut(folder) else {
                 continue;
             };
             *users -= 1;
             if *users == 0 {
-                if *made {
-                    // This works only for an empty folder.
-                    let _ = fs::remove_dir(folder);
+                if let Some(record) = record {
+                    let _ = Cover::remove(record);
                 }
                 all.remove(folder);
             }
@@ -165,7 +247,10 @@ mod system {
     };
 
     use super::{Plan, calls};
-    use crate::{AgentCommand, Error, Result, SessionLimits, command::find_on, own, session::text};
+    use crate::{
+        AgentCommand, AgentKind, Error, Result, SessionLimits, bubblewrap, command::find_on, own,
+        session::text,
+    };
 
     /// Every user of the machine can see how programs were started. So the names
     /// of the folders come in a file, which is gone before the agent starts.
@@ -252,6 +337,9 @@ exec "$0" --args 3 --seccomp 4 -- "$@""#;
 
     fn arguments(plan: &Plan<'_>) -> Arguments {
         let mut all = Arguments::new(ALWAYS);
+        if plan.kind != AgentKind::OpenCode {
+            all.add("--disable-userns", &[]);
+        }
         if let Some(names) = name_lookup() {
             all.add("--ro-bind", &[&names, &names]);
         }
@@ -269,6 +357,9 @@ exec "$0" --args 3 --seccomp 4 -- "$@""#;
         for login in &plan.own.logins {
             all.add("--bind", &[login, login]);
         }
+        for login in &plan.own.read_only_logins {
+            all.add("--ro-bind", &[login, login]);
+        }
         inside.iter().for_each(|path| all.cover(path));
         let covered: Vec<PathBuf> = plan.covered().collect();
         covered.iter().for_each(|path| all.cover(path));
@@ -283,8 +374,11 @@ exec "$0" --args 3 --seccomp 4 -- "$@""#;
     pub fn around(command: &mut AgentCommand, plan: &Plan<'_>) -> Result<()> {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let bwrap = find_on(&path, "bwrap")?;
+        if let Some(reason) = bubblewrap::version_problem(&bwrap) {
+            return Err(Error::Limits(reason));
+        }
         let folder = files(
-            &plan.starts,
+            &plan.state.join("starts"),
             &[
                 ("arguments", &arguments(plan).bytes()),
                 ("calls", &calls::filter(false)),
@@ -337,6 +431,7 @@ exec "$0" --args 3 --seccomp 4 -- "$@""#;
         };
         let mut all = Arguments::new(&[
             "--unshare-user",
+            "--disable-userns",
             "--unshare-pid",
             "--unshare-net",
             "--die-with-parent",
@@ -455,6 +550,10 @@ mod system {
         for login in &plan.own.logins {
             rule("(allow file-read* file-write* (literal $))", login);
         }
+        for login in &plan.own.read_only_logins {
+            rule("(allow file-read* (literal $))", login);
+            rule("(deny file-write* (literal $))", login);
+        }
         for path in inside {
             rule(HIDE, path);
         }
@@ -507,7 +606,8 @@ mod tests {
     fn a_covered_folder_goes_with_the_last_session() {
         let place = tempfile::tempdir().unwrap();
         let folder = place.path().join(".agents");
-        let cover = || Covers::make([folder.clone()].into_iter()).unwrap();
+        let cover =
+            || Covers::make([folder.clone()].into_iter(), &place.path().join("records")).unwrap();
         let (one, two) = (cover(), cover());
         drop(one);
         assert!(folder.is_dir());

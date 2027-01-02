@@ -384,6 +384,10 @@ mod cage {
         /// Works only in a part of the control groups that belongs to us, for
         /// example in a systemd service of the user.
         pub fn around(pid: i32, mark: &str) -> Option<Self> {
+            #[cfg(debug_assertions)]
+            if std::env::var_os("ESSORUN_TEST_NO_AGENT_CGROUP").is_some() {
+                return None;
+            }
             let own = fs::read_to_string("/proc/self/cgroup").ok()?;
             let own = own.lines().find_map(|line| line.strip_prefix("0::/"))?;
             let folder = PathBuf::from("/sys/fs/cgroup")

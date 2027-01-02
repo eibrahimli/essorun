@@ -25,6 +25,7 @@ fn works(program: &str, args: &[&str]) -> bool {
 #[cfg(target_os = "linux")]
 mod system {
     use super::{AgentKind, works};
+    use crate::{bubblewrap, command::find_on};
 
     const OUTER: [&str; 9] = [
         "--ro-bind",
@@ -39,10 +40,23 @@ mod system {
     ];
 
     pub fn problem(kind: AgentKind) -> Option<String> {
-        if !works("bwrap", &["--version"]) {
+        if kind.needs_fence() {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let Ok(program) = find_on(&path, "bwrap") else {
+                return Some("bubblewrap is not installed".into());
+            };
+            if let Some(reason) = bubblewrap::version_problem(&program) {
+                return Some(reason);
+            }
+        } else if !works("bwrap", &["--version"]) {
             return Some("bubblewrap is not installed".into());
         }
-        let inside = |command: &[&str]| works("bwrap", &[&OUTER[..], command].concat());
+        let protection: &[&str] = if matches!(kind, AgentKind::Antigravity | AgentKind::Gemini) {
+            &["--disable-userns", "--"]
+        } else {
+            &["--"]
+        };
+        let inside = |command: &[&str]| works("bwrap", &[&OUTER[..], protection, command].concat());
         if !inside(&["true"]) {
             return Some("bubblewrap is installed, but this system does not let it work".into());
         }
@@ -54,6 +68,8 @@ mod system {
             "/",
             "--unshare-user",
             "--unshare-net",
+            "--disable-userns",
+            "--",
             "true",
         ];
         if kind == AgentKind::OpenCode && !inside(&second) {

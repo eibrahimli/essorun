@@ -78,7 +78,6 @@ async fn every_agent_works_in_the_mode_that_was_chosen() {
         (OpenCode, FullAccess, "build"),
         (Antigravity, Ask, "default"),
         (Antigravity, AcceptEdits, "accept-edits"),
-        (Antigravity, ApproveForMe, "auto"),
         (Antigravity, FullAccess, "default"),
         (Gemini, Ask, "default"),
         (Gemini, AcceptEdits, "autoEdit"),
@@ -111,10 +110,7 @@ async fn an_agent_says_which_modes_it_offers() {
         (Codex, vec![Ask, ApproveForMe, FullAccess]),
         (ClaudeCode, vec![Ask, AcceptEdits, ApproveForMe, FullAccess]),
         (OpenCode, vec![Ask, FullAccess]),
-        (
-            Antigravity,
-            vec![Ask, AcceptEdits, ApproveForMe, FullAccess],
-        ),
+        (Antigravity, vec![Ask, AcceptEdits, FullAccess]),
         (Gemini, vec![Ask, AcceptEdits, FullAccess]),
     ];
     for (kind, expected) in all {
@@ -122,12 +118,6 @@ async fn an_agent_says_which_modes_it_offers() {
         assert_eq!(opened.permissions, expected, "{kind:?}");
         agent.stop().await;
     }
-    // Auto depends on the machine and the account.
-    let options = place.options(Antigravity);
-    let started = start(&place, options, &["--without-mode", "auto"]).await;
-    let (agent, _events, opened) = started.unwrap();
-    assert_eq!(opened.permissions, [Ask, AcceptEdits, FullAccess]);
-    agent.stop().await;
 }
 
 /// Nobody gets another mode instead, neither a wider nor a narrower one.
@@ -139,6 +129,7 @@ async fn a_mode_that_is_not_there_is_an_error() {
         (OpenCode, AcceptEdits),
         (OpenCode, ApproveForMe),
         (Gemini, ApproveForMe),
+        (Antigravity, ApproveForMe),
     ] {
         let error = open(&place, kind, permission).await.err().unwrap();
         assert!(matches!(error, Error::NotOffered { .. }), "{error}");
@@ -228,7 +219,7 @@ async fn a_narrower_mode_lasts_only_until_the_next_message() {
     for (kind, permission, mode) in [
         (ClaudeCode, FullAccess, "bypassPermissions"),
         (OpenCode, Ask, "build"),
-        (Antigravity, ApproveForMe, "auto"),
+        (Antigravity, AcceptEdits, "accept-edits"),
         (Gemini, AcceptEdits, "autoEdit"),
     ] {
         let (agent, mut events, opened) = open(&place, kind, permission).await.unwrap();
@@ -389,6 +380,54 @@ async fn agents_without_a_sandbox_get_a_fence() {
         agent.stop().await;
         assert!(output.contains("made-up secret"), "{kind:?} {output}");
         assert!(neighbour.join("made").exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn old_bubblewrap_cannot_start_an_agent_behind_the_fence() {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    if std::env::var_os("ESSORUN_TEST_OLD_BWRAP").is_none() {
+        let place = Place::new();
+        let bin = place.folder("bin");
+        let bwrap = bin.join("bwrap");
+        std::fs::write(&bwrap, "#!/bin/sh\necho 'bubblewrap 0.7.0'\n").unwrap();
+        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "old_bubblewrap_cannot_start_an_agent_behind_the_fence",
+                "--nocapture",
+            ])
+            .env("ESSORUN_TEST_OLD_BWRAP", "1")
+            .env("PATH", &bin)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let place = Place::new();
+    let command = essorun_agent::AgentCommand {
+        program: "/usr/bin/false".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+    };
+    for kind in FENCED {
+        let reason = essorun_agent::sandbox::problem(kind).unwrap();
+        assert!(reason.contains("bubblewrap 0.8 or newer"), "{reason}");
+        let error = Agent::start(&command, place.options(kind))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("bubblewrap 0.8 or newer"),
+            "{error}"
+        );
     }
 }
 
@@ -677,4 +716,80 @@ async fn opencode_gets_its_limits_and_the_rules_of_the_project() {
     let config: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(config["permission"], serde_json::json!({"*": "allow"}));
     assert!(config["shell"].is_null());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn commands_cannot_change_mounts_or_create_user_namespaces() {
+    for kind in FENCED {
+        let place = Place::new();
+        let git = place.workspace.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::write(git.join("config"), "sample").unwrap();
+        let mut options = place.options(kind);
+        options.limits.read_only.push(git.clone());
+        let (agent, mut events, opened) = start(&place, options, &[]).await.unwrap();
+        let run = "command -v unshare && command -v umount &&
+            ! mv -T .git moved && ! umount .git && ! unshare --user true &&
+            test -f .git/config && test ! -e moved && echo protected";
+        let run = run.replace('\n', " ");
+        let command = if kind == OpenCode {
+            let outer = orders(
+                &agent,
+                &mut events,
+                "run ! mv -T .git moved && ! umount .git && test -f .git/config && echo protected",
+            )
+            .await;
+            assert!(outer.contains("protected"), "{outer}");
+            let (key, _) = opened.id.split_once('/').unwrap();
+            let shell = place
+                .folder("state")
+                .join("fenced/opencode-sessions")
+                .join(key)
+                .join("shell");
+            format!("'{}' -c '{run}'", shell.display())
+        } else {
+            run
+        };
+        let output = orders(&agent, &mut events, &format!("run {command}")).await;
+        agent.stop().await;
+        assert!(output.contains("protected"), "{kind:?}: {output}");
+        assert_eq!(std::fs::read(git.join("config")).unwrap(), b"sample");
+    }
+}
+
+#[tokio::test]
+async fn only_the_refreshable_gemini_login_is_writable() {
+    let place = Place::new();
+    let home = place.folder("home");
+    let gemini = home.join(".gemini");
+    std::fs::create_dir(&gemini).unwrap();
+    for name in [
+        ".env",
+        "gemini-credentials.json",
+        "google_accounts.json",
+        "oauth_creds.json",
+    ] {
+        std::fs::write(gemini.join(name), "original").unwrap();
+    }
+    let mut command = place.command(like(Gemini));
+    command.env.push(("HOME".into(), home.into()));
+    let (mut agent, mut events) = Agent::start(&command, place.options(Gemini)).await.unwrap();
+    agent.open().await.unwrap();
+    orders(&agent, &mut events, r#"run echo changed > "$GEMINI_CLI_HOME/.env"
+run for name in oauth_creds.json gemini-credentials.json google_accounts.json; do echo changed > "$GEMINI_CLI_HOME/.gemini/$name"; done"#).await;
+    agent.stop().await;
+    for name in [".env", "google_accounts.json"] {
+        assert_eq!(
+            std::fs::read_to_string(gemini.join(name)).unwrap(),
+            "original",
+            "{name}"
+        );
+    }
+    for name in ["oauth_creds.json", "gemini-credentials.json"] {
+        assert_eq!(
+            std::fs::read_to_string(gemini.join(name)).unwrap(),
+            "changed\n"
+        );
+    }
 }
