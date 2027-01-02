@@ -880,6 +880,11 @@ pub async fn resume_work(
     work(project, workspace, &own).resume(for_agent).await
 }
 
+pub async fn mark_check(project: &Project, workspace: &Workspace, runs: bool) -> Result<()> {
+    let own = find(project, workspace)?;
+    work(project, workspace, &own).mark_check(runs).await
+}
+
 pub async fn leftovers(
     project: &Project,
     workspace: &Workspace,

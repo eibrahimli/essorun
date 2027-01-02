@@ -343,6 +343,13 @@ impl Project {
         to_the_end(async move { place::resume_work(&project, &workspace, for_agent).await }).await
     }
 
+    /// Saves that a check begins, after [`Self::end_work`], or that it has ended. When
+    /// Essorun ends in between, [`Self::leftovers`] has to come first.
+    pub async fn mark_check(&self, workspace: &Workspace, runs: bool) -> Result<()> {
+        let (project, workspace) = (self.clone(), workspace.clone());
+        to_the_end(async move { place::mark_check(&project, &workspace, runs).await }).await
+    }
+
     /// Call this before [`Self::end_work`]. It says what a check that was cut off left
     /// behind, and what the user changed since then. Nothing tells the two apart.
     /// `None` when nothing has to be done.

@@ -3191,6 +3191,204 @@ async fn nothing_changes_when_the_leftovers_cannot_be_moved() {
     .await;
 }
 
+/// The agent works, and then a check is cut off. Gives back what the history would say.
+async fn cut_off(
+    sample: &Sample,
+    copy: &[&str],
+    before: &str,
+    check: &str,
+) -> (Project, Workspace, PathBuf, Vec<PathBuf>) {
+    let (project, workspace) = sample.workspace(copy).await;
+    let place = sample.folder.join("set-aside");
+    sh(&workspace.folder, before);
+    assert!(project.end_work(&workspace).await.unwrap());
+    project.mark_check(&workspace, true).await.unwrap();
+    sh(&workspace.folder, check);
+    let found = project.leftovers(&workspace, true).await.unwrap().unwrap();
+    project.restore_work(&workspace, &place).await.unwrap();
+    (project, workspace, place, found.stay)
+}
+
+/// Is told where the restore is. Other tests can come here too, so it looks for itself.
+#[cfg(debug_assertions)]
+static SAVES: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(debug_assertions)]
+fn saves_in_the_middle(_: &str) {
+    let mut saves = SAVES.lock().unwrap();
+    let Some(folder) = saves.as_ref() else {
+        return;
+    };
+    let is_back = fs::read_to_string(folder.join("a")).is_ok_and(|text| text == "agent\n");
+    if is_back && !folder.join("b").exists() {
+        fs::write(folder.join("a"), "user a\n").unwrap();
+        fs::write(folder.join("b"), "user b\n").unwrap();
+        *saves = None;
+    }
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn what_the_user_saves_during_the_restore_is_never_lost() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        let (folder, place) = (&workspace.folder, sample.folder.join("set-aside"));
+        sh(folder, "echo agent > a; echo agent > b");
+        assert!(project.end_work(&workspace).await.unwrap());
+        sh(folder, "echo check > a; echo check > b; echo check > c");
+        assert!(project.leftovers(&workspace, true).await.unwrap().is_some());
+        // "a" is back, and "b" is not back yet.
+        *SAVES.lock().unwrap() = Some(folder.clone());
+        let _ = essorun_workspace::testing::POINT.set(saves_in_the_middle);
+        let why = reason(project.restore_work(&workspace, &place).await);
+        assert!(SAVES.lock().unwrap().is_none(), "the test proves something");
+        assert!(
+            !why.contains("Nothing in the workspace was changed"),
+            "{why}"
+        );
+        assert!(why.contains(place.to_str().unwrap()), "{why}");
+        let read = |path: &Path| fs::read_to_string(path).unwrap();
+        assert_eq!(read(&folder.join("a")), "user a\n");
+        assert_eq!(read(&folder.join("b")), "user b\n");
+        assert_eq!(read(&place.join("1/a")), "check\n");
+        assert_eq!(read(&place.join("1/b")), "check\n");
+
+        // The next try does the rest, and keeps those too.
+        assert!(
+            project
+                .leftovers(&workspace, true)
+                .await
+                .unwrap()
+                .unwrap()
+                .moves
+        );
+        project.restore_work(&workspace, &place).await.unwrap();
+        for name in ["a", "b"] {
+            assert_eq!(read(&folder.join(name)), "agent\n");
+            let kept = fs::read_dir(&place).unwrap();
+            let kept = kept.map(|entry| fs::read_to_string(entry.unwrap().path().join(name)));
+            let kept: Vec<_> = kept.flatten().collect();
+            for text in ["check\n".to_owned(), format!("user {name}\n")] {
+                assert!(kept.contains(&text), "{name}: {kept:?}");
+            }
+        }
+        assert!(!folder.join("c").exists());
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_check_that_has_ended_has_nothing_to_put_back() {
+    essorun_workspace::testing::without_fence(async {
+        let sample = Sample::in_temp();
+        let (project, workspace) = sample.workspace(&[]).await;
+        sh(&workspace.folder, "echo agent > a");
+        assert!(project.end_work(&workspace).await.unwrap());
+        project.mark_check(&workspace, true).await.unwrap();
+        sh(&workspace.folder, "echo check > a");
+        // "Try again" after a problem does not open the work.
+        assert!(!project.resume_work(&workspace, false).await.unwrap());
+        assert!(project.leftovers(&workspace, true).await.unwrap().is_some());
+
+        project.mark_check(&workspace, false).await.unwrap();
+        assert!(!project.resume_work(&workspace, false).await.unwrap());
+        assert_eq!(project.leftovers(&workspace, true).await.unwrap(), None);
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn what_cannot_be_put_back_is_named() {
+    essorun_workspace::testing::without_fence(async {
+        let names = |all: &[&str]| all.iter().map(PathBuf::from).collect::<Vec<_>>();
+
+        // The journal of a database stays beside it. Everything else that is new goes.
+        let sample = Sample::in_temp();
+        let (_project, workspace, place, stay) = cut_off(
+            &sample,
+            &[],
+            "mkdir data; echo old > data/dev.db; echo old > data/same.db; echo agent > a",
+            "echo new > data/dev.db; echo x > data/dev.db-journal; echo x > data/dev.db-wal;
+             echo x > data/same.db-wal; echo x > data/dev; echo x > data/other",
+        )
+        .await;
+        let folder = &workspace.folder;
+        assert_eq!(
+            stay,
+            names(&["data/dev.db", "data/dev.db-journal", "data/dev.db-wal"])
+        );
+        assert!(stay.iter().all(|path| folder.join(path).exists()));
+        for path in ["data/same.db-wal", "data/dev", "data/other"] {
+            assert!(
+                place.join("1").join(path).exists() && !folder.join(path).exists(),
+                "{path}"
+            );
+        }
+
+        // Named pipes move, a new ".git" and a changed copy stay.
+        let sample = Sample::in_temp();
+        let (project, workspace, place, stay) = cut_off(
+            &sample,
+            &[".env"],
+            "echo data/ > .gitignore; mkdir lib; echo agent > lib/a; mkfifo old gone",
+            "mkfifo pipe sub/pipe; rm gone; git init -q lib; echo check > .env",
+        )
+        .await;
+        let folder = &workspace.folder;
+        assert_eq!(stay, names(&[".env", "gone", "lib/.git"]));
+        for path in ["pipe", "sub/pipe"] {
+            assert!(
+                place.join("1").join(path).exists() && !folder.join(path).exists(),
+                "{path}"
+            );
+        }
+        assert!(folder.join("old").exists() && folder.join("lib/.git").exists());
+        assert_eq!(fs::read_to_string(folder.join("lib/a")).unwrap(), "agent\n");
+        assert_eq!(fs::read_to_string(folder.join(".env")).unwrap(), "check\n");
+        drop(project);
+
+        // The setup loaded the content, and Git knows only the small text.
+        let sample = Sample::in_temp();
+        let script = sample.folder.join("large.sh");
+        fs::write(&script, LARGE).unwrap();
+        let clean = quoted(Path::new(&format!("sh {}", quoted(&script))));
+        sample.git(&format!("config filter.large.clean {clean}"));
+        sample.git("config filter.large.smudge cat");
+        sample.git("config filter.large.required true");
+        sh(
+            &sample.project,
+            "echo '*.bin filter=large' > .gitattributes; echo content > data.bin; git add -A;
+             git commit -qm large",
+        );
+        let (project, workspace) = sample.workspace(&[]).await;
+        let (folder, place) = (&workspace.folder, sample.folder.join("set-aside"));
+        assert!(
+            fs::read_to_string(folder.join("data.bin"))
+                .unwrap()
+                .starts_with("version")
+        );
+        sh(folder, "echo content > data.bin");
+        project.begin_work(&workspace, true).await.unwrap();
+        sh(folder, "echo agent > a; echo agent > z");
+        assert!(project.end_work(&workspace).await.unwrap());
+        sh(folder, "echo check > data.bin; echo check > a; rm z");
+        let found = project.leftovers(&workspace, true).await.unwrap().unwrap();
+        assert_eq!(found.stay, names(&["data.bin"]));
+        project.restore_work(&workspace, &place).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(folder.join("data.bin")).unwrap(),
+            "check\n"
+        );
+        for name in ["a", "z"] {
+            assert_eq!(fs::read_to_string(folder.join(name)).unwrap(), "agent\n");
+        }
+    })
+    .await;
+}
+
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn a_commit_by_hand_after_a_cut_off_check_stays() {

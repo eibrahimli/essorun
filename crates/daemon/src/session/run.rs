@@ -366,7 +366,7 @@ impl Session {
         let leftovers = match found {
             Ok(Some(leftovers)) => leftovers,
             Ok(None) => return Ok(Ok(())),
-            Err(reason) => return Ok(Err(reason)),
+            Err(reason) => return Ok(Err(not_seen(&reason))),
         };
         let place = self.hub.folders.set_aside(&self.id);
         let stay = (!leftovers.stay.is_empty()).then(|| named_paths(&leftovers.stay));
@@ -376,14 +376,15 @@ impl Session {
         if patient {
             self.settle_patiently().await?;
         } else if !self.debts.is_empty() {
-            return Ok(Err("The history could not be saved".into()));
+            return Ok(Err(not_put_back("the history could not be saved")));
         }
         point("restore-told");
         let restores = self.restore_work(details);
-        match patient {
-            true => self.patiently(restores).await,
-            false => Ok(restores.await),
-        }
+        let restored = match patient {
+            true => self.patiently(restores).await?,
+            false => restores.await,
+        };
+        Ok(restored.map_err(|reason| not_put_back(&reason)))
     }
 
     fn find_leftovers(
@@ -440,12 +441,15 @@ impl Session {
         }
     }
 
-    /// A check that was cut off too often does not run again by itself. The work comes back
-    /// all the same, before the user can change something.
+    /// A check that was cut off too often does not run again by itself, and neither does one
+    /// after which the run waits. The work comes back all the same, before the user can
+    /// change something.
     pub(super) async fn put_back_recovered_work(&mut self) {
         let run = self.look_up(|store, id| store.run(id)).await;
-        let is_checking =
-            |run: &Run| run.info.state == RunState::Checking && !run.can_repeat_check();
+        let is_checking = |run: &Run| {
+            let checks = [Some(run.info.state), run.again];
+            checks.contains(&Some(RunState::Checking)) && !run.can_repeat_check()
+        };
         if !run.is_ok_and(|run| run.as_ref().is_some_and(is_checking)) {
             return;
         }
@@ -453,7 +457,7 @@ impl Session {
             return;
         };
         if let Ok(Err(reason)) = self.put_work_back(&details, false).await {
-            self.collector.push(notice(not_put_back(&reason)));
+            self.collector.push(notice(reason));
         }
     }
 
@@ -483,6 +487,8 @@ impl Session {
                     .await
                     .map_err(text)?;
                 if by_hand.is_some() || changed {
+                    let marks = hub.workspaces.mark_check(&project, &workspace, true);
+                    marks.await.map_err(text)?;
                     return Ok(Work::Something);
                 }
                 Ok(Work::Nothing)
@@ -667,8 +673,7 @@ impl Session {
         } else {
             if let Err(reason) = self.put_work_back(&details, true).await? {
                 log::session(&self.id, "the work could not be put back after a restart");
-                let reason = not_put_back(&reason);
-                // The work stays closed, so that the next try puts it back.
+                // The mark of the check stays, so that the next try puts it back.
                 return self.step(self.failed_at(RunState::Checking, reason)).await;
             }
             match self.look_at_work(&details).await? {
@@ -685,8 +690,7 @@ impl Session {
                 }
                 Err(reason) => {
                     log::session(&self.id, "nobody could see what the agent changed");
-                    let reason = words::sentence(&reason);
-                    let reason = format!("Essorun could not see what the agent changed. {reason}");
+                    let reason = not_seen(&reason);
                     self.reopen_after_failure(&details).await;
                     return self.step(self.failed_at(RunState::Checking, reason)).await;
                 }
@@ -753,11 +757,13 @@ impl Session {
                         .save_cancel_with_files(wait, reply, record, async {})
                         .await;
                 }
+                let (hub, git) = (self.hub.clone(), self.git.clone());
                 return self
                     .save_cancel(wait, reply, async move {
                         let _ = stop.send(());
                         let _ = outcome.await;
                         drop(seat);
+                        let _ = check_has_ended(hub, git, &details).await;
                     })
                     .await;
             }
@@ -833,8 +839,16 @@ impl Session {
             );
             Self::commit_and_end(outcome.state, outcome.reason, text)
         } else {
-            let opens = self.open_work(&details);
-            if let Err(reason) = self.patiently(opens).await? {
+            let (hub, git) = (self.hub.clone(), self.git.clone());
+            let ends = self.patiently(check_has_ended(hub, git, &details)).await?;
+            let opened = match ends {
+                Ok(()) => {
+                    let opens = self.open_work(&details);
+                    self.patiently(opens).await?
+                }
+                Err(reason) => Err(reason),
+            };
+            if let Err(reason) = opened {
                 let reason = format!(
                     "Essorun could not reopen the work. {}",
                     words::sentence(&reason)
@@ -865,6 +879,10 @@ impl Session {
         let Some(job) = &run.settings else {
             return Err(Break::Broken);
         };
+        if job.check {
+            // Without the project, the commit fails too and says why.
+            let _ = check_has_ended(self.hub.clone(), self.git.clone(), &details).await;
+        }
         let line = words::run_line(&self.id);
         let message = words::commit_message(job, &line);
         let made = self.commit_once(&details.project, workspace, line, message);
@@ -1208,6 +1226,34 @@ impl Session {
             log::store("the time of a run could not be saved", &error);
         }
     }
+}
+
+fn not_seen(reason: &str) -> String {
+    let reason = words::sentence(reason);
+    format!("Essorun could not see what the agent changed. {reason}")
+}
+
+/// From now on, what is in the workspace does not have to go back.
+async fn check_has_ended(
+    hub: Arc<Hub>,
+    git: Arc<Mutex<()>>,
+    details: &Details,
+) -> Result<(), String> {
+    let details = details.clone();
+    let marks = essorun_workspace::spawn(async move {
+        let _until_it_is_done = git.lock_owned().await;
+        let mark = async {
+            let project = open_saved_project(&hub, &details.project, Needs::Nothing).await;
+            let project = project.map_err(|error| error.to_string())?;
+            let workspace = workspace_of(&details);
+            let marks = hub.workspaces.mark_check(&project, &workspace, false);
+            marks.await.map_err(|error| error.to_string())
+        };
+        hub.watched(&details.info.id, mark).await
+    });
+    marks
+        .await
+        .map_err(|_| "it was not carried out".to_owned())?
 }
 
 fn not_put_back(reason: &str) -> String {

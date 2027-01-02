@@ -94,6 +94,15 @@ pub trait Workspaces: Send + Sync {
         for_agent: bool,
     ) -> Later<'a, bool>;
 
+    fn mark_check<'a>(
+        &'a self,
+        project: &'a Project,
+        workspace: &'a Workspace,
+        runs: bool,
+    ) -> Later<'a, ()> {
+        Box::pin(project.mark_check(workspace, runs))
+    }
+
     fn leftovers<'a>(
         &'a self,
         project: &'a Project,

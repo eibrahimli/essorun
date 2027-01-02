@@ -26,14 +26,15 @@ use std::{
 use nix::{
     errno::Errno,
     fcntl::{AtFlags, OFlag, open, openat, renameat},
-    sys::stat::{Mode, fstatat, mkdirat},
+    sys::stat::{Mode, SFlag, fstatat, mkdirat},
     unistd::{UnlinkatFlags, unlinkat},
 };
 
 use super::{Phase, State, WHAT, Work};
 use crate::{
     Result,
-    git::{self, Input, parts, problem},
+    copy::copied,
+    git::{self, Input, problem},
     large,
     place::must_be_settled,
     remove_tree,
@@ -41,8 +42,9 @@ use crate::{
     testing_point as point,
 };
 
-/// All folders of the workspace when the work was closed. Git does not record them.
-const FOLDERS: &str = "essorun-run-folders";
+/// What Git does not tell about the workspace when the work was closed: see
+/// [`Work::save_unseen`].
+const UNSEEN: &str = "essorun-run-unseen";
 /// The files that come back wait here.
 const READY: &str = "ready";
 
@@ -51,7 +53,7 @@ const READY: &str = "ready";
 pub struct Leftovers {
     /// Something has to leave the workspace.
     pub moves: bool,
-    /// Nobody has the old content of these, so they stay as they are.
+    /// These cannot be put back, so they stay as they are.
     pub stay: Vec<PathBuf>,
 }
 
@@ -67,31 +69,49 @@ struct Plan {
 }
 
 impl Work<'_> {
-    /// Remembers the folders. Those with ignored files are in the other list.
-    pub(super) async fn save_folders(&self, state: &State) -> Result<()> {
+    /// Remembers what [`Self::unseen`] finds. Folders with ignored files are in the other
+    /// list. After an empty part come the copied files that Git does not ignore, each with
+    /// a stamp.
+    pub(super) async fn save_unseen(&self, state: &State) -> Result<()> {
         let known: HashSet<_> = state
             .ignored_at_end
             .keys()
             .flat_map(|path| parents(path))
             .collect();
         let mut list = Vec::new();
-        for path in self.folders().await? {
-            if !known.contains(path.as_slice()) {
-                list.extend(path);
+        for entry in self.unseen().await? {
+            if !entry
+                .strip_suffix(b"/")
+                .is_some_and(|folder| known.contains(folder))
+            {
+                list.extend(entry);
                 list.push(0);
             }
         }
+        list.push(0);
+        for path in copied(self.own)? {
+            if !state.ignored_at_end.contains_key(&path) {
+                let stamp = self.stamp(&path);
+                list.extend(path);
+                list.extend(format!("\0{stamp}\0").bytes());
+            }
+        }
         let scratch = Scratch::new(self.own)?;
-        let path = scratch.0.join(FOLDERS);
+        let path = scratch.0.join(UNSEEN);
         let mut file = File::create(&path)?;
         file.write_all(&list)?;
         file.sync_all()?;
-        Ok(fs::rename(path, self.own.join(FOLDERS))?)
+        Ok(fs::rename(path, self.own.join(UNSEEN))?)
     }
 
-    /// Every folder in the workspace, the upper ones first. Other Git projects and
-    /// submodules are in the list, but not what is in them.
-    async fn folders(&self) -> Result<Vec<Vec<u8>>> {
+    fn stamp(&self, path: &[u8]) -> String {
+        stage::ignored_stamp(&self.workspace.folder, path).unwrap_or_else(|| "-".into())
+    }
+
+    /// What Git never lists. Folders have a slash at the end, and come before what is in
+    /// them. Then there are named pipes and the like, and every ".git" that is not ours.
+    /// What is in other Git projects and submodules is not in the list.
+    async fn unseen(&self) -> Result<Vec<Vec<u8>>> {
         let submodules = self.project.submodules(&self.workspace.start).await?;
         let top = self.workspace.folder.clone();
         crate::blocking(move || {
@@ -103,14 +123,23 @@ impl Work<'_> {
                 };
                 for entry in all {
                     let entry = entry?;
-                    if !entry.file_type()?.is_dir() || entry.file_name() == ".git" {
-                        continue;
-                    }
+                    let kind = entry.file_type()?;
                     let path = folder.join(entry.file_name());
-                    let is_other = top.join(&path).join(".git").symlink_metadata().is_ok();
-                    found.push(path.as_os_str().as_bytes().to_vec());
-                    if !is_other && !submodules.contains(&path) {
-                        waiting.push(path);
+                    let name = path.as_os_str().as_bytes();
+                    if entry.file_name() == ".git" {
+                        if !folder.as_os_str().is_empty() {
+                            found.push(name.to_vec());
+                        }
+                    } else if kind.is_dir() {
+                        found.push([name, b"/"].concat());
+                        let is_other = top.join(&path).join(".git").symlink_metadata().is_ok();
+                        if is_other {
+                            found.push([name, b"/.git"].concat());
+                        } else if !submodules.contains(&path) {
+                            waiting.push(path);
+                        }
+                    } else if !kind.is_file() && !kind.is_symlink() {
+                        found.push(name.to_vec());
                     }
                 }
             }
@@ -118,6 +147,20 @@ impl Work<'_> {
             Ok(found)
         })
         .await
+    }
+
+    /// A check begins. Save this before it starts: when Essorun ends now, the work has to
+    /// come back first, whatever fails then. Take it back when the check has ended.
+    pub async fn mark_check(&self, runs: bool) -> Result<()> {
+        let (from, to) = match runs {
+            true => (Phase::Closed, Phase::MustRestore),
+            false => (Phase::MustRestore, Phase::Closed),
+        };
+        if let Some(mut state) = self.load()?.filter(|state| state.phase == from) {
+            state.phase = to;
+            self.save(&state)?;
+        }
+        Ok(())
     }
 
     /// Looks what an interrupted check left behind. `None` when there was no such check,
@@ -128,7 +171,7 @@ impl Work<'_> {
         };
         match state.phase {
             Phase::Closed => {
-                // After a problem, "try again" has to come back here.
+                // The check has ended, but Essorun ended before it could save that.
                 state.phase = Phase::MustRestore;
                 self.save(&state)?;
             }
@@ -238,9 +281,14 @@ impl Work<'_> {
                 .filter(|(path, stamp)| stamp.starts_with('!') && other.get(*path) != Some(stamp));
             changed.extend(different.map(|(path, _)| path.clone()));
         }
-        changed.extend(ignored.into_keys().filter(|path| !was_ignored(path)));
+        let new_ignored: Vec<_> = ignored
+            .into_keys()
+            .filter(|path| !was_ignored(path))
+            .collect();
+        changed.extend(new_ignored.iter().cloned());
         changed.retain(|path| !by_hand.contains_key(path));
 
+        let is_new_ignored: HashSet<_> = new_ignored.into_iter().collect();
         let mut plan = Plan::default();
         for path in changed {
             let large = old.large.get(&path).and_then(|old| old.strip_prefix('!'));
@@ -256,12 +304,24 @@ impl Work<'_> {
             }
         }
         // Nobody has the old content of an ignored file.
-        let differs = |path: &[u8], old: &String| {
-            stage::ignored_stamp(&self.workspace.folder, path).as_ref() != Some(old)
-        };
         let ignored = state.ignored_at_end.iter();
-        let ignored = ignored.filter(|(path, old)| differs(path, old));
-        plan.stay.extend(ignored.map(|(path, _)| path.clone()));
+        let ignored: HashSet<_> = ignored
+            .filter(|(path, old)| self.stamp(path) != **old)
+            .map(|(path, _)| path.as_slice())
+            .collect();
+        // The journal of a database belongs to it. Without it, the database is damaged.
+        let belongs = |path: &Vec<u8>| {
+            let name = path
+                .iter()
+                .rposition(|byte| *byte == b'/')
+                .map_or(0, |at| at + 1);
+            is_new_ignored.contains(path)
+                && (name + 1..path.len()).any(|end| ignored.contains(&path[..end]))
+        };
+        let (belong, away) = plan.away.into_iter().partition(belongs);
+        plan.away = away;
+        plan.stay.extend::<BTreeSet<_>>(belong);
+        plan.stay.extend(ignored.iter().map(|path| path.to_vec()));
         for path in self.lfs_content(&before, &plan.back).await? {
             plan.back.remove(&path);
             plan.away.remove(&path);
@@ -274,13 +334,22 @@ impl Work<'_> {
             path.symlink_metadata().is_ok()
         });
 
-        // An older Essorun did not save the folders. Then only files move.
-        let saved = match fs::read(self.own.join(FOLDERS)) {
+        let saved = match fs::read(self.own.join(UNSEEN)) {
             Ok(saved) => saved,
+            // The check began with an older Essorun. Then only files move.
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(plan),
             Err(error) => return Err(error.into()),
         };
-        let saved: HashSet<&[u8]> = parts(&saved).collect();
+        let mut saved = saved.split(|byte| *byte == 0);
+        let unseen: HashSet<&[u8]> = saved
+            .by_ref()
+            .take_while(|entry| !entry.is_empty())
+            .collect();
+        while let (Some(path), Some(stamp)) = (saved.next(), saved.next()) {
+            if self.stamp(path).as_bytes() != stamp && !by_hand.contains_key(path) {
+                plan.stay.insert(path.to_vec());
+            }
+        }
         let others: HashSet<_> = state
             .ignored_at_end
             .keys()
@@ -288,56 +357,88 @@ impl Work<'_> {
             .flat_map(|path| parents(path))
             .collect();
         let (mut new, mut there) = (HashSet::new(), HashSet::new());
-        for path in self.folders().await? {
-            let was_there = saved.contains(path.as_slice()) || others.contains(path.as_slice());
-            if !was_there && !parents(&path).any(|above| new.contains(above)) {
-                new.insert(path.clone());
+        for entry in self.unseen().await? {
+            let folder = entry.strip_suffix(b"/");
+            let path = folder.unwrap_or(&entry);
+            if !unseen.contains(entry.as_slice())
+                && !folder.is_some_and(|folder| others.contains(folder))
+                && !parents(path).any(|above| new.contains(above))
+            {
+                if path.ends_with(b"/.git") {
+                    plan.stay.insert(path.to_vec());
+                } else {
+                    new.insert(path.to_vec());
+                }
             }
-            there.insert(path);
+            there.insert(entry);
         }
         // A new folder leaves as a whole, with everything in it.
         plan.away
             .retain(|path| !parents(path).any(|above| new.contains(above)));
         plan.away.extend(new);
-        plan.folders = saved
-            .into_iter()
-            .filter(|path| !there.contains(*path) && !by_hand.contains_key(*path))
-            .filter(|path| !parents(path).any(|above| by_hand.contains_key(above)))
-            .map(<[u8]>::to_vec)
-            .collect();
+        for entry in unseen.into_iter().filter(|entry| !there.contains(*entry)) {
+            let folder = entry.strip_suffix(b"/");
+            let path = folder.unwrap_or(entry);
+            if by_hand.contains_key(path) || parents(path).any(|above| by_hand.contains_key(above))
+            {
+                continue;
+            }
+            match folder {
+                Some(folder) => plan.folders.insert(folder.to_vec()),
+                None => plan.stay.insert(path.to_vec()),
+            };
+        }
         Ok(plan)
     }
 
-    /// Git has only a small text in place of these files, and it is not what the agent
-    /// left. At the start of a workspace all of them are such texts.
+    /// Git has only a small text in place of these files. The setup or the agent can have
+    /// loaded the content, and nobody knows that any more.
     async fn lfs_content(
         &self,
         before: &HashMap<Vec<u8>, Vec<u8>>,
         back: &BTreeSet<Vec<u8>>,
     ) -> Result<Vec<Vec<u8>>> {
         let git = self.git();
-        let start = entries(&git, &self.workspace.start).await?;
         let mut wanted = Vec::new();
         for path in back {
             let entry = &before[path];
-            if start.get(path) != Some(entry) && entry.starts_with(b"100") {
+            if entry.starts_with(b"100") {
                 let number = entry.split(|byte| matches!(byte, b' ' | b'\t')).nth(2);
                 wanted.push((path, git::line(number.unwrap_or_default())));
             }
         }
-        if wanted.is_empty() {
-            return Ok(Vec::new());
-        }
-        let numbers: String = wanted.iter().flat_map(|(_, one)| [one, "\n"]).collect();
-        let sizes = ["cat-file", "--batch-check=%(objectsize)"];
-        let sizes = git
-            .feed(WHAT, &sizes, Input::Text(numbers.into_bytes()))
-            .await?;
-        let mut found = Vec::new();
-        for ((path, number), size) in wanted.into_iter().zip(git::line(&sizes).lines()) {
-            if size.parse().is_ok_and(|size: u64| size <= large::LONGEST)
-                && large::is_pointer(&git.run(WHAT, &["cat-file", "blob", &number]).await?)
-            {
+        let ask = async |how: &str, files: &[(&Vec<u8>, String)]| {
+            if files.is_empty() {
+                return Ok(Vec::new());
+            }
+            let numbers: String = files.iter().flat_map(|(_, one)| [one, "\n"]).collect();
+            let input = Input::Text(numbers.into_bytes());
+            git.feed(WHAT, &["cat-file", how], input).await
+        };
+        let sizes = ask("--batch-check=%(objectsize)", &wanted).await?;
+        let sizes = git::line(&sizes);
+        let mut sizes = sizes.lines();
+        wanted.retain(|_| {
+            let size = sizes.next().and_then(|size| size.parse::<u64>().ok());
+            size.is_some_and(|size| size <= large::LONGEST)
+        });
+        // Each answer is its size, the content, and the end of a line.
+        let texts = ask("--batch=%(objectsize)", &wanted).await?;
+        let (mut texts, mut found) = (texts.as_slice(), Vec::new());
+        for (path, _) in wanted {
+            let text = texts
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .and_then(|end| {
+                    let size: usize = git::line(&texts[..end]).parse().ok()?;
+                    texts = &texts[end + 1..];
+                    let text = texts.get(..size)?;
+                    texts = texts.get(size + 1..)?;
+                    Some(text)
+                });
+            let text =
+                text.ok_or_else(|| problem(WHAT, b"Git gave an answer that makes no sense"))?;
+            if large::is_pointer(text) {
                 found.push(path.clone());
             }
         }
@@ -371,51 +472,56 @@ fn cannot(place: &Path, why: &str) -> crate::Error {
 }
 
 fn carry_out(top: &Path, place: &Path, ready: &Path, plan: &Plan) -> Result<()> {
+    let cannot = |error: io::Error| cannot(place, &error.to_string());
     let folder = match plan.away.is_empty() {
         true => None,
-        false => Some(new_folder(place).map_err(|error| cannot(place, &error.to_string()))?),
+        false => Some(next_folder(place).map_err(cannot)?),
     };
-    let moved = (|| {
-        let (top, ready) = (open_folder(top)?, open_folder(ready)?);
-        let away = folder.as_deref().map(open_folder).transpose()?;
-        let mut done = Done::default();
-        let Err(error) = done.all(&top, away.as_ref(), &ready, plan) else {
-            return Ok(());
-        };
-        done.take_back().map_err(|second| {
-            io::Error::other(format!(
-                "{error}. Some of it could not be put back either: {second}"
-            ))
-        })?;
-        Err(error)
-    })();
-    match (moved, folder) {
-        (Ok(()), _) => Ok(()),
-        // When something could not be taken back, the folder is not empty.
-        (Err(error), Some(folder)) if fs::remove_dir(&folder).is_err() => {
-            Err(crate::Error::Io(io::Error::other(format!(
-                "what the check left behind could not be moved: {error}. A part of it is in {}",
-                folder.display()
-            ))))
-        }
-        (Err(error), _) => Err(cannot(place, &error.to_string())),
+    if let Some(folder) = &folder {
+        let made = DirBuilder::new().mode(0o700).create(folder);
+        made.map_err(cannot)?;
     }
+    let opened = (|| {
+        let away = folder.as_deref().map(open_folder).transpose()?;
+        io::Result::Ok((open_folder(top)?, open_folder(ready)?, away))
+    })();
+    let (error, is_undone) = match &opened {
+        Ok((top, ready, away)) => {
+            let mut done = Done::default();
+            match done.all(top, away.as_ref(), ready, plan) {
+                Ok(()) => return Ok(()),
+                Err(error) => (error, done.take_back()),
+            }
+        }
+        Err(error) => (io::Error::other(error.to_string()), true),
+    };
+    if is_undone {
+        if let Some(folder) = folder {
+            let _ = fs::remove_dir(folder);
+        }
+        return Err(cannot(error));
+    }
+    // Somebody can have changed a file in there just now. So it is not deleted.
+    if let Ok(next) = next_folder(place) {
+        let _ = fs::rename(ready, next);
+    }
+    Err(crate::Error::Io(io::Error::other(format!(
+        "Essorun had to stop in the middle: {error}. Not everything could be taken back, because \
+         something has changed since. Nothing was deleted. What was moved is in {}. The next try \
+         does the rest",
+        place.display()
+    ))))
 }
 
-/// Each try gets its own number, so a name can never be there already.
-fn new_folder(place: &Path) -> io::Result<PathBuf> {
+/// Each one gets its own number, so a name can never be there already.
+fn next_folder(place: &Path) -> io::Result<PathBuf> {
     let mut last = 0;
     for entry in fs::read_dir(place)? {
         let name = entry?.file_name();
-        last = last.max(
-            name.to_str()
-                .and_then(|name| name.parse().ok())
-                .unwrap_or(0),
-        );
+        let number = name.to_str().and_then(|name| name.parse().ok());
+        last = last.max(number.unwrap_or(0));
     }
-    let folder = place.join((last + 1_u32).to_string());
-    DirBuilder::new().mode(0o700).create(&folder)?;
-    Ok(folder)
+    Ok(place.join((last + 1_u32).to_string()))
 }
 
 const FOLDER: OFlag = OFlag::O_DIRECTORY
@@ -435,6 +541,7 @@ enum Step<'a> {
         from: &'a OwnedFd,
         to: &'a OwnedFd,
         path: PathBuf,
+        stamp: String,
     },
     Made {
         at: &'a OwnedFd,
@@ -477,12 +584,15 @@ impl<'a> Done<'a> {
         let Some((new, name)) = self.parent(to, path, true)? else {
             return Err(Errno::ENOENT.into());
         };
-        if exists(&new, name)? {
-            return Err(Errno::EEXIST.into());
-        }
-        renameat(&old, name, &new, name)?;
+        let stamp = stamp(&old, name)?;
+        rename_new(&old, &new, name)?;
         let path = path.to_owned();
-        self.0.push(Step::Moved { from, to, path });
+        self.0.push(Step::Moved {
+            from,
+            to,
+            path,
+            stamp,
+        });
         Ok(())
     }
 
@@ -520,27 +630,101 @@ impl<'a> Done<'a> {
         Ok(Some((folder, last)))
     }
 
-    fn take_back(mut self) -> io::Result<()> {
+    /// Says whether everything is as it was. What somebody saved in the meantime is never
+    /// replaced and never moved.
+    fn take_back(mut self) -> bool {
+        let mut is_undone = true;
         while let Some(step) = self.0.pop() {
-            let mut look = Done::default();
-            match step {
-                Step::Moved { from, to, path } => {
-                    let old = look.parent(from, &path, false)?;
-                    let new = look.parent(to, &path, false)?;
-                    let (Some((old, name)), Some((new, _))) = (old, new) else {
-                        return Err(Errno::ENOENT.into());
-                    };
-                    renameat(&new, name, &old, name)?;
+            is_undone &= step.take_back().unwrap_or(false);
+        }
+        is_undone
+    }
+}
+
+impl Step<'_> {
+    fn take_back(self) -> io::Result<bool> {
+        let mut look = Done::default();
+        match self {
+            Step::Moved {
+                from,
+                to,
+                path,
+                stamp: was,
+            } => {
+                let old = look.parent(from, &path, false)?;
+                let new = look.parent(to, &path, false)?;
+                let (Some((old, name)), Some((new, _))) = (old, new) else {
+                    return Ok(false);
+                };
+                if stamp(&new, name)? != was {
+                    return Ok(false);
                 }
-                Step::Made { at, path } => {
-                    if let Some((folder, name)) = look.parent(at, &path, false)? {
-                        unlinkat(&folder, name, UnlinkatFlags::RemoveDir)?;
-                    }
+                rename_new(&new, &old, name)?;
+                // Somebody could have saved it just before the move.
+                let is_same = stamp(&old, name)? == was;
+                if !is_same {
+                    rename_new(&old, &new, name)?;
                 }
+                Ok(is_same)
+            }
+            Step::Made { at, path } => {
+                if let Some((folder, name)) = look.parent(at, &path, false)? {
+                    unlinkat(&folder, name, UnlinkatFlags::RemoveDir)?;
+                }
+                Ok(true)
             }
         }
-        Ok(())
     }
+}
+
+/// Changes when somebody saves the file, but not when it moves.
+fn stamp(folder: &OwnedFd, name: &OsStr) -> io::Result<String> {
+    let data = fstatat(folder, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    if data.st_mode & SFlag::S_IFMT.bits() == SFlag::S_IFDIR.bits() {
+        return Ok(data.st_ino.to_string());
+    }
+    Ok(format!(
+        "{} {} {} {}",
+        data.st_ino, data.st_size, data.st_mtime, data.st_mtime_nsec
+    ))
+}
+
+/// Moves it to the same name in another folder, and never replaces what is there.
+fn rename_new(from: &OwnedFd, to: &OwnedFd, name: &OsStr) -> io::Result<()> {
+    match rename_exclusive(from, to, name) {
+        // This disk cannot do it in one step.
+        Err(Errno::EINVAL | Errno::ENOSYS | Errno::ENOTSUP) => {
+            if exists(to, name)? {
+                return Err(Errno::EEXIST.into());
+            }
+            Ok(renameat(from, name, to, name)?)
+        }
+        done => Ok(done?),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn rename_exclusive(from: &OwnedFd, to: &OwnedFd, name: &OsStr) -> nix::Result<()> {
+    use nix::fcntl::{RenameFlags, renameat2};
+    renameat2(from, name, to, name, RenameFlags::RENAME_NOREPLACE)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn rename_exclusive(from: &OwnedFd, to: &OwnedFd, name: &OsStr) -> nix::Result<()> {
+    use nix::{NixPath, libc};
+    use std::os::fd::AsRawFd;
+    let (from, to) = (from.as_raw_fd(), to.as_raw_fd());
+    // The folders stay open during the call, and the name ends with a zero byte.
+    let done = name.with_nix_path(|name| unsafe {
+        libc::renameatx_np(from, name.as_ptr(), to, name.as_ptr(), libc::RENAME_EXCL)
+    })?;
+    Errno::result(done).map(drop)
+}
+
+#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+fn rename_exclusive(_: &OwnedFd, _: &OwnedFd, _: &OsStr) -> nix::Result<()> {
+    Err(Errno::ENOSYS)
 }
 
 fn exists(folder: &OwnedFd, name: &OsStr) -> io::Result<bool> {

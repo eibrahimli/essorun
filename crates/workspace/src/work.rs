@@ -355,7 +355,7 @@ impl Work<'_> {
         state.touched.extend(edits.into_keys());
         state.before = now;
         state.phase = Phase::Closed;
-        self.save_folders(&state).await?;
+        self.save_unseen(&state).await?;
         self.save(&state)?;
         Ok(state)
     }

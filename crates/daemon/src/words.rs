@@ -227,7 +227,7 @@ pub fn put_back(place: Option<&PathBuf>, stay: Option<&str>) -> String {
     }
     if let Some(stay) = stay {
         text.push_str(&format!(
-            " Essorun has no copy of these files, so they stay as they are now: {stay}."
+            " Essorun cannot put these back, so they stay as they are now: {stay}."
         ));
     }
     text

@@ -474,6 +474,41 @@ fn killed_again_while_the_work_is_put_back() {
     }
 }
 
+/// The first look fails before it could see or save anything. "Try again" must not run
+/// the check with what the first one left.
+#[test]
+fn a_cut_off_check_is_remembered_when_the_project_is_away() {
+    for starts_again in [false, true] {
+        let mut cut = CutOff::new(MAKES_A_FOLDER, "rmdir test-db");
+        let project = cut.jobs.machine.project();
+        let away = project.with_extension("away");
+        cut.jobs.machine.kill();
+        std::fs::rename(&project, &away).unwrap();
+        cut.jobs.machine.start();
+        let run = cut.jobs.over(&cut.job);
+        assert_eq!(run.state, RunState::Failed);
+        assert!(!cut.set_aside().exists());
+        if starts_again {
+            cut.jobs.machine.restart();
+        }
+        std::fs::rename(&away, &project).unwrap();
+        cut.open();
+        let reply = cut.jobs.retry(&run);
+        assert!(matches!(reply, Reply::Done | Reply::Run(_)), "{reply:?}");
+        eventually("the run goes on", || {
+            (cut.jobs.last_run(&cut.job)?.state == RunState::Finished).then_some(())
+        });
+        cut.is_good();
+        assert!(cut.set_aside().join("1/test-db").exists());
+    }
+}
+
+#[test]
+fn a_named_pipe_of_a_cut_off_check_moves_too() {
+    let begin = "mkfifo pipe || { echo 'write result broken'; exit 1; }";
+    cut_off_in_the_check(true, begin, "rm pipe", "pipe");
+}
+
 #[test]
 fn a_run_stops_when_the_leftovers_cannot_be_moved() {
     let mut cut = CutOff::new(CHANGES_THE_WORK, "true");
