@@ -31,6 +31,13 @@ impl Pair {
         matches!(&self.exchange, Exchange::Offered { owner, .. } if *owner == signer)
     }
 
+    fn finished(&self, members: Option<&ServerState>) -> bool {
+        match &self.exchange {
+            Exchange::Opening(_) => false,
+            Exchange::Offered { owner, .. } => Access::from(members, *owner).known(),
+        }
+    }
+
     pub(super) fn invited(&self, peer: u64, now: Instant) -> bool {
         matches!(&self.exchange, Exchange::Opening(wait)
             if wait.invited == Some(peer) && now < wait.until)
@@ -70,7 +77,7 @@ impl Service {
             || self
                 .pairs
                 .values()
-                .filter(|pair| pair.device == device)
+                .filter(|pair| pair.device == device && !pair.finished(self.members.as_ref()))
                 .count()
                 >= limits::PAIRS_PER_DEVICE
         {

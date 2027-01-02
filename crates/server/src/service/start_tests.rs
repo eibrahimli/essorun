@@ -1,10 +1,10 @@
 use super::*;
 use essorun_core::{
-    devices::{DeviceList, Known},
+    devices::{DeviceList, Edit, Known},
     keys::{DeviceKeys, SigningKey},
     members::Change,
     name::Name,
-    pairing::{PairingCode, StartCode},
+    pairing::{PairingCode, StartCode, Welcome},
     recovery::RecoveryKey,
 };
 use tokio::{
@@ -19,6 +19,12 @@ fn fixture() -> (
     RecoveryKey,
     ServerState,
 ) {
+    let (folder, service, keys, words, first) = start_fixture();
+    let state = ServerState::start(&first.to_bytes()).unwrap();
+    (folder, service, keys, words, state)
+}
+
+fn start_fixture() -> (tempfile::TempDir, Service, DeviceKeys, RecoveryKey, Change) {
     let folder = tempfile::tempdir().unwrap();
     let service = Service::load(Db::open(folder.path()).unwrap()).unwrap();
     let keys = DeviceKeys::random();
@@ -30,8 +36,7 @@ fn fixture() -> (
         name: Name::new("Owner").unwrap(),
     };
     let first = DeviceList::start(&owner, &keys.signing, &words).unwrap();
-    let state = ServerState::start(&first.to_bytes()).unwrap();
-    (folder, service, keys, words, state)
+    (folder, service, keys, words, first)
 }
 
 fn attach(
@@ -527,6 +532,139 @@ async fn strangers_cannot_push_out_a_proven_start_and_the_code_does_not_take_eve
     let protected = service.proven_strangers();
     assert_eq!(protected.len(), limits::PROVEN_STRANGERS);
     assert!(protected.contains(&first) && !protected.contains(&last));
+}
+
+#[tokio::test(start_paused = true)]
+async fn eight_finished_pairings_leave_room_for_a_ninth_and_keep_their_welcomes() {
+    let (_folder, mut service, keys, _, first) = start_fixture();
+    let signer = keys.signing.signer();
+    let state = ServerState::start(&first.to_bytes()).unwrap();
+    let mut list = DeviceList::started(&first, None, &keys, &state.view(signer, 0))
+        .unwrap()
+        .list;
+    service.db.save_members(&state, false, false).unwrap();
+    service.members = Some(state);
+    let (device, _, mut reply) = attach(&mut service, signer);
+    let mut finished = Vec::new();
+
+    for index in 0..limits::PAIRS_PER_DEVICE {
+        if index == limits::CHANGES_PER_SIGNER {
+            tokio::time::advance(limits::CHANGE_WINDOW).await;
+        }
+        let kind = if index % 2 == 0 {
+            MemberKind::Machine
+        } else {
+            MemberKind::Computer
+        };
+        let code = PairingCode::random();
+        let newcomer = offer_pair(&mut service, device, &mut reply, &code, kind);
+        let change = list.change(&keys.signing, Edit::Add(&newcomer)).unwrap();
+        assert!(service.handle(device, Frame::new(Kind::Change, change.to_bytes())));
+        assert_eq!(reply(), Some(Frame::empty(Kind::Ok)));
+        let view = service
+            .members
+            .as_ref()
+            .unwrap()
+            .view(signer, list.number());
+        list = list.follow(&keys, &view, Some(&change)).unwrap().list;
+
+        let slot = code.slot();
+        let welcome = Welcome::lock(&list, &code, &newcomer).unwrap();
+        assert!(service.handle(
+            device,
+            Frame::new(
+                Kind::PairWelcome,
+                [slot.as_str().as_bytes(), &welcome].concat(),
+            )
+        ));
+        assert_eq!(reply(), Some(Frame::empty(Kind::Ok)));
+        finished.push((slot, newcomer, welcome));
+    }
+
+    let ninth = Id::random();
+    assert!(service.handle(
+        device,
+        Frame::new(Kind::TakeOffer, ninth.as_str().as_bytes().into())
+    ));
+    assert_eq!(
+        reply().map(|frame| (frame.kind, frame.body)),
+        None,
+        "opening the ninth pairing"
+    );
+    assert!(service.pairs.contains_key(&ninth));
+    assert_eq!(service.pairs.len(), limits::PAIRS_PER_DEVICE + 1);
+
+    for (slot, newcomer, welcome) in finished {
+        assert!(service.pairs.contains_key(&slot));
+        let (peer, access, mut reply) = attach(&mut service, newcomer.device.signer);
+        if newcomer.kind == MemberKind::Machine {
+            assert_eq!(access, Access::Machine(newcomer.id));
+        } else {
+            assert_eq!(access, Access::Device(newcomer.id));
+        }
+        for _ in 0..2 {
+            assert!(service.handle(
+                peer,
+                Frame::new(Kind::TakeWelcome, slot.as_str().as_bytes().into())
+            ));
+            assert_eq!(reply(), Some(Frame::new(Kind::Data, welcome.clone())));
+        }
+        service.disconnect(peer);
+    }
+}
+
+#[test]
+fn eight_offers_with_a_welcome_but_no_new_member_refuse_a_ninth_pairing() {
+    let (_folder, mut service, keys, _, state) = fixture();
+    service.members = Some(state);
+    let (device, _, mut reply) = attach(&mut service, keys.signing.signer());
+    for _ in 0..limits::PAIRS_PER_DEVICE {
+        let code = PairingCode::random();
+        offer_pair(&mut service, device, &mut reply, &code, MemberKind::Machine);
+        assert!(service.handle(
+            device,
+            Frame::new(
+                Kind::PairWelcome,
+                [code.slot().as_str().as_bytes(), &[1; 42]].concat(),
+            )
+        ));
+        assert_eq!(reply(), Some(Frame::empty(Kind::Ok)));
+    }
+    assert!(service.handle(
+        device,
+        Frame::new(Kind::TakeOffer, Id::random().as_str().as_bytes().into())
+    ));
+    assert_eq!(reply(), Some(Frame::problem(Problem::Busy)));
+    assert_eq!(service.pairs.len(), limits::PAIRS_PER_DEVICE);
+}
+
+fn offer_pair(
+    service: &mut Service,
+    device: u64,
+    reply: &mut impl FnMut() -> Option<Frame>,
+    code: &PairingCode,
+    kind: MemberKind,
+) -> Known {
+    let newcomer = Known {
+        id: Id::random(),
+        device: DeviceKeys::random().id(),
+        kind,
+        name: Name::new("New member").unwrap(),
+    };
+    let slot = code.slot();
+    let slot = slot.as_str().as_bytes();
+    assert!(service.handle(device, Frame::new(Kind::TakeOffer, slot.into())));
+    assert!(reply().is_none());
+    let (peer, access, mut offered) = attach(service, newcomer.device.signer);
+    assert_eq!(access, Access::Unknown);
+    assert!(service.handle(peer, Frame::new(Kind::PairWait, slot.into())));
+    assert_eq!(offered(), Some(Frame::empty(Kind::Ok)));
+    let offer = newcomer.offer(code).unwrap();
+    assert!(service.handle(peer, Frame::new(Kind::Offer, [slot, &offer].concat())));
+    assert_eq!(offered(), Some(Frame::empty(Kind::Ok)));
+    assert_eq!(reply(), Some(Frame::new(Kind::Data, offer)));
+    service.disconnect(peer);
+    newcomer
 }
 
 #[tokio::test(start_paused = true)]
