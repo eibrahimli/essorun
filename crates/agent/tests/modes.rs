@@ -537,16 +537,22 @@ async fn a_session_has_a_folder_of_its_own_that_goes_with_it() {
         turn(&mut events).await;
         one.stop().await;
         assert_eq!(count(), 1);
+        let folder = |opened: &OpenedSession| all.join(opened.id.split_once('/').unwrap().0);
+        std::fs::write(folder(&first).join("sample"), "first session").unwrap();
         let old = std::mem::replace(&mut place.temp, tempfile::tempdir().unwrap());
 
         let (two, mut events, second) = open(&place, kind, Ask).await.unwrap();
         assert_eq!(count(), 2);
-        let order = format!("run ls {}", all.display());
+        std::fs::write(folder(&second).join("sample"), "second session").unwrap();
+        let order = format!(
+            "run cat '{}/sample'\nrun cat '{}/sample'",
+            folder(&first).display(),
+            folder(&second).display()
+        );
         let seen = orders(&two, &mut events, &order).await;
         two.stop().await;
-        let of = |id: &str| id.split('/').next().unwrap().to_owned();
-        assert!(seen.contains(&of(&second.id)), "{seen}");
-        assert!(!seen.contains(&of(&first.id)), "{seen}");
+        assert!(seen.contains("second session"), "{seen}");
+        assert!(!seen.contains("first session"), "{seen}");
 
         // Another session cannot continue it.
         let command = place.command(like(kind));

@@ -37,7 +37,9 @@ impl Place {
     }
 
     pub fn command(&self, extra: &[&str]) -> AgentCommand {
-        let mut args = vec!["--state".into(), self.state.path().into()];
+        // The Linux fence replaces /tmp, including any links to other folders.
+        let state = self.state.path().canonicalize().unwrap();
+        let mut args = vec!["--state".into(), state.into()];
         args.extend(extra.iter().map(Into::into));
         AgentCommand {
             program: essorun_fake_agent::path(),

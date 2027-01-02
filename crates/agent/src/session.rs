@@ -165,6 +165,8 @@ pub(crate) struct Home {
     private: Vec<PathBuf>,
     /// The home folder of the user.
     pub user: PathBuf,
+    /// The real path to Essorun's agent state.
+    pub state: PathBuf,
 }
 
 impl Home {
@@ -185,38 +187,45 @@ impl Home {
             user.join("Library/Keychains"),
             codex_login.clone(),
             user.join(".gemini/oauth_creds.json"),
+            user.join(".gemini/google_accounts.json"),
             user.join(".gemini/gemini-credentials.json"),
             user.join(".gemini/.env"),
             user.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
+            user.join(".gemini/antigravity-cli/antigravity-oauth-token-unified-session"),
             // Its logins are in a database together with its conversations.
             user.join(".local/share/opencode"),
         ];
-        let logins = logins.iter().filter_map(|login| login.canonicalize().ok());
-        let mut private: Vec<PathBuf> = logins.collect();
+        let mut private = existing_paths(logins)?;
         // Codex writes the text of conversations into several files in its
         // folder. Some are databases that come later, with a number in the name.
         // So the whole folder is hidden, and from the other agents too. Codex
         // itself runs outside of its sandbox and still reads it.
-        let folder = |name: &str| {
-            let folder = state.join(name);
-            own::make(&folder)?;
-            real(&folder)
-        };
-        let ours = folder("codex")?;
+        own::make(state)?;
+        let state = state.canonicalize().map_err(Error::Start)?;
+        let ours = state.join("codex");
+        own::make(&ours)?;
+        let ours = real(&ours)?;
         private.push(ours.clone());
-        private.push(folder(FENCED)?);
+        let fenced = state.join(FENCED);
+        own::make_child(&fenced)?;
+        private.push(real(&fenced)?);
         let mut env = Vec::new();
         if kind == AgentKind::Codex {
             link_login(&codex_login, &ours.join("auth.json"))?;
             write_settings(&ours.join("config.toml")).map_err(Error::Start)?;
             env.push(("CODEX_HOME".into(), ours.into()));
         }
-        Ok(Self { env, private, user })
+        Ok(Self {
+            env,
+            private,
+            user,
+            state,
+        })
     }
 
     /// What a fence closes in addition. An agent behind a fence works in a folder
     /// of Essorun, so it needs nothing from those of the user.
-    pub fn closed(&self, state: &Path) -> Vec<PathBuf> {
+    pub fn closed(&self) -> Result<Vec<PathBuf>> {
         let theirs = [
             ".codex",
             ".claude",
@@ -227,10 +236,24 @@ impl Home {
             ".local/share/opencode",
             ".local/state/opencode",
         ];
-        let theirs = theirs.iter().map(|name| self.user.join(name));
-        let all = theirs.chain([state.to_owned()]);
-        all.filter_map(|path| path.canonicalize().ok()).collect()
+        let mut closed = existing_paths(theirs.map(|name| self.user.join(name)))?;
+        closed.push(self.state.clone());
+        Ok(closed)
     }
+}
+
+/// A place that does not exist can be skipped. Other errors could leave it open.
+fn existing_paths(paths: impl IntoIterator<Item = PathBuf>) -> Result<Vec<PathBuf>> {
+    let mut existing = Vec::new();
+    for path in paths {
+        match path.canonicalize() {
+            Ok(path) => existing.push(path),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(error) => return Err(Error::Start(error)),
+        }
+    }
+    Ok(existing)
 }
 
 impl Home {
@@ -486,6 +509,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn logins_linked_outside_the_home_are_still_hidden() {
+        let base = tempfile::tempdir().unwrap();
+        let user = base.path().join("user");
+        let gemini = user.join(".gemini");
+        let agy = gemini.join("antigravity-cli");
+        fs::create_dir_all(&agy).unwrap();
+        let links = [
+            gemini.join("google_accounts.json"),
+            agy.join("antigravity-oauth-token-unified-session"),
+        ];
+        let targets = [base.path().join("account"), base.path().join("session")];
+        for (link, target) in links.iter().zip(&targets) {
+            fs::write(target, "made-up login state").unwrap();
+            symlink(target, link).unwrap();
+        }
+        let env = [("HOME".into(), user.into_os_string())];
+        let home = Home::prepare(AgentKind::OpenCode, &base.path().join("state"), &env).unwrap();
+        for target in targets {
+            assert!(home.private.contains(&target.canonicalize().unwrap()));
+        }
+    }
+
+    #[test]
     fn limits_that_would_mean_something_else_are_refused() {
         let base = tempfile::tempdir().unwrap();
         let make = |name: &str| {
@@ -504,6 +550,7 @@ mod tests {
             env: Vec::new(),
             private: vec![make("login")],
             user: base.path().into(),
+            state: base.path().into(),
         };
         let checked = |limits: &SessionLimits| limits.checked(AgentKind::Codex, &home);
         assert_eq!(checked(&good).unwrap().hidden.len(), 2);

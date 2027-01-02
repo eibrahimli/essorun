@@ -154,7 +154,8 @@ impl Agent {
         let mut extra = session::environment(options.kind, permission, &limits, rules, &home);
         let (mut command, mut own, mut covers) = (command.clone(), None, None);
         if options.kind.needs_fence() {
-            let new = Own::prepare(&options, &limits, &home.user)?;
+            let state = home.state.join(FENCED);
+            let new = Own::prepare(&options, &limits, &state, &home.user)?;
             command.args.extend(new.args.iter().cloned());
             extra.extend(new.env.iter().cloned());
             if permission != Permission::FullAccess {
@@ -163,9 +164,9 @@ impl Agent {
                     #[cfg(target_os = "linux")]
                     kind: options.kind,
                     own: &new,
-                    closed: home.closed(&options.state),
-                    state: options.state.join(FENCED),
-                    also_open: open_for_tests(&command),
+                    closed: home.closed()?,
+                    state,
+                    also_open: open_for_tests(&command)?,
                 };
                 covers = Some(fence::around(&mut command, &plan).await?);
             }
@@ -714,13 +715,16 @@ fn older_models(answer: &Value) -> Option<Setting> {
 
 /// The fake agent of the tests keeps its conversations outside of every folder
 /// that a real agent needs. A release build does not know this variable.
-fn open_for_tests(command: &AgentCommand) -> Vec<PathBuf> {
+fn open_for_tests(command: &AgentCommand) -> Result<Vec<PathBuf>> {
     if !cfg!(debug_assertions) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let all = command.env.iter();
-    let all = all.filter(|(name, _)| name == "ESSORUN_OPEN_FOLDER");
-    all.map(|(_, folder)| folder.into()).collect()
+    command
+        .env
+        .iter()
+        .filter(|(name, _)| name == "ESSORUN_OPEN_FOLDER")
+        .map(|(_, folder)| Path::new(folder).canonicalize().map_err(Error::Start))
+        .collect()
 }
 
 fn no_permission(permission: Permission) -> Error {
@@ -731,5 +735,29 @@ fn not_offered(what: &'static str, id: &str) -> Error {
     Error::NotOffered {
         what,
         id: id.to_owned(),
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_test_folder_under_a_link_is_opened_at_its_real_path() {
+        let base = tempfile::tempdir().unwrap();
+        let target = base.path().join("temp");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let state = tempfile::tempdir_in(link).unwrap();
+        let command = AgentCommand {
+            program: "/unused".into(),
+            args: Vec::new(),
+            env: vec![("ESSORUN_OPEN_FOLDER".into(), state.path().into())],
+        };
+        assert_eq!(
+            open_for_tests(&command).unwrap(),
+            [state.path().canonicalize().unwrap()]
+        );
     }
 }

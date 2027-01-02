@@ -71,14 +71,14 @@ fn session_root(kind: AgentKind) -> &'static str {
 }
 
 /// The folder of one session, by the name of the session's folder.
-fn of_session(kind: AgentKind, state: &Path, key: &str) -> PathBuf {
-    state.join(FENCED).join(session_root(kind)).join(key)
+fn of_session(kind: AgentKind, fenced: &Path, key: &str) -> PathBuf {
+    fenced.join(session_root(kind)).join(key)
 }
 
 /// A delete has the same temporary path even when no conversation was saved.
 pub fn delete_fenced_session(kind: AgentKind, state: &Path, temp: &Path) -> io::Result<()> {
     if kind.needs_fence() {
-        let path = of_session(kind, state, &key(temp));
+        let path = of_session(kind, &state.join(FENCED), &key(temp));
         remove_session(&path)?;
     }
     Ok(())
@@ -166,14 +166,19 @@ pub(crate) fn split_id(id: &str) -> Option<(&str, &str)> {
 }
 
 impl Own {
-    /// `user` is the home folder. The limits are checked already.
-    pub fn prepare(options: &StartOptions, limits: &SessionLimits, user: &Path) -> Result<Self> {
+    /// `fenced` is the real path to our fenced state. The limits are checked already.
+    pub fn prepare(
+        options: &StartOptions,
+        limits: &SessionLimits,
+        fenced: &Path,
+        user: &Path,
+    ) -> Result<Self> {
         let kind = options.kind;
-        let state = options.state.canonicalize().map_err(Error::Start)?;
         let key = key(&limits.temp);
-        let of_session = of_session(kind, &state, &key);
+        make_child(&fenced.join(session_root(kind)))?;
+        let of_session = of_session(kind, fenced, &key);
         let is_new = !of_session.exists();
-        make(&of_session)?;
+        make_child(&of_session)?;
         let mut own = Self {
             folder: of_session.clone(),
             fixed: None,
@@ -191,7 +196,8 @@ impl Own {
         let rules = options.rules.as_deref();
         match kind {
             AgentKind::OpenCode => {
-                let all = state.join(FENCED).join(name(kind));
+                let all = fenced.join(name(kind));
+                make_child(&all)?;
                 let fixed = std::mem::replace(&mut own.folder, all);
                 own.opencode(limits, rules, &fixed, is_full)?;
                 own.fixed = Some(fixed);
@@ -401,7 +407,7 @@ impl Own {
 
 /// Deletes the folder of a session. `true` means that nothing of it is left.
 pub(crate) fn delete(kind: AgentKind, state: &Path, key: &str) -> bool {
-    let folder = of_session(kind, state, key);
+    let folder = of_session(kind, &state.join(FENCED), key);
     let _ = fs::remove_dir_all(&folder);
     fs::symlink_metadata(&folder).is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }
@@ -410,6 +416,24 @@ pub(crate) fn make(folder: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     let made = builder.recursive(true).mode(0o700).create(folder);
     made.map_err(Error::Start)
+}
+
+/// Makes one of our folders under a real parent. A link could redirect a grant.
+pub(crate) fn make_child(folder: &Path) -> Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(folder) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(folder).map_err(Error::Start)?.is_dir() {
+                Ok(())
+            } else {
+                Err(Error::Limits(format!(
+                    "this has to be a folder without a link: {}",
+                    folder.display()
+                )))
+            }
+        }
+        Err(error) => Err(Error::Start(error)),
+    }
 }
 
 /// The old file could be a link that an agent made, so it is not written to.
@@ -433,6 +457,39 @@ pub(crate) fn make_program(file: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_cannot_choose_the_writable_agent_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let state = base.path().join("state");
+        let fenced = state.join(FENCED);
+        let elsewhere = base.path().join("elsewhere");
+        make(&fenced).unwrap();
+        make(&elsewhere).unwrap();
+        symlink(&elsewhere, fenced.join("opencode")).unwrap();
+        let limits = SessionLimits {
+            workspace: base.path().join("workspace"),
+            temp: base.path().join("temp"),
+            read_only: Vec::new(),
+            attached: None,
+            hidden: Vec::new(),
+        };
+        let options = StartOptions {
+            kind: AgentKind::OpenCode,
+            permission: Permission::FullAccess,
+            limits: limits.clone(),
+            state,
+            rules: None,
+        };
+        let result = Own::prepare(
+            &options,
+            &limits,
+            &fenced.canonicalize().unwrap(),
+            base.path(),
+        );
+        assert!(matches!(result, Err(Error::Limits(_))), "{result:?}");
+        assert_eq!(fs::read_dir(elsewhere).unwrap().count(), 0);
+    }
 
     #[test]
     fn only_our_own_names_are_taken_apart() {
@@ -463,7 +520,7 @@ mod tests {
             fs::create_dir_all(base.path().join(name)).unwrap();
             base.path().join(name)
         };
-        make("state");
+        let fenced = make("state/fenced").canonicalize().unwrap();
         let limits = SessionLimits {
             workspace: make("workspace"),
             temp: make("temp"),
@@ -478,7 +535,7 @@ mod tests {
             state,
             rules: None,
         };
-        let prepare = || Own::prepare(&options, &limits, base.path()).unwrap();
+        let prepare = || Own::prepare(&options, &limits, &fenced, base.path()).unwrap();
         let force = |own: &Own| {
             let mut env = own.env.iter();
             env.any(|(name, _)| name == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
