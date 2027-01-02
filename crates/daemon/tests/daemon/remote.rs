@@ -195,9 +195,18 @@ impl Device {
                 .keys()
                 .is_some()
         );
+        let (admin, code) = line(admin).await;
+        let code = essorun_core::pairing::StartCode::from_text(
+            code.trim().strip_prefix("Start code: ").unwrap(),
+        )
+        .unwrap();
         let (admin, waiting) = line(admin).await;
         assert!(waiting.contains("Waiting"));
         let mut client = Client::connect(address, &keys.signing).await.unwrap();
+        assert_eq!(
+            client.ask(client.start_proof(&code)).await.unwrap().kind,
+            Kind::Ok
+        );
         ok(&mut client, Kind::Begin, []).await;
         let check = login::WordCheck::new().unwrap();
         let proposal = tokio::spawn(async move {
@@ -246,6 +255,9 @@ impl Device {
         assert!(offer.is_object(), "{started:?}");
         let code = PairingCode::from_text(offer["code"].as_str().unwrap()).unwrap();
         let ticket = &offer["ticket"];
+        let socket = socket.to_owned();
+        let request = json!({"pair-wait": {"ticket": ticket}});
+        let checked = tokio::spawn(async move { local(&socket, request).await });
         let slot = code.slot().as_str().as_bytes().to_vec();
         let data = frame(&mut self.client, Kind::TakeOffer, slot.clone()).await;
         assert_eq!(data.kind, Kind::Data);
@@ -261,7 +273,7 @@ impl Device {
             [slot, welcome].concat(),
         )
         .await;
-        let checked = local(socket, json!({"pair-wait": {"ticket": ticket}})).await;
+        let checked = checked.await.unwrap();
         assert_eq!(checked["pair-words"]["words"], words);
         let locked = self
             .command(&new.id, Moment::now(), Request::Status)

@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use essorun_connection::{Backoff, Frame, Kind, Problem, Role};
+use essorun_connection::{Backoff, Frame, Kind, Problem, Role, limits};
 use essorun_core::{
     Refused,
     address::ServerAddress,
@@ -34,6 +34,7 @@ pub(super) struct Attempt {
     keys: DeviceKeys,
     known: Known,
     code: PairingCode,
+    offer: Vec<u8>,
     until: Instant,
     /// The locked welcome, once it is here. It stays until the pairing is saved.
     welcome: Mutex<Option<Vec<u8>>>,
@@ -106,13 +107,11 @@ impl Remote {
             name,
         };
         let code = PairingCode::random();
-        let mut client = super::connect(&server, &keys.signing).await?;
+        let offer = known.offer(&code)?;
+        let client = super::connect(&server, &keys.signing).await?;
         if client.role() != Role::Unknown {
             return Err(Error::Text("the server already knows the new pairing keys"));
         }
-        let mut bytes = code.slot().as_str().as_bytes().to_vec();
-        bytes.extend(known.offer(&code)?);
-        ask(&mut client, Frame::new(Kind::Offer, bytes), Kind::Ok).await?;
         let ticket = Id::random();
         let reply = Reply::PairOffer {
             ticket: ticket.clone(),
@@ -126,6 +125,7 @@ impl Remote {
             keys,
             known,
             code,
+            offer,
             until: Instant::now() + Duration::from_millis(COUNTS_FOR as u64),
             welcome: Mutex::default(),
         }));
@@ -219,13 +219,37 @@ impl Attempt {
     async fn welcome(&self) -> Result<(Vec<u8>, UnconfirmedWelcome), Error> {
         let slot = self.code.slot();
         let mut client = None;
-        let mut backoff = Backoff::default();
+        let mut backoff = Backoff::for_pairing();
         loop {
-            let peer = match client.as_mut() {
-                Some(peer) => peer,
+            let (peer, since) = match client.as_mut() {
+                Some(connection) => connection,
                 None => match super::connect(&self.server, &self.keys.signing).await {
                     Ok(peer) if peer.role() == Role::Removed => return Err(Refused::Removed.into()),
-                    Ok(peer) => client.insert(peer),
+                    Ok(mut peer) => {
+                        let since = Instant::now();
+                        if peer.role() == Role::Unknown
+                            && let Err(error) = peer
+                                .offer_when_open(slot.as_str().as_bytes(), &self.offer)
+                                .await
+                        {
+                            // Quick cuts keep the longer pause. One address has
+                            // only a few logins a minute.
+                            if since.elapsed() >= limits::PAIR_RETRY {
+                                backoff = Backoff::for_pairing();
+                            }
+                            if matches!(
+                                error,
+                                essorun_connection::Error::Io(_)
+                                    | essorun_connection::Error::Timeout
+                                    | essorun_connection::Error::OutcomeUnknown
+                            ) {
+                                sleep(backoff.next_delay()).await;
+                                continue;
+                            }
+                            return Err(error.into());
+                        }
+                        client.insert((peer, since))
+                    }
                     Err(error) if error.retryable_login() => {
                         sleep(backoff.next_delay()).await;
                         continue;
@@ -241,7 +265,11 @@ impl Attempt {
                     let welcome = self.open(&bytes)?;
                     return Ok((bytes, welcome));
                 }
-                Err(Error::Server(Problem::Missing)) => backoff = Backoff::default(),
+                Err(Error::Server(Problem::Missing)) => {
+                    if since.elapsed() >= limits::PAIR_RETRY {
+                        backoff = Backoff::for_pairing();
+                    }
+                }
                 // The server cuts the offer connection when its role changes.
                 Err(Error::Wire(
                     essorun_connection::Error::Io(_) | essorun_connection::Error::Timeout,

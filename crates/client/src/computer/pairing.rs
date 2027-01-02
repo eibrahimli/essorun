@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use essorun_connection::{Backoff, Client, Frame, Kind, Problem, Role};
+use essorun_connection::{Backoff, Client, Frame, Kind, Problem, Role, limits};
 use essorun_core::{
     Refused,
     address::ServerAddress,
@@ -134,8 +134,7 @@ impl Computer {
         }
     }
 
-    /// Start or reopen the offer from this computer. An explicit call can
-    /// publish the same offer if the prior call lost its answer.
+    /// Make or reopen the code. The offer waits for the connected device.
     pub async fn offer_computer(
         &mut self,
         address: impl Into<ServerAddress>,
@@ -167,7 +166,7 @@ impl Computer {
                 None
             }
         };
-        let mut join = match saved {
+        let join = match saved {
             Some(mut join) => {
                 if join.candidate.address != address {
                     join.candidate.address = address;
@@ -202,7 +201,6 @@ impl Computer {
                     name,
                     code: code.to_secret_text().to_string(),
                     offer: known.offer(&code)?,
-                    sent: false,
                     attempted: false,
                     made: Moment::now().0,
                     welcome: None,
@@ -213,22 +211,12 @@ impl Computer {
         };
         let code = PairingCode::from_text(&join.code)?;
         let known = join.known()?;
-        if !join.sent {
+        if !join.attempted {
             let keys = join.candidate.keys()?;
-            let mut peer = wire::connect(&join.candidate.address, &keys.signing).await?;
-            match peer.role() {
-                Role::Unknown => {
-                    join.attempted = true;
-                    self.save_join(join.clone())?;
-                    let mut body = slot(&code);
-                    body.extend_from_slice(&join.offer);
-                    wire::write(&mut peer, Frame::new(Kind::Offer, body)).await?;
-                }
-                Role::Device => {}
-                _ => return Err(Error::OtherPairing),
+            let peer = wire::connect(&join.candidate.address, &keys.signing).await?;
+            if !matches!(peer.role(), Role::Unknown | Role::Device) {
+                return Err(Error::OtherPairing);
             }
-            join.sent = true;
-            self.save_join(join)?;
         }
         Ok(ComputerOffer {
             code: code.to_secret_text(),
@@ -236,10 +224,9 @@ impl Computer {
         })
     }
 
-    /// Wait for a welcome to the saved offer. Reads can poll a slot, but no
-    /// membership change, offer or welcome is ever sent again by this wait.
+    /// Wait for an open slot, send the saved offer, and read the welcome.
     pub async fn wait_for_computer(&mut self) -> Result<ComputerWelcome, Error> {
-        self.vault.reload()?;
+        let _mutation = self.vault.mutation()?;
         let Some(Pending::Join(join)) = &self.vault.state.pending else {
             return Err(Error::OtherPairing);
         };
@@ -252,6 +239,10 @@ impl Computer {
                 welcome: Welcome::open(&code, &known, bytes)?,
                 id: known.id,
             });
+        }
+        if !join.attempted {
+            join.attempted = true;
+            self.save_join(join.clone())?;
         }
         let left = COUNTS_FOR.saturating_sub(Moment::now().0.saturating_sub(join.made).max(0));
         let by = Instant::now() + Duration::from_millis(left.max(0) as u64);
@@ -413,14 +404,33 @@ impl Join {
 
 async fn read_welcome(join: &Join, code: &PairingCode) -> Result<Vec<u8>, Error> {
     let keys: DeviceKeys = join.candidate.keys()?;
-    let mut client: Option<Client> = None;
-    let mut backoff = Backoff::default();
+    let slot = slot(code);
+    let mut client = None;
+    let mut backoff = Backoff::for_pairing();
     loop {
-        let peer = match client.as_mut() {
-            Some(peer) => peer,
+        let (peer, since) = match client.as_mut() {
+            Some(connection) => connection,
             None => match wire::connect(&join.candidate.address, &keys.signing).await {
                 Ok(peer) if peer.role() == Role::Removed => return Err(Error::Removed),
-                Ok(peer) => client.insert(peer),
+                Ok(mut peer) => {
+                    let since = Instant::now();
+                    if peer.role() == Role::Unknown
+                        && let Err(error) = peer.offer_when_open(&slot, &join.offer).await
+                    {
+                        // Quick cuts keep the longer pause. One address has only
+                        // a few logins a minute.
+                        if since.elapsed() >= limits::PAIR_RETRY {
+                            backoff = Backoff::for_pairing();
+                        }
+                        let error = Error::from(error);
+                        if matches!(error, Error::NoAnswer(_)) {
+                            sleep(backoff.next_delay()).await;
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    client.insert((peer, since))
+                }
                 Err(
                     Error::Offline(error)
                     | Error::Lookup(error)
@@ -433,8 +443,18 @@ async fn read_welcome(join: &Join, code: &PairingCode) -> Result<Vec<u8>, Error>
                 Err(error) => return Err(error),
             },
         };
-        match wire::ask(peer, Frame::new(Kind::TakeWelcome, slot(code)), Kind::Data).await {
-            Err(Error::Server(Problem::Missing)) => backoff = Backoff::default(),
+        match wire::ask(
+            peer,
+            Frame::new(Kind::TakeWelcome, slot.clone()),
+            Kind::Data,
+        )
+        .await
+        {
+            Err(Error::Server(Problem::Missing)) => {
+                if since.elapsed() >= limits::PAIR_RETRY {
+                    backoff = Backoff::for_pairing();
+                }
+            }
             Err(Error::NoAnswer(_)) => {
                 // A role change fences an unknown login. Reconnect for reads only.
                 client = None;

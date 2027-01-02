@@ -17,7 +17,7 @@ use std::{
 };
 
 use essorun_connection::{Frame, Kind, Reader, State, write};
-use essorun_core::address::ServerAddress;
+use essorun_core::{address::ServerAddress, pairing::StartCode};
 use nix::poll::{PollFd, PollFlags, poll};
 
 use crate::machine::{Machine, eventually};
@@ -72,6 +72,8 @@ struct Relay {
     gate: Arc<AtomicU8>,
     welcome_fault: Arc<AtomicU8>,
     offers: Arc<Mutex<Vec<Vec<u8>>>>,
+    pair_waits: Arc<Mutex<Vec<Vec<u8>>>>,
+    cut_pair_wait: Arc<AtomicBool>,
     wire: Arc<Mutex<Vec<Vec<u8>>>>,
     _runtime: tokio::runtime::Runtime,
 }
@@ -92,12 +94,15 @@ impl Relay {
         let gate = Arc::new(AtomicU8::new(0));
         let welcome_fault = Arc::new(AtomicU8::new(0));
         let offers = Arc::new(Mutex::new(Vec::new()));
+        let pair_waits = Arc::new(Mutex::new(Vec::new()));
+        let cut_pair_wait = Arc::new(AtomicBool::new(false));
         let wire = Arc::new(Mutex::new(Vec::new()));
         let (fault, capture) = (loss.clone(), wire.clone());
         let selected = gate.clone();
         let drop_welcome = welcome_fault.clone();
         let folder = folder.to_owned();
         let seen_offers = offers.clone();
+        let (seen_waits, cut_wait) = (pair_waits.clone(), cut_pair_wait.clone());
         runtime.spawn(async move {
             let mut peers = JoinSet::new();
             loop {
@@ -113,6 +118,7 @@ impl Relay {
                         let selected = selected.clone();
                         let seen_offers = seen_offers.clone();
                         let drop_welcome = drop_welcome.clone();
+                        let (seen_waits, cut_wait) = (seen_waits.clone(), cut_wait.clone());
                         peers.spawn(async move {
                             let _ = essorun_server::test_frames::relay(&folder, client, backend, async move |client, server| {
                             let (from_machine, to_machine) = client.into_split();
@@ -140,6 +146,10 @@ impl Relay {
                                         } else {
                                             if frame.kind == Kind::Answer { let _ = fault.compare_exchange(3, 1, Ordering::SeqCst, Ordering::SeqCst); }
                                             if write(&mut to_server, &frame).await.is_err() { break; }
+                                        }
+                                        if frame.kind == Kind::PairWait {
+                                            seen_waits.lock().unwrap().push(frame.body);
+                                            if cut_wait.swap(false, Ordering::SeqCst) { break; }
                                         }
                                     }
                                 } => {},
@@ -169,6 +179,8 @@ impl Relay {
             gate,
             welcome_fault,
             offers,
+            pair_waits,
+            cut_pair_wait,
             wire,
             _runtime: runtime,
         }
@@ -192,6 +204,14 @@ impl Relay {
             .unwrap()
             .iter()
             .any(|frame| contains_text(frame, text))
+    }
+
+    fn rejoined_pair_wait(&self) {
+        eventually("the applicant reconnects and waits again", || {
+            let waits = self.pair_waits.lock().unwrap();
+            (waits.len() >= 2).then(|| assert_eq!(waits[0], waits[1]))
+        });
+        assert!(self.offers.lock().unwrap().is_empty());
     }
 }
 
@@ -460,7 +480,7 @@ fn server_line(local: &mut BufReader<UnixStream>) -> String {
     line
 }
 
-fn admin(folder: &Path, command: &str) -> BufReader<UnixStream> {
+fn admin(folder: &Path, command: &str) -> (BufReader<UnixStream>, StartCode) {
     let socket = UnixStream::connect(folder.join("server.sock")).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(22)))
@@ -477,8 +497,15 @@ fn admin(folder: &Path, command: &str) -> BufReader<UnixStream> {
                 .is_some()
         );
     }
+    let shown = server_line(&mut local);
+    let code = StartCode::from_text(shown.trim().strip_prefix("Start code: ").unwrap()).unwrap();
     assert!(server_line(&mut local).contains("Waiting for a device"));
-    local
+    (local, code)
+}
+
+fn enter_start_code(tool: &mut Terminal, code: &StartCode) {
+    tool.through("Enter the start code. ");
+    tool.send(&code.to_secret_text());
 }
 
 fn new_server_line(folder: &Path) -> String {
@@ -498,6 +525,11 @@ fn new_server_line(folder: &Path) -> String {
 fn save_words(tool: &mut Terminal) -> String {
     tool.through("Save these 24 recovery words.\r\n");
     let words = tool.line();
+    answer_word_checks(tool, &words);
+    words
+}
+
+fn answer_word_checks(tool: &mut Terminal, words: &str) {
     let all: Vec<_> = words.split_whitespace().collect();
     assert_eq!(all.len(), 24);
     for _ in 0..3 {
@@ -506,7 +538,6 @@ fn save_words(tool: &mut Terminal) -> String {
         let number: usize = prompt.trim_end_matches("? ").parse().unwrap();
         tool.send(all[number - 1]);
     }
-    words
 }
 
 fn approve(tool: &mut Terminal, local: &mut BufReader<UnixStream>) {
@@ -522,6 +553,15 @@ fn approve(tool: &mut Terminal, local: &mut BufReader<UnixStream>) {
 }
 
 fn pair_machine(computer: &Machine, runner: &Machine, address: &str) {
+    pair_machine_after(computer, runner, address, || {});
+}
+
+fn pair_machine_after(
+    computer: &Machine,
+    runner: &Machine,
+    address: &str,
+    before_add: impl FnOnce(),
+) {
     let mut pairing = Terminal::run(runner, &["pair", "--name", "Build machine"]);
     pairing.through("Paste the server line: ");
     let (prefix, door) = address.rsplit_once('/').unwrap();
@@ -532,6 +572,7 @@ fn pair_machine(computer: &Machine, runner: &Machine, address: &str) {
     let code = pairing.line();
     pairing.through("Compare these words before adding the machine.\r\n");
     let before = pairing.line();
+    before_add();
     let mut adding = Terminal::run(computer, &["add", "machine", &code]);
     assert!(adding.through("Type yes to add it. ").contains(&before));
     adding.send("yes");
@@ -557,10 +598,15 @@ fn pair_machine(computer: &Machine, runner: &Machine, address: &str) {
 }
 
 fn pair_computer(owner: &Machine, joining: &mut Terminal) {
+    pair_computer_after(owner, joining, || {});
+}
+
+fn pair_computer_after(owner: &Machine, joining: &mut Terminal, before_add: impl FnOnce()) {
     joining.through("Enter this code on your connected computer.\r\n");
     let code = joining.line();
     joining.through("Compare these words before adding this computer.\r\n");
     let before = joining.line();
+    before_add();
     let mut adding = Terminal::run(owner, &["add", "computer", &code]);
     assert!(adding.through("Type yes to add it. ").contains(&before));
     adding.send("yes");
@@ -574,24 +620,25 @@ fn pair_computer(owner: &Machine, joining: &mut Terminal) {
     joining.finished(true);
 }
 
-fn pairing_through_one_refusal(folder: &Path) -> (Process, Machine, Relay, String) {
+fn pairing_through_relay(folder: &Path) -> (Process, Machine, Relay, String) {
     let (server, address) = server(folder, None, false);
     let owner = Machine::computer();
-    let mut local = admin(folder, "first-start");
+    let (mut local, start_code) = admin(folder, "first-start");
     let mut setup = Terminal::run(&owner, &["setup", "--server", &address]);
+    enter_start_code(&mut setup, &start_code);
     save_words(&mut setup);
     approve(&mut setup, &mut local);
 
     let relay = Relay::start(folder, target(&address));
     let through = with_endpoint(&address, &relay.address.to_string());
-    relay.welcome_fault.store(1, Ordering::SeqCst);
     (server, owner, relay, through)
 }
 
 #[test]
 fn a_machine_retries_a_refused_reconnect_without_another_pairing_offer() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
-    let (_server, owner, relay, through) = pairing_through_one_refusal(&root.path().join("server"));
+    let (_server, owner, relay, through) = pairing_through_relay(&root.path().join("server"));
+    relay.welcome_fault.store(1, Ordering::SeqCst);
     let runner = Machine::running();
     pair_machine(&owner, &runner, &through);
     assert_eq!(relay.welcome_fault.load(Ordering::SeqCst), 3);
@@ -601,13 +648,51 @@ fn a_machine_retries_a_refused_reconnect_without_another_pairing_offer() {
 #[test]
 fn a_computer_retries_a_refused_reconnect_without_another_pairing_offer() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
-    let (_server, owner, relay, through) = pairing_through_one_refusal(&root.path().join("server"));
+    let (_server, owner, relay, through) = pairing_through_relay(&root.path().join("server"));
+    relay.welcome_fault.store(1, Ordering::SeqCst);
     let guest = Machine::computer();
     let mut joining = Terminal::run(&guest, &["setup", "--server", &through, "--join"]);
     pair_computer(&owner, &mut joining);
     assert_eq!(relay.welcome_fault.load(Ordering::SeqCst), 3);
     assert_eq!(relay.offers.lock().unwrap().len(), 1);
     guest.essorun(&["devices"]).good();
+}
+
+#[test]
+fn a_waiting_machine_reconnects_and_rejects_a_wrong_code() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let (_server, owner, relay, through) = pairing_through_relay(&root.path().join("server"));
+    relay.cut_pair_wait.store(true, Ordering::SeqCst);
+    let runner = Machine::running();
+    pair_machine_after(&owner, &runner, &through, || {
+        relay.rejoined_pair_wait();
+        wrong_pairing_code(&owner, "machine");
+        assert!(relay.offers.lock().unwrap().is_empty());
+    });
+    assert_eq!(relay.offers.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_waiting_computer_reconnects_and_rejects_a_wrong_code() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let (_server, owner, relay, through) = pairing_through_relay(&root.path().join("server"));
+    relay.cut_pair_wait.store(true, Ordering::SeqCst);
+    let guest = Machine::computer();
+    let mut joining = Terminal::run(&guest, &["setup", "--server", &through, "--join"]);
+    pair_computer_after(&owner, &mut joining, || {
+        relay.rejoined_pair_wait();
+        wrong_pairing_code(&owner, "computer");
+        assert!(relay.offers.lock().unwrap().is_empty());
+    });
+    assert_eq!(relay.offers.lock().unwrap().len(), 1);
+    guest.essorun(&["devices"]).good();
+}
+
+fn wrong_pairing_code(owner: &Machine, kind: &str) {
+    let wrong = essorun_core::pairing::PairingCode::random().to_secret_text();
+    let mut adding = Terminal::run(owner, &["add", kind, &wrong]);
+    adding.through("No machine or computer with that code is waiting.");
+    adding.finished(false);
 }
 
 #[test]
@@ -938,8 +1023,9 @@ fn a_remote_message_is_saved_when_the_server_name_cannot_be_found() {
     let port = target(&address).port();
     let named = with_endpoint(&address, &format!("relay.invalid:{port}"));
     let runner = Machine::running();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut setup = Terminal::run(&owner, &["setup", "--server", &named]);
+    enter_start_code(&mut setup, &start_code);
     save_words(&mut setup);
     approve(&mut setup, &mut local);
     pair_machine(&owner, &runner, &address);
@@ -980,8 +1066,9 @@ fn remote_text_messages_are_saved_when_inventory_cannot_be_read() {
     let through = with_endpoint(&address, &relay.address.to_string());
     let owner = Machine::computer();
     let runner = Machine::running();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut setup = Terminal::run(&owner, &["setup", "--server", &through]);
+    enter_start_code(&mut setup, &start_code);
     save_words(&mut setup);
     approve(&mut setup, &mut local);
     pair_machine(&owner, &runner, &address);
@@ -1090,8 +1177,9 @@ fn setup_pair_and_list_by_server_name() {
     let address = with_endpoint(&address, &format!("localhost:{port}"));
     let owner = Machine::computer();
     let runner = Machine::running();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut setup = Terminal::run(&owner, &["setup", "--server", &address]);
+    enter_start_code(&mut setup, &start_code);
     save_words(&mut setup);
     approve(&mut setup, &mut local);
     pair_machine(&owner, &runner, &address);
@@ -1114,8 +1202,9 @@ fn remote_open_drops_piped_answers_during_a_break_and_shows_history_before_eof()
     let (running, address) = server(&folder, None, false);
     let computer = Machine::computer();
     let runner = Machine::running();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut setup = Terminal::run(&computer, &["setup", "--server", &address]);
+    enter_start_code(&mut setup, &start_code);
     save_words(&mut setup);
     approve(&mut setup, &mut local);
     pair_machine(&computer, &runner, &address);
@@ -1208,8 +1297,9 @@ fn a_saved_late_answer_runs_once_and_a_second_computer_sees_it() {
     let mut runner = Machine::new();
     runner.start_through(relay.address);
     runner.essorun(&["project", "add", "my-app"]).good();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut setup = Terminal::run(&owner, &["setup", "--server", &address, "--name", "Owner"]);
+    enter_start_code(&mut setup, &start_code);
     save_words(&mut setup);
     approve(&mut setup, &mut local);
     pair_machine(&owner, &runner, &address);
@@ -1361,11 +1451,12 @@ fn unpair_asks_before_dropping_an_offline_deletion() {
     let mut runner = Machine::new();
     runner.start();
     runner.essorun(&["project", "add", "my-app"]).good();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut setup = Terminal::run(
         &computer,
         &["setup", "--server", &address, "--name", "Office"],
     );
+    enter_start_code(&mut setup, &start_code);
     save_words(&mut setup);
     approve(&mut setup, &mut local);
     pair_machine(&computer, &runner, &address);
@@ -1433,11 +1524,12 @@ fn check_lost_answers(rounds: std::ops::Range<u8>) {
     let mut runner = Machine::new();
     runner.start_through(relay.address);
     runner.essorun(&["project", "add", "my-app"]).good();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut setup = Terminal::run(
         &computer,
         &["setup", "--server", &address, "--name", "Office"],
     );
+    enter_start_code(&mut setup, &start_code);
     save_words(&mut setup);
     approve(&mut setup, &mut local);
     pair_machine(&computer, &runner, &address);
@@ -1622,10 +1714,11 @@ fn first_start_pair_remove_and_get_back_in() {
     runner.start_through(proxy.address);
     runner.essorun(&["project", "add", "my-app"]).good();
     let other = Machine::computer();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut first = Terminal::run(&computer, &["setup", "--name", "Office"]);
     first.through("Paste the server line: ");
     first.send(&address);
+    enter_start_code(&mut first, &start_code);
     let old = save_words(&mut first);
     approve(&mut first, &mut local);
 
@@ -2107,8 +2200,9 @@ fn first_start_pair_remove_and_get_back_in() {
     rotate.finished(true);
 
     let recovered = Machine::computer();
-    let mut local = admin(&folder, "new-start");
+    let (mut local, start_code) = admin(&folder, "new-start");
     let mut wrong = Terminal::run(&recovered, &["setup", "--server", &address, "--with-words"]);
+    enter_start_code(&mut wrong, &start_code);
     wrong.through("Enter your 24 recovery words. ");
     wrong.send(&old);
     wrong.through("These recovery words do not match the list on the server.");
@@ -2124,6 +2218,7 @@ fn first_start_pair_remove_and_get_back_in() {
             "Recovered",
         ],
     );
+    enter_start_code(&mut recovery, &start_code);
     recovery.through("Enter your 24 recovery words. ");
     recovery.send(&rotated);
     let new = save_words(&mut recovery);
@@ -2214,11 +2309,12 @@ fn recovery_by_name_reads_a_lost_machine_from_its_previous_list() {
     let address = with_endpoint(&backend, &relay.address.to_string());
     let computer = Machine::computer();
     let runner = Machine::running();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut setup = Terminal::run(
         &computer,
         &["setup", "--server", &address, "--name", "Office"],
     );
+    enter_start_code(&mut setup, &start_code);
     let words = save_words(&mut setup);
     approve(&mut setup, &mut local);
     pair_machine(&computer, &runner, &address);
@@ -2232,9 +2328,10 @@ fn recovery_by_name_reads_a_lost_machine_from_its_previous_list() {
     });
     drop((runner, computer));
     let recovered = Machine::computer();
-    let mut local = admin(&folder, "new-start");
+    let (mut local, start_code) = admin(&folder, "new-start");
     let address = with_endpoint(&backend, &format!("localhost:{}", relay.address.port()));
     let mut setup = Terminal::run(&recovered, &["setup", "--server", &address, "--with-words"]);
+    enter_start_code(&mut setup, &start_code);
     setup.through("Enter your 24 recovery words. ");
     setup.send(&words);
     save_words(&mut setup);
@@ -2268,14 +2365,54 @@ fn recovery_by_name_reads_a_lost_machine_from_its_previous_list() {
 }
 
 #[test]
+fn setup_new_start_accepts_only_the_current_code() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (_running, address) = server(&folder, None, false);
+    let computer = Machine::computer();
+    let (mut local, old_code) = admin(&folder, "first-start");
+    let mut first = Terminal::run(
+        &computer,
+        &["setup", "--server", &address, "--name", "Office"],
+    );
+    enter_start_code(&mut first, &old_code);
+    save_words(&mut first);
+    approve(&mut first, &mut local);
+
+    let (mut local, new_code) = admin(&folder, "new-start");
+    let args = [
+        "setup",
+        "--new-start",
+        "--server",
+        &address,
+        "--name",
+        "New office",
+    ];
+    let mut rejected = Terminal::run(&computer, &args);
+    enter_start_code(&mut rejected, &old_code);
+    let shown = rejected.through("The start code was refused.");
+    assert!(!shown.contains(old_code.to_secret_text().as_str()));
+    rejected.finished(false);
+    let mut accepted = Terminal::run(&computer, &args);
+    enter_start_code(&mut accepted, &new_code);
+    let shown = accepted.through("Save these 24 recovery words.\r\n");
+    assert!(!shown.contains(new_code.to_secret_text().as_str()));
+    let words = accepted.line();
+    answer_word_checks(&mut accepted, &words);
+    approve(&mut accepted, &mut local);
+    assert!(computer.essorun(&["devices"]).good().contains("New office"));
+}
+
+#[test]
 fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let folder = root.path().join("server");
     let (running, address) = server(&folder, None, false);
     let computer = Machine::computer();
     let args = ["setup", "--server", &address, "--name", "Office"];
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut first = Terminal::run(&computer, &args);
+    enter_start_code(&mut first, &start_code);
     let old = save_words(&mut first);
     first.through("Compare these words with the server.\r\n");
     let six = first.line();
@@ -2297,12 +2434,13 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
     drop((local, running));
 
     let (running, _) = server(&folder, Some(&address), false);
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut resumed = Terminal::run(&computer, &args);
     resumed.through("Compare these words with the server.\r\n");
     assert_eq!(resumed.line(), six);
     resumed.through("Send the saved setup again? Type yes to continue. ");
     resumed.send("yes");
+    enter_start_code(&mut resumed, &start_code);
     assert!(server_line(&mut local).contains(&six));
     assert!(server_line(&mut local).starts_with("Type yes"));
     writeln!(local.get_mut(), "yes").unwrap();
@@ -2338,8 +2476,9 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
     drop(running);
 
     let (running, _) = server(&backup, Some(&address), true);
-    let local = admin(&backup, "new-start");
+    let (local, start_code) = admin(&backup, "new-start");
     let mut older = Terminal::run(&computer, &["setup", "--server", &address, "--with-words"]);
+    enter_start_code(&mut older, &start_code);
     older.through("Enter your 24 recovery words. ");
     older.send(&old);
     older.through("This computer has a newer signed list. Use essorun setup --new-start to keep the newer keys.");
@@ -2353,7 +2492,7 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
             .unwrap()
             .same_server(&new_line.parse().unwrap())
     );
-    let mut local = admin(&backup, "new-start");
+    let (mut local, start_code) = admin(&backup, "new-start");
     let recovered = Machine::computer();
     let mut recovery = Terminal::run(
         &recovered,
@@ -2366,6 +2505,7 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
             "Recovered",
         ],
     );
+    enter_start_code(&mut recovery, &start_code);
     recovery.through("Enter your 24 recovery words. ");
     recovery.send(&old);
     let new = save_words(&mut recovery);
@@ -2380,11 +2520,12 @@ fn moving_address_requires_agreement_and_keeps_the_old_profile_until_success() {
     let folder = root.path().join("server");
     let (running, address) = server(&folder, None, false);
     let computer = Machine::computer();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut initial = Terminal::run(
         &computer,
         &["setup", "--server", &address, "--name", "Office"],
     );
+    enter_start_code(&mut initial, &start_code);
     save_words(&mut initial);
     approve(&mut initial, &mut local);
     drop(running);
@@ -2407,6 +2548,7 @@ fn moving_address_requires_agreement_and_keeps_the_old_profile_until_success() {
         &computer,
         &["setup", "--server", &other_address, "--new-start"],
     );
+    enter_start_code(&mut again, &StartCode::random());
     let old: ServerAddress = moved.parse().unwrap();
     let new: ServerAddress = other_address.parse().unwrap();
     let prompt = format!(
@@ -2428,9 +2570,8 @@ fn moving_address_requires_agreement_and_keeps_the_old_profile_until_success() {
     let mut begun = Terminal::run(&computer, &args);
     begun.through("This computer will lose its keys for the old server after setup or pairing on the new one. Type yes to continue. ");
     begun.send("yes");
-    begun.through(
-        "Run sudo essorun-server --folder <path> first-start on the server and try again.",
-    );
+    enter_start_code(&mut begun, &StartCode::random());
+    begun.through("The start code was refused.");
     begun.finished(false);
     assert!(computer.essorun(&["devices"]).good().contains("Office"));
 }
@@ -2464,11 +2605,12 @@ fn move_finishes_while_the_old_connection_waits_for_a_copy_reply() {
     let mut machine = Machine::computer();
     machine.start();
     machine.essorun(&["project", "add", "my-app"]).good();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut setup = Terminal::run(
         &machine,
         &["setup", "--server", &address, "--name", "Office"],
     );
+    enter_start_code(&mut setup, &start_code);
     save_words(&mut setup);
     approve(&mut setup, &mut local);
     pair_machine(&machine, &machine, &old);
@@ -2502,11 +2644,12 @@ fn move_there_and_back_keeps_both_profiles_and_session_history() {
     let mut machine = Machine::computer();
     machine.start();
     machine.essorun(&["project", "add", "my-app"]).good();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut setup = Terminal::run(
         &machine,
         &["setup", "--server", &address, "--name", "Office"],
     );
+    enter_start_code(&mut setup, &start_code);
     save_words(&mut setup);
     approve(&mut setup, &mut local);
     pair_machine(&machine, &machine, &address);
@@ -2676,8 +2819,9 @@ fn a_changed_server_key_at_the_same_endpoint_requires_agreement() {
     let folder = root.path().join("server");
     let (running, old) = server(&folder, None, false);
     let computer = Machine::computer();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut initial = Terminal::run(&computer, &["setup", "--server", &old, "--name", "Office"]);
+    enter_start_code(&mut initial, &start_code);
     save_words(&mut initial);
     approve(&mut initial, &mut local);
     drop(running);
@@ -2687,6 +2831,7 @@ fn a_changed_server_key_at_the_same_endpoint_requires_agreement() {
     assert_eq!(target(&old), target(&new));
     assert_ne!(old, new);
     let mut again = Terminal::run(&computer, &["setup", "--server", &new, "--new-start"]);
+    enter_start_code(&mut again, &StartCode::random());
     let shown = again.through("Type yes to continue. ");
     assert!(
         shown.contains(&format!(
@@ -2708,9 +2853,10 @@ fn a_saved_first_start_can_be_forgotten_after_another_computer_wins() {
     let folder = root.path().join("server");
     let (running, address) = server(&folder, None, false);
     let first = Machine::computer();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let args = ["setup", "--server", &address, "--name", "First computer"];
     let mut interrupted = Terminal::run(&first, &args);
+    enter_start_code(&mut interrupted, &start_code);
     save_words(&mut interrupted);
     assert!(server_line(&mut local).contains("Compare these words"));
     assert!(server_line(&mut local).starts_with("Type yes"));
@@ -2719,12 +2865,13 @@ fn a_saved_first_start_can_be_forgotten_after_another_computer_wins() {
     drop((local, running));
 
     let (_running, _) = server(&folder, Some(&address), false);
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let other = Machine::computer();
     let mut setup = Terminal::run(
         &other,
         &["setup", "--server", &address, "--name", "Second computer"],
     );
+    enter_start_code(&mut setup, &start_code);
     save_words(&mut setup);
     approve(&mut setup, &mut local);
 
@@ -2756,30 +2903,30 @@ fn killed_membership_tool_keeps_the_same_offer_and_changes() {
     let address = with_endpoint(&backend, &relay.address.to_string());
     let owner = Machine::computer();
     let guest = Machine::computer();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut setup = Terminal::run(&owner, &["setup", "--server", &address, "--name", "Owner"]);
+    enter_start_code(&mut setup, &start_code);
     save_words(&mut setup);
     approve(&mut setup, &mut local);
 
     let join = ["setup", "--server", &address, "--join", "--name", "Guest"];
     relay.withhold(Kind::Offer);
     let mut interrupted = Terminal::run(&guest, &join);
+    interrupted.through("Enter this code on your connected computer.\r\n");
+    let code = interrupted.line();
+    interrupted.through("Compare these words before adding this computer.\r\n");
+    let before = interrupted.line();
+    let add = ["add", "computer", &code];
+    let mut adding = Terminal::run(&owner, &add);
+    assert!(adding.through("Type yes to add it. ").contains(&before));
     relay.kill_after_reply(&mut interrupted);
     let mut joining = Terminal::run(&guest, &join);
     joining.through("Enter this code on your connected computer.\r\n");
-    let code = joining.line();
-    {
-        let offers = relay.offers.lock().unwrap();
-        assert_eq!(offers.len(), 2);
-        assert_eq!(offers[0], offers[1]);
-    }
+    assert_eq!(joining.line(), code);
     joining.through("Compare these words before adding this computer.\r\n");
-    let before = joining.line();
-
-    let add = ["add", "computer", &code];
+    assert_eq!(joining.line(), before);
+    assert_eq!(relay.offers.lock().unwrap().len(), 1);
     relay.withhold(Kind::Change);
-    let mut adding = Terminal::run(&owner, &add);
-    assert!(adding.through("Type yes to add it. ").contains(&before));
     adding.send("yes");
     relay.kill_after_reply(&mut adding);
     assert_eq!(
@@ -2981,6 +3128,7 @@ fn ctrl_c_discards_an_unfinished_paste_of_recovery_words() {
     let line = address.to_secret_text();
     let (mut terminal, slave) =
         terminal_with_slave(&machine, &["setup", "--server", &line, "--with-words"]);
+    enter_start_code(&mut terminal, &StartCode::random());
     terminal.through("Enter your 24 recovery words. ");
     terminal.pty.write_all(b"example unfinished words").unwrap();
     nix::sys::signal::kill(
@@ -3017,11 +3165,12 @@ fn a_lost_take_back_reply_is_recovered_after_the_machine_restarts() {
     let mut runner = Machine::new();
     runner.start_through(relay.address);
     runner.essorun(&["project", "add", "my-app"]).good();
-    let mut local = admin(&folder, "first-start");
+    let (mut local, start_code) = admin(&folder, "first-start");
     let mut setup = Terminal::run(
         &computer,
         &["setup", "--server", &address, "--name", "Office"],
     );
+    enter_start_code(&mut setup, &start_code);
     save_words(&mut setup);
     approve(&mut setup, &mut local);
     pair_machine(&computer, &runner, &address);
@@ -3103,4 +3252,28 @@ fn a_lost_take_back_reply_is_recovered_after_the_machine_restarts() {
         "{reply}"
     );
     assert_eq!(command(&["retry-saved"]), serde_json::json!([]));
+}
+
+#[test]
+fn setup_looks_at_the_saved_settings_before_it_asks_for_a_code() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = root.path().join("server");
+    let (_running, address) = server(&folder, None, false);
+    let computer = Machine::computer();
+    let args = ["setup", "--server", &address, "--name", "Office"];
+    let (mut local, start_code) = admin(&folder, "first-start");
+    let mut first = Terminal::run(&computer, &args);
+    enter_start_code(&mut first, &start_code);
+    save_words(&mut first);
+    approve(&mut first, &mut local);
+
+    let empty = Machine::computer();
+    for (machine, mode, answer) in [
+        (&computer, None, "This computer is already set up."),
+        (&empty, Some("--new-start"), "Set up this computer first"),
+    ] {
+        let mut again = Terminal::run(machine, &[&args[..], mode.as_slice()].concat());
+        assert!(!again.through(answer).contains("start code"));
+        again.finished(false);
+    }
 }

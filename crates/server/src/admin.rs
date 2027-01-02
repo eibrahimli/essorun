@@ -40,7 +40,7 @@ pub(crate) async fn serve(service: Shared, mut stream: UnixStream, listen: Socke
                 if service.identity().is_some() {
                     service.status()
                 } else {
-                    format!("Closed for key recovery.\n{KEY_MISMATCH}")
+                    format!("Closed for key recovery.\n{KEY_MISMATCH}Refused start proofs: 0.\n")
                 }
             };
             let _ = stream.write_all(status.as_bytes()).await;
@@ -113,6 +113,14 @@ pub(crate) async fn serve(service: Shared, mut stream: UnixStream, listen: Socke
         if mode == StartMode::First {
             write_address(&guard.service, &mut stream, listen.into()).await?;
         }
+        let code = guard.service.lock().unwrap().start_code(ticket);
+        let Some(code) = code else {
+            return Ok(());
+        };
+        stream.write_all(b"Start code: ").await?;
+        stream.write_all(code.as_bytes()).await?;
+        stream.write_all(b"\n").await?;
+        drop(code);
         review(&guard, mode, &mut stream, receiver, notices).await
     })
     .await;

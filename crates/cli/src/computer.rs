@@ -11,6 +11,7 @@ use essorun_core::{
     address::ServerAddress,
     api::{LocalRequest, Reply},
     devices::Kind,
+    pairing::StartCode,
 };
 use zeroize::Zeroizing;
 
@@ -186,7 +187,8 @@ pub async fn setup(args: Setup) -> Result<()> {
             Ok(false) => {
                 show_approval(waiting.first, &waiting.approval_words);
                 if confirm("Send the saved setup again? Type yes to continue. ") {
-                    match computer.resume_start().await {
+                    let code = start_code()?;
+                    match computer.resume_start(&code).await {
                         Ok(()) => {
                             setup_done(waiting.first);
                             checkpoint_cleanup(&mut computer);
@@ -201,6 +203,17 @@ pub async fn setup(args: Setup) -> Result<()> {
         return ask_to_forget(&mut computer);
     }
 
+    let code = if args.new_start || args.with_words {
+        let mode = if args.new_start {
+            StartMode::Again
+        } else {
+            StartMode::WithWords("")
+        };
+        computer.check_start_mode(&server, &mode)?;
+        Some(start_code()?)
+    } else {
+        None
+    };
     let continuing_join = args.join
         && computer
             .joining()
@@ -208,7 +221,9 @@ pub async fn setup(args: Setup) -> Result<()> {
     if let Some(old) = computer.address().filter(|old| *old != &server).cloned()
         && !continuing_join
     {
-        let review = computer.review_address(&server).await?;
+        let review = computer
+            .review_address_for_setup(&server, code.as_ref())
+            .await?;
         let same_list = review.same_list();
         let restarting = args.new_start || args.with_words;
         let prompt = if restarting && !old.same_server(&server) {
@@ -295,6 +310,13 @@ pub async fn setup(args: Setup) -> Result<()> {
         return Ok(());
     }
 
+    let code = match code {
+        Some(code) => code,
+        None => {
+            computer.check_start_mode(&server, &StartMode::First)?;
+            start_code()?
+        }
+    };
     let hidden = Mode::hidden().map_err(Trouble::text)?;
     let old = if args.with_words {
         Some(secret("Enter your 24 recovery words. ")?)
@@ -309,7 +331,8 @@ pub async fn setup(args: Setup) -> Result<()> {
         StartMode::First
     };
     let first = matches!(mode, StartMode::First);
-    let draft = computer.prepare_start(server, name, mode).await?;
+    let draft = computer.prepare_start(server, name, mode, &code).await?;
+    drop(code);
     drop(old);
     if draft.saved_history_preferred() {
         screen::line("Use --new-start to keep more of this computer's saved history.");
@@ -327,6 +350,12 @@ pub async fn setup(args: Setup) -> Result<()> {
     setup_done(first);
     checkpoint_cleanup(&mut computer);
     Ok(())
+}
+
+fn start_code() -> Result<StartCode> {
+    let _hidden = Mode::hidden().map_err(Trouble::text)?;
+    let text = secret("Enter the start code. ")?;
+    StartCode::from_text(&text).map_err(Trouble::text)
 }
 
 fn show_approval(first: bool, words: &str) {

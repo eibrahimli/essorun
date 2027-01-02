@@ -29,7 +29,7 @@ This replaces [decision 0008](../decisions/0008-private-server.md).
 **On the Mac, once**
 
 5. Paste the full line, including the door key. Until the Mac app has its setup screens (step M8), use the terminal.
-   `essorun setup --code '<start code>'`
+   Run `essorun setup` and paste the start code when asked.
 6. Save the 24 words, type three of them, compare the six words with the server, and type `yes` there.
 
 **For each further machine:** Run `essorun pair` and paste the line when asked. `sudo essorun-server address` shows the line again.
@@ -228,7 +228,8 @@ So keep the private network installed for at least two weeks.
 | 3. Addresses | Names and IPv6 work on the private network. The stores can keep a full line with keys. Connections with keys need step 4 |
 | 4. Locked connection | Built in pull request 42. Machines that were paired before need step 5 to take the new line, so install both together |
 | 5. Move and replace keys | Built in pull request 43. See [move](../command-line.md#move-to-a-new-server-line) and [key replacement](../server.md#replace-the-server-key) |
-| 6 to 8 | Not started |
+| 6. Start code and pairing admission | Built in pull request 44. See [start codes](../server.md#start-codes) |
+| 7 to 8 | Not started |
 
 ## Not checked
 

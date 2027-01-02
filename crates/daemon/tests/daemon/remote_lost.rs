@@ -612,18 +612,24 @@ async fn a_disconnected_pairing_wait_stops_until_reopened() {
     let wait = json!({"pair-wait": {"ticket": ticket}});
     let mut cli = UnixStream::connect(&s.socket).await.unwrap();
     cli.write_all(format!("{wait}\n").as_bytes()).await.unwrap();
-    until("the welcome poll", async || {
-        s.relay.count(Kind::TakeWelcome) > 0
-    })
-    .await;
+    until("the slot wait", async || s.relay.count(Kind::PairWait) > 0).await;
     drop(cli);
     sleep(Duration::from_millis(150)).await;
-    let polled = s.relay.count(Kind::TakeWelcome);
+    let polled = s.relay.count(Kind::PairWait);
     sleep(Duration::from_millis(700)).await;
-    assert_eq!(s.relay.count(Kind::TakeWelcome), polled);
+    assert_eq!(s.relay.count(Kind::PairWait), polled);
+    assert_eq!(s.relay.count(Kind::Offer), 0);
 
     let code = PairingCode::from_text(offer["code"].as_str().unwrap()).unwrap();
     let slot = code.slot().as_str().as_bytes().to_vec();
+    let nobody = s
+        .device
+        .client
+        .ask(Frame::new(Kind::TakeOffer, slot.clone()));
+    let nobody = timeout(essorun_connection::limits::PAIR_OPEN + WAIT, nobody).await;
+    assert_eq!(nobody.unwrap().unwrap(), Frame::problem(Problem::Missing));
+    let socket = s.socket.clone();
+    let checked = tokio::spawn(async move { local(&socket, wait).await });
     let reply = frame(&mut s.device.client, Kind::TakeOffer, slot.clone()).await;
     let new = UnconfirmedOffer::open(&code, MemberKind::Machine, &reply.body)
         .unwrap()
@@ -637,7 +643,7 @@ async fn a_disconnected_pairing_wait_stops_until_reopened() {
         [slot, welcome].concat(),
     )
     .await;
-    assert_eq!(local(&s.socket, wait).await["pair-words"]["words"], words);
+    assert_eq!(checked.await.unwrap()["pair-words"]["words"], words);
     assert_eq!(
         local(&s.socket, json!({"pair-agree": {"ticket": ticket}})).await,
         "done"

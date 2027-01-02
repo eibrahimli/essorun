@@ -66,10 +66,21 @@ impl Fixture {
         admin.read_line(&mut line).await.unwrap();
         line.clear();
         admin.read_line(&mut line).await.unwrap();
+        let code = essorun_core::pairing::StartCode::from_text(
+            line.trim().strip_prefix("Start code: ").unwrap(),
+        )
+        .unwrap();
+        line.clear();
+        admin.read_line(&mut line).await.unwrap();
         assert!(line.starts_with("Waiting"));
         let mut owner = Computer::open(folders.path().join("computer")).unwrap();
         let draft = owner
-            .prepare_start(&address, Name::new("Reader").unwrap(), StartMode::First)
+            .prepare_start(
+                &address,
+                Name::new("Reader").unwrap(),
+                StartMode::First,
+                &code,
+            )
             .await
             .unwrap();
         let words = draft.words();

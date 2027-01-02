@@ -82,8 +82,7 @@ async fn replacing_the_list_closes_the_old_device_without_a_last_route_notice() 
     assert_eq!(ok(&mut owner, Kind::Command, command).await.len(), 16);
     news(&mut writer, Kind::ForwardCommand).await;
 
-    let mut local = admin(dir.path(), "new-start").await;
-    assert!(line(&mut local).await.contains("Waiting"));
+    let (mut local, code) = approval(dir.path(), "new-start").await;
     let applicant = Person::new(MemberKind::Computer);
     let proposal = DeviceList::start(
         &applicant.known,
@@ -92,7 +91,7 @@ async fn replacing_the_list_closes_the_old_device_without_a_last_route_notice() 
     )
     .unwrap();
     let mut peer = applicant.connect(&running.address).await;
-    ok(&mut peer, Kind::Begin, []).await;
+    begin(&mut peer, &code).await;
     let asked =
         tokio::spawn(async move { peer.ask(Frame::new(Kind::Start, proposal.to_bytes())).await });
     assert!(line(&mut local).await.contains("Compare"));
@@ -114,13 +113,12 @@ async fn a_displayed_applicant_survives_other_tentative_connections() {
     let dir = private_folder();
     let running = Running::start(dir.path()).await;
     let members = Members::start(dir.path(), &running).await;
-    let mut local = admin(dir.path(), "new-start").await;
-    assert!(line(&mut local).await.contains("Waiting"));
+    let (mut local, code) = approval(dir.path(), "new-start").await;
     let applicant = Person::new(MemberKind::Computer);
     let words = RecoveryKey::random();
     let proposal = DeviceList::start(&applicant.known, &applicant.keys.signing, &words).unwrap();
     let mut peer = applicant.connect(&running.address).await;
-    ok(&mut peer, Kind::Begin, []).await;
+    begin(&mut peer, &code).await;
     let asked =
         tokio::spawn(async move { peer.ask(Frame::new(Kind::Start, proposal.to_bytes())).await });
     assert!(line(&mut local).await.contains("Compare"));
@@ -172,8 +170,7 @@ async fn a_computer_displaces_a_noncomputer_stage_and_a_signer_has_one_stage() {
         .unwrap();
     let address = server.address().unwrap();
     let backup = tokio::spawn(server.run());
-    let mut local = admin(saved.path(), "restore").await;
-    assert!(line(&mut local).await.contains("Waiting"));
+    let (mut local, start_code) = approval(saved.path(), "restore").await;
 
     let code = PairingCode::random();
     let welcome = essorun_core::pairing::Welcome::lock(&members.list, &code, &phone.known).unwrap();
@@ -193,10 +190,10 @@ async fn a_computer_displaces_a_noncomputer_stage_and_a_signer_has_one_stage() {
     let mut staged = Vec::new();
     put_part(&mut staged, refresh.link().to_bytes());
     let mut phone_peer = phone.connect(&address).await;
-    ok(&mut phone_peer, Kind::Begin, []).await;
+    begin(&mut phone_peer, &start_code).await;
     ok(&mut phone_peer, Kind::CatchUp, staged.clone()).await;
     let mut duplicate = phone.connect(&address).await;
-    ok(&mut duplicate, Kind::Begin, []).await;
+    begin(&mut duplicate, &start_code).await;
     problem(&mut duplicate, Kind::CatchUp, staged.clone(), Problem::Busy).await;
     assert!(line(&mut local).await.contains("turned away"));
     drop(duplicate);
@@ -204,12 +201,12 @@ async fn a_computer_displaces_a_noncomputer_stage_and_a_signer_has_one_stage() {
     for _ in 1..crate::limits::RESTORE_STAGES {
         let stranger = Person::new(MemberKind::Computer);
         let mut peer = stranger.connect(&address).await;
-        ok(&mut peer, Kind::Begin, []).await;
+        begin(&mut peer, &start_code).await;
         ok(&mut peer, Kind::CatchUp, staged.clone()).await;
         held.push(peer);
     }
     let mut owner = members.owner.connect(&address).await;
-    ok(&mut owner, Kind::Begin, []).await;
+    begin(&mut owner, &start_code).await;
     ok(&mut owner, Kind::CatchUp, newest).await;
     assert!(line(&mut local).await.contains("turned away"));
     members.follow(&removal);

@@ -33,7 +33,7 @@ A daemon also signs everything that it writes. So the server cannot make up an a
 
 ## Setting up
 
-1. Your VPS, phone and computer join the same private network. Copy the full server line from the server's own terminal.
+1. Your VPS, phone and computer join the same private network. Copy the full server line and the start code from the server's own terminal.
 2. Your first device creates the main key and shows the recovery key as 24 words.
 3. Setup ends only after you confirm that you saved the words.
 4. To add a machine, run `essorun pair` on it and scan the QR code with a connected device.
@@ -65,7 +65,7 @@ The new phone joins your private network first. Then there are three ways back:
 | Way | What you do | What returns |
 | --- | --- | --- |
 | Another device | Scan the QR code that it shows | All history |
-| Recovery key | Type the 24 words, on a computer when you have one. To go on working, also allow a new start on the machine of the server | All history. You get new words, and pair your machines again |
+| Recovery key | Open a new start with the administrator's password. Enter its start code and the 24 words on your computer | All history. You get new words, and pair your machines again |
 | Your VPS | Log in to the VPS, run `essorun pair` and scan the QR code | Sessions from that VPS only. Pair your other machines again |
 
 When all three are gone, old chats stay locked. Your code is still in your folders and in Git.
@@ -100,7 +100,12 @@ Everything that this device or the words could open stays open. You get new word
 
 ### If somebody finds your 24 words
 
-They also need your private network. Then they can read all your sessions until you take new words. They cannot give orders to your machines, and they cannot add or remove devices. They may only read, and your other devices show when somebody read sessions with the words, also when they were off at that time. If they also control the server, or have a copy of its data, you will not see it.
+They need the start code from an open approval before the server will let
+them use the words. The administrator opens the approval with their password.
+The proof of the start code counts for one locked connection. When the
+approval ends, access through the words ends too. Keep the 24 words private.
+Someone who has both the words and a copy of the server data can open that
+copy on their own.
 
 ## Notifications
 
@@ -163,7 +168,7 @@ Project names, machine names, file names and all text are locked.
 | Attack | Protection |
 | --- | --- |
 | A stranger looks for the server on the internet | Today the server refuses to listen on a public address. See [when public addresses become possible](plans/open-relay.md#pull-requests-in-order) |
-| A stranger tries to log in | Devices prove who they are by signing in. Strangers need the door key to pair or ask for setup |
+| A stranger tries to log in | Devices prove who they are by signing in. The full server line alone gives a stranger no access to the list or copies. A start needs a start code. A pairing needs a slot opened by a connected device |
 | Someone tries again and again | The [connection limits](server.md#connection-limits) slow down or refuse repeated attempts. Removed devices and logins with the recovery words or recovery access use the stranger places |
 | Someone breaks into the server program | Session text stays locked. The server cannot sign commands or reach your projects or the daemon's keys. See [what a stolen server key allows](#if-somebody-steals-the-server-key) |
 | Someone overloads the server | Your devices may lose the connection for a while. Jobs still run |

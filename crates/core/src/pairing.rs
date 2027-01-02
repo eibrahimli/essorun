@@ -103,6 +103,7 @@ pub(crate) enum CodeKind {
     Pairing,
     Server,
     Door,
+    Start,
 }
 
 impl CodeKind {
@@ -112,6 +113,7 @@ impl CodeKind {
             Self::Pairing => 0,
             Self::Server => 1,
             Self::Door => 2,
+            Self::Start => 3,
         };
         let [first, second, ..] = hash(CHECK, bytes);
         [first ^ mask, second & 0xf0]
@@ -136,7 +138,9 @@ impl CodeKind {
     pub(crate) fn read(self, text: &str) -> Result<Zeroizing<[u8; 16]>, Mistyped> {
         let mut letters = Zeroizing::new(String::with_capacity(TEXT + 1));
         for letter in text.chars() {
-            if letter == '-' || matches!(self, Self::Pairing) && letter.is_whitespace() {
+            if letter == '-'
+                || matches!(self, Self::Pairing | Self::Start) && letter.is_whitespace()
+            {
                 continue;
             }
             if letters.len() == TEXT {
@@ -168,6 +172,30 @@ impl CodeKind {
 pub struct PairingCode(Zeroizing<[u8; 16]>);
 
 secret!(PairingCode);
+
+/// A separate secret for one local start approval.
+#[derive(Clone)]
+pub struct StartCode(Zeroizing<[u8; 16]>);
+
+secret!(StartCode);
+
+impl StartCode {
+    pub fn random() -> Self {
+        Self(random())
+    }
+
+    pub fn to_secret_bytes(&self) -> Zeroizing<[u8; 16]> {
+        self.0.clone()
+    }
+
+    pub fn to_secret_text(&self) -> Zeroizing<String> {
+        CodeKind::Start.write(&self.0)
+    }
+
+    pub fn from_text(text: &str) -> Result<Self, Mistyped> {
+        CodeKind::Start.read(text).map(Self)
+    }
+}
 
 /// Why this is not a code. Nothing was sent yet, so the user can try again.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

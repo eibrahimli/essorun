@@ -18,11 +18,23 @@ impl Service {
             return false;
         }
         if connection.checking_address
-            && !matches!(frame.kind, Kind::Links | Kind::Ping | Kind::Pong)
+            && !matches!(
+                frame.kind,
+                Kind::Links | Kind::Ping | Kind::Pong | Kind::StartProof
+            )
         {
             return self.send(peer, Frame::problem(Problem::Forbidden));
         }
         let setup = self.has_setup(connection);
+        let access = if setup {
+            Access::with_recovery(self.members.as_ref(), signer)
+        } else {
+            access
+        };
+        if self.read_state(peer).is_none() {
+            self.cut(peer);
+            return false;
+        }
         let bulk = matches!(
             frame.kind,
             Kind::Inventory
@@ -54,8 +66,8 @@ impl Service {
         use Kind::{
             Answer, Begin, BeginStart, CatchUp, Change, Command, Confirm, Confirmations, Delete,
             Entries, Entry, EntryBatch, Envelope, Envelopes, Forget, Inventory, LetIn, Links,
-            Offer, PairWelcome, Ping, Pong, Presence, RestoreChange, SessionState, Start,
-            TakeOffer, TakeWelcome, WordsState,
+            Offer, PairWait, PairWelcome, Ping, Pong, Presence, RestoreChange, SessionState, Start,
+            StartProof, TakeOffer, TakeWelcome, WordsState,
         };
         let result = if frame.kind == Ping {
             self.peers
@@ -66,8 +78,23 @@ impl Service {
             None
         } else if frame.kind == Pong {
             None
+        } else if frame.kind == StartProof {
+            self.prove_start(peer, &frame.body)?;
+            Some(done())
+        } else if *access == Access::Removed && frame.kind == Links {
+            Some(data(self.links(signer, &frame.body, true)?))
+        } else if *access == Access::Unknown && frame.kind == PairWait {
+            self.wait_for_pair(peer, &frame.body);
+            None
+        } else if *access == Access::Unknown && frame.kind == Offer {
+            self.offer(peer, frame.body)?;
+            None
+        } else if *access == Access::Unknown && frame.kind == TakeWelcome {
+            Some(self.take_welcome(signer, &frame.body, false)?)
+        } else if *access == Access::Unknown && !setup {
+            return Err(Problem::Forbidden);
         } else if matches!(frame.kind, Begin | BeginStart) {
-            if matches!(access, Access::Machine(_) | Access::Words) {
+            if !setup || matches!(access, Access::Machine(_) | Access::Words | Access::LetIn) {
                 return Err(Problem::Forbidden);
             }
             let mode = match (frame.kind, frame.body.as_slice()) {
@@ -76,21 +103,19 @@ impl Service {
                 (BeginStart, [1]) => Some(StartMode::New),
                 _ => return Err(Problem::Invalid),
             };
-            let approval = self
-                .approval
+            self.approval
                 .as_ref()
-                .filter(|a| {
-                    Instant::now() < a.until
-                        && !a.declined.contains(&signer)
-                        && mode.is_none_or(|mode| a.mode == mode)
-                })
+                .filter(|a| mode.is_none_or(|mode| a.mode == mode))
                 .ok_or(Problem::Forbidden)?;
-            self.peers.get_mut(&peer).unwrap().setup = Some(approval.ticket);
             Some(done())
-        } else if setup && matches!(frame.kind, Start | CatchUp | RestoreChange) {
+        } else if setup
+            && !matches!(access, Access::Machine(_) | Access::Words | Access::LetIn)
+            && matches!(frame.kind, Start | CatchUp | RestoreChange)
+        {
             return self.setup_request(peer, signer, frame);
         } else if self.restoring {
-            if matches!(access, Access::Words)
+            if setup
+                && matches!(access, Access::Words)
                 && frame.kind == WordsState
                 && self.approval.as_ref().is_some_and(|approval| {
                     approval.mode == StartMode::New
@@ -102,9 +127,16 @@ impl Service {
             } else if setup && frame.kind == Links {
                 if matches!(access, Access::Device(_)) {
                     Some(data(self.links(signer, &frame.body, true)?))
-                } else {
+                } else if *access == Access::Unknown
+                    && self
+                        .approval
+                        .as_ref()
+                        .is_some_and(|a| a.mode == StartMode::Restore)
+                {
                     number(&frame.body)?;
                     Some(data(self.head_news().body))
+                } else {
+                    return Err(Problem::Forbidden);
                 }
             } else {
                 return Err(Problem::Closed);
@@ -119,10 +151,9 @@ impl Service {
                 return Err(Problem::Busy);
             }
             match (access, frame.kind) {
-                (
-                    Access::Device(_) | Access::Machine(_) | Access::LetIn | Access::Removed,
-                    Links,
-                ) => Some(data(self.links(signer, &frame.body, false)?)),
+                (Access::Device(_) | Access::Machine(_) | Access::LetIn, Links) => {
+                    Some(data(self.links(signer, &frame.body, false)?))
+                }
                 (Access::Words, WordsState) => {
                     Some(data(self.db.words_page(number(&frame.body)?)?))
                 }
@@ -170,13 +201,10 @@ impl Service {
                     }
                     Some(data(online))
                 }
-                (Access::Unknown, Offer) => {
-                    self.offer(signer, self.sockets[&peer].group, frame.body)?;
-                    Some(done())
-                }
-                (Access::Device(_), TakeOffer | PairWelcome) => Some(self.welcome(signer, frame)?),
-                (Access::Unknown | Access::Device(_) | Access::Machine(_), TakeWelcome) => {
-                    Some(self.take_welcome(signer, &frame.body)?)
+                (Access::Device(_), TakeOffer) => self.open_pair(peer, &frame.body)?,
+                (Access::Device(_), PairWelcome) => Some(self.welcome(signer, frame)?),
+                (Access::Device(_) | Access::Machine(_), TakeWelcome) => {
+                    Some(self.take_welcome(signer, &frame.body, true)?)
                 }
                 (Access::Device(_), Command) => Some(self.command(peer, signer, frame.body)?),
                 (Access::Machine(_), Answer) => {
@@ -304,7 +332,12 @@ impl Service {
         frame: Frame,
     ) -> Result<Option<Frame>, Problem> {
         let approval = self.approval.as_mut().ok_or(Problem::Forbidden)?;
-        if approval.proposal.is_some() || approval.declined.contains(&signer) {
+        if approval.proposal.as_ref().is_some_and(|proposal| {
+            frame.kind != Kind::Start
+                || proposal.signer != signer
+                || self.peers.contains_key(&proposal.peer)
+        }) || approval.declined.contains(&signer)
+        {
             return Err(Problem::Busy);
         }
         match (approval.mode, frame.kind) {
@@ -456,103 +489,6 @@ impl Service {
             self.machine_news(id, true);
         }
         Ok(())
-    }
-
-    pub(super) fn offer(
-        &mut self,
-        signer: Signer,
-        address: IpAddr,
-        body: Vec<u8>,
-    ) -> Result<(), Problem> {
-        let mut fields = Fields::new(&body);
-        let slot = fields.id()?;
-        let offer = fields.rest();
-        if body.len() > wire::PAIR || !self.pair_bytes(offer) {
-            return Err(Problem::Invalid);
-        }
-        let now = Instant::now();
-        self.pairs.retain(|_, pair| now < pair.until);
-        if let Some(pair) = self.pairs.get(&slot) {
-            return if pair.owner == signer && pair.offer == offer {
-                Ok(())
-            } else {
-                Err(Problem::Busy)
-            };
-        }
-        let own = self
-            .pairs
-            .values()
-            .filter(|pair| pair.owner == signer)
-            .count();
-        if own >= limits::PAIRS_PER_SIGNER {
-            return Err(Problem::Busy);
-        }
-        if self.pairs.len() >= limits::PAIRS {
-            let old = pairing_victim(&self.pairs).ok_or(Problem::Busy)?;
-            self.pairs.remove(&old);
-        }
-        let placed = self.next();
-        self.pairs.insert(
-            slot,
-            Pair {
-                placed,
-                owner: signer,
-                until: now + limits::PAIR_LIFE,
-                offer: offer.to_vec(),
-                device: None,
-                welcome: None,
-                address,
-            },
-        );
-        Ok(())
-    }
-
-    fn pair_bytes(&self, bytes: &[u8]) -> bool {
-        bytes.first() == Some(&1) && bytes.len() > 41
-    }
-
-    fn welcome(&mut self, signer: Signer, frame: Frame) -> Result<Frame, Problem> {
-        let mut fields = Fields::new(&frame.body);
-        let slot = fields.id()?;
-        let welcome = fields.rest();
-        let read = frame.kind == Kind::TakeOffer;
-        if read {
-            fields.end()?;
-        } else if frame.body.len() > wire::PAIR || !self.pair_bytes(welcome) {
-            return Err(Problem::Invalid);
-        }
-        let pair = self
-            .pairs
-            .get_mut(&slot)
-            .filter(|pair| Instant::now() < pair.until)
-            .ok_or(Problem::Missing)?;
-        if pair.device.is_some_and(|device| device != signer) {
-            return Err(Problem::Missing);
-        }
-        if read {
-            pair.device = Some(signer);
-            return Ok(data(pair.offer.clone()));
-        }
-        if pair.device != Some(signer) {
-            return Err(Problem::Forbidden);
-        }
-        match &pair.welcome {
-            Some(saved) if saved != welcome => Err(Problem::Invalid),
-            _ => {
-                pair.welcome = Some(welcome.to_vec());
-                Ok(done())
-            }
-        }
-    }
-
-    fn take_welcome(&mut self, signer: Signer, body: &[u8]) -> Result<Frame, Problem> {
-        let slot = only_id(body)?;
-        let pair = self
-            .pairs
-            .get_mut(&slot)
-            .filter(|pair| pair.owner == signer && Instant::now() < pair.until)
-            .ok_or(Problem::Missing)?;
-        Ok(data(pair.welcome.clone().ok_or(Problem::Missing)?))
     }
 
     fn command(&mut self, device: u64, signer: Signer, body: Vec<u8>) -> Result<Frame, Problem> {
@@ -756,7 +692,7 @@ pub(super) fn device_kind(state: &ServerState, signer: Signer) -> Result<MemberK
         .ok_or(Problem::Forbidden)
 }
 
-fn only_id(body: &[u8]) -> Result<Id, Problem> {
+pub(super) fn only_id(body: &[u8]) -> Result<Id, Problem> {
     let mut fields = Fields::new(body);
     let id = fields.id()?;
     fields.end()?;
@@ -777,10 +713,10 @@ fn empty(body: &[u8]) -> Result<(), Problem> {
     }
 }
 
-fn done() -> Frame {
+pub(super) fn done() -> Frame {
     Frame::empty(Kind::Ok)
 }
-fn data(body: Vec<u8>) -> Frame {
+pub(super) fn data(body: Vec<u8>) -> Frame {
     Frame::new(Kind::Data, body)
 }
 
@@ -794,16 +730,4 @@ fn refused(error: Refused) -> Problem {
 fn letter(bytes: &[u8]) -> bool {
     // Core sealed box version, ephemeral public key, and authentication tag.
     bytes.first() == Some(&1) && bytes.len() > 1 + 32 + 16
-}
-
-fn pairing_victim(pairs: &HashMap<Id, Pair>) -> Option<Id> {
-    let mut groups = HashMap::<_, usize>::new();
-    for pair in pairs.values() {
-        *groups.entry(pair.address).or_default() += 1;
-    }
-    pairs
-        .iter()
-        .filter(|(_, pair)| pair.device.is_none())
-        .min_by_key(|(_, pair)| (std::cmp::Reverse(groups[&pair.address]), pair.placed))
-        .map(|(slot, _)| slot.clone())
 }

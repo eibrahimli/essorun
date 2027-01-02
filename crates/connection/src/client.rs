@@ -9,6 +9,7 @@ use essorun_core::{
     address::{DoorKey, ServerAddress, ServerKey},
     keys::SigningKey,
     members::Change,
+    pairing::StartCode,
     recovery::RecoveryKey,
 };
 use tokio::{
@@ -45,6 +46,7 @@ pub struct Client {
     write: Option<WriteHalf<tls::ClientStream>>,
     role: Role,
     server_key: ServerKey,
+    start_binding: login::StartBinding,
     door: Option<DoorUpdate>,
     door_changed: bool,
     state: State,
@@ -319,6 +321,7 @@ impl Client {
             write: Some(send),
             role,
             server_key: pin,
+            start_binding: login::StartBinding::new(key.signer(), &random, &binding),
             door,
             door_changed: false,
             state: match role {
@@ -356,6 +359,32 @@ impl Client {
 
     pub fn role(&self) -> Role {
         self.role
+    }
+
+    pub fn start_proof(&self, code: &StartCode) -> Frame {
+        Frame::new(Kind::StartProof, self.start_binding.prove(code).into())
+    }
+
+    /// Ask to send an offer only when the connected device opens this slot.
+    pub async fn offer_when_open(&mut self, slot: &[u8], offer: &[u8]) -> Result<(), Error> {
+        let reply = self.ask(Frame::new(Kind::PairWait, slot.into())).await?;
+        match (reply.kind, reply.body.as_slice()) {
+            (Kind::Data, []) => Ok(()),
+            (Kind::Ok, []) => {
+                let reply = self
+                    .ask(Frame::new(Kind::Offer, [slot, offer].concat()))
+                    .await?;
+                match (reply.kind, reply.body.as_slice()) {
+                    (Kind::Ok, []) => Ok(()),
+                    (Kind::Error, [problem]) => {
+                        Err(Error::LoginProblem(Problem::try_from(*problem)?))
+                    }
+                    _ => Err(Error::Invalid),
+                }
+            }
+            (Kind::Error, [problem]) => Err(Error::LoginProblem(Problem::try_from(*problem)?)),
+            _ => Err(Error::Invalid),
+        }
     }
 
     pub fn door_update(&self) -> Option<&DoorUpdate> {
@@ -473,8 +502,10 @@ impl Client {
             }
         };
         self.waiting = false;
-        if matches!(frame.kind, Kind::Begin | Kind::BeginStart)
-            && reply.kind == Kind::Ok
+        if matches!(
+            frame.kind,
+            Kind::StartProof | Kind::Begin | Kind::BeginStart
+        ) && reply.kind == Kind::Ok
             && matches!(self.state, State::Small)
         {
             self.state = State::Setup;
@@ -493,7 +524,7 @@ impl Client {
             return Ok(reply);
         }
         let wait = match frame.kind {
-            Kind::Start | Kind::RestoreChange => limits::APPROVAL_REPLY,
+            Kind::Start | Kind::RestoreChange | Kind::PairWait => limits::APPROVAL_REPLY,
             _ => limits::REPLY,
         };
         self.reply(Instant::now() + wait).await
@@ -589,25 +620,39 @@ fn remember(
     Ok(())
 }
 
-pub struct Backoff(Duration);
+pub struct Backoff {
+    next: Duration,
+    last: Duration,
+}
 
 impl Default for Backoff {
     fn default() -> Self {
-        Self(limits::RETRY_FIRST)
+        Self {
+            next: limits::RETRY_FIRST,
+            last: limits::RETRY_LAST,
+        }
     }
 }
 
 impl Backoff {
+    /// The connected device waits only a short time for a new device.
+    pub fn for_pairing() -> Self {
+        Self {
+            last: limits::PAIR_RETRY,
+            ..Self::default()
+        }
+    }
+
     pub fn next_delay(&mut self) -> Duration {
-        let interval = self.0;
-        self.0 = (self.0 * 2).min(limits::RETRY_LAST);
+        let interval = self.next;
+        self.next = (interval * 2).min(self.last);
         let mut random = [0; 1];
         let _ = getrandom::fill(&mut random);
         let jitter = interval * u32::from(random[0]) / 1024;
-        if interval == limits::RETRY_LAST {
+        if interval == self.last {
             interval - jitter
         } else {
-            (interval + jitter).min(limits::RETRY_LAST)
+            (interval + jitter).min(self.last)
         }
     }
 }

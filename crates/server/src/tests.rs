@@ -265,7 +265,7 @@ async fn the_door_changes_for_connected_devices_and_a_returning_machine() {
 }
 
 #[tokio::test]
-async fn a_silent_old_client_gets_a_version_two_greeting() {
+async fn a_silent_old_client_gets_an_upgrade_greeting() {
     let folder = private_folder();
     let server = Server::bind(Config::for_tests(folder.path()))
         .await
@@ -287,7 +287,7 @@ async fn a_silent_old_client_gets_a_version_two_greeting() {
     assert!(started.elapsed() >= Duration::from_millis(1800));
     assert_eq!(greeting.kind, Kind::Challenge);
     assert_eq!(greeting.body.len(), 34);
-    assert_eq!(greeting.body[..2], 2_u16.to_be_bytes());
+    assert_eq!(greeting.body[..2], login::VERSION.to_be_bytes());
 }
 
 #[tokio::test]
@@ -337,6 +337,83 @@ async fn a_stranger_gets_no_data_and_the_program_refuses_public_and_wildcard_add
     );
     task.abort();
     let _ = task.await;
+}
+
+#[tokio::test]
+async fn stranger_login_and_replies_match_before_during_and_after_approvals() {
+    let folder = private_folder();
+    let running = Running::start(folder.path()).await;
+    let stranger = SigningKey::random();
+    let mut peer = Client::connect(&running.address, &stranger).await.unwrap();
+    let wrong = StartCode::random();
+    let slot = Id::random();
+    let states = async |peer: &mut Client| {
+        assert_eq!(peer.role(), essorun_connection::Role::Unknown);
+        let proof = peer.start_proof(&wrong);
+        let mut replies = Vec::new();
+        for request in [
+            proof,
+            Frame::new(Kind::BeginStart, vec![0]),
+            Frame::empty(Kind::Begin),
+            Frame::empty(Kind::Start),
+            Frame::empty(Kind::CatchUp),
+            Frame::empty(Kind::RestoreChange),
+            Frame::new(Kind::Links, 0u64.to_be_bytes().into()),
+            Frame::new(Kind::WordsState, 0u64.to_be_bytes().into()),
+            Frame::new(Kind::TakeWelcome, slot.as_str().as_bytes().into()),
+        ] {
+            replies.push(peer.ask(request).await.unwrap());
+        }
+        replies
+    };
+    let empty = states(&mut peer).await;
+    assert_eq!(empty, vec![Frame::problem(Problem::Forbidden); 9]);
+    let (mut local, _) = approval(folder.path(), "first-start").await;
+    assert_eq!(states(&mut peer).await, empty);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), line(&mut local))
+            .await
+            .is_err()
+    );
+    local.get_mut().shutdown().await.unwrap();
+    assert_eq!(line(&mut local).await, "");
+    drop(local);
+
+    let members = Members::start(folder.path(), &running).await;
+    assert_eq!(states(&mut peer).await, empty);
+    peer = Client::connect(&running.address, &stranger).await.unwrap();
+    assert_eq!(states(&mut peer).await, empty);
+    let (local, _) = approval(folder.path(), "new-start").await;
+    assert_eq!(states(&mut peer).await, empty);
+    drop(local);
+
+    let mut owner = members.owner.connect(&running.address).await;
+    let waiting = Person::new(MemberKind::Machine);
+    let mut applicant = waiting.connect(&running.address).await;
+    let pair_slot = Id::random();
+    let slot_bytes = pair_slot.as_str().as_bytes().to_vec();
+    let opened = tokio::spawn(async move { ask(&mut owner, Kind::TakeOffer, slot_bytes).await });
+    ok(
+        &mut applicant,
+        Kind::PairWait,
+        pair_slot.as_str().as_bytes(),
+    )
+    .await;
+    assert_eq!(states(&mut peer).await, empty);
+    problem(
+        &mut peer,
+        Kind::TakeWelcome,
+        pair_slot.as_str().as_bytes(),
+        Problem::Forbidden,
+    )
+    .await;
+    drop(applicant);
+    assert_eq!(opened.await.unwrap(), Frame::problem(Problem::Missing));
+
+    let (_local, _) = approval(folder.path(), "restore").await;
+    assert_eq!(states(&mut peer).await, empty);
+    peer = Client::connect(&running.address, &stranger).await.unwrap();
+    assert_eq!(states(&mut peer).await, empty);
 }
 
 use std::{path::Path, time::Duration};
@@ -448,6 +525,47 @@ async fn line(socket: &mut BufReader<UnixStream>) -> String {
     }
 }
 
+use essorun_core::pairing::StartCode;
+
+async fn approval(folder: &Path, command: &str) -> (BufReader<UnixStream>, StartCode) {
+    let mut local = admin(folder, command).await;
+    let code = read_start_code(&line(&mut local).await).expect("start code");
+    let waiting = match command {
+        "first-start" => "Waiting for a device.\n",
+        "new-start" => {
+            "Waiting for a device. If the server came back from a backup, run essorun setup --new-start on the computer with the latest list.\n"
+        }
+        _ => {
+            "Waiting for a device. To open the server with the essorun tool, end this command and run new-start.\n"
+        }
+    };
+    assert_eq!(line(&mut local).await, waiting);
+    (local, code)
+}
+
+fn read_start_code(line: &str) -> Option<StartCode> {
+    StartCode::from_text(line.trim().strip_prefix("Start code: ")?).ok()
+}
+
+async fn prove(peer: &mut Client, code: &StartCode) {
+    let frame = peer.start_proof(code);
+    assert_eq!(peer.ask(frame).await.unwrap(), Frame::empty(Kind::Ok));
+}
+
+async fn begin(peer: &mut Client, code: &StartCode) {
+    prove(peer, code).await;
+    ok(peer, Kind::Begin, []).await;
+}
+
+async fn exchange_offer(joining: &mut Client, device: &mut Client, slot: &[u8], offer: &[u8]) {
+    let (sent, received) = tokio::join!(
+        joining.offer_when_open(slot, offer),
+        ask(device, Kind::TakeOffer, slot)
+    );
+    sent.unwrap();
+    assert_eq!(received, Frame::new(Kind::Data, offer.into()));
+}
+
 struct Running {
     address: ServerAddress,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
@@ -490,10 +608,9 @@ impl Members {
         )
         .unwrap()
         .list;
-        let mut local = admin(folder, "first-start").await;
-        assert_eq!(line(&mut local).await, "Waiting for a device.\n");
+        let (mut local, code) = approval(folder, "first-start").await;
         let mut client = owner.connect(&server.address).await;
-        ok(&mut client, Kind::Begin, []).await;
+        begin(&mut client, &code).await;
         let saved_words = RecoveryKey::from_secret_bytes(&words.to_secret_bytes());
         let proposal = tokio::spawn(async move {
             let check = login::WordCheck::new().unwrap();
@@ -583,11 +700,7 @@ async fn two_devices_two_machines_pair_relay_and_cut_off_a_removed_phone() {
     let slot = code.slot();
     let offer = phone.known.offer(&code).unwrap();
     let slot_bytes = slot.as_str().as_bytes();
-    ok(&mut new, Kind::Offer, [slot_bytes, &offer].concat()).await;
-    assert_eq!(
-        ask(&mut owner, Kind::TakeOffer, slot_bytes).await.body,
-        offer
-    );
+    exchange_offer(&mut new, &mut owner, slot_bytes, &offer).await;
     members.add(&mut owner, &phone).await;
     let welcome = essorun_core::pairing::Welcome::lock(&members.list, &code, &phone.known).unwrap();
     ok(
@@ -850,6 +963,8 @@ async fn roles_cannot_use_each_others_requests() {
     let mut words = Client::connect(&running.address, &members.words.signing())
         .await
         .unwrap();
+    let (_local, code) = approval(folder.path(), "new-start").await;
+    prove(&mut words, &code).await;
     let admission = members
         .saved
         .ask_to_be_let_in(&members.words, &invited.known.id, invited.keys.id().signer)
@@ -864,6 +979,10 @@ async fn roles_cannot_use_each_others_requests() {
             .name(),
         members.list.members().name()
     );
+    let mut guest = invited.connect(&running.address).await;
+    prove(&mut guest, &code).await;
+    let list = ask(&mut guest, Kind::Links, 0u64.to_be_bytes()).await;
+    assert_eq!(list.kind, Kind::Data);
     let mut machine = daemon.connect(&running.address).await;
     let another_id = Id::random();
     let place = [
@@ -903,7 +1022,7 @@ async fn roles_cannot_use_each_others_requests() {
         ),
         (
             words,
-            Role::Words,
+            Role::Unknown,
             vec![
                 Kind::Links,
                 Kind::Change,
@@ -926,8 +1045,8 @@ async fn roles_cannot_use_each_others_requests() {
             ],
         ),
         (
-            invited.connect(&running.address).await,
-            Role::LetIn,
+            guest,
+            Role::Unknown,
             vec![
                 Kind::WordsState,
                 Kind::LetIn,
@@ -1068,8 +1187,7 @@ async fn restore_stages_the_newest_list_while_every_copy_stays_closed() {
     };
     let mut open_phone = phone.connect(&backup.address).await;
     problem(&mut open_phone, Kind::Entries, [], Problem::Closed).await;
-    let mut local = admin(restored.path(), "restore").await;
-    assert!(line(&mut local).await.contains("Waiting"));
+    let (mut local, code) = approval(restored.path(), "restore").await;
     assert!(
         tokio::time::timeout(Duration::from_secs(2), async {
             while open_phone.receive().await.is_ok() {}
@@ -1081,9 +1199,9 @@ async fn restore_stages_the_newest_list_while_every_copy_stays_closed() {
     problem(&mut removed, Kind::Entries, [], Problem::Closed).await;
     let mut new_owner = second.connect(&backup.address).await;
     assert_eq!(new_owner.role(), essorun_connection::Role::Unknown);
-    ok(&mut new_owner, Kind::Begin, []).await;
+    begin(&mut new_owner, &code).await;
     let mut another = members.owner.connect(&backup.address).await;
-    ok(&mut another, Kind::Begin, []).await;
+    begin(&mut another, &code).await;
     ok(&mut another, Kind::CatchUp, staged.clone()).await;
     ok(&mut new_owner, Kind::CatchUp, staged).await;
     problem(
@@ -1470,7 +1588,7 @@ async fn key_replacement_ends_an_unfinished_transfer_and_pairing() {
     let slot = slot.as_str().as_bytes();
     let offer = applicant.known.offer(&code).unwrap();
     let mut joining = applicant.connect(&setup.running.address).await;
-    ok(&mut joining, Kind::Offer, [slot, &offer].concat()).await;
+    exchange_offer(&mut joining, &mut setup.owner, slot, &offer).await;
 
     let mut local = admin(setup.folder.path(), "new-server-key").await;
     assert!(line(&mut local).await.contains("Every device and machine"));
@@ -1850,18 +1968,13 @@ async fn readable_content_is_absent_from_wire_database_side_files_and_log() {
     let offer = stranger.known.offer(&code).unwrap();
     let slot = code.slot();
     let mut stranger_peer = connect(&stranger.keys.signing).await;
-    ok(
+    exchange_offer(
         &mut stranger_peer,
-        Kind::Offer,
-        [slot.as_str().as_bytes(), &offer].concat(),
+        &mut owner,
+        slot.as_str().as_bytes(),
+        &offer,
     )
     .await;
-    assert_eq!(
-        ask(&mut owner, Kind::TakeOffer, slot.as_str().as_bytes())
-            .await
-            .body,
-        offer
-    );
     let mut machine_peer = connect(&machine.keys.signing).await;
     ok(
         &mut machine_peer,
@@ -2054,8 +2167,7 @@ async fn a_new_start_keeps_old_copies_and_their_machine_identity() {
     assert!(line(&mut status).await.starts_with("Ready."));
     let mut first = admin(folder.path(), "first-start").await;
     assert!(line(&mut first).await.contains("empty server"));
-    let mut local = admin(folder.path(), "new-start").await;
-    assert!(line(&mut local).await.contains("Waiting"));
+    let (mut local, code) = approval(folder.path(), "new-start").await;
     let new_owner = Person::new(MemberKind::Computer);
     let new_words = RecoveryKey::random();
     let first = DeviceList::start(&new_owner.known, &new_owner.keys.signing, &new_words).unwrap();
@@ -2069,7 +2181,7 @@ async fn a_new_start_keeps_old_copies_and_their_machine_identity() {
     .unwrap()
     .list;
     let mut proposer = new_owner.connect(&running.address).await;
-    ok(&mut proposer, Kind::Begin, []).await;
+    begin(&mut proposer, &code).await;
     let proposed = tokio::spawn(async move {
         proposer
             .ask(Frame::new(Kind::Start, first.to_bytes()))
@@ -2175,31 +2287,24 @@ async fn recover_during_new_start(from_backup: bool) {
         live.path()
     };
     let server = ChildServer::start_with_restore(folder, "", from_backup).await;
-    if from_backup {
-        let mut recovery = Client::connect(&server.1, &words.signing()).await.unwrap();
-        problem(
-            &mut recovery,
-            Kind::WordsState,
-            0u64.to_be_bytes(),
-            Problem::Closed,
-        )
-        .await;
-        tokio::time::sleep(crate::limits::WORDS_WINDOW - crate::limits::WORDS_PAUSE).await;
-    }
-    let mut restore = admin(folder, "restore").await;
-    assert_eq!(
-        line(&mut restore).await,
-        "Waiting for a device. To open the server with the essorun tool, end this command and run new-start.\n"
-    );
     let mut recovery = Client::connect(&server.1, &words.signing()).await.unwrap();
-    assert_eq!(recovery.role(), Role::Words);
+    assert_eq!(recovery.role(), Role::Unknown);
     problem(
         &mut recovery,
         Kind::WordsState,
         0u64.to_be_bytes(),
-        Problem::Closed,
+        Problem::Forbidden,
     )
     .await;
+    let (restore, restore_code) = approval(folder, "restore").await;
+    problem(
+        &mut recovery,
+        Kind::WordsState,
+        0u64.to_be_bytes(),
+        Problem::Forbidden,
+    )
+    .await;
+    let restored_proof = recovery.start_proof(&restore_code);
     drop(restore);
 
     let new_owner = Person::new(MemberKind::Computer);
@@ -2207,13 +2312,14 @@ async fn recover_during_new_start(from_backup: bool) {
     let mut accepted = None;
     for consent in [b"no\n".as_slice(), b"yes\n"] {
         // The abandoned restore may still be closing its local socket.
-        let mut local = tokio::time::timeout(Duration::from_secs(3), async {
+        let (mut local, code) = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let mut local = admin(folder, "new-start").await;
                 let message = line(&mut local).await;
-                if message.contains("Waiting for a device") {
-                    assert!(message.contains("essorun setup --new-start"), "{message}");
-                    break local;
+                if let Some(code) = read_start_code(&message) {
+                    let waiting = line(&mut local).await;
+                    assert!(waiting.contains("essorun setup --new-start"), "{waiting}");
+                    break (local, code);
                 }
                 assert!(message.contains("already waiting"), "{message}");
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2221,6 +2327,12 @@ async fn recover_during_new_start(from_backup: bool) {
         })
         .await
         .unwrap();
+        let mut recovery = Client::connect(&server.1, &words.signing()).await.unwrap();
+        assert_eq!(
+            recovery.ask(restored_proof.clone()).await.unwrap(),
+            Frame::problem(Problem::Forbidden)
+        );
+        prove(&mut recovery, &code).await;
         let saved = words_state(&mut recovery).await;
         assert_eq!(saved.head().name(), old_head);
         for kind in [Kind::LetIn, Kind::Links, Kind::Inventory] {
@@ -2229,7 +2341,12 @@ async fn recover_during_new_start(from_backup: bool) {
             } else {
                 Vec::new()
             };
-            problem(&mut recovery, kind, body, Problem::Closed).await;
+            let refused = if kind == Kind::Links {
+                Problem::Forbidden
+            } else {
+                Problem::Closed
+            };
+            problem(&mut recovery, kind, body, refused).await;
         }
         let mut stranger = Person::new(MemberKind::Computer).connect(&server.1).await;
         assert_eq!(stranger.role(), Role::Unknown);
@@ -2237,7 +2354,7 @@ async fn recover_during_new_start(from_backup: bool) {
             &mut stranger,
             Kind::WordsState,
             0u64.to_be_bytes(),
-            Problem::Closed,
+            Problem::Forbidden,
         )
         .await;
         let old = saved.restore(&words).unwrap();
@@ -2246,7 +2363,7 @@ async fn recover_during_new_start(from_backup: bool) {
             .unwrap();
         let fingerprint = login::approval_words(change.link().to_bytes());
         let mut proposer = new_owner.connect(&server.1).await;
-        ok(&mut proposer, Kind::Begin, []).await;
+        begin(&mut proposer, &code).await;
         let body = change.to_bytes();
         let proposed =
             tokio::spawn(async move { proposer.ask(Frame::new(Kind::Start, body)).await });
@@ -2255,14 +2372,13 @@ async fn recover_during_new_start(from_backup: bool) {
         local.get_mut().write_all(consent).await.unwrap();
         if consent == b"no\n" {
             assert!(line(&mut local).await.starts_with("Declined."));
-            // Even before the local terminal disconnects, the next page is closed.
-            problem(
-                &mut recovery,
-                Kind::WordsState,
-                1u64.to_be_bytes(),
-                Problem::Closed,
-            )
-            .await;
+            // The refused recovery connection can no longer read any page.
+            assert!(
+                recovery
+                    .ask(Frame::new(Kind::WordsState, 1u64.to_be_bytes().into()))
+                    .await
+                    .is_err()
+            );
             assert_eq!(
                 proposed.await.unwrap().unwrap(),
                 Frame::problem(Problem::Forbidden)
@@ -2285,6 +2401,15 @@ async fn recover_during_new_start(from_backup: bool) {
     let mut new_recovery = Client::connect(&reopened.1, &new_words.signing())
         .await
         .unwrap();
+    problem(
+        &mut new_recovery,
+        Kind::WordsState,
+        0u64.to_be_bytes(),
+        Problem::Forbidden,
+    )
+    .await;
+    let (_local, code) = approval(folder, "new-start").await;
+    prove(&mut new_recovery, &code).await;
     let saved = words_state(&mut new_recovery).await;
     assert_eq!(
         saved.role(old_owner),

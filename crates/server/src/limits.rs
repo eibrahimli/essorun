@@ -62,12 +62,14 @@ pub const STRANGER_WINDOW: Duration = Duration::from_secs(60);
 pub const STRANGER_PAUSE: Duration = Duration::from_millis(100);
 /// Leave enough of the tentative place's grace for a real recovery proof.
 pub const STRANGER_MAX_PAUSE: Duration = Duration::from_millis(700);
-/// Slow down checks of proofs using the recovery words.
-pub const WORDS_PAUSE: Duration = Duration::from_secs(1);
 pub const WORDS_WINDOW: Duration = Duration::from_secs(3);
 /// At most 256 KiB for 128 pairs of wire::PAIR-sized bodies, plus metadata.
 pub const PAIRS: usize = 128;
-pub const PAIRS_PER_SIGNER: usize = 1;
+pub const PAIRS_PER_DEVICE: usize = 8;
+/// Setup uses one connection for the new key and one for the recovery words.
+/// A third covers one that went silent. This leaves a place for a newcomer
+/// even from the same address, and most places whoever has the start code.
+pub const PROVEN_STRANGERS: usize = 3;
 pub const STRANGER_REPORT: Duration = Duration::from_secs(60);
 
 const GROUP_OPENS_PER_SECOND: u32 = 16;

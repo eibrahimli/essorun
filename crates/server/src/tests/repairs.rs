@@ -267,9 +267,10 @@ fn first_link(person: &Person) -> Change {
 async fn proposal(
     person: &Person,
     address: &ServerAddress,
+    code: &StartCode,
 ) -> tokio::task::JoinHandle<Result<Frame, essorun_connection::Error>> {
     let mut peer = person.connect(address).await;
-    ok(&mut peer, Kind::Begin, []).await;
+    begin(&mut peer, code).await;
     let first = first_link(person);
     tokio::spawn(async move { peer.ask(Frame::new(Kind::Start, first.to_bytes())).await })
 }
@@ -277,10 +278,9 @@ async fn proposal(
 #[tokio::test]
 async fn declined_signer_cannot_take_the_same_terminal_again() {
     let s = setup().await;
-    let mut local = admin(s.folder.path(), "new-start").await;
-    assert!(line(&mut local).await.contains("Waiting"));
+    let (mut local, code) = approval(s.folder.path(), "new-start").await;
     let first = Person::new(MemberKind::Computer);
-    let asked = proposal(&first, &s.running.address).await;
+    let asked = proposal(&first, &s.running.address, &code).await;
     assert!(line(&mut local).await.contains("Compare"));
     assert!(line(&mut local).await.starts_with("Type "));
     local.get_mut().write_all(b"no\n").await.unwrap();
@@ -290,9 +290,13 @@ async fn declined_signer_cannot_take_the_same_terminal_again() {
         Frame::problem(Problem::Forbidden)
     );
     let mut retry = first.connect(&s.running.address).await;
-    problem(&mut retry, Kind::Begin, [], Problem::Forbidden).await;
+    let proof = retry.start_proof(&code);
+    assert_eq!(
+        retry.ask(proof).await.unwrap(),
+        Frame::problem(Problem::Forbidden)
+    );
     let next = Person::new(MemberKind::Computer);
-    let asked = proposal(&next, &s.running.address).await;
+    let asked = proposal(&next, &s.running.address, &code).await;
     assert!(line(&mut local).await.contains("Compare"));
     assert!(line(&mut local).await.starts_with("Type "));
     local.get_mut().write_all(b"yes\n").await.unwrap();
@@ -303,9 +307,13 @@ async fn declined_signer_cannot_take_the_same_terminal_again() {
 #[tokio::test]
 async fn a_visible_proposal_freezes_membership_edits() {
     let mut s = setup().await;
-    let mut local = admin(s.folder.path(), "new-start").await;
-    assert!(line(&mut local).await.contains("Waiting"));
-    let asked = proposal(&Person::new(MemberKind::Computer), &s.running.address).await;
+    let (mut local, code) = approval(s.folder.path(), "new-start").await;
+    let asked = proposal(
+        &Person::new(MemberKind::Computer),
+        &s.running.address,
+        &code,
+    )
+    .await;
     assert!(line(&mut local).await.contains("Compare"));
     assert!(line(&mut local).await.starts_with("Type "));
     let refresh = s
@@ -326,7 +334,7 @@ async fn a_visible_proposal_freezes_membership_edits() {
 }
 
 #[tokio::test]
-async fn an_invalid_proof_does_not_spend_the_words_window() {
+async fn an_invalid_proof_does_not_reveal_the_words_key() {
     let s = setup().await;
     let (read, mut send) = tokio::io::split(lock(&s.running.address).await.unwrap());
     let mut read = Reader::new(read);
@@ -340,12 +348,11 @@ async fn an_invalid_proof_does_not_spend_the_words_window() {
     let first = Client::connect(&s.running.address, &s.members.words.signing())
         .await
         .unwrap();
-    assert_eq!(first.role(), essorun_connection::Role::Words);
-    let error = Client::connect(&s.running.address, &s.members.words.signing())
+    assert_eq!(first.role(), essorun_connection::Role::Unknown);
+    let second = Client::connect(&s.running.address, &s.members.words.signing())
         .await
-        .err()
         .unwrap();
-    assert_eq!(error.to_string(), Problem::Busy.text());
+    assert_eq!(second.role(), essorun_connection::Role::Unknown);
 }
 
 #[tokio::test]
@@ -387,91 +394,6 @@ async fn failed_proofs_slow_the_claimed_owner_without_locking_out_the_owner() {
     assert_eq!(
         members.owner.connect(&address).await.role(),
         essorun_connection::Role::Device
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_pairing_slot_has_one_device_and_addresses_have_a_share() {
-    use crate::{Db, peers::Outbox, service::Service};
-
-    let folder = private_folder();
-    let owner = Person::new(MemberKind::Computer);
-    let other = Person::new(MemberKind::Computer);
-    let words = RecoveryKey::random();
-    let first = DeviceList::start(&owner.known, &owner.keys.signing, &words).unwrap();
-    let mut saved = ServerState::start(&first.to_bytes()).unwrap();
-    let list = DeviceList::started(
-        &first,
-        None,
-        &owner.keys,
-        &saved.view(owner.keys.id().signer, 0),
-    )
-    .unwrap()
-    .list;
-    let added = list
-        .change(&owner.keys.signing, Edit::Add(&other.known))
-        .unwrap();
-    saved.apply(&added.to_bytes()).unwrap();
-    let mut db = Db::open(folder.path()).unwrap();
-    db.save_members(&saved, true, true).unwrap();
-    let mut service = Service::load(db).unwrap();
-    // Use real address groups at the service boundary. All TCP loopback
-    // addresses are deliberately treated as a single machine.
-    let mut ask = |person: &Person, host: u8, kind, body| {
-        let (peer, _socket) = service.accept([10, 0, 0, host].into()).unwrap();
-        let (out, mut reply) = Outbox::recorded();
-        service.attach(peer, person.keys.id().signer, out).unwrap();
-        assert!(service.handle(peer, Frame::new(kind, body)));
-        let answer = reply().unwrap();
-        service.disconnect(peer);
-        answer
-    };
-
-    let mut offer = |host, expected| {
-        let person = Person::new(MemberKind::Phone);
-        let code = PairingCode::random();
-        let slot = code.slot().as_str().as_bytes().to_vec();
-        let offer = person.known.offer(&code).unwrap();
-        assert_eq!(
-            ask(&person, host, Kind::Offer, [&slot, &offer[..]].concat()),
-            expected,
-        );
-        (slot, offer)
-    };
-    let ok = Frame::empty(Kind::Ok);
-    let (slot, bytes) = offer(1, ok.clone());
-    for number in 1..crate::limits::PAIRS {
-        if number.is_multiple_of(16) {
-            tokio::time::advance(Duration::from_millis(250)).await;
-        }
-        offer(1 + (number / 4) as u8, ok.clone());
-    }
-    assert_eq!(
-        ask(&owner, 101, Kind::TakeOffer, slot.clone()),
-        Frame::new(Kind::Data, bytes.clone())
-    );
-    assert_eq!(
-        ask(&other, 102, Kind::TakeOffer, slot.clone()),
-        Frame::problem(Problem::Missing)
-    );
-    let newcomer = Person::new(MemberKind::Phone);
-    let code = PairingCode::random();
-    assert_eq!(
-        ask(
-            &newcomer,
-            100,
-            Kind::Offer,
-            [
-                code.slot().as_str().as_bytes(),
-                &newcomer.known.offer(&code).unwrap(),
-            ]
-            .concat()
-        ),
-        ok,
-    );
-    assert_eq!(
-        ask(&owner, 101, Kind::TakeOffer, slot),
-        Frame::new(Kind::Data, bytes)
     );
 }
 
@@ -681,7 +603,7 @@ async fn a_signer_has_a_share_of_membership_changes() {
 }
 
 #[tokio::test]
-async fn admission_and_a_replaced_machine_cut_old_connections() {
+async fn words_admission_stays_private_and_a_replaced_machine_is_cut() {
     async fn closed(client: &mut Client) {
         tokio::time::timeout(Duration::from_secs(1), async {
             while client.receive().await.is_ok() {}
@@ -703,11 +625,23 @@ async fn admission_and_a_replaced_machine_cut_old_connections() {
         .saved
         .ask_to_be_let_in(&s.members.words, &guest.known.id, guest.keys.id().signer)
         .unwrap();
+    let (_local, code) = approval(s.folder.path(), "new-start").await;
+    prove(&mut words, &code).await;
     ok(&mut words, Kind::LetIn, invite).await;
-    closed(&mut guest_peer).await;
+    assert_eq!(guest_peer.role(), essorun_connection::Role::Unknown);
+    problem(
+        &mut guest_peer,
+        Kind::Links,
+        0u64.to_be_bytes(),
+        Problem::Forbidden,
+    )
+    .await;
+    prove(&mut guest_peer, &code).await;
     assert_eq!(
-        guest.connect(&s.running.address).await.role(),
-        essorun_connection::Role::LetIn
+        ask(&mut guest_peer, Kind::Links, 0u64.to_be_bytes())
+            .await
+            .kind,
+        Kind::Data
     );
 }
 
@@ -732,27 +666,8 @@ async fn a_loopback_pairing_slot_has_one_owner_and_one_answering_device() {
             .await
             .unwrap();
         let offer = person.known.offer(&code).unwrap();
-        let body = [&slot, &offer[..]].concat();
-        ok(&mut peer, Kind::Offer, body).await;
-        if number == 0 {
-            assert_eq!(
-                ask(&mut s.owner, Kind::TakeOffer, slot.clone()).await.body,
-                offer
-            );
-            problem(&mut other, Kind::TakeOffer, slot, Problem::Missing).await;
-            let second = PairingCode::random();
-            problem(
-                &mut peer,
-                Kind::Offer,
-                [
-                    second.slot().as_str().as_bytes(),
-                    &person.known.offer(&second).unwrap(),
-                ]
-                .concat(),
-                Problem::Busy,
-            )
-            .await;
-        }
+        exchange_offer(&mut peer, &mut s.owner, &slot, &offer).await;
+        problem(&mut other, Kind::TakeOffer, slot, Problem::Missing).await;
     }
 }
 
@@ -762,12 +677,11 @@ async fn restore_requires_the_signer_and_explicit_phone_consent() {
     let phone = Person::new(MemberKind::Phone);
     s.members.add(&mut s.owner, &phone).await;
     let phone_list = joined(&s.members, &phone);
-    let mut local = admin(s.folder.path(), "restore").await;
-    assert!(line(&mut local).await.contains("Waiting"));
+    let (mut local, code) = approval(s.folder.path(), "restore").await;
     let mut guest = Person::new(MemberKind::Computer)
         .connect(&s.running.address)
         .await;
-    ok(&mut guest, Kind::Begin, []).await;
+    begin(&mut guest, &code).await;
     let response = ask(&mut guest, Kind::Links, 0u64.to_be_bytes()).await;
     assert_eq!(response.kind, Kind::Data);
     assert_eq!(
@@ -785,7 +699,7 @@ async fn restore_requires_the_signer_and_explicit_phone_consent() {
         .change(&s.members.owner.keys.signing, Edit::Refresh)
         .unwrap();
     let mut caller = phone.connect(&s.running.address).await;
-    ok(&mut caller, Kind::Begin, []).await;
+    begin(&mut caller, &code).await;
     tokio::time::timeout(Duration::from_secs(2), async {
         problem(
             &mut caller,
@@ -816,7 +730,7 @@ async fn restore_requires_the_signer_and_explicit_phone_consent() {
 
     // The computer can proceed in the same terminal.
     let mut caller = s.members.owner.connect(&s.running.address).await;
-    ok(&mut caller, Kind::Begin, []).await;
+    begin(&mut caller, &code).await;
     s.members.follow(&refresh);
     let asked = tokio::spawn(async move {
         caller
@@ -829,10 +743,9 @@ async fn restore_requires_the_signer_and_explicit_phone_consent() {
     assert!(line(&mut local).await.contains("Saved"));
     assert!(asked.await.unwrap().is_err());
 
-    let mut local = admin(s.folder.path(), "restore").await;
-    assert!(line(&mut local).await.contains("Waiting"));
+    let (mut local, code) = approval(s.folder.path(), "restore").await;
     let mut caller = phone.connect(&s.running.address).await;
-    ok(&mut caller, Kind::Begin, []).await;
+    begin(&mut caller, &code).await;
     let change = joined(&s.members, &phone)
         .change(&phone.keys.signing, Edit::Refresh)
         .unwrap();
@@ -1059,12 +972,11 @@ async fn relays_and_envelopes_stay_with_the_named_machine() {
 #[tokio::test]
 async fn a_first_link_must_belong_to_the_device_on_the_line() {
     let s = setup().await;
-    let mut local = admin(s.folder.path(), "new-start").await;
-    assert!(line(&mut local).await.contains("Waiting"));
+    let (_local, code) = approval(s.folder.path(), "new-start").await;
     let applicant = Person::new(MemberKind::Computer);
     let another = Person::new(MemberKind::Computer);
     let mut peer = applicant.connect(&s.running.address).await;
-    ok(&mut peer, Kind::Begin, []).await;
+    begin(&mut peer, &code).await;
     tokio::time::timeout(Duration::from_secs(2), async {
         problem(
             &mut peer,

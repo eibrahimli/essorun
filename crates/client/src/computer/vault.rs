@@ -121,7 +121,6 @@ pub(super) struct Join {
     pub name: essorun_core::name::Name,
     pub code: String,
     pub offer: Vec<u8>,
-    pub sent: bool,
     // Old pending offers without this field could already have been written.
     #[serde(default = "possibly_sent")]
     pub attempted: bool,
