@@ -64,6 +64,6 @@ Each step has its own pull request, and each one builds on the one before it.
 | 3. Jobs | Built, reviewed three times, and tried on Ubuntu with real Codex, Claude Code and GitHub. Not tried yet: real agents on a Mac, and many nights in a row |
 | 4. Shared core | Built and reviewed ([what it protects](../security.md)). The server and the daemon use it from step 5 on |
 | 5. Server | Built in three pull requests. The last one connects the daemon and a computer with the server. The maintainer used a real Mac, a VPS and the server together: they saw the machine and its sessions, and gave work to Claude Code there. Open: `essorun restore`. The [server on the internet](open-relay.md) has its own plan |
-| 6. Trouble test | First part built in pull request 48: the daemon, the server and the connection end in the middle of a job, a message, a setup and a check. Nothing ran twice and no finished work was lost. Open: a restart of the whole machine, and the question about a check in the [open questions](../open-questions.md#workspaces) |
+| 6. Trouble test | First part built in pull request 49: the daemon, the server and the connection end in the middle of a job, a message, a setup and a check. Nothing ran twice and no finished work was lost. Open: a restart of the whole machine, and the question about a check in the [open questions](../open-questions.md#workspaces) |
 | 7. More agents and permission modes | Not started |
 | 8. Final check | Not started |
