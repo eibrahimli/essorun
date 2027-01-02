@@ -444,11 +444,14 @@ impl ConversationPage {
         }
         let job = info.is_some_and(|info| info.run.is_some());
         if job || waits == Waits::Job {
-            return area.child(TextStyle::Text12.paragraph(
-                "This job is waiting. The app cannot continue jobs yet.",
-                c.text_quiet,
-                Default::default(),
-            ));
+            let (words, button) = self.run_waits(cx);
+            return area
+                .child(
+                    VisibleText::new(words)
+                        .labelled("run-waits", TextStyle::Text12, c.text_quiet, c)
+                        .test_support(),
+                )
+                .children(button.map(|button| div().flex().pt(px(8.)).child(button)));
         }
         let asked = self
             .asked

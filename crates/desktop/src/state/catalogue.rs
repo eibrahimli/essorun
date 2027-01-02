@@ -2,7 +2,7 @@
 
 use crate::{
     clock::{Clock, DAY, MINUTE, age, minutes},
-    daemon::{Failure, Job, Key, MachineId, Session},
+    daemon::{Failure, Job, Key, MAC_NOT_RUNNING, MachineId, Session},
     local::Local,
     memory::Memory,
 };
@@ -82,6 +82,17 @@ impl Machine {
         self.is_this_mac()
             && (self.failure == Some(Failure::Offline)
                 || self.failure == Some(Failure::NoAnswer) && self.status.is_some())
+    }
+
+    /// Why nothing can be asked of it now.
+    pub fn away(&self) -> Option<String> {
+        if self.connected {
+            None
+        } else if self.not_running() {
+            Some(MAC_NOT_RUNNING.into())
+        } else {
+            Some(format!("{} is not answering.", self.name))
+        }
     }
 
     pub fn run(&self, job: &Id, run: &Id) -> Option<(&Job, &RunInfo)> {

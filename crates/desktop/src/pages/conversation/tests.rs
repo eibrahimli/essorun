@@ -1661,6 +1661,13 @@ fn a_waiting_job_cannot_be_continued_here() {
     talk.rest(WAITS);
     assert!(!talk.shows("continue"));
     assert!(!talk.shows("drop"));
+    talk.frame(|window, _| {
+        assert_eq!(
+            window.find("run-waits").value(),
+            Some("The run failed. It can run again from the page of its job.")
+        );
+        assert!(window.try_find("open-job").is_some());
+    });
 }
 
 #[test]

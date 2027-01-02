@@ -1042,6 +1042,7 @@ fn jobs(mac: bool) -> Vec<ExampleJob> {
         job.seen.remove(&job.runs[0].id);
     }
     packages.runs[0].branch = Some("essorun/update-packages/2026-12-25-0400".into());
+    packages.runs[0].commit = Some("c3d1f07b52e94a6688d0c3d1f07b52e94a6688d0".into());
     vec![links, packages, invoices, tests]
 }
 

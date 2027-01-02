@@ -238,6 +238,10 @@ pub fn problem(problem: &Problem) -> Option<String> {
         Problem::Exists { what, name } if what == "job" => Some(format!(
             "There is already a job with the name “{name}”. Choose another name."
         )),
+        Problem::NothingToRetry => Some(
+            "This run has no step that can be repeated. Run everything from the beginning instead."
+                .into(),
+        ),
         // The daemon ends with words for the command-line tool.
         Problem::JobRemovalIncomplete { remaining, .. } => {
             let why = remaining.iter().map(String::as_str);

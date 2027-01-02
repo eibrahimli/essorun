@@ -113,7 +113,7 @@ The [queue](decisions/0085-messages-wait-in-a-queue.md) in the Mac app is drawn 
 - **Files of a message that comes back** are shown in the box, also pictures as a file with its name. They can be removed. New files cannot be added there yet.
 - **No clear answer:** the row says "Not confirmed" and has the button **Try again**. An edit is also tried again by itself after the next connection, also after a restart of the app. To remove a message, the user has to press the button again.
 - **While a question is open**, Return sends as before, and Cmd+Return puts the message into the queue. The box names the keys only while it shows the Stop button.
-- **The run of a job:** the app cannot continue a run that was interrupted, because that could also publish its work. So its paused queue has no **Continue** in the app yet.
+- **The run of a job** goes on only from the page of its job, because that can also publish its work. Its paused queue has the button **Open the job** in place of **Continue**.
 
 These questions came up in the [plan for the Mac app](plans/mac-app.md), which says before which step each one needs an answer:
 

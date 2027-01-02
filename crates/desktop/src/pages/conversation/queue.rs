@@ -107,14 +107,15 @@ impl ConversationPage {
         let continues = paused.then(|| {
             let sent = state.operation(&Operation::Continue(self.key.clone()));
             let can = state.can_continue_queue(&self.key);
-            let words = if can {
-                "The queue is paused."
+            let (words, open) = if can {
+                ("The queue is paused.".to_owned(), None)
             } else {
-                "The queue is paused. The app cannot continue jobs yet."
+                let (words, button) = self.run_waits(cx);
+                (format!("The queue is paused. {words}"), button)
             };
             // Try again on the card of a failed start sends the queue too.
             let button = can && state.start_problem(&self.key).is_none();
-            line(words.into(), false, cx).when(button, |line| {
+            line(words, false, cx).children(open).when(button, |line| {
                 line.child(
                     Button::new("continue-queue", "Continue")
                         .disabled(matches!(sent, Some(Delivery::Sending | Delivery::Sent)))

@@ -198,7 +198,7 @@ fn style(cx: &App) -> gpui_kit::base::text::TextViewStyle {
 }
 
 /// Keep relative links, local files and ambiguous addresses inactive.
-pub(super) fn web_address(address: &str) -> bool {
+pub(in crate::pages) fn web_address(address: &str) -> bool {
     if address
         .chars()
         .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')

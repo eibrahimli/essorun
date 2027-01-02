@@ -33,6 +33,7 @@ pub struct TableRow {
     actions: Vec<AnyElement>,
     divider: bool,
     disabled: bool,
+    expanded: Option<bool>,
     click: Option<Click>,
     primary_focus: Option<FocusHandle>,
 }
@@ -53,6 +54,7 @@ impl TableRow {
             actions: Vec::new(),
             divider: true,
             disabled: false,
+            expanded: None,
             click: None,
             primary_focus: None,
         }
@@ -83,6 +85,12 @@ impl TableRow {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Reports whether the details that this row opens are visible below it.
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = Some(expanded);
         self
     }
 
@@ -209,6 +217,7 @@ impl RenderOnce for TableRow {
             .role(if has_click { Role::Button } else { Role::Row })
             .focusable(active || self.disabled)
             .track_focus(&primary)
+            .when_some(self.expanded, |row, expanded| row.aria_expanded(expanded))
             .when(has_click && !self.disabled, |row| {
                 row.hover(|style| style.bg(hover)).cursor_pointer()
             })
