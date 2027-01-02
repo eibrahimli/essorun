@@ -63,7 +63,8 @@ async fn full_disk_in_child() {
 
     let filler = folder.path().join("filler");
     let mut fill = std::fs::File::create(&filler).unwrap();
-    fill_to(&mut fill, 16 * 1024 * 1024);
+    // Leave enough for local work, below the server's 5% floor on this disk.
+    fill_to(&mut fill, 3 * 1024 * 1024);
     let id = machine.start_session(PRIVATE_TEXT);
     machine.wait_for(&id, SessionState::Ready);
     timeout(WAIT, async {

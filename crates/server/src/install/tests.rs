@@ -12,7 +12,7 @@ const INSTALLED: &str = "usr/local/bin/essorun-server";
 const DATA: &str = "var/lib/essorun-server";
 
 const ASK_USER: &str = "/usr/bin/getent passwd essorun-server";
-const MAKE_USER: &str = "/usr/sbin/useradd --system --user-group --no-create-home --home-dir /var/lib/essorun-server --shell /usr/sbin/nologin essorun-server";
+const MAKE_USER: &str = "/usr/sbin/useradd --system --user-group -K SYS_UID_MAX=899 -K SYS_GID_MAX=899 --no-create-home --home-dir /var/lib/essorun-server --shell /usr/sbin/nologin essorun-server";
 const RELOAD: &str = "/usr/bin/systemctl daemon-reload";
 const ENABLE: &str = "/usr/bin/systemctl enable essorun-server.service";
 const RESTART: &str = "/usr/bin/systemctl restart essorun-server.service";

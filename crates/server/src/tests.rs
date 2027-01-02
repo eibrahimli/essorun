@@ -1269,6 +1269,8 @@ async fn a_slow_machine_does_not_hold_up_other_clients_and_is_fenced_on_removal(
     let large = request(&slow, "x".repeat(9 * 1024 * 1024));
     let fast = request(&fast, TEXT.into());
     tokio::time::timeout(Duration::from_secs(8), async {
+        // Two of them fit the share of one sender. The third did not run.
+        ok(&mut owner, Kind::Command, large.clone()).await;
         ok(&mut owner, Kind::Command, large.clone()).await;
         problem(&mut owner, Kind::Command, large.clone(), Problem::Busy).await;
         assert_eq!(
@@ -1880,7 +1882,7 @@ async fn full_disk_in_child() {
     let free = statvfs("/tmp").unwrap();
     #[allow(clippy::useless_conversion)]
     let free = u64::from(free.blocks_available()) * free.fragment_size();
-    assert!(free < crate::limits::DISK_FLOOR);
+    assert!(free < crate::limits::disk_floor(blocks * block));
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let answer = ask(&mut writer, Kind::Entry, entry.clone()).await;
@@ -2452,6 +2454,8 @@ async fn recover_during_new_start(from_backup: bool) {
     );
     assert!(read(3).is_none());
 }
+
+mod hostile;
 
 mod listeners;
 

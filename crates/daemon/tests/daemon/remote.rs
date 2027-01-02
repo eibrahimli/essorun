@@ -37,6 +37,8 @@ mod copies;
 mod disk;
 #[path = "remote_faults.rs"]
 mod faults;
+#[path = "remote_full.rs"]
+mod full;
 #[path = "remote_lost.rs"]
 mod lost;
 #[path = "remote_measure.rs"]

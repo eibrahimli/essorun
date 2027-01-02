@@ -169,6 +169,7 @@ check 'Read the running process IDs, supplementary groups, capabilities, NoNewPr
 server_uid=$(id -u "$service")
 server_gid=$(getent group "$service" | cut -d: -f3)
 [[ $server_uid =~ ^[1-9][0-9]*$ && $server_gid =~ ^[1-9][0-9]*$ ]]
+(( server_uid < 900 && server_gid < 900 ))
 [[ $(id -g "$service") == "$server_gid" ]]
 sudo cat "/proc/$pid/status" > "$work/proc-status"
 status_field() {

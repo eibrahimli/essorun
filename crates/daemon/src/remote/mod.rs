@@ -23,7 +23,7 @@ use essorun_core::{
 use essorun_store::daemon::{Blocked, Pairing};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch},
-    time::{Instant, sleep},
+    time::{Instant, sleep, sleep_until},
 };
 
 use crate::{
@@ -249,6 +249,9 @@ async fn connected(
         let counts = |machine: &Id, until| *machine == pairing.machine && until > Instant::now();
         work.arrived.retain(|one| counts(&one.machine, one.until));
         work.ready.retain(|one| counts(&one.machine, one.until));
+        work.busy.retain(|(_, one)| counts(&one.machine, one.until));
+        work.try_again();
+        let next_try = work.next_try();
         tokio::select! {
             biased;
             _ = stopping.changed() => return Ok(()),
@@ -258,7 +261,7 @@ async fn connected(
                     return Ok(());
                 }
             }
-            event = peer.client.receive(), if work.waiting() < MOST_WORKING => {
+            event = peer.client.receive(), if work.has_room() => {
                 let event = event?;
                 match event.kind {
                     Kind::MembersChanged => {
@@ -293,11 +296,15 @@ async fn connected(
             _ = std::future::ready(()), if !work.ready.is_empty() => {
                 follow(daemon, &mut peer, pairing, false).await?;
                 if let Some(answer) = work.ready.front() {
-                    answer.send(daemon, &mut peer, pairing).await?;
-                    work.ready.pop_front();
+                    match answer.send(daemon, &mut peer, pairing).await {
+                        Ok(()) => drop(work.ready.pop_front()),
+                        Err(Error::Server(Problem::Busy)) => work.send_later(),
+                        Err(error) => return Err(error),
+                    }
                     *backoff = Backoff::default();
                 }
             }
+            () = async { sleep_until(next_try.unwrap()).await }, if next_try.is_some() => {}
             _ = copies.due(&daemon.hub.news) => {
                 if copies.step(daemon, &mut peer, pairing).await? {
                     *backoff = Backoff::default();
@@ -425,6 +432,10 @@ struct Work {
     send: mpsc::UnboundedSender<Ready>,
     results: mpsc::UnboundedReceiver<Ready>,
     ready: VecDeque<Ready>,
+    /// The server had no room for these, and when to try again. They take no
+    /// place from other work. The server lets each device have only a few open
+    /// commands here, and no answer stays longer than its route.
+    busy: Vec<(Instant, Ready)>,
 }
 
 /// A command that nobody looked at yet. When the connection ends now, the next
@@ -446,15 +457,42 @@ impl Work {
             send,
             results,
             ready: VecDeque::new(),
+            busy: Vec::new(),
         }
     }
 
-    fn waiting(&self) -> usize {
-        self.arrived.len() + self.ready.len()
+    /// There is room for one more command of any size.
+    fn has_room(&self) -> bool {
+        self.arrived.len() + self.ready.len() < MOST_WORKING
+            && self.arrived_bytes() <= WAITING_COMMAND_BYTES - limits::COMMAND
+    }
+
+    fn arrived_bytes(&self) -> usize {
+        self.arrived.iter().map(|one| one.bytes.capacity()).sum()
+    }
+
+    /// Puts the answer in front aside. Its command is done, so another one can
+    /// have its place.
+    fn send_later(&mut self) {
+        if let Some(mut answer) = self.ready.pop_front() {
+            answer._place = None;
+            let next = Instant::now() + answer.pause.next_delay();
+            self.busy.push((next, answer));
+        }
+    }
+
+    fn next_try(&self) -> Option<Instant> {
+        self.busy.iter().map(|(at, _)| *at).min()
+    }
+
+    fn try_again(&mut self) {
+        let now = Instant::now();
+        let due = self.busy.extract_if(.., |(at, _)| *at <= now);
+        self.ready.extend(due.map(|(_, answer)| answer));
     }
 
     fn arrive(&mut self, machine: &Id, mut bytes: Vec<u8>) -> bool {
-        let used: usize = self.arrived.iter().map(|one| one.bytes.capacity()).sum();
+        let used = self.arrived_bytes();
         if used.saturating_add(bytes.capacity()) > WAITING_COMMAND_BYTES {
             return false;
         }
@@ -547,6 +585,7 @@ impl Work {
                         reply,
                     },
                     _place: None,
+                    pause: Backoff::default(),
                 });
                 return Ok(());
             }
@@ -566,6 +605,7 @@ impl Work {
                     }),
                 },
                 _place: None,
+                pause: Backoff::default(),
             });
             return Ok(());
         };
@@ -602,6 +642,7 @@ impl Work {
                 from,
                 answer: Answer { command: id, reply },
                 _place: Some(place),
+                pause: Backoff::default(),
             });
         });
         Ok(())
@@ -629,6 +670,8 @@ struct Ready {
     from: Signer,
     answer: Answer,
     _place: Option<OwnedSemaphorePermit>,
+    /// For an answer that the server had no room for.
+    pause: Backoff,
 }
 
 impl Ready {
@@ -696,4 +739,44 @@ fn pending_commands_have_a_byte_budget() {
             .sum::<usize>()
             <= WAITING_COMMAND_BYTES
     );
+}
+
+#[test]
+fn busy_answers_take_no_places_and_wait_longer_each_time() {
+    let mut work = Work::new();
+    let all = MOST_WORKING + 8;
+    for _ in 0..all {
+        let place = work.places.clone().try_acquire_owned().unwrap();
+        work.ready.push_back(Ready {
+            machine: Id::random(),
+            route: [1; 16],
+            until: Instant::now() + limits::ROUTE_LIFE,
+            from: essorun_core::keys::SigningKey::random().signer(),
+            answer: Answer {
+                command: Id::random(),
+                reply: Reply::Done,
+            },
+            _place: Some(place),
+            pause: Backoff::default(),
+        });
+        work.send_later();
+    }
+    assert!(work.has_room() && work.ready.is_empty());
+    assert_eq!(work.places.available_permits(), MOST_WORKING);
+    let mut wait = std::time::Duration::ZERO;
+    for _ in 0..4 {
+        work.try_again();
+        assert!(work.ready.is_empty(), "an answer came back too early");
+        let next = work.next_try().unwrap() - Instant::now();
+        assert!(next > wait);
+        wait = next;
+        for (at, _) in &mut work.busy {
+            *at = Instant::now();
+        }
+        work.try_again();
+        assert_eq!(work.ready.len(), all);
+        for _ in 0..all {
+            work.send_later();
+        }
+    }
 }

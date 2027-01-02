@@ -12,6 +12,9 @@ use tokio::{
     net::{TcpStream, UnixListener, UnixStream},
 };
 
+/// What a hostile device has to fill in a test.
+pub use crate::limits::{OUTGOING_BODY_BYTES, OUTGOING_BYTES_PER_SIGNER, OWN_OUTGOING_BYTES};
+
 fn socket(folder: &Path, port: u16) -> PathBuf {
     folder.join(format!("frame-{port}.sock"))
 }

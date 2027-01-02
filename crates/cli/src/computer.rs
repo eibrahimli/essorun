@@ -114,16 +114,8 @@ pub(crate) async fn move_to(line: &Line, supplied: Option<ServerAddress>) -> Res
             }
             Err(error) => {
                 screen::error(&format!("The computer profile did not move. {error}"));
-                match error {
-                    Error::Refused(Refused::Older) => screen::error(
-                        "Run sudo essorun-server --folder <path> new-start on the server and essorun setup --new-start on the computer with the latest list. Then pair your other devices and machines again.",
-                    ),
-                    Error::Removed | Error::RemovalNotice(_) | Error::DifferentList => {
-                        screen::error(
-                            "Pair this computer again with essorun setup --server '<line>' --join.",
-                        )
-                    }
-                    _ => {}
+                if let Some(advice) = move_advice(&error) {
+                    screen::error(advice);
                 }
                 incomplete = true;
             }
@@ -137,6 +129,34 @@ pub(crate) async fn move_to(line: &Line, supplied: Option<ServerAddress>) -> Res
         }));
     }
     Ok(())
+}
+
+fn move_advice(error: &Error) -> Option<&'static str> {
+    match error {
+        Error::Refused(Refused::Older) => Some(
+            "Run sudo essorun-server --folder <path> new-start on the server and essorun setup --new-start on the computer with the latest list. Then pair your other devices and machines again.",
+        ),
+        Error::DifferentList => Some(
+            "If the server came back from a backup and this computer has the latest list, run sudo essorun-server --folder <path> new-start on the server and essorun setup --new-start on this computer. Then pair your other devices and machines again. If the server has the list you want to keep, pair this computer with essorun setup --server '<line>' --join.",
+        ),
+        Error::Removed | Error::RemovalNotice(_) => {
+            Some("Pair this computer again with essorun setup --server '<line>' --join.")
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn move_advice_distinguishes_a_restored_backup_from_a_needed_pairing() {
+    let advice = move_advice(&Error::DifferentList).unwrap();
+    assert!(advice.contains("latest list"));
+    assert!(advice.contains("essorun setup --new-start"));
+    assert!(advice.contains("essorun setup --server '<line>' --join"));
+    assert!(
+        !move_advice(&Error::Removed)
+            .unwrap()
+            .contains("--new-start")
+    );
 }
 
 fn show_move(label: &str, old: &ServerAddress, pin: Option<[u8; 16]>, new: &ServerAddress) {

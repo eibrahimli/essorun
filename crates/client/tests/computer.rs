@@ -758,8 +758,12 @@ async fn recover_backup(legacy: bool, after: AfterBackup) {
         let latest: i64 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        db.execute_batch("DROP TABLE locked_connection").unwrap();
-        db.pragma_update(None, "user_version", latest - 1).unwrap();
+        db.execute_batch(
+            "DROP INDEX deleted_unseen; ALTER TABLE deleted DROP COLUMN unseen;
+             DROP TABLE locked_connection;",
+        )
+        .unwrap();
+        db.pragma_update(None, "user_version", latest - 2).unwrap();
     }
 
     let server = Server::bind(Config::for_tests_on(server_folder.path(), socket))

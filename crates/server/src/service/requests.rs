@@ -6,7 +6,13 @@ use essorun_core::{
 use super::*;
 
 impl Service {
+    #[cfg(test)]
     pub fn handle(&mut self, peer: u64, frame: Frame) -> bool {
+        self.handle_held(peer, frame, None)
+    }
+
+    /// `held` is the room that the body of a large message took.
+    pub fn handle_held(&mut self, peer: u64, frame: Frame, held: Option<Room>) -> bool {
         self.received(peer, Instant::now());
         let Some(connection) = self.peers.get(&peer) else {
             return false;
@@ -43,8 +49,11 @@ impl Service {
                 | Kind::SessionState
                 | Kind::WordsState
         );
-        match self.request(peer, signer, &access, setup, frame) {
-            Ok(Some(reply)) => self.enqueue(peer, reply, bulk),
+        match self.request(peer, signer, &access, setup, frame, held) {
+            Ok(Some(reply)) => {
+                let retryable_reply = reply.kind == Kind::Data;
+                self.enqueue(peer, reply, bulk, retryable_reply)
+            }
             Ok(None) => self.peers.contains_key(&peer),
             Err(problem) => {
                 if matches!(problem, Problem::DiskFull | Problem::Storage) {
@@ -62,6 +71,7 @@ impl Service {
         access: &Access,
         setup: bool,
         frame: Frame,
+        held: Option<Room>,
     ) -> Result<Option<Frame>, Problem> {
         use Kind::{
             Answer, Begin, BeginStart, CatchUp, Change, Command, Confirm, Confirmations, Delete,
@@ -206,7 +216,7 @@ impl Service {
                 (Access::Device(_) | Access::Machine(_), TakeWelcome) => {
                     Some(self.take_welcome(signer, &frame.body, true)?)
                 }
-                (Access::Device(_), Command) => Some(self.command(peer, signer, frame.body)?),
+                (Access::Device(_), Command) => Some(self.command(peer, signer, frame.body, held)?),
                 (Access::Machine(_), Answer) => {
                     self.answer(peer, frame.body)?;
                     Some(done())
@@ -491,7 +501,13 @@ impl Service {
         Ok(())
     }
 
-    fn command(&mut self, device: u64, signer: Signer, body: Vec<u8>) -> Result<Frame, Problem> {
+    fn command(
+        &mut self,
+        device: u64,
+        signer: Signer,
+        mut body: Vec<u8>,
+        held: Option<Room>,
+    ) -> Result<Frame, Problem> {
         let mut fields = Fields::new(&body);
         if fields.array::<1>()? != [1] {
             return Err(Problem::Invalid);
@@ -501,10 +517,8 @@ impl Service {
             return Err(Problem::Invalid);
         }
         self.expire_routes();
-        if !self.peers.contains_key(&device) {
-            return Err(Problem::Closed);
-        }
-        let Some((id, peer)) = self.peers.iter().find(|(_, peer)| {
+        let sender = self.peers.get(&device).ok_or(Problem::Closed)?;
+        let Some(peer) = self.peers.values().find(|peer| {
             !peer.checking_address && matches!(&peer.access, Access::Machine(id) if *id == machine)
         }) else {
             return Err(Problem::MachineOff);
@@ -512,7 +526,6 @@ impl Service {
         if peer.confirmed != self.head() {
             return Err(Problem::ListChanged);
         }
-        let connection = *id;
         let now = Instant::now();
         if self
             .routes
@@ -531,15 +544,14 @@ impl Service {
                 .try_into()
                 .unwrap();
         }
-        let mut outgoing = Vec::with_capacity(token.len() + body.len());
-        outgoing.extend_from_slice(&token);
-        outgoing.extend_from_slice(&body);
-        if outgoing.len() >= wire::COMMAND {
+        if token.len() + body.len() >= wire::COMMAND {
             return Err(Problem::Invalid);
         }
-        self.peers[&connection]
-            .out
-            .send(Frame::new(Kind::ForwardCommand, outgoing), false)?;
+        // Without a second copy of a large body.
+        body.reserve_exact(token.len());
+        body.splice(..0, token);
+        let frame = Frame::new(Kind::ForwardCommand, body);
+        peer.out.forward(frame, &sender.out, held)?;
         self.routes.insert(
             token,
             Route {
@@ -572,9 +584,24 @@ impl Service {
             return Err(Problem::ListChanged);
         }
         let device = route.device;
+        let delivered = match self.peers.get(&device) {
+            Some(peer) => match peer.out.send(Frame::new(Kind::ForwardAnswer, body), false) {
+                Ok(()) => true,
+                Err(Full::Room) => return Err(Problem::Busy),
+                // This device holds all that one key may, or does not read.
+                Err(Full::Share | Full::Queue) => {
+                    self.cut_slow_reader(device);
+                    false
+                }
+            },
+            None => false,
+        };
         self.routes.remove(&token);
-        self.send(device, Frame::new(Kind::ForwardAnswer, body));
-        Ok(())
+        if delivered {
+            Ok(())
+        } else {
+            Err(Problem::Missing)
+        }
     }
 
     fn delete(&mut self, machine: &Id, session: &Id) -> Result<(), Problem> {

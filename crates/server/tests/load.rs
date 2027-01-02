@@ -16,6 +16,8 @@ use essorun_connection::{Client, Frame, Kind, Role, login, tls};
 use essorun_core::{
     address::ServerAddress,
     devices::{DeviceList, Edit, Kind as MemberKind, Known},
+    entry::{Kind as EntryKind, SealedEntry},
+    envelope::SessionKey,
     id::Id,
     keys::{DeviceKeys, SigningKey},
     members::ServerState,
@@ -170,7 +172,12 @@ fn load_source(index: u64) -> IpAddr {
     if index.is_multiple_of(2) {
         Ipv4Addr::new(10, 10 + (group / 256) as u8, group as u8, 1).into()
     } else {
-        Ipv6Addr::new(0xfd10, 0, group, 0, 0, 0, 0, 1).into()
+        match group {
+            0..128 => Ipv6Addr::new(0x2001, 0xdb8, 1, group / 2, 0, 0, 0, 1 + group % 2),
+            128..256 => Ipv6Addr::new(0x2001, 0xdb8, 2, (group - 128) * 0x100, 0, 0, 0, 1),
+            _ => Ipv6Addr::new(0xfd10, 0, group, 0, 0, 0, 0, 1),
+        }
+        .into()
     }
 }
 
@@ -362,10 +369,11 @@ async fn admin_line(admin: &mut BufReader<UnixStream>, prefix: &str) -> String {
 async fn seed(
     folder: &Path,
     endpoints: &Endpoints,
-) -> (Client, SigningKey, SigningKey, SigningKey, u64) {
+) -> (Client, SigningKey, SigningKey, SigningKey, u64, Upload) {
     let (owner, owner_known) = device("Load owner", MemberKind::Computer);
     let (other, other_known) = device("Load second computer", MemberKind::Computer);
     let (removed, removed_known) = device("Load removed phone", MemberKind::Phone);
+    let (machine, machine_known) = device("Load machine", MemberKind::Machine);
     let first = DeviceList::start(&owner_known, &owner.signing, &RecoveryKey::random()).unwrap();
     let mut saved = ServerState::start(&first.to_bytes()).unwrap();
     let signer = owner.id().signer;
@@ -414,6 +422,7 @@ async fn seed(
         .unwrap();
     for edit in [
         Edit::Add(&other_known),
+        Edit::Add(&machine_known),
         Edit::Add(&removed_known),
         Edit::Remove {
             signers: &[removed.id().signer],
@@ -444,13 +453,61 @@ async fn seed(
         .role(OTHER, &removed.signing, Role::Removed)
         .await
         .unwrap();
+    let mut writer = endpoints
+        .role(OTHER, &machine.signing, Role::Machine)
+        .await
+        .unwrap();
+    let key = SessionKey::new(&list, &Id::random(), &machine.signing).unwrap();
+    let reply = writer
+        .ask(Frame::new(Kind::Envelope, key.envelope().to_bytes()))
+        .await
+        .unwrap();
+    assert_eq!(reply, Frame::empty(Kind::Ok));
+    let bytes = SealedEntry::lock(
+        &key,
+        EntryKind::Entry,
+        1,
+        &vec![b'x'; 1024 * 1024],
+        &list,
+        &machine.signing,
+    )
+    .unwrap()
+    .to_bytes();
     (
         client,
         owner.signing,
         other.signing,
         removed.signing,
         list.number(),
+        Upload {
+            writer,
+            entry: Frame::new(Kind::Entry, bytes),
+        },
     )
+}
+
+struct Upload {
+    writer: Client,
+    entry: Frame,
+}
+
+impl Upload {
+    async fn run(mut self, start: Instant, end: Instant) -> (u64, u64) {
+        let mut clock = ticks(start, Duration::from_secs(2));
+        let (mut sent, mut failed) = (0, 0);
+        while clock.tick().await < end {
+            // Repeat one valid entry so an hour of load uses bounded disk space.
+            if matches!(
+                timeout(Duration::from_secs(4), self.writer.ask(self.entry.clone())).await,
+                Ok(Ok(reply)) if reply == Frame::empty(Kind::Ok)
+            ) {
+                sent += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        (sent, failed)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -862,7 +919,7 @@ async fn run(binary: &Path, length: Duration) {
         v4: address(release_command(binary, &folder, &["address", &V4.to_string()]).await),
         v6: address(release_command(binary, &folder, &["address", &V6.to_string()]).await),
     };
-    let (owner, owner_key, other, removed, head) =
+    let (owner, owner_key, other, removed, head, upload) =
         timeout(Duration::from_secs(20), seed(&folder, &endpoints))
             .await
             .expect("seeding the test members timed out");
@@ -883,6 +940,7 @@ async fn run(binary: &Path, length: Duration) {
 
     let start = Instant::now();
     let load_end = start + length;
+    let upload = tokio::spawn(upload.run(start, load_end));
     let (stop, done) = watch::channel(false);
     let owner = tokio::spawn(owner_probes(
         owner,
@@ -917,6 +975,9 @@ async fn run(binary: &Path, length: Duration) {
     };
 
     let recovery_start = Instant::now();
+    if process_error.is_some() {
+        upload.abort();
+    }
     let mut recovered = None;
     let mut stranger = None;
     if process_error.is_none() {
@@ -970,6 +1031,7 @@ async fn run(binary: &Path, length: Duration) {
     stop.send_replace(true);
     let (mut owner, breaks) = owner.await.unwrap();
     let (mut recent, mut fresh) = other.await.unwrap();
+    let (uploaded, upload_failures) = upload.await.unwrap_or_default();
     match Sample::read(pid) {
         Ok(sample) => {
             last = sample;
@@ -990,6 +1052,7 @@ async fn run(binary: &Path, length: Duration) {
     recent.print("Remembered login");
     fresh.print("New network login");
     println!("Owner breaks: {breaks}");
+    println!("Large entry uploads: {uploaded} accepted, {upload_failures} failed.");
     for (name, times) in [
         ("owner", &owner),
         ("remembered", &recent),
@@ -1058,6 +1121,10 @@ async fn run(binary: &Path, length: Duration) {
     let log_budget = 512 * (start.elapsed().as_secs().div_ceil(60) + 1);
     let failures = [
         (!exercised, "a load phase did not exercise its connections"),
+        (
+            uploaded == 0 || upload_failures != 0,
+            "large entry uploads did not finish during load",
+        ),
         (
             owner.failed != 0 || owner.samples.is_empty(),
             "the owner's connection broke",
