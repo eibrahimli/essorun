@@ -417,7 +417,8 @@ fn remote_trouble(machine: &RemoteMachine, request: &Request, error: Error) -> T
         | Request::PauseJob { .. }
         | Request::RemoveJob { .. }
         | Request::RunJob { .. }
-        | Request::RetryRun { .. } => "jobs",
+        | Request::RetryRun { .. }
+        | Request::SeeRun { .. } => "jobs",
         Request::Archive { .. } => "list --archived",
         _ => "list",
     };

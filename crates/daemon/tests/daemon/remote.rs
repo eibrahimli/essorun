@@ -28,7 +28,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::machine::Machine;
+use super::machine::{Machine, eventually};
 
 #[path = "remote_copy.rs"]
 mod copies;
@@ -684,6 +684,22 @@ async fn a_device_can_start_a_job_answer_its_question_and_cancel() {
             .await,
         Reply::Runs(_)
     ));
+    let ended = eventually("the run is interrupted", || {
+        let info = machine.ask(Request::Jobs);
+        let Reply::Jobs(jobs) = info else {
+            panic!("no jobs")
+        };
+        jobs[0].unseen.first().and_then(|run| run.ended)
+    });
+    let see = Request::SeeRun {
+        run: run.clone(),
+        ended,
+    };
+    assert_eq!(device.order(&daemon, see).await, Reply::Done);
+    let Reply::Jobs(jobs) = device.order(&daemon, Request::Jobs).await else {
+        panic!("no jobs")
+    };
+    assert!(jobs[0].last_runs[0].seen);
     for request in [
         Request::Read {
             session: run.clone(),

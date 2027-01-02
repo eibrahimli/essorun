@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use essorun_core::{
     api::{
-        ChangeProject, DeleteReview, Edit, JobInfo, News, Problem, ProjectSettings, Reply, Request,
-        RunState, SessionInfo, SessionState, Status,
+        ChangeProject, DeleteReview, Edit, JobInfo, Moment, News, Problem, ProjectSettings, Reply,
+        Request, RunState, SessionInfo, SessionState, Status,
     },
     id::Id,
 };
@@ -266,6 +266,50 @@ fn the_machine_feed_catches_up_and_a_device_can_come_back() {
     assert!(!fresh.projects.contains_key("extra"));
     while view != fresh {
         view.apply(&next(&mut feed));
+    }
+}
+
+#[test]
+fn every_watch_hears_once_that_the_user_has_seen_a_run() {
+    let jobs = Jobs::new(None, json!({}));
+    let machine = &jobs.machine;
+    let job = job("write run.txt output");
+    jobs.add(&job);
+    jobs.set_clock(15);
+    let run = jobs.wait_for(&job, RunState::FinishedNotChecked);
+    assert_eq!(jobs.info(&job).unseen, std::slice::from_ref(&run));
+    let mut devices = [watch(machine), watch(machine)];
+    for device in &mut devices {
+        snapshot(device);
+    }
+
+    let see = |ended| {
+        let run = run.id.clone();
+        assert_eq!(machine.ask(Request::SeeRun { run, ended }), Reply::Done);
+    };
+    let ended = run.ended.unwrap();
+    see(Moment(ended.0 - 1));
+    assert_eq!(jobs.info(&job).unseen_count, 1);
+    see(ended);
+    let seen = jobs.info(&job);
+    assert!(seen.last_runs[0].seen && seen.unseen.is_empty() && seen.unseen_count == 0);
+    for device in &mut devices {
+        until(device, |news| *news == News::Job(seen.clone()));
+    }
+
+    // Nothing changes any more, so there is no news before that of the project.
+    see(ended);
+    see(Moment(ended.0 - 1));
+    machine.ask(Request::ChangeProject(ChangeProject {
+        project: "my-app".into(),
+        setup: Edit::Set("make setup".into()),
+        ..Default::default()
+    }));
+    for device in &mut devices {
+        until(device, |news| {
+            assert!(!matches!(news, News::Job(_)), "{news:?}");
+            matches!(news, News::Project(_))
+        });
     }
 }
 

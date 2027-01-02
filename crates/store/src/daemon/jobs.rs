@@ -108,7 +108,10 @@ impl Job {
     }
 
     fn info(self, db: &Connection) -> Result<JobInfo> {
+        let (unseen, unseen_count) = runs::unseen(db, &self.settings.id)?;
         Ok(JobInfo {
+            unseen,
+            unseen_count,
             last_runs: runs::newest(db, &self.settings.id, None, LAST_RUNS)?,
             active_run: runs::active(db, &self.settings.id)?.map(Box::new),
             job: self.settings,

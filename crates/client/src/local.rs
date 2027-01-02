@@ -60,7 +60,8 @@ pub(crate) fn reply_wait(request: &Request) -> Duration {
         | Request::Follow { .. }
         | Request::Rename { .. }
         | Request::Jobs
-        | Request::Runs { .. } => REPLY_WAIT,
+        | Request::Runs { .. }
+        | Request::SeeRun { .. } => REPLY_WAIT,
     }
 }
 
@@ -391,6 +392,11 @@ mod tests {
             after: 0,
         };
         assert_eq!(reply_deadline(&follow) - now, REPLY_WAIT);
+        let see = Request::SeeRun {
+            run: Id::random(),
+            ended: essorun_core::api::Moment(1),
+        };
+        assert_eq!(reply_deadline(&see) - now, REPLY_WAIT);
     }
 
     #[tokio::test(start_paused = true)]

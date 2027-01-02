@@ -211,6 +211,13 @@ pub enum Request {
     RetryRun {
         run: Id,
     },
+    /// The user has seen how this run ended. `ended` is the moment that the
+    /// device showed. When the run has another one by now, nothing changes, and
+    /// the answer is still [`Reply::Done`].
+    SeeRun {
+        run: Id,
+        ended: Moment,
+    },
 }
 
 /// Requests on the private socket of the daemon.
@@ -764,6 +771,14 @@ pub struct JobInfo {
     /// newer ones were skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run: Option<Box<RunInfo>>,
+    /// The ended runs that the user should look at. First all interrupted ones,
+    /// seen or not, because they wait for the user. Then at most 20 that failed or
+    /// finished and are not seen. In both parts, the newest one comes first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unseen: Vec<RunInfo>,
+    /// How many there are without the limit.
+    #[serde(default)]
+    pub unseen_count: u32,
 }
 
 /// What happened to the work of a removed job, or of a removal that can be retried.
@@ -822,6 +837,9 @@ pub struct RunInfo {
     pub pushed: bool,
     /// The web address of the pull request.
     pub pull_request: Option<String>,
+    /// The user has seen how it ended, on any device. A new end is unseen again.
+    #[serde(default)]
+    pub seen: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1024,11 +1042,35 @@ mod tests {
         let expected =
             r#"{"change-permission":{"session":"0123456789abcdef","permission":"full-access"}}"#;
         assert_eq!(line(&change), expected);
+        let see = Request::SeeRun {
+            run: Id::try_from("0123456789abcdef".to_owned()).unwrap(),
+            ended: Moment(41),
+        };
+        let expected = r#"{"see-run":{"run":"0123456789abcdef","ended":41}}"#;
+        assert_eq!(line(&see), expected);
+        assert_eq!(serde_json::from_str::<Request>(expected).unwrap(), see);
         let item = Item::State {
             state: SessionState::NeedsYou,
             reason: None,
         };
         let text = serde_json::to_string(&item).unwrap();
         assert_eq!(text, r#"{"state":{"state":"needs-you","reason":null}}"#);
+    }
+
+    /// What a daemon sent before it knew which runs the user has seen.
+    #[test]
+    fn a_job_of_an_older_daemon_can_be_read() {
+        let run = r#"{"id":"0123456789abcdef","job":"0123456789abcdef","planned":null,
+            "created":1,"ended":2,"state":"failed","reason":null,"session":null,
+            "branch":null,"commit":null,"pushed":false,"pull_request":null}"#;
+        let job = format!(
+            r#"{{"job":{{"id":"0123456789abcdef","name":"nightly","project":"my-app",
+            "agent":"codex","message":"work",
+            "schedule":{{"repeat":{{"daily":{{"time":"07:15"}}}},"zone":"Europe/Berlin"}},
+            "result":"commit","check":false}},"paused":false,"next":null,"last_runs":[{run}]}}"#
+        );
+        let info: JobInfo = serde_json::from_str(&job).unwrap();
+        assert!(!info.last_runs[0].seen);
+        assert_eq!((info.unseen, info.unseen_count), (Vec::new(), 0));
     }
 }

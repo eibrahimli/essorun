@@ -109,7 +109,8 @@ impl Concerns<'_> {
             | Request::RetryRun { run: session } => Concerns::Session(session),
             Request::RunJob { job, .. }
             | Request::PauseJob { job, paused: false } => Concerns::Job(job),
-            // These only look, stop, or take something away.
+            // These only look, stop, or take something away. `SeeRun` only notes
+            // that the user has looked.
             Request::Status
             | Request::Watch
             | Request::AgentSettings { .. }
@@ -134,7 +135,8 @@ impl Concerns<'_> {
             | Request::Jobs
             | Request::PauseJob { paused: true, .. }
             | Request::RemoveJob { .. }
-            | Request::Runs { .. } => Concerns::Nothing,
+            | Request::Runs { .. }
+            | Request::SeeRun { .. } => Concerns::Nothing,
         }
     }
 }
