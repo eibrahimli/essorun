@@ -27,6 +27,7 @@ After a sudden end, nobody can tell what the check left from what the user chang
 - A commit that the user made by hand in the meantime stays.
 - Essorun saves that a check begins before it starts. So a problem after the restart, such as a project folder that is away for a moment, does not make it forget the cut-off check.
 - When the files cannot be moved, for example because the disk is full, the workspace stays as it is and the run fails with the reason. `essorun job retry` tries it again. The same happens when a program from before the restart may still run, or when the check left a folder that is read-only or a file that nobody may read.
+- On a Mac, a check does not end together with Essorun. The next start ends it, with the help of a list that Essorun saves twice a second. After a `kill -9` in the first moment of a check, the check can be missing in that list. It then goes on and can still change files.
 - When the user saves a file while Essorun moves the files, that file is not replaced. Essorun stops, keeps both, and names the folder. The next try does the rest.
 - When the user stops the run before the work is back, changes that they make later can move to the folder too.
 - A check that was cut off too often waits for the user, as before. The work comes back before that.

@@ -18,7 +18,7 @@ use serde_json::json;
 
 use crate::{
     jobs::{DAY, Jobs, job, pull_request},
-    machine::{Machine, alive, eventually, eventually_within, git},
+    machine::{Machine, alive, boot, eventually, eventually_within, git},
 };
 
 /// The check wants a file that the agent makes only after the first check, so the
@@ -282,7 +282,7 @@ impl CutOff {
         let gate = machine.home().join("gate-is-open");
         // The sandbox lets a check write only in the workspace and in this folder.
         let wait = format!(
-            "echo x > \"$TMPDIR/check-waits\"; while [ ! -e '{}' ]; do sleep 0.02; done",
+            "echo $$ > \"$TMPDIR/check-waits\"; while [ ! -e '{}' ]; do sleep 0.02; done",
             gate.display()
         );
         let mut settings = machine.project_settings();
@@ -294,7 +294,18 @@ impl CutOff {
         let id = jobs.run_now(&job);
         let waits = jobs.machine.folder().join("temp").join(id.as_str());
         let waits = waits.join("check-waits");
-        eventually("the check waits", || waits.exists().then_some(()));
+        let pid: i32 = eventually("the check waits", || {
+            std::fs::read_to_string(&waits).ok()?.trim().parse().ok()
+        });
+        // On a Mac, only this list leads the next daemon to the old check.
+        if cfg!(target_os = "macos") {
+            let store = DaemonStore::open_to_read(&jobs.machine.folder().join("private/daemon.db"));
+            let store = store.unwrap();
+            eventually("the check is saved", || {
+                let saved = store.programs(&boot()).unwrap();
+                saved.iter().any(|one| one.pid == pid).then_some(())
+            });
+        }
         Self { jobs, job, gate }
     }
 
