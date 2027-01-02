@@ -7,6 +7,7 @@
 //! - `screen` and `clean`: the only way to the terminal, which makes every text
 //!   safe. `keys`: keeps server keys out of the errors.
 //! - `jobs`: the commands for work that starts by itself.
+//! - `permission`: the permission modes, and the warnings before Full access.
 //! - `connectors`: installs what Essorun needs to talk to the agents.
 //! - `service`: starts the daemon together with the machine.
 
@@ -20,6 +21,7 @@ mod jobs;
 mod keys;
 mod line;
 mod open;
+mod permission;
 mod question;
 mod screen;
 mod service;

@@ -36,7 +36,15 @@
 //! that really reached it. A conversation without a message is not kept, as with
 //! the real agents. Other options: `--no-continue` (cannot continue
 //! conversations), `--forgetful` (does not know old conversations),
-//! `--signed-out` (asks for a login), and `--no-images` (accepts only links).
+//! `--signed-out` (asks for a login), `--no-images` (accepts only links),
+//! `--no-delete` (cannot delete conversations), `--old-style` (speaks like Gemini
+//! CLI: modes and models are not settings, a new mode is a part of the answer, and a
+//! conversation continues only with its whole history), `--without-mode <id>` (does not offer this mode), and
+//! `--no-auto-with <model>` (leaves the mode `auto` when this model is chosen).
+//!
+//! It offers the modes of all agents together, so it can stand in for each one.
+//! `bypassPermissions` is there only when the client allowed it, as with the real one.
+//!
 //! It answers each attachment with its kind, byte count and SHA-256.
 
 use std::{
@@ -91,7 +99,29 @@ struct Options {
     forgetful: bool,
     signed_out: bool,
     no_images: bool,
+    no_delete: bool,
+    old_style: bool,
+    without_modes: Vec<String>,
+    no_auto_with: Option<String>,
 }
+
+/// The modes of Codex, Claude Code, OpenCode, Antigravity CLI and Gemini CLI.
+const MODES: [(&str, &str); 14] = [
+    ("read-only", "Read only"),
+    ("workspace-write", "Work in the workspace"),
+    ("agent", "Auto review"),
+    ("agent-full-access", "Full access"),
+    ("default", "Default"),
+    ("acceptEdits", "Accept edits"),
+    ("auto", "Auto"),
+    ("bypassPermissions", "Bypass permissions"),
+    ("plan", "Plan"),
+    ("build", "Build"),
+    ("accept-edits", "Accept edits"),
+    ("autoEdit", "Auto Edit"),
+    ("yolo", "YOLO"),
+    ("permission-profile:essorun", "Essorun sandbox"),
+];
 
 pub fn run() {
     let mut options = Options::default();
@@ -103,6 +133,16 @@ pub fn run() {
             "--forgetful" => options.forgetful = true,
             "--signed-out" => options.signed_out = true,
             "--no-images" => options.no_images = true,
+            "--no-delete" => options.no_delete = true,
+            "--old-style" => options.old_style = true,
+            "--without-mode" => {
+                let mode = args.next().expect("--without-mode needs a mode");
+                options.without_modes.push(mode);
+            }
+            "--no-auto-with" => options.no_auto_with = args.next(),
+            // What only the real agents understand.
+            "--gemini-dir" | "--add-dir" | "--include-directories" => drop(args.next()),
+            "--disable-telemetry" | "--dangerously-skip-permissions" | "--skip-trust" => {}
             other => panic!("unknown option {other}"),
         }
     }
@@ -158,6 +198,10 @@ impl Fake {
             }
             match self.answer(method, &message["params"]) {
                 Ok(result) => write(&json!({"jsonrpc": "2.0", "id": id, "result": result})),
+                Err((code, text)) if self.options.old_style && code == -32603 => write(&json!({
+                    "jsonrpc": "2.0", "id": id, "error": {"code": code,
+                        "message": "Internal error", "data": {"details": text}}
+                })),
                 Err((code, text)) => write(&json!({
                     "jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}
                 })),
@@ -175,8 +219,11 @@ impl Fake {
             "initialize" => {
                 let theirs = &params["clientCapabilities"]["_meta"];
                 self.wants_pieces = theirs["terminal_output_delta"] == json!(true);
-                let mut can = json!({"close": {}, "delete": {}, "list": {}});
-                if !self.options.no_continue {
+                let mut can = json!({"close": {}, "list": {}});
+                if !self.options.no_delete && !self.options.old_style {
+                    can["delete"] = json!({});
+                }
+                if !self.options.no_continue && !self.options.old_style {
                     can["resume"] = json!({});
                 }
                 Ok(json!({
@@ -198,12 +245,16 @@ impl Fake {
                 let id = format!("fake-{}-{number}", std::process::id());
                 self.save(
                     &id,
-                    &json!({"mode": "read-only", "model": "small", "meta": params["_meta"]}),
+                    &json!({"mode": "read-only", "model": "small", "meta": params["_meta"],
+                        "args": std::env::args().skip(1).collect::<Vec<_>>()}),
                 );
                 self.cwd = params["cwd"].as_str().unwrap_or_default().into();
                 Ok(self.opened(&id, true))
             }
             "session/resume" | "session/load" => {
+                if self.options.old_style && !self.file(&session).is_file() {
+                    return Err((-32603, "Invalid session identifier \"x\".".into()));
+                }
                 if self.options.forgetful || !self.file(&session).is_file() {
                     return Err((-32002, "Resource not found".into()));
                 }
@@ -216,20 +267,45 @@ impl Fake {
                 state["mode"] = json!("read-only");
                 state["meta"] = params["_meta"].clone();
                 self.save(&session, &state);
+                if method == "session/load" {
+                    self.chunk(&session, "user_message_chunk", "an old question");
+                    self.say(&session, "an old answer");
+                }
                 Ok(self.opened(&session, false))
             }
             "session/set_mode" => {
                 let mut state = self.load(&session);
+                let wanted = params["modeId"].as_str().unwrap_or_default();
+                if !self.modes(&state).iter().any(|(id, _)| *id == wanted) {
+                    return Err((-32602, format!("Invalid mode: {wanted}")));
+                }
                 state["mode"] = params["modeId"].clone();
                 self.save(&session, &state);
+                if self.options.old_style {
+                    let wanted = wanted.to_owned();
+                    self.say(&session, &format!("[MODE_UPDATE] {wanted}"));
+                }
                 Ok(json!({}))
             }
             "session/set_config_option" => {
                 let mut state = self.load(&session);
                 let name = params["configId"].as_str().unwrap_or_default();
                 state[name] = params["value"].clone();
+                // The real one answers without an error and stays as it is.
+                let without_auto = self.options.no_auto_with.as_deref();
+                if without_auto.is_some_and(|model| state["model"] == model)
+                    && state["mode"] == "auto"
+                {
+                    state["mode"] = json!("acceptEdits");
+                }
                 self.save(&session, &state);
                 Ok(json!({"configOptions": self.settings(&session)}))
+            }
+            "session/set_model" if self.options.old_style => {
+                let mut state = self.load(&session);
+                state["model"] = params["modelId"].clone();
+                self.save(&session, &state);
+                Ok(json!({}))
             }
             "session/close" => Ok(json!({})),
             "session/delete" => {
@@ -419,6 +495,10 @@ impl Fake {
                 let mut state = self.load(session);
                 state["mode"] = json!(rest);
                 self.save(session, &state);
+                if self.options.old_style {
+                    self.say(session, &format!("[MODE_UPDATE] {rest}"));
+                    return Next::Go;
+                }
                 self.update(
                     session,
                     json!({"sessionUpdate": "current_mode_update", "currentModeId": rest}),
@@ -557,27 +637,47 @@ impl Fake {
     }
 
     fn opened(&self, session: &str, new: bool) -> Value {
-        let mut answer = json!({"configOptions": self.settings(session)});
+        let mut answer = if self.options.old_style {
+            let state = self.load(session);
+            let modes = self.modes(&state).into_iter();
+            let modes = modes.map(|(id, name)| json!({"id": id, "name": name}));
+            json!({
+                "modes": {"currentModeId": state["mode"],
+                    "availableModes": modes.collect::<Vec<_>>()},
+                "models": {"currentModelId": state["model"], "availableModels": [
+                    {"modelId": "small", "name": "Small"},
+                    {"modelId": "large", "name": "Large"},
+                ]},
+            })
+        } else {
+            json!({"configOptions": self.settings(session)})
+        };
         if new {
             answer["sessionId"] = json!(session);
         }
         answer
     }
 
-    /// It offers the modes of Codex and of Claude Code, so it can stand in for both.
-    fn settings(&self, session: &str) -> Value {
-        let state = self.load(session);
-        let mut modes = vec![
-            json!({"value": "read-only", "name": "Read only"}),
-            json!({"value": "workspace-write", "name": "Work in the workspace"}),
-            json!({"value": "acceptEdits", "name": "Accept edits"}),
-        ];
+    fn modes(&self, state: &Value) -> Vec<(&'static str, &'static str)> {
         // Codex knows only the profiles in its settings file.
         let file = std::env::var_os("CODEX_HOME").map(|home| Path::new(&home).join("config.toml"));
         let file = file.and_then(|file| std::fs::read_to_string(file).ok());
-        if file.is_some_and(|text| text.contains("[permissions.essorun]")) {
-            modes.push(json!({"value": "permission-profile:essorun", "name": "Essorun sandbox"}));
-        }
+        let has_profile = file.is_some_and(|text| text.contains("[permissions.essorun]"));
+        let claude = &state["meta"]["claudeCode"]["options"];
+        let may_bypass = claude["allowDangerouslySkipPermissions"] == json!(true);
+        let offered = |id: &str| match id {
+            "permission-profile:essorun" => has_profile,
+            "bypassPermissions" => may_bypass,
+            _ => !self.options.without_modes.iter().any(|mode| mode == id),
+        };
+        MODES.into_iter().filter(|(id, _)| offered(id)).collect()
+    }
+
+    fn settings(&self, session: &str) -> Value {
+        let state = self.load(session);
+        let modes = self.modes(&state).into_iter();
+        let modes = modes.map(|(id, name)| json!({"value": id, "name": name}));
+        let modes: Vec<Value> = modes.collect();
         json!([
             {"id": "mode", "name": "Mode", "category": "mode", "type": "select",
                 "currentValue": state["mode"],

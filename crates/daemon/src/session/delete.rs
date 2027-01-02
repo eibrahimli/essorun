@@ -96,6 +96,15 @@ pub async fn go_on(hub: &Hub, details: &Details) -> Reply {
 async fn remove_folders(hub: &Hub, details: &Details) -> Result<(), String> {
     let info = &details.info;
     let temp = hub.folders.temp(&info.id);
+    if let Some(kind) = AgentKind::from_id(&info.agent) {
+        let (state, session_temp) = (hub.folders.agents(), temp.clone());
+        tokio::task::spawn_blocking(move || {
+            essorun_agent::delete_fenced_session(kind, &state, &session_temp)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    }
     if !info.new_worktree {
         return remove(&temp).await;
     }

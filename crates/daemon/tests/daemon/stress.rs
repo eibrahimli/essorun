@@ -94,6 +94,7 @@ fn device(
         message: first.clone(),
         new_worktree: true,
         settings: Default::default(),
+        permission: None,
     });
     let reply = ask(&socket, &start, chance.below(2) == 0);
     assert!(matches!(reply, Reply::Session(_)), "{reply:?}");

@@ -1,7 +1,7 @@
 //! Answers the requests of all devices.
 //!
 //! [`Daemon::handle`] and [`Daemon::follow`] know nothing about the line on
-//! which a request came, so the server can use them later too.
+//! which a request came. They only learn which kind of device asks.
 
 use std::{
     collections::HashMap,
@@ -15,7 +15,9 @@ use essorun_core::{
         AgentStatus, ChangeProject, Edit, Moment, NewSession, Problem, ProjectSettings, Reply,
         Request, SessionInfo, Status,
     },
+    devices::Kind,
     id::Id,
+    permission::offered,
 };
 use essorun_store::daemon::{Details, Planned, Recovery, Removed, Started};
 use essorun_workspace::{Checkout, Project};
@@ -29,7 +31,7 @@ use crate::{
     hub::Hub,
     log,
     machine_news::Environment,
-    point,
+    permission, point,
     session::{self, Command, Session, no_session, stopping},
     short_visit, words,
 };
@@ -201,7 +203,12 @@ impl Daemon {
         }
     }
 
-    pub async fn handle(&self, request: Request) -> Reply {
+    /// `from` is what the device is that asks.
+    pub async fn handle(&self, from: Kind, request: Request) -> Reply {
+        if let Some(refused) = self.refuse_full_access(from, &request).await {
+            return refused;
+        }
+        let by_phone = from != Kind::Computer;
         match request {
             Request::Status => self.status().await,
             Request::AgentSettings { agent } => self.agent_settings(&agent).await,
@@ -212,7 +219,7 @@ impl Daemon {
                 projects.await.map_or_else(other, Reply::Projects)
             }
             Request::RemoveProject { project } => self.remove_project(project).await,
-            Request::Start(new) => self.start(new).await,
+            Request::Start(new) => self.start(new, by_phone).await,
             Request::Sessions { archived } => {
                 let sessions = self
                     .hub
@@ -375,6 +382,17 @@ impl Daemon {
                 };
                 self.ask_session(&session, command).await
             }
+            Request::ChangePermission {
+                session,
+                permission,
+            } => {
+                self.ask_session(&session, |reply| Command::ChangePermission {
+                    permission,
+                    by_phone,
+                    reply,
+                })
+                .await
+            }
             Request::Rename { session, title } => self.rename(session, &title).await,
             Request::Archive { session } => self.archive(&session, true).await,
             Request::Unarchive { session } => self.archive(&session, false).await,
@@ -387,9 +405,9 @@ impl Daemon {
                 self.ask_session(&id, |reply| Command::DeleteReviewed { review, reply })
                     .await
             }
-            Request::AddJob(job) => self.add_job(job).await,
+            Request::AddJob(job) => self.add_job(job, by_phone).await,
             Request::Jobs => self.jobs().await,
-            Request::ChangeJob(job) => self.change_job(job).await,
+            Request::ChangeJob(job) => self.change_job(job, by_phone).await,
             Request::PauseJob { job, paused } => self.pause_job(job, paused).await,
             Request::RemoveJob {
                 job,
@@ -446,14 +464,15 @@ impl Daemon {
     }
 
     pub(crate) async fn environment(&self) -> Environment {
-        let mut agents = Vec::new();
-        for kind in AgentKind::ALL {
-            agents.push(AgentStatus {
+        let checks = AgentKind::ALL.map(|kind| async move {
+            AgentStatus {
                 id: kind.id().into(),
                 name: kind.name().into(),
                 problem: self.hub.check_agent(kind).await.err(),
-            });
-        }
+                permissions: offered(kind.id()).to_vec(),
+            }
+        });
+        let agents = futures::future::join_all(checks).await;
         let mut warnings: Vec<_> = self.hub.agents.warning().into_iter().collect();
         warnings.extend(self.hub.disk_warning());
         warnings.extend(self.clock_warnings().await);
@@ -603,7 +622,7 @@ impl Daemon {
         }
     }
 
-    async fn start(&self, new: NewSession) -> Reply {
+    async fn start(&self, new: NewSession, by_phone: bool) -> Reply {
         // The same request can come a second time, so look for that first.
         let id = new.id.clone();
         match self
@@ -624,6 +643,9 @@ impl Daemon {
         }
         if AgentKind::from_id(&new.agent).is_none() {
             return not_found("agent", &new.agent);
+        }
+        if let Err(problem) = permission::check(&new.agent, new.mode()) {
+            return Reply::Problem(problem);
         }
         if new.settings.contains_key("mode") {
             return other(essorun_agent::Error::ModeIsFixed);
@@ -653,6 +675,7 @@ impl Daemon {
             title,
             branch,
             workspace,
+            by_phone,
         };
         let started = self
             .hub
@@ -781,6 +804,24 @@ fn check_copy(copy: &[PathBuf]) -> Result<(), &'static str> {
 /// Removes folders for temporary files that belong to no session, such as those
 /// of a short visit that was cut off.
 pub async fn clean_temp(hub: &Hub) {
+    let state = hub.folders.agents();
+    let sessions = hub.database.read(|store| store.session_ids()).await;
+    let temps = sessions.map(|ids| {
+        ids.iter()
+            .map(|id| hub.folders.temp(id))
+            .collect::<Vec<_>>()
+    });
+    let cleaned = tokio::task::spawn_blocking(move || {
+        let covers = essorun_agent::clean_covers(&state);
+        let sessions = temps
+            .map_err(std::io::Error::other)
+            .and_then(|temps| essorun_agent::clean_fenced_sessions(&state, &temps));
+        covers.and(sessions)
+    })
+    .await;
+    if !matches!(cleaned, Ok(Ok(()))) {
+        hub.warn("Some folders left by earlier sessions could not be removed.".into());
+    }
     let entries = std::fs::read_dir(hub.folders.all_temp());
     for entry in entries.into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();

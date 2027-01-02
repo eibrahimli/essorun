@@ -86,6 +86,7 @@ async fn chat(
     fs::create_dir(&hidden)?;
     let start = StartOptions {
         kind: options.agent,
+        permission: options.agent.usual_permission(),
         limits: SessionLimits {
             workspace,
             temp,

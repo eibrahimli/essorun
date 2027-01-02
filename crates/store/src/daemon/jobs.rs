@@ -72,19 +72,23 @@ struct Job {
     paused: bool,
     next: Option<Moment>,
     decided: Option<Moment>,
+    /// A phone chose its permission mode, or wrote its task.
+    by_phone: bool,
 }
 
-const COLUMNS: &str = "settings, paused, next, decided";
+const COLUMNS: &str = "settings, paused, next, decided, permission_by_phone";
 
 fn read(row: &Row<'_>) -> rusqlite::Result<Result<Job>> {
     let settings: String = row.get(0)?;
     let paused = row.get(1)?;
     let (next, decided) = (moment(row, 2)?, moment(row, 3)?);
+    let by_phone = row.get(4)?;
     let build = |settings| Job {
         settings,
         paused,
         next,
         decided,
+        by_phone,
     };
     Ok(from_json(&settings).map(build))
 }
@@ -136,7 +140,11 @@ fn has_project(db: &Connection, name: &str) -> Result<bool> {
 fn start(
     db: &Connection,
     id: &Id,
-    job: &JobSettings,
+    Job {
+        settings: job,
+        by_phone,
+        ..
+    }: &Job,
     planned: Option<Moment>,
     now: Moment,
     plan: Plan<'_>,
@@ -149,8 +157,10 @@ fn start(
         message: job.message.clone(),
         new_worktree: true,
         settings: job.settings.clone(),
+        permission: job.permission,
     };
     let mut chosen = plan(job, planned.unwrap_or(now));
+    chosen.by_phone = *by_phone;
     chosen.branch = sessions::free_branch(db, chosen.branch)?;
     let session = sessions::insert(db, &new, &chosen, now)?;
     db.execute(
@@ -170,7 +180,8 @@ fn start(
 }
 
 impl DaemonStore {
-    pub fn add_job(&mut self, job: &JobSettings, now: Moment) -> Result<Added> {
+    /// `by_phone`: a phone asks for it.
+    pub fn add_job(&mut self, job: &JobSettings, by_phone: bool, now: Moment) -> Result<Added> {
         let settings = to_json(job)?;
         self.change(Safety::OnDisk, |db| {
             if let Some(job) = info(db, &job.id)? {
@@ -187,9 +198,13 @@ impl DaemonStore {
                 return Ok(Added::NoProject);
             }
             let next = job.schedule.next_after(now).map(|next| next.0);
-            let sql = "INSERT INTO jobs (id, name, project, settings, next) VALUES (?, ?, ?, ?, ?)";
+            let sql = "INSERT INTO jobs (id, name, project, settings, next, permission_by_phone)
+                VALUES (?, ?, ?, ?, ?, ?)";
             let id = job.id.as_str();
-            db.execute(sql, params![id, job.name, job.project, settings, next])?;
+            db.execute(
+                sql,
+                params![id, job.name, job.project, settings, next, by_phone],
+            )?;
             info(db, &job.id)?.map(Added::New).ok_or(Error::WrongStep)
         })
     }
@@ -207,8 +222,14 @@ impl DaemonStore {
     }
 
     /// A run that already works keeps the old settings. Only another schedule
-    /// changes the next time, so that no change can make a job miss it.
-    pub fn change_job(&mut self, new: &JobSettings, now: Moment) -> Result<Changed> {
+    /// changes the next time, so that no change can make a job miss it. Without
+    /// `by_phone`, a computer changed something else than the permission mode.
+    pub fn change_job(
+        &mut self,
+        new: &JobSettings,
+        by_phone: Option<bool>,
+        now: Moment,
+    ) -> Result<Changed> {
         let settings = to_json(new)?;
         self.change(Safety::OnDisk, |db| {
             let Some(mut job) = find(db, &new.id)? else {
@@ -222,12 +243,18 @@ impl DaemonStore {
             }
             let is_new_time = job.settings.schedule != new.schedule;
             job.settings = new.clone();
+            job.by_phone = by_phone.unwrap_or(job.by_phone);
             if is_new_time && !job.paused {
                 job.next = job.next_after(now);
             }
-            let sql = "UPDATE jobs SET name = ?, project = ?, settings = ?, next = ? WHERE id = ?";
+            let sql = "UPDATE jobs SET name = ?, project = ?, settings = ?, next = ?,
+                permission_by_phone = ? WHERE id = ?";
             let (id, next) = (new.id.as_str(), job.next.map(|next| next.0));
-            db.execute(sql, params![new.name, new.project, settings, next, id])?;
+            let (name, project) = (&new.name, &new.project);
+            db.execute(
+                sql,
+                params![name, project, settings, next, job.by_phone, id],
+            )?;
             Ok(Changed::Done(Box::new(job.info(db)?)))
         })
     }
@@ -334,7 +361,7 @@ impl DaemonStore {
             let sql = "UPDATE jobs SET next = ?, decided = ? WHERE id = ?";
             db.execute(sql, params![next.map(|next| next.0), planned.0, id])?;
             let Some(reason) = reason else {
-                let run = start(db, run, &job.settings, Some(planned), now, plan)?;
+                let run = start(db, run, &job, Some(planned), now, plan)?;
                 return Ok(Decided::Started(run));
             };
             let skipped = runs::to_word(RunState::Skipped)?;
@@ -366,7 +393,7 @@ impl DaemonStore {
             if runs::is_busy(db, job.settings.id.as_str())? {
                 return Ok(RunNow::Busy);
             }
-            let run = start(db, run, &job.settings, None, now, plan)?;
+            let run = start(db, run, &job, None, now, plan)?;
             Ok(RunNow::New(run))
         })
     }

@@ -16,6 +16,7 @@ use essorun_core::{
     address::ServerAddress,
     api::{CommandOutcome, Moment, Reply, Request, ServerStatus},
     command::{Answer, LockedCommand},
+    devices::Kind as MemberKind,
     id::Id,
     keys::{DeviceKeys, Signer},
 };
@@ -608,6 +609,11 @@ impl Work {
             });
             return Ok(());
         };
+        // The signed list says what the sender is. It was just checked that the
+        // sender is in it.
+        let mut devices = pairing.list.members().devices().iter();
+        let device = devices.find(|member| member.device.signer == from);
+        let kind = device.map_or(MemberKind::Phone, |member| member.kind);
         let daemon = daemon.clone();
         let send = self.send.clone();
         tokio::spawn(async move {
@@ -625,7 +631,7 @@ impl Work {
                         text: "manage project folders on the machine that owns them".into(),
                     })
                 }
-                request => daemon.handle(request).await,
+                request => daemon.handle(kind, request).await,
             };
             point("remote/request-done");
             done(&daemon, id.clone()).await;

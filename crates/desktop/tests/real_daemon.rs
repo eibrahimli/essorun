@@ -272,6 +272,7 @@ mod mac {
                     draft,
                     Local::id(),
                     NewSession {
+                        permission: None,
                         id: Id::random(),
                         project: "example".into(),
                         agent: "codex".into(),

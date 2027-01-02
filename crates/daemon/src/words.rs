@@ -7,6 +7,7 @@ use essorun_agent as agent;
 use essorun_core::{
     api::{AnswerChoice, Choice, JobSettings, Moment, PlanStep, Setting, ToolState, ToolStep},
     id::Id,
+    permission::Permission,
     schedule::shown,
 };
 use essorun_workspace::{harmless, quoted};
@@ -136,6 +137,14 @@ pub fn still_waiting(messages: &[String]) -> String {
             )
         }
     }
+}
+
+/// For the history, when the user changed what the agent may do.
+pub fn new_mode(permission: Permission) -> String {
+    format!(
+        "The permission mode is now \"{}\". It counts from the next message on.",
+        permission.name()
+    )
 }
 
 /// Stands between the answers to two messages.

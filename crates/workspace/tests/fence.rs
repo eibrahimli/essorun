@@ -97,6 +97,24 @@ async fn it_cannot_replace_the_git_file() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn setup_commands_cannot_change_mounts_or_create_user_namespaces() {
+    needs_fence!();
+    let (_temp, folder) = folder();
+    let place = Place::new(&folder);
+    let git = place.workspace.join(".git");
+    fs::write(&git, "gitdir: sample").unwrap();
+    well(
+        &place.fence(),
+        "command -v unshare && command -v umount &&
+         ! mv -T .git moved && ! umount .git && ! unshare --user true &&
+         test -f .git && test ! -e moved",
+    )
+    .await;
+    assert_eq!(fs::read(git).unwrap(), b"gitdir: sample");
+}
+
 #[tokio::test]
 async fn it_cannot_read_what_is_hidden() {
     needs_fence!();
@@ -728,14 +746,28 @@ async fn a_broken_fence_starts_nothing() {
     assert!(no_fence(run().run("touch started").await).contains("bubblewrap is missing"));
     for (script, reason) in [
         (
-            "echo 'bwrap: not allowed' >&2; exit 1",
+            "--version) echo 'bubblewrap 0.7.0'; exit;; esac; exit 1",
+            "bubblewrap 0.8 or newer",
+        ),
+        (
+            "--version) exec /bin/sleep 600;; esac; exit 1",
+            "Essorun could not check the version of bubblewrap",
+        ),
+        (
+            "--version) echo 'bubblewrap 0.8.0'; exit;; esac; echo 'bwrap: not allowed' >&2; exit 1",
             "bwrap: not allowed",
         ),
-        ("exit 0", "before it was ready"),
-        ("exit 7", "before it was ready"),
+        (
+            "--version) echo 'bubblewrap 0.8.0';; esac; exit 0",
+            "before it was ready",
+        ),
+        (
+            "--version) echo 'bubblewrap 0.8.0'; exit;; esac; exit 7",
+            "before it was ready",
+        ),
     ] {
         let file = programs.join("bwrap");
-        fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::write(&file, format!("#!/bin/sh\ncase \"$1\" in {script}\n")).unwrap();
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         fs::set_permissions(&file, mode).unwrap();
         assert!(no_fence(run().run("touch started").await).contains(reason));

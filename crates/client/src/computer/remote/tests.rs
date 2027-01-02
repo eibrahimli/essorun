@@ -182,6 +182,7 @@ impl Fixture {
             run: None,
             newest: entries,
             settings: Default::default(),
+            permission: None,
         };
         self.send(&key, EntryKind::Info, 1, &info).await;
         id

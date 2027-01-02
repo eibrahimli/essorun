@@ -299,7 +299,7 @@ and `new-server-key` work only for the server user or with `sudo`.
 Look whether your user can use `sudo` without a password. Run
 `sudo -k`, and then `sudo -n true`. It has to say that a password is needed.
 When it says nothing, every program of your user can become the administrator,
-also an agent in [YOLO](security.md#yolo).
+also an agent with [Full access](security.md#full-access).
 
 ### Start codes
 
