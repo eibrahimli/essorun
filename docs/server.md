@@ -228,6 +228,7 @@ If that connection breaks, it tries again after at most five seconds.
 It can send an offer when a connected device opens its slot. The device
 waits up to 15 seconds for the offer. If it leaves before then, the slot closes.
 Other waiting strangers cannot take an open slot or push out its invited connection.
+Each device can have up to eight unfinished pairings at a time.
 
 Up to three stranger connections that proved the start code keep their places.
 Signing in with the same key or the same recovery words does not end such a
