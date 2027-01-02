@@ -12,7 +12,7 @@ pub const COMPUTER_CONNECTIONS: usize = 32;
 pub const PHONE_CONNECTIONS: usize = 16;
 pub const UNKNOWN: usize = 16;
 pub const UNKNOWN_PER_ADDRESS: usize = 4;
-pub const UNKNOWN_PER_PRIVATE_PREFIX: usize = UNKNOWN - UNKNOWN_PER_ADDRESS;
+pub const UNKNOWN_PER_PREFIX: usize = UNKNOWN - UNKNOWN_PER_ADDRESS;
 /// Allow more than two missed heartbeats while letting a client that slept
 /// replace a dead socket before the normal idle timeout.
 pub const REPLACE_AFTER: Duration = essorun_connection::limits::IDLE.saturating_sub(
@@ -167,6 +167,29 @@ pub const CHANGE_WINDOW: Duration = Duration::from_secs(60);
 pub const LINK_ROWS: usize = 32;
 /// Match the number of links a core device sends in one catch-up batch.
 pub const CATCH_UP_LINKS: usize = 100;
+/// The service has 512 MiB. Large reads and writes can keep 128 MiB of
+/// bodies between them. Even if every remote worker is closing, small
+/// reads can keep under 43 MiB and tiny queued and writing frames under
+/// 66 MiB (49 frames per worker). Coalesced notices have their own cap.
+/// The rest is for up to four staged lists, live and proposed membership,
+/// TLS, SQLite and temporary copies made while handling one request.
+/// A signer can hold about 32 MiB, leaving room for another full body.
+pub const MEMBER_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const OUTGOING_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// One full forwarded command and one full reply page, including their framing.
+pub const OUTGOING_BYTES_PER_SIGNER: usize =
+    essorun_connection::limits::COMMAND + essorun_connection::limits::DATA + 8;
+pub const UNGUARDED_BODY_BYTES: usize = 64 * 1024;
+pub const UNGUARDED_OUTGOING_BYTES: usize = 2 * 1024;
+pub const LARGE_BODIES_PER_SIGNER: usize = 2;
+pub const LARGE_BODY_WAIT: Duration = Duration::from_secs(20);
+/// File pieces are 1 MiB before base64, and the CLI and daemon allow 1 MiB of
+/// message text before JSON escaping. Keep the existing wire allowance for
+/// any encoding that fits, up to 20 seconds plus 16 MiB and framing at
+/// 8 KiB/s (34 minutes 28.125 seconds). Smaller frames keep their shorter time.
+pub const LARGE_BODY_LIFE: Duration =
+    essorun_connection::limits::frame_time(essorun_connection::limits::COMMAND);
+pub const NEWS_MARKS_PER_PEER: usize = 2048;
 /// Give smaller control messages room alongside one large command.
 pub const CONTROL_BYTES: usize = essorun_connection::limits::COMMAND + 32 * 1024;
 /// Keep replies and route closures deliverable even when forwarding is full.
@@ -178,10 +201,13 @@ pub const WAITING_FRAMES: usize = 32;
 /// Limit outstanding commands from one device to one machine without storing
 /// their bodies. A machine that is off does not use up the places of others.
 pub const COMMANDS_PER_DEVICE: usize = 8;
-/// A live command must leave the server promptly.
-pub const COMMAND_LIFE: Duration = Duration::from_secs(30);
-/// Leave room for SQLite to write locked entries and its journal.
-pub const DISK_FLOOR: u64 = 24 * 1024 * 1024;
+/// A queued large frame or command must start writing within this time.
+/// A started frame gets its own transfer allowance at the same rate as a receive.
+pub const OUTGOING_WAIT: Duration = Duration::from_secs(30);
+/// Leave up to one GiB for the rest of the system, including on small disks.
+pub fn disk_floor(total: u64) -> u64 {
+    (total / 20).min(1024 * 1024 * 1024)
+}
 /// The WAL still needs physical space for new bytes and index pages.
 pub const WAL_ROOM: u64 = 1024 * 1024;
 /// Retry a listener after temporary resource exhaustion.
@@ -204,6 +230,8 @@ pub const COPY_WAL_LIMIT: u64 = 16 * 1024 * 1024;
 pub const DELETE_BATCH: usize = 1000;
 /// Large entries end a batch sooner.
 pub const DELETE_BYTES: u64 = 16 * 1024 * 1024;
+/// Keep all accepted notes, but bound notes for sessions we never saw.
+pub const UNSEEN_DELETIONS_PER_MACHINE: i64 = 10_000;
 pub const CLEANUP_PAUSE: Duration = Duration::from_millis(10);
 /// Retry a pending deletion once space or the checkpoint becomes available.
 pub const CLEANUP_RETRY: Duration = Duration::from_secs(1);

@@ -89,6 +89,45 @@ fn offer() -> (Id, Vec<u8>) {
 }
 
 #[test]
+fn a_command_refused_for_outgoing_space_has_no_route() {
+    use essorun_core::{
+        api::{Moment, Request},
+        command::Command,
+    };
+
+    let (_folder, mut service, [owner, machine, ..], keys, list) = setup();
+    let (writer, _) = service.accept(group(1)).unwrap();
+    let (out, _machine_reply) = Outbox::recorded_with_room(0);
+    let Access::Machine(to) = service.attach(writer, machine, out).unwrap() else {
+        panic!("the machine is listed");
+    };
+    let head = service.head();
+    service.peers.get_mut(&writer).unwrap().confirmed = head;
+    let (device, _) = service.accept(group(2)).unwrap();
+    let (out, mut reply) = Outbox::recorded();
+    service.attach(device, owner, out).unwrap();
+    let order = Command {
+        id: Id::random(),
+        from: owner,
+        to,
+        sent: Moment::now(),
+        lifetime_seconds: 60,
+        request: Request::Say {
+            queue: false,
+            id: Id::random(),
+            session: Id::random(),
+            text: "a".repeat(limits::UNGUARDED_OUTGOING_BYTES),
+            files: Vec::new(),
+        },
+    };
+    let locked = order.lock(&keys.signing, &list).unwrap().to_bytes();
+    assert!(service.handle(device, Frame::new(Kind::Command, locked)));
+    assert_eq!(reply(), Some(Frame::problem(Problem::Busy)));
+    assert!(service.routes.is_empty());
+    assert!(service.peers.contains_key(&writer));
+}
+
+#[test]
 fn first_hello_socket_budget_leaves_room_for_the_database() {
     let first = limits::FIRST_MESSAGES + limits::FIRST_RECENT;
     let tcp = first
@@ -426,6 +465,22 @@ fn v6_groups_and_mapped_v4_share_only_stranger_limits() {
         service.attach(id, signer, out).unwrap();
     }
     assert_eq!(service.peers.len(), 18);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_login_reserves_four_places_outside_one_global_v6_network() {
+    let (_folder, mut service, ..) = setup();
+    for subnet in 0..4 {
+        let address = format!("2001:db8:1:{subnet}::1").parse().unwrap();
+        for _ in 0..4 {
+            let _ = service.accept(address);
+        }
+    }
+    assert_eq!(service.sockets.len(), 12);
+    for _ in 0..4 {
+        assert!(service.accept("2001:db8:2::1".parse().unwrap()).is_some());
+    }
+    assert_eq!(service.sockets.len(), 16);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1272,8 +1327,7 @@ mod login_and_admission {
         let held = service.sockets.len();
         assert_eq!(
             held,
-            (usize::from(addresses) * limits::UNKNOWN_PER_ADDRESS)
-                .min(limits::UNKNOWN_PER_PRIVATE_PREFIX)
+            (usize::from(addresses) * limits::UNKNOWN_PER_ADDRESS).min(limits::UNKNOWN_PER_PREFIX)
         );
         let (id, close, reply, _) = attempted(&mut service, ula(1), owner)
             .expect("a cold computer can connect from a different private IPv6 address");

@@ -336,6 +336,63 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         state: State,
         reply_by: Option<Instant>,
     ) -> Result<Frame, Error> {
+        let (kind, body_size) = self.read_header(state, reply_by).await?;
+        if self.body.len() != body_size {
+            self.body = vec![0; body_size];
+        }
+        let frame_by = self.body_deadline(body_size);
+        fill(
+            &mut self.stream,
+            &mut self.body,
+            &mut self.body_read,
+            &mut self.progress,
+            limits::PROGRESS,
+            reply_by.filter(|_| !kind.is_reply()),
+            frame_by,
+        )
+        .await?;
+        let body = std::mem::take(&mut self.body);
+        Ok(self.finish(kind, body))
+    }
+
+    /// Reserve room after validating the header and before allocating the body.
+    /// Discard this reader if the read is cancelled or fails.
+    pub async fn read_guarded<P>(
+        &mut self,
+        state: State,
+        cap: std::time::Duration,
+        reserve: impl AsyncFnOnce(usize) -> Result<Option<P>, Error>,
+    ) -> Result<(Frame, Option<P>), Error> {
+        let (kind, body_size) = self.read_header(state, None).await?;
+        let permit = reserve(body_size).await?;
+        let frame_by = if permit.is_some() {
+            // Time waiting for room does not count as a gap between body bytes.
+            self.progress = Instant::now();
+            let size_time = Self::body_time(body_size);
+            Some(self.progress + cap.min(size_time))
+        } else {
+            self.body_deadline(body_size)
+        };
+        // Keep the body in this future so cancellation releases it with the permit.
+        let mut body = vec![0; body_size];
+        fill(
+            &mut self.stream,
+            &mut body,
+            &mut 0,
+            &mut self.progress,
+            limits::PROGRESS,
+            None,
+            frame_by,
+        )
+        .await?;
+        Ok((self.finish(kind, body), permit))
+    }
+
+    async fn read_header(
+        &mut self,
+        state: State,
+        reply_by: Option<Instant>,
+    ) -> Result<(Kind, usize), Error> {
         if self.frame_timeout && self.header_read == 0 {
             fill(
                 &mut self.stream,
@@ -379,29 +436,23 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         if body_size > kind.body_limit() {
             return Err(Error::Invalid);
         }
-        if self.body.len() != body_size {
-            self.body = vec![0; body_size];
-        }
-        fill(
-            &mut self.stream,
-            &mut self.body,
-            &mut self.body_read,
-            &mut self.progress,
-            limits::PROGRESS,
-            reply_by.filter(|_| !kind.is_reply()),
-            self.frame_started.map(|start| {
-                start
-                    + limits::PROGRESS
-                    + std::time::Duration::from_millis(
-                        (size as u64 * 1000).div_ceil(limits::FRAME_BYTES_PER_SECOND),
-                    )
-            }),
-        )
-        .await?;
+        Ok((kind, body_size))
+    }
+
+    fn body_time(body_size: usize) -> std::time::Duration {
+        limits::frame_time(body_size + 1)
+    }
+
+    fn body_deadline(&self, body_size: usize) -> Option<Instant> {
+        self.frame_started
+            .map(|start| start + Self::body_time(body_size))
+    }
+
+    fn finish(&mut self, kind: Kind, body: Vec<u8>) -> Frame {
         self.header_read = 0;
         self.body_read = 0;
         self.frame_started = None;
-        Ok(Frame::new(kind, std::mem::take(&mut self.body)))
+        Frame::new(kind, body)
     }
 }
 

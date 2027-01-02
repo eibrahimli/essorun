@@ -44,7 +44,10 @@ impl Service {
                 | Kind::WordsState
         );
         match self.request(peer, signer, &access, setup, frame) {
-            Ok(Some(reply)) => self.enqueue(peer, reply, bulk),
+            Ok(Some(reply)) => {
+                let retryable_reply = reply.kind == Kind::Data;
+                self.enqueue(peer, reply, bulk, retryable_reply)
+            }
             Ok(None) => self.peers.contains_key(&peer),
             Err(problem) => {
                 if matches!(problem, Problem::DiskFull | Problem::Storage) {
@@ -572,9 +575,23 @@ impl Service {
             return Err(Problem::ListChanged);
         }
         let device = route.device;
+        let delivered = match self.peers.get(&device) {
+            Some(peer) => match peer.out.send(Frame::new(Kind::ForwardAnswer, body), false) {
+                Ok(()) => true,
+                Err(SendError::SharedFull) => return Err(Problem::Busy),
+                Err(SendError::PeerFull) => {
+                    self.cut_slow_reader(device);
+                    false
+                }
+            },
+            None => false,
+        };
         self.routes.remove(&token);
-        self.send(device, Frame::new(Kind::ForwardAnswer, body));
-        Ok(())
+        if delivered {
+            Ok(())
+        } else {
+            Err(Problem::Missing)
+        }
     }
 
     fn delete(&mut self, machine: &Id, session: &Id) -> Result<(), Problem> {

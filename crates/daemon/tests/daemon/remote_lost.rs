@@ -693,6 +693,49 @@ async fn a_deletion_stays_noted_until_the_server_did_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_deletion_leaves_other_copies_and_deletions_running() {
+    let mut s = setup().await;
+    let machine = s.device.pair(&s.socket, &s.address).await;
+    let a = s.machine.start_session("First saved copy");
+    let b = s.machine.start_session("Second saved copy");
+    for id in [&a, &b] {
+        s.machine.wait_for(id, SessionState::Ready);
+        copied(&mut s, &machine, id).await;
+    }
+    let [blocked, other] = if a < b { [a, b] } else { [b, a] };
+    s.relay.busy_for_deletion(blocked.clone());
+    let logins = s.relay.count(Kind::Proof);
+    for session in [blocked.clone(), other.clone()] {
+        let reply = s.machine.ask(Request::Delete {
+            session,
+            anyway: true,
+        });
+        assert!(matches!(reply, Reply::Done | Reply::DeletedExceptAgentCopy));
+    }
+    let fresh = s.machine.start_session("Copy while one deletion waits");
+    s.machine.wait_for(&fresh, SessionState::Ready);
+    copied(&mut s, &machine, &fresh).await;
+    let place = [machine.as_str().as_bytes(), other.as_str().as_bytes()].concat();
+    until("the other copy is deleted", async || {
+        frame(&mut s.device.client, Kind::SessionState, place.clone()).await
+            == Frame::problem(Problem::Deleted)
+    })
+    .await;
+    until("the busy deletion is retried", async || {
+        s.relay.busy_deletion_times().len() >= 2
+    })
+    .await;
+    let attempts = s.relay.busy_deletion_times();
+    assert!(attempts[1].duration_since(attempts[0]) >= Duration::from_secs(5));
+    assert_eq!(s.relay.count(Kind::Proof), logins);
+    let status = status(&s.socket).await;
+    assert_eq!(status["server"]["connected"], true);
+    assert_eq!(status["server"]["pending"], 1);
+    assert!(status["warnings"].to_string().contains("server is busy"));
+    assert!(s.device.session_info(&machine, &blocked).await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_daemon_looks_at_all_sessions_only_once() {
     let mut s = setup().await;
     let daemon = s.device.pair(&s.socket, &s.address).await;

@@ -55,9 +55,15 @@ pub(super) fn wide_group(group: IpAddr) -> IpAddr {
 }
 
 pub(super) fn network_group(group: IpAddr) -> IpAddr {
-    global_prefix(group).map_or(group, |ip| {
-        Ipv6Addr::from(u128::from(ip) & (u128::MAX << 80)).into()
-    })
+    global_network(group).map_or(group, IpAddr::V6)
+}
+
+fn global_network(group: IpAddr) -> Option<Ipv6Addr> {
+    global_prefix(group).map(|ip| Ipv6Addr::from(u128::from(ip) & (u128::MAX << 80)))
+}
+
+fn shared_prefix(group: IpAddr) -> Option<Ipv6Addr> {
+    local_prefix(group).or_else(|| global_network(group))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,7 +123,7 @@ pub(super) fn place(
         Pool::Stranger => (
             limits::UNKNOWN,
             limits::UNKNOWN_PER_ADDRESS,
-            local_prefix(group),
+            shared_prefix(group),
         ),
         Pool::NoDoor(false) => (limits::NO_DOOR, limits::NO_DOOR_PER_GROUP, None),
         Pool::NoDoor(true) => (
@@ -127,7 +133,8 @@ pub(super) fn place(
         ),
         _ => (limits::RECENT, limits::UNKNOWN_PER_ADDRESS, None),
     };
-    let in_prefix = |socket: &Socket| prefix.is_some_and(|p| local_prefix(socket.group) == Some(p));
+    let in_prefix =
+        |socket: &Socket| prefix.is_some_and(|p| shared_prefix(socket.group) == Some(p));
     let mut prefix_count = 0;
     for (&id, socket) in sockets {
         if replacing == Some(id) || !pool.same_pool(socket.pool) {
@@ -141,9 +148,8 @@ pub(super) fn place(
     let incoming = groups.get(&group).copied().unwrap_or(0);
     let group_full = incoming >= group_budget;
     let recent_full = recent >= limits::RECENT_PER_SIGNER;
-    // Give each private IPv6 address its own group. Even with many aliases
-    // in one /64, that network must leave shared places for other networks.
-    let prefix_full = prefix_count >= limits::UNKNOWN_PER_PRIVATE_PREFIX;
+    // A private /64 or global /48 must leave places for other networks.
+    let prefix_full = prefix_count >= limits::UNKNOWN_PER_PREFIX;
     if !group_full && !recent_full && !prefix_full && total < ceiling {
         return Some(None);
     }

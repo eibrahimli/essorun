@@ -77,11 +77,17 @@ const STEPS: &[&str] = &[
         revision INTEGER NOT NULL CHECK (revision > 0)
     ) STRICT;
     ",
+    // Older notes cannot say whether the server once had a copy. Keep them.
+    "
+    ALTER TABLE deleted ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX deleted_unseen ON deleted(machine) WHERE unseen = 1;
+    ",
 ];
 
 pub(crate) struct Db {
     db: Connection,
     folder: PathBuf,
+    cleanup_pending: bool,
 }
 
 fn io_error(error: Error) -> io::Error {
@@ -189,6 +195,7 @@ impl Db {
         let this = Self {
             db,
             folder: folder.into(),
+            cleanup_pending: true,
         };
         this.prepare_reserve();
         this.private_key()?;
@@ -408,10 +415,18 @@ impl Db {
         })
     }
 
-    #[allow(clippy::useless_conversion)]
     fn free(&self) -> Option<u64> {
+        self.disk_space().map(|(free, _)| free)
+    }
+
+    #[allow(clippy::useless_conversion)]
+    fn disk_space(&self) -> Option<(u64, u64)> {
         let disk = nix::sys::statvfs::statvfs(&self.folder).ok()?;
-        Some(u64::from(disk.fragment_size()).saturating_mul(u64::from(disk.blocks_available())))
+        let block = u64::from(disk.fragment_size());
+        Some((
+            block.saturating_mul(u64::from(disk.blocks_available())),
+            block.saturating_mul(u64::from(disk.blocks())),
+        ))
     }
 
     fn reserve_path(&self) -> PathBuf {
@@ -421,9 +436,11 @@ impl Db {
     fn prepare_reserve(&self) {
         let path = self.reserve_path();
         let left = fs::metadata(&path).map_or(0, |file| file.len());
-        if left == limits::DISK_RESERVE
-            || self.free().unwrap_or(0) < limits::DISK_FLOOR + limits::DISK_RESERVE
-        {
+        if left == limits::DISK_RESERVE {
+            return;
+        }
+        let (free, total) = self.disk_space().unwrap_or_default();
+        if free < limits::disk_floor(total) + limits::DISK_RESERVE {
             return;
         }
         let result = (|| -> io::Result<()> {
@@ -488,7 +505,8 @@ impl Db {
     fn room_for_copy(&self, bytes: usize) -> Result<(), Problem> {
         let wal = self.room_in_wal(bytes, limits::COPY_WAL_LIMIT)?;
         // Until a checkpoint succeeds these bytes can occupy both files.
-        let disk = self.free().unwrap_or(0).saturating_sub(wal);
+        let (free, total) = self.disk_space().unwrap_or_default();
+        let disk = free.saturating_sub(wal);
         let pragma = |name| {
             self.db
                 .pragma_query_value(None, name, |row| row.get::<_, i64>(0))
@@ -496,8 +514,12 @@ impl Db {
                 .and_then(|value| u64::try_from(value).map_err(|_| Problem::Storage))
         };
         let reusable = pragma("freelist_count")?.saturating_mul(pragma("page_size")?);
-        if disk.saturating_add(reusable) < limits::DISK_FLOOR
-            || disk < (bytes as u64).saturating_add(limits::WAL_ROOM)
+        let bytes = bytes as u64;
+        if disk
+            .saturating_sub(limits::disk_floor(total))
+            .saturating_add(reusable)
+            < bytes
+            || disk < bytes.saturating_add(limits::WAL_ROOM)
         {
             return Err(Problem::DiskFull);
         }
@@ -931,25 +953,43 @@ impl Db {
             return Ok(false);
         }
         self.room_in_wal(0, limits::COPY_WAL_LIMIT + limits::WAL_ROOM)?;
-        self.change(false, |tx| {
-            tx.execute(
-                "INSERT INTO deleted VALUES (?1, ?2)",
-                params![machine.as_str(), session.as_str()],
-            )?;
-            tx.query_row(
+        let saved = self.change(false, |tx| {
+            let copied: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sessions WHERE machine = ?1 AND session = ?2)",
                 params![machine.as_str(), session.as_str()],
                 |row| row.get(0),
-            )
-        })
+            )?;
+            if !copied
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM deleted WHERE machine = ?1 AND unseen = 1
+                     LIMIT 1 OFFSET ?2)",
+                    params![machine.as_str(), limits::UNSEEN_DELETIONS_PER_MACHINE - 1],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Ok(None);
+            }
+            tx.execute(
+                "INSERT INTO deleted (machine, session, unseen) VALUES (?1, ?2, ?3)",
+                params![machine.as_str(), session.as_str(), !copied],
+            )?;
+            Ok(Some(copied))
+        })?;
+        let copied = saved.ok_or(Problem::Busy)?;
+        self.cleanup_pending |= copied;
+        Ok(copied)
     }
 
     pub fn clean_up(&mut self) -> Result<bool, Problem> {
+        if !self.cleanup_pending {
+            return Ok(false);
+        }
         let place: Option<(String, String)> = self.db.query_row(
             "SELECT machine, session FROM sessions JOIN deleted USING (machine, session) LIMIT 1",
             [], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional().map_err(problem)?;
         let Some((machine, session)) = place else {
+            self.cleanup_pending = false;
             return Ok(false);
         };
         self.room_in_wal(0, limits::COPY_WAL_LIMIT)?;
@@ -1139,6 +1179,62 @@ fn history_budget_reserves_the_final_page_and_the_reader_link_count() {
         check_history_budget(bytes, links + 1),
         Err(Problem::MembershipFull)
     );
+}
+
+#[test]
+fn idle_cleanup_does_not_query_the_database_again() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut db = Db::open(folder.path()).unwrap();
+    assert_eq!(db.clean_up(), Ok(false));
+    db.db.execute("DROP TABLE deleted", []).unwrap();
+    assert_eq!(db.clean_up(), Ok(false));
+}
+
+#[test]
+fn copy_disk_floor_scales_with_the_filesystem() {
+    const MIB: u64 = 1024 * 1024;
+    assert_eq!(limits::disk_floor(40 * 1024 * MIB), 1024 * MIB);
+    assert_eq!(limits::disk_floor(128 * MIB), 128 * MIB / 20);
+}
+
+#[test]
+fn unrecorded_deletions_have_a_limit_but_saved_copies_can_still_be_deleted() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut db = Db::open(folder.path()).unwrap();
+    let machine = Id::random();
+    let saved = Id::random();
+    let new = Id::random();
+    let first = Id::random();
+    let tx = db.db.transaction().unwrap();
+    {
+        let mut insert = tx
+            .prepare("INSERT INTO deleted (machine, session, unseen) VALUES (?1, ?2, 1)")
+            .unwrap();
+        insert
+            .execute(params![machine.as_str(), first.as_str()])
+            .unwrap();
+        for _ in 1..limits::UNSEEN_DELETIONS_PER_MACHINE {
+            insert
+                .execute(params![machine.as_str(), Id::random().as_str()])
+                .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    assert_eq!(db.clean_up(), Ok(false));
+    assert_eq!(db.delete(&machine, &first), Ok(false));
+    assert_eq!(db.delete(&machine, &new), Err(Problem::Busy));
+    assert!(!db.deleted(&machine, &new).unwrap());
+    db.db
+        .execute(
+            "INSERT INTO sessions(machine, session) VALUES (?1, ?2)",
+            params![machine.as_str(), saved.as_str()],
+        )
+        .unwrap();
+    assert_eq!(db.delete(&machine, &saved), Ok(true));
+    assert_eq!(db.clean_up(), Ok(true));
+    assert_eq!(db.clean_up(), Ok(false));
+    assert!(db.deleted(&machine, &saved).unwrap());
+    assert_eq!(db.delete(&Id::random(), &new), Ok(false));
 }
 
 #[cfg(test)]

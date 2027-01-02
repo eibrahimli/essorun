@@ -24,6 +24,8 @@ struct Faults {
     cut: AtomicU8,
     /// The server has no space for this message of the machine.
     full: AtomicU8,
+    busy_deletion: Mutex<Option<Id>>,
+    busy_deletion_times: Mutex<Vec<std::time::Instant>>,
     /// The server shows a list that a newer version made.
     newer_list: AtomicBool,
     quiet_members: AtomicBool,
@@ -86,6 +88,14 @@ impl Relay {
     pub fn full_for(&self, kind: Option<Kind>) {
         let kind = kind.map_or(0, |kind| kind as u8);
         self.faults.full.store(kind, Ordering::SeqCst);
+    }
+
+    pub fn busy_for_deletion(&self, id: Id) {
+        *self.faults.busy_deletion.lock().unwrap() = Some(id);
+    }
+
+    pub fn busy_deletion_times(&self) -> Vec<std::time::Instant> {
+        self.faults.busy_deletion_times.lock().unwrap().clone()
     }
 
     pub fn show_newer_list(&self, newer: bool) {
@@ -172,6 +182,23 @@ impl Faults {
             .compare_exchange(frame[4], 0, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
+
+    fn deletion_is_busy(&self, frame: &[u8]) -> bool {
+        let busy = frame[4] == Kind::Delete as u8
+            && self
+                .busy_deletion
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|id| id.as_str().as_bytes() == &frame[5..]);
+        if busy {
+            self.busy_deletion_times
+                .lock()
+                .unwrap()
+                .push(std::time::Instant::now());
+        }
+        busy
+    }
 }
 
 async fn from_machine(
@@ -192,6 +219,9 @@ async fn from_machine(
         } else if faults.closed.load(Ordering::SeqCst) == frame[4] {
             let closed = [0, 0, 0, 2, Kind::Error as u8, Problem::Closed as u8];
             back.lock().await.write_all(&closed).await?;
+        } else if faults.deletion_is_busy(&frame) {
+            let busy = [0, 0, 0, 2, Kind::Error as u8, Problem::Busy as u8];
+            back.lock().await.write_all(&busy).await?;
         } else if faults.full.load(Ordering::SeqCst) == frame[4] {
             let full = [0, 0, 0, 2, Kind::Error as u8, Problem::DiskFull as u8];
             back.lock().await.write_all(&full).await?;

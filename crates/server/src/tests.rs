@@ -1880,7 +1880,7 @@ async fn full_disk_in_child() {
     let free = statvfs("/tmp").unwrap();
     #[allow(clippy::useless_conversion)]
     let free = u64::from(free.blocks_available()) * free.fragment_size();
-    assert!(free < crate::limits::DISK_FLOOR);
+    assert!(free < crate::limits::disk_floor(blocks * block));
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let answer = ask(&mut writer, Kind::Entry, entry.clone()).await;

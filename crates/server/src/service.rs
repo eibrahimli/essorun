@@ -39,7 +39,7 @@ use crate::{
     db::Db,
     limits,
     locked::{Identity, UsedDoors},
-    peers::Outbox,
+    peers::{FrameMemory, Outbox, SendError},
 };
 
 pub(crate) use first::FirstPlace;
@@ -166,6 +166,7 @@ struct Approval {
 }
 
 pub(crate) struct Service {
+    pub(crate) frame_memory: Arc<FrameMemory>,
     db: Db,
     members: Option<ServerState>,
     restoring: bool,
@@ -191,6 +192,7 @@ impl Service {
         let (members, restoring) = db.load()?;
         let (door, _) = watch::channel(db.door()?);
         Ok(Self {
+            frame_memory: Arc::new(FrameMemory::new()),
             db,
             members,
             restoring,
@@ -914,24 +916,35 @@ impl Service {
         }
     }
 
+    // Pairing uses false to move on to another peer. Close the connection
+    // if this frame could not be queued.
     fn send(&mut self, id: u64, frame: Frame) -> bool {
-        self.enqueue(id, frame, false)
+        self.enqueue(id, frame, false, false)
     }
 
-    fn enqueue(&mut self, id: u64, frame: Frame, bulk: bool) -> bool {
+    fn enqueue(&mut self, id: u64, frame: Frame, bulk: bool, retryable_reply: bool) -> bool {
         let Some(peer) = self.peers.get(&id) else {
             return false;
         };
-        if peer.out.send(frame, bulk).is_ok() {
-            return true;
+        match peer.out.send(frame, bulk) {
+            Ok(()) => true,
+            Err(SendError::SharedFull) if retryable_reply => {
+                self.send(id, Frame::problem(Problem::Busy))
+            }
+            Err(_) => {
+                self.cut_slow_reader(id);
+                false
+            }
         }
-        if peer.access.known() {
+    }
+
+    fn cut_slow_reader(&mut self, id: u64) {
+        if self.peers[&id].access.known() {
             crate::log(format_args!("Peer could not receive messages in time."));
             self.cut(id);
         } else {
             self.displace(id);
         }
-        false
     }
 
     fn broadcast(&mut self, frame: Frame, allow: impl Fn(&Access) -> bool) {
@@ -957,7 +970,10 @@ impl Service {
         let expired: Vec<_> = self
             .peers
             .iter()
-            .filter(|&(&id, peer)| !peer.access.known() && now >= self.stranger_until(id, peer))
+            .filter(|&(&id, peer)| {
+                peer.out.expired(now)
+                    || (!peer.access.known() && now >= self.stranger_until(id, peer))
+            })
             .map(|(&id, _)| id)
             .collect();
         for id in expired {
@@ -1243,10 +1259,45 @@ mod tests {
     use super::*;
     use essorun_core::{
         devices::{DeviceList, Known},
-        keys::DeviceKeys,
+        keys::{DeviceKeys, SigningKey},
         name::Name,
         recovery::RecoveryKey,
     };
+
+    #[test]
+    fn a_full_shared_queue_only_answers_busy_in_place_of_a_retryable_reply() {
+        let area = tempfile::tempdir().unwrap();
+        let mut service = Service::load(Db::open(area.path()).unwrap()).unwrap();
+        let (id, _) = service.accept([10, 0, 0, 1].into()).unwrap();
+        let (out, mut reply) = Outbox::recorded_with_room(0);
+        service
+            .attach(id, SigningKey::random().signer(), out)
+            .unwrap();
+        let page = Frame::new(Kind::Data, vec![0; limits::UNGUARDED_OUTGOING_BYTES]);
+        assert!(service.enqueue(id, page.clone(), true, true));
+        assert_eq!(reply(), Some(Frame::problem(Problem::Busy)));
+        assert!(service.peers.contains_key(&id));
+
+        assert!(!service.send(id, page));
+        assert!(!service.peers.contains_key(&id));
+        assert_eq!(reply(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_closes_a_peer_whose_queued_frame_never_started() {
+        let area = tempfile::tempdir().unwrap();
+        let mut service = Service::load(Db::open(area.path()).unwrap()).unwrap();
+        let (id, _) = service.accept([10, 0, 0, 1].into()).unwrap();
+        let (out, _reply) = Outbox::recorded();
+        service
+            .attach(id, SigningKey::random().signer(), out)
+            .unwrap();
+        let page = Frame::new(Kind::Data, vec![0; limits::UNGUARDED_OUTGOING_BYTES]);
+        assert!(service.send(id, page));
+        tokio::time::advance(limits::OUTGOING_WAIT).await;
+        service.maintain().unwrap();
+        assert!(!service.peers.contains_key(&id));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_word_key_is_a_stranger_even_after_verification() {
