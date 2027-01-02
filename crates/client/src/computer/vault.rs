@@ -11,7 +11,11 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use essorun_core::{
-    address::ServerAddress, devices::DeviceList, id::Id, keys::DeviceKeys, members::Change,
+    address::ServerAddress,
+    devices::{COMPUTER_KEYS, DeviceList},
+    id::Id,
+    keys::DeviceKeys,
+    members::Change,
 };
 use nix::{
     fcntl::{Flock, FlockArg, OFlag},
@@ -408,7 +412,7 @@ impl Vault {
     }
 
     fn check_revision(&self) -> Result<(), Error> {
-        let actual = match private_file(&self.folder.join("computer.locked"), false) {
+        let actual = match private_file(&self.folder.join(COMPUTER_KEYS), false) {
             Ok(mut file) => {
                 let mut header = [0; HEADER.len() + 24];
                 file.read_exact(&mut header)?;
@@ -429,7 +433,7 @@ impl Vault {
         if self.check_revision().is_ok() {
             return Ok(());
         }
-        match private_file(&self.folder.join("computer.locked"), false) {
+        match private_file(&self.folder.join(COMPUTER_KEYS), false) {
             Ok(file) => {
                 let key = match &self.key {
                     Some(key) => key.clone(),
@@ -493,7 +497,7 @@ impl Vault {
         file.write_all(&nonce)?;
         file.write_all(&text)?;
         file.as_file().sync_all()?;
-        file.persist(self.folder.join("computer.locked"))
+        file.persist(self.folder.join(COMPUTER_KEYS))
             .map_err(|error| error.error)?;
         self.state = next;
         self.revision = Some(nonce);

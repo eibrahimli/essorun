@@ -333,7 +333,7 @@ fn a_sandbox_that_was_just_starting_is_ended() {
     let (bin, wait) = (machine.programs_first(), machine.home().join("wait"));
     std::fs::create_dir(&bin).unwrap();
     let script = format!(
-        "#!/bin/sh\nif [ -e '{0}' ]; then echo $$ > '{0}.pid'; while :; do sleep 1; done; fi\n\
+        "#!/bin/sh\nif [ \"$1\" != --version ] && [ -e '{0}' ]; then echo $$ > '{0}.pid'; while :; do sleep 1; done; fi\n\
          PATH=${{PATH#*:}}\nexec bwrap \"$@\"\n",
         wait.display()
     );

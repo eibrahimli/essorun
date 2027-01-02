@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use essorun_core::{
     api::{Item, Moment, NewSession, ProjectSettings, SessionInfo, SessionState},
     id::Id,
+    permission::{self, Permission},
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -18,6 +19,8 @@ pub struct Planned {
     pub title: String,
     pub branch: String,
     pub workspace: PathBuf,
+    /// A phone asks for it, and so for its permission mode.
+    pub by_phone: bool,
 }
 
 /// How [`DaemonStore::start`] ended.
@@ -45,6 +48,8 @@ pub struct Details {
     /// The user wants it deleted, also when work could be lost.
     pub delete_anyway: bool,
     pub deleting: bool,
+    /// A phone chose the permission mode.
+    pub permission_by_phone: bool,
 }
 
 const COLUMNS: &str = "id, project, agent, title, state, archived, created, changed, branch, \
@@ -53,13 +58,14 @@ const COLUMNS: &str = "id, project, agent, title, state, archived, created, chan
         AND state IN ('sending', 'done', 'unknown')), \
      deleting, (SELECT id FROM runs WHERE session = sessions.key), new_worktree, project_settings,
      (SELECT count(*) FROM messages WHERE session = sessions.key
-        AND queued_at IS NOT NULL AND state = 'waiting'), queue_paused, queue_version";
+        AND queued_at IS NOT NULL AND state = 'waiting'), queue_paused, queue_version, permission, permission_by_phone";
 
 /// SQLite and our own words can both be wrong, so there are two kinds of errors.
 fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
     let (id, state): (String, String) = (row.get(0)?, row.get(4)?);
     let (workspace, settings): (String, String) = (row.get(9)?, row.get(11)?);
-    let (project, agent, title) = (row.get(1)?, row.get(2)?, row.get(3)?);
+    let (project, title) = (row.get(1)?, row.get(3)?);
+    let agent: String = row.get(2)?;
     let (archived, created, changed) = (row.get(5)?, row.get(6)?, row.get(7)?);
     let (branch, newest) = (row.get(8)?, row.get(10)?);
     let (start_commit, conversation) = (row.get(12)?, row.get(13)?);
@@ -72,7 +78,14 @@ fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
         paused: row.get(20)?,
         version: to_number(row.get(21)?),
     };
+    let permission: Option<String> = row.get(22)?;
+    let permission_by_phone = row.get(23)?;
     let build = || {
+        let permission = match permission {
+            // An unknown word must never become a mode that the user did not choose.
+            Some(word) => Permission::from_word(&word).ok_or(Error::Unreadable)?,
+            None => permission::usual(&agent),
+        };
         Ok(Details {
             info: SessionInfo {
                 id: to_id(id)?,
@@ -90,6 +103,7 @@ fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
                 newest: to_number(newest),
                 settings: from_json(&settings)?,
                 queue,
+                permission: Some(permission),
             },
             project: from_json(&project_settings)?,
             start_commit,
@@ -97,6 +111,7 @@ fn read_details(row: &Row<'_>) -> rusqlite::Result<Result<Details>> {
             talked,
             delete_anyway: deleting >= 2,
             deleting: deleting != 0,
+            permission_by_phone,
         })
     };
     Ok(build())
@@ -138,9 +153,10 @@ pub(super) fn insert(
 ) -> Result<i64> {
     db.execute(
         "INSERT INTO sessions (id, project, agent, title, state, created, changed,
-            branch, workspace, settings, new_worktree, project_settings)
+            branch, workspace, settings, new_worktree, project_settings,
+            permission, permission_by_phone)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10,
-             (SELECT settings FROM projects WHERE name = ?2))",
+             (SELECT settings FROM projects WHERE name = ?2), ?11, ?12)",
         params![
             new.id.as_str(),
             new.project,
@@ -152,6 +168,8 @@ pub(super) fn insert(
             planned.workspace.to_str().ok_or(Error::Unreadable)?,
             to_json(&new.settings)?,
             new.new_worktree,
+            new.mode().word(),
+            planned.by_phone,
         ],
     )?;
     let key = db.last_insert_rowid();
@@ -296,6 +314,26 @@ impl DaemonStore {
             let sql = "UPDATE sessions SET settings = ?, changed = ? WHERE key = ?";
             db.execute(sql, params![to_json(&settings)?, at.0, key])?;
             Ok(())
+        })
+    }
+
+    /// What the agent may do from its next message on. `by_phone`: a phone chose it.
+    /// The history gets these pieces together with it.
+    pub fn set_permission(
+        &mut self,
+        session: &Id,
+        permission: Permission,
+        by_phone: bool,
+        items: &[Item],
+        at: Moment,
+    ) -> Result<SessionInfo> {
+        self.change(Safety::OnDisk, |db| {
+            let key = known_key(db, session)?;
+            history::append(db, key, items, at)?;
+            let sql = "UPDATE sessions SET permission = ?, permission_by_phone = ?, changed = ?
+                WHERE key = ?";
+            db.execute(sql, params![permission.word(), by_phone, at.0, key])?;
+            info(db, key)
         })
     }
 

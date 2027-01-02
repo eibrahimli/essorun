@@ -29,10 +29,6 @@ use tokio::{
 
 use crate::{AgentCommand, Error, Result, clean_environment};
 
-#[cfg(not(target_os = "linux"))]
-#[path = "../../workspace/src/fence/query.rs"]
-mod query;
-
 const MARK: &str = "ESSORUN_AGENT";
 
 /// A word that no other start has.
@@ -164,6 +160,7 @@ impl Running {
             .process_group(0)
             .spawn()
             .map_err(Error::Start)?;
+        let mark = format!("{MARK}={mark}");
         let pid = child.id().and_then(|pid| i32::try_from(pid).ok());
         let (Some(pid), Some(stdin), Some(stdout), Some(stderr)) = (
             pid,
@@ -190,9 +187,8 @@ impl Running {
             started: started(pid),
             child,
             seen: BTreeMap::new(),
-            // The program is still loading, so it has not started anything yet.
-            cage: cage::Cage::around(pid),
-            mark: format!("{MARK}={mark}"),
+            cage: cage::Cage::around(pid, &mark),
+            mark,
             stderr: tail,
             reader,
             stopped: false,
@@ -387,7 +383,11 @@ mod cage {
     impl Cage {
         /// Works only in a part of the control groups that belongs to us, for
         /// example in a systemd service of the user.
-        pub fn around(pid: i32) -> Option<Self> {
+        pub fn around(pid: i32, mark: &str) -> Option<Self> {
+            #[cfg(debug_assertions)]
+            if std::env::var_os("ESSORUN_TEST_NO_AGENT_CGROUP").is_some() {
+                return None;
+            }
             let own = fs::read_to_string("/proc/self/cgroup").ok()?;
             let own = own.lines().find_map(|line| line.strip_prefix("0::/"))?;
             let folder = PathBuf::from("/sys/fs/cgroup")
@@ -397,8 +397,41 @@ mod cage {
             let _ = fs::remove_dir(&folder);
             fs::create_dir(&folder).ok()?;
             let cage = Self(folder);
-            fs::write(cage.0.join("cgroup.procs"), pid.to_string()).ok()?;
-            Some(cage)
+            cage.take(pid).ok()?;
+            cage.gather(pid, mark).then_some(cage)
+        }
+
+        fn take(&self, pid: i32) -> std::io::Result<()> {
+            fs::write(self.0.join("cgroup.procs"), pid.to_string())
+        }
+
+        /// On a busy machine the program can have started others before it came in
+        /// here. They and their children would stay outside, so they are brought
+        /// in too, until a look finds nobody outside. `false` means that someone
+        /// could not be brought in.
+        fn gather(&self, pid: i32, mark: &str) -> bool {
+            for _ in 0..100 {
+                let Some(all) = super::list() else {
+                    return false;
+                };
+                let (marked, pending) = super::system::with_mark(mark);
+                let inside = self.members();
+                let mut outside = super::family_in(&all, pid);
+                outside.extend(marked);
+                outside.retain(|process| !inside.contains(&process.pid));
+                if outside.is_empty() && !pending {
+                    return true;
+                }
+                for process in outside {
+                    match self.take(process.pid) {
+                        // It has ended.
+                        Err(error) if error.raw_os_error() == Some(nix::libc::ESRCH) => {}
+                        Err(_) => return false,
+                        Ok(()) => {}
+                    }
+                }
+            }
+            false
         }
 
         /// Everything in this group and in the groups below it.
@@ -454,7 +487,7 @@ mod cage {
     pub struct Cage;
 
     impl Cage {
-        pub fn around(_: i32) -> Option<Self> {
+        pub fn around(_: i32, _: &str) -> Option<Self> {
             None
         }
 
@@ -615,10 +648,8 @@ mod system {
 
 #[cfg(not(target_os = "linux"))]
 mod system {
-    use super::{
-        Process,
-        query::{LONGEST, output},
-    };
+    use super::Process;
+    use crate::query::{LONGEST, output};
     use std::{
         hash::{DefaultHasher, Hash, Hasher},
         time::Instant,
@@ -725,6 +756,56 @@ mod tests {
         assert!(tail.text().ends_with("line 4999"));
         tail.push("ä".repeat(Tail::MOST));
         assert!(tail.text().len() <= Tail::MOST + 1);
+    }
+
+    /// On a busy machine the program can be faster than we are. What it has
+    /// started by then must not stay outside of the control group.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_late_control_group_holds_everything() {
+        let command = AgentCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "sh -c 'setsid sleep 15 & echo $! > \"$TMPDIR/orphan\"'
+                setsid sleep 15 & echo $! > \"$TMPDIR/pid\"; wait"
+                    .into(),
+            ],
+            env: Vec::new(),
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let started = Running::start(&command, temp.path(), temp.path(), &[]);
+        let (mut running, _stdin, _stdout) = started.unwrap();
+        if running.cage.take().is_none() {
+            eprintln!("this machine gives us no control groups");
+            return;
+        }
+        let read = |name: &str| -> Option<i32> {
+            let text = std::fs::read_to_string(temp.path().join(name)).ok()?;
+            text.trim().parse().ok()
+        };
+        let mut two = None;
+        while two.is_none() {
+            sleep(Duration::from_millis(10)).await;
+            two = read("orphan").zip(read("pid"));
+        }
+        let (orphan, other) = two.unwrap();
+        // Until now they were in the first one. Put them back where we are.
+        let own = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        let own = own.lines().find_map(|line| line.strip_prefix("0::/"));
+        let own = std::path::Path::new("/sys/fs/cgroup").join(own.unwrap());
+        for pid in [running.pid, orphan, other] {
+            std::fs::write(own.join("cgroup.procs"), pid.to_string()).unwrap();
+        }
+        running.cage = cage::Cage::around(running.pid, &running.mark);
+        let members = running.look().unwrap();
+        for pid in [running.pid, orphan, other] {
+            assert!(members.contains(&pid), "{pid} is not in {members:?}");
+        }
+        let report = running.stop(Duration::ZERO).await;
+        assert!(report.left_running.is_empty(), "{report:?}");
+        let all = list().unwrap();
+        assert!(!all.iter().any(|one| one.pid == orphan || one.pid == other));
     }
 
     /// The program starts another one in a group of its own and ends at once.

@@ -15,6 +15,7 @@ use essorun_core::{
     },
     id::Id,
     name::Name,
+    permission::{Permission, usual},
 };
 
 use crate::{
@@ -22,6 +23,7 @@ use crate::{
     attachments, connectors,
     line::{Line, Result, Trouble},
     open::{self, Options},
+    permission,
     question::Question,
     screen, service, story,
 };
@@ -173,6 +175,22 @@ pub async fn run(arguments: Arguments) -> Result<()> {
             };
             tool.simply(request, "It counts from the next message on.")
                 .await
+        }
+        Command::Permission {
+            session,
+            permission,
+        } => {
+            let session = tool.find(&session).await?.id;
+            permission::warn_for_session(permission);
+            let request = Request::ChangePermission {
+                session,
+                permission,
+            };
+            let done = format!(
+                "The permission mode is now {}. It counts from the next message on.",
+                permission::shown(permission)
+            );
+            tool.simply(request, &done).await
         }
         Command::Cancel { session } => tool.cancel(&session).await,
         Command::Rename { session, name } => {
@@ -641,7 +659,12 @@ impl Tool {
             files: upload.ids.clone(),
             new_worktree: !start.no_new_worktree,
             settings: start.set.into_iter().collect::<BTreeMap<_, _>>(),
+            permission: start.permission,
         });
+        start
+            .permission
+            .into_iter()
+            .for_each(permission::warn_for_session);
         upload.send(&self.line, &request).await?;
         let reply = self.line.ask(&request).await?;
         if !matches!(&reply, Reply::Session(info) if info.id == id) {
@@ -895,6 +918,7 @@ impl Tool {
                 continue;
             }
             screen::line(&format!("{} (--agent {})", agent.name, agent.id));
+            show_modes(&agent.id, &agent.permissions);
             match settings {
                 Ok(settings) => settings.iter().for_each(show_setting),
                 Err(problem) => screen::line(&format!("  It cannot work now: {problem}.")),
@@ -1080,6 +1104,25 @@ fn show_project(project: &ProjectSettings) {
         if let Some(command) = command {
             screen::line(&format!("  {what}: {command}"));
         }
+    }
+}
+
+/// The first one counts when the user chooses none.
+fn show_modes(agent: &str, offered: &[Permission]) {
+    let usual = usual(agent);
+    if offered.contains(&usual) {
+        screen::line(&format!(
+            "  --permission {}  ({}, without this option)",
+            usual.word(),
+            permission::shown(usual)
+        ));
+    }
+    for one in offered.iter().filter(|one| **one != usual) {
+        screen::line(&format!(
+            "        {}  ({})",
+            one.word(),
+            permission::shown(*one)
+        ));
     }
 }
 

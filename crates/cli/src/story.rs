@@ -14,7 +14,7 @@ use essorun_core::{
     id::Id,
 };
 
-use crate::{clean, question::Question, screen};
+use crate::{clean, permission, question::Question, screen};
 
 /// Lines of output that are shown for one step, unless the user wants all.
 const MOST_LINES: usize = 12;
@@ -295,9 +295,11 @@ pub fn introduce(session: &SessionInfo) {
     } else {
         &session.branch
     };
+    let mode = mode(session);
     for (what, text) in [
         ("Project:", session.project.as_str()),
         ("Agent:", &session.agent),
+        ("Mode:", &mode),
         ("State:", state_word(session.state)),
         ("Branch:", branch),
         ("Workspace:", &workspace),
@@ -307,14 +309,22 @@ pub fn introduce(session: &SessionInfo) {
     screen::line("");
 }
 
+/// What the agent may do without asking. An older daemon does not say it.
+fn mode(session: &SessionInfo) -> String {
+    session
+        .permission
+        .map_or_else(|| "unknown".into(), permission::shown)
+}
+
 /// One line for a list.
 pub fn in_a_list(session: &SessionInfo) -> String {
     format!(
-        "{}  {:<24}  {:<20}  {:<11}  {}",
+        "{}  {:<24}  {:<20}  {:<11}  {:<16}  {}",
         session.id.short(),
         state_word(session.state),
         clean::line(&session.project),
         clean::line(&session.agent),
+        mode(session),
         clean::line(&session.title),
     )
 }

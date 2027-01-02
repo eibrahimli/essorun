@@ -34,7 +34,7 @@ The server and the daemon are two separate programs under two separate system us
 
 ## Where data is kept
 
-The daemon keeps the main copy of its session history on its own machine, in a private folder that agents cannot read, except in [YOLO](security.md#yolo) and in [terminals](security.md#terminals). The server keeps a locked copy, so you can still read a session when that machine is off. Both use SQLite. The daemon keeps [attached files](command-line.md#where-everything-is) in a separate folder so the agent can read them.
+The daemon keeps the main copy of its session history on its own machine, in a private folder that agents cannot read, except with [Full access](security.md#full-access) and in [terminals](security.md#terminals). The server keeps a locked copy, so you can still read a session when that machine is off. Both use SQLite. The daemon keeps [attached files](command-line.md#where-everything-is) in a separate folder so the agent can read them.
 
 One project can have a folder on several machines. Each session gets its own workspace, which is a separate Git worktree, unless the user [turns this off](decisions/0057-new-worktree-checkbox.md):
 

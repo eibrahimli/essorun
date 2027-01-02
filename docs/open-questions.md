@@ -20,11 +20,13 @@ Nothing here is decided. When a question is answered, it moves to the [decisions
 - Is it enough how Codex deletes a conversation? Its files are gone at once, but old text can stay in unused parts of two of its database files until Codex writes over them. Only deleting these databases would be stricter, and they belong to all conversations of Codex in Essorun.
 - May an agent use the user's own skills, hooks and servers again? They are [off](results/step-1-proof.md#what-this-costs), because they run outside the sandbox.
 - Should a run whose work changes workflow files wait for the user before it is pushed? Today it does not wait, and GitHub can [run these files](security.md#jobs-that-make-a-pull-request) as soon as the branch is there.
-- Can a command that somebody allows from an unlocked phone [reach the keys of a computer](security.md#protecting-the-server)? YOLO on a computer [cannot be started from a phone](decisions/0074-yolo-on-a-computer.md).
+- Can a command that somebody allows from an unlocked phone [reach the keys of a computer](security.md#protecting-the-server)? Full access on a computer [cannot be started from a phone](decisions/0074-yolo-on-a-computer.md).
 - How do we keep room in the device list history? A stolen unlocked phone can add more phones. Each gets its own [repair limit](decisions/0084-a-phone-repairs-the-list-three-times-a-day.md), so together they can still fill the history. The builder suggests one space limit for changes from all phones, including additions. Keep room for a computer to remove devices. Check that normal pairing and repairs still work.
-- Can the daemon's keys be protected while an agent runs in [YOLO](security.md#yolo)?
+- Can the daemon's keys be protected while an agent runs with [Full access](security.md#full-access)?
 - Can the daemon's keys be protected from an agent in [its own terminal](security.md#terminals)?
-- Do the walls of Essorun stay in every other [permission mode](ui.md#permission-modes)? Step 1 tested only one mode of Codex and one of Claude Code.
+- Do the walls of Essorun hold in every [permission mode](ui.md#permission-modes)? The [step 7 trials](results/step-7-agents-and-modes.md#what-we-saw) covered some modes on Linux.
+- Can Antigravity CLI offer **Approve for me** inside Essorun's sandbox? Its own sandbox needs Linux user namespaces. To offer the mode again, Essorun would need a way to start Antigravity's sandbox while keeping the workspace protections in place, and tests that show those protections hold for both the agent and its commands.
+- Should a Mac always count as a computer for **Full access**, even when it has no computer keys?
 
 ## Relay
 

@@ -8,7 +8,12 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{id::Id, name::Name, schedule::Schedule};
+use crate::{
+    id::Id,
+    name::Name,
+    permission::{self, Permission},
+    schedule::Schedule,
+};
 
 /// A moment, in milliseconds since 1970 (UTC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -132,6 +137,13 @@ pub enum Request {
         setting: String,
         value: String,
     },
+    /// Changes what the agent may do without asking, from the next message on.
+    /// On one of the user's computers, only a computer can choose
+    /// [`Permission::FullAccess`] (decision 0074).
+    ChangePermission {
+        session: Id,
+        permission: Permission,
+    },
     /// Changes the title shown in Essorun.
     Rename {
         session: Id,
@@ -159,7 +171,8 @@ pub enum Request {
     /// All jobs, each one with its next time and its last runs.
     Jobs,
     /// Replaces the settings of the job with this id. A run that is already
-    /// working goes on with the old ones.
+    /// working goes on with the old ones. Without a permission mode, the job
+    /// keeps its own, unless it gets another agent.
     ChangeJob(JobSettings),
     /// A paused job keeps its settings and starts no new runs.
     PauseJob {
@@ -535,6 +548,16 @@ pub struct NewSession {
     /// What the user chose, such as `model` and its value.
     #[serde(default)]
     pub settings: BTreeMap<String, String>,
+    /// Without it, the agent gets its [usual](permission::usual) mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<Permission>,
+}
+
+impl NewSession {
+    pub fn mode(&self) -> Permission {
+        self.permission
+            .unwrap_or_else(|| permission::usual(&self.agent))
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -575,6 +598,10 @@ pub struct AgentStatus {
     pub id: String,
     pub name: String,
     pub problem: Option<String>,
+    /// The permission modes that the user can choose, from careful to free.
+    /// Empty when an older daemon does not say it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<Permission>,
 }
 
 /// Something that the user can choose. It comes from the installed agent.
@@ -618,6 +645,9 @@ pub struct SessionInfo {
     pub settings: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "QueueSummary::is_empty")]
     pub queue: QueueSummary,
+    /// What the agent may do without asking. `None` only from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<Permission>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -701,6 +731,16 @@ pub struct JobSettings {
     pub result: JobResult,
     /// Run the check command of the project when the agent is done.
     pub check: bool,
+    /// Without it, the agent gets its [usual](permission::usual) mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<Permission>,
+}
+
+impl JobSettings {
+    pub fn mode(&self) -> Permission {
+        self.permission
+            .unwrap_or_else(|| permission::usual(&self.agent))
+    }
 }
 
 /// What happens with the changes of a run. In both cases they are committed on
@@ -977,6 +1017,13 @@ mod tests {
         };
         let expected = r#"{"continue":{"session":"0123456789abcdef"}}"#;
         assert_eq!(line(&go_on), expected);
+        let change = Request::ChangePermission {
+            session: Id::try_from("0123456789abcdef".to_owned()).unwrap(),
+            permission: Permission::FullAccess,
+        };
+        let expected =
+            r#"{"change-permission":{"session":"0123456789abcdef","permission":"full-access"}}"#;
+        assert_eq!(line(&change), expected);
         let item = Item::State {
             state: SessionState::NeedsYou,
             reason: None,

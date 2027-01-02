@@ -200,6 +200,7 @@ impl Visit<'_> {
         conversation.seen.reads_with_commands = self.check.kind == AgentKind::Codex;
         let start = StartOptions {
             kind: self.check.kind,
+            permission: self.check.kind.usual_permission(),
             limits: self.limits.clone(),
             state: self.check.base.join(".cache/essorun-proof"),
             // The test project has no rules file.

@@ -59,7 +59,7 @@ pub use sessions::{Details, Planned, Started};
 
 /// Each step leads to the next version. A step that was once released is never
 /// changed.
-const STEPS: [&str; 7] = [
+const STEPS: [&str; 8] = [
     include_str!("tables-1.sql"),
     include_str!("tables-2.sql"),
     include_str!("tables-3.sql"),
@@ -67,6 +67,7 @@ const STEPS: [&str; 7] = [
     include_str!("tables-5.sql"),
     include_str!("tables-6.sql"),
     include_str!("tables-7.sql"),
+    include_str!("tables-8.sql"),
 ];
 
 /// The new state of a session, and why.
@@ -443,7 +444,7 @@ mod tests {
             assert_eq!(
                 new.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                     .unwrap(),
-                7
+                8
             );
             let settings: String = new
                 .query_row(
@@ -555,8 +556,11 @@ mod tests {
                 .db
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            7
+            8
         );
+        // The state of a session now says its mode, so it gets a new number.
+        let (number, text, state, at, paused, version, copy) = queued;
+        let queued = (number, text, state, at, paused, version, copy + 1);
         assert_eq!(snapshot(&store.db), queued);
         let session = to_id("0000000000000003".into()).unwrap();
         let queue = store.queue(&session, None).unwrap().unwrap();
@@ -761,6 +765,100 @@ mod tests {
         assert!(all.len() == 3 && all.iter().all(|one| one.new_worktree));
     }
 
+    /// From version 7, which every daemon had before the user could choose a mode.
+    #[test]
+    fn step_eight_keeps_the_mode_that_every_old_session_and_job_had() {
+        use essorun_core::{api::RunState, permission::Permission};
+
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let first = file::open(&file, &STEPS[..1]).unwrap();
+        first.execute_batch(FILLED).unwrap();
+        drop(first);
+        let old = file::open(&file, &STEPS[..7]).unwrap();
+        let job = r#"{"id":"000000000000000a","name":"nightly","project":"my-app",
+            "agent":"claude-code","message":"work","settings":{"model":"small"},
+            "schedule":{"repeat":{"daily":{"time":"07:15"}},"zone":"Europe/Berlin"},
+            "result":"commit","check":false}"#;
+        old.execute(
+            "INSERT INTO jobs (id, name, project, settings, next)
+             VALUES ('000000000000000a', 'nightly', 'my-app', ?, 20)",
+            [job],
+        )
+        .unwrap();
+        old.execute(
+            "INSERT INTO runs (id, job, created, state, session, settings)
+             VALUES ('0000000000000003', '000000000000000a', 0, 'interrupted', 3, ?)",
+            [job],
+        )
+        .unwrap();
+        let numbers = |db: &Connection| -> Vec<(i64, i64, i64)> {
+            let sql = "SELECT copy_number, copy_sent_state, changed FROM sessions ORDER BY key";
+            let mut all = db.prepare(sql).unwrap();
+            let all = all.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)));
+            all.unwrap().map(Result::unwrap).collect()
+        };
+        old.execute("UPDATE sessions SET copy_sent_state = copy_number", [])
+            .unwrap();
+        let before = numbers(&old);
+        drop(old);
+
+        for _ in 0..2 {
+            let store = DaemonStore::open(&file).unwrap();
+            // The text of a state is new, so its number is new too, and only once.
+            let after = numbers(&store.db);
+            assert_eq!(before.len(), after.len());
+            for (old, new) in before.iter().zip(&after) {
+                assert_eq!((old.0 + 1, old.1, old.2), *new);
+            }
+            let modes = |store: &DaemonStore| -> Vec<(String, Option<Permission>)> {
+                let all = store.sessions(false).unwrap().into_iter();
+                all.map(|one| (one.title, one.permission)).collect()
+            };
+            assert_eq!(
+                modes(&store),
+                [
+                    ("three".into(), Some(Permission::AcceptEdits)),
+                    ("two".into(), Some(Permission::Ask)),
+                    ("one".into(), Some(Permission::Ask)),
+                ]
+            );
+            let jobs = store.jobs().unwrap();
+            assert_eq!(jobs[0].job.permission, None);
+            assert_eq!(jobs[0].job.mode(), Permission::AcceptEdits);
+            assert_eq!(jobs[0].next, Some(Moment(20)));
+            assert_eq!(jobs[0].last_runs[0].state, RunState::Interrupted);
+            let id = to_id("0000000000000003".into()).unwrap();
+            let details = store.details(&id).unwrap().unwrap();
+            assert!(!details.permission_by_phone);
+            assert_eq!(details.info.settings.len(), 0);
+            let kept: Option<String> = store
+                .db
+                .query_row("SELECT permission FROM sessions WHERE key = 3", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(kept, None, "the user never chose it");
+        }
+    }
+
+    /// A damaged or newer word must not become a mode that nobody chose.
+    #[test]
+    fn an_unknown_mode_is_an_error_and_no_other_mode() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("daemon.db");
+        let first = file::open(&file, &STEPS[..1]).unwrap();
+        first.execute_batch(FILLED).unwrap();
+        drop(first);
+        let store = DaemonStore::open(&file).unwrap();
+        store
+            .db
+            .execute("UPDATE sessions SET permission = 'plan' WHERE key = 3", [])
+            .unwrap();
+        let id = to_id("0000000000000003".into()).unwrap();
+        assert!(matches!(store.session(&id), Err(Error::Unreadable)));
+    }
+
     #[test]
     fn a_database_without_jobs_is_brought_to_the_newest_version() {
         let folder = tempfile::tempdir().unwrap();
@@ -827,8 +925,12 @@ mod tests {
             .unwrap(),
             result: JobResult::Commit,
             check: false,
+            permission: None,
         };
-        assert!(matches!(store.add_job(&job, Moment(0)), Ok(Added::New(_))));
+        assert!(matches!(
+            store.add_job(&job, false, Moment(0)),
+            Ok(Added::New(_))
+        ));
 
         // An older daemon must not touch it any more.
         drop(store);
