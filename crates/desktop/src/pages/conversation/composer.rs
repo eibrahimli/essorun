@@ -1,9 +1,12 @@
 //! Drafts and the controls below the message box.
 
-use super::{ConversationPage, MARGIN, column, draft_key};
+use super::{
+    ConversationPage, MARGIN, column, draft_key,
+    queue::{tile, tile_id},
+};
 use crate::pages::machine_icon;
 use essorun_blocks::{
-    attachments,
+    attachments::{self, Attachment},
     button::Button,
     look::{Icon, TextStyle, colours},
     menu::{Menu, MenuRow, MenuSide, MenuState},
@@ -31,6 +34,7 @@ pub(super) struct Composer {
     action: Option<PrimaryAction>,
     action_pause: Option<Task<()>>,
     knows_agent: bool,
+    placeholder: String,
     _input: Subscription,
     _menu: Subscription,
 }
@@ -54,10 +58,12 @@ impl Composer {
             )
         });
         let saved = state.read(cx).draft(&draft_key(key)).to_owned();
+        let files = tiles(state.read(cx), key);
         let held = state.read(cx).unconfirmed(&draft_key(key)).is_some();
         input.update(cx, |input, cx| {
             input.set_attachments_enabled(false, cx);
             input.set_text(saved, window, cx);
+            input.set_attachments(files, cx);
             if held {
                 input.hold_for_reply(window, cx);
             }
@@ -77,6 +83,18 @@ impl Composer {
                         page.composer.restore(&page.state, &page.key, window, cx);
                     }
                 }
+                MessageEvent::Queue(draft) => {
+                    if !page.queue(draft.text.clone(), cx) {
+                        page.composer.restore(&page.state, &page.key, window, cx);
+                    }
+                }
+                MessageEvent::Removed(file) => {
+                    if let Some(file) = tile_id(file) {
+                        let key = draft_key(&page.key);
+                        page.state
+                            .update(cx, |state, cx| state.remove_draft_file(&key, &file, cx));
+                    }
+                }
                 MessageEvent::Stop => page.stop(cx),
                 _ => {}
             },
@@ -90,6 +108,7 @@ impl Composer {
             action: None,
             action_pause: None,
             knows_agent: false,
+            placeholder: String::new(),
             _input: changes,
             _menu: menu_updates,
         }
@@ -106,9 +125,13 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<ConversationPage>,
     ) {
+        let files = tiles(state.read(cx), key);
         let key = draft_key(key);
         let draft = state.read(cx).draft(&key);
-        if draft.is_empty() && state.read(cx).delivery(&key) == Some(&Delivery::Sent) {
+        if draft.is_empty()
+            && files.is_empty()
+            && state.read(cx).delivery(&key) == Some(&Delivery::Sent)
+        {
             self.input.update(cx, |input, cx| {
                 input.sent(window, cx);
                 if !input.draft(cx).text.is_empty() {
@@ -123,12 +146,18 @@ impl Composer {
                 if input.draft(cx).text != text {
                     input.set_text(text, window, cx);
                 }
+                input.set_attachments(files, cx);
                 if held {
                     input.hold_for_reply(window, cx);
                 }
             });
         }
     }
+}
+
+fn tiles(state: &AppState, key: &Key) -> Vec<Attachment> {
+    let files = state.draft_files(&draft_key(key));
+    files.iter().map(tile).collect()
 }
 
 pub(super) fn labels(send: &str) -> Labels {
@@ -153,7 +182,16 @@ impl ConversationPage {
                 .read(cx)
                 .unconfirmed(&draft_key(&self.key))
                 .is_some();
-        self.composer.enabled && (checking || self.primary_action(cx) == PrimaryAction::Send)
+        self.composer.enabled
+            && (checking
+                || retry && self.retries_queue(cx)
+                || self.primary_action(cx) == PrimaryAction::Send)
+    }
+
+    /// Whether the message was refused by the queue and the agent still works.
+    fn retries_queue(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        state.draft_for_queue(&draft_key(&self.key)) && state.works(&self.key)
     }
 
     fn send(&self, text: String, retry: bool, cx: &mut Context<Self>) -> bool {
@@ -161,8 +199,29 @@ impl ConversationPage {
             return false;
         }
         let key = self.key.clone();
-        self.state.update(cx, |state, cx| state.say(key, text, cx));
+        let queue = retry && self.retries_queue(cx);
+        self.state.update(cx, |state, cx| {
+            if queue {
+                state.queue(key, text, cx);
+            } else {
+                state.say(key, text, cx);
+            }
+        });
         true
+    }
+
+    /// Cmd+Return. The agent can have finished since the box was drawn.
+    fn queue(&self, text: String, cx: &mut Context<Self>) -> bool {
+        if !self.state.read(cx).works(&self.key) {
+            return self.send(text, false, cx);
+        }
+        let key = self.key.clone();
+        let enabled = self.composer.enabled;
+        if enabled {
+            self.state
+                .update(cx, |state, cx| state.queue(key, text, cx));
+        }
+        enabled
     }
 
     fn stop(&self, cx: &mut Context<Self>) {
@@ -212,16 +271,39 @@ impl ConversationPage {
             }));
         }
         let paused = self.composer.action_pause.is_some();
-        self.composer
-            .input
-            .update(cx, |input, cx| input.set_primary_action(action, paused, cx));
+        let queue = self.state.read(cx).works(&self.key);
+        self.composer.input.update(cx, |input, cx| {
+            input.set_primary_action(action, paused, cx);
+            input.set_queue(queue);
+        });
+    }
+
+    /// Return does nothing while the button shows Stop, so the box names the keys
+    /// that do.
+    pub(super) fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let words = if self.primary_action(cx) == PrimaryAction::Send {
+            match self.agent_name(cx) {
+                Some(name) => format!("Write to {name}"),
+                None => "Write a message".into(),
+            }
+        } else {
+            "⌘⏎ to queue".into()
+        };
+        if self.composer.placeholder != words {
+            self.composer.placeholder.clone_from(&words);
+            self.composer
+                .input
+                .update(cx, |input, cx| input.set_placeholder(words, window, cx));
+        }
     }
 
     pub(super) fn composer_view(
         &mut self,
         short: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let queue = self.queue_view(short, window, cx);
         let state = self.state.read(cx);
         let draft = draft_key(&self.key);
         let delivery = state.delivery(&draft).cloned();
@@ -235,7 +317,7 @@ impl ConversationPage {
                 .map(|reason| format!("Not sent. {reason}"))
                 .or_else(|| state.draft_not_sent(&draft).then(|| "Not sent.".into()))
         }
-        .filter(|_| !state.draft(&draft).is_empty());
+        .filter(|_| state.has_draft(&draft));
         let machine = state.machine(&self.key.machine);
         let machine_symbol = machine_icon(machine);
         let machine = machine.map_or_else(|| "Machine".to_owned(), |machine| machine.name.clone());
@@ -284,7 +366,10 @@ impl ConversationPage {
                         .map(|reason| format!("Setting kept. {reason}")),
                 }
             });
-        let enabled = !pending && delivery != Some(Delivery::Sending) && info.is_some();
+        let enabled = !pending
+            && delivery != Some(Delivery::Sending)
+            && info.is_some()
+            && !state.edits_waiting(&self.key);
         let fallback_model = model_name.clone().unwrap_or_else(|| "Model".into());
         let opened = self.composer.menu.read(cx).is_open();
         let mut menu = None;
@@ -363,7 +448,14 @@ impl ConversationPage {
                 footer.child(TextStyle::Text12.paragraph(reason, c.failed, Default::default()))
             })
             .children(self.reason_drafts(cx))
-            .child(self.composer.input.clone())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(queue)
+                    .child(self.composer.input.clone()),
+            )
             .child(
                 div()
                     .id("conversation-options")
@@ -440,18 +532,11 @@ impl ConversationPage {
 
     /// The names of the agents come with the news of the machine, often after
     /// the page is there. The row below the box also needs what the agent offers.
-    pub(super) fn meet_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.composer.knows_agent {
-            return;
+    pub(super) fn meet_agent(&mut self, cx: &mut Context<Self>) {
+        if !self.composer.knows_agent && self.agent_name(cx).is_some() {
+            self.composer.knows_agent = true;
+            self.get_models(cx);
         }
-        let Some(words) = self.agent_name(cx).map(|name| format!("Write to {name}")) else {
-            return;
-        };
-        self.composer.knows_agent = true;
-        self.composer
-            .input
-            .update(cx, |input, cx| input.set_placeholder(words, window, cx));
-        self.get_models(cx);
     }
 
     fn get_models(&self, cx: &mut Context<Self>) {

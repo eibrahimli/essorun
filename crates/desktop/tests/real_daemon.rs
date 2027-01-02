@@ -19,7 +19,7 @@ mod mac {
         conversation::Turn,
         daemon::{Daemon, Failure, Key},
         local::Local,
-        memory::Memory,
+        memory::{DraftKey, Memory},
         state::{AppState, Connection, Delivery, Operation},
         tabs::{Place, Tab},
     };
@@ -31,7 +31,7 @@ mod mac {
     use serde_json::json;
     use std::{
         os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-        path::Path,
+        path::{Path, PathBuf},
         process::{Child, Command, ExitCode, ExitStatus, Stdio},
         sync::Arc,
         thread,
@@ -50,7 +50,10 @@ mod mac {
                 return essorun_daemon::run_until_stopped();
             }
             Some("--state") => essorun_fake_agent::run(),
-            _ => check(),
+            _ => {
+                check();
+                check_queue();
+            }
         }
         ExitCode::SUCCESS
     }
@@ -134,6 +137,50 @@ mod mac {
         );
     }
 
+    struct Folders {
+        root: tempfile::TempDir,
+        data: PathBuf,
+        project: PathBuf,
+        agent: PathBuf,
+        socket: PathBuf,
+    }
+
+    impl Folders {
+        fn new() -> Self {
+            // Keep the Unix socket path below the macOS limit.
+            let root = tempfile::tempdir_in("/tmp").unwrap();
+            let data = root.path().join("data");
+            let project = root.path().canonicalize().unwrap().join("project");
+            let agent = root.path().join("agent");
+            for path in [&data, &project, &agent] {
+                std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+            }
+            git(&project, &["init", "-q", "-b", "main"]);
+            git(
+                &project,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "first",
+                    "--allow-empty",
+                ],
+            );
+            Self {
+                socket: data.join("private/daemon.sock"),
+                root,
+                data,
+                project,
+                agent,
+            }
+        }
+    }
+
     struct Desktop {
         cx: TestAppContext,
         state: Entity<AppState>,
@@ -192,6 +239,32 @@ mod mac {
             });
         }
 
+        fn add_project(&self, local: &Local, folder: PathBuf) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let added = runtime.block_on(async {
+                tokio::time::timeout(
+                    self.until.saturating_duration_since(Instant::now()),
+                    local.request(Request::AddProject(ProjectSettings {
+                        name: "example".into(),
+                        folder,
+                        main_branch: None,
+                        copy: Vec::new(),
+                        setup: None,
+                        check: None,
+                    })),
+                )
+                .await
+                .expect("project request timed out")
+            });
+            assert_eq!(added, Ok(Reply::Done));
+            self.wait_for("project news", |state| {
+                state.projects().iter().any(|one| one.name == "example")
+            });
+        }
+
         fn start(&self, text: &str) -> Key {
             self.change(|state, cx| {
                 let draft = state.new_tab(Place::Current, cx);
@@ -222,33 +295,73 @@ mod mac {
         }
     }
 
-    fn check() {
-        // Keep the Unix socket path below the macOS limit.
-        let root = tempfile::tempdir_in("/tmp").unwrap();
-        let data = root.path().join("data");
-        let project = root.path().canonicalize().unwrap().join("project");
-        let agent = root.path().join("agent");
-        for path in [&data, &project, &agent] {
-            std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
-        }
-        git(&project, &["init", "-q", "-b", "main"]);
-        git(
-            &project,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-qm",
-                "first",
-                "--allow-empty",
-            ],
-        );
+    /// Two messages wait. The older one is edited, so it goes last, and both
+    /// arrive once.
+    fn check_queue() {
+        let place = Folders::new();
+        let daemon = ChildDaemon::start(&place.data, Some(&place.agent));
+        let local = Arc::new(Local::new(Line::new(place.socket.clone())).unwrap());
+        let app = Desktop::new(local.clone());
+        app.connect(&place.socket);
+        app.add_project(&local, place.project.clone());
 
-        let socket = data.join("private/daemon.sock");
+        // The question keeps the agent busy for as long as the test needs.
+        let key = app.start("ask Go on");
+        let question = app.wait("a question", |state| {
+            let history = &state.conversation(&key)?.history;
+            history.open_question().map(|one| one.number)
+        });
+        let rows = |state: &AppState| -> Vec<String> {
+            let rows = state.queue_rows(&key).into_iter();
+            rows.map(|row| row.message.text.clone()).collect()
+        };
+        for text in ["say First", "say Second"] {
+            app.change(|state, cx| state.queue(key.clone(), text.into(), cx));
+            app.wait_for("a waiting message", |state| {
+                rows(state).last().is_some_and(|last| last == text)
+            });
+        }
+        let draft = DraftKey::Session(key.clone());
+        app.change(|state, cx| {
+            let first = state.queue_rows(&key)[0].message.id.clone();
+            state.take_back(key.clone(), &first, true, cx);
+        });
+        app.wait_for("the message in the box", |state| {
+            state.draft(&draft) == "say First" && rows(state) == ["say Second"]
+        });
+        app.change(|state, cx| state.queue(key.clone(), "say First, changed".into(), cx));
+        app.wait_for("the edited message at the end", |state| {
+            state.draft(&draft).is_empty() && rows(state) == ["say Second", "say First, changed"]
+        });
+
+        app.change(|state, cx| state.answer(key.clone(), question, "yes".into(), cx));
+        let all = ["ask Go on", "say Second", "say First, changed"];
+        app.wait_for("all messages in the history", |state| {
+            let Some(view) = state.conversation(&key) else {
+                return false;
+            };
+            let users = view.history.turns.iter().filter_map(|turn| match turn {
+                Turn::User { text, .. } => Some(text.as_str()),
+                Turn::Agent(_) => None,
+            });
+            let info = &state.session(&key).unwrap().session.info;
+            users.eq(all)
+                && info.state == SessionState::Ready
+                && info.queue.waiting == 0
+                && state.queue_rows(&key).is_empty()
+        });
+        assert_eq!(essorun_fake_agent::messages(&place.agent), all);
+        drop(daemon);
+    }
+
+    fn check() {
+        let Folders {
+            root: _root,
+            data,
+            project,
+            agent,
+            socket,
+        } = Folders::new();
         let local = Arc::new(Local::new(Line::new(socket.clone())).unwrap());
         let app = Desktop::new(local.clone());
         app.wait_for("the absent daemon", |state| {
@@ -257,29 +370,11 @@ mod mac {
         let mut daemon = ChildDaemon::start(&data, Some(&agent));
         app.connect(&socket);
 
+        app.add_project(&local, project);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
-        let added = runtime.block_on(async {
-            tokio::time::timeout(
-                app.until.saturating_duration_since(Instant::now()),
-                local.request(Request::AddProject(ProjectSettings {
-                    name: "example".into(),
-                    folder: project,
-                    main_branch: None,
-                    copy: Vec::new(),
-                    setup: None,
-                    check: None,
-                })),
-            )
-            .await
-            .expect("project request timed out")
-        });
-        assert_eq!(added, Ok(Reply::Done));
-        app.wait_for("project news", |state| {
-            state.projects().iter().any(|one| one.name == "example")
-        });
 
         let key = app.start(MESSAGE);
         let question = app.wait("a permission question", |state| {

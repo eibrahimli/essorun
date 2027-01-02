@@ -5,6 +5,7 @@ mod composer;
 mod history;
 mod markdown;
 mod questions;
+mod queue;
 mod rows;
 #[cfg(all(test, feature = "example"))]
 mod tests;
@@ -32,6 +33,7 @@ use gpui_kit::{
 };
 use history::Transcript;
 use questions::Questions;
+use queue::QueueView;
 
 const WIDTH: f32 = 710.;
 const MARGIN: f32 = 16.;
@@ -41,6 +43,7 @@ pub struct ConversationPage {
     key: Key,
     transcript: Transcript,
     composer: Composer,
+    queue: QueueView,
     questions: Questions,
     /// The turn whose waiting message the user continued or dropped.
     asked: Option<(usize, Operation)>,
@@ -75,10 +78,11 @@ impl Page for ConversationPage {
                     | Operation::Drop(key)
                     | Operation::Continue(key)
                     | Operation::RetryStart(key, _)
+                    | Operation::TakeBack(key, _)
                     | Operation::Answer(key, _)
                     | Operation::Set(key, _),
                 ) if *key == page.key => {}
-                Change::Session(key) if *key == page.key => page.meet_agent(window, cx),
+                Change::Session(key) if *key == page.key => page.meet_agent(cx),
                 Change::Settings(machine, agent)
                     if *machine == page.key.machine
                         && agent == page.agent_id(cx) => {}
@@ -90,10 +94,11 @@ impl Page for ConversationPage {
                         page.transcript.forget_answers();
                     }
                 }
-                Change::Catalogue => page.meet_agent(window, cx),
+                Change::Catalogue => page.meet_agent(cx),
                 _ => return,
             }
             page.sync_composer_action(cx);
+            page.sync_placeholder(window, cx);
             cx.notify();
         });
         let mut page = Self {
@@ -101,6 +106,7 @@ impl Page for ConversationPage {
             key,
             transcript: Transcript::new(cx),
             composer,
+            queue: QueueView::default(),
             questions: Questions::new(cx),
             asked: None,
             link: SharedString::default(),
@@ -108,8 +114,9 @@ impl Page for ConversationPage {
             bounds: Bounds::default(),
             _updates: updates,
         };
-        page.meet_agent(window, cx);
+        page.meet_agent(cx);
         page.sync_composer_action(cx);
+        page.sync_placeholder(window, cx);
         page
     }
 
@@ -407,7 +414,7 @@ impl Render for ConversationPage {
                 column().flex_none().px(px(MARGIN)).py(edge).child(prompt)
             }))
             .child(self.history_view(scroll, short, cx))
-            .child(self.composer_view(short, cx))
+            .child(self.composer_view(short, window, cx))
             .children(self.question_overlays(cx))
             .children(self.link_overlay(cx))
     }

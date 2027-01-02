@@ -496,6 +496,8 @@ fn opens_without_a_deleted_session_but_with_its_texts_and_their_project() {
             text: text.into(),
             attempt: None,
             not_sent: false,
+            files: Vec::new(),
+            queue: false,
         });
     }
     let mut app = DesktopTest::open(Theme::Dark, 1440., 900., memory, false);

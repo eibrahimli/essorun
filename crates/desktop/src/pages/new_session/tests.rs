@@ -53,6 +53,8 @@ fn the_drawn_form_and_model_menu_have_the_expected_places() {
         text: example::DRAWN_DRAFT.into(),
         attempt: None,
         not_sent: false,
+        files: Vec::new(),
+        queue: false,
     });
     let mut app = DesktopTest::open(Theme::Dark, 1440., 900., memory, false);
     app.hidden.update(|window, cx| {
@@ -271,6 +273,8 @@ fn the_new_session_buttons_leave_a_closed_unconfirmed_draft_in_the_list() {
             },
         }),
         not_sent: false,
+        files: Vec::new(),
+        queue: false,
     });
     let mut app = DesktopTest::open(Theme::Dark, 1440., 900., memory, false);
     app.hidden.update(|window, cx| {
