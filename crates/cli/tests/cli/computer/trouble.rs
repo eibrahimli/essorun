@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     sync::atomic::Ordering,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use essorun_connection::Kind;
@@ -66,6 +66,31 @@ impl Pair {
         self.computer.json(&[MACHINE, args].concat())
     }
 
+    fn wait_remote<T>(
+        &self,
+        what: &str,
+        args: &[&str],
+        mut look: impl FnMut(Value) -> Option<T>,
+    ) -> T {
+        let args = [&["--json"], MACHINE, args].concat();
+        let end = Instant::now() + Duration::from_secs(40);
+        loop {
+            let out = self.computer.essorun(&args);
+            if out.worked
+                && let Some(found) = look(serde_json::from_str(&out.out).unwrap())
+            {
+                return found;
+            }
+            assert!(
+                Instant::now() < end,
+                "this did not happen: {what}\nstdout: {}\nstderr: {}",
+                out.out,
+                out.error
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
     fn wait_online(&self) {
         eventually("the restarted daemon connects to the server", || {
             (self.runner.json(&["status"])["status"]["server"]["connected"] == true).then_some(())
@@ -82,8 +107,8 @@ impl Pair {
     }
 
     fn copied_through(&self, session: &str, newest: u64) {
-        eventually("the server lists the session", || {
-            self.remote(&["list"])["sessions"]
+        self.wait_remote("the server lists the session", &["list"], |reply| {
+            reply["sessions"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -227,19 +252,17 @@ fn git(machine: &Machine, args: &[&str]) -> String {
 }
 
 fn finished_run(pair: &Pair, job: &str, id: &str, contents: &str) -> RunInfo {
-    let observed = eventually("the computer can see a finished run", || {
-        let out = pair
-            .computer
-            .essorun(&[MACHINE, &["--json", "runs", job]].concat());
-        if !out.worked {
-            return None;
-        }
-        let all = runs(serde_json::from_str(&out.out).unwrap());
-        let [run] = all.as_slice() else {
-            panic!("expected one run: {all:?}");
-        };
-        (run.state.is_over()).then(|| run.clone())
-    });
+    let observed = pair.wait_remote(
+        "the computer can see a finished run",
+        &["runs", job],
+        |reply| {
+            let all = runs(reply);
+            let [run] = all.as_slice() else {
+                panic!("expected one run: {all:?}");
+            };
+            (run.state.is_over()).then(|| run.clone())
+        },
+    );
     assert_eq!(observed.id.as_str(), id);
     assert_eq!(observed.session.as_ref(), Some(&observed.id));
     assert_eq!(observed.state, RunState::FinishedNotChecked, "{observed:?}");
