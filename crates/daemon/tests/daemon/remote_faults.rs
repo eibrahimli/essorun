@@ -668,6 +668,7 @@ async fn move_refuses_other_older_and_removed_lists_without_leaving_the_current_
     let other = tempfile::tempdir_in("/tmp").unwrap();
     let older = tempfile::tempdir_in("/tmp").unwrap();
     let removed = tempfile::tempdir_in("/tmp").unwrap();
+    let forked = tempfile::tempdir_in("/tmp").unwrap();
     let wrong_key = tempfile::tempdir_in("/tmp").unwrap();
     let (server, address) = address(folder.path()).await;
     drop(server);
@@ -682,6 +683,7 @@ async fn move_refuses_other_older_and_removed_lists_without_leaving_the_current_
     drop(server);
     copy_stopped_server(folder.path(), older.path());
     copy_stopped_server(folder.path(), removed.path());
+    copy_stopped_server(folder.path(), forked.path());
     for file in ["server.db", "server.db-wal"] {
         let path = folder.path().join(file);
         if path.exists() {
@@ -690,6 +692,7 @@ async fn move_refuses_other_older_and_removed_lists_without_leaving_the_current_
     }
     let (_older, older_address) = server_on(older.path(), None).await;
     let (_removed, removed_address) = server_on(removed.path(), None).await;
+    let (_forked, forked_address) = server_on(forked.path(), None).await;
     let (_wrong_key, false_server) = server_on(wrong_key.path(), None).await;
     assert!(!address.same_server(&false_server));
     let expected_key = address.require_keys().unwrap().0;
@@ -707,6 +710,11 @@ async fn move_refuses_other_older_and_removed_lists_without_leaving_the_current_
             words: None,
         })
         .await;
+    // Here the list went on in another way than on the current server.
+    device.list = before.clone();
+    device.saved = ServerState::from_bytes(&saved).unwrap();
+    device.reconnect(&forked_address).await;
+    device.change(Edit::Add(&person(MemberKind::Phone).1)).await;
     device.list = before;
     device.saved = ServerState::from_bytes(&saved).unwrap();
 
@@ -729,13 +737,18 @@ async fn move_refuses_other_older_and_removed_lists_without_leaving_the_current_
     for (destination, reason, advice) in [
         (
             other_address,
+            "The server does not know this machine",
+            "If you made a new start there, pair this machine again",
+        ),
+        (
+            forked_address,
             "different signed device list",
             "Pair this machine again",
         ),
         (
             older_address,
             "older signed device list",
-            "Connect the computer with the latest list first",
+            "essorun setup --new-start on the computer with the latest list",
         ),
         (
             removed_address,
@@ -759,6 +772,61 @@ async fn move_refuses_other_older_and_removed_lists_without_leaving_the_current_
         assert_eq!(status["status"]["server"]["connected"], true);
         device.ready(&daemon).await;
     }
+}
+
+/// The copy has a list of the same user, only from before this machine was in it.
+#[tokio::test]
+async fn move_to_a_copy_from_before_the_pairing_says_that_the_server_does_not_know_the_machine() {
+    let machine = Machine::running();
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
+    let backup = tempfile::tempdir_in("/tmp").unwrap();
+    let (server, address) = address(folder.path()).await;
+    let mut device = Device::start(&address, folder.path()).await;
+    drop(server);
+    copy_stopped_server(folder.path(), backup.path());
+
+    let (server, _) = server_on(folder.path(), address.socket()).await;
+    device.reconnect(&address).await;
+    let socket = machine.folder().join("private/daemon.sock");
+    let daemon = device.pair(&socket, &address).await;
+    device.ready(&daemon).await;
+    let (restored, older_address) = server_on(backup.path(), None).await;
+    assert!(address.same_server(&older_address));
+
+    let current = local(&socket, json!("move-source")).await;
+    let source = &current["move-source"]["source"];
+    let response = local(
+        &socket,
+        json!({"move": {"source": source, "server": &older_address}}),
+    )
+    .await
+    .to_string();
+    assert!(
+        !response.contains("different signed device list"),
+        "{response}"
+    );
+    for words in [
+        "The server does not know this machine",
+        "new start",
+        "older backup",
+        "essorun-server --folder <path> new-start",
+        "essorun setup --new-start",
+    ] {
+        assert!(response.contains(words), "{response}");
+    }
+    assert!(!response.contains("connect your computer first"));
+
+    assert_eq!(local(&socket, json!("move-source")).await, current);
+    let status = local(&socket, json!("status")).await;
+    assert_eq!(status["status"]["server"]["address"], address.to_string());
+    assert_eq!(status["status"]["server"]["connected"], true);
+    device.ready(&daemon).await;
+
+    // The status gives the same advice when the copy takes the place of the server.
+    drop((server, restored));
+    let (_restored, _) = server_on(backup.path(), address.socket()).await;
+    warning(&socket, "The server does not know this machine").await;
+    warning(&socket, "essorun setup --new-start").await;
 }
 
 #[tokio::test]

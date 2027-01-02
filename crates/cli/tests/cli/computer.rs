@@ -2463,6 +2463,16 @@ fn killed_setup_reuses_its_proposal_and_words_recover_a_backup() {
 
     let (running, _) = server(&backup, Some(&address), false);
     assert!(computer.essorun(&["devices"]).bad().contains("older list"));
+    let port = target(&address).port();
+    let same = with_endpoint(&address, &format!("localhost:{port}"));
+    let mut refused = Terminal::run(&computer, &["move", &same]);
+    refused.through("Type yes");
+    refused.send("yes");
+    refused.through("The computer profile did not move.");
+    refused.through(
+        "Run sudo essorun-server --folder <path> new-start on the server and essorun setup --new-start on the computer with the latest list.",
+    );
+    refused.finished(false);
     drop(running);
 
     let (running, _) = server(&backup, Some(&address), true);
