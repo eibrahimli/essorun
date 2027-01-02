@@ -14,6 +14,11 @@ use crate::{
     service::{KEY_MISMATCH, StartMode},
 };
 
+pub(crate) fn address_status(address: SocketAddr, open: bool) -> String {
+    let state = if open { "open" } else { "not open" };
+    format!("Address {address}: {state}.")
+}
+
 async fn line(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for _ in 0..limits::ADMIN_LINE {
@@ -46,8 +51,7 @@ pub(crate) async fn serve(service: Shared, mut stream: UnixStream, addresses: Ve
                 }
             };
             for one in &addresses {
-                let state = if one.open { "open" } else { "not open" };
-                let _ = writeln!(status, "Address {}: {state}.", one.address);
+                let _ = writeln!(status, "{}", address_status(one.address, one.open));
             }
             let _ = stream.write_all(status.as_bytes()).await;
             return;

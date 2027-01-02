@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::address;
+use crate::{address, admin::address_status};
 
 /// Every command uses this folder without `--folder`.
 pub const FOLDER: &str = "/var/lib/essorun-server";
@@ -108,6 +108,10 @@ CapabilityBoundingSet={capability}
 AmbientCapabilities={capability}
 NoNewPrivileges=yes
 ProtectSystem=strict
+# With the other sandbox settings, ProtectSystem=strict leaves these paths writable.
+ReadOnlyPaths=/run
+PrivateIPC=yes
+InaccessiblePaths=/dev/shm /dev/mqueue
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -308,11 +312,24 @@ impl Installer<'_> {
             )?;
         }
         if status.starts_with("Empty.") {
-            writeln!(output, "Next, run: sudo essorun-server first-start")
+            writeln!(output, "Next, run: sudo essorun-server first-start")?;
         } else {
             let state = status.lines().next().unwrap_or_default();
-            writeln!(output, "{state}\nSee more with: sudo essorun-server status")
+            writeln!(output, "{state}\nSee more with: sudo essorun-server status")?;
         }
+        for (index, &address) in plan.listen.iter().enumerate() {
+            let missing = address_status(address, false);
+            if status.lines().any(|line| line == missing) {
+                writeln!(output, "{missing} The server keeps trying.")?;
+                if index == 0 {
+                    writeln!(
+                        output,
+                        "first-start and address print the first address. Devices cannot connect with that line until it is open."
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn at(&self, path: &str) -> PathBuf {

@@ -234,6 +234,45 @@ fn a_new_machine_gets_the_user_the_program_and_the_service() {
 }
 
 #[test]
+fn missing_listener_is_reported_for_an_empty_server() {
+    let mut machine = Machine::new();
+    machine.status = "Empty. Waiting for the first start.\n\
+                      Address 10.0.0.1:443: not open.\n\
+                      Address 10.0.0.2:443: open.\n";
+    let (shown, result) = machine.install(&plan(&["10.0.0.1:443", "10.0.0.2:443"]), "yes\n");
+    result.unwrap();
+    for part in [
+        "Address 10.0.0.1:443: not open.",
+        "The server keeps trying.",
+        "Next, run: sudo essorun-server first-start",
+        "first-start and address print the first address.",
+        "Devices cannot connect with that line until it is open.",
+    ] {
+        assert!(shown.contains(part), "{part} is missing in: {shown}");
+    }
+    assert!(!shown.contains("Address 10.0.0.2:443:"), "{shown}");
+}
+
+#[test]
+fn missing_listener_is_reported_for_a_ready_server() {
+    let mut machine = Machine::new();
+    machine.status = "Ready. Link 3. 2 devices, 1 machines.\n\
+                      Address 10.0.0.1:443: open.\n\
+                      Address [fd00::1]:443: not open.\n";
+    let (shown, result) = machine.install(&plan(&["10.0.0.1:443", "[fd00::1]:443"]), "yes\n");
+    result.unwrap();
+    for part in [
+        "Address [fd00::1]:443: not open.",
+        "The server keeps trying.",
+        "Ready. Link 3.",
+    ] {
+        assert!(shown.contains(part), "{part} is missing in: {shown}");
+    }
+    assert!(!shown.contains("Address 10.0.0.1:443:"), "{shown}");
+    assert!(!shown.contains("first-start"), "{shown}");
+}
+
+#[test]
 fn a_second_time_updates_its_own_files_and_keeps_the_folder() {
     let mut machine = Machine::new();
     let first = plan(&["10.0.0.1:443"]);
@@ -546,6 +585,14 @@ fn only_a_low_port_gets_its_one_right() {
             assert_eq!(value(&unit, name), [right], "{addresses:?}");
         }
     }
+}
+
+#[test]
+fn the_service_locks_down_runtime_paths_and_ipc() {
+    let unit = plan(&["10.0.0.1:443"]).unit();
+    assert_eq!(value(&unit, "ReadOnlyPaths"), ["/run"]);
+    assert_eq!(value(&unit, "PrivateIPC"), ["yes"]);
+    assert_eq!(value(&unit, "InaccessiblePaths"), ["/dev/shm /dev/mqueue"]);
 }
 
 #[test]

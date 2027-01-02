@@ -137,15 +137,15 @@ sudo journalctl -u essorun-server
 ### Take it away
 
 ```
-sudo systemctl disable --now essorun-server
-sudo rm /etc/systemd/system/essorun-server.service
-sudo systemctl daemon-reload
+sudo systemctl disable --now essorun-server &&
+sudo rm /etc/systemd/system/essorun-server.service &&
+sudo systemctl daemon-reload &&
 sudo rm /usr/local/bin/essorun-server
 ```
 
 The user and the folder stay. The folder holds the keys, the list of devices and
 all locked copies. If you do not need them any more, delete them with
-`sudo rm -r /var/lib/essorun-server` and `sudo userdel essorun-server`.
+`sudo rm -r /var/lib/essorun-server && sudo userdel essorun-server`.
 
 ## Commands
 
@@ -330,17 +330,25 @@ you approve the list. If the marker also blocks the network, resolve the key
 first and get the line with `essorun-server address`. If the server is already
 running, `restore` closes access and waits for a signed list to review.
 
-If you [installed](#install) the server, bring a backup back like this:
+If you [installed](#install) the server, bring a backup back like this. If a
+command fails, stop and fix the error before going on.
 
-1. Stop the service and move the old database away. It is fine if one of the last
-   two files is missing.
+1. Stop the service and move the old database to a new folder. The command
+   prints the folder. The WAL and SHM files may be missing.
 
    ```
-   sudo systemctl stop essorun-server
-   sudo mkdir -m 700 /root/essorun-old
-   sudo mv /var/lib/essorun-server/server.db /root/essorun-old/
-   sudo mv /var/lib/essorun-server/server.db-wal /root/essorun-old/
-   sudo mv /var/lib/essorun-server/server.db-shm /root/essorun-old/
+   sudo sh -ec '
+       systemctl stop essorun-server
+       old=$(mktemp -d /root/essorun-old.XXXXXXXX)
+       printf "Keeping the old database in %s\n" "$old"
+       cd /var/lib/essorun-server
+       mv server.db "$old/"
+       for file in server.db-wal server.db-shm; do
+           if [ -e "$file" ] || [ -L "$file" ]; then
+               mv "$file" "$old/"
+           fi
+       done
+   '
    ```
 
 2. Put the backup there for the user of the server:
