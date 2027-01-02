@@ -179,7 +179,7 @@ fn failed_start_uses_the_conversation_width_and_retry_sends_the_existing_message
                 .is_some()
         );
         assert_eq!(window.find("retry").role(), Some(Role::Button));
-        for _ in 0..32 {
+        for _ in 0..40 {
             if window.find("retry").focused() == Some(true) {
                 break;
             }

@@ -2,6 +2,8 @@
 
 mod changed_files;
 mod conversation;
+mod jobs;
+mod new_job;
 mod new_session;
 mod project;
 mod settings;
@@ -9,6 +11,7 @@ mod settings;
 use essorun_blocks::{list_row::Symbol, look::Icon, status::State};
 use essorun_core::api::SessionState;
 use essorun_desktop::{
+    memory::JobDraftKey,
     state::{AppState, Machine},
     tabs::Tab,
 };
@@ -65,6 +68,15 @@ impl PageView {
             Tab::Project(name) => {
                 Self::new::<project::ProjectPage>(state, name.clone(), window, cx)
             }
+            Tab::Jobs => Self::new::<jobs::JobsPage>(state, (), window, cx),
+            Tab::NewJob(id) => {
+                let key = JobDraftKey::New(id.clone());
+                Self::new::<new_job::JobFormPage>(state, key, window, cx)
+            }
+            Tab::EditJob(key) => {
+                let key = JobDraftKey::Edit(key.clone());
+                Self::new::<new_job::JobFormPage>(state, key, window, cx)
+            }
             Tab::Look => Self::new::<settings::SettingsPage>(state, (), window, cx),
         }
     }
@@ -76,6 +88,9 @@ pub fn caption(tab: &Tab, state: &AppState) -> Caption {
         Tab::Session(key) => conversation::ConversationPage::caption(key, state),
         Tab::NewSession(id) => new_session::NewSessionPage::caption(id, state),
         Tab::Project(name) => project::ProjectPage::caption(name, state),
+        Tab::Jobs => jobs::JobsPage::caption(&(), state),
+        Tab::NewJob(id) => new_job::JobFormPage::caption(&JobDraftKey::New(id.clone()), state),
+        Tab::EditJob(key) => new_job::JobFormPage::caption(&JobDraftKey::Edit(key.clone()), state),
         Tab::Look => settings::SettingsPage::caption(&(), state),
     }
 }

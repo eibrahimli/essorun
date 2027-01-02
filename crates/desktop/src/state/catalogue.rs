@@ -86,15 +86,13 @@ impl Machine {
 
     pub fn run(&self, job: &Id, run: &Id) -> Option<(&Job, &RunInfo)> {
         let job = self.jobs.get(job)?;
-        Some((job, runs(job).find(|one| one.id == *run)?))
+        Some((job, job.run(run)?))
     }
 
     /// The job that started this session.
     pub fn job_of(&self, session: &SessionInfo) -> Option<&Job> {
         let run = session.run.as_ref()?;
-        self.jobs
-            .values()
-            .find(|job| runs(job).any(|one| one.id == *run))
+        self.jobs.values().find(|job| job.run(run).is_some())
     }
 }
 
@@ -212,15 +210,16 @@ impl Need<'_> {
     }
 }
 
-fn runs(job: &Job) -> impl Iterator<Item = &RunInfo> {
-    let last = &job.info.last_runs;
-    let active = job.info.active_run.as_deref();
-    last.iter()
-        .chain(active.filter(|run| last.iter().all(|one| one.id != run.id)))
-}
-
 fn waits(run: &RunInfo) -> bool {
     matches!(run.state, RunState::NeedsYou | RunState::Interrupted)
+}
+
+/// What the user should look at once. A run that did nothing is no news.
+fn is_result(state: RunState) -> bool {
+    matches!(
+        state,
+        RunState::Failed | RunState::Finished | RunState::FinishedNotChecked
+    )
 }
 
 fn run_time(run: &RunInfo) -> Moment {
@@ -246,21 +245,13 @@ pub fn needs_you(machines: &[Machine]) -> Vec<Need<'_>> {
         .iter()
         .flat_map(|machine| {
             machine.jobs.values().flat_map(move |job| {
-                runs(job)
+                job.runs()
                     .filter(|run| {
-                        let result = matches!(
-                            run.state,
-                            RunState::Failed
-                                | RunState::Finished
-                                | RunState::FinishedNotChecked
-                                | RunState::NothingChanged
-                        );
+                        // The same conversation can be there already, with its question.
                         let session = run.session.as_ref();
-                        let row = session.is_some_and(|id| machine.sessions.contains_key(id));
-                        match &job.seen {
-                            Some(seen) => (result || waits(run) && !row) && !seen.contains(&run.id),
-                            None => waits(run) && !row,
-                        }
+                        let row = session.and_then(|id| machine.sessions.get(id));
+                        !row.is_some_and(SessionRow::needs_you)
+                            && (waits(run) || is_result(run.state) && job.is_unseen(&run.id))
                     })
                     .map(move |run| (machine, job, run))
             })

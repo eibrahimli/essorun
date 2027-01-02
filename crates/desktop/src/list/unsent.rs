@@ -33,7 +33,7 @@ impl Unsent {
         let updates = cx.subscribe(&state, |this, state, change, cx| {
             if matches!(
                 change,
-                Change::Draft(_) | Change::Layout | Change::Catalogue
+                Change::Draft(_) | Change::JobDraft(_) | Change::Layout | Change::Catalogue
             ) {
                 this.tabs = state.read(cx).unsent();
             } else if !matches!(change, Change::Saving) {

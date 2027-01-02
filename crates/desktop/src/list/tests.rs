@@ -89,7 +89,7 @@ fn the_drawn_rows_fit_and_the_list_remembers_folds_when_hidden() {
         assert_eq!(window.find("new").bounds().origin, point(px(8.), px(40.)));
         assert_eq!(window.find("needs-you").label(), Some("Needs you 4"));
         assert_eq!(window.find("jobs").bounds().origin, point(px(6.), px(230.)));
-        assert_eq!(window.find("jobs").disabled(), Some(true));
+        assert_ne!(window.find("jobs").disabled(), Some(true));
         assert_eq!(window.find("add-project").disabled(), Some(true));
         assert_eq!(window.find(LOGIN).bounds().origin, point(px(6.), px(325.)));
         assert_eq!(window.find(LOGIN).bounds().size, size(px(252.), px(28.)));
@@ -517,32 +517,6 @@ fn a_failed_session_leaves_both_lists_when_archived_or_deleted() {
             }
         });
     }
-}
-
-#[test]
-fn a_result_without_a_conversation_tells_its_reason_and_goes() {
-    let mut app = app();
-    let machine = MachineId("vps".into());
-    let run = "run-0000000000000120";
-    let mut job = app
-        .snapshot(&machine)
-        .jobs
-        .into_iter()
-        .find(|job| job.info.job.name == "Update packages")
-        .unwrap();
-    job.info.last_runs[0].session = None;
-    app.tell(&machine, Ok(News::Job(job)));
-    app.hidden.update(|window, cx| window.click(run, cx));
-    app.hidden.update(|window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find(run).is_none());
-        assert_eq!(window.find("needs-you").label(), Some("Needs you 3"));
-        let notice = window.find("list-notice");
-        assert_eq!(notice.label(), Some("“Update packages” failed."));
-        assert_eq!(notice.description(), Some("npm test did not pass"));
-        window.click("close-list-notice", cx);
-        assert!(window.try_find("list-notice").is_none());
-    });
 }
 
 #[test]

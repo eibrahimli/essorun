@@ -8,6 +8,7 @@ use crate::{
     conversation::{Ending, Question, Rest, Turn},
     daemon::{Daemon, Failure, Result},
     memory::{Attempt, CommentLine},
+    tabs::Tab,
 };
 use essorun_core::{
     api::{
@@ -71,11 +72,17 @@ pub enum Operation {
     Archive(Key),
     Restore(Key),
     Delete(Key),
-    SeeRun(Key),
+    /// The run, and the end of it that the user saw.
+    SeeRun(Key, Moment),
+    RunJob(Key),
+    RetryRun(Key),
+    /// Pauses a job or lets it go on.
+    PauseJob(Key),
+    RemoveJob(Key),
 }
 
 impl Operation {
-    /// The session or run that received the command.
+    /// The session, run or job that received the command.
     pub fn key(&self) -> &Key {
         match self {
             Self::Answer(key, _)
@@ -89,7 +96,11 @@ impl Operation {
             | Self::Archive(key)
             | Self::Restore(key)
             | Self::Delete(key)
-            | Self::SeeRun(key) => key,
+            | Self::SeeRun(key, _)
+            | Self::RunJob(key)
+            | Self::RetryRun(key)
+            | Self::PauseJob(key)
+            | Self::RemoveJob(key) => key,
         }
     }
 }
@@ -107,22 +118,30 @@ pub(super) struct Stop {
 
 pub(super) enum Call {
     Core(Request),
-    SeeRun(Id),
+    SeeRun(Id, Moment),
 }
 
 impl Call {
     fn send(&self, daemon: &dyn Daemon) -> BoxFuture<'static, Result<Reply>> {
         match self {
             Self::Core(request) => daemon.request(request.clone()),
-            Self::SeeRun(id) => daemon.mark_seen(id.clone()),
+            Self::SeeRun(run, ended) => daemon.see_run(run.clone(), *ended),
         }
     }
 
-    /// A stable request id identifies the same start or message on a second try.
+    /// A stable request id identifies the same start or message on a second try. A
+    /// pause and a seen run only say how something should be.
     fn can_repeat(&self) -> bool {
         matches!(
             self,
-            Self::Core(Request::Start(_) | Request::Say { .. } | Request::TakeBack { .. })
+            Self::Core(
+                Request::Start(_)
+                    | Request::Say { .. }
+                    | Request::TakeBack { .. }
+                    | Request::AddJob(_)
+                    | Request::RunJob { .. }
+                    | Request::PauseJob { .. }
+            ) | Self::SeeRun(..)
         )
     }
 
@@ -133,14 +152,19 @@ impl Call {
                 | Request::Say { .. }
                 | Request::Answer { .. }
                 | Request::Queue { .. }
-                | Request::TakeBack { .. }),
+                | Request::TakeBack { .. }
+                | Request::AddJob(_)
+                | Request::ChangeJob(_)
+                | Request::PauseJob { .. }
+                | Request::RunJob { .. }
+                | Request::RetryRun { .. }),
             ) => Some(
                 daemon
                     .request_timeout(request)
                     .map_or(SEND_FOR, |time| time.min(SEND_FOR)),
             ),
             Self::Core(request) => daemon.request_timeout(request),
-            Self::SeeRun(_) => Some(Duration::from_secs(10)),
+            Self::SeeRun(..) => Some(Duration::from_secs(10)),
         }
     }
 }
@@ -498,7 +522,8 @@ impl AppState {
                     });
                 cx.emit(Change::Catalogue);
             }
-            self.update_tabs(|tabs| tabs.started(draft, session), cx);
+            let old = Tab::NewSession(draft.clone());
+            self.update_tabs(|tabs| tabs.replace(&old, Tab::Session(session)), cx);
         }
         self.save();
         self.set_delivery(key, Delivery::Sent, cx);
@@ -1133,22 +1158,6 @@ impl AppState {
         );
     }
 
-    pub fn mark_run_seen(&mut self, key: Key, cx: &mut Context<Self>) {
-        if !self.machine(&key.machine).is_some_and(|machine| {
-            machine.jobs.values().any(|job| {
-                job.seen.is_some() && job.info.last_runs.iter().any(|run| run.id == key.id)
-            })
-        }) {
-            return;
-        }
-        self.operate(
-            &key.machine,
-            Operation::SeeRun(key.clone()),
-            Call::SeeRun(key.id),
-            cx,
-        );
-    }
-
     /// Opens the window that asks before this session is deleted.
     pub fn ask_delete(&mut self, key: Key, cx: &mut Context<Self>) {
         if self.deleting.is_none() && self.session(&key).is_some() {
@@ -1227,7 +1236,7 @@ impl AppState {
         }
     }
 
-    fn operate(
+    pub(super) fn operate(
         &mut self,
         machine: &MachineId,
         operation: Operation,
@@ -1268,6 +1277,9 @@ impl AppState {
                 } else {
                     delivery(&result)
                 };
+                if let (Operation::SeeRun(run, ended), Delivery::Sent) = (&operation, &shown) {
+                    state.saw_run(run, *ended, cx);
+                }
                 state.set_operation(operation, shown, cx);
             });
         })
@@ -1309,7 +1321,7 @@ impl AppState {
                     | Operation::Archive(_)
                     | Operation::Restore(_)
                     | Operation::Delete(_)
-                    | Operation::SeeRun(_)
+                    | Operation::SeeRun(..)
             )
         {
             let timer = cx.background_executor().timer(LIST_WAIT);
@@ -1418,7 +1430,7 @@ fn goes_first(rest: &Rest) -> bool {
 }
 
 /// These refusals come after the daemon has checked for the original request.
-fn settles_attempt(problem: &Problem) -> bool {
+pub(super) fn settles_attempt(problem: &Problem) -> bool {
     matches!(
         problem,
         Problem::Busy
@@ -1426,12 +1438,18 @@ fn settles_attempt(problem: &Problem) -> bool {
             | Problem::QueueFull
             | Problem::MessageGone
             | Problem::MessageSending
+            | Problem::JobBusy
+            | Problem::Exists { .. }
     )
 }
 
 fn done(reply: Result<Reply>) -> Result<()> {
     match reply? {
-        Reply::Done | Reply::Session(_) | Reply::DeletedExceptAgentCopy => Ok(()),
+        Reply::Done
+        | Reply::Session(_)
+        | Reply::DeletedExceptAgentCopy
+        | Reply::Job(_)
+        | Reply::Run(_) => Ok(()),
         _ => Err(Failure::UnexpectedReply),
     }
 }

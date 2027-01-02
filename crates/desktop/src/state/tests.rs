@@ -2,6 +2,8 @@ use super::*;
 use crate::clock::{DAY, MINUTE};
 use essorun_core::api::{ProjectSettings, SessionInfo, SessionState};
 
+mod jobs;
+
 #[test]
 fn a_silent_daemon_times_out_and_only_an_explicit_retry_reuses_the_message_id() {
     use essorun_core::api::{Reply, Request};
@@ -33,7 +35,11 @@ fn a_silent_daemon_times_out_and_only_an_explicit_retry_reuses_the_message_id() 
             stream::pending().boxed()
         }
 
-        fn mark_seen(&self, _: Id) -> future::BoxFuture<'static, crate::daemon::Result<Reply>> {
+        fn see_run(
+            &self,
+            _: Id,
+            _: Moment,
+        ) -> future::BoxFuture<'static, crate::daemon::Result<Reply>> {
             future::pending().boxed()
         }
     }
@@ -368,9 +374,10 @@ fn a_paused_watch_can_retry_now_and_on_wake() {
                 .boxed()
         }
 
-        fn mark_seen(
+        fn see_run(
             &self,
             _: Id,
+            _: Moment,
         ) -> BoxFuture<'static, crate::daemon::Result<essorun_core::api::Reply>> {
             panic!("watch cannot mark a run seen");
         }
@@ -556,7 +563,7 @@ fn unknown_seen_runs_only_show_when_the_user_is_needed() {
     machine.jobs.insert(
         job.clone(),
         crate::daemon::Job {
-            seen: None,
+            unseen: None,
             info: JobInfo {
                 job: JobSettings {
                     id: job,
@@ -596,7 +603,10 @@ mod reviews {
     type Answer = oneshot::Sender<crate::daemon::Result<Reply>>;
 
     #[derive(Default)]
-    struct DaemonReplies(Mutex<VecDeque<(Request, Answer)>>);
+    pub struct DaemonReplies(
+        Mutex<VecDeque<(Request, Answer)>>,
+        pub Mutex<VecDeque<(Id, Moment, Answer)>>,
+    );
 
     impl Daemon for DaemonReplies {
         fn request(&self, request: Request) -> BoxFuture<'static, crate::daemon::Result<Reply>> {
@@ -613,20 +623,31 @@ mod reviews {
             futures::stream::pending().boxed()
         }
 
-        fn mark_seen(&self, _: Id) -> BoxFuture<'static, crate::daemon::Result<Reply>> {
-            panic!("no runs in this test")
+        fn see_run(
+            &self,
+            run: Id,
+            ended: Moment,
+        ) -> BoxFuture<'static, crate::daemon::Result<Reply>> {
+            let (send, receive) = oneshot::channel();
+            self.1.lock().unwrap().push_back((run, ended, send));
+            async move { receive.await.unwrap() }.boxed()
         }
     }
 
-    struct Desktop {
-        cx: TestAppContext,
-        state: gpui_kit::Entity<AppState>,
-        daemon: Arc<DaemonReplies>,
-        machine: MachineId,
+    pub struct Desktop {
+        pub cx: TestAppContext,
+        pub state: gpui_kit::Entity<AppState>,
+        pub daemon: Arc<DaemonReplies>,
+        pub machine: MachineId,
     }
 
     impl Desktop {
-        fn new() -> Self {
+        pub fn new() -> Self {
+            Self::with(Memory::default(), Vec::new())
+        }
+
+        /// Starts the app with what it remembers.
+        pub fn with(memory: Memory, jobs: Vec<crate::daemon::Job>) -> Self {
             let cx = TestAppContext::single();
             let daemon = Arc::new(DaemonReplies::default());
             let machine = crate::local::Local::id();
@@ -634,7 +655,7 @@ mod reviews {
                 cx.new(|cx| {
                     AppState::new(
                         Clock::manual(Moment(0), jiff::tz::TimeZone::UTC),
-                        Memory::default(),
+                        memory,
                         None,
                         vec![(machine.clone(), "Mac".into(), daemon.clone())],
                         cx,
@@ -647,24 +668,29 @@ mod reviews {
                 daemon,
                 machine,
             };
-            app.news(News::Snapshot(snapshot(vec![project("shop")])));
+            let mut first = snapshot(vec![project("shop")]);
+            first.jobs = jobs;
+            app.news(News::Snapshot(first));
             app
         }
 
-        fn update<R>(&self, action: impl FnOnce(&mut AppState, &mut Context<AppState>) -> R) -> R {
+        pub fn update<R>(
+            &self,
+            action: impl FnOnce(&mut AppState, &mut Context<AppState>) -> R,
+        ) -> R {
             self.cx.update(|cx| self.state.update(cx, action))
         }
 
-        fn read<R>(&self, read: impl FnOnce(&AppState) -> R) -> R {
+        pub fn read<R>(&self, read: impl FnOnce(&AppState) -> R) -> R {
             self.cx.run_until_parked();
             self.cx.read(|cx| read(self.state.read(cx)))
         }
 
-        fn news(&self, news: News) {
+        pub fn news(&self, news: News) {
             self.update(|state, cx| state.news(&self.machine, Ok(news), cx));
         }
 
-        fn request(&self) -> (Request, Answer) {
+        pub fn request(&self) -> (Request, Answer) {
             self.cx.run_until_parked();
             self.daemon
                 .0
@@ -672,6 +698,11 @@ mod reviews {
                 .unwrap()
                 .pop_front()
                 .expect("a daemon request")
+        }
+
+        pub fn requests(&self) -> usize {
+            self.cx.run_until_parked();
+            self.daemon.0.lock().unwrap().len()
         }
     }
 

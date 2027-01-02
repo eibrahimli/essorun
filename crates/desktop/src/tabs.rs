@@ -18,6 +18,10 @@ pub enum Tab {
     ChangedFiles(Key),
     NewSession(Id),
     Project(String),
+    /// All jobs, and the one that is chosen in the state.
+    Jobs,
+    NewJob(Id),
+    EditJob(Key),
     Look,
 }
 
@@ -29,6 +33,9 @@ impl Tab {
             Self::ChangedFiles(key) => format!("changes-{}-{}", key.machine.0, key.id),
             Self::NewSession(id) => format!("draft-{id}"),
             Self::Project(name) => format!("project-tab-{name}"),
+            Self::Jobs => "jobs-tab".into(),
+            Self::NewJob(id) => format!("new-job-{id}"),
+            Self::EditJob(key) => format!("edit-job-{}-{}", key.machine.0, key.id),
             Self::Look => "settings-tab".into(),
         }
     }
@@ -714,16 +721,16 @@ impl Tabs {
         }
     }
 
-    /// Replaces the new-session tab after its request has been accepted.
-    pub fn started(&mut self, draft: &Id, session: Key) {
-        let Some((id, index)) = self.location(&Tab::NewSession(draft.clone())) else {
+    /// Puts another page in the place of this one, or closes it when that page is
+    /// open already.
+    pub fn replace(&mut self, old: &Tab, new: Tab) {
+        let Some((id, index)) = self.location(old) else {
             return;
         };
-        let tab = Tab::Session(session);
-        if self.location(&tab).is_some() {
+        if self.location(&new).is_some() {
             self.close(id, index);
         } else if let Some(part) = self.tree.part_mut(id) {
-            part.tabs[index] = tab;
+            part.tabs[index] = new;
         }
     }
 
@@ -848,6 +855,41 @@ mod tests {
         );
         tabs.close(1, 0);
         assert_eq!(tabs.active_part().active(), &tab("one"));
+    }
+
+    #[test]
+    fn job_tabs_are_read_again_next_to_old_and_unknown_ones() {
+        let key = |id: &str| Key {
+            machine: crate::daemon::MachineId("mac".into()),
+            id: Id::try_from(id.to_owned()).unwrap(),
+        };
+        let id = key("0000000000000001").id;
+        let part: Part = serde_json::from_str(
+            r#"{"id":1,"selected":3,"tabs":["look",{"session":{"machine":"mac","id":"0000000000000002"}},
+            {"job-from-tomorrow":"x"},"jobs",{"new-job":"0000000000000001"},
+            {"edit-job":{"machine":"mac","id":"0000000000000003"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            part.tabs,
+            [
+                Tab::Look,
+                Tab::Session(key("0000000000000002")),
+                Tab::Jobs,
+                Tab::NewJob(id.clone()),
+                Tab::EditJob(key("0000000000000003")),
+            ]
+        );
+        assert_eq!(part.active(), &Tab::Jobs);
+        let saved = serde_json::to_string(&part).unwrap();
+        assert_eq!(serde_json::from_str::<Part>(&saved).unwrap(), part);
+
+        let mut tabs = Tabs::single(vec![Tab::NewJob(id.clone()), Tab::Look], 0);
+        tabs.replace(&Tab::NewJob(id.clone()), Tab::Jobs);
+        assert_eq!(tabs.active_part().tabs, [Tab::Jobs, Tab::Look]);
+        tabs.open(Tab::NewJob(id.clone()), Place::Current);
+        tabs.replace(&Tab::NewJob(id), Tab::Jobs);
+        assert_eq!(tabs.active_part().tabs, [Tab::Jobs, Tab::Look]);
     }
 
     #[test]

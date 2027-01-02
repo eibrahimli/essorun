@@ -1,11 +1,13 @@
 //! One app entity. Pages read its projections and subscribe to their changes.
 
 mod catalogue;
+mod jobs;
 mod queue;
 mod requests;
 mod start_problem;
 
 pub use catalogue::{MODEL, Machine, Need, Project, ProjectSessions, REASONING, SessionRow};
+pub use jobs::{JobRow, JobRuns, RUNS_PAGE, Removal};
 pub use queue::QueueRow;
 pub use requests::{Delivery, Denial, Operation, ReasonAction};
 pub use start_problem::StartProblem;
@@ -13,8 +15,9 @@ pub use start_problem::StartProblem;
 use crate::{
     clock::Clock,
     conversation::{Changed, History},
-    daemon::{Daemon, Failure, Key, MachineId, News, Session},
-    memory::{Draft, DraftKey, Look, Memory, SavedSession, WindowPlace, Writer},
+    daemon::{Daemon, Failure, Job, Key, MachineId, News, Session},
+    job_words,
+    memory::{Draft, DraftKey, JobDraftKey, Look, Memory, SavedSession, WindowPlace, Writer},
     tabs::{PartId, Place, Tab, Tabs},
 };
 use essorun_blocks::look;
@@ -44,6 +47,9 @@ pub enum Change {
     Session(Key),
     History(Key, Changed),
     Draft(DraftKey),
+    /// The chosen job or run, the list of runs, or the question before a removal.
+    Jobs,
+    JobDraft(JobDraftKey),
     Operation(Operation),
     Settings(MachineId, String),
     Saving,
@@ -95,6 +101,7 @@ pub struct AppState {
     settings_opened: bool,
     timer: Option<(Moment, Task<()>)>,
     deleting: Option<Key>,
+    jobs: jobs::Jobs,
 }
 
 impl EventEmitter<Change> for AppState {}
@@ -131,7 +138,9 @@ impl AppState {
             settings_opened: false,
             timer: None,
             deleting: None,
+            jobs: jobs::Jobs::default(),
         };
+        state.sync_job_forms(cx);
         for (id, name, daemon) in connections {
             state.machines.push(Machine::new(id.clone(), name));
             state.daemons.insert(id.clone(), daemon);
@@ -154,6 +163,11 @@ impl AppState {
 
     /// Describes a failure in terms of the machine that received the request.
     pub fn failure_words(&self, id: &MachineId, failure: &Failure) -> String {
+        if let Failure::Refused(problem) = failure
+            && let Some(words) = job_words::problem(problem)
+        {
+            return words;
+        }
         if self.machine(id).is_some_and(|machine| {
             machine.is_this_mac()
                 && (*failure == Failure::Offline
@@ -316,18 +330,26 @@ impl AppState {
         change(&mut self.memory.tabs);
         if before != self.memory.tabs {
             self.settings_opened &= self.tabs().active_part().active() == &Tab::Look;
-            let open: BTreeSet<_> = self
-                .memory
-                .tabs
-                .sessions()
-                .chain(self.denials.keys().map(|(key, _)| key))
-                .collect();
-            self.follows.retain(|key, _| open.contains(key));
-            self.histories.retain(|key, _| open.contains(key));
-            self.queues.retain(|key, _| open.contains(key));
+            self.sync_job_forms(cx);
+            self.sync_runs(cx);
             self.save();
             cx.emit(Change::Layout);
         }
+    }
+
+    /// Forgets the histories that no page and no denial needs.
+    fn keep_histories(&mut self) {
+        let shown = self.shown_run();
+        let open: BTreeSet<_> = self
+            .memory
+            .tabs
+            .sessions()
+            .chain(self.denials.keys().map(|(key, _)| key))
+            .chain(&shown)
+            .collect();
+        self.follows.retain(|key, _| open.contains(key));
+        self.histories.retain(|key, _| open.contains(key));
+        self.queues.retain(|key, _| open.contains(key));
     }
 
     fn release_denial(&mut self, key: &Key, question: u64) -> bool {
@@ -335,6 +357,7 @@ impl AppState {
         if removed
             && !self.denials.keys().any(|(session, _)| session == key)
             && !self.tabs().sessions().any(|session| session == key)
+            && self.shown_run().as_ref() != Some(key)
         {
             self.histories.remove(key);
             self.follows.remove(key);
@@ -345,6 +368,7 @@ impl AppState {
     /// Opens from anywhere, selecting an existing tab if there is one.
     pub fn open_tab(&mut self, tab: Tab, place: Place, cx: &mut Context<Self>) {
         let already_open = self.tabs().active_part().active() == &tab;
+        self.see_run_of(&tab, cx);
         self.update_tabs(|tabs| tabs.open(tab, place), cx);
         if already_open {
             cx.emit(Change::FocusPage);
@@ -401,6 +425,10 @@ impl AppState {
     pub fn select_tab(&mut self, part: PartId, index: usize, cx: &mut Context<Self>) {
         let active = self.tabs().active_part();
         let already_selected = active.id == part && active.selected == index;
+        let tab = self.tabs().part(part).and_then(|part| part.tabs.get(index));
+        if let Some(tab) = tab.cloned() {
+            self.see_run_of(&tab, cx);
+        }
         self.update_tabs(|tabs| tabs.select(part, index), cx);
         if already_selected {
             cx.emit(Change::FocusPage);
@@ -415,6 +443,9 @@ impl AppState {
             .find(|row| row.id == part)
             .and_then(|row| row.tabs.get(index))
             .cloned();
+        if let Some(tab) = &closing {
+            self.close_job_form(tab);
+        }
         if let Some(Tab::NewSession(id)) = closing {
             if self.draft(&DraftKey::NewSession(id.clone())).is_empty() {
                 self.memory.new_projects.remove(&id);
@@ -612,6 +643,8 @@ impl AppState {
     pub fn is_gone(&self, tab: &Tab) -> bool {
         matches!(tab, Tab::Session(key) | Tab::ChangedFiles(key) if self.session(key).is_none()
             && self.machine(&key.machine).is_some_and(|machine| machine.status.is_some()))
+            || matches!(tab, Tab::EditJob(key) if self.job(key).is_none()
+                && self.machine(&key.machine).is_some_and(|machine| machine.status.is_some()))
     }
 
     /// The closed tabs with a failed or unconfirmed send.
@@ -634,6 +667,15 @@ impl AppState {
                 tabs.push(tab);
             }
         }
+        for draft in &self.memory.job_drafts {
+            let delivery = self.job_delivery(&draft.key);
+            if (draft.not_sent || draft.attempt.is_some())
+                && delivery != Some(&Delivery::Sending)
+                && self.tabs().location(&draft.key.tab()).is_none()
+            {
+                tabs.push(draft.key.tab());
+            }
+        }
         for key in self.unconfirmed_edits() {
             let tab = Tab::Session(key.clone());
             if self.tabs().location(&tab).is_none() && !tabs.contains(&tab) {
@@ -644,6 +686,10 @@ impl AppState {
     }
 
     pub fn has_unconfirmed_draft(&self, tab: &Tab) -> bool {
+        if let Some(key) = JobDraftKey::of(tab) {
+            return self.job_draft_held(&key)
+                && self.job_delivery(&key) != Some(&Delivery::Sending);
+        }
         self.memory.drafts.iter().any(|draft| {
             draft.attempt.is_some()
                 && self.delivery(&draft.key) != Some(&Delivery::Sending)
@@ -826,11 +872,10 @@ impl AppState {
                 machine.status = Some(snapshot.status);
                 machine.modes = snapshot.modes;
                 machine.replace_projects(snapshot.projects);
-                machine.jobs = snapshot
-                    .jobs
-                    .into_iter()
+                let jobs = (snapshot.jobs.into_iter())
                     .map(|job| (job.info.job.id.clone(), job))
                     .collect();
+                let old_jobs = std::mem::replace(&mut machine.jobs, jobs);
                 let before = std::mem::take(&mut machine.sessions);
                 machine.sessions = snapshot
                     .sessions
@@ -867,6 +912,7 @@ impl AppState {
                 }
                 self.sync_queues(id, cx);
                 self.repeat_edits(|key| &key.machine == id, cx);
+                self.jobs_replaced(id, &old_jobs, cx);
                 cx.emit(Change::Catalogue);
             }
             Ok(News::Status(status)) => {
@@ -964,11 +1010,20 @@ impl AppState {
                 }));
             }
             Ok(News::Job(job)) => {
-                machine.jobs.insert(job.info.job.id.clone(), job);
+                let key = Key {
+                    machine: id.clone(),
+                    id: job.info.job.id.clone(),
+                };
+                let old = machine.jobs.insert(key.id.clone(), job);
+                self.job_changed(&key, old.as_ref(), cx);
+                self.sync_job_forms(cx);
+                self.sync_runs(cx);
                 cx.emit(Change::Catalogue);
             }
             Ok(News::JobDeleted(job)) => {
                 machine.jobs.remove(&job);
+                self.forget_jobs(|key| key.machine == *id && key.id == job, cx);
+                self.sync_runs(cx);
                 cx.emit(Change::Catalogue);
             }
             Err(failure) => {
@@ -981,6 +1036,21 @@ impl AppState {
         }
         self.confirm_starts(id, cx);
         self.timer(cx);
+    }
+
+    /// Everything that waits for a job looks at the new list of its machine.
+    fn jobs_replaced(&mut self, id: &MachineId, old: &BTreeMap<Id, Job>, cx: &mut Context<Self>) {
+        let now = self.machine(id).into_iter().flat_map(|one| one.jobs.keys());
+        let now: BTreeSet<_> = now.cloned().collect();
+        self.forget_jobs(|key| key.machine == *id && !now.contains(&key.id), cx);
+        for job in now {
+            let old = old.get(&job);
+            let machine = id.clone();
+            self.job_changed(&Key { machine, id: job }, old, cx);
+        }
+        self.forget_runs_of(id);
+        self.sync_job_forms(cx);
+        self.sync_runs(cx);
     }
 }
 

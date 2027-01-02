@@ -1,7 +1,10 @@
 //! The app's connection to a daemon on one machine.
 
 use essorun_core::{
-    api::{Entry, JobInfo, Problem, ProjectSettings, Reply, Request, SessionInfo, Status},
+    api::{
+        Entry, JobInfo, Moment, Problem, ProjectSettings, Reply, Request, RunInfo, SessionInfo,
+        Status,
+    },
     id::Id,
 };
 use futures::{future::BoxFuture, stream::BoxStream};
@@ -74,11 +77,60 @@ pub struct Session {
     pub mode: Option<String>,
 }
 
-/// A job and the runs already opened by the user.
+/// The runs of a job that are over and that the user has opened on no device.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Unseen {
+    /// The newest one first. A daemon sends only some of them.
+    pub runs: Vec<RunInfo>,
+    /// How many there are in all.
+    pub count: u32,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Job {
     pub info: JobInfo,
-    pub seen: Option<Vec<Id>>,
+    /// `None` when the daemon does not remember what the user has seen.
+    pub unseen: Option<Unseen>,
+}
+
+/// The one place to change when `JobInfo` says which runs were not seen.
+impl From<JobInfo> for Job {
+    fn from(info: JobInfo) -> Self {
+        Self { info, unseen: None }
+    }
+}
+
+impl Job {
+    /// All runs that the news tells about, each one once.
+    pub fn runs(&self) -> impl Iterator<Item = &RunInfo> {
+        let last = &self.info.last_runs;
+        let active = self.info.active_run.as_deref();
+        let active = active.filter(|run| last.iter().all(|one| one.id != run.id));
+        let unseen = self.unseen.iter().flat_map(|unseen| &unseen.runs);
+        let unseen = unseen.filter(move |run| {
+            last.iter().all(|one| one.id != run.id) && active.is_none_or(|one| one.id != run.id)
+        });
+        last.iter().chain(active).chain(unseen)
+    }
+
+    pub fn run(&self, id: &Id) -> Option<&RunInfo> {
+        self.runs().find(|run| run.id == *id)
+    }
+
+    pub fn is_unseen(&self, run: &Id) -> bool {
+        let unseen = self.unseen.as_ref();
+        unseen.is_some_and(|unseen| unseen.runs.iter().any(|one| one.id == *run))
+    }
+
+    /// Takes a run off the list, unless it ended again after the end that was seen.
+    pub fn saw(&mut self, run: &Id, ended: Moment) {
+        if let Some(unseen) = &mut self.unseen {
+            let before = unseen.runs.len();
+            (unseen.runs).retain(|one| one.id != *run || one.ended.is_some_and(|end| end > ended));
+            let gone = u32::try_from(before - unseen.runs.len()).unwrap_or(u32::MAX);
+            unseen.count = unseen.count.saturating_sub(gone);
+        }
+    }
 }
 
 /// The current state of a machine.
@@ -118,5 +170,7 @@ pub trait Daemon: Send + Sync {
 
     /// A snapshot, then all changes. When this ends or fails, the app asks again after a pause.
     fn watch(&self) -> BoxStream<'static, Result<News>>;
-    fn mark_seen(&self, run: Id) -> BoxFuture<'static, Result<Reply>>;
+    /// Says that the user has seen this end of a run. Asking twice is harmless, and
+    /// a run that has ended again stays not seen.
+    fn see_run(&self, run: Id, ended: Moment) -> BoxFuture<'static, Result<Reply>>;
 }

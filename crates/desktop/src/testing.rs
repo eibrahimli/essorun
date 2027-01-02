@@ -20,6 +20,7 @@ use gpui_kit::{
 use std::{path::PathBuf, time::Duration};
 
 mod empty;
+mod jobs;
 
 pub struct DesktopTest {
     pub hidden: Hidden,

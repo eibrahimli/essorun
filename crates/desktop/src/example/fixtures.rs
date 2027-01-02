@@ -1,17 +1,20 @@
 //! The stories and job rows used by the drawings.
 
-use super::{Line, Machine, Options, Progress, Story, id, step_id};
+use super::{
+    Line, Machine, Options, Progress, Story, id,
+    jobs::{ExampleJob, RunStory, check_output, pull_request},
+    step_id,
+};
 use crate::{
     clock::{DAY, MINUTE},
-    daemon::Job,
     state::{MODEL, REASONING},
 };
 use essorun_core::{
     api::{
-        AnswerChoice, Choice, Item, JobInfo, JobResult, JobSettings, Moment, ProjectSettings,
-        RunInfo, RunState, SessionInfo, SessionState, Setting, ToolState, ToolStep,
+        AnswerChoice, Choice, Item, JobResult, JobSettings, Moment, ProjectSettings, RunInfo,
+        RunState, SessionInfo, SessionState, Setting, ToolState, ToolStep,
     },
-    schedule::{Repeat, Schedule},
+    schedule::{Day, Repeat, Schedule},
 };
 use std::collections::BTreeMap;
 
@@ -428,6 +431,8 @@ pub(super) fn machine(mac: bool, options: Options) -> Machine {
         .collect(),
         sessions: BTreeMap::new(),
         jobs: jobs(mac),
+        removed_jobs: Default::default(),
+        plans: Default::default(),
         watchers: Vec::new(),
         changed: None,
         next_start: None,
@@ -539,44 +544,54 @@ pub(super) fn machine(mac: bool, options: Options) -> Machine {
             "Update the packages and run the tests.",
         );
         story.state(at(26, "04:00"), Working, None);
-        story.emit(row.changed, Item::Tool(ToolStep {
-            id: "job-tests".into(), title: Some("Ran 51 tests".into()), kind: Some("execute".into()),
-            state: Some(ToolState::Failed), exit: Some(1), input: Some("npm test".into()),
-            output: Some("checkout.test.ts\n× adds VAT to the total\nexpected 23.00\nreceived 0.23\n50 passed, 1 failed".into()),
-            ..ToolStep::default()
-        }));
+        story.emit(row.changed, check_output());
         story.state(row.changed, Failed, Some("npm test did not pass."));
         if let Some(entries) = options.entries {
             measurement(&mut story, &row, entries);
         }
+        let reason = Some("npm test did not pass".into());
+        story.run = Some(RunStory::ended(RunState::Failed, reason, row.changed));
+        story.unmerged = true;
         machine.sessions.insert(id(220), story);
-        add_passed_run(&mut machine);
+        for row in passed_runs() {
+            let mut story = row.story();
+            story.session.info.run = Some(id(row.number - 100));
+            story.run = Some(RunStory::ended(RunState::Finished, None, row.changed));
+            finished(
+                &mut story,
+                &row,
+                "I fixed the checkout test. All 51 tests passed.",
+            );
+            machine.sessions.insert(id(row.number), story);
+        }
     }
     machine
 }
 
-/// Gives the passed job a conversation to open from Needs you.
-fn add_passed_run(machine: &mut Machine) {
-    let row = Row {
-        number: 250,
+/// The passed runs that have a conversation and a number of changed files.
+fn passed_runs() -> impl Iterator<Item = Row> {
+    [
+        (250, "run-tests-and-fix-errors", 26, "07:21", 1),
+        (221, "update-packages", 25, "04:08", 6),
+        (224, "update-packages", 21, "04:09", 3),
+    ]
+    .into_iter()
+    .map(|(number, name, day, end, files)| Row {
+        number,
         project: "shop",
-        title: "Run tests and fix errors",
-        branch: "essorun/run-tests/2026-12-26-0700",
+        title: if number == 250 {
+            "Run tests and fix errors"
+        } else {
+            "Update packages"
+        },
+        branch: name,
         agent: "codex",
         state: Ready,
-        changed: at(26, "07:21"),
-        files: 1,
+        changed: at(day, end),
+        files,
         mac: false,
         archived: false,
-    };
-    let mut story = row.story();
-    story.session.info.run = Some(id(150));
-    finished(
-        &mut story,
-        &row,
-        "I fixed the checkout test. All 51 tests passed.",
-    );
-    machine.sessions.insert(id(row.number), story);
+    })
 }
 
 fn user(story: &mut Story, at: Moment, text: &str) {
@@ -916,93 +931,163 @@ fn measurement(story: &mut Story, row: &Row, entries: usize) {
     story.session.info.state = row.state;
 }
 
-fn jobs(mac: bool) -> Vec<Job> {
-    let definitions = if mac {
-        &[(
-            104,
-            "Write the weekly summary",
-            "billing",
-            "claude-code",
-            None,
-        )][..]
-    } else {
-        &[
-            (
-                101,
-                "Check for broken links",
-                "website",
-                "claude-code",
-                Some(at(26, "17:00")),
-            ),
-            (
-                102,
-                "Update packages",
-                "shop",
-                "codex",
-                Some(Moment(at(26, "04:00").0 + DAY)),
-            ),
-            (
-                103,
-                "Move old invoices",
-                "billing",
-                "codex",
-                Some(Moment(at(26, "22:00").0 + DAY)),
-            ),
-            (
-                105,
-                "Run tests and fix errors",
-                "shop",
-                "codex",
-                Some(Moment(at(26, "07:00").0 + DAY)),
-            ),
-        ][..]
+/// A run of a drawn job: when it was planned, how long it took, and its end.
+type DrawnRun = (Moment, i64, RunState);
+
+fn jobs(mac: bool) -> Vec<ExampleJob> {
+    use RunState::{
+        Failed, Finished, FinishedNotChecked as NotChecked, NothingChanged as Nothing, Skipped,
     };
-    definitions.iter().map(|&(number, name, project, agent, next)| {
-        let job = id(number);
-        let runs: &[(u32, u8, &str, &str, RunState)] = match number {
-            101 => &[(110, 26, "11:00", "11:02", RunState::NothingChanged)],
-            102 => &[
-                (120, 26, "04:00", "04:12", RunState::Failed),
-                (121, 25, "04:00", "04:08", RunState::Finished),
-                (122, 23, "04:00", "04:02", RunState::NothingChanged),
-                (123, 22, "04:00", "04:00", RunState::Skipped),
-                (124, 21, "04:00", "04:09", RunState::Finished),
-            ],
-            105 => &[(150, 26, "07:00", "07:21", RunState::Finished)],
-            _ => &[],
+    let clock = |text: &str| text.parse().expect("a job time");
+    let sundays = |back: i64| Moment(at(20, "23:00").0 - back * 7 * DAY);
+    if mac {
+        let repeat = Repeat::Days {
+            days: vec![Day::Sun],
+            time: clock("23:00"),
         };
-        let last_runs: Vec<_> = runs.iter().map(|&(run, day, start, end, state)| RunInfo {
-            id: id(run), job: job.clone(), planned: Some(at(day, start)), created: at(day, start),
-            ended: Some(at(day, end)), state,
+        let runs = [NotChecked, NotChecked, NotChecked, Skipped, NotChecked];
+        let runs = (0..).zip(runs).map(|(back, end)| (sundays(back), 3, end));
+        let mut job = job(104, "Write the weekly summary", repeat, runs.collect());
+        job.job.project = "billing".into();
+        job.job.agent = "claude-code".into();
+        job.job.check = false;
+        job.paused = true;
+        job.next = None;
+        return vec![job];
+    }
+    let mut links = job(
+        101,
+        "Check for broken links",
+        Repeat::Hours {
+            every: 6,
+            start: at(20, "23:00"),
+        },
+        vec![
+            (at(26, "11:00"), 2, Nothing),
+            (at(26, "05:00"), 3, NotChecked),
+            (at(25, "23:00"), 0, Skipped),
+            (at(25, "17:00"), 2, Nothing),
+            (at(25, "11:00"), 2, Nothing),
+        ],
+    );
+    links.job.project = "website".into();
+    links.job.agent = "claude-code".into();
+    links.job.check = false;
+    let mut packages = job(
+        102,
+        "Update packages",
+        Repeat::Daily {
+            time: clock("04:00"),
+        },
+        vec![
+            (at(26, "04:00"), 12, Failed),
+            (at(25, "04:00"), 8, Finished),
+            (at(23, "04:00"), 2, Nothing),
+            (at(22, "04:00"), 0, Skipped),
+            (at(21, "04:00"), 9, Finished),
+        ],
+    );
+    packages.job.message = "Update all packages to the newest small version. Run the tests after \
+                            each one, and undo a package when they fail."
+        .into();
+    packages.job.settings = [(MODEL, "gpt-6.3-astra"), (REASONING, "high")]
+        .map(|(id, value)| (id.into(), value.into()))
+        .into();
+    let mut invoices = job(
+        103,
+        "Move old invoices",
+        Repeat::Once {
+            date: "2026-12-27".into(),
+            time: clock("22:00"),
+        },
+        Vec::new(),
+    );
+    invoices.job.project = "billing".into();
+    let mut tests = job(
+        105,
+        "Run tests and fix errors",
+        Repeat::Days {
+            days: vec![Day::Mon, Day::Tue, Day::Wed, Day::Thu, Day::Fri],
+            time: clock("07:15"),
+        },
+        vec![
+            (at(26, "07:15"), 6, Finished),
+            (at(25, "07:15"), 9, Finished),
+            (at(24, "07:15"), 14, Failed),
+            (at(23, "07:15"), 7, Finished),
+            (at(22, "07:15"), 8, Finished),
+        ],
+    );
+    tests.job.message = "Run the tests. If one fails, find out why and fix it.".into();
+    tests.job.result = JobResult::PullRequest;
+    // Saturday is not in its plan, so somebody started it.
+    tests.runs[0].planned = None;
+    for run in &mut tests.runs {
+        if run.state == Finished {
+            run.pushed = true;
+            run.branch = Some(format!(
+                "essorun/run-tests-and-fix-errors/{}",
+                run.id.short()
+            ));
+            run.pull_request = Some(pull_request(&run.id));
+        }
+    }
+    for (job, runs) in [
+        (&mut packages, &[(0, 220), (1, 221), (4, 224)][..]),
+        (&mut tests, &[(0, 250)][..]),
+    ] {
+        for &(run, session) in runs {
+            job.runs[run].session = Some(id(session));
+        }
+        job.seen.remove(&job.runs[0].id);
+    }
+    packages.runs[0].branch = Some("essorun/update-packages/2026-12-25-0400".into());
+    vec![links, packages, invoices, tests]
+}
+
+/// A job of Codex in the shop whose runs the user has seen.
+fn job(number: u32, name: &str, repeat: Repeat, runs: Vec<DrawnRun>) -> ExampleJob {
+    let settings = JobSettings {
+        id: id(number),
+        name: name.into(),
+        project: "shop".into(),
+        agent: "codex".into(),
+        message: format!("{name}."),
+        settings: BTreeMap::new(),
+        schedule: Schedule {
+            zone: "UTC".into(),
+            repeat,
+        },
+        result: JobResult::Commit,
+        check: true,
+    };
+    let mut job = ExampleJob::new(settings, now());
+    let first = 110 + (number - 101) * 10;
+    job.runs = (first..)
+        .zip(runs)
+        .map(|(run, (planned, length, state))| RunInfo {
+            id: id(run),
+            job: id(number),
+            planned: Some(planned),
+            created: planned,
+            ended: Some(Moment(planned.0 + length * MINUTE)),
+            state,
             reason: match state {
                 RunState::Failed => Some("npm test did not pass".into()),
                 RunState::Skipped => Some("The VPS was off.".into()),
                 _ => None,
             },
-            session: match run { 120 => Some(id(220)), 150 => Some(id(250)), _ => None },
-            branch: (run == 120).then(|| "essorun/update-packages/2026-12-25-0400".into()),
-            commit: None, pushed: false, pull_request: None,
-        }).collect();
-        let seen = last_runs.iter().filter(|run| run.id != id(120) && run.id != id(150)).map(|run| run.id.clone()).collect();
-        let time = |text: &str| text.to_owned().try_into().expect("a job time");
-        let repeat = match number {
-            101 => Repeat::Hours { every: 6, start: at(26, "11:00") },
-            102 => Repeat::Daily { time: time("04:00") },
-            103 => Repeat::Once { date: "2026-12-27".into(), time: time("22:00") },
-            104 => Repeat::Days { days: vec![essorun_core::schedule::Day::Sun], time: time("16:00") },
-            _ => Repeat::Daily { time: time("07:00") },
-        };
-        Job { seen: Some(seen), info: JobInfo {
-            job: JobSettings {
-                id: job, name: name.into(), project: project.into(), agent: agent.into(),
-                message: if number == 102 {
-                    "Update all packages to the newest small version. Run the tests after each one, and undo a package when they fail.".into()
-                } else { format!("{name}.") },
-                settings: BTreeMap::new(), schedule: Schedule { zone: "UTC".into(), repeat }, result: JobResult::Commit, check: true,
-            },
-            paused: next.is_none(), next, last_runs, active_run: None,
-        } }
-    }).collect()
+            session: None,
+            branch: None,
+            commit: None,
+            pushed: false,
+            pull_request: None,
+        })
+        .collect();
+    job.seen = (job.runs.iter())
+        .filter_map(|run| Some((run.id.clone(), run.ended?)))
+        .collect();
+    job
 }
 
 /// The four files in the Changed files drawing.

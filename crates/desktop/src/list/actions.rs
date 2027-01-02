@@ -10,7 +10,6 @@ use essorun_blocks::{
     menu::{Menu, MenuOverlay, MenuRow},
     status::Status,
 };
-use essorun_core::api::RunState;
 use essorun_desktop::{
     daemon::Key,
     state::{Delivery, Need, Operation},
@@ -216,7 +215,7 @@ impl List {
             Operation::Rename(_)
                 | Operation::Archive(_)
                 | Operation::Restore(_)
-                | Operation::SeeRun(_)
+                | Operation::SeeRun(..)
         ) {
             return;
         }
@@ -248,7 +247,7 @@ impl List {
             Operation::Rename(key) => !self.rename_drafts.contains_key(key),
             Operation::Archive(key) => session(key).is_none_or(|info| info.archived),
             Operation::Restore(key) => session(key).is_none_or(|info| !info.archived),
-            Operation::SeeRun(key) => !state.needs_you().iter().any(
+            Operation::SeeRun(key, _) => !state.needs_you().iter().any(
                 |need| matches!(need, Need::Run { machine, run, .. } if machine.id == key.machine && run.id == key.id),
             ),
             _ => false,
@@ -258,41 +257,21 @@ impl List {
         }
     }
 
-    /// Opens the conversation of a job result, or tells why there is none.
+    /// Opens the conversation of a run, or its details when there is none.
     pub(super) fn open_run(&mut self, row: &Row, cx: &mut Context<Self>) {
         let Row::Run { key, job } = row else { return };
-        let state = self.state.read(cx);
-        let Some((job, run)) = state
-            .machine(&key.machine)
-            .and_then(|machine| machine.run(job, &key.id))
-        else {
-            return;
-        };
-        let session = run.session.clone().map(|id| Key {
+        let job = Key {
             machine: key.machine.clone(),
-            id,
-        });
-        let session = session.filter(|key| state.session(key).is_some());
-        if session.is_none() {
-            let end = match run.state {
-                RunState::Failed => "failed",
-                RunState::NeedsYou | RunState::Interrupted => "was interrupted",
-                _ => "finished",
-            };
-            self.notice = Some(Notice::Run {
-                title: format!("“{}” {end}.", job.info.job.name),
-                detail: run
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| "It has no conversation.".into()),
-            });
-            cx.notify();
-        }
+            id: job.clone(),
+        };
         self.state.update(cx, |state, cx| {
-            if let Some(session) = session {
+            if let Some(session) = state.run_session(key) {
                 state.open_tab(Tab::Session(session), Place::Current, cx);
+                // The session can be one that does not name its run.
+                state.see_run(key, cx);
+            } else {
+                state.open_job(job, Some(key.id.clone()), Place::Current, cx);
             }
-            state.mark_run_seen(key.clone(), cx);
         });
     }
 
@@ -323,7 +302,7 @@ impl List {
                 Operation::Archive(_) => "Archiving session…",
                 Operation::Restore(_) => "Bringing back session…",
                 Operation::Delete(_) => "Deleting session…",
-                Operation::SeeRun(_) => "Marking run as seen…",
+                Operation::SeeRun(..) => "Marking run as seen…",
                 _ => return None,
             };
             let c = colours(cx);
@@ -344,7 +323,6 @@ impl List {
             );
         }
         let (title, detail) = match self.notice.as_ref()? {
-            Notice::Run { title, detail } => (title.clone(), Some(detail.clone())),
             Notice::Deleted(operation) => {
                 let detail = match state.operation(operation) {
                     Some(Delivery::DeletedExceptAgentCopy) => {
@@ -360,7 +338,7 @@ impl List {
                     return None;
                 };
                 let title = match operation {
-                    Operation::SeeRun(_) => "Could not mark the run as seen.".into(),
+                    Operation::SeeRun(..) => "Could not mark the run as seen.".into(),
                     Operation::Delete(_) => failure.delete_title().into(),
                     Operation::Rename(key) | Operation::Archive(key) | Operation::Restore(key) => {
                         let action = match operation {

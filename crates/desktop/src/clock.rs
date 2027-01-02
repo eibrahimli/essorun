@@ -91,6 +91,41 @@ impl Clock {
         then.strftime("%-d %b").to_string()
     }
 
+    /// The day and the time, such as "Tomorrow 04:00" or "Monday 07:15". A day that
+    /// is a week or more away has its date.
+    pub fn day_and_time(&self, at: Moment) -> String {
+        let (day, time) = self.day_time(at);
+        format!("{} {time}", day.unwrap_or_else(|name| name))
+    }
+
+    /// The same inside a sentence: "tomorrow at 04:00" or "on Monday at 07:15".
+    pub fn day_at_time(&self, at: Moment) -> String {
+        match self.day_time(at) {
+            (Ok(near), time) => format!("{} at {time}", near.to_lowercase()),
+            (Err(name), time) => format!("on {name} at {time}"),
+        }
+    }
+
+    /// A day beside today is `Ok`. It needs no "on".
+    fn day_time(&self, at: Moment) -> (Result<String, String>, String) {
+        let (then, today) = (self.local(at), self.local(self.now()).date());
+        let day = match then.date().duration_since(today).as_hours() / 24 {
+            -1 => Ok("Yesterday".into()),
+            0 => Ok("Today".into()),
+            1 => Ok("Tomorrow".into()),
+            -6..=6 => Err(then.strftime("%A").to_string()),
+            _ if then.year() == today.year() => Err(then.strftime("%-d %b").to_string()),
+            _ => Err(then.strftime("%-d %b %Y").to_string()),
+        };
+        (day, then.strftime("%H:%M").to_string())
+    }
+
+    /// The name of the time zone, such as `Europe/Berlin`. `None` when the Mac does
+    /// not know it.
+    pub fn zone_name(&self) -> Option<&str> {
+        self.zone.iana_name().filter(|name| *name != "Etc/Unknown")
+    }
+
     pub fn midnight(&self) -> Option<Moment> {
         let tomorrow = self.local(self.now()).date().tomorrow().ok()?;
         let midnight = self.zone.to_timestamp(tomorrow.at(0, 0, 0, 0)).ok()?;
