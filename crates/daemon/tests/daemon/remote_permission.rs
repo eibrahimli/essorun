@@ -2,7 +2,7 @@
 //! from a phone (decision 0074). Here, a phone in the wrong hands tries every way.
 
 use essorun_core::{
-    api::{JobSettings, NewSession, Problem as Refusal, RunState},
+    api::{JobSettings, NewSession, Problem as Refusal},
     devices::COMPUTER_KEYS,
     permission::Permission,
 };
@@ -268,7 +268,10 @@ async fn what_a_phone_started_on_a_vps_stops_when_the_vps_becomes_a_computer() {
     let Reply::Jobs(jobs) = place.machine.ask(Request::Jobs) else {
         panic!("no jobs")
     };
-    assert_eq!(jobs[0].last_runs[0].state, RunState::Interrupted);
+    assert_eq!(
+        jobs[0].last_runs[0].state,
+        essorun_core::api::RunState::Interrupted
+    );
     assert_eq!(place.machine.messages(), ["say one"]);
     assert_eq!(modes(&place.machine), ["full-access"]);
 
