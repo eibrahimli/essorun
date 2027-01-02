@@ -23,25 +23,23 @@ pub(super) struct Settings {
     pub(super) open_button: FocusHandle,
     pub(super) back: FocusHandle,
     scroll: ScrollHandle,
-    command: Entity<CommandBox>,
+    add: Entity<CommandBox>,
+    change: Entity<CommandBox>,
 }
 
 impl Settings {
-    pub(super) fn new(cx: &mut Context<ProjectPage>) -> Self {
+    pub(super) fn new(name: &str, cx: &mut Context<ProjectPage>) -> Self {
+        let command = |cx: &mut Context<ProjectPage>, id, text| {
+            cx.new(|_| CommandBox::new(id, text, "Copy command", "Command copied", Kind::Box))
+        };
+        let change = format!("essorun project change {}", quoted(name));
         Self {
             open: false,
             open_button: cx.focus_handle(),
             back: cx.focus_handle(),
             scroll: ScrollHandle::new(),
-            command: cx.new(|_| {
-                CommandBox::new(
-                    "project-add-command",
-                    ADD_PROJECT,
-                    "Copy command",
-                    "Command copied",
-                    Kind::Box,
-                )
-            }),
+            add: command(cx, "project-add-command", ADD_PROJECT.to_owned()),
+            change: command(cx, "project-change-command", change),
         }
     }
 }
@@ -56,6 +54,22 @@ impl ProjectPage {
                 Some((machine, project))
             })
             .collect();
+        let (intro, command, how) = if projects.is_empty() {
+            (
+                "You choose these when you add the project, in its folder, with this command:",
+                &self.settings.add,
+                None,
+            )
+        } else {
+            (
+                "To change them, run this command on the machine that has the project:",
+                &self.settings.change,
+                Some(
+                    "Add what you want to change: --copy with the whole new list, --setup or --check. \
+                     The next session or run uses the change.",
+                ),
+            )
+        };
         let c = colours(cx);
         let title = format!("Settings of {}", self.name);
         let column = |cell: Div| cell.flex_1().min_w_0().max_w(px(332.)).pr(px(10.));
@@ -197,12 +211,36 @@ impl ProjectPage {
                     .child(
                         div()
                             .mt(px(27.))
-                            .child(VisibleText::new("You choose these when you add the project, in its folder, with this command:")
-                                .labelled("project-settings-command-intro", TextStyle::Text13, c.text, c)
-                                .test_support())
-                            .child(div().mt(px(10.)).w_full().max_w(px(412.)).child(self.settings.command.clone()))
+                            .child(
+                                VisibleText::new(intro)
+                                    .labelled(
+                                        "project-settings-command-intro",
+                                        TextStyle::Text13,
+                                        c.text,
+                                        c,
+                                    )
+                                    .test_support(),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(10.))
+                                    .w_full()
+                                    .max_w(px(412.))
+                                    .child(command.clone()),
+                            )
+                            .children(how.map(|how| {
+                                VisibleText::new(how)
+                                    .labelled(
+                                        "project-settings-command-note",
+                                        TextStyle::Text12,
+                                        c.text_quiet,
+                                        c,
+                                    )
+                                    .test_support()
+                                    .mt(px(14.))
+                            }))
                             .child(TextStyle::Text12.paragraph(
-                                "They are never read from a file in the project, so an agent can’t change them.",
+                                "The settings are never read from a file in the project, so an agent can’t change them.",
                                 c.text_quiet,
                                 Spacing::Normal,
                             ).mt(px(14.))),
@@ -249,6 +287,16 @@ fn short_folder(folder: &Path, home: Option<&Path>) -> String {
     }
 }
 
+/// For a command that the user can copy.
+fn quoted(name: &str) -> String {
+    let plain = |letter: char| letter.is_ascii_alphanumeric() || "-_.".contains(letter);
+    if !name.is_empty() && name.chars().all(plain) {
+        name.into()
+    } else {
+        format!("'{}'", name.replace('\'', r"'\''"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +312,20 @@ mod tests {
             short_folder(Path::new("/home/me/shop"), None),
             "/home/me/shop"
         );
+    }
+
+    #[test]
+    fn a_name_is_quoted_only_when_a_shell_needs_it() {
+        for name in ["shop", "my-app_2.0"] {
+            assert_eq!(quoted(name), name);
+        }
+        for (name, safe) in [
+            ("", "''"),
+            ("my shop", "'my shop'"),
+            ("it's", r"'it'\''s'"),
+            ("$(rm x)", "'$(rm x)'"),
+        ] {
+            assert_eq!(quoted(name), safe);
+        }
     }
 }

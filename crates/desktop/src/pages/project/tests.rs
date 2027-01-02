@@ -21,6 +21,18 @@ fn project(width: f32, height: f32, show_list: bool) -> DesktopTest {
     DesktopTest::open(Theme::Dark, width, height, memory, false)
 }
 
+/// The page of a project with this name, which the Mac has.
+fn named(name: &str) -> DesktopTest {
+    let mut memory = app::drawn_memory();
+    memory.tabs = Tabs::single(vec![Tab::Project(name.into())], 0);
+    let mut app = DesktopTest::open(Theme::Dark, 825., 500., memory, false);
+    let machine = example::key(Scene::Styles).machine;
+    let mut settings = app.snapshot(&machine).projects.remove(0);
+    settings.name = name.into();
+    app.tell(&machine, Ok(News::Project(settings)));
+    app
+}
+
 #[test]
 fn project_columns_and_controls_match_the_drawing_and_show_all_sessions() {
     let mut app = project(1440., 900., true);
@@ -93,14 +105,22 @@ fn project_settings_matches_the_drawing_and_copies_the_command() {
             (window.find("back-to-project").bounds(), 1304., 66.),
             (window.within("folder").find("vps").bounds(), 476., 169.),
             (window.within("folder").find("mac").bounds(), 808., 169.),
-            (window.find("project-add-command").bounds(), 288., 351.),
+            (window.find("project-change-command").bounds(), 288., 351.),
         ] {
             assert!((bounds.left() - px(x)).abs() <= px(1.), "{bounds:?}");
             assert!((bounds.top() - px(y)).abs() <= px(1.), "{bounds:?}");
         }
         assert_eq!(
             window.find("project-settings-command-intro").value(),
-            Some("You choose these when you add the project, in its folder, with this command:")
+            Some("To change them, run this command on the machine that has the project:")
+        );
+        assert!(window.try_find("project-add-command").is_none());
+        assert!(
+            window
+                .find("project-settings-command-note")
+                .value()
+                .unwrap()
+                .contains("The next session or run uses the change.")
         );
         assert_eq!(
             window.within("files").find("mac").label(),
@@ -112,17 +132,62 @@ fn project_settings_matches_the_drawing_and_copies_the_command() {
         );
         window.press("tab", cx);
         assert_eq!(
-            window.within("project-add-command").find("copy").focused(),
+            window
+                .within("project-change-command")
+                .find("copy")
+                .focused(),
             Some(true)
         );
         window.press("space", cx);
         assert_eq!(
             cx.read_from_clipboard().unwrap().text().as_deref(),
-            Some("essorun project add .")
+            Some("essorun project change shop")
         );
         window.press("shift-tab", cx);
         window.press("enter", cx);
         assert_eq!(window.find("project-settings").focused(), Some(true));
+    });
+}
+
+#[test]
+fn the_command_to_change_a_project_keeps_its_name_in_one_piece() {
+    for (name, command) in [
+        ("my shop", "essorun project change 'my shop'"),
+        ("it's $HOME", r"essorun project change 'it'\''s $HOME'"),
+    ] {
+        let mut app = named(name);
+        app.hidden.update(|window, cx| {
+            window.render_frame(cx);
+            window.click("project-settings", cx);
+            let shown = window.find("project-change-command");
+            assert_eq!(shown.label(), Some(command));
+            window.within("project-change-command").click("copy", cx);
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some(command)
+            );
+        });
+    }
+}
+
+#[test]
+fn a_project_that_no_machine_has_shows_how_to_add_it() {
+    let mut memory = app::drawn_memory();
+    memory.tabs = Tabs::single(vec![Tab::Project("gone".into())], 0);
+    let mut app = DesktopTest::open(Theme::Dark, 1440., 900., memory, false);
+    app.hidden.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("project-settings", cx);
+        assert!(window.try_find("project-change-command").is_none());
+        assert_eq!(
+            window.find("project-settings-command-intro").value(),
+            Some("You choose these when you add the project, in its folder, with this command:")
+        );
+        window.within("project-add-command").click("copy", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("essorun project add .")
+        );
     });
 }
 
@@ -426,13 +491,7 @@ fn a_cancelled_delete_leaves_no_failure_in_the_row() {
 #[test]
 fn a_long_project_name_keeps_the_back_button_inside_the_page() {
     let name = "A project with a long name ".repeat(20);
-    let mut memory = app::drawn_memory();
-    memory.tabs = Tabs::single(vec![Tab::Project(name.clone())], 0);
-    let mut app = DesktopTest::open(Theme::Dark, 825., 500., memory, false);
-    let machine = example::key(Scene::Styles).machine;
-    let mut settings = app.snapshot(&machine).projects.remove(0);
-    settings.name = name.clone();
-    app.tell(&machine, Ok(News::Project(settings)));
+    let mut app = named(&name);
     app.hidden.update(|window, cx| {
         window.render_frame(cx);
         window.click("project-settings", cx);
@@ -440,6 +499,9 @@ fn a_long_project_name_keeps_the_back_button_inside_the_page() {
         assert_eq!(back.label(), Some(format!("Back to {name}").as_str()));
         assert!(back.bounds().size.width > px(112.));
         assert!(back.bounds().right() <= px(801.));
+        let command = window.find("project-change-command").bounds();
+        assert!(command.size.height > px(34.));
+        assert!(command.right() <= px(801.));
         window.press("enter", cx);
         assert!(window.try_find("project-settings-page").is_none());
     });
